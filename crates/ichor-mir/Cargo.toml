@@ -1,0 +1,9 @@
+[package]
+name = "ichor-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ichor-ast = { path = "../ichor-ast" }
+ichor-typeck = { path = "../ichor-typeck" }

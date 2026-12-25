@@ -1,0 +1,12 @@
+[package]
+name = "ichor-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ichor"
+path = "src/main.rs"
+
+[dependencies]
+ichor-driver = { path = "../ichor-driver" }

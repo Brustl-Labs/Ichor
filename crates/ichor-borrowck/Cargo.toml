@@ -1,0 +1,10 @@
+[package]
+name = "ichor-borrowck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ichor-span = { path = "../ichor-span" }
+ichor-ast = { path = "../ichor-ast" }
+ichor-typeck = { path = "../ichor-typeck" }

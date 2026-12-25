@@ -1,0 +1,26 @@
+// Demonstrates Ichor's ownership, borrowing, and deterministic RAII drops
+
+struct Account {
+    id: i64,
+    balance: Box<i64>,
+}
+
+fn deposit(acc: &mut Account, amount: i64) {
+    let b = &mut acc.balance;
+    **b = **b + amount;
+}
+
+fn close_account(acc: Account) -> i64 {
+    // `acc` is moved here and its `Box<i64>` is deterministically freed on return
+    return *acc.balance;
+}
+
+fn main() {
+    let mut acc = Account {
+        id: 1,
+        balance: box_new(100),
+    };
+    deposit(&mut acc, 250);
+    let final_balance = close_account(acc);
+    println_i64(final_balance);
+}

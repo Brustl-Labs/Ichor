@@ -1,0 +1,11 @@
+[package]
+name = "ichor-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ichor-ast = { path = "../ichor-ast" }
+ichor-span = { path = "../ichor-span" }
+ichor-typeck = { path = "../ichor-typeck" }
+ichor-mir = { path = "../ichor-mir" }

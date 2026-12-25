@@ -1,0 +1,499 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_mir::*;
+use ichor_span::{Diagnostic, Span};
+use ichor_typeck::{StructInfo, Type};
+
+/// Generates strict, zero-cost C11 source code from Ichor MIR.
+pub fn generate_c(mir: &MirProgram) -> String {
+    let mut out = String::with_capacity(8192);
+    out.push_str("#include <stdint.h>\n");
+    out.push_str("#include <stdbool.h>\n");
+    out.push_str("#include <stdio.h>\n");
+    out.push_str("#include <stdlib.h>\n");
+    out.push_str("#include <string.h>\n\n");
+
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+
+    // Collect all array types used anywhere in the program so we can emit wrapper typedefs
+    let mut array_typedefs: BTreeMap<String, (Type, usize)> = BTreeMap::new();
+    for s in &mir.structs {
+        for (_, fty) in &s.fields {
+            collect_array_types(fty, &mut array_typedefs);
+        }
+    }
+    for func in &mir.functions {
+        collect_array_types(&func.return_type, &mut array_typedefs);
+        for l in &func.locals {
+            collect_array_types(&l.ty, &mut array_typedefs);
+        }
+    }
+
+    // Forward declare structs
+    for s in &mir.structs {
+        let _ = writeln!(out, "typedef struct ichor_struct_{0} ichor_struct_{0};", s.name);
+    }
+    if !mir.structs.is_empty() {
+        out.push('\n');
+    }
+
+    // Emit array wrapper typedefs (inner types first via simple topological depth sort)
+    let mut arr_list: Vec<(String, Type, usize)> = array_typedefs
+        .into_iter()
+        .map(|(k, (t, n))| (k, t, n))
+        .collect();
+    arr_list.sort_by_key(|(_, t, _)| type_depth(t));
+    for (cname, elem_ty, len) in &arr_list {
+        let elem_c = c_type(elem_ty);
+        let safe_len = (*len).max(1);
+        let _ = writeln!(
+            out,
+            "typedef struct {{ {} data[{}]; }} {};",
+            elem_c, safe_len, cname
+        );
+    }
+    if !arr_list.is_empty() {
+        out.push('\n');
+    }
+
+    // Define structs
+    for s in &mir.structs {
+        let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
+        if s.fields.is_empty() {
+            out.push_str("    uint8_t _empty;\n");
+        } else {
+            for (fname, fty) in &s.fields {
+                let _ = writeln!(out, "    {} {};", c_type(fty), fname);
+            }
+        }
+        out.push_str("};\n\n");
+    }
+
+    // Built-in print intrinsics
+    out.push_str("static inline void ichor_print_i64(int64_t v) { printf(\"%lld\", (long long)v); }\n");
+    out.push_str("static inline void ichor_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
+    out.push_str("static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
+    out.push_str("static inline void ichor_println_f64(double v) { printf(\"%.6f\\n\", v); }\n");
+    out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
+    out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n\n");
+
+    // Forward declare all user functions
+    for func in &mir.functions {
+        emit_fn_sig(&mut out, func);
+        out.push_str(";\n");
+    }
+    out.push('\n');
+
+    // Emit function bodies
+    for func in &mir.functions {
+        emit_fn_body(&mut out, func, &struct_map);
+    }
+
+    // Emit C main entry point calling ichor_fn_main
+    if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
+        out.push_str("int main(void) {\n");
+        match main_fn.return_type {
+            Type::Unit => {
+                out.push_str("    ichor_fn_main();\n    return 0;\n");
+            }
+            _ => {
+                out.push_str("    return (int)ichor_fn_main();\n");
+            }
+        }
+        out.push_str("}\n");
+    }
+
+    out
+}
+
+fn type_depth(ty: &Type) -> usize {
+    match ty {
+        Type::Array { elem, .. } => 1 + type_depth(elem),
+        Type::Box(inner) | Type::Ref { inner, .. } => 1 + type_depth(inner),
+        _ => 0,
+    }
+}
+
+fn collect_array_types(ty: &Type, out: &mut BTreeMap<String, (Type, usize)>) {
+    match ty {
+        Type::Array { elem, len } => {
+            collect_array_types(elem, out);
+            let name = array_typedef_name(elem, *len);
+            out.entry(name).or_insert_with(|| ((**elem).clone(), *len));
+        }
+        Type::Box(inner) | Type::Ref { inner, .. } => collect_array_types(inner, out),
+        _ => {}
+    }
+}
+
+fn mangle_type(ty: &Type) -> String {
+    match ty {
+        Type::I64 => "i64".into(),
+        Type::I32 => "i32".into(),
+        Type::U64 => "u64".into(),
+        Type::F64 => "f64".into(),
+        Type::Bool => "bool".into(),
+        Type::Unit => "unit".into(),
+        Type::Struct(s) => format!("S_{}", s),
+        Type::Ref { mutable: false, inner } => format!("R_{}", mangle_type(inner)),
+        Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
+        Type::Box(inner) => format!("B_{}", mangle_type(inner)),
+        Type::Array { elem, len } => format!("A_{}_{}", mangle_type(elem), len),
+    }
+}
+
+fn array_typedef_name(elem: &Type, len: usize) -> String {
+    format!("ichor_arr_{}_{}", mangle_type(elem), len)
+}
+
+fn c_type(ty: &Type) -> String {
+    match ty {
+        Type::I64 => "int64_t".into(),
+        Type::I32 => "int32_t".into(),
+        Type::U64 => "uint64_t".into(),
+        Type::F64 => "double".into(),
+        Type::Bool => "bool".into(),
+        Type::Unit => "uint8_t".into(),
+        Type::Struct(s) => format!("ichor_struct_{}", s),
+        Type::Ref { mutable: false, inner } => format!("const {}*", c_type(inner)),
+        Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
+        Type::Box(inner) => format!("{}*", c_type(inner)),
+        Type::Array { elem, len } => array_typedef_name(elem, *len),
+    }
+}
+
+fn c_param_type(ty: &Type) -> String {
+    match ty {
+        Type::Ref { mutable: true, inner } => format!("{}* restrict", c_type(inner)),
+        _ => c_type(ty),
+    }
+}
+
+fn emit_fn_sig(out: &mut String, func: &MirFunction) {
+    let ret = if func.return_type == Type::Unit {
+        "void".to_string()
+    } else {
+        c_type(&func.return_type)
+    };
+    let _ = write!(out, "{} ichor_fn_{}(", ret, func.name);
+    if func.params.is_empty() {
+        out.push_str("void");
+    } else {
+        for (i, &pid) in func.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let decl = &func.locals[pid];
+            let _ = write!(out, "{} _l{}", c_param_type(&decl.ty), decl.id);
+        }
+    }
+    out.push(')');
+}
+
+fn emit_fn_body(out: &mut String, func: &MirFunction, structs: &HashMap<String, StructInfo>) {
+    emit_fn_sig(out, func);
+    out.push_str(" {\n");
+
+    // Declare non-parameter locals
+    for decl in &func.locals {
+        if func.params.contains(&decl.id) {
+            continue;
+        }
+        if decl.ty == Type::Unit {
+            let _ = writeln!(out, "    uint8_t _l{} = 0;", decl.id);
+        } else {
+            let _ = writeln!(out, "    {} _l{};", c_type(&decl.ty), decl.id);
+        }
+    }
+
+    for bb in &func.blocks {
+        let _ = writeln!(out, "bb{}:;", bb.id);
+        for stmt in &bb.stmts {
+            emit_stmt(out, stmt, func, structs);
+        }
+        match &bb.terminator {
+            Terminator::Goto(target) => {
+                let _ = writeln!(out, "    goto bb{};", target);
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    if ({}) goto bb{}; else goto bb{};",
+                    emit_operand(cond),
+                    then_bb,
+                    else_bb
+                );
+            }
+            Terminator::Return(opt) => {
+                if func.return_type == Type::Unit {
+                    out.push_str("    return;\n");
+                } else if let Some(op) = opt {
+                    let _ = writeln!(out, "    return {};", emit_operand(op));
+                } else {
+                    out.push_str("    return 0;\n");
+                }
+            }
+            Terminator::Unreachable => {
+                if func.return_type == Type::Unit {
+                    out.push_str("    return;\n");
+                } else {
+                    out.push_str("    __builtin_unreachable();\n");
+                }
+            }
+        }
+    }
+
+    out.push_str("}\n\n");
+}
+
+fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<String, StructInfo>) {
+    match ty {
+        Type::Box(inner) => {
+            if inner.needs_drop(structs) {
+                emit_drop_code(out, &format!("(*({}))", expr), inner, structs);
+            }
+            let _ = writeln!(out, "    free({});", expr);
+        }
+        Type::Struct(name) => {
+            if let Some(info) = structs.get(name) {
+                for (fname, fty) in &info.fields {
+                    if fty.needs_drop(structs) {
+                        emit_drop_code(out, &format!("({}).{}", expr, fname), fty, structs);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_stmt(
+    out: &mut String,
+    stmt: &MirStmt,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) {
+    match stmt {
+        MirStmt::Drop(lid) => {
+            let ty = &func.locals[*lid].ty;
+            emit_drop_code(out, &format!("_l{}", lid), ty, structs);
+        }
+        MirStmt::Call { dest, callee, args } => {
+            let cname = match callee.as_str() {
+                "print_i64" => "ichor_print_i64".to_string(),
+                "println_i64" => "ichor_println_i64".to_string(),
+                "print_f64" => "ichor_print_f64".to_string(),
+                "println_f64" => "ichor_println_f64".to_string(),
+                "print_bool" => "ichor_print_bool".to_string(),
+                "println_bool" => "ichor_println_bool".to_string(),
+                other => format!("ichor_fn_{}", other),
+            };
+            let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
+            if let Some(d) = dest {
+                let _ = writeln!(out, "    _l{} = {}({});", d, cname, arg_str.join(", "));
+            } else {
+                let _ = writeln!(out, "    {}({});", cname, arg_str.join(", "));
+            }
+        }
+        MirStmt::Assign(place, rval) => {
+            let lhs = emit_place(place);
+            match rval {
+                Rvalue::Use(op) => {
+                    let _ = writeln!(out, "    {} = {};", lhs, emit_operand(op));
+                }
+                Rvalue::Unary(op, inner) => {
+                    let op_s = match op {
+                        UnaryOp::Neg => "-",
+                        UnaryOp::Not => "!",
+                    };
+                    let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));
+                }
+                Rvalue::Binary(op, l, r) => {
+                    let op_s = match op {
+                        BinaryOp::Add => "+",
+                        BinaryOp::Sub => "-",
+                        BinaryOp::Mul => "*",
+                        BinaryOp::Div => "/",
+                        BinaryOp::Rem => "%",
+                        BinaryOp::Eq => "==",
+                        BinaryOp::Ne => "!=",
+                        BinaryOp::Lt => "<",
+                        BinaryOp::Le => "<=",
+                        BinaryOp::Gt => ">",
+                        BinaryOp::Ge => ">=",
+                        BinaryOp::And => "&&",
+                        BinaryOp::Or => "||",
+                        BinaryOp::BitAnd => "&",
+                        BinaryOp::BitOr => "|",
+                        BinaryOp::BitXor => "^",
+                        BinaryOp::Shl => "<<",
+                        BinaryOp::Shr => ">>",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "    {} = ({} {} {});",
+                        lhs,
+                        emit_operand(l),
+                        op_s,
+                        emit_operand(r)
+                    );
+                }
+                Rvalue::Ref { place: p, .. } => {
+                    let _ = writeln!(out, "    {} = &({});", lhs, emit_place(p));
+                }
+                Rvalue::Cast(op, ty) => {
+                    let _ = writeln!(out, "    {} = ({})({});", lhs, c_type(ty), emit_operand(op));
+                }
+                Rvalue::BoxNew { value, inner_ty } => {
+                    let ct = c_type(inner_ty);
+                    let _ = writeln!(out, "    {} = ({}*)malloc(sizeof({}));", lhs, ct, ct);
+                    let _ = writeln!(out, "    *({}) = {};", lhs, emit_operand(value));
+                }
+                Rvalue::StructInit { name, fields } => {
+                    let _ = write!(out, "    {} = (ichor_struct_{}){{ ", lhs, name);
+                    if fields.is_empty() {
+                        out.push_str("._empty = 0");
+                    } else {
+                        for (i, (fname, fop)) in fields.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            let _ = write!(out, ".{} = {}", fname, emit_operand(fop));
+                        }
+                    }
+                    out.push_str(" };\n");
+                }
+                Rvalue::ArrayInit { elems, .. } => {
+                    for (i, e) in elems.iter().enumerate() {
+                        let _ = writeln!(out, "    ({}).data[{}] = {};", lhs, i, emit_operand(e));
+                    }
+                }
+                Rvalue::ArrayRepeat { value, len, .. } => {
+                    let val_str = emit_operand(value);
+                    let _ = writeln!(
+                        out,
+                        "    for (size_t _i = 0; _i < {}; ++_i) {{ ({}).data[_i] = {}; }}",
+                        len, lhs, val_str
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn emit_place(place: &Place) -> String {
+    match place {
+        Place::Local(lid) => format!("_l{}", lid),
+        Place::Deref(lid) => format!("(*_l{})", lid),
+        Place::Field {
+            base,
+            field,
+            through_ptr,
+            ..
+        } => {
+            if *through_ptr {
+                format!("({})->{}", emit_place(base), field)
+            } else {
+                format!("({}).{}", emit_place(base), field)
+            }
+        }
+        Place::Index {
+            base,
+            index,
+            through_ptr,
+        } => {
+            if *through_ptr {
+                format!("({})->data[{}]", emit_place(base), emit_operand(index))
+            } else {
+                format!("({}).data[{}]", emit_place(base), emit_operand(index))
+            }
+        }
+    }
+}
+
+fn emit_operand(op: &Operand) -> String {
+    match op {
+        Operand::ConstInt(v, Type::I64) => format!("((int64_t){}LL)", v),
+        Operand::ConstInt(v, Type::I32) => format!("((int32_t){})", v),
+        Operand::ConstInt(v, Type::U64) => format!("((uint64_t){}ULL)", *v as u64),
+        Operand::ConstInt(v, _) => format!("((int64_t){}LL)", v),
+        Operand::ConstFloat(f) => format!("{:.17e}", f),
+        Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
+        Operand::Unit => "0".to_string(),
+        Operand::Copy(p) => emit_place(p),
+        Operand::Move(lid) => format!("_l{}", lid),
+    }
+}
+
+pub fn compile_via_c(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+) -> Result<(), Diagnostic> {
+    let c_src = generate_c(mir);
+    let tmp_c = output_path.with_extension("ichor.c");
+    std::fs::write(&tmp_c, &c_src).map_err(|e| {
+        Diagnostic::error(
+            "E0401",
+            format!("failed to write temporary C file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let opt_flag = match opt_level {
+        0 => "-O0",
+        1 => "-O1",
+        2 => "-O2",
+        _ => "-O3",
+    };
+
+    let compiler = find_c_compiler();
+    let status = Command::new(compiler)
+        .arg("-std=c11")
+        .arg(opt_flag)
+        .arg("-o")
+        .arg(output_path)
+        .arg(&tmp_c)
+        .output();
+
+    let _ = std::fs::remove_file(&tmp_c);
+
+    match status {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(Diagnostic::error(
+            "E0402",
+            format!(
+                "C backend compilation failed ({}): {}",
+                compiler,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0403",
+            format!("failed to invoke C compiler `{}`: {}", compiler, e),
+            Span::dummy(),
+        )),
+    }
+}
+
+fn find_c_compiler() -> &'static str {
+    for cc in ["clang", "cc", "gcc"] {
+        if Command::new(cc).arg("--version").output().is_ok() {
+            return cc;
+        }
+    }
+    "cc"
+}
