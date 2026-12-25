@@ -23,27 +23,29 @@ cargo build --release -p ichor-cli
 ```
 
 ### Run an Ichor Program
+Ichor source files use the `.ichor` file extension.
+
 ```bash
 # Ultra-fast direct x86_64 native compilation & execution (~0.15ms compile)
-./target/release/ichor run examples/hello.ich --backend=native --opt=0 --timings
+./target/release/ichor run examples/hello.ichor --backend=native --opt=0 --timings
 
 # Ownership, Box<T>, and deterministic RAII drops via optimizing C11 backend
-./target/release/ichor run examples/ownership.ich --backend=c --opt=2 --timings
+./target/release/ichor run examples/ownership.ichor --backend=c --opt=2 --timings
 
 # Type & borrow check only
-./target/release/ichor check examples/ownership.ich --timings
+./target/release/ichor check examples/ownership.ichor --timings
 ```
 
 ### CLI Options
 ```text
-ichor build <file.ich> [-o <out>] [--backend=auto|native|c] [--opt=0|1|2|3] [--emit=tokens|ast|mir|c] [--cache] [--timings]
-ichor run   <file.ich> [--backend=auto|native|c] [--opt=0|1|2|3] [--timings]
-ichor check <file.ich> [--timings]
+ichor build <file.ichor> [-o <out>] [--backend=auto|native|c] [--opt=0|1|2|3] [--emit=tokens|ast|mir|c] [--cache] [--timings]
+ichor run   <file.ichor> [--backend=auto|native|c] [--opt=0|1|2|3] [--timings]
+ichor check <file.ichor> [--timings]
 ```
 
 ## Running Tests
 
-The test suite includes crate-level unit tests and 27 end-to-end integration tests covering:
+The test suite includes crate-level unit tests and 30 end-to-end integration tests covering:
 - Valid language constructs executed natively on **both** `native` (x86\_64 ELF64) and `c` backends.
 - Negative compile-time safety tests verifying rejection of use-after-move (`E0301`), immutable mutation (`E0302`/`E0303`/`E0304`), aliasing mutable borrows (`E0305`/`E0306`), mutation/move while borrowed (`E0307`/`E0308`), dangling reference returns (`E0309`), and type mismatches (`E02xx`).
 

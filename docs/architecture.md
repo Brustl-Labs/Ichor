@@ -5,7 +5,7 @@
 The Ichor compiler is structured as a modular, zero-external-dependency Rust workspace of 10 focused crates. Separating each compiler phase into its own crate enforces strict boundaries, enables parallel Cargo compilation, and keeps the compiler itself fast to build and iterate on.
 
 ```text
-Source (.ich)
+Source (.ichor)
   │
   ▼
 [ichor-lexer]     Single-pass O(N) byte-slice tokenizer

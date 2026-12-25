@@ -4,6 +4,65 @@ use std::time::Instant;
 pub use ichor_codegen::{Backend, CodegenOptions};
 use ichor_span::Diagnostic;
 
+/// Canonical file extension for Ichor source files (`.ichor`).
+pub const SOURCE_EXTENSION: &str = "ichor";
+
+/// Returns `true` if `path` has the required `.ichor` source file extension.
+pub fn is_ichor_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext == SOURCE_EXTENSION)
+        .unwrap_or(false)
+}
+
+/// Validates that `path` uses the required `.ichor` extension.
+pub fn validate_source_path(path: &Path) -> Result<(), String> {
+    if is_ichor_source_path(path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid source file `{}`: Ichor source files must use the `.{}` extension",
+            path.display(),
+            SOURCE_EXTENSION
+        ))
+    }
+}
+
+/// Validates the `.ichor` extension and reads the source file from disk.
+pub fn load_source_file(path: &Path) -> Result<String, String> {
+    validate_source_path(path)?;
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
+}
+
+/// Recursively discovers all `.ichor` source files under `root` in deterministic sorted order.
+pub fn discover_source_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    if root.is_file() {
+        validate_source_path(root)?;
+        files.push(root.to_path_buf());
+        return Ok(files);
+    }
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("failed to read directory `{}`: {}", dir.display(), e))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("failed to read entry in `{}`: {}", dir.display(), e))?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if is_ichor_source_path(&path) {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    walk(root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitKind {
     Binary,

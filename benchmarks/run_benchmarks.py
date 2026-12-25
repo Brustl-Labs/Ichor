@@ -95,7 +95,7 @@ def generate_throughput_sources(num_fns: int, tmpdir: Path):
     c_calls = "\n".join(f"    total += calc_{i}({i % 20});" for i in range(num_fns))
     c_lines.append(f"int main(void) {{\n    int64_t total = 0;\n{c_calls}\n    printf(\"%lld\\n\", (long long)total);\n    return 0;\n}}\n")
 
-    ich_path = tmpdir / "throughput.ich"
+    ich_path = tmpdir / "throughput.ichor"
     rs_path = tmpdir / "throughput.rs"
     c_path = tmpdir / "throughput.c"
 
@@ -162,7 +162,7 @@ def main():
         print(f"|{'-'*12}|{'-'*24}|{'-'*14}|{'-'*14}|{'-'*14}|")
 
         for wl in workloads:
-            ich_src = WORKLOADS_DIR / f"{wl}.ich"
+            ich_src = WORKLOADS_DIR / f"{wl}.ichor"
             rs_src = WORKLOADS_DIR / f"{wl}.rs"
             c_src = WORKLOADS_DIR / f"{wl}.c"
 

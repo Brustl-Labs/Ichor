@@ -125,9 +125,9 @@ mod tests {
         let src = "fn main() {\n    let x = y;\n}\n";
         let start = src.find('y').unwrap();
         let diag = Diagnostic::error("E0201", "undefined variable `y`", Span::new(start, start + 1));
-        let rendered = diag.render("test.ich", src);
+        let rendered = diag.render("test.ichor", src);
         assert!(rendered.contains("error[E0201]: undefined variable `y`"));
-        assert!(rendered.contains("test.ich:2:13"));
+        assert!(rendered.contains("test.ichor:2:13"));
         assert!(rendered.contains("^"));
     }
 }

@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    check_source, compile_source, render_diagnostics, Backend, CompileOptions, EmitKind,
+    check_source, compile_source, default_output_path, discover_source_files, is_ichor_source_path,
+    load_source_file, render_diagnostics, validate_source_path, Backend, CompileOptions, EmitKind,
+    SOURCE_EXTENSION,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -32,7 +34,7 @@ fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, Strin
         panic!(
             "compilation failed ({:?}):\n{}",
             backend,
-            render_diagnostics("test.ich", source, &diags)
+            render_diagnostics("test.ichor", source, &diags)
         );
     }
     let output = Command::new(&bin)
@@ -72,7 +74,7 @@ fn assert_compile_error(source: &str, expected_code: &str) {
                 found,
                 "expected error code {}, but got:\n{}",
                 expected_code,
-                render_diagnostics("test.ich", source, &diags)
+                render_diagnostics("test.ichor", source, &diags)
             );
         }
     }
@@ -534,4 +536,79 @@ fn test_reject_type_mismatches() {
     assert_compile_error("fn main() { println_i64(unknown_var); }", "E0211");
     assert_compile_error("fn main() { let x = 1 + true; }", "E0213");
     assert_compile_error("fn f(a: i64) {} fn main() { f(1, 2); }", "E0225");
+}
+
+#[test]
+fn test_ichor_extension_validation_and_loader() {
+    assert_eq!(SOURCE_EXTENSION, "ichor");
+    assert!(is_ichor_source_path(Path::new("main.ichor")));
+    assert!(is_ichor_source_path(Path::new("examples/hello.ichor")));
+    assert!(!is_ichor_source_path(Path::new("main.ich")));
+    assert!(!is_ichor_source_path(Path::new("main.rs")));
+    assert!(!is_ichor_source_path(Path::new("main")));
+
+    assert!(validate_source_path(Path::new("program.ichor")).is_ok());
+    let err = validate_source_path(Path::new("program.ich")).unwrap_err();
+    assert!(err.contains(".ichor"), "unexpected error: {}", err);
+
+    let err = load_source_file(Path::new("examples/hello.ich")).unwrap_err();
+    assert!(err.contains(".ichor"), "unexpected error: {}", err);
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = load_source_file(&workspace_root.join("examples/hello.ichor"))
+        .expect("should load examples/hello.ichor");
+    assert!(check_source(&src).is_ok());
+
+    assert_eq!(
+        default_output_path(Path::new("examples/hello.ichor")),
+        PathBuf::from("examples/hello")
+    );
+}
+
+#[test]
+fn test_discover_ichor_source_files() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    let example_files = discover_source_files(&workspace_root.join("examples"))
+        .expect("should discover examples/*.ichor");
+    let example_names: Vec<String> = example_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        example_names,
+        vec!["hello.ichor", "ownership.ichor", "sieve.ichor"]
+    );
+
+    let workload_files = discover_source_files(&workspace_root.join("benchmarks/workloads"))
+        .expect("should discover benchmarks/workloads/*.ichor");
+    let workload_names: Vec<String> = workload_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        workload_names,
+        vec!["fib_rec.ichor", "sieve.ichor", "sum_loop.ichor"]
+    );
+}
+
+#[test]
+fn test_lexer_parser_diagnostics_render_ichor_filename() {
+    let lex_err_src = "fn main() { let x = @; }";
+    let lex_diags = check_source(lex_err_src).unwrap_err();
+    let lex_rendered = render_diagnostics("broken_lex.ichor", lex_err_src, &lex_diags);
+    assert!(lex_rendered.contains("broken_lex.ichor:1:"));
+
+    let parse_err_src = "fn main( { }";
+    let parse_diags = check_source(parse_err_src).unwrap_err();
+    let parse_rendered = render_diagnostics("broken_parse.ichor", parse_err_src, &parse_diags);
+    assert!(parse_rendered.contains("broken_parse.ichor:1:"));
 }

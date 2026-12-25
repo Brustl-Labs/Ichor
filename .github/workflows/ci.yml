@@ -22,9 +22,9 @@ jobs:
 
       - name: Run example programs
         run: |
-          ./target/release/ichor run examples/hello.ich --backend=native --opt=0 --timings
-          ./target/release/ichor run examples/ownership.ich --backend=c --opt=2 --timings
-          ./target/release/ichor run examples/sieve.ich --backend=native --opt=0 --timings
+          ./target/release/ichor run examples/hello.ichor --backend=native --opt=0 --timings
+          ./target/release/ichor run examples/ownership.ichor --backend=c --opt=2 --timings
+          ./target/release/ichor run examples/sieve.ichor --backend=native --opt=0 --timings
 
       - name: Run benchmark smoke test
         run: python3 benchmarks/run_benchmarks.py --quick

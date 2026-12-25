@@ -2,17 +2,17 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    check_source, compile_source, default_output_path, render_diagnostics, Backend, CompileOptions,
-    EmitKind,
+    check_source, compile_source, default_output_path, load_source_file, render_diagnostics,
+    Backend, CompileOptions, EmitKind,
 };
 
 fn print_usage() {
     eprintln!(
         "Ichor Compiler v0.1.0 — Fast, memory-safe systems programming language\n\n\
          USAGE:\n\
-         \tichor build <file.ich> [OPTIONS]\n\
-         \tichor run   <file.ich> [OPTIONS]\n\
-         \tichor check <file.ich> [--timings]\n\n\
+         \tichor build <file.ichor> [OPTIONS]\n\
+         \tichor run   <file.ichor> [OPTIONS]\n\
+         \tichor check <file.ichor> [--timings]\n\n\
          OPTIONS:\n\
          \t-o <path>                 Output executable path\n\
          \t--backend=auto|native|c   Codegen backend (default: auto)\n\
@@ -102,14 +102,14 @@ fn main() -> ExitCode {
     }
 
     let Some(input) = input_path else {
-        eprintln!("error: missing input `.ich` file");
+        eprintln!("error: missing input `.ichor` file");
         return ExitCode::FAILURE;
     };
 
-    let source = match std::fs::read_to_string(&input) {
+    let source = match load_source_file(&input) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: failed to read `{}`: {}", input.display(), e);
+            eprintln!("error: {}", e);
             return ExitCode::FAILURE;
         }
     };
