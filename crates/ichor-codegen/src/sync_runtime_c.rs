@@ -981,6 +981,8 @@ static inline uint64_t ichor_task_rt_create(int64_t num_workers) {
         rt->workers[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
         atomic_init(&rt->workers[i].deque.top, 0);
         atomic_init(&rt->workers[i].deque.bottom, 0);
+    }
+    for (int64_t i = 0; i < num_workers; ++i) {
         pthread_create(&rt->workers[i].thread, NULL, ichor_worker_main, &rt->workers[i]);
     }
     return (uint64_t)(uintptr_t)rt;
