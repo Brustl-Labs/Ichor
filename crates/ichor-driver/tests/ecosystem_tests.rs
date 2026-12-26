@@ -176,10 +176,14 @@ fn main() {
     let hdr_v = grpc_decode_headers_hpack(&h2_headers_frame_block(&f_hdr), &mut srv.decode_tbl, &mut arena.buf);
     if !hdr_v.valid { return; }
 
-    // If request did not end on HEADERS, read DATA frame
-    if (f_hdr.flags & h2_flag_end_stream()) == 0 {
+    // Read request DATA frames until END_STREAM is received
+    let mut req_ended = (f_hdr.flags & h2_flag_end_stream()) != 0;
+    while !req_ended {
         let f_data = h2_conn_next_app_frame(&mut srv, &conn_stream, &mut scratch.buf);
         if !f_data.valid { return; }
+        if (f_data.flags & h2_flag_end_stream()) != 0 {
+            req_ended = true;
+        }
     }
 
     // Send standard gRPC HTTP/2 response: HEADERS (:status 200, content-type: application/grpc) + DATA (LPM) + TRAILERS (grpc-status: 0)
@@ -189,6 +193,19 @@ fn main() {
     grpc_server_send_response_headers(&conn_stream, sid);
     grpc_server_send_message(&conn_stream, sid, &bytes_mut_as_slice(&resp_pb.buf));
     grpc_server_send_trailers(&conn_stream, sid, grpc_status_ok(), &empty);
+
+    // Gracefully shut down HTTP/2 connection (GOAWAY NO_ERROR) and drain until client EOF
+    // so unread client frames (e.g., SETTINGS ACK) do not trigger a TCP RST on close().
+    h2_send_goaway(&conn_stream, sid, 0);
+    let mut drain_guard = 0;
+    while drain_guard < 32 {
+        bytes_mut_clear(&mut scratch.buf);
+        let n = tcp_read_chunk(&conn_stream, &mut scratch.buf, 256);
+        if n <= 0 {
+            break;
+        }
+        drain_guard += 1;
+    }
 
     bytes_mut_free(resp_pb.buf);
     bytes_mut_free(arena.buf);
