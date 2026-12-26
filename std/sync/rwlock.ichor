@@ -12,6 +12,7 @@ unsafe impl Send for RwLock {}
 unsafe impl Sync for RwLock {}
 
 struct RwLockReadGuard {
+    lock: &RwLock,
     handle: u64,
 }
 
@@ -19,6 +20,7 @@ impl !Send for RwLockReadGuard {}
 impl !Sync for RwLockReadGuard {}
 
 struct RwLockWriteGuard {
+    lock: &RwLock,
     handle: u64,
 }
 
@@ -35,7 +37,7 @@ fn rwlock_raw(rw: &RwLock) -> u64 {
 
 fn rwlock_read_lock(rw: &RwLock) -> RwLockReadGuard {
     sync_rwlock_read_lock(rw.handle);
-    return RwLockReadGuard { handle: rw.handle };
+    return RwLockReadGuard { lock: rw, handle: rw.handle };
 }
 
 fn rwlock_try_read_lock(rw: &RwLock) -> bool {
@@ -44,14 +46,15 @@ fn rwlock_try_read_lock(rw: &RwLock) -> bool {
 
 fn rwlock_write_lock(rw: &RwLock) -> RwLockWriteGuard {
     sync_rwlock_write_lock(rw.handle);
-    return RwLockWriteGuard { handle: rw.handle };
+    return RwLockWriteGuard { lock: rw, handle: rw.handle };
 }
 
 fn rwlock_try_write_lock(rw: &RwLock) -> bool {
     return sync_rwlock_try_write_lock(rw.handle);
 }
 
-fn rwlock_unlock(rw: &RwLock) {
+// SAFETY: Raw unlock bypasses RwLockReadGuard/RwLockWriteGuard ownership; caller must hold `rw` on the current thread.
+unsafe fn rwlock_unlock(rw: &RwLock) {
     sync_rwlock_unlock(rw.handle);
 }
 

@@ -11,6 +11,7 @@ unsafe impl Send for Mutex {}
 unsafe impl Sync for Mutex {}
 
 struct MutexGuard {
+    lock: &Mutex,
     handle: u64,
 }
 
@@ -27,14 +28,15 @@ fn mutex_raw(m: &Mutex) -> u64 {
 
 fn mutex_lock(m: &Mutex) -> MutexGuard {
     sync_mutex_lock(m.handle);
-    return MutexGuard { handle: m.handle };
+    return MutexGuard { lock: m, handle: m.handle };
 }
 
 fn mutex_try_lock(m: &Mutex) -> bool {
     return sync_mutex_try_lock(m.handle);
 }
 
-fn mutex_unlock(m: &Mutex) {
+// SAFETY: Raw unlock bypasses MutexGuard ownership; caller must hold `m` on the current thread.
+unsafe fn mutex_unlock(m: &Mutex) {
     sync_mutex_unlock(m.handle);
 }
 

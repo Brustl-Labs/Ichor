@@ -1,0 +1,20 @@
+// category: data-race
+// description: Holding a !Send MutexGuard across an await suspension point
+// expect-error: E0601
+// expect-substring: MutexGuard
+
+import std::sync;
+
+async fn bad_mutex_await(m: &Mutex) -> i64 {
+    let g = mutex_lock(m);
+    await yield_now();
+    let v = mutex_guard_get(&g);
+    mutex_guard_unlock(g);
+    return v;
+}
+
+fn main() {
+    let m = mutex_new(5);
+    let _ = block_on(bad_mutex_await(&m));
+    mutex_free(m);
+}

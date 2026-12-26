@@ -3,7 +3,8 @@
 //
 // Compiler-lowered `async fn` state machines compile directly to stackless
 // `__AsyncFrame_<name>` structs with compile-time-known size (`async_frame_size(fn)`),
-// zero per-task OS stack allocation, and poll functions returning `0` (Pending) or `1` (Ready).
+// zero per-task OS stack allocation, and canonical waker poll functions
+// `__poll_<name>(frame_ptr, waker) -> status` (`0` = Pending, `1` = Ready, `2` = Cancelled).
 
 struct Poll {
     ready: bool,
