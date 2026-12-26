@@ -94,63 +94,63 @@ ICHOR_RT_API void ichor_sync_atomic_destroy(uint64_t h) {
 
 ICHOR_RT_API int64_t ichor_sync_atomic_load(uint64_t h, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
     memory_order mo = ichor_to_mem_order(ord);
     if (mo == memory_order_release || mo == memory_order_acq_rel) mo = memory_order_acquire;
-    return atomic_load_explicit(&c->val, mo);
+    return atomic_load_explicit(p, mo);
 }
 
 ICHOR_RT_API void ichor_sync_atomic_store(uint64_t h, int64_t v, int64_t ord) {
     if (!h) return;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
     memory_order mo = ichor_to_mem_order(ord);
     if (mo == memory_order_acquire || mo == memory_order_acq_rel) mo = memory_order_release;
-    atomic_store_explicit(&c->val, v, mo);
+    atomic_store_explicit(p, v, mo);
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_add(uint64_t h, int64_t d, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_fetch_add_explicit(&c->val, d, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_fetch_add_explicit(p, d, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_sub(uint64_t h, int64_t d, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_fetch_sub_explicit(&c->val, d, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_fetch_sub_explicit(p, d, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_swap(uint64_t h, int64_t v, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_exchange_explicit(&c->val, v, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_exchange_explicit(p, v, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API bool ichor_sync_atomic_cas(uint64_t h, int64_t expected, int64_t desired, int64_t succ, int64_t fail) {
     if (!h) return false;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
     memory_order fmo = ichor_to_mem_order(fail);
     if (fmo == memory_order_release || fmo == memory_order_acq_rel) fmo = memory_order_acquire;
     int64_t exp = expected;
-    return atomic_compare_exchange_strong_explicit(&c->val, &exp, desired, ichor_to_mem_order(succ), fmo);
+    return atomic_compare_exchange_strong_explicit(p, &exp, desired, ichor_to_mem_order(succ), fmo);
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_and(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_fetch_and_explicit(&c->val, m, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_fetch_and_explicit(p, m, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_or(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_fetch_or_explicit(&c->val, m, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_fetch_or_explicit(p, m, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_xor(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
-    ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
-    return atomic_fetch_xor_explicit(&c->val, m, ichor_to_mem_order(ord));
+    _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
+    return atomic_fetch_xor_explicit(p, m, ichor_to_mem_order(ord));
 }
 
 ICHOR_RT_API void ichor_sync_atomic_fence(int64_t ord) {

@@ -233,10 +233,12 @@ fn main() {
 
 fn find_tsan_c_compiler() -> &'static str {
     for driver in ["clang", "gcc"] {
+        let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_bin = std::env::temp_dir().join(format!(
-            "ichor_tsan_probe_{}_{}",
+            "ichor_tsan_probe_{}_{}_{}",
             std::process::id(),
-            driver
+            driver,
+            id
         ));
         let ok = Command::new(driver)
             .args([
