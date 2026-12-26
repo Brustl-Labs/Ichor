@@ -1,0 +1,14 @@
+// category: unsafe-boundary
+// description: Dereferencing a raw pointer in safe code outside an unsafe block
+// expect-error: E0401
+// expect-pattern: dereference of raw pointer requires an `unsafe`
+
+fn read_ptr(p: *const i64) -> i64 {
+    return *p;
+}
+
+fn main() -> i64 {
+    let val: i64 = 42;
+    let ptr: *const i64 = unsafe { &val as *const i64 };
+    return read_ptr(ptr);
+}

@@ -1,0 +1,12 @@
+// category: mutable-aliasing
+// description: Creating two simultaneous mutable views to the same owner
+// expect-error: E0305
+// expect-substring: target
+
+fn main() {
+    let mut target: i64 = 10;
+    let m1: mut view i64 = &mut target;
+    let m2: mut view i64 = &mut target;
+    *m2 = 20;
+    *m1 = 30;
+}
