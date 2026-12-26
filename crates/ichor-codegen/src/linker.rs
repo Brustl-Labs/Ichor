@@ -193,6 +193,40 @@ impl ResolvedLinker {
 
         args
     }
+
+    /// Builds linker-compatible ThinLTO parallelism and cache directory flags.
+    ///
+    /// Emits `-Wl,--thinlto-jobs=<threads>` and `-Wl,--thinlto-cache-dir=<dir>` for
+    /// supported linkers (`LLD`, `Mold`) and omits them for unsupported linkers
+    /// (`ld.bfd`, `ld.gold`, `Custom`, Apple `ld-prime`/`ld64`, MSVC `link.exe`).
+    pub fn build_thinlto_link_args(
+        &self,
+        threads: usize,
+        cache_dir: Option<&Path>,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        let thread_count = threads.max(1);
+
+        match (&self.platform, &self.kind) {
+            (TargetPlatform::Linux | TargetPlatform::MacOs, LinkerKind::Lld | LinkerKind::Mold) => {
+                args.push(format!("-Wl,--thinlto-jobs={}", thread_count));
+                if let Some(dir) = cache_dir {
+                    args.push(format!("-Wl,--thinlto-cache-dir={}", dir.display()));
+                }
+            }
+            (TargetPlatform::Windows, LinkerKind::Lld) => {
+                args.push(format!("-Wl,/opt:lldltojobs={}", thread_count));
+                if let Some(dir) = cache_dir {
+                    args.push(format!("-Wl,/lldltocache:{}", dir.display()));
+                }
+            }
+            _ => {
+                // Omit ThinLTO linker flags for unsupported linkers (ld.bfd, ld.gold, Custom, etc.).
+            }
+        }
+
+        args
+    }
 }
 
 /// Returns the default parallelism level for linker invocations.
@@ -910,6 +944,71 @@ mod tests {
         assert_eq!(
             find_link_driver_with_lookup(&explicit_path, mock_lookup(&["cc", "clang", "ld.mold"])),
             "clang"
+        );
+    }
+
+    #[test]
+    fn thinlto_flags_emitted_only_for_supported_linkers() {
+        let cache = Path::new("/tmp/ichor-thinlto-test");
+
+        let lld = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["ld.lld"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            lld.build_thinlto_link_args(4, Some(cache)),
+            vec![
+                "-Wl,--thinlto-jobs=4",
+                "-Wl,--thinlto-cache-dir=/tmp/ichor-thinlto-test"
+            ]
+        );
+        assert_eq!(
+            lld.build_thinlto_link_args(4, None),
+            vec!["-Wl,--thinlto-jobs=4"]
+        );
+
+        let mold = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["mold"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            mold.build_thinlto_link_args(8, Some(cache)),
+            vec![
+                "-Wl,--thinlto-jobs=8",
+                "-Wl,--thinlto-cache-dir=/tmp/ichor-thinlto-test"
+            ]
+        );
+
+        let bfd = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["ld.bfd"]),
+            |_| false,
+        )
+        .unwrap();
+        assert!(
+            bfd.build_thinlto_link_args(8, Some(cache)).is_empty(),
+            "ld.bfd must not receive ThinLTO flags"
+        );
+
+        let custom = ResolvedLinker {
+            kind: LinkerKind::Custom("my-ld".to_string()),
+            display_name: "my-ld".to_string(),
+            executable_path: PathBuf::from("/usr/local/bin/my-ld"),
+            platform: TargetPlatform::Linux,
+            is_explicit: true,
+            is_explicit_path: true,
+            fallback_warning: None,
+        };
+        assert!(
+            custom.build_thinlto_link_args(8, Some(cache)).is_empty(),
+            "Custom linkers must not receive ThinLTO flags"
         );
     }
 }

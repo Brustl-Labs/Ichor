@@ -1,0 +1,231 @@
+//! Deterministic Codegen Unit (CGU) partitioning and collision-free temporary file cleanup.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ichor_mir::MirFunction;
+
+/// Minimum number of MIR functions required before automatic multi-CGU splitting is enabled.
+/// Programs below this threshold compile in a single CGU to avoid process-spawn overhead.
+pub const DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU: usize = 16;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a collision-free temporary file path derived from `base_path` with a process-unique
+/// suffix (`<base_path>.<pid>.<seq>.<tag>`).
+pub fn unique_temp_path(base_path: &Path, tag: &str) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut os = OsString::from(base_path.as_os_str());
+    os.push(format!(".{}.{}.{}", pid, seq, tag));
+    PathBuf::from(os)
+}
+
+/// RAII guard that removes all registered temporary files on drop (including error/panic paths).
+#[derive(Default)]
+pub struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    pub fn track(&mut self, path: PathBuf) -> PathBuf {
+        self.paths.push(path.clone());
+        path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Computes the effective number of CGUs to use for `num_functions` given an optional
+/// user/caller override `requested_cgus`.
+pub fn effective_cgu_count(num_functions: usize, requested_cgus: Option<usize>) -> usize {
+    if num_functions <= 1 {
+        return 1;
+    }
+    match requested_cgus {
+        Some(n) => n.max(1).min(num_functions),
+        None => {
+            if num_functions < DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU {
+                1
+            } else {
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                threads.max(1).min(num_functions)
+            }
+        }
+    }
+}
+
+/// Heuristic compilation weight for a MIR function combining basic block count and statement count.
+pub fn function_weight(func: &MirFunction) -> usize {
+    let stmt_count: usize = func.blocks.iter().map(|bb| bb.stmts.len()).sum();
+    1 + func.blocks.len() * 4 + stmt_count
+}
+
+/// Deterministically partitions `functions` into `N` CGUs balanced by function count and
+/// basic block weight.
+///
+/// Each returned inner `Vec<usize>` contains sorted indices into `functions`.
+/// Every index in `0..functions.len()` appears in exactly one CGU.
+pub fn partition_functions(
+    functions: &[MirFunction],
+    requested_cgus: Option<usize>,
+) -> Vec<Vec<usize>> {
+    let n_cgus = effective_cgu_count(functions.len(), requested_cgus);
+    if n_cgus <= 1 || functions.is_empty() {
+        return vec![(0..functions.len()).collect()];
+    }
+
+    // Sort function indices by descending weight, tie-breaking deterministically by original index.
+    let mut weighted: Vec<(usize, usize)> = functions
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (idx, function_weight(f)))
+        .collect();
+    weighted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); n_cgus];
+    let mut bin_weights: Vec<usize> = vec![0; n_cgus];
+
+    // Greedy LPT assignment balancing weight first, then function count, then bin index.
+    for (idx, weight) in weighted {
+        let mut best_bin = 0;
+        for b in 1..n_cgus {
+            let cand_key = (bin_weights[b], bins[b].len(), b);
+            let best_key = (bin_weights[best_bin], bins[best_bin].len(), best_bin);
+            if cand_key < best_key {
+                best_bin = b;
+            }
+        }
+        bins[best_bin].push(idx);
+        bin_weights[best_bin] += weight;
+    }
+
+    // Sort indices within each CGU ascending for deterministic source-order emission.
+    for bin in &mut bins {
+        bin.sort_unstable();
+    }
+
+    bins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ichor_mir::{BasicBlock, MirStmt, Terminator};
+    use ichor_typeck::Type;
+
+    fn make_dummy_fn(name: &str, num_blocks: usize, stmts_per_block: usize) -> MirFunction {
+        let blocks = (0..num_blocks)
+            .map(|id| BasicBlock {
+                id,
+                stmts: (0..stmts_per_block)
+                    .map(|_| MirStmt::BoundsCheck {
+                        index: ichor_mir::Operand::ConstInt(0, Type::I64),
+                        len: 1,
+                    })
+                    .collect(),
+                terminator: Terminator::Return(None),
+                is_loop_header: false,
+                loop_latch_target: None,
+            })
+            .collect();
+        MirFunction {
+            name: name.to_string(),
+            params: Vec::new(),
+            return_type: Type::Unit,
+            multiversion: None,
+            fast_math: false,
+            locals: Vec::new(),
+            blocks,
+        }
+    }
+
+    #[test]
+    fn small_program_falls_back_to_single_cgu() {
+        let fns: Vec<MirFunction> = (0..10)
+            .map(|i| make_dummy_fn(&format!("f{}", i), 2, 3))
+            .collect();
+        assert_eq!(effective_cgu_count(fns.len(), None), 1);
+        let parts = partition_functions(&fns, None);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0], (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn partitioning_is_deterministic_and_covers_all_functions() {
+        let fns: Vec<MirFunction> = (0..32)
+            .map(|i| make_dummy_fn(&format!("f{}", i), 1 + (i % 7), 1 + (i % 5)))
+            .collect();
+        let p1 = partition_functions(&fns, Some(4));
+        let p2 = partition_functions(&fns, Some(4));
+        assert_eq!(p1, p2, "partitioning must be deterministic");
+        assert_eq!(p1.len(), 4);
+
+        let mut seen: Vec<usize> = p1.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..32).collect::<Vec<_>>());
+
+        // Each bin should be sorted ascending
+        for bin in &p1 {
+            assert!(!bin.is_empty());
+            let mut sorted = bin.clone();
+            sorted.sort_unstable();
+            assert_eq!(bin, &sorted);
+        }
+    }
+
+    #[test]
+    fn partitioning_balances_basic_block_weights() {
+        // 4 heavy functions (20 blocks each) and 12 light functions (1 block each) across 4 CGUs.
+        let mut fns = Vec::new();
+        for i in 0..4 {
+            fns.push(make_dummy_fn(&format!("heavy_{}", i), 20, 10));
+        }
+        for i in 0..12 {
+            fns.push(make_dummy_fn(&format!("light_{}", i), 1, 1));
+        }
+        let parts = partition_functions(&fns, Some(4));
+        assert_eq!(parts.len(), 4);
+        let weights: Vec<usize> = parts
+            .iter()
+            .map(|bin| bin.iter().map(|&idx| function_weight(&fns[idx])).sum())
+            .collect();
+        let min_w = *weights.iter().min().unwrap();
+        let max_w = *weights.iter().max().unwrap();
+        assert_eq!(
+            min_w, max_w,
+            "symmetric heavy+light workload should balance evenly: {:?}",
+            weights
+        );
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join("ichor_cgu_guard_test");
+        let p1 = unique_temp_path(&base, "cgu0.ll");
+        let p2 = unique_temp_path(&base, "cgu1.ll");
+        assert_ne!(p1, p2);
+        {
+            let mut guard = TempFileGuard::new();
+            std::fs::write(&p1, "test1").unwrap();
+            std::fs::write(&p2, "test2").unwrap();
+            guard.track(p1.clone());
+            guard.track(p2.clone());
+            assert!(p1.exists() && p2.exists());
+        }
+        assert!(!p1.exists() && !p2.exists());
+    }
+}

@@ -1467,6 +1467,8 @@ fn compile_ast_to_binary(
             linker: effective_linker,
             sanitizer: options.sanitizer,
             overflow_checks: options.overflow_checks,
+            codegen_units: None,
+            thinlto_cache_dir: None,
         },
     )
     .map_err(|d| vec![d])?;
@@ -2216,6 +2218,8 @@ pub(crate) fn compile_file_with_graph(
             linker: effective_linker.clone(),
             sanitizer: options.sanitizer,
             overflow_checks: options.overflow_checks,
+            codegen_units: None,
+            thinlto_cache_dir: None,
         },
     )
     .map_err(|d| vec![d])?;
@@ -3514,6 +3518,8 @@ pub fn compile_source(
             linker: effective_linker.clone(),
             sanitizer: options.sanitizer,
             overflow_checks: options.overflow_checks,
+            codegen_units: None,
+            thinlto_cache_dir: None,
         },
     )
     .map_err(|d| vec![d])?;

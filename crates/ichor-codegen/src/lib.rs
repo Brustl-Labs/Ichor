@@ -1,4 +1,5 @@
 pub mod c_backend;
+pub mod cgu;
 pub mod cranelift_backend;
 pub mod ecosystem_runtime_c;
 pub mod linker;
@@ -195,6 +196,10 @@ pub struct CodegenOptions {
     pub sanitizer: SanitizerMode,
     /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
     pub overflow_checks: Option<bool>,
+    /// Optional explicit number of parallel codegen units (`None` = auto based on function count & CPU cores).
+    pub codegen_units: Option<usize>,
+    /// Optional ThinLTO cache directory passed to supported linkers (`LLD`, `Mold`).
+    pub thinlto_cache_dir: Option<PathBuf>,
 }
 
 impl CodegenOptions {
@@ -215,6 +220,8 @@ impl Default for CodegenOptions {
             linker: None,
             sanitizer: SanitizerMode::None,
             overflow_checks: None,
+            codegen_units: None,
+            thinlto_cache_dir: None,
         }
     }
 }
@@ -416,6 +423,8 @@ pub fn compile_to_executable(
                 &options.pgo,
                 &options.target,
                 &resolved,
+                options.codegen_units,
+                options.thinlto_cache_dir.as_deref(),
             )?;
             Ok(CodegenResult {
                 backend: Backend::Llvm,
@@ -439,6 +448,7 @@ pub fn compile_to_executable(
                 &options.target,
                 &resolved,
                 options.sanitizer,
+                options.codegen_units,
             )?;
             Ok(CodegenResult {
                 backend: Backend::C,
