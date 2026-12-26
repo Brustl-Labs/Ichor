@@ -1,0 +1,8 @@
+// expect-error: parse
+// Negative fixture: negative marker trait impl requires `for Type`.
+
+struct Cell {
+    val: i64,
+}
+
+impl !Sync {}

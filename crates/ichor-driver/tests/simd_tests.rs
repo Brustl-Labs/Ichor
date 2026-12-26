@@ -313,7 +313,8 @@ fn main() {
         ..Default::default()
     };
 
-    // 1. Verify LLVM IR carries noalias, align, dereferenceable, and !llvm.loop metadata
+    // 1. Verify LLVM IR carries noalias, noundef, dereferenceable, and getelementptr inbounds
+    //    without hardcoded !llvm.loop vectorization metadata
     let ir = compile_source(
         src,
         &CompileOptions {
@@ -328,13 +329,18 @@ fn main() {
     .emitted_text
     .unwrap();
     assert!(ir.contains("noalias"), "expected noalias metadata in IR");
+    assert!(ir.contains("noundef"), "expected noundef metadata in IR");
     assert!(
         ir.contains("dereferenceable("),
         "expected dereferenceable metadata in IR"
     );
     assert!(
-        ir.contains("!llvm.loop"),
-        "expected !llvm.loop vectorization metadata in IR"
+        ir.contains("getelementptr inbounds"),
+        "expected getelementptr inbounds in IR"
+    );
+    assert!(
+        !ir.contains("!llvm.loop") && !ir.contains("llvm.loop.vectorize.enable"),
+        "expected IR to omit hardcoded !llvm.loop vectorization metadata"
     );
 
     // 2. Compile and verify objdump confirms AVX2 vectorization on both loops
@@ -729,4 +735,258 @@ fn main() {
     let _ = std::fs::remove_file(&bin_file);
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "128\n");
+}
+
+#[test]
+fn test_autovectorization_uses_ymm_width_for_f32_i32_u8_loops() {
+    let src = r#"
+fn add_f32_loop(a: &[f32; 1024], b: &[f32; 1024], out: &mut [f32; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn add_i32_loop(a: &[i32; 1024], b: &[i32; 1024], out: &mut [i32; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn add_u8_loop(a: &[u8; 1024], b: &[u8; 1024], out: &mut [u8; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn main() {
+    let af = [1.5 as f32; 1024];
+    let bf = [2.5 as f32; 1024];
+    let mut outf = [0.0 as f32; 1024];
+    add_f32_loop(&af, &bf, &mut outf);
+
+    let ai = [10 as i32; 1024];
+    let bi = [20 as i32; 1024];
+    let mut outi = [0 as i32; 1024];
+    add_i32_loop(&ai, &bi, &mut outi);
+
+    let au = [3 as u8; 1024];
+    let bu = [4 as u8; 1024];
+    let mut outu = [0 as u8; 1024];
+    add_u8_loop(&au, &bu, &mut outu);
+
+    println_i64((outf[512] as i64) + (outi[512] as i64) + (outu[512] as i64));
+}
+"#;
+    let host_has_avx2 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+
+    let target = if host_has_avx2 {
+        TargetConfig {
+            target_cpu: Some("native".into()),
+            ..Default::default()
+        }
+    } else {
+        TargetConfig {
+            target_cpu: None,
+            target_features: vec!["+avx2".into(), "+fma".into()],
+            fast_math: false,
+        }
+    };
+
+    let ir = compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            target: target.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("emit IR for f32/i32/u8 loops")
+    .emitted_text
+    .unwrap();
+    assert!(
+        !ir.contains("!llvm.loop") && !ir.contains("llvm.loop.vectorize.enable"),
+        "expected IR to omit hardcoded !llvm.loop vectorization metadata"
+    );
+
+    let bin = temp_path("autovec_ymm_widths", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            target,
+            ..Default::default()
+        },
+    )
+    .expect("compile f32/i32/u8 autovec binary");
+
+    let f32_asm = disassemble_fn(&bin, "ichor_fn_add_f32_loop");
+    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32_loop");
+    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8_loop");
+
+    assert!(
+        f32_asm.contains("%ymm") && f32_asm.contains("vaddps"),
+        "expected 256-bit %ymm vaddps in add_f32_loop, got:\n{}",
+        f32_asm
+    );
+    assert!(
+        i32_asm.contains("%ymm") && i32_asm.contains("vpaddd"),
+        "expected 256-bit %ymm vpaddd in add_i32_loop, got:\n{}",
+        i32_asm
+    );
+    assert!(
+        u8_asm.contains("%ymm") && u8_asm.contains("vpaddb"),
+        "expected 256-bit %ymm vpaddb in add_u8_loop, got:\n{}",
+        u8_asm
+    );
+
+    if host_has_avx2 {
+        let out = Command::new(&bin).output().expect("run autovec_ymm_widths");
+        assert!(out.status.success());
+        // 4 + 30 + 7 = 41
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "41\n");
+    }
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn test_strict_fp_reduction_preserves_scalar_order_while_fast_math_vectorizes() {
+    let src = r#"
+fn dot_f32_strict(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+#[fast_math]
+fn dot_f32_fast(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let a = [1.5 as f32; 1024];
+    let b = [2.0 as f32; 1024];
+    let s = dot_f32_strict(&a, &b);
+    let f = dot_f32_fast(&a, &b);
+    println_i64((s as i64) + (f as i64));
+}
+"#;
+    let host_has_avx2 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+
+    let target = if host_has_avx2 {
+        TargetConfig {
+            target_cpu: Some("native".into()),
+            ..Default::default()
+        }
+    } else {
+        TargetConfig {
+            target_cpu: None,
+            target_features: vec!["+avx2".into(), "+fma".into()],
+            fast_math: false,
+        }
+    };
+
+    let ir = compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            target: target.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("emit IR for strict vs fast_math reduction")
+    .emitted_text
+    .unwrap();
+    assert!(
+        !ir.contains("!llvm.loop") && !ir.contains("llvm.loop.vectorize.enable"),
+        "expected IR to omit hardcoded !llvm.loop vectorization metadata"
+    );
+    assert!(
+        ir.contains("reassoc contract"),
+        "expected #[fast_math] function to emit reassoc contract flags"
+    );
+
+    let bin = temp_path("fp_strict_vs_fast", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            target,
+            ..Default::default()
+        },
+    )
+    .expect("compile strict vs fast_math binary");
+
+    let strict_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_strict");
+    let fast_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_fast");
+
+    // Strict IEEE-754 reduction must preserve scalar evaluation order (no packed %ymm or vaddps/vfmadd*ps)
+    assert!(
+        strict_asm.contains("vaddss") || strict_asm.contains("addss"),
+        "expected scalar IEEE-754 addss/vaddss in dot_f32_strict, got:\n{}",
+        strict_asm
+    );
+    assert!(
+        !strict_asm.contains("%ymm") && !strict_asm.contains("vaddps") && !strict_asm.contains("231ps") && !strict_asm.contains("213ps"),
+        "strict IEEE-754 reduction must not reorder via packed vectorization, got:\n{}",
+        strict_asm
+    );
+
+    // Opt-in #[fast_math] reduction should vectorize using 256-bit %ymm registers
+    assert!(
+        fast_asm.contains("%ymm") && (fast_asm.contains("vfmadd") || fast_asm.contains("vaddps")),
+        "expected 256-bit %ymm vectorization in #[fast_math] dot_f32_fast, got:\n{}",
+        fast_asm
+    );
+
+    if host_has_avx2 {
+        let out = Command::new(&bin).output().expect("run fp_strict_vs_fast");
+        assert!(out.status.success());
+        // 3072 + 3072 = 6144
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "6144\n");
+    }
+    let _ = std::fs::remove_file(&bin);
 }

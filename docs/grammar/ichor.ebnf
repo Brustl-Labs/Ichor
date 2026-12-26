@@ -21,15 +21,20 @@
 //   STMT_END      Explicit `;` or newline after a statement-ending token when
 //                 not inside `(...)` or `[...]`, and not followed by a
 //                 continuation token (`.`, `else`, `where`, `fails`, `needs`,
-//                 `catch`, `{`, `=>`). Consecutive STMT_END tokens coalesce.
+//                 `catch`, `{`, `=>`, `||`, `&&`, `+`, `|`). Consecutive
+//                 STMT_END tokens coalesce.
 //   CLOSURE_OPEN  `{` immediately followed (skipping horizontal whitespace and
 //                 comments) by `|` or `||`, enabling unambiguous unparenthesized
 //                 trailing closures in `if`, `while`, `for`, and `match` headers.
+//   SCOPE_OPEN    Contextual identifier `scope` immediately followed (skipping
+//                 whitespace and comments) by `{` (non-closure), enabling
+//                 structured concurrency `scope { ... }` blocks without reserving
+//                 `scope` as a hard keyword.
 // =============================================================================
 
 // --- Keywords ---
 %token KW_FN KW_ASYNC KW_AWAIT KW_STRUCT KW_ENUM KW_TRAIT KW_IMPL KW_EFFECT
-%token KW_TYPE KW_MOD KW_IMPORT KW_PUB KW_PKG KW_SUPER KW_LET KW_MUT KW_MOVE
+%token KW_TYPE KW_MOD KW_IMPORT KW_USE KW_PUB KW_PKG KW_SUPER KW_LET KW_MUT KW_MOVE
 %token KW_VIEW KW_IF KW_ELSE KW_WHILE KW_FOR KW_IN KW_LOOP KW_MATCH KW_RETURN
 %token KW_BREAK KW_CONTINUE KW_PROVIDE KW_TRY KW_CATCH KW_FAILS KW_NEEDS
 %token KW_WHERE KW_UNSAFE KW_EXTERN KW_STATIC KW_CONST KW_AS KW_TRUE KW_FALSE
@@ -50,7 +55,7 @@
 %token AMP PIPE CARET SHL SHR TILDE
 
 // --- Lexical Disambiguation Terminals ---
-%token STMT_END CLOSURE_OPEN
+%token STMT_END CLOSURE_OPEN SCOPE_OPEN
 
 // =============================================================================
 // 1. Program & Top-Level Items
@@ -134,6 +139,7 @@ mod_decl
 
 import_decl
     ::= KW_IMPORT import_tree STMT_END
+    |   KW_USE import_tree STMT_END
     ;
 
 import_tree
@@ -177,14 +183,17 @@ param_list
     ::= param { COMMA param } [ COMMA ]
     ;
 
-// Ownership modes:
+// Ownership modes & `self` receiver shorthands:
 //   `x: T`       -> shared borrow by default (equivalent to `view T`)
 //   `mut x: T`   -> exclusive mutable borrow (equivalent to `mut view T`)
 //   `move x: T`  -> explicit ownership transfer
+//   `self`, `mut self`, `move self`, `&self`, `&mut self` -> method receivers
 param
-    ::= IDENT COLON type_expr
-    |   KW_MUT IDENT COLON type_expr
-    |   KW_MOVE IDENT COLON type_expr
+    ::= value_ident [ COLON type_expr ]
+    |   KW_MUT value_ident [ COLON type_expr ]
+    |   KW_MOVE value_ident [ COLON type_expr ]
+    |   AMP value_ident
+    |   AMP KW_MUT value_ident
     ;
 
 ret_clause
@@ -266,7 +275,7 @@ field_sep
     ;
 
 field_def
-    ::= [ visibility ] IDENT COLON type_expr
+    ::= [ visibility ] value_ident COLON type_expr
     ;
 
 enum_def
@@ -300,7 +309,12 @@ trait_member_body
     ;
 
 impl_def
-    ::= KW_IMPL [ generic_params ] type_expr [ KW_FOR type_expr ] [ where_clause ] LBRACE { impl_member } RBRACE
+    ::= [ KW_UNSAFE ] KW_IMPL [ generic_params ] impl_target [ where_clause ] LBRACE { impl_member } RBRACE
+    ;
+
+impl_target
+    ::= BANG type_expr KW_FOR type_expr
+    |   type_expr [ KW_FOR type_expr ]
     ;
 
 impl_member
@@ -503,6 +517,10 @@ unsafe_block
     ::= KW_UNSAFE block
     ;
 
+scope_block
+    ::= SCOPE_OPEN block
+    ;
+
 provide_expr
     ::= KW_PROVIDE provide_binding { COMMA provide_binding } block
     ;
@@ -528,7 +546,7 @@ or_pattern
     ;
 
 atomic_pattern
-    ::= KW_MUT IDENT
+    ::= KW_MUT value_ident
     |   INT_LIT
     |   INT_LIT DOT_DOT INT_LIT
     |   INT_LIT DOT_DOT_EQ INT_LIT
@@ -540,13 +558,13 @@ atomic_pattern
     |   MINUS INT_LIT
     |   LPAREN [ pattern_list ] RPAREN
     |   LBRACKET [ pattern_list ] RBRACKET
-    |   IDENT [ pattern_suffix ]
+    |   value_ident [ pattern_suffix ]
     ;
 
 pattern_suffix
     ::= LPAREN [ pattern_list ] RPAREN
     |   LBRACE [ field_pattern_list ] RBRACE
-    |   COLON_COLON IDENT [ pattern_suffix ]
+    |   COLON_COLON value_ident [ pattern_suffix ]
     ;
 
 pattern_list
@@ -558,7 +576,7 @@ field_pattern_list
     ;
 
 field_pattern
-    ::= IDENT [ COLON pattern ]
+    ::= value_ident [ COLON pattern ]
     |   DOT_DOT
     ;
 
@@ -576,6 +594,7 @@ expr_with_block
     |   match_expr
     |   loop_expr
     |   unsafe_block
+    |   scope_block
     |   provide_expr
     |   try_expr
     |   block
@@ -698,7 +717,7 @@ postfix_expr
 
 postfix_op
     ::= LPAREN [ arg_list ] RPAREN
-    |   DOT IDENT
+    |   DOT value_ident
     |   DOT INT_LIT
     |   DOT KW_AWAIT
     |   LBRACKET expr RBRACKET
@@ -726,9 +745,9 @@ closure_param_list
     ;
 
 closure_param
-    ::= IDENT [ COLON type_expr ]
-    |   KW_MUT IDENT [ COLON type_expr ]
-    |   KW_MOVE IDENT [ COLON type_expr ]
+    ::= value_ident [ COLON type_expr ]
+    |   KW_MUT value_ident [ COLON type_expr ]
+    |   KW_MOVE value_ident [ COLON type_expr ]
     ;
 
 primary_expr
@@ -747,7 +766,7 @@ primary_expr
     |   LBRACKET expr COMMA [ arg_list ] RBRACKET
     |   LBRACKET expr RBRACKET
     |   KW_SIMD LT type_expr COMMA INT_LIT GT COLON_COLON IDENT LPAREN [ arg_list ] RPAREN
-    |   IDENT [ primary_ident_suffix ]
+    |   value_ident [ primary_ident_suffix ]
     ;
 
 primary_ident_suffix
@@ -756,7 +775,7 @@ primary_ident_suffix
     ;
 
 path_expr_tail
-    ::= IDENT [ primary_ident_suffix ]
+    ::= value_ident [ primary_ident_suffix ]
     |   LT type_arg_list GT
     ;
 
@@ -765,7 +784,7 @@ field_init_list
     ;
 
 field_init
-    ::= IDENT [ COLON expr ]
+    ::= value_ident [ COLON expr ]
     ;
 
 arg_list
@@ -874,7 +893,7 @@ hdr_primary_expr
     |   LBRACKET expr COMMA [ arg_list ] RBRACKET
     |   LBRACKET expr RBRACKET
     |   KW_SIMD LT type_expr COMMA INT_LIT GT COLON_COLON IDENT LPAREN [ arg_list ] RPAREN
-    |   IDENT [ hdr_path_suffix ]
+    |   value_ident [ hdr_path_suffix ]
     ;
 
 hdr_path_suffix
@@ -882,6 +901,18 @@ hdr_path_suffix
     ;
 
 hdr_path_tail
-    ::= IDENT [ hdr_path_suffix ]
+    ::= value_ident [ hdr_path_suffix ]
     |   LT type_arg_list GT
+    ;
+
+// =============================================================================
+// 13. Contextual Identifiers
+// =============================================================================
+// `view` is reserved in `type_expr` / `cast_type`, but permitted as an
+// identifier in non-type value, field, parameter, and pattern positions
+// (matching `ichor-parser`).
+
+value_ident
+    ::= IDENT
+    |   KW_VIEW
     ;
