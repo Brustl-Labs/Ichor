@@ -36,6 +36,7 @@ jobs:
           cp target/release/ichor artifacts/ichor-head
 
           BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          EFFECTIVE_BASE_SHA="$BASE_SHA"
           if git diff --quiet "$BASE_SHA" HEAD -- crates/ Cargo.toml Cargo.lock; then
             echo "No compiler Rust source changes vs $BASE_SHA; reusing built ichor binary for same-runner base baseline."
             cp artifacts/ichor-head artifacts/ichor-base
@@ -43,14 +44,28 @@ jobs:
             echo "Compiler Rust sources changed vs $BASE_SHA; building base ichor binary in temporary worktree..."
             BASE_WORKTREE="$(mktemp -d)"
             trap 'git worktree remove --force "$BASE_WORKTREE" >/dev/null 2>&1 || true' EXIT
-            git worktree add --detach "$BASE_WORKTREE" "$BASE_SHA"
-            CARGO_TARGET_DIR="$PWD/target" cargo build --release -p ichor-cli --manifest-path "$BASE_WORKTREE/Cargo.toml"
-            cp target/release/ichor artifacts/ichor-base
-            git worktree remove --force "$BASE_WORKTREE"
+            BUILT_BASE=""
+            for CAND_SHA in $(git rev-list --first-parent -n 10 "$BASE_SHA"); do
+              git worktree remove --force "$BASE_WORKTREE" >/dev/null 2>&1 || true
+              rm -rf "$BASE_WORKTREE"
+              git worktree add --detach "$BASE_WORKTREE" "$CAND_SHA"
+              if CARGO_TARGET_DIR="$PWD/target" cargo build --release -p ichor-cli --manifest-path "$BASE_WORKTREE/Cargo.toml"; then
+                BUILT_BASE="$CAND_SHA"
+                cp target/release/ichor artifacts/ichor-base
+                break
+              fi
+              echo "::warning::Base commit $CAND_SHA failed to build ichor-cli; trying earlier first-parent ancestor..."
+            done
+            git worktree remove --force "$BASE_WORKTREE" >/dev/null 2>&1 || true
             trap - EXIT
+            if [ -z "$BUILT_BASE" ]; then
+              echo "::error::Failed to build ichor-cli for base $BASE_SHA or any of its last 10 first-parent ancestors."
+              exit 1
+            fi
+            EFFECTIVE_BASE_SHA="$BUILT_BASE"
           fi
 
-          echo "Measuring base ($BASE_SHA) compile-speed baseline on this runner..."
+          echo "Measuring base ($EFFECTIVE_BASE_SHA) compile-speed baseline on this runner..."
           python3 benchmarks/compile_speed/runner.py \
             --ichor-bin "$PWD/artifacts/ichor-base" \
             --output-json artifacts/baseline-main.json
