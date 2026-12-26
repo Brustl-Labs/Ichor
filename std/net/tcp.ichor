@@ -1,0 +1,129 @@
+// std/net/tcp.ichor
+// Safe POSIX TCP loopback listener & stream abstractions over the eco_tcp_* C ABI bridge.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+
+struct TcpListener {
+    fd: i64,
+    port: i64,
+    err: i64,
+}
+
+struct TcpStream {
+    fd: i64,
+    err: i64,
+}
+
+fn tcp_listen_loopback(port: i64) -> TcpListener {
+    let fd = eco_tcp_listen_loopback(port);
+    if fd < 0 {
+        return TcpListener { fd: -1, port: 0, err: fd };
+    }
+    let bound_port = eco_tcp_local_port(fd);
+    if bound_port < 0 {
+        eco_tcp_close(fd);
+        return TcpListener { fd: -1, port: 0, err: bound_port };
+    }
+    return TcpListener { fd: fd, port: bound_port, err: 0 };
+}
+
+fn tcp_listener_port(l: &TcpListener) -> i64 {
+    return l.port;
+}
+
+fn tcp_listener_is_ok(l: &TcpListener) -> bool {
+    return l.err == 0 && l.fd >= 0;
+}
+
+fn tcp_accept(l: &TcpListener) -> TcpStream {
+    if l.fd < 0 {
+        return TcpStream { fd: -1, err: -9 };
+    }
+    let cfd = eco_tcp_accept(l.fd);
+    if cfd < 0 {
+        return TcpStream { fd: -1, err: cfd };
+    }
+    return TcpStream { fd: cfd, err: 0 };
+}
+
+fn tcp_connect_loopback(port: i64) -> TcpStream {
+    let fd = eco_tcp_connect_loopback(port);
+    if fd < 0 {
+        return TcpStream { fd: -1, err: fd };
+    }
+    return TcpStream { fd: fd, err: 0 };
+}
+
+fn tcp_stream_is_ok(s: &TcpStream) -> bool {
+    return s.err == 0 && s.fd >= 0;
+}
+
+fn tcp_set_timeout_ms(s: &TcpStream, ms: i64) -> i64 {
+    return eco_tcp_set_timeout_ms(s.fd, ms);
+}
+
+fn tcp_write_all(s: &TcpStream, data: &Slice) -> i64 {
+    if s.fd < 0 {
+        return -9;
+    }
+    let mut sent = 0;
+    while sent < data.len {
+        let n = eco_tcp_send(s.fd, data.ptr + (sent as u64), data.len - sent);
+        if n <= 0 {
+            return -1;
+        }
+        sent += n;
+    }
+    return sent;
+}
+
+fn tcp_read_chunk(s: &TcpStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    if s.fd < 0 || max_bytes <= 0 {
+        return -1;
+    }
+    if bytes_mut_try_reserve(&mut *dst, max_bytes) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let n = eco_tcp_recv(s.fd, wptr, max_bytes);
+    if n > 0 {
+        bytes_mut_set_len(&mut *dst, cur_len + n);
+    }
+    return n;
+}
+
+fn tcp_read_exact(s: &TcpStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    if s.fd < 0 || exact_bytes < 0 {
+        return -1;
+    }
+    let mut remaining = exact_bytes;
+    while remaining > 0 {
+        let n = tcp_read_chunk(s, &mut *dst, remaining);
+        if n <= 0 {
+            return -1;
+        }
+        remaining -= n;
+    }
+    return exact_bytes;
+}
+
+fn tcp_stream_close(s: &mut TcpStream) -> i64 {
+    if s.fd < 0 {
+        return 0;
+    }
+    let rc = eco_tcp_close(s.fd);
+    s.fd = -1;
+    return rc;
+}
+
+fn tcp_listener_close(l: &mut TcpListener) -> i64 {
+    if l.fd < 0 {
+        return 0;
+    }
+    let rc = eco_tcp_close(l.fd);
+    l.fd = -1;
+    return rc;
+}

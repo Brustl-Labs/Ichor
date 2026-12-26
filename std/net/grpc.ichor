@@ -1,0 +1,286 @@
+// std/net/grpc.ichor
+// gRPC transport & RPC abstractions over HTTP/2-style binary frames, Length-Prefixed Messages (LPM),
+// protobuf-encoded payloads/metadata, gRPC status codes, and unary + streaming TCP client/server stubs.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+import std::encoding::protobuf;
+import std::net::tcp;
+
+// ============================================================================
+// gRPC Status Codes (per gRPC core status specification)
+// ============================================================================
+
+fn grpc_status_ok() -> i64 { return 0; }
+fn grpc_status_cancelled() -> i64 { return 1; }
+fn grpc_status_unknown() -> i64 { return 2; }
+fn grpc_status_invalid_argument() -> i64 { return 3; }
+fn grpc_status_deadline_exceeded() -> i64 { return 4; }
+fn grpc_status_not_found() -> i64 { return 5; }
+fn grpc_status_permission_denied() -> i64 { return 7; }
+fn grpc_status_unimplemented() -> i64 { return 12; }
+fn grpc_status_internal() -> i64 { return 13; }
+fn grpc_status_unavailable() -> i64 { return 14; }
+fn grpc_status_unauthenticated() -> i64 { return 16; }
+
+// ============================================================================
+// HTTP/2 Binary Frame Constants & Codec (RFC 7540 9-byte header)
+// ============================================================================
+
+fn h2_frame_data() -> i64 { return 0; }
+fn h2_frame_headers() -> i64 { return 1; }
+fn h2_frame_settings() -> i64 { return 4; }
+fn h2_frame_ping() -> i64 { return 6; }
+fn h2_frame_goaway() -> i64 { return 7; }
+fn h2_frame_window_update() -> i64 { return 8; }
+
+fn h2_flag_none() -> i64 { return 0; }
+fn h2_flag_end_stream() -> i64 { return 1; }
+fn h2_flag_ack() -> i64 { return 1; }
+fn h2_flag_end_headers() -> i64 { return 4; }
+
+struct H2Frame {
+    valid: bool,
+    frame_type: i64,
+    flags: i64,
+    stream_id: i64,
+    payload: Slice,
+}
+
+fn h2_invalid_frame() -> H2Frame {
+    return H2Frame {
+        valid: false,
+        frame_type: 0,
+        flags: 0,
+        stream_id: 0,
+        payload: slice_empty(),
+    };
+}
+
+// Encodes a 9-byte HTTP/2 frame header + payload into `dst`.
+fn h2_write_frame(
+    dst: &mut BytesMut,
+    frame_type: i64,
+    flags: i64,
+    stream_id: i64,
+    payload: &Slice,
+) -> i64 {
+    let len = payload.len;
+    // 24-bit big-endian length
+    if bytes_mut_put_u8(&mut *dst, (len >> 16) & 255) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, (len >> 8) & 255) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, len & 255) != 0 { return -1; }
+    // 8-bit type + 8-bit flags
+    if bytes_mut_put_u8(&mut *dst, frame_type & 255) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, flags & 255) != 0 { return -1; }
+    // 31-bit stream ID (reserved high bit cleared)
+    let sid = stream_id & 2147483647;
+    if bytes_mut_put_u32_be(&mut *dst, sid) != 0 { return -1; }
+    if len > 0 {
+        if bytes_mut_put_slice(&mut *dst, payload) != 0 { return -1; }
+    }
+    return 0;
+}
+
+// Reads a single HTTP/2 frame from a TcpStream into `scratch` (clears `scratch` first).
+fn h2_read_frame_tcp(stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
+    bytes_mut_clear(&mut *scratch);
+    if tcp_read_exact(stream, &mut *scratch, 9) != 9 {
+        return h2_invalid_frame();
+    }
+    let hdr_s = bytes_mut_as_slice(&*scratch);
+    let len = (buf_read_u8(hdr_s.ptr, 0) << 16)
+        | (buf_read_u8(hdr_s.ptr, 1) << 8)
+        | buf_read_u8(hdr_s.ptr, 2);
+    let ftype = buf_read_u8(hdr_s.ptr, 3);
+    let flags = buf_read_u8(hdr_s.ptr, 4);
+    let sid = ((buf_read_u8(hdr_s.ptr, 5) & 127) << 24)
+        | (buf_read_u8(hdr_s.ptr, 6) << 16)
+        | (buf_read_u8(hdr_s.ptr, 7) << 8)
+        | buf_read_u8(hdr_s.ptr, 8);
+    if len > 0 {
+        if tcp_read_exact(stream, &mut *scratch, len) != len {
+            return h2_invalid_frame();
+        }
+    }
+    let full = bytes_mut_as_slice(&*scratch);
+    let payload = slice_subslice(&full, 9, 9 + len);
+    return H2Frame {
+        valid: true,
+        frame_type: ftype,
+        flags: flags,
+        stream_id: sid,
+        payload: payload,
+    };
+}
+
+// ============================================================================
+// gRPC Length-Prefixed-Message (LPM) Framing (1B compressed + 4B BE length + body)
+// ============================================================================
+
+struct GrpcMessageView {
+    valid: bool,
+    compressed: bool,
+    payload: Slice,
+}
+
+fn grpc_encode_lpm(dst: &mut BytesMut, compressed: bool, payload: &Slice) -> i64 {
+    let mut flag = 0;
+    if compressed {
+        flag = 1;
+    }
+    if bytes_mut_put_u8(&mut *dst, flag) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut *dst, payload.len) != 0 { return -1; }
+    if payload.len > 0 {
+        if bytes_mut_put_slice(&mut *dst, payload) != 0 { return -1; }
+    }
+    return 0;
+}
+
+fn grpc_decode_lpm(raw: &Slice) -> GrpcMessageView {
+    if raw.len < 5 {
+        return GrpcMessageView { valid: false, compressed: false, payload: slice_empty() };
+    }
+    let comp = buf_read_u8(raw.ptr, 0) != 0;
+    let mlen = (buf_read_u8(raw.ptr, 1) << 24)
+        | (buf_read_u8(raw.ptr, 2) << 16)
+        | (buf_read_u8(raw.ptr, 3) << 8)
+        | buf_read_u8(raw.ptr, 4);
+    if mlen < 0 || (5 + mlen) > raw.len {
+        return GrpcMessageView { valid: false, compressed: false, payload: slice_empty() };
+    }
+    return GrpcMessageView {
+        valid: true,
+        compressed: comp,
+        payload: slice_subslice(raw, 5, 5 + mlen),
+    };
+}
+
+// ============================================================================
+// gRPC Headers / Trailers / Metadata Encoding (Protobuf-wire header block)
+//   field 1 (bytes):  :path (e.g. "/pkg.Service/Method")
+//   field 2 (varint): grpc-status
+//   field 3 (bytes):  grpc-message
+//   field 4 (bytes):  metadata entry
+// ============================================================================
+
+struct GrpcHeadersView {
+    path: Slice,
+    status: i64,
+    message: Slice,
+    metadata: Slice,
+}
+
+fn grpc_encode_request_headers(dst: &mut BytesMut, method_path: &Slice, metadata: &Slice) -> i64 {
+    if pb_put_bytes_field(&mut *dst, 1, method_path) != 0 { return -1; }
+    if metadata.len > 0 {
+        if pb_put_bytes_field(&mut *dst, 4, metadata) != 0 { return -1; }
+    }
+    return 0;
+}
+
+fn grpc_encode_trailers(dst: &mut BytesMut, status: i64, message: &Slice) -> i64 {
+    if pb_put_i64_field(&mut *dst, 2, status) != 0 { return -1; }
+    if message.len > 0 {
+        if pb_put_bytes_field(&mut *dst, 3, message) != 0 { return -1; }
+    }
+    return 0;
+}
+
+fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
+    let mut path = slice_empty();
+    let mut status = grpc_status_ok();
+    let mut message = slice_empty();
+    let mut metadata = slice_empty();
+    let mut cur = cursor_new(slice_from_raw(payload.ptr, payload.len));
+    while cursor_has_remaining(&cur) {
+        let f = pb_next_field(&mut cur);
+        if !f.found {
+            break;
+        }
+        if f.field_number == 1 && f.wire_type == pb_wire_len() {
+            path = f.bytes_val;
+        } else if f.field_number == 2 && f.wire_type == pb_wire_varint() {
+            status = f.int_val;
+        } else if f.field_number == 3 && f.wire_type == pb_wire_len() {
+            message = f.bytes_val;
+        } else if f.field_number == 4 && f.wire_type == pb_wire_len() {
+            metadata = f.bytes_val;
+        }
+    }
+    return GrpcHeadersView {
+        path: path,
+        status: status,
+        message: message,
+        metadata: metadata,
+    };
+}
+
+// ============================================================================
+// High-Level Unary & Streaming gRPC Transport Helpers
+// ============================================================================
+
+fn grpc_client_send_unary(
+    stream: &TcpStream,
+    stream_id: i64,
+    method_path: &Slice,
+    metadata: &Slice,
+    req_pb: &Slice,
+) -> i64 {
+    let mut hdr_buf = bytes_mut_with_capacity(128);
+    grpc_encode_request_headers(&mut hdr_buf.buf, method_path, metadata);
+    let hdr_s = bytes_mut_as_slice(&hdr_buf.buf);
+
+    let mut lpm_buf = bytes_mut_with_capacity(16 + req_pb.len);
+    grpc_encode_lpm(&mut lpm_buf.buf, false, req_pb);
+    let lpm_s = bytes_mut_as_slice(&lpm_buf.buf);
+
+    let mut wire = bytes_mut_with_capacity(64 + hdr_s.len + lpm_s.len);
+    h2_write_frame(&mut wire.buf, h2_frame_headers(), h2_flag_end_headers(), stream_id, &hdr_s);
+    h2_write_frame(&mut wire.buf, h2_frame_data(), h2_flag_end_stream(), stream_id, &lpm_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &wire_s);
+
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(lpm_buf.buf);
+    bytes_mut_free(hdr_buf.buf);
+    return sent;
+}
+
+fn grpc_server_send_message(stream: &TcpStream, stream_id: i64, resp_pb: &Slice) -> i64 {
+    let mut lpm_buf = bytes_mut_with_capacity(16 + resp_pb.len);
+    grpc_encode_lpm(&mut lpm_buf.buf, false, resp_pb);
+    let lpm_s = bytes_mut_as_slice(&lpm_buf.buf);
+
+    let mut wire = bytes_mut_with_capacity(32 + lpm_s.len);
+    h2_write_frame(&mut wire.buf, h2_frame_data(), h2_flag_none(), stream_id, &lpm_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &wire_s);
+
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(lpm_buf.buf);
+    return sent;
+}
+
+fn grpc_server_send_trailers(
+    stream: &TcpStream,
+    stream_id: i64,
+    status: i64,
+    message: &Slice,
+) -> i64 {
+    let mut tr_buf = bytes_mut_with_capacity(64);
+    grpc_encode_trailers(&mut tr_buf.buf, status, message);
+    let tr_s = bytes_mut_as_slice(&tr_buf.buf);
+
+    let mut wire = bytes_mut_with_capacity(32 + tr_s.len);
+    let flags = h2_flag_end_stream() | h2_flag_end_headers();
+    h2_write_frame(&mut wire.buf, h2_frame_headers(), flags, stream_id, &tr_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &wire_s);
+
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(tr_buf.buf);
+    return sent;
+}

@@ -1,0 +1,92 @@
+name: Runtime Benchmarks Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      threshold_pct:
+        description: "Max allowed geomean ratio regression (%)"
+        required: false
+        default: "10"
+      noise_margin_pct:
+        description: "Extra noise margin (%) for shared CI runners"
+        required: false
+        default: "5"
+      warmup:
+        description: "Warmup iterations per target"
+        required: false
+        default: "2"
+      samples:
+        description: "Timed samples per target"
+        required: false
+        default: "7"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  runtime-benchmark:
+    name: runtime-benchmark-gate
+    # Supports optional pinned hardware runner label via repository variable BENCHMARK_RUNNER_LABEL
+    runs-on: ${{ vars.BENCHMARK_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ichor compiler and benchmark runner (release)
+        run: cargo build --release -p ichor-cli -p ichor-bench-runner
+
+      - name: Run benchmark runner unit and integration tests
+        run: cargo test -p ichor-bench-runner
+
+      - name: Run paired runtime benchmarks and check regression gate
+        env:
+          THRESHOLD_PCT: ${{ inputs.threshold_pct || vars.BENCHMARK_THRESHOLD_PCT || '10' }}
+          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '5' }}
+          WARMUP: ${{ inputs.warmup || '2' }}
+          SAMPLES: ${{ inputs.samples || '7' }}
+        run: |
+          mkdir -p artifacts
+          set +e
+          ./target/release/ichor-bench-runner run \
+            --workloads-dir benchmarks/workloads \
+            --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+            --ichor-bin ./target/release/ichor \
+            --ichor-backend llvm \
+            --warmup "$WARMUP" \
+            --samples "$SAMPLES" \
+            --output-json artifacts/runtime-benchmark-report.json \
+            --markdown-summary artifacts/runtime-benchmark-summary.md \
+            --baseline benchmarks/baseline.json \
+            --threshold-pct "$THRESHOLD_PCT" \
+            --noise-margin-pct "$NOISE_MARGIN_PCT" \
+            --fail-on-regression
+          STATUS=$?
+          set -e
+          if [ -f artifacts/runtime-benchmark-summary.md ]; then
+            cat artifacts/runtime-benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$STATUS"
+
+      - name: Upload runtime benchmark JSON and summary artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-benchmark-results-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/runtime-benchmark-report.json
+            artifacts/runtime-benchmark-summary.md
+          retention-days: 90

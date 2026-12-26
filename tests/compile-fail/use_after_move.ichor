@@ -1,0 +1,7 @@
+// Memory-safety regression: use-after-move of heap-allocated Box<i64>.
+fn main() {
+    let buf = box_new(42);
+    let moved = buf;
+    println_i64(*buf); //~ ERROR: use of moved value `buf`
+    println_i64(*moved);
+}

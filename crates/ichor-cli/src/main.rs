@@ -9,12 +9,329 @@ use ichor_driver::{
     pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
     render_diagnostics_formatted, render_guide_json, render_guide_list_json,
     render_guide_list_text, render_guide_text, render_map_json, render_map_text, render_show_json,
-    render_show_text, scaffold_new_project, show_symbol, test_workspace, toolchain_install,
-    toolchain_pin, toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend,
-    CheckOptions, ColorMode, CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat,
-    PgoMode, PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode,
-    DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    render_show_text, render_test_report_json, render_test_report_pretty, run_tests,
+    scaffold_new_project, show_symbol, toolchain_install, toolchain_pin, toolchain_show,
+    toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions, ColorMode,
+    CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode, PublishOptions,
+    RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError, TestRunOptions,
+    TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
+
+fn run_test_command(args: &[String]) -> ExitCode {
+    let mut target_arg: Option<PathBuf> = None;
+    let mut manifest_path_opt: Option<PathBuf> = None;
+    let mut workspace_mode = false;
+    let mut test_opts = TestRunOptions::default();
+    let mut explicit_backend = false;
+    let mut explicit_opt = false;
+    let mut render_options = RenderOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            println!("Usage: ichor test [path.ichor | dir | --manifest-path <ichor.toml> | --workspace] [OPTIONS]");
+            println!();
+            println!("Options:");
+            println!("  --filter <pattern>       Run only tests whose name contains <pattern>");
+            println!("  --ignored                Run only #[ignore] tests"); // SAFETY-REVIEW: CLI help text for Ichor test runner, not a skipped Rust test
+            println!("  --include-ignored        Run both normal and #[ignore] tests"); // SAFETY-REVIEW: CLI help text for Ichor test runner, not a skipped Rust test
+            println!("  --nocapture              Print test stdout/stderr even when tests pass");
+            println!("  --jobs <n>, -j <n>       Maximum number of parallel test workers");
+            println!("  --format pretty|json     Output format (default: pretty)");
+            println!("  --list                   List discovered tests without executing");
+            println!("  --workspace              Test all workspace members");
+            println!("  --manifest-path <path>   Path to ichor.toml");
+            println!("  --backend=<name>         Compiler backend (auto|native|cranelift|llvm|c)");
+            println!("  --opt=<0..3>             Optimization level");
+            println!("  --release / --dev        Release or dev compilation profile");
+            return ExitCode::SUCCESS;
+        } else if arg == "--filter" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--filter` requires a pattern argument");
+                return ExitCode::from(2);
+            }
+            test_opts.filter = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--filter=") {
+            test_opts.filter = Some(val.to_string());
+        } else if arg == "--ignored" {
+            test_opts.ignored_only = true;
+        } else if arg == "--include-ignored" {
+            test_opts.include_ignored = true;
+        } else if arg == "--nocapture" {
+            test_opts.nocapture = true;
+        } else if arg == "--list" {
+            test_opts.list_only = true;
+        } else if arg == "--jobs" || arg == "-j" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `{}` requires a positive integer argument", arg);
+                return ExitCode::from(2);
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 => test_opts.jobs = n,
+                _ => {
+                    eprintln!(
+                        "error: invalid `{}` value `{}` (expected positive integer)",
+                        arg,
+                        args[i + 1]
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--jobs=") {
+            match val.parse::<usize>() {
+                Ok(n) if n > 0 => test_opts.jobs = n,
+                _ => {
+                    eprintln!(
+                        "error: invalid `--jobs` value `{}` (expected positive integer)",
+                        val
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--format` requires a format argument (`pretty` or `json`)");
+                return ExitCode::from(2);
+            }
+            match TestOutputFormat::parse(&args[i + 1]) {
+                Ok(fmt) => test_opts.format = fmt,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            match TestOutputFormat::parse(val) {
+                Ok(fmt) => test_opts.format = fmt,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg == "--workspace" {
+            workspace_mode = true;
+        } else if arg == "--locked" {
+            test_opts.resolve_options.locked = true;
+        } else if arg == "--offline" {
+            test_opts.resolve_options.offline = true;
+        } else if arg == "--manifest-path" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--manifest-path` requires a path argument");
+                return ExitCode::from(2);
+            }
+            manifest_path_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            manifest_path_opt = Some(PathBuf::from(val));
+        } else if arg == "--release" {
+            if !explicit_backend {
+                test_opts.compile_options.backend = Backend::Llvm;
+            }
+            if !explicit_opt {
+                test_opts.compile_options.opt_level = 3;
+            }
+        } else if arg == "--dev" {
+            if !explicit_backend {
+                test_opts.compile_options.backend = Backend::Cranelift;
+            }
+            if !explicit_opt {
+                test_opts.compile_options.opt_level = 0;
+            }
+        } else if let Some(val) = arg.strip_prefix("--backend=") {
+            explicit_backend = true;
+            test_opts.compile_options.backend = match val {
+                "auto" => Backend::Auto,
+                "native" => Backend::Native,
+                "cranelift" => Backend::Cranelift,
+                "llvm" => Backend::Llvm,
+                "c" => Backend::C,
+                _ => {
+                    eprintln!(
+                        "error: invalid backend `{}` (expected auto|native|cranelift|llvm|c)",
+                        val
+                    );
+                    return ExitCode::from(2);
+                }
+            };
+        } else if let Some(val) = arg.strip_prefix("--opt=") {
+            explicit_opt = true;
+            match val.parse::<u8>() {
+                Ok(lvl) if lvl <= 3 => test_opts.compile_options.opt_level = lvl,
+                _ => {
+                    eprintln!("error: invalid opt level `{}` (expected 0..=3)", val);
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg == "--linker" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--linker` requires a linker name or path argument");
+                return ExitCode::from(2);
+            }
+            test_opts.compile_options.linker = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--linker=") {
+            test_opts.compile_options.linker = Some(val.to_string());
+        } else if arg == "--color" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--color` requires a mode argument (auto|always|never)");
+                return ExitCode::from(2);
+            }
+            match ColorMode::parse(&args[i + 1]) {
+                Ok(c) => render_options.color = c,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--color=") {
+            match ColorMode::parse(val) {
+                Ok(c) => render_options.color = c,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::from(2);
+                }
+            }
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option `{}` for `ichor test`", arg);
+            return ExitCode::from(2);
+        } else if target_arg.is_none() {
+            let candidate = PathBuf::from(arg);
+            // If it's not an existing path and doesn't look like a file path, treat it as a filter pattern
+            // when a manifest or `.ichor` files exist in the current directory.
+            if !candidate.exists()
+                && test_opts.filter.is_none()
+                && !arg.ends_with(".ichor")
+                && !arg.ends_with(MANIFEST_FILENAME)
+                && !arg.contains('/')
+                && !arg.contains('\\')
+                && Path::new(MANIFEST_FILENAME).is_file()
+            {
+                test_opts.filter = Some(arg.to_string());
+            } else {
+                target_arg = Some(candidate);
+            }
+        } else if test_opts.filter.is_none() {
+            test_opts.filter = Some(arg.to_string());
+        } else {
+            eprintln!("error: unexpected positional argument `{}`", arg);
+            return ExitCode::from(2);
+        }
+        i += 1;
+    }
+
+    let target = if let Some(mp) = manifest_path_opt {
+        let resolved = resolve_manifest_arg(Some(mp));
+        if !resolved.is_file() {
+            eprintln!(
+                "error: manifest `{}` not found",
+                resolved.display()
+            );
+            return ExitCode::from(2);
+        }
+        TestTarget::Manifest(resolved)
+    } else if workspace_mode {
+        let resolved = resolve_manifest_arg(target_arg);
+        if !resolved.is_file() {
+            eprintln!(
+                "error: workspace manifest `{}` not found",
+                resolved.display()
+            );
+            return ExitCode::from(2);
+        }
+        TestTarget::Manifest(resolved)
+    } else if let Some(p) = target_arg {
+        if p.is_file() {
+            if p.file_name().and_then(|n| n.to_str()) == Some(MANIFEST_FILENAME) {
+                TestTarget::Manifest(p)
+            } else {
+                TestTarget::File(p)
+            }
+        } else if p.is_dir() {
+            let mp = p.join(MANIFEST_FILENAME);
+            if mp.is_file() {
+                TestTarget::Manifest(mp)
+            } else {
+                TestTarget::Directory(p)
+            }
+        } else {
+            eprintln!(
+                "error: test target `{}` does not exist",
+                p.display()
+            );
+            return ExitCode::from(2);
+        }
+    } else {
+        let cwd_manifest = PathBuf::from(MANIFEST_FILENAME);
+        if cwd_manifest.is_file() {
+            TestTarget::Manifest(cwd_manifest)
+        } else if let Some(mp) = discover_manifest(Path::new(".")) {
+            TestTarget::Manifest(mp)
+        } else {
+            TestTarget::Directory(PathBuf::from("."))
+        }
+    };
+
+    match run_tests(&target, &test_opts) {
+        Ok(report) => {
+            if test_opts.list_only {
+                match test_opts.format {
+                    TestOutputFormat::Json => {
+                        print!("{}", render_test_report_json(&report));
+                    }
+                    TestOutputFormat::Pretty => {
+                        for t in &report.tests {
+                            println!("{}: test", t.name);
+                        }
+                        println!("{} test(s)", report.tests.len());
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            match test_opts.format {
+                TestOutputFormat::Json => {
+                    print!("{}", render_test_report_json(&report));
+                }
+                TestOutputFormat::Pretty => {
+                    print!("{}", render_test_report_pretty(&report, test_opts.nocapture));
+                }
+            }
+            if report.summary.failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(TestRunError::Harness(msg)) => {
+            eprintln!("error: {}", msg);
+            ExitCode::from(2)
+        }
+        Err(TestRunError::Compile { file, diagnostics }) => {
+            let src = std::fs::read_to_string(&file).unwrap_or_default();
+            let sorted = collect_and_sort(diagnostics, DEFAULT_MAX_ERRORS_PER_FILE);
+            eprint!(
+                "{}",
+                render_diagnostics_formatted(
+                    &file.display().to_string(),
+                    &src,
+                    &sorted,
+                    &render_options
+                )
+            );
+            ExitCode::from(1)
+        }
+    }
+}
 
 fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), String> {
     if let Some(cpu) = flag.strip_prefix("target-cpu=") {
@@ -91,10 +408,10 @@ fn print_usage() {
          \t--max-errors=<N>                          Maximum reported errors per file (default: 50)\n\
          \t--color=auto|always|never                 ANSI terminal color mode (default: auto)\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
-         \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
+         \t--dev                                     Dev mode (auto backend: Native ELF64 or Cranelift, -O0; default)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
          \t--linker=<name|path>                      Override linker (mold|lld|ld.gold|ld.bfd|/path; env: ICHOR_LINKER)\n\
-         \t--opt=0|1|2|3                             Optimization level (default: 2)\n\
+         \t--opt=0|1|2|3                             Optimization level (default: 0)\n\
          \t-C target-cpu=<cpu>                       Static target CPU (e.g. native, x86-64)\n\
          \t-C target-feature=<features>              Static ISA features (+sse4_2,+avx,+avx2,+fma,+bmi1,+bmi2)\n\
          \t-C fast-math                              Opt-in to fast-math reordering and FMA contraction\n\
@@ -1158,6 +1475,9 @@ fn main() -> ExitCode {
     if subcmd == "toolchain" {
         return run_toolchain_command(&args[1..]);
     }
+    if subcmd == "test" {
+        return run_test_command(&args[1..]);
+    }
     if subcmd == "audit" {
         let mut target: Option<PathBuf> = None;
         let mut write_lock = false;
@@ -1338,7 +1658,7 @@ fn main() -> ExitCode {
             }
         } else if arg == "--dev" {
             if !explicit_backend {
-                options.backend = Backend::Cranelift;
+                options.backend = Backend::Auto;
             }
             if !explicit_opt {
                 options.opt_level = 0;
@@ -1476,22 +1796,6 @@ fn main() -> ExitCode {
                         "Built {} package(s): [{}] (lockfile: {})",
                         report.members_processed.len(),
                         report.members_processed.join(", "),
-                        report.lockfile_path.display()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(diags) => {
-                    print_manifest_diags(&mp, &diags);
-                    ExitCode::FAILURE
-                }
-            },
-            "test" => match test_workspace(&mp, &options, &resolve_opts) {
-                Ok(report) => {
-                    println!(
-                        "Tested {} package(s): [{}], {} test binary(ies) passed (lockfile: {})",
-                        report.members_processed.len(),
-                        report.members_processed.join(", "),
-                        report.outputs.len(),
                         report.lockfile_path.display()
                     );
                     ExitCode::SUCCESS

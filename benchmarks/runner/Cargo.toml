@@ -1,0 +1,12 @@
+[package]
+name = "ichor-bench-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-contained Rust runtime benchmark runner with JSON reports and CI regression gating for Ichor vs Rust and Blood"
+
+[[bin]]
+name = "ichor-bench-runner"
+path = "src/main.rs"
+
+[dependencies]

@@ -1,0 +1,46 @@
+namespace bench
+
+fn init_arrays(a: Vec<f64>, b: Vec<f64>) {
+    let i: i64 = 0
+    while i < 4096 {
+        a[i.to_u64()] = ((i & 7) + 1).to_f64() * 0.25
+        b[i.to_u64()] = ((i & 3) + 1).to_f64() * 0.5
+        i += 1
+    }
+}
+
+fn fma_accum(a: Vec<f64>, b: Vec<f64>, out: Vec<f64>, scale: f64) {
+    let i: i64 = 0
+    while i < 4096 {
+        let idx = i.to_u64()
+        out[idx] = out[idx] + a[idx] * b[idx] * scale
+        i += 1
+    }
+}
+
+fn dot_reduce(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let acc: f64 = 0.0
+    let i: i64 = 0
+    while i < 4096 {
+        let idx = i.to_u64()
+        acc = acc + a[idx] * b[idx]
+        i += 1
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a: Vec<f64> = Vec.filled(4096, 0.0)
+    let b: Vec<f64> = Vec.filled(4096, 0.0)
+    let c: Vec<f64> = Vec.filled(4096, 0.0)
+    init_arrays(a, b)
+
+    let step: i64 = 0
+    while step < 20000 {
+        fma_accum(a, b, c, 0.125)
+        step += 1
+    }
+
+    let total: i64 = dot_reduce(a, c).to_i64()
+    std.sys.Stdio.write_out("${total}\n")?
+}

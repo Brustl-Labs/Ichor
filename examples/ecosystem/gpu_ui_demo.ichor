@@ -1,0 +1,200 @@
+// examples/ecosystem/gpu_ui_demo.ichor
+// Demonstrates Ichor's built-in GPU UI ecosystem (std/ui/gpu + std/ui/widgets).
+// Renders a 640x400 dark-mode ecosystem dashboard to the headless RGBA8 GPU surface
+// and exports /tmp/ichor_gpu_ui_demo.ppm for visual inspection.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::ui::gpu;
+import std::ui::widgets;
+
+fn make_text_ichor_ui(b: &mut BytesMut) {
+    // "ICHOR GPU UI"
+    buf_put_ascii4(&mut *b, 73, 67, 72, 79); // ICHO
+    buf_put_ascii4(&mut *b, 82, 32, 71, 80); // R GP
+    buf_put_ascii4(&mut *b, 85, 32, 85, 73); // U UI
+}
+
+fn make_text_online(b: &mut BytesMut) {
+    // "ONLINE"
+    buf_put_ascii4(&mut *b, 79, 78, 76, 73); // ONLI
+    buf_put_ascii2(&mut *b, 78, 69);         // NE
+}
+
+fn make_text_sqlite(b: &mut BytesMut) {
+    // "SQLITE DB"
+    buf_put_ascii4(&mut *b, 83, 81, 76, 73); // SQLI
+    buf_put_ascii4(&mut *b, 84, 69, 32, 68); // TE D
+    bytes_mut_put_u8(&mut *b, 66);           // B
+}
+
+fn make_text_http(b: &mut BytesMut) {
+    // "HTTP/1.1"
+    buf_put_ascii4(&mut *b, 72, 84, 84, 80); // HTTP
+    buf_put_ascii4(&mut *b, 47, 49, 46, 49); // /1.1
+}
+
+fn make_text_grpc(b: &mut BytesMut) {
+    // "GRPC H2"
+    buf_put_ascii4(&mut *b, 71, 82, 80, 67); // GRPC
+    buf_put_ascii3(&mut *b, 32, 72, 50);     //  H2
+}
+
+fn make_text_status_ok(b: &mut BytesMut) {
+    // "READY 100%"
+    buf_put_ascii4(&mut *b, 82, 69, 65, 68); // READ
+    buf_put_ascii4(&mut *b, 89, 32, 49, 48); // Y 10
+    buf_put_ascii2(&mut *b, 48, 37);         // 0%
+}
+
+fn make_text_throughput(b: &mut BytesMut) {
+    // "THROUGHPUT"
+    buf_put_ascii4(&mut *b, 84, 72, 82, 79); // THRO
+    buf_put_ascii4(&mut *b, 85, 71, 72, 80); // UGHP
+    buf_put_ascii2(&mut *b, 85, 84);         // UT
+}
+
+fn make_text_deploy(b: &mut BytesMut) {
+    // "DEPLOY"
+    buf_put_ascii4(&mut *b, 68, 69, 80, 76); // DEPL
+    buf_put_ascii2(&mut *b, 79, 89);         // OY
+}
+
+fn make_ppm_path(b: &mut BytesMut) {
+    // "/tmp/ichor_gpu_ui_demo.ppm"
+    buf_put_ascii4(&mut *b, 47, 116, 109, 112);  // /tmp
+    buf_put_ascii4(&mut *b, 47, 105, 99, 104);   // /ich
+    buf_put_ascii4(&mut *b, 111, 114, 95, 103);  // or_g
+    buf_put_ascii4(&mut *b, 112, 117, 95, 117);  // pu_u
+    buf_put_ascii4(&mut *b, 105, 95, 100, 101);  // i_de
+    buf_put_ascii4(&mut *b, 109, 111, 46, 112);  // mo.p
+    buf_put_ascii2(&mut *b, 112, 109);           // pm
+}
+
+fn main() {
+    let mut dev = gpu_device_create();
+    let cfg = gpu_window_config_headless(640, 400);
+    let mut surf = gpu_surface_create(&mut dev, &cfg);
+    if !gpu_surface_is_valid(&surf) {
+        println_i64(1);
+        return;
+    }
+
+    let theme = ui_theme_dark();
+    let mut cmd = gpu_cmd_buffer_new(4096);
+
+    // Clear canvas
+    gpu_cmd_clear(&mut cmd, &theme.bg);
+
+    // Outer VStack
+    let mut root = ui_vstack_new(gpu_rect(0, 0, 640, 400), 20, 16);
+    let header_r = ui_vstack_next(&mut root, 56);
+    let cards_row_r = ui_vstack_next(&mut root, 130);
+    let metrics_r = ui_vstack_next(&mut root, 96);
+    let footer_r = ui_vstack_next(&mut root, 44);
+
+    // 1. Header bar
+    ui_draw_panel(&mut cmd, &header_r, &theme.surface, &theme.border, 8);
+    let mut t_title = bytes_mut_with_capacity(24);
+    make_text_ichor_ui(&mut t_title.buf);
+    let s_title = bytes_mut_as_slice(&t_title.buf);
+    ui_draw_label(&mut cmd, header_r.x + 18, header_r.y + 18, &s_title, 3, &theme.text_primary);
+
+    let mut t_online = bytes_mut_with_capacity(16);
+    make_text_online(&mut t_online.buf);
+    let s_online = bytes_mut_as_slice(&t_online.buf);
+    let badge_r = gpu_rect(header_r.x + header_r.w - 86, header_r.y + 15, 70, 26);
+    ui_draw_badge(&mut cmd, &badge_r, &s_online, &theme.success, &theme.bg);
+
+    // 2. Three ecosystem cards in an HStack
+    let mut cards = ui_hstack_new(cards_row_r, 0, 16);
+    let c1 = ui_hstack_next(&mut cards, 189);
+    let c2 = ui_hstack_next(&mut cards, 189);
+    let c3 = ui_hstack_next(&mut cards, 190);
+
+    let mut t_sq = bytes_mut_with_capacity(16);
+    make_text_sqlite(&mut t_sq.buf);
+    let s_sq = bytes_mut_as_slice(&t_sq.buf);
+
+    let mut t_ht = bytes_mut_with_capacity(16);
+    make_text_http(&mut t_ht.buf);
+    let s_ht = bytes_mut_as_slice(&t_ht.buf);
+
+    let mut t_gr = bytes_mut_with_capacity(16);
+    make_text_grpc(&mut t_gr.buf);
+    let s_gr = bytes_mut_as_slice(&t_gr.buf);
+
+    let mut t_ok = bytes_mut_with_capacity(16);
+    make_text_status_ok(&mut t_ok.buf);
+    let s_ok = bytes_mut_as_slice(&t_ok.buf);
+
+    ui_draw_panel(&mut cmd, &c1, &theme.card, &theme.border, 8);
+    ui_draw_label(&mut cmd, c1.x + 14, c1.y + 16, &s_sq, 2, &theme.accent);
+    ui_draw_label(&mut cmd, c1.x + 14, c1.y + 52, &s_ok, 1, &theme.text_muted);
+    let p1 = gpu_rect(c1.x + 14, c1.y + 84, c1.w - 28, 14);
+    ui_draw_progress_bar(&mut cmd, &p1, 92, 100, &theme.surface, &theme.success);
+
+    ui_draw_panel(&mut cmd, &c2, &theme.card, &theme.border, 8);
+    ui_draw_label(&mut cmd, c2.x + 14, c2.y + 16, &s_ht, 2, &theme.primary_hover);
+    ui_draw_label(&mut cmd, c2.x + 14, c2.y + 52, &s_ok, 1, &theme.text_muted);
+    let p2 = gpu_rect(c2.x + 14, c2.y + 84, c2.w - 28, 14);
+    ui_draw_progress_bar(&mut cmd, &p2, 78, 100, &theme.surface, &theme.primary);
+
+    ui_draw_panel(&mut cmd, &c3, &theme.card, &theme.border, 8);
+    ui_draw_label(&mut cmd, c3.x + 14, c3.y + 16, &s_gr, 2, &theme.warning);
+    ui_draw_label(&mut cmd, c3.x + 14, c3.y + 52, &s_ok, 1, &theme.text_muted);
+    let p3 = gpu_rect(c3.x + 14, c3.y + 84, c3.w - 28, 14);
+    ui_draw_progress_bar(&mut cmd, &p3, 86, 100, &theme.surface, &theme.warning);
+
+    // 3. Throughput chart panel
+    ui_draw_panel(&mut cmd, &metrics_r, &theme.surface, &theme.border, 8);
+    let mut t_tp = bytes_mut_with_capacity(16);
+    make_text_throughput(&mut t_tp.buf);
+    let s_tp = bytes_mut_as_slice(&t_tp.buf);
+    ui_draw_label(&mut cmd, metrics_r.x + 16, metrics_r.y + 14, &s_tp, 2, &theme.text_primary);
+    let gx = metrics_r.x + 16;
+    let gy = metrics_r.y + 76;
+    gpu_cmd_line(&mut cmd, gx, gy, gx + 120, gy - 18, 3, &theme.accent);
+    gpu_cmd_line(&mut cmd, gx + 120, gy - 18, gx + 250, gy - 10, 3, &theme.accent);
+    gpu_cmd_line(&mut cmd, gx + 250, gy - 10, gx + 390, gy - 34, 3, &theme.success);
+    gpu_cmd_line(&mut cmd, gx + 390, gy - 34, gx + 550, gy - 40, 3, &theme.success);
+
+    // 4. Footer button (hovered state)
+    let btn_r = gpu_rect(footer_r.x + footer_r.w - 160, footer_r.y, 160, 40);
+    let hover_x = btn_r.x + 20;
+    let hover_y = btn_r.y + 20;
+    let mut btn = ui_button_new(btn_r);
+    let ev_hover = ui_event_mouse_moved(hover_x, hover_y);
+    ui_button_handle_event(&mut btn, &ev_hover);
+    let mut t_dep = bytes_mut_with_capacity(16);
+    make_text_deploy(&mut t_dep.buf);
+    let s_dep = bytes_mut_as_slice(&t_dep.buf);
+    ui_button_render(&mut cmd, &btn, &s_dep, &theme);
+
+    // Submit & present frame
+    gpu_queue_submit(&surf, &cmd);
+    gpu_surface_present(&mut surf);
+
+    // Export PPM screenshot
+    let mut path_buf = bytes_mut_with_capacity(64);
+    make_ppm_path(&mut path_buf.buf);
+    let path_s = bytes_mut_as_slice(&path_buf.buf);
+    let rc = gpu_surface_export_ppm(&surf, &path_s);
+
+    // Clean up
+    bytes_mut_free(path_buf.buf);
+    bytes_mut_free(t_dep.buf);
+    bytes_mut_free(t_tp.buf);
+    bytes_mut_free(t_ok.buf);
+    bytes_mut_free(t_gr.buf);
+    bytes_mut_free(t_ht.buf);
+    bytes_mut_free(t_sq.buf);
+    bytes_mut_free(t_online.buf);
+    bytes_mut_free(t_title.buf);
+    gpu_cmd_buffer_free(cmd);
+    gpu_surface_destroy(&mut dev, &mut surf);
+
+    println_i64(rc);
+}

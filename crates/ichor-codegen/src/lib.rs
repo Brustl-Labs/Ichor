@@ -1,5 +1,6 @@
 pub mod c_backend;
 pub mod cranelift_backend;
+pub mod ecosystem_runtime_c;
 pub mod linker;
 pub mod llvm_backend;
 pub mod sync_runtime_c;
@@ -118,7 +119,7 @@ impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
@@ -367,6 +368,7 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
                         || callee.starts_with("sys_")
                         || callee.starts_with("sync_")
                         || callee.starts_with("task_rt_")
+                        || callee.starts_with("eco_")
                         || callee.starts_with("__ichor_fn_addr_")
                     {
                         return true;
@@ -376,4 +378,16 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codegen_options_default_uses_opt0_and_auto_backend() {
+        let opts = CodegenOptions::default();
+        assert_eq!(opts.backend, Backend::Auto);
+        assert_eq!(opts.opt_level, 0);
+    }
 }

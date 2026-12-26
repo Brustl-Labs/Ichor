@@ -1,0 +1,224 @@
+// std/encoding/protobuf.ichor
+// Protobuf-compatible binary wire-format encoder & zero-copy decoder
+// (varint/LEB128, zigzag sint64, fixed32/fixed64, length-delimited bytes/messages).
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+
+// Wire type constants per Protocol Buffers encoding specification
+fn pb_wire_varint() -> i64 { return 0; }
+fn pb_wire_fixed64() -> i64 { return 1; }
+fn pb_wire_len() -> i64 { return 2; }
+fn pb_wire_fixed32() -> i64 { return 5; }
+
+fn pb_zigzag_encode(n: i64) -> i64 {
+    let u = ((n << 1) ^ (n >> 63));
+    return u;
+}
+
+fn pb_zigzag_decode(u: i64) -> i64 {
+    let half = ((u as u64) >> (1 as u64)) as i64;
+    return half ^ (0 - (u & 1));
+}
+
+fn pb_encode_varint(b: &mut BytesMut, val: i64) -> i64 {
+    let mut v = val as u64;
+    let mut guard = 0;
+    while guard < 10 {
+        let low = (v & (127 as u64)) as i64;
+        v = v >> (7 as u64);
+        if v == (0 as u64) {
+            return bytes_mut_put_u8(&mut *b, low);
+        }
+        if bytes_mut_put_u8(&mut *b, low | 128) != 0 {
+            return -1;
+        }
+        guard += 1;
+    }
+    return -1;
+}
+
+fn pb_decode_varint(c: &mut Cursor) -> OptionI64 {
+    let mut result = 0 as u64;
+    let mut shift = 0 as u64;
+    let mut count = 0;
+    while count < 10 {
+        let byte_opt = cursor_get_u8(&mut *c);
+        if !byte_opt.found {
+            return none_i64();
+        }
+        let b = byte_opt.value;
+        result = result | (((b & 127) as u64) << shift);
+        if (b & 128) == 0 {
+            return some_i64(result as i64);
+        }
+        shift = shift + (7 as u64);
+        count += 1;
+    }
+    return none_i64();
+}
+
+fn pb_put_tag(b: &mut BytesMut, field_num: i64, wire_type: i64) -> i64 {
+    return pb_encode_varint(&mut *b, (field_num << 3) | (wire_type & 7));
+}
+
+fn pb_put_i64_field(b: &mut BytesMut, field_num: i64, val: i64) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_varint()) != 0 { return -1; }
+    return pb_encode_varint(&mut *b, val);
+}
+
+fn pb_put_sint64_field(b: &mut BytesMut, field_num: i64, val: i64) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_varint()) != 0 { return -1; }
+    return pb_encode_varint(&mut *b, pb_zigzag_encode(val));
+}
+
+fn pb_put_bool_field(b: &mut BytesMut, field_num: i64, val: bool) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_varint()) != 0 { return -1; }
+    if val {
+        return pb_encode_varint(&mut *b, 1);
+    }
+    return pb_encode_varint(&mut *b, 0);
+}
+
+fn pb_put_fixed32_field(b: &mut BytesMut, field_num: i64, val: i64) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_fixed32()) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *b, val & 255) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *b, (val >> 8) & 255) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *b, (val >> 16) & 255) != 0 { return -1; }
+    return bytes_mut_put_u8(&mut *b, (val >> 24) & 255);
+}
+
+fn pb_put_fixed64_field(b: &mut BytesMut, field_num: i64, val: i64) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_fixed64()) != 0 { return -1; }
+    let mut i = 0;
+    while i < 8 {
+        if bytes_mut_put_u8(&mut *b, (val >> (i * 8)) & 255) != 0 {
+            return -1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn pb_put_bytes_field(b: &mut BytesMut, field_num: i64, payload: &Slice) -> i64 {
+    if pb_put_tag(&mut *b, field_num, pb_wire_len()) != 0 { return -1; }
+    if pb_encode_varint(&mut *b, payload.len) != 0 { return -1; }
+    return bytes_mut_put_slice(&mut *b, payload);
+}
+
+struct PbField {
+    found: bool,
+    err: i64,
+    field_number: i64,
+    wire_type: i64,
+    int_val: i64,
+    bytes_val: Slice,
+}
+
+fn pb_field_eof() -> PbField {
+    return PbField {
+        found: false,
+        err: 0,
+        field_number: 0,
+        wire_type: 0,
+        int_val: 0,
+        bytes_val: slice_empty(),
+    };
+}
+
+fn pb_field_error(code: i64) -> PbField {
+    return PbField {
+        found: false,
+        err: code,
+        field_number: 0,
+        wire_type: 0,
+        int_val: 0,
+        bytes_val: slice_empty(),
+    };
+}
+
+// Reads the next protobuf field from a Cursor without heap allocation.
+fn pb_next_field(c: &mut Cursor) -> PbField {
+    if !cursor_has_remaining(&*c) {
+        return pb_field_eof();
+    }
+    let tag_opt = pb_decode_varint(&mut *c);
+    if !tag_opt.found {
+        return pb_field_error(-1);
+    }
+    let tag = tag_opt.value;
+    let field_num = tag >> 3;
+    let wire_type = tag & 7;
+    if field_num <= 0 {
+        return pb_field_error(-2);
+    }
+
+    if wire_type == pb_wire_varint() {
+        let val_opt = pb_decode_varint(&mut *c);
+        if !val_opt.found {
+            return pb_field_error(-3);
+        }
+        return PbField {
+            found: true,
+            err: 0,
+            field_number: field_num,
+            wire_type: wire_type,
+            int_val: val_opt.value,
+            bytes_val: slice_empty(),
+        };
+    }
+
+    if wire_type == pb_wire_fixed32() {
+        let val_opt = cursor_get_u32_le(&mut *c);
+        if !val_opt.found {
+            return pb_field_error(-4);
+        }
+        return PbField {
+            found: true,
+            err: 0,
+            field_number: field_num,
+            wire_type: wire_type,
+            int_val: val_opt.value,
+            bytes_val: slice_empty(),
+        };
+    }
+
+    if wire_type == pb_wire_fixed64() {
+        let lo = cursor_get_u32_le(&mut *c);
+        let hi = cursor_get_u32_le(&mut *c);
+        if !lo.found || !hi.found {
+            return pb_field_error(-5);
+        }
+        let combined = (lo.value & 4294967295) | (hi.value << 32);
+        return PbField {
+            found: true,
+            err: 0,
+            field_number: field_num,
+            wire_type: wire_type,
+            int_val: combined,
+            bytes_val: slice_empty(),
+        };
+    }
+
+    if wire_type == pb_wire_len() {
+        let len_opt = pb_decode_varint(&mut *c);
+        if !len_opt.found || len_opt.value < 0 || len_opt.value > cursor_remaining(&*c) {
+            return pb_field_error(-6);
+        }
+        let start = cursor_position(&*c);
+        let s = slice_subslice(&c.slice, start, start + len_opt.value);
+        cursor_advance(&mut *c, len_opt.value);
+        return PbField {
+            found: true,
+            err: 0,
+            field_number: field_num,
+            wire_type: wire_type,
+            int_val: len_opt.value,
+            bytes_val: s,
+        };
+    }
+
+    return pb_field_error(-7);
+}

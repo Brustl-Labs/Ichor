@@ -1,16 +1,43 @@
 // Domain 4: Memory allocation & data access throughput (arena allocation + tree traversal)
-// Blood reference implementation matching arena_graph_v1 (seed=4004).
+// Blood reference implementation reading deterministic dataset arena_graph_v1 from disk.
 
 namespace bench
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+fn parse_i64_range(bytes: &Vec<u8>, start: u64, end: u64) -> i64 {
+    let i: u64 = start
+    let neg: bool = false
+    if i < end && bytes[i] == 45 {
+        neg = true
+        i += 1
+    }
+    let val: i64 = 0
+    while i < end {
+        let b: u8 = bytes[i]
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48).to_i64()
+        }
+        i += 1
+    }
+    if neg { -val } else { val }
+}
+
+pub fn main() needs { std.sys.Env, std.fs.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: Vec<String> = std.sys.Env.args()
+    if args.len() < 2 {
+        std.sys.Process.exit(1)
+    }
+    let data: Vec<u8> = std.fs.Fs.read_bytes(&args[1])?
+
     let left: Vec<i64> = Vec.filled(4096, -1)
     let right: Vec<i64> = Vec.filled(4096, -1)
     let weight: Vec<i64> = Vec.filled(4096, 0)
     let subtree: Vec<i64> = Vec.filled(4096, 0)
     let stack: Vec<i64> = Vec.filled(4096, 0)
 
-    let state: i64 = 4004
     let i: i64 = 0
     while i < 4096 {
         let u: u64 = i.to_u64()
@@ -18,9 +45,45 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let r: i64 = 2 * i + 2
         if l < 4096 { left[u] = l }
         if r < 4096 { right[u] = r }
-        state = (state * 1103515245 + 12345) & 2147483647
-        weight[u] = (state % 1024) + 1
         i += 1
+    }
+
+    let total_len: u64 = data.len()
+    let pos: u64 = 0
+    while pos < total_len {
+        let line_start: u64 = pos
+        while pos < total_len && data[pos] != 10 {
+            pos += 1
+        }
+        let line_end: u64 = pos
+        if pos < total_len && data[pos] == 10 {
+            pos += 1
+        }
+        if line_start >= line_end || data[line_start] == 35 {
+            continue
+        }
+
+        let p: u64 = line_start
+        while p < line_end && is_ws(data[p]) { p += 1 }
+        let n_start: u64 = p
+        while p < line_end && !is_ws(data[p]) { p += 1 }
+        let n_end: u64 = p
+
+        while p < line_end && is_ws(data[p]) { p += 1 }
+        while p < line_end && !is_ws(data[p]) { p += 1 }
+
+        while p < line_end && is_ws(data[p]) { p += 1 }
+        let w_start: u64 = p
+        while p < line_end && !is_ws(data[p]) { p += 1 }
+        let w_end: u64 = p
+
+        if n_end > n_start && w_end > w_start {
+            let node_id: i64 = parse_i64_range(&data, n_start, n_end)
+            let w: i64 = parse_i64_range(&data, w_start, w_end)
+            if node_id >= 0 && node_id < 4096 {
+                weight[node_id.to_u64()] = w
+            }
+        }
     }
 
     let total_checksum: i64 = 0
