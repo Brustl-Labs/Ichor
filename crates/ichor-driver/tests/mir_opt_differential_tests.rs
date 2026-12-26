@@ -1,0 +1,361 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ichor_driver::{compile_source, render_diagnostics, Backend, CompileOptions, EmitKind};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_bin_path(prefix: &str) -> PathBuf {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ichor_mir_opt_diff_{}_{}_{}",
+        prefix,
+        std::process::id(),
+        id
+    ))
+}
+
+fn execute_binary(bin: &Path) -> Output {
+    const MAX_ATTEMPTS: usize = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        match Command::new(bin).output() {
+            Ok(output) => return output,
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(26))
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
+        }
+    }
+    unreachable!()
+}
+
+fn compile_and_run(
+    source: &str,
+    backend: Backend,
+    opt_level: u8,
+    overflow_checks: Option<bool>,
+) -> Output {
+    let bin = temp_bin_path(&format!("{:?}_o{}", backend, opt_level));
+    let opts = CompileOptions {
+        backend,
+        opt_level,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        overflow_checks,
+        ..Default::default()
+    };
+    if let Err(diags) = compile_source(source, &opts) {
+        panic!(
+            "compilation failed ({:?} -O{} overflow={:?}):\n{}",
+            backend,
+            opt_level,
+            overflow_checks,
+            render_diagnostics("mir_opt_diff.ichor", source, &diags)
+        );
+    }
+    let output = execute_binary(&bin);
+    let _ = std::fs::remove_file(&bin);
+    output
+}
+
+fn assert_o0_vs_o3_equal(source: &str, backend: Backend, overflow_checks: Option<bool>) -> String {
+    let out_o0 = compile_and_run(source, backend, 0, overflow_checks);
+    let out_o3 = compile_and_run(source, backend, 3, overflow_checks);
+
+    assert!(
+        out_o0.status.success(),
+        "{:?} -O0 failed (status={:?}): stderr={}",
+        backend,
+        out_o0.status,
+        String::from_utf8_lossy(&out_o0.stderr)
+    );
+    assert!(
+        out_o3.status.success(),
+        "{:?} -O3 failed (status={:?}): stderr={}",
+        backend,
+        out_o3.status,
+        String::from_utf8_lossy(&out_o3.stderr)
+    );
+
+    let stdout_o0 = String::from_utf8_lossy(&out_o0.stdout).to_string();
+    let stdout_o3 = String::from_utf8_lossy(&out_o3.stdout).to_string();
+    assert_eq!(
+        stdout_o0, stdout_o3,
+        "O0 vs O3 stdout mismatch on {:?}:\n--- O0 ---\n{}\n--- O3 ---\n{}",
+        backend, stdout_o0, stdout_o3
+    );
+    stdout_o0
+}
+
+#[test]
+fn o0_vs_o3_narrow_integer_wrapping_arithmetic_neg_div_rem_and_shifts() {
+    let src = r#"
+        fn main() {
+            // u8 wrapping add/sub/mul, div/rem, shift
+            let u8_200: u8 = 200;
+            let u8_100: u8 = 100;
+            let u8_add: u8 = u8_200 + u8_100;
+            let u8_0: u8 = 0;
+            let u8_1: u8 = 1;
+            let u8_sub: u8 = u8_0 - u8_1;
+            let u8_20: u8 = 20;
+            let u8_mul: u8 = u8_20 * u8_20;
+            let u8_255: u8 = 255;
+            let u8_2: u8 = 2;
+            let u8_10: u8 = 10;
+            let u8_4: u8 = 4;
+            let u8_div: u8 = u8_255 / u8_2;
+            let u8_rem: u8 = u8_255 % u8_10;
+            let u8_shl: u8 = u8_1 << u8_4;
+            let u8_shr: u8 = u8_255 >> u8_1;
+
+            // i8 wrapping add/sub/mul, neg, div/rem, shift
+            let i8_max: i8 = 127;
+            let i8_1: i8 = 1;
+            let i8_2: i8 = 2;
+            let i8_4: i8 = 4;
+            let i8_7: i8 = 7;
+            let i8_neg15: i8 = -15;
+            let i8_min: i8 = i8_max + i8_1;
+            let i8_neg_min: i8 = -i8_min;
+            let i8_sub: i8 = i8_min - i8_1;
+            let i8_div: i8 = i8_min / i8_2;
+            let i8_rem: i8 = i8_neg15 % i8_4;
+            let i8_shl: i8 = i8_1 << i8_7;
+            let i8_shr: i8 = i8_min >> i8_1;
+
+            // u16 / i16 wrapping
+            let u16_max: u16 = 65535;
+            let u16_0: u16 = 0;
+            let u16_1: u16 = 1;
+            let u16_add: u16 = u16_max + u16_1;
+            let u16_sub: u16 = u16_0 - u16_1;
+            let i16_max: i16 = 32767;
+            let i16_1: i16 = 1;
+            let i16_2: i16 = 2;
+            let i16_min: i16 = i16_max + i16_1;
+            let i16_neg_min: i16 = -i16_min;
+            let i16_div: i16 = i16_min / i16_2;
+            let i16_shr: i16 = i16_min >> i16_1;
+
+            // i32 / u32 wrapping, neg, div/rem, shifts
+            let i32_max: i32 = 2147483647;
+            let i32_1: i32 = 1;
+            let i32_2: i32 = 2;
+            let i32_4: i32 = 4;
+            let i32_31: i32 = 31;
+            let i32_65536: i32 = 65536;
+            let i32_neg15: i32 = -15;
+            let i32_min: i32 = i32_max + i32_1;
+            let i32_neg_min: i32 = -i32_min;
+            let i32_mul: i32 = i32_65536 * i32_65536;
+            let i32_div: i32 = i32_min / i32_2;
+            let i32_rem: i32 = i32_neg15 % i32_4;
+            let i32_shl: i32 = i32_1 << i32_31;
+            let i32_shr: i32 = i32_min >> i32_1;
+            let u32_0: u32 = 0;
+            let u32_1: u32 = 1;
+            let u32_2: u32 = 2;
+            let u32_sub: u32 = u32_0 - u32_1;
+            let u32_div: u32 = u32_sub / u32_2;
+            let u32_shr: u32 = u32_sub >> u32_1;
+
+            // Constant-folded comparisons on wrapped narrow values
+            let u8_44: u8 = 44;
+            let i32_0: i32 = 0;
+            let cmp_u8: bool = (u8_200 + u8_100) == u8_44;
+            let cmp_i32: bool = (i32_max + i32_1) < i32_0;
+            let cmp_neg: bool = (-i32_min) == i32_min;
+
+            println_i64(u8_add as i64);
+            println_i64(u8_sub as i64);
+            println_i64(u8_mul as i64);
+            println_i64(u8_div as i64);
+            println_i64(u8_rem as i64);
+            println_i64(u8_shl as i64);
+            println_i64(u8_shr as i64);
+
+            println_i64(i8_min as i64);
+            println_i64(i8_neg_min as i64);
+            println_i64(i8_sub as i64);
+            println_i64(i8_div as i64);
+            println_i64(i8_rem as i64);
+            println_i64(i8_shl as i64);
+            println_i64(i8_shr as i64);
+
+            println_i64(u16_add as i64);
+            println_i64(u16_sub as i64);
+            println_i64(i16_min as i64);
+            println_i64(i16_neg_min as i64);
+            println_i64(i16_div as i64);
+            println_i64(i16_shr as i64);
+
+            println_i64(i32_min as i64);
+            println_i64(i32_neg_min as i64);
+            println_i64(i32_mul as i64);
+            println_i64(i32_div as i64);
+            println_i64(i32_rem as i64);
+            println_i64(i32_shl as i64);
+            println_i64(i32_shr as i64);
+            println_i64(u32_sub as i64);
+            println_i64(u32_div as i64);
+            println_i64(u32_shr as i64);
+
+            println_bool(cmp_u8);
+            println_bool(cmp_i32);
+            println_bool(cmp_neg);
+        }
+    "#;
+
+    let expected = [
+        "44",
+        "255",
+        "144",
+        "127",
+        "5",
+        "16",
+        "127",
+        "-128",
+        "-128",
+        "127",
+        "-64",
+        "-3",
+        "-128",
+        "-64",
+        "0",
+        "65535",
+        "-32768",
+        "-32768",
+        "-16384",
+        "-16384",
+        "-2147483648",
+        "-2147483648",
+        "0",
+        "-1073741824",
+        "-3",
+        "-2147483648",
+        "-1073741824",
+        "4294967295",
+        "2147483647",
+        "2147483647",
+        "true",
+        "true",
+        "true",
+        "",
+    ]
+    .join("\n");
+
+    for backend in [Backend::Cranelift, Backend::Llvm] {
+        let out = assert_o0_vs_o3_equal(src, backend, Some(false));
+        assert_eq!(out, expected, "unexpected output on {:?}", backend);
+    }
+}
+
+#[test]
+fn o0_vs_o3_i32_shift_masking_on_cranelift() {
+    // Cranelift masks shift amounts modulo bit width (32 for i32, 8 for u8); MIR constant folding must match.
+    let src = r#"
+        fn main() {
+            let i32_1: i32 = 1;
+            let i32_32: i32 = 32;
+            let i32_33: i32 = 33;
+            let u8_1: u8 = 1;
+            let u8_8: u8 = 8;
+            let u8_128: u8 = 128;
+            let a: i32 = i32_1 << i32_32;
+            let b: i32 = i32_1 << i32_33;
+            let c: u8 = u8_1 << u8_8;
+            let d: u8 = u8_128 >> u8_8;
+            println_i64(a as i64);
+            println_i64(b as i64);
+            println_i64(c as i64);
+            println_i64(d as i64);
+        }
+    "#;
+    let out = assert_o0_vs_o3_equal(src, Backend::Cranelift, Some(false));
+    assert_eq!(out, "1\n2\n1\n128\n");
+}
+
+#[test]
+fn emitted_mir_normalizes_narrow_constant_folding() {
+    let src = r#"
+        fn add_u8() -> u8 {
+            let a: u8 = 200;
+            let b: u8 = 100;
+            return a + b;
+        }
+        fn main() {
+            println_i64(add_u8() as i64);
+        }
+    "#;
+    let opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 3,
+        emit: EmitKind::Mir,
+        overflow_checks: Some(false),
+        ..Default::default()
+    };
+    let res = compile_source(src, &opts).expect("MIR emission should succeed");
+    let mir_text = res.emitted_text.expect("expected emitted MIR");
+    assert!(
+        !mir_text.contains("300"),
+        "emitted MIR must not contain out-of-range u8 constant 300:\n{}",
+        mir_text
+    );
+    assert!(
+        mir_text.contains("44"),
+        "emitted MIR should fold 200u8 + 100u8 to 44:\n{}",
+        mir_text
+    );
+}
+
+#[test]
+fn o3_with_overflow_checks_traps_on_narrow_overflow_and_signed_min_div() {
+    let overflow_u8 = r#"
+        fn main() {
+            let a: u8 = 200;
+            let b: u8 = 100;
+            let x: u8 = a + b;
+            println_i64(x as i64);
+        }
+    "#;
+    let neg_i32_min = r#"
+        fn main() {
+            let a: i32 = -2147483647;
+            let b: i32 = 1;
+            let m: i32 = a - b;
+            let n: i32 = -m;
+            println_i64(n as i64);
+        }
+    "#;
+    let div_i32_min = r#"
+        fn main() {
+            let a: i32 = -2147483647;
+            let b: i32 = 1;
+            let neg1: i32 = -1;
+            let m: i32 = a - b;
+            let q: i32 = m / neg1;
+            println_i64(q as i64);
+        }
+    "#;
+
+    for (label, src) in [
+        ("u8_overflow", overflow_u8),
+        ("neg_i32_min", neg_i32_min),
+        ("div_i32_min", div_i32_min),
+    ] {
+        let out = compile_and_run(src, Backend::Cranelift, 3, Some(true));
+        assert!(
+            !out.status.success(),
+            "expected {} to trap at -O3 with overflow_checks=true, but exited with {:?}",
+            label,
+            out.status
+        );
+    }
+}
