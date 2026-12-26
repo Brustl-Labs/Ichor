@@ -3,15 +3,22 @@ use ichor_lexer::{Token, TokenKind};
 use ichor_span::{Diagnostic, Span};
 
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
+    parse_with_id_offset(tokens, 0).map(|(prog, _)| prog)
+}
+
+pub fn parse_with_id_offset(
+    tokens: &[Token],
+    start_expr_id: usize,
+) -> Result<(Program, usize), Vec<Diagnostic>> {
     let mut parser = Parser {
         tokens,
         pos: 0,
-        next_expr_id: 0,
+        next_expr_id: start_expr_id,
         errors: Vec::new(),
     };
     let prog = parser.parse_program();
     if parser.errors.is_empty() {
-        Ok(prog)
+        Ok((prog, parser.next_expr_id))
     } else {
         Err(parser.errors)
     }
@@ -110,11 +117,18 @@ impl<'a> Parser<'a> {
                         self.sync_item();
                     }
                 }
+                TokenKind::Import => {
+                    if let Ok(imp) = self.parse_import() {
+                        items.push(Item::Import(imp));
+                    } else {
+                        self.sync_item();
+                    }
+                }
                 _ => {
                     let tok = self.bump();
                     self.errors.push(Diagnostic::error(
                         "E0112",
-                        format!("expected top-level `fn` or `struct`, found `{:?}`", tok.kind),
+                        format!("expected top-level `fn`, `struct`, or `import`, found `{:?}`", tok.kind),
                         tok.span,
                     ));
                     self.sync_item();
@@ -127,10 +141,26 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Fn | TokenKind::Struct | TokenKind::Eof
+            TokenKind::Fn | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
         ) {
             self.bump();
         }
+    }
+
+    fn parse_import(&mut self) -> Result<ImportDecl, ()> {
+        let start = self.expect(&TokenKind::Import, "`import`")?.span;
+        let mut path = Vec::new();
+        let (first, _) = self.expect_ident()?;
+        path.push(first);
+        while self.eat(&TokenKind::ColonColon) {
+            let (seg, _) = self.expect_ident()?;
+            path.push(seg);
+        }
+        let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+        Ok(ImportDecl {
+            path,
+            span: start.merge(end),
+        })
     }
 
     fn parse_struct(&mut self) -> Result<StructDef, ()> {

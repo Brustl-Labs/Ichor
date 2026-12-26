@@ -1,0 +1,356 @@
+// std/alloc/allocator.ichor
+// Core Allocator contract, error codes, overflow-checked Layout, and isolated raw memory primitives.
+// All low-level heap operations (`mem_*`) are confined to this module so higher-level collections
+// expose a memory-safe API surface.
+
+// ============================================================================
+// Allocation Error Codes (AllocError)
+// ============================================================================
+
+fn alloc_ok() -> i64 {
+    return 0;
+}
+
+fn alloc_err_out_of_memory() -> i64 {
+    return 1;
+}
+
+fn alloc_err_invalid_layout() -> i64 {
+    return 2;
+}
+
+fn alloc_err_overflow() -> i64 {
+    return 3;
+}
+
+fn alloc_err_budget_exceeded() -> i64 {
+    return 4;
+}
+
+struct AllocError {
+    code: i64,
+}
+
+fn alloc_error_new(code: i64) -> AllocError {
+    return AllocError { code: code };
+}
+
+fn alloc_error_is_ok(e: &AllocError) -> bool {
+    return e.code == 0;
+}
+
+// ============================================================================
+// Memory Layout (overflow-checked)
+// ============================================================================
+
+struct Layout {
+    size: i64,
+    align: i64,
+    valid: bool,
+}
+
+fn layout_is_power_of_two(n: i64) -> bool {
+    if n <= 0 {
+        return false;
+    }
+    return (n & (n - 1)) == 0;
+}
+
+fn layout_new(size: i64, align: i64) -> Layout {
+    if size < 0 || !layout_is_power_of_two(align) {
+        return Layout { size: 0, align: 1, valid: false };
+    }
+    return Layout { size: size, align: align, valid: true };
+}
+
+fn layout_array_i64(count: i64) -> Layout {
+    // Max i64 / 8 = 1152921504606846975
+    if count < 0 || count > 1_152_921_504_606_846_975 {
+        return Layout { size: 0, align: 8, valid: false };
+    }
+    return Layout { size: count * 8, align: 8, valid: true };
+}
+
+fn layout_array_u64(count: i64) -> Layout {
+    if count < 0 || count > 1_152_921_504_606_846_975 {
+        return Layout { size: 0, align: 8, valid: false };
+    }
+    return Layout { size: count * 8, align: 8, valid: true };
+}
+
+fn layout_array_u8(count: i64) -> Layout {
+    if count < 0 {
+        return Layout { size: 0, align: 1, valid: false };
+    }
+    return Layout { size: count, align: 1, valid: true };
+}
+
+// ============================================================================
+// Allocation Result
+// ============================================================================
+
+struct AllocResult {
+    ptr: u64,
+    size: i64,
+    err: i64,
+}
+
+fn alloc_result_is_ok(r: &AllocResult) -> bool {
+    return r.err == 0;
+}
+
+fn alloc_result_is_err(r: &AllocResult) -> bool {
+    return r.err != 0;
+}
+
+// ============================================================================
+// Allocator Interface & Built-In Implementations
+// kind:
+//   0 = System allocator (default)
+//   1 = Tracking allocator (records live/peak bytes and alloc/dealloc counts)
+//   2 = Budget-limited allocator (enforces max_bytes cap for OOM testing)
+//   3 = Failing allocator (always returns ALLOC_ERR_OUT_OF_MEMORY)
+// ============================================================================
+
+struct Allocator {
+    kind: i64,
+    max_bytes: i64,
+    live_bytes: i64,
+    peak_bytes: i64,
+    alloc_count: i64,
+    dealloc_count: i64,
+}
+
+fn allocator_system() -> Allocator {
+    return Allocator {
+        kind: 0,
+        max_bytes: 0,
+        live_bytes: 0,
+        peak_bytes: 0,
+        alloc_count: 0,
+        dealloc_count: 0,
+    };
+}
+
+fn allocator_tracking() -> Allocator {
+    return Allocator {
+        kind: 1,
+        max_bytes: 0,
+        live_bytes: 0,
+        peak_bytes: 0,
+        alloc_count: 0,
+        dealloc_count: 0,
+    };
+}
+
+fn allocator_budget(max_bytes: i64) -> Allocator {
+    return Allocator {
+        kind: 2,
+        max_bytes: max_bytes,
+        live_bytes: 0,
+        peak_bytes: 0,
+        alloc_count: 0,
+        dealloc_count: 0,
+    };
+}
+
+fn allocator_failing() -> Allocator {
+    return Allocator {
+        kind: 3,
+        max_bytes: 0,
+        live_bytes: 0,
+        peak_bytes: 0,
+        alloc_count: 0,
+        dealloc_count: 0,
+    };
+}
+
+fn allocator_live_bytes(a: &Allocator) -> i64 {
+    return a.live_bytes;
+}
+
+fn allocator_peak_bytes(a: &Allocator) -> i64 {
+    return a.peak_bytes;
+}
+
+fn allocator_alloc_count(a: &Allocator) -> i64 {
+    return a.alloc_count;
+}
+
+fn allocator_dealloc_count(a: &Allocator) -> i64 {
+    return a.dealloc_count;
+}
+
+fn allocator_has_leaks(a: &Allocator) -> bool {
+    return a.live_bytes != 0 || a.alloc_count != a.dealloc_count;
+}
+
+fn alloc_allocate(a: &mut Allocator, layout: Layout) -> AllocResult {
+    if !layout.valid {
+        return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_invalid_layout() };
+    }
+    if layout.size == 0 {
+        return AllocResult { ptr: 0 as u64, size: 0, err: alloc_ok() };
+    }
+    if a.kind == 3 {
+        return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_out_of_memory() };
+    }
+    if a.kind == 2 {
+        if layout.size > a.max_bytes - a.live_bytes {
+            return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_budget_exceeded() };
+        }
+    }
+    let ptr = mem_alloc(layout.size, layout.align);
+    if ptr == (0 as u64) {
+        return AllocResult { ptr: 0 as u64, size: 0, err: alloc_err_out_of_memory() };
+    }
+    a.live_bytes = a.live_bytes + layout.size;
+    if a.live_bytes > a.peak_bytes {
+        a.peak_bytes = a.live_bytes;
+    }
+    a.alloc_count = a.alloc_count + 1;
+    return AllocResult { ptr: ptr, size: layout.size, err: alloc_ok() };
+}
+
+fn alloc_allocate_zeroed(a: &mut Allocator, layout: Layout) -> AllocResult {
+    let res = alloc_allocate(a, layout);
+    if res.err == 0 && res.size > 0 {
+        mem_zero_bytes(res.ptr, res.size);
+    }
+    return res;
+}
+
+fn alloc_reallocate(
+    a: &mut Allocator,
+    ptr: u64,
+    old_layout: Layout,
+    new_layout: Layout,
+) -> AllocResult {
+    if !old_layout.valid || !new_layout.valid {
+        return AllocResult { ptr: ptr, size: old_layout.size, err: alloc_err_invalid_layout() };
+    }
+    if new_layout.size == 0 {
+        if ptr != (0 as u64) {
+            alloc_deallocate(a, ptr, old_layout);
+        }
+        return AllocResult { ptr: 0 as u64, size: 0, err: alloc_ok() };
+    }
+    if ptr == (0 as u64) || old_layout.size == 0 {
+        return alloc_allocate(a, new_layout);
+    }
+    if a.kind == 3 {
+        return AllocResult { ptr: ptr, size: old_layout.size, err: alloc_err_out_of_memory() };
+    }
+    let delta = new_layout.size - old_layout.size;
+    if a.kind == 2 && delta > 0 {
+        if delta > a.max_bytes - a.live_bytes {
+            return AllocResult { ptr: ptr, size: old_layout.size, err: alloc_err_budget_exceeded() };
+        }
+    }
+    let new_ptr = mem_realloc(ptr, old_layout.size, new_layout.size, new_layout.align);
+    if new_ptr == (0 as u64) {
+        return AllocResult { ptr: ptr, size: old_layout.size, err: alloc_err_out_of_memory() };
+    }
+    a.live_bytes = a.live_bytes + delta;
+    if a.live_bytes > a.peak_bytes {
+        a.peak_bytes = a.live_bytes;
+    }
+    return AllocResult { ptr: new_ptr, size: new_layout.size, err: alloc_ok() };
+}
+
+fn alloc_deallocate(a: &mut Allocator, ptr: u64, layout: Layout) {
+    if ptr == (0 as u64) || layout.size <= 0 {
+        return;
+    }
+    mem_dealloc(ptr, layout.size, layout.align);
+    a.live_bytes = a.live_bytes - layout.size;
+    a.dealloc_count = a.dealloc_count + 1;
+}
+
+// ============================================================================
+// Common Safe Option & Slice Types
+// ============================================================================
+
+struct OptionI64 {
+    found: bool,
+    value: i64,
+}
+
+fn some_i64(v: i64) -> OptionI64 {
+    return OptionI64 { found: true, value: v };
+}
+
+fn none_i64() -> OptionI64 {
+    return OptionI64 { found: false, value: 0 };
+}
+
+struct SliceI64 {
+    ptr: u64,
+    len: i64,
+}
+
+fn slice_i64_new(ptr: u64, len: i64) -> SliceI64 {
+    if len <= 0 || ptr == (0 as u64) {
+        return SliceI64 { ptr: 0 as u64, len: 0 };
+    }
+    return SliceI64 { ptr: ptr, len: len };
+}
+
+fn slice_i64_len(s: &SliceI64) -> i64 {
+    return s.len;
+}
+
+fn slice_i64_is_empty(s: &SliceI64) -> bool {
+    return s.len == 0;
+}
+
+fn slice_i64_get(s: &SliceI64, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= s.len || s.ptr == (0 as u64) {
+        return none_i64();
+    }
+    return some_i64(mem_read_i64(s.ptr, idx));
+}
+
+fn slice_i64_subslice(s: &SliceI64, start: i64, end: i64) -> SliceI64 {
+    if start < 0 || end < start || end > s.len || s.ptr == (0 as u64) {
+        return SliceI64 { ptr: 0 as u64, len: 0 };
+    }
+    let byte_offset = (start * 8) as u64;
+    return SliceI64 { ptr: s.ptr + byte_offset, len: end - start };
+}
+
+// ============================================================================
+// Isolated Core Buffer Primitives (used internally by std/collections)
+// ============================================================================
+
+fn buf_read_i64(ptr: u64, idx: i64) -> i64 {
+    return mem_read_i64(ptr, idx);
+}
+
+fn buf_write_i64(ptr: u64, idx: i64, val: i64) {
+    mem_write_i64(ptr, idx, val);
+}
+
+fn buf_read_u64(ptr: u64, idx: i64) -> u64 {
+    return mem_read_u64(ptr, idx);
+}
+
+fn buf_write_u64(ptr: u64, idx: i64, val: u64) {
+    mem_write_u64(ptr, idx, val);
+}
+
+fn buf_read_u8(ptr: u64, idx: i64) -> i64 {
+    return mem_read_u8(ptr, idx);
+}
+
+fn buf_write_u8(ptr: u64, idx: i64, val: i64) {
+    mem_write_u8(ptr, idx, val);
+}
+
+fn buf_copy_bytes(dst: u64, src: u64, len_bytes: i64) {
+    mem_copy_bytes(dst, src, len_bytes);
+}
+
+fn buf_zero_bytes(dst: u64, len_bytes: i64) {
+    mem_zero_bytes(dst, len_bytes);
+}

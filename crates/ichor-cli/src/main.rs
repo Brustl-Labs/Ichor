@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    check_source, compile_source, default_output_path, load_source_file, render_diagnostics,
-    Backend, CompileOptions, EmitKind, LtoMode, PgoMode,
+    check_file, compile_file, default_output_path, load_source_file, render_diagnostics, Backend,
+    CompileOptions, EmitKind, LtoMode, PgoMode,
 };
 
 fn print_usage() {
@@ -161,7 +161,7 @@ fn main() -> ExitCode {
     let filename = input.display().to_string();
 
     if subcmd == "check" {
-        return match check_source(&source) {
+        return match check_file(&input) {
             Ok(timings) => {
                 if show_timings {
                     eprintln!("{}", timings.format_summary());
@@ -183,7 +183,7 @@ fn main() -> ExitCode {
         options.output_path = Some(default_output_path(&input));
     }
 
-    match compile_source(&source, &options) {
+    match compile_file(&input, &options) {
         Ok(res) => {
             if show_timings {
                 eprintln!("{}", res.timings.format_summary());

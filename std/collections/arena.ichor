@@ -1,0 +1,262 @@
+// std/collections/arena.ichor
+// Chunked bump allocator (Arena) backed by an explicit Allocator for cache-friendly
+// allocation and O(chunks) bulk deallocation or O(1) reset.
+
+import std::alloc::allocator;
+
+struct Arena {
+    chunk_ptrs: u64,
+    chunk_caps: u64,
+    num_chunks: i64,
+    chunks_cap: i64,
+    cur_chunk: i64,
+    cur_offset: i64,
+    total_used_i64: i64,
+    default_chunk_cap: i64,
+    alloc: Allocator,
+}
+
+struct ArenaHandle {
+    chunk: i64,
+    offset: i64,
+    len: i64,
+    valid: bool,
+}
+
+struct ArenaAllocResult {
+    handle: ArenaHandle,
+    err: i64,
+}
+
+fn arena_invalid_handle() -> ArenaHandle {
+    return ArenaHandle { chunk: -1, offset: 0, len: 0, valid: false };
+}
+
+fn arena_new() -> Arena {
+    return arena_with_chunk_cap_in(64, allocator_system());
+}
+
+fn arena_new_in(alloc: Allocator) -> Arena {
+    return arena_with_chunk_cap_in(64, alloc);
+}
+
+fn arena_with_chunk_cap_in(chunk_cap: i64, alloc: Allocator) -> Arena {
+    let mut cap = chunk_cap;
+    if cap < 8 {
+        cap = 8;
+    }
+    return Arena {
+        chunk_ptrs: 0 as u64,
+        chunk_caps: 0 as u64,
+        num_chunks: 0,
+        chunks_cap: 0,
+        cur_chunk: -1,
+        cur_offset: 0,
+        total_used_i64: 0,
+        default_chunk_cap: cap,
+        alloc: alloc,
+    };
+}
+
+fn arena_chunk_count(a: &Arena) -> i64 {
+    return a.num_chunks;
+}
+
+fn arena_used_bytes(a: &Arena) -> i64 {
+    return a.total_used_i64 * 8;
+}
+
+fn arena_grow_chunk_table(a: &mut Arena) -> i64 {
+    let mut new_cap = a.chunks_cap * 2;
+    if new_cap == 0 {
+        new_cap = 4;
+    }
+    let old_cap = a.chunks_cap;
+    let old_ptrs = a.chunk_ptrs;
+    let old_caps = a.chunk_caps;
+    let old_u64 = layout_array_u64(old_cap);
+    let new_u64 = layout_array_u64(new_cap);
+    let r_ptrs = alloc_reallocate(&mut a.alloc, old_ptrs, old_u64, new_u64);
+    if r_ptrs.err != 0 {
+        return r_ptrs.err;
+    }
+    a.chunk_ptrs = r_ptrs.ptr;
+
+    let old_i64 = layout_array_i64(old_cap);
+    let new_i64 = layout_array_i64(new_cap);
+    let r_caps = alloc_reallocate(&mut a.alloc, old_caps, old_i64, new_i64);
+    if r_caps.err != 0 {
+        // Keep chunk_ptrs capacity consistent by rolling back if caps allocation failed.
+        let cur_ptrs = a.chunk_ptrs;
+        let _ = alloc_reallocate(&mut a.alloc, cur_ptrs, layout_array_u64(new_cap), layout_array_u64(old_cap));
+        return r_caps.err;
+    }
+    a.chunk_caps = r_caps.ptr;
+    a.chunks_cap = new_cap;
+    return alloc_ok();
+}
+
+fn arena_add_chunk(a: &mut Arena, min_elems: i64) -> i64 {
+    if a.num_chunks == a.chunks_cap {
+        let terr = arena_grow_chunk_table(&mut *a);
+        if terr != 0 {
+            return terr;
+        }
+    }
+    let mut cap = a.default_chunk_cap;
+    if a.num_chunks > 0 {
+        let prev_cap = buf_read_i64(a.chunk_caps, a.num_chunks - 1);
+        if prev_cap < 1_048_576 {
+            cap = prev_cap * 2;
+        } else {
+            cap = prev_cap;
+        }
+    }
+    if cap < min_elems {
+        cap = min_elems;
+    }
+    let lay = layout_array_i64(cap);
+    if !lay.valid {
+        return alloc_err_overflow();
+    }
+    let r = alloc_allocate_zeroed(&mut a.alloc, lay);
+    if r.err != 0 {
+        return r.err;
+    }
+    let idx = a.num_chunks;
+    buf_write_u64(a.chunk_ptrs, idx, r.ptr);
+    buf_write_i64(a.chunk_caps, idx, cap);
+    a.num_chunks = idx + 1;
+    a.cur_chunk = idx;
+    a.cur_offset = 0;
+    return alloc_ok();
+}
+
+fn arena_try_alloc_slice_i64(a: &mut Arena, count: i64) -> ArenaAllocResult {
+    if count < 0 {
+        return ArenaAllocResult { handle: arena_invalid_handle(), err: alloc_err_invalid_layout() };
+    }
+    if count == 0 {
+        return ArenaAllocResult {
+            handle: ArenaHandle { chunk: 0, offset: 0, len: 0, valid: true },
+            err: alloc_ok(),
+        };
+    }
+
+    // Check if current chunk has room (also supports reused chunks after arena_reset)
+    if a.cur_chunk >= 0 {
+        let cur_cap = buf_read_i64(a.chunk_caps, a.cur_chunk);
+        if a.cur_offset + count <= cur_cap {
+            let h = ArenaHandle {
+                chunk: a.cur_chunk,
+                offset: a.cur_offset,
+                len: count,
+                valid: true,
+            };
+            let ptr = buf_read_u64(a.chunk_ptrs, a.cur_chunk);
+            let mut i = 0;
+            while i < count {
+                buf_write_i64(ptr, a.cur_offset + i, 0);
+                i += 1;
+            }
+            a.cur_offset = a.cur_offset + count;
+            a.total_used_i64 = a.total_used_i64 + count;
+            return ArenaAllocResult { handle: h, err: alloc_ok() };
+        }
+        // Try advancing into already-allocated next chunks (after reset)
+        let mut next_c = a.cur_chunk + 1;
+        while next_c < a.num_chunks {
+            let ncap = buf_read_i64(a.chunk_caps, next_c);
+            if count <= ncap {
+                a.cur_chunk = next_c;
+                a.cur_offset = count;
+                a.total_used_i64 = a.total_used_i64 + count;
+                let ptr = buf_read_u64(a.chunk_ptrs, next_c);
+                let mut i = 0;
+                while i < count {
+                    buf_write_i64(ptr, i, 0);
+                    i += 1;
+                }
+                let h = ArenaHandle {
+                    chunk: next_c,
+                    offset: 0,
+                    len: count,
+                    valid: true,
+                };
+                return ArenaAllocResult { handle: h, err: alloc_ok() };
+            }
+            next_c += 1;
+        }
+    }
+
+    let err = arena_add_chunk(&mut *a, count);
+    if err != 0 {
+        return ArenaAllocResult { handle: arena_invalid_handle(), err: err };
+    }
+    let h = ArenaHandle {
+        chunk: a.cur_chunk,
+        offset: 0,
+        len: count,
+        valid: true,
+    };
+    a.cur_offset = count;
+    a.total_used_i64 = a.total_used_i64 + count;
+    return ArenaAllocResult { handle: h, err: alloc_ok() };
+}
+
+fn arena_try_alloc_i64(a: &mut Arena, value: i64) -> ArenaAllocResult {
+    let res = arena_try_alloc_slice_i64(&mut *a, 1);
+    if res.err != 0 {
+        return res;
+    }
+    let ptr = buf_read_u64(a.chunk_ptrs, res.handle.chunk);
+    buf_write_i64(ptr, res.handle.offset, value);
+    return res;
+}
+
+fn arena_get_i64(a: &Arena, h: &ArenaHandle, idx: i64) -> OptionI64 {
+    if !h.valid || idx < 0 || idx >= h.len || h.chunk < 0 || h.chunk >= a.num_chunks {
+        return none_i64();
+    }
+    let ptr = buf_read_u64(a.chunk_ptrs, h.chunk);
+    return some_i64(buf_read_i64(ptr, h.offset + idx));
+}
+
+fn arena_set_i64(a: &mut Arena, h: &ArenaHandle, idx: i64, val: i64) -> bool {
+    if !h.valid || idx < 0 || idx >= h.len || h.chunk < 0 || h.chunk >= a.num_chunks {
+        return false;
+    }
+    let ptr = buf_read_u64(a.chunk_ptrs, h.chunk);
+    buf_write_i64(ptr, h.offset + idx, val);
+    return true;
+}
+
+fn arena_reset(a: &mut Arena) {
+    if a.num_chunks > 0 {
+        a.cur_chunk = 0;
+    } else {
+        a.cur_chunk = -1;
+    }
+    a.cur_offset = 0;
+    a.total_used_i64 = 0;
+}
+
+fn arena_free(mut a: Arena) -> Allocator {
+    let mut i = 0;
+    while i < a.num_chunks {
+        let ptr = buf_read_u64(a.chunk_ptrs, i);
+        let cap = buf_read_i64(a.chunk_caps, i);
+        alloc_deallocate(&mut a.alloc, ptr, layout_array_i64(cap));
+        i += 1;
+    }
+    let ptrs = a.chunk_ptrs;
+    let caps = a.chunk_caps;
+    let ccap = a.chunks_cap;
+    if ptrs != (0 as u64) && ccap > 0 {
+        alloc_deallocate(&mut a.alloc, ptrs, layout_array_u64(ccap));
+    }
+    if caps != (0 as u64) && ccap > 0 {
+        alloc_deallocate(&mut a.alloc, caps, layout_array_i64(ccap));
+    }
+    return a.alloc;
+}

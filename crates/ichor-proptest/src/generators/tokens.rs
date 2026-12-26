@@ -12,6 +12,7 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Fn => "fn".into(),
         TokenKind::Struct => "struct".into(),
+        TokenKind::Import => "import".into(),
         TokenKind::Let => "let".into(),
         TokenKind::Mut => "mut".into(),
         TokenKind::If => "if".into(),
@@ -59,6 +60,7 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::RBracket => "]".into(),
         TokenKind::Comma => ",".into(),
         TokenKind::Colon => ":".into(),
+        TokenKind::ColonColon => "::".into(),
         TokenKind::Semi => ";".into(),
         TokenKind::Dot => ".".into(),
         TokenKind::Eof => String::new(),

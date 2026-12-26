@@ -1,0 +1,164 @@
+// examples/collections_bench.ichor
+// End-to-end example & micro-benchmark demonstrating direct native `.ichor` imports
+// of all std/alloc and std/collections modules with zero FFI bridge and zero memory leaks.
+
+import std::alloc::allocator;
+import std::collections::vec;
+import std::collections::hash_map;
+import std::collections::btree_map;
+import std::collections::arena;
+import std::collections::slot_map;
+import std::collections::soa;
+
+fn bench_vec(n: i64) -> i64 {
+    let mut v = vec_new_in(allocator_tracking());
+    let mut i = 0;
+    while i < n {
+        let _ = vec_try_push(&mut v, i * 3 + 1);
+        i += 1;
+    }
+    let mut it = vec_iter(&v);
+    let mut sum = 0;
+    while true {
+        let e = vec_iter_next(&mut it);
+        if !e.found {
+            break;
+        }
+        sum += e.value;
+    }
+    let alloc = vec_free(v);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return sum;
+}
+
+fn bench_hash_map(n: i64) -> i64 {
+    let mut m = hash_map_with_hasher_in(hasher_fast(), allocator_tracking());
+    let mut i = 0;
+    while i < n {
+        let _ = hash_map_try_insert(&mut m, i, i * 5);
+        i += 1;
+    }
+    let mut sum = 0;
+    i = 0;
+    while i < n {
+        let g = hash_map_get(&m, i);
+        if g.found {
+            sum += g.value;
+        }
+        i += 1;
+    }
+    let alloc = hash_map_free(m);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return sum;
+}
+
+fn bench_btree_map(n: i64) -> i64 {
+    let mut m = btree_map_new_in(allocator_tracking());
+    let mut i = 0;
+    while i < n {
+        let k = (i * 97 + 13) % n;
+        let _ = btree_map_try_insert(&mut m, k, k * 2);
+        i += 1;
+    }
+    let mut rit = btree_map_range(&m, n / 4, (n * 3) / 4);
+    let mut count = 0;
+    while true {
+        let e = btree_range_next(&m, &mut rit);
+        if !e.found {
+            break;
+        }
+        count += 1;
+    }
+    let alloc = btree_map_free(m);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return count;
+}
+
+fn bench_arena(n: i64) -> i64 {
+    let mut a = arena_new_in(allocator_tracking());
+    let mut sum = 0;
+    let mut i = 0;
+    while i < n {
+        let r = arena_try_alloc_i64(&mut a, i);
+        if r.err == 0 {
+            let g = arena_get_i64(&a, &r.handle, 0);
+            if g.found {
+                sum += g.value;
+            }
+        }
+        i += 1;
+    }
+    let alloc = arena_free(a);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return sum;
+}
+
+fn bench_slot_map(n: i64) -> i64 {
+    let mut sm = slot_map_new_in(allocator_tracking());
+    let mut sum = 0;
+    let mut i = 0;
+    while i < n {
+        let r = slot_map_try_insert(&mut sm, i * 4);
+        if r.err == 0 {
+            let g = slot_map_get(&sm, &r.key);
+            if g.found {
+                sum += g.value;
+            }
+            if (i & 1) == 0 {
+                let _ = slot_map_remove(&mut sm, &r.key);
+            }
+        }
+        i += 1;
+    }
+    let alloc = slot_map_free(sm);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return sum;
+}
+
+fn bench_soa(n: i64) -> i64 {
+    let mut s = soa_new_in(allocator_tracking());
+    let mut i = 0;
+    while i < n {
+        let _ = soa_try_push(&mut s, i, 2, i * 10, 1);
+        i += 1;
+    }
+    soa_axpy_col0_col1(&mut s, 3);
+    let sum = soa_sum_col0(&s);
+    let alloc = soa_free(s);
+    if allocator_has_leaks(&alloc) {
+        return -1;
+    }
+    return sum;
+}
+
+fn main() -> i64 {
+    let n = 1000;
+    let r_vec = bench_vec(n);
+    let r_hm = bench_hash_map(n);
+    let r_bt = bench_btree_map(n);
+    let r_ar = bench_arena(n);
+    let r_sm = bench_slot_map(n);
+    let r_soa = bench_soa(n);
+
+    if r_vec < 0 || r_hm < 0 || r_bt < 0 || r_ar < 0 || r_sm < 0 || r_soa < 0 {
+        return 1;
+    }
+
+    println_i64(r_vec);
+    println_i64(r_hm);
+    println_i64(r_bt);
+    println_i64(r_ar);
+    println_i64(r_sm);
+    println_i64(r_soa);
+    return 0;
+}
