@@ -48,6 +48,27 @@ impl TargetPlatform {
             Self::Other
         }
     }
+
+    /// Returns the platform-specific system libraries required when linking `libichor_eco_rt.a`
+    /// (`ichor_eco_rt.lib` on Windows).
+    ///
+    /// - Linux: `-ldl`, `-lm`
+    /// - macOS: `-lm` (`dlopen` is built into `libSystem`; `-ldl` is omitted)
+    /// - Windows: `ws2_32.lib` for MSVC/`lld-link`, or `-lws2_32` for GNU/MinGW linkers (never `-ldl`)
+    /// - Other POSIX: `-ldl`, `-lm`
+    pub fn eco_link_flags(self, linker_kind: Option<&LinkerKind>) -> Vec<String> {
+        match self {
+            Self::Linux => vec!["-ldl".to_string(), "-lm".to_string()],
+            Self::MacOs => vec!["-lm".to_string()],
+            Self::Windows => match linker_kind {
+                Some(LinkerKind::MsvcLink | LinkerKind::Lld) | None => {
+                    vec!["ws2_32.lib".to_string()]
+                }
+                Some(_) => vec!["-lws2_32".to_string()],
+            },
+            Self::Other => vec!["-ldl".to_string(), "-lm".to_string()],
+        }
+    }
 }
 
 /// Canonical linker implementation recognized by the Ichor driver.
@@ -226,6 +247,12 @@ impl ResolvedLinker {
         }
 
         args
+    }
+
+    /// Returns the platform-specific system library flags required when linking
+    /// the cached ecosystem static library (`libichor_eco_rt.a` / `ichor_eco_rt.lib`).
+    pub fn build_eco_link_args(&self) -> Vec<String> {
+        self.platform.eco_link_flags(Some(&self.kind))
     }
 }
 
@@ -1010,5 +1037,63 @@ mod tests {
             custom.build_thinlto_link_args(8, Some(cache)).is_empty(),
             "Custom linkers must not receive ThinLTO flags"
         );
+    }
+
+    #[test]
+    fn eco_link_flags_match_target_platform_and_omit_ldl_on_windows_and_macos() {
+        let linux_lld = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["ld.lld"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            linux_lld.build_eco_link_args(),
+            vec!["-ldl".to_string(), "-lm".to_string()]
+        );
+
+        let macos_ld = discover_linker_with_lookup(
+            TargetPlatform::MacOs,
+            None,
+            mock_lookup(&["ld-prime"]),
+            |_| false,
+        )
+        .unwrap();
+        let macos_flags = macos_ld.build_eco_link_args();
+        assert_eq!(macos_flags, vec!["-lm".to_string()]);
+        assert!(
+            !macos_flags.iter().any(|f| f == "-ldl"),
+            "macOS must not emit -ldl"
+        );
+
+        let win_lld = discover_linker_with_lookup(
+            TargetPlatform::Windows,
+            None,
+            mock_lookup(&["lld-link.exe"]),
+            |_| false,
+        )
+        .unwrap();
+        let win_lld_flags = win_lld.build_eco_link_args();
+        assert_eq!(win_lld_flags, vec!["ws2_32.lib".to_string()]);
+        assert!(
+            !win_lld_flags.iter().any(|f| f == "-ldl" || f == "-lm"),
+            "Windows MSVC/lld-link must not emit POSIX -ldl or -lm"
+        );
+
+        let win_msvc = discover_linker_with_lookup(
+            TargetPlatform::Windows,
+            None,
+            mock_lookup(&["link.exe"]),
+            |_| false,
+        )
+        .unwrap();
+        let win_msvc_flags = win_msvc.build_eco_link_args();
+        assert_eq!(win_msvc_flags, vec!["ws2_32.lib".to_string()]);
+        assert!(!win_msvc_flags.iter().any(|f| f == "-ldl"));
+
+        let win_gnu_flags = TargetPlatform::Windows.eco_link_flags(Some(&LinkerKind::Bfd));
+        assert_eq!(win_gnu_flags, vec!["-lws2_32".to_string()]);
+        assert!(!win_gnu_flags.iter().any(|f| f == "-ldl"));
     }
 }

@@ -660,6 +660,368 @@ pub fn compile_elf64_with_options(
     write_elf64_atomic(output_path, &elf_bytes)
 }
 
+/// Emits a relocatable Linux x86_64 ELF64 object file (`ET_REL`) with `R_X86_64_PLT32`
+/// relocations for external `ichor_eco_*` (and optional `malloc`/`free`) symbols.
+pub fn emit_elf64_relocatable_with_eco(
+    mir: &MirProgram,
+    overflow_checks: bool,
+) -> Result<Vec<u8>, Diagnostic> {
+    if !supports_program(mir) {
+        return Err(Diagnostic::error(
+            "E0410",
+            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
+            Span::dummy(),
+        ));
+    }
+    let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") else {
+        return Err(Diagnostic::error(
+            "E0411",
+            "no `main` function found",
+            Span::dummy(),
+        ));
+    };
+
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+    let mut computed_layouts = None;
+    let layouts = resolve_layouts(mir, &mut computed_layouts);
+    let ctx = BackendCtx {
+        structs: &struct_map,
+        layouts,
+    };
+
+    let mut asm = X64Emitter::new();
+
+    // 1. Emit C-ABI `main` entry wrapper (16-byte stack aligned before call)
+    //    push rbp; mov rbp, rsp; call ichor_fn_main; [xor eax, eax]; pop rbp; ret
+    asm.emit(&[0x55, 0x48, 0x89, 0xE5]);
+    let main_call_fixup = asm.emit_call_placeholder();
+    if main_fn.return_type == Type::Unit {
+        asm.emit(&[0x31, 0xC0]); // xor eax, eax
+    }
+    asm.emit(&[0x5D, 0xC3]); // pop rbp; ret
+    let main_stub_size = asm.pos();
+
+    // 2. Emit position-independent built-in runtime routines
+    let rt_print_i64 = asm.pos();
+    emit_rt_print_i64(&mut asm, false);
+    let rt_println_i64 = asm.pos();
+    emit_rt_print_i64(&mut asm, true);
+    let rt_print_bool = asm.pos();
+    emit_rt_print_bool(&mut asm, false);
+    let rt_println_bool = asm.pos();
+    emit_rt_print_bool(&mut asm, true);
+    let rt_assert = asm.pos();
+    emit_rt_assert(&mut asm);
+    let rt_assert_eq = asm.pos();
+    emit_rt_assert_eq(&mut asm);
+    let rt_panic = asm.pos();
+    emit_rt_panic(&mut asm, b"explicit panic\n");
+
+    let mut fn_offsets: HashMap<String, usize> = HashMap::new();
+    fn_offsets.insert("print_i64".into(), rt_print_i64);
+    fn_offsets.insert("println_i64".into(), rt_println_i64);
+    fn_offsets.insert("print_bool".into(), rt_print_bool);
+    fn_offsets.insert("println_bool".into(), rt_println_bool);
+    fn_offsets.insert("assert".into(), rt_assert);
+    fn_offsets.insert("assert_eq".into(), rt_assert_eq);
+    fn_offsets.insert("panic".into(), rt_panic);
+
+    // 3. Emit all user functions
+    let mut call_fixups: Vec<(usize, String)> = Vec::new();
+    call_fixups.push((main_call_fixup, "main".into()));
+
+    for func in &mir.functions {
+        while !asm.pos().is_multiple_of(16) {
+            asm.emit(&[0x90]); // nop
+        }
+        let off = asm.pos();
+        fn_offsets.insert(func.name.clone(), off);
+        emit_function(&mut asm, func, &ctx, &mut call_fixups, overflow_checks)?;
+    }
+
+    // 4. Patch internal calls and collect external relocations (`ichor_eco_*`, `malloc`, `free`)
+    let mut ext_relocs: Vec<(usize, String)> = Vec::new();
+    for (fixup_pos, callee) in call_fixups {
+        if let Some(&target_off) = fn_offsets.get(&callee) {
+            asm.patch_rel32(fixup_pos, target_off);
+        } else if callee.starts_with("eco_") {
+            ext_relocs.push((fixup_pos, format!("ichor_{}", callee)));
+        } else if callee == "__ichor_alloc" {
+            ext_relocs.push((fixup_pos, "malloc".to_string()));
+        } else if callee == "__ichor_free" {
+            ext_relocs.push((fixup_pos, "free".to_string()));
+        } else {
+            return Err(Diagnostic::error(
+                "E0412",
+                format!("unresolved function `{}` in x86_64 codegen", callee),
+                Span::dummy(),
+            ));
+        }
+    }
+
+    Ok(build_elf64_relocatable(&asm.code, main_stub_size, &ext_relocs))
+}
+
+/// Packages x86_64 machine code and external `R_X86_64_PLT32` call relocations into a
+/// standard ELF64 relocatable object file (`.o`) exporting C-ABI `main`.
+fn build_elf64_relocatable(
+    text: &[u8],
+    main_size: usize,
+    ext_relocs: &[(usize, String)],
+) -> Vec<u8> {
+    // Build .strtab and symbol table (index 0 = STN_UNDEF, index 1 = global `main`, 2.. = UND externs)
+    let mut strtab: Vec<u8> = vec![0];
+    let add_str = |tbl: &mut Vec<u8>, s: &str| -> u32 {
+        let off = tbl.len() as u32;
+        tbl.extend_from_slice(s.as_bytes());
+        tbl.push(0);
+        off
+    };
+
+    let main_name_off = add_str(&mut strtab, "main");
+    let mut ext_sym_indices: HashMap<&str, u32> = HashMap::new();
+    let mut ext_sym_name_offs: Vec<u32> = Vec::new();
+    for (_, sym) in ext_relocs {
+        if !ext_sym_indices.contains_key(sym.as_str()) {
+            let idx = (2 + ext_sym_name_offs.len()) as u32;
+            let noff = add_str(&mut strtab, sym);
+            ext_sym_indices.insert(sym.as_str(), idx);
+            ext_sym_name_offs.push(noff);
+        }
+    }
+
+    let mut symtab: Vec<u8> = Vec::with_capacity((2 + ext_sym_name_offs.len()) * 24);
+    // Symbol 0: STN_UNDEF
+    symtab.extend_from_slice(&[0u8; 24]);
+    // Symbol 1: global STT_FUNC `main` at .text + 0
+    symtab.extend_from_slice(&main_name_off.to_le_bytes()); // st_name
+    symtab.push(0x12); // STB_GLOBAL (1 << 4) | STT_FUNC (2)
+    symtab.push(0); // st_other
+    symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx = .text (1)
+    symtab.extend_from_slice(&0u64.to_le_bytes()); // st_value = 0
+    symtab.extend_from_slice(&(main_size as u64).to_le_bytes()); // st_size
+    // Symbols 2..: UND global symbols
+    for noff in ext_sym_name_offs {
+        symtab.extend_from_slice(&noff.to_le_bytes()); // st_name
+        symtab.push(0x10); // STB_GLOBAL (1 << 4) | STT_NOTYPE (0)
+        symtab.push(0); // st_other
+        symtab.extend_from_slice(&0u16.to_le_bytes()); // st_shndx = SHN_UNDEF (0)
+        symtab.extend_from_slice(&0u64.to_le_bytes()); // st_value
+        symtab.extend_from_slice(&0u64.to_le_bytes()); // st_size
+    }
+
+    // Build .rela.text (R_X86_64_PLT32 = 4, r_addend = -4)
+    let mut rela_text: Vec<u8> = Vec::with_capacity(ext_relocs.len() * 24);
+    for (fixup_pos, sym) in ext_relocs {
+        let sym_idx = ext_sym_indices[sym.as_str()] as u64;
+        let r_info: u64 = (sym_idx << 32) | 4; // R_X86_64_PLT32
+        rela_text.extend_from_slice(&(*fixup_pos as u64).to_le_bytes());
+        rela_text.extend_from_slice(&r_info.to_le_bytes());
+        rela_text.extend_from_slice(&(-4i64).to_le_bytes());
+    }
+
+    // Build .shstrtab
+    let mut shstrtab: Vec<u8> = vec![0];
+    let sh_text_name = add_str(&mut shstrtab, ".text");
+    let sh_rela_name = add_str(&mut shstrtab, ".rela.text");
+    let sh_symtab_name = add_str(&mut shstrtab, ".symtab");
+    let sh_strtab_name = add_str(&mut shstrtab, ".strtab");
+    let sh_shstrtab_name = add_str(&mut shstrtab, ".shstrtab");
+    let sh_gnustack_name = add_str(&mut shstrtab, ".note.GNU-stack");
+
+    // Layout file sections
+    let mut out: Vec<u8> = Vec::with_capacity(
+        64 + text.len() + rela_text.len() + symtab.len() + strtab.len() + shstrtab.len() + 7 * 64 + 64,
+    );
+    out.resize(64, 0); // Reserve ELF64 header
+
+    let align_up = |buf: &mut Vec<u8>, align: usize| {
+        while !buf.len().is_multiple_of(align) {
+            buf.push(0);
+        }
+    };
+
+    align_up(&mut out, 16);
+    let text_off = out.len() as u64;
+    out.extend_from_slice(text);
+
+    align_up(&mut out, 8);
+    let rela_off = out.len() as u64;
+    out.extend_from_slice(&rela_text);
+
+    align_up(&mut out, 8);
+    let symtab_off = out.len() as u64;
+    out.extend_from_slice(&symtab);
+
+    let strtab_off = out.len() as u64;
+    out.extend_from_slice(&strtab);
+
+    let shstrtab_off = out.len() as u64;
+    out.extend_from_slice(&shstrtab);
+
+    let gnustack_off = out.len() as u64;
+
+    align_up(&mut out, 8);
+    let shoff = out.len() as u64;
+
+    // Emit 7 section headers
+    let write_shdr = |buf: &mut Vec<u8>,
+                      sh_name: u32,
+                      sh_type: u32,
+                      sh_flags: u64,
+                      sh_offset: u64,
+                      sh_size: u64,
+                      sh_link: u32,
+                      sh_info: u32,
+                      sh_addralign: u64,
+                      sh_entsize: u64| {
+        buf.extend_from_slice(&sh_name.to_le_bytes());
+        buf.extend_from_slice(&sh_type.to_le_bytes());
+        buf.extend_from_slice(&sh_flags.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+        buf.extend_from_slice(&sh_offset.to_le_bytes());
+        buf.extend_from_slice(&sh_size.to_le_bytes());
+        buf.extend_from_slice(&sh_link.to_le_bytes());
+        buf.extend_from_slice(&sh_info.to_le_bytes());
+        buf.extend_from_slice(&sh_addralign.to_le_bytes());
+        buf.extend_from_slice(&sh_entsize.to_le_bytes());
+    };
+
+    // 0: SHT_NULL
+    write_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    write_shdr(&mut out, sh_text_name, 1, 6, text_off, text.len() as u64, 0, 0, 16, 0);
+    // 2: .rela.text (SHT_RELA=4, SHF_INFO_LINK=0x40, sh_link=.symtab(3), sh_info=.text(1))
+    write_shdr(
+        &mut out,
+        sh_rela_name,
+        4,
+        0x40,
+        rela_off,
+        rela_text.len() as u64,
+        3,
+        1,
+        8,
+        24,
+    );
+    // 3: .symtab (SHT_SYMTAB=2, sh_link=.strtab(4), sh_info=1 (first global symbol))
+    write_shdr(
+        &mut out,
+        sh_symtab_name,
+        2,
+        0,
+        symtab_off,
+        symtab.len() as u64,
+        4,
+        1,
+        8,
+        24,
+    );
+    // 4: .strtab (SHT_STRTAB=3)
+    write_shdr(&mut out, sh_strtab_name, 3, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);
+    // 5: .shstrtab (SHT_STRTAB=3)
+    write_shdr(
+        &mut out,
+        sh_shstrtab_name,
+        3,
+        0,
+        shstrtab_off,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    // 6: .note.GNU-stack (SHT_PROGBITS=1, non-executable)
+    write_shdr(&mut out, sh_gnustack_name, 1, 0, gnustack_off, 0, 0, 0, 1, 0);
+
+    // Fill ELF64 header at offset 0
+    out[0..4].copy_from_slice(b"\x7FELF");
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[7] = 0; // ELFOSABI_NONE
+    out[16..18].copy_from_slice(&1u16.to_le_bytes()); // e_type = ET_REL
+    out[18..20].copy_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
+    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version = 1
+    out[40..48].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+    out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    out[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum
+    out[62..64].copy_from_slice(&5u16.to_le_bytes()); // e_shstrndx = .shstrtab
+
+    out
+}
+
+/// Compiles a native x86_64 MIR program that calls `eco_*` intrinsics by emitting a
+/// relocatable ELF64 `.o` object and linking it with the cached `libichor_eco_rt.a` static
+/// library using `resolved_linker`. Returns `(codegen_us, link_us)`.
+pub fn compile_native_with_eco(
+    mir: &MirProgram,
+    output_path: &Path,
+    overflow_checks: bool,
+    resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<(u128, u128), Diagnostic> {
+    let codegen_start = std::time::Instant::now();
+    let obj_bytes = emit_elf64_relocatable_with_eco(mir, overflow_checks)?;
+    let tmp_obj = crate::cgu::unique_temp_path(output_path, "native_eco.o");
+    std::fs::write(&tmp_obj, &obj_bytes).map_err(|e| {
+        Diagnostic::error(
+            "E0413",
+            format!("failed to write native relocatable object file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let eco_lib = crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
+        None,
+        2,
+        &crate::TargetConfig::default(),
+        crate::SanitizerMode::None,
+        resolved_linker.platform,
+    )?;
+    let codegen_us = codegen_start.elapsed().as_micros();
+
+    let link_start = std::time::Instant::now();
+    let driver = crate::linker::find_link_driver(resolved_linker);
+    let link_args =
+        resolved_linker.build_driver_link_args(driver, crate::linker::default_link_threads());
+    let mut cmd = std::process::Command::new(driver);
+    for arg in &link_args {
+        cmd.arg(arg);
+    }
+    cmd.arg(&tmp_obj).arg(&eco_lib);
+    for flag in resolved_linker.build_eco_link_args() {
+        cmd.arg(flag);
+    }
+    let status = cmd.arg("-o").arg(output_path).output();
+    let link_us = link_start.elapsed().as_micros();
+    let _ = std::fs::remove_file(&tmp_obj);
+
+    match status {
+        Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
+        Ok(out) => Err(Diagnostic::error(
+            "E0413",
+            format!(
+                "native x86_64 eco link failed ({} with {}): {}",
+                driver,
+                resolved_linker.display_name,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0413",
+            format!("failed to invoke linker driver `{}`: {}", driver, e),
+            Span::dummy(),
+        )),
+    }
+}
+
 /// Compiles a single module's MIR into a relocatable x86_64 `NativeModuleArtifact`
 /// with 16-byte-aligned function entries and unresolved `rel32` call fixups.
 pub fn compile_module_artifact(

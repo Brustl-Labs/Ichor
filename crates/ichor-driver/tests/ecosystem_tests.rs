@@ -346,3 +346,257 @@ fn test_ecosystem_examples_run_cleanly() {
         "expected gpu_ui_demo.ichor to export /tmp/ichor_gpu_ui_demo.ppm"
     );
 }
+
+#[test]
+fn test_eco_intrinsics_all_backends_without_c_fallback() {
+    let src = r#"
+fn test_eco_tcp_sqlite_gpu() -> i64 {
+    // 1. TCP loopback listen -> local_port -> connect -> accept -> timeout -> close
+    let lfd = eco_tcp_listen_loopback(0);
+    if lfd < 0 { return 1; }
+    let port = eco_tcp_local_port(lfd);
+    if port <= 0 {
+        eco_tcp_close(lfd);
+        return 2;
+    }
+    let cfd = eco_tcp_connect_loopback(port);
+    if cfd < 0 {
+        eco_tcp_close(lfd);
+        return 3;
+    }
+    let sfd = eco_tcp_accept(lfd);
+    if sfd < 0 {
+        eco_tcp_close(cfd);
+        eco_tcp_close(lfd);
+        return 4;
+    }
+    if eco_tcp_set_timeout_ms(cfd, 1000) != 0 { return 5; }
+    if eco_tcp_close(sfd) != 0 { return 6; }
+    if eco_tcp_close(cfd) != 0 { return 7; }
+    if eco_tcp_close(lfd) != 0 { return 8; }
+
+    // 2. SQLite dynamic bridge (availability + in-memory open/close)
+    if eco_sqlite_is_available() {
+        let db = eco_sqlite_open(0 as u64, 0);
+        if db == (0 as u64) { return 9; }
+        if eco_sqlite_close(db) != 0 { return 10; }
+    }
+
+    // 3. GPU headless rasterizer (including 7-arg eco_gpu_stroke_rect for stack arg ABI)
+    if eco_gpu_backend_kind() != 0 { return 11; }
+    let surf = eco_gpu_surface_create(64, 48);
+    if surf == (0 as u64) { return 12; }
+    if eco_gpu_surface_width(surf) != 64 || eco_gpu_surface_height(surf) != 48 { return 13; }
+    if eco_gpu_clear(surf, 0x112233FF) != 0 { return 14; }
+    if eco_gpu_fill_rect(surf, 4, 4, 20, 20, 0x445566FF) != 0 { return 15; }
+    if eco_gpu_stroke_rect(surf, 2, 2, 30, 30, 2, 0x778899FF) != 0 { return 16; }
+    if eco_gpu_read_pixel(surf, 0, 0) != 0x112233FF { return 17; }
+    if eco_gpu_read_pixel(surf, 10, 10) != 0x445566FF { return 18; }
+    if eco_gpu_read_pixel(surf, 2, 2) != 0x778899FF { return 19; }
+    if eco_gpu_present(surf) != 1 { return 20; }
+    if eco_gpu_surface_destroy(surf) != 0 { return 21; }
+
+    return 0;
+}
+
+fn main() {
+    println_i64(test_eco_tcp_sqlite_gpu());
+}
+"#;
+
+    let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let src_path = std::env::temp_dir().join(format!(
+        "ichor_eco_all_backends_{}_{}.ichor",
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&src_path, src).expect("write eco multi-backend source");
+
+    let cases = [
+        (Backend::Native, 0u8, Some(Backend::Native)),
+        (Backend::Cranelift, 0u8, Some(Backend::Cranelift)),
+        (Backend::Llvm, 2u8, Some(Backend::Llvm)),
+        (Backend::C, 2u8, Some(Backend::C)),
+        (Backend::Auto, 0u8, None),
+    ];
+
+    for (requested, opt_level, expected_exact) in cases {
+        let bin_id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let bin = std::env::temp_dir().join(format!(
+            "ichor_eco_all_backends_bin_{}_{}",
+            std::process::id(),
+            bin_id
+        ));
+        let opts = CompileOptions {
+            backend: requested,
+            opt_level,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            cache_dir: None,
+            ..CompileOptions::default()
+        };
+        let res = compile_file(&src_path, &opts).unwrap_or_else(|diags| {
+            panic!(
+                "failed to compile eco test on {:?}:\n{}",
+                requested,
+                render_diagnostics("eco_all_backends.ichor", src, &diags)
+            );
+        });
+        if let Some(expected) = expected_exact {
+            assert_eq!(
+                res.backend_used,
+                Some(expected),
+                "requested {:?} must not silently fall back (got {:?})",
+                requested,
+                res.backend_used
+            );
+        } else {
+            assert_ne!(
+                res.backend_used,
+                Some(Backend::C),
+                "Backend::Auto at -O0 must not silently fall back to Backend::C for eco_*"
+            );
+        }
+
+        let output = Command::new(&bin)
+            .output_retry()
+            .expect("failed to execute compiled eco test binary");
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "eco test failed on {:?}: stdout={}, stderr={}",
+            requested,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "0",
+            "eco test returned non-zero result on {:?}",
+            requested
+        );
+    }
+
+    let _ = std::fs::remove_file(&src_path);
+}
+
+#[test]
+fn test_eco_stdlib_suites_on_c_llvm_and_cranelift() {
+    let suites = [
+        "std/net/http_test.ichor",
+        "std/db/sqlite_test.ichor",
+        "std/ui/gpu_test.ichor",
+    ];
+    let backends = [
+        (Backend::C, 2u8),
+        (Backend::Llvm, 2u8),
+        (Backend::Cranelift, 0u8),
+    ];
+
+    for suite in suites {
+        let path = workspace_root().join(suite);
+        for (backend, opt_level) in backends {
+            let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let bin = std::env::temp_dir().join(format!(
+                "ichor_eco_suite_{:?}_{}_{}",
+                backend,
+                std::process::id(),
+                id
+            ));
+            let opts = CompileOptions {
+                backend,
+                opt_level,
+                emit: EmitKind::Binary,
+                output_path: Some(bin.clone()),
+                cache_dir: None,
+                ..CompileOptions::default()
+            };
+            let res = compile_file(&path, &opts).unwrap_or_else(|diags| {
+                let src = std::fs::read_to_string(&path).unwrap_or_default();
+                panic!(
+                    "failed to compile `{}` on {:?}:\n{}",
+                    suite,
+                    backend,
+                    render_diagnostics(suite, &src, &diags)
+                );
+            });
+            if matches!(backend, Backend::Llvm | Backend::C) {
+                assert_eq!(
+                    res.backend_used,
+                    Some(backend),
+                    "`{}` must stay on {:?}",
+                    suite,
+                    backend
+                );
+            }
+            let output = Command::new(&bin)
+                .output_retry()
+                .expect("failed to execute suite binary");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "`{}` failed on {:?}: stderr={}",
+                suite,
+                backend,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "0",
+                "`{}` unexpected stdout on {:?}",
+                suite,
+                backend
+            );
+        }
+    }
+}
+
+#[test]
+fn test_non_eco_native_program_keeps_zero_external_linker_fast_path() {
+    let src = r#"
+fn main() {
+    let mut s = 0;
+    let mut i = 1;
+    while i <= 10 {
+        s = s + i;
+        i = i + 1;
+    }
+    println_i64(s);
+}
+"#;
+    let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let src_path = std::env::temp_dir().join(format!(
+        "ichor_pure_native_{}_{}.ichor",
+        std::process::id(),
+        id
+    ));
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_pure_native_bin_{}_{}",
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&src_path, src).expect("write pure native source");
+
+    let opts = CompileOptions {
+        backend: Backend::Native,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let res = compile_file(&src_path, &opts).expect("compile pure native program");
+    assert_eq!(res.backend_used, Some(Backend::Native));
+    assert_eq!(res.timings.linker_used.as_deref(), Some("native-elf64"));
+    assert_eq!(res.timings.link_us, 0);
+
+    let output = Command::new(&bin)
+        .output_retry()
+        .expect("execute pure native binary");
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(&src_path);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "55");
+}

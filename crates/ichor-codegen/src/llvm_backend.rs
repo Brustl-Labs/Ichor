@@ -4111,7 +4111,7 @@ pub fn compile_via_llvm(
     let needs_std_rt = crate::c_backend::program_uses_std_rt_intrinsics(mir);
     let needs_eco = crate::c_backend::program_uses_eco_intrinsics(mir);
     let needs_rt = crate::c_backend::program_uses_rt_bridge(mir);
-    let needs_bridge = needs_sys || needs_sync || needs_std_rt || needs_eco || needs_rt;
+    let needs_bridge = needs_sys || needs_sync || needs_std_rt || needs_rt;
 
     let mut temp_guard = crate::cgu::TempFileGuard::new();
     let mut cgu_paths: Vec<(std::path::PathBuf, std::path::PathBuf)> =
@@ -4136,8 +4136,13 @@ pub fn compile_via_llvm(
         None
     };
 
-    // Compile all N `.ll` CGUs (and optional C11 runtime bridge) to `.o` in parallel.
-    let (cgu_results, rt_result): (Vec<Result<(), Diagnostic>>, Result<(), Diagnostic>) =
+    // Compile all N `.ll` CGUs (and optional C11 runtime bridge + cached eco static lib) in parallel.
+    type LlvmCompileResults = (
+        Vec<Result<(), Diagnostic>>,
+        Result<(), Diagnostic>,
+        Result<Option<std::path::PathBuf>, Diagnostic>,
+    );
+    let (cgu_results, rt_result, eco_result): LlvmCompileResults =
         std::thread::scope(|s| {
             let march_ref = march_flag.as_deref();
             let feat_ref = &parsed_feature_flags;
@@ -4213,8 +4218,6 @@ pub fn compile_via_llvm(
                         rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
                     } else if needs_sync {
                         rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-                    } else if needs_eco {
-                        rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
                     }
                     if needs_std_rt {
                         rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
@@ -4235,10 +4238,6 @@ pub fn compile_via_llvm(
                     }
                     if needs_std_rt {
                         rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
-                        rt_src.push('\n');
-                    }
-                    if needs_eco {
-                        rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
                         rt_src.push('\n');
                     }
                     if needs_rt {
@@ -4289,6 +4288,22 @@ pub fn compile_via_llvm(
                 })
             });
 
+            let eco_handle = if needs_eco {
+                let eco_platform = resolved_linker.platform;
+                Some(s.spawn(move || {
+                    crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
+                        Some("clang"),
+                        opt_level,
+                        target,
+                        crate::SanitizerMode::None,
+                        eco_platform,
+                    )
+                    .map(Some)
+                }))
+            } else {
+                None
+            };
+
             let cgu_res: Vec<Result<(), Diagnostic>> = cgu_handles
                 .into_iter()
                 .map(|h| h.join().expect("LLVM CGU compile thread panicked"))
@@ -4297,13 +4312,18 @@ pub fn compile_via_llvm(
                 Some(h) => h.join().expect("LLVM runtime bridge thread panicked"),
                 None => Ok(()),
             };
-            (cgu_res, rt_res)
+            let eco_res = match eco_handle {
+                Some(h) => h.join().expect("LLVM eco runtime cache thread panicked"),
+                None => Ok(None),
+            };
+            (cgu_res, rt_res, eco_res)
         });
 
     for res in cgu_results {
         res?;
     }
     rt_result?;
+    let cached_eco_lib = eco_result?;
 
     let codegen_us = codegen_start.elapsed().as_micros();
 
@@ -4337,13 +4357,25 @@ pub fn compile_via_llvm(
     if let Some((_, ref rt_o)) = rt_paths {
         link_cmd.arg(rt_o);
     }
+    if let Some(ref eco_lib) = cached_eco_lib {
+        link_cmd.arg(eco_lib);
+    }
     if needs_sync {
         link_cmd.arg("-pthread");
     }
+    let mut has_lm = false;
     if needs_eco {
-        link_cmd.arg("-ldl");
+        for flag in resolved_linker.build_eco_link_args() {
+            if flag == "-lm" {
+                has_lm = true;
+            }
+            link_cmd.arg(flag);
+        }
     }
-    let link_status = link_cmd.arg("-lm").arg("-o").arg(output_path).output();
+    if !has_lm && resolved_linker.platform != crate::linker::TargetPlatform::Windows {
+        link_cmd.arg("-lm");
+    }
+    let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
     drop(temp_guard);
 

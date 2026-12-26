@@ -261,17 +261,18 @@ fn compile_mir_into_module(
     }
 
     // Declare cross-module user functions actually referenced by calls in this module as Imports
-    if !external_fns.is_empty() {
-        let mut called_names: HashSet<&str> = HashSet::new();
-        for func in &mir.functions {
-            for bb in &func.blocks {
-                for stmt in &bb.stmts {
-                    if let MirStmt::Call { callee, .. } = stmt {
-                        called_names.insert(callee.as_str());
-                    }
+    let mut called_names: HashSet<&str> = HashSet::new();
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    called_names.insert(callee.as_str());
                 }
             }
         }
+    }
+
+    if !external_fns.is_empty() {
         for ext in external_fns {
             if defined_names.contains(ext.name.as_str()) || !called_names.contains(ext.name.as_str())
             {
@@ -299,6 +300,40 @@ fn compile_mir_into_module(
                 ext.name.clone(),
                 (fid, ext.return_type.clone(), ext.params.clone()),
             );
+        }
+    }
+
+    // Declare any called `eco_*` runtime intrinsics as external C ABI imports (`ichor_eco_*`)
+    let mut eco_callees: Vec<&str> = called_names
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("eco_"))
+        .collect();
+    eco_callees.sort_unstable();
+    for callee in eco_callees {
+        if let Some((param_tys, ret_ty)) =
+            crate::ecosystem_runtime_c::eco_intrinsic_signature(callee)
+        {
+            let mut sig = module.make_signature();
+            sig.call_conv = cc;
+            for pty in param_tys {
+                sig.params.push(AbiParam::new(clif_scalar_type(pty, ptr_ty)));
+            }
+            if ret_ty != Type::Unit {
+                sig.returns
+                    .push(AbiParam::new(clif_scalar_type(&ret_ty, ptr_ty)));
+            }
+            let sym = format!("ichor_{}", callee);
+            let fid = module
+                .declare_function(&sym, Linkage::Import, &sig)
+                .map_err(|e| {
+                    Diagnostic::error(
+                        "E0425",
+                        format!("cranelift declare `{}`: {}", sym, e),
+                        Span::dummy(),
+                    )
+                })?;
+            user_funcs.insert(callee.to_string(), (fid, ret_ty, param_tys.to_vec()));
         }
     }
 
@@ -1381,12 +1416,21 @@ fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
 }
 
 /// Links one or more Cranelift `.o` object files together with the Cranelift runtime shim
-/// (`rt_obj`) using the resolved native linker (`mold`, `lld`, or system linker).
-/// Returns `link_us`.
+/// (`rt_obj`) and optional cached `libichor_eco_rt.a` static library using the resolved native
+/// linker (`mold`, `lld`, or system linker). Returns `link_us`.
 pub fn link_objects_via_cranelift(
     obj_paths: &[PathBuf],
     output_path: &Path,
     resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_eco(obj_paths, output_path, resolved_linker, None)
+}
+
+pub fn link_objects_via_cranelift_with_eco(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    eco_static_lib: Option<&Path>,
 ) -> Result<u128, Diagnostic> {
     let rt_obj = ensure_runtime_shim_object()?;
 
@@ -1401,7 +1445,14 @@ pub fn link_objects_via_cranelift(
     for obj in obj_paths {
         cmd.arg(obj);
     }
-    let status = cmd.arg(&rt_obj).arg("-o").arg(output_path).output();
+    cmd.arg(&rt_obj);
+    if let Some(eco_lib) = eco_static_lib {
+        cmd.arg(eco_lib);
+        for flag in resolved_linker.build_eco_link_args() {
+            cmd.arg(flag);
+        }
+    }
+    let status = cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
 
     match status {
@@ -1445,9 +1496,25 @@ pub fn compile_via_cranelift(
     })?;
 
     let _rt_obj = ensure_runtime_shim_object()?;
+    let eco_lib = if crate::c_backend::program_uses_eco_intrinsics(mir) {
+        Some(crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
+            None,
+            opt_level,
+            &crate::TargetConfig::default(),
+            crate::SanitizerMode::None,
+            resolved_linker.platform,
+        )?)
+    } else {
+        None
+    };
     let codegen_us = codegen_start.elapsed().as_micros();
 
-    let res = link_objects_via_cranelift(std::slice::from_ref(&tmp_obj), output_path, resolved_linker);
+    let res = link_objects_via_cranelift_with_eco(
+        std::slice::from_ref(&tmp_obj),
+        output_path,
+        resolved_linker,
+        eco_lib.as_deref(),
+    );
     let _ = std::fs::remove_file(&tmp_obj);
     let link_us = res?;
     Ok((codegen_us, link_us))
