@@ -1,0 +1,926 @@
+use std::collections::HashMap;
+use std::fmt;
+
+use ichor_ast::*;
+use ichor_span::{Diagnostic, Span};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    I64,
+    I32,
+    U64,
+    F64,
+    Bool,
+    Unit,
+    Struct(String),
+    Ref { mutable: bool, inner: Box<Type> },
+    Box(Box<Type>),
+    Array { elem: Box<Type>, len: usize },
+}
+
+impl Type {
+    pub fn is_copy(&self) -> bool {
+        match self {
+            Type::I64 | Type::I32 | Type::U64 | Type::F64 | Type::Bool | Type::Unit => true,
+            Type::Ref { mutable: false, .. } => true,
+            Type::Array { elem, .. } => elem.is_copy(),
+            Type::Box(_) | Type::Struct(_) | Type::Ref { mutable: true, .. } => false,
+        }
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self, Type::I64 | Type::I32 | Type::U64)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Type::I64 | Type::I32 | Type::U64 | Type::F64)
+    }
+
+    pub fn needs_drop(&self, structs: &HashMap<String, StructInfo>) -> bool {
+        match self {
+            Type::Box(_) => true,
+            Type::Struct(name) => structs
+                .get(name)
+                .map(|s| s.fields.iter().any(|(_, ty)| ty.needs_drop(structs)))
+                .unwrap_or(false),
+            Type::Array { elem, .. } => elem.needs_drop(structs),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::I64 => write!(f, "i64"),
+            Type::I32 => write!(f, "i32"),
+            Type::U64 => write!(f, "u64"),
+            Type::F64 => write!(f, "f64"),
+            Type::Bool => write!(f, "bool"),
+            Type::Unit => write!(f, "()"),
+            Type::Struct(s) => write!(f, "{}", s),
+            Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
+            Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
+            Type::Box(inner) => write!(f, "Box<{}>", inner),
+            Type::Array { elem, len } => write!(f, "[{}; {}]", elem, len),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StructInfo {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<(String, bool, Type)>,
+    pub return_type: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypedProgram {
+    pub structs: HashMap<String, StructInfo>,
+    pub functions: HashMap<String, FnSig>,
+    pub expr_types: HashMap<usize, Type>,
+}
+
+pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    let mut structs = HashMap::new();
+    let mut functions = HashMap::new();
+    let mut errors = Vec::new();
+
+    // Pass 1a: register struct names so fields can reference other structs
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            if structs.contains_key(&s.name) {
+                errors.push(Diagnostic::error(
+                    "E0200",
+                    format!("duplicate struct definition `{}`", s.name),
+                    s.span,
+                ));
+            } else {
+                structs.insert(
+                    s.name.clone(),
+                    StructInfo {
+                        name: s.name.clone(),
+                        fields: Vec::new(),
+                        span: s.span,
+                    },
+                );
+            }
+        }
+    }
+
+    // Pass 1b: resolve struct field types
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            let mut resolved_fields = Vec::new();
+            for field in &s.fields {
+                match resolve_type(&field.ty, &structs) {
+                    Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
+                    Err(e) => errors.push(e),
+                }
+            }
+            if let Some(info) = structs.get_mut(&s.name) {
+                info.fields = resolved_fields;
+            }
+        }
+    }
+
+    // Pass 1c: resolve function signatures
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if functions.contains_key(&f.name) {
+                errors.push(Diagnostic::error(
+                    "E0201",
+                    format!("duplicate function definition `{}`", f.name),
+                    f.span,
+                ));
+                continue;
+            }
+            let mut params = Vec::new();
+            for p in &f.params {
+                match resolve_type(&p.ty, &structs) {
+                    Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                    Err(e) => errors.push(e),
+                }
+            }
+            let return_type = match &f.return_type {
+                Some(rt) => match resolve_type(rt, &structs) {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        errors.push(e);
+                        Type::Unit
+                    }
+                },
+                None => Type::Unit,
+            };
+            functions.insert(
+                f.name.clone(),
+                FnSig {
+                    name: f.name.clone(),
+                    params,
+                    return_type,
+                    span: f.span,
+                },
+            );
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    // Pass 2: check function bodies (parallelized across threads for large programs)
+    let fns: Vec<&FnDef> = program
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Function(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+
+    let mut expr_types = HashMap::new();
+
+    if fns.len() >= 32 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(fns.len());
+        let chunk_size = (fns.len() + num_threads - 1) / num_threads;
+        let results: Vec<(HashMap<usize, Type>, Vec<Diagnostic>)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in fns.chunks(chunk_size) {
+                let structs_ref = &structs;
+                let funcs_ref = &functions;
+                handles.push(scope.spawn(move || {
+                    let mut local_types = HashMap::new();
+                    let mut local_errs = Vec::new();
+                    for f in chunk {
+                        let mut checker = FnChecker::new(structs_ref, funcs_ref, &f.name);
+                        checker.check_fn(f);
+                        local_types.extend(checker.expr_types);
+                        local_errs.extend(checker.errors);
+                    }
+                    (local_types, local_errs)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (lt, le) in results {
+            expr_types.extend(lt);
+            errors.extend(le);
+        }
+    } else {
+        for f in fns {
+            let mut checker = FnChecker::new(&structs, &functions, &f.name);
+            checker.check_fn(f);
+            expr_types.extend(checker.expr_types);
+            errors.extend(checker.errors);
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(TypedProgram {
+            structs,
+            functions,
+            expr_types,
+        })
+    } else {
+        Err(errors)
+    }
+}
+
+fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {
+    match &ty.kind {
+        TypeExprKind::Unit => Ok(Type::Unit),
+        TypeExprKind::Named(name) => match name.as_str() {
+            "i64" => Ok(Type::I64),
+            "i32" => Ok(Type::I32),
+            "u64" => Ok(Type::U64),
+            "f64" => Ok(Type::F64),
+            "bool" => Ok(Type::Bool),
+            other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
+            other => Err(Diagnostic::error(
+                "E0202",
+                format!("unknown type `{}`", other),
+                ty.span,
+            )),
+        },
+        TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(resolve_type(inner, structs)?),
+        }),
+        TypeExprKind::Box(inner) => Ok(Type::Box(Box::new(resolve_type(inner, structs)?))),
+        TypeExprKind::Array { elem, len } => Ok(Type::Array {
+            elem: Box::new(resolve_type(elem, structs)?),
+            len: *len,
+        }),
+    }
+}
+
+struct FnChecker<'a> {
+    structs: &'a HashMap<String, StructInfo>,
+    functions: &'a HashMap<String, FnSig>,
+    expected_return: Type,
+    scopes: Vec<HashMap<String, Type>>,
+    expr_types: HashMap<usize, Type>,
+    errors: Vec<Diagnostic>,
+    loop_depth: usize,
+}
+
+impl<'a> FnChecker<'a> {
+    fn new(
+        structs: &'a HashMap<String, StructInfo>,
+        functions: &'a HashMap<String, FnSig>,
+        fn_name: &str,
+    ) -> Self {
+        let expected_return = functions
+            .get(fn_name)
+            .map(|s| s.return_type.clone())
+            .unwrap_or(Type::Unit);
+        Self {
+            structs,
+            functions,
+            expected_return,
+            scopes: vec![HashMap::new()],
+            expr_types: HashMap::new(),
+            errors: Vec::new(),
+            loop_depth: 0,
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Type> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(ty) = scope.get(name) {
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, name: String, ty: Type) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, ty);
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDef) {
+        if let Some(sig) = self.functions.get(&f.name) {
+            for (name, _, ty) in &sig.params {
+                self.insert(name.clone(), ty.clone());
+            }
+        }
+        let body_ty = self.check_block(&f.body, Some(&self.expected_return.clone()));
+        if self.expected_return != Type::Unit {
+            if let Some(tail) = &f.body.tail_expr {
+                if body_ty != self.expected_return {
+                    self.errors.push(Diagnostic::error(
+                        "E0203",
+                        format!(
+                            "mismatched return type: expected `{}`, found `{}`",
+                            self.expected_return, body_ty
+                        ),
+                        tail.span,
+                    ));
+                }
+            } else if !block_always_returns(&f.body) {
+                self.errors.push(Diagnostic::error(
+                    "E0204",
+                    format!(
+                        "function `{}` may exit without returning `{}`",
+                        f.name, self.expected_return
+                    ),
+                    f.span,
+                ));
+            }
+        }
+    }
+
+    fn check_block(&mut self, block: &Block, expected_tail: Option<&Type>) -> Type {
+        self.scopes.push(HashMap::new());
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        let ty = if let Some(tail) = &block.tail_expr {
+            self.check_expr(tail, expected_tail)
+        } else {
+            Type::Unit
+        };
+        self.scopes.pop();
+        ty
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Let { name, ty, init, .. } => {
+                let annotated = ty.as_ref().and_then(|t| match resolve_type(t, self.structs) {
+                    Ok(rt) => Some(rt),
+                    Err(e) => {
+                        self.errors.push(e);
+                        None
+                    }
+                });
+                let init_ty = self.check_expr(init, annotated.as_ref());
+                let final_ty = if let Some(ann) = annotated {
+                    if ann != init_ty {
+                        self.errors.push(Diagnostic::error(
+                            "E0205",
+                            format!(
+                                "type mismatch in `let {}`: expected `{}`, found `{}`",
+                                name, ann, init_ty
+                            ),
+                            init.span,
+                        ));
+                    }
+                    ann
+                } else {
+                    init_ty
+                };
+                self.insert(name.clone(), final_ty);
+            }
+            StmtKind::Assign { target, value } => {
+                let target_ty = self.check_expr(target, None);
+                let val_ty = self.check_expr(value, Some(&target_ty));
+                if target_ty != val_ty {
+                    self.errors.push(Diagnostic::error(
+                        "E0206",
+                        format!(
+                            "type mismatch in assignment: cannot assign `{}` to `{}`",
+                            val_ty, target_ty
+                        ),
+                        value.span,
+                    ));
+                }
+            }
+            StmtKind::Expr(e) => {
+                self.check_expr(e, None);
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cond_ty = self.check_expr(cond, Some(&Type::Bool));
+                if cond_ty != Type::Bool {
+                    self.errors.push(Diagnostic::error(
+                        "E0207",
+                        format!("`if` condition must be `bool`, found `{}`", cond_ty),
+                        cond.span,
+                    ));
+                }
+                self.check_block(then_block, None);
+                if let Some(eb) = else_block {
+                    self.check_block(eb, None);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                let cond_ty = self.check_expr(cond, Some(&Type::Bool));
+                if cond_ty != Type::Bool {
+                    self.errors.push(Diagnostic::error(
+                        "E0208",
+                        format!("`while` condition must be `bool`, found `{}`", cond_ty),
+                        cond.span,
+                    ));
+                }
+                self.loop_depth += 1;
+                self.check_block(body, None);
+                self.loop_depth -= 1;
+            }
+            StmtKind::Return(opt_expr) => {
+                let expected = self.expected_return.clone();
+                let actual = match opt_expr {
+                    Some(e) => self.check_expr(e, Some(&expected)),
+                    None => Type::Unit,
+                };
+                if actual != expected {
+                    self.errors.push(Diagnostic::error(
+                        "E0203",
+                        format!(
+                            "mismatched return type: expected `{}`, found `{}`",
+                            expected, actual
+                        ),
+                        stmt.span,
+                    ));
+                }
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    self.errors.push(Diagnostic::error(
+                        "E0209",
+                        "`break` outside of a loop",
+                        stmt.span,
+                    ));
+                }
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.errors.push(Diagnostic::error(
+                        "E0210",
+                        "`continue` outside of a loop",
+                        stmt.span,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
+        let ty = match &expr.kind {
+            ExprKind::IntLit(_) => match expected {
+                Some(Type::I32) => Type::I32,
+                Some(Type::U64) => Type::U64,
+                _ => Type::I64,
+            },
+            ExprKind::FloatLit(_) => Type::F64,
+            ExprKind::BoolLit(_) => Type::Bool,
+            ExprKind::UnitLit => Type::Unit,
+            ExprKind::Ident(name) => match self.lookup(name) {
+                Some(t) => t,
+                None => {
+                    self.errors.push(Diagnostic::error(
+                        "E0211",
+                        format!("undefined variable `{}`", name),
+                        expr.span,
+                    ));
+                    Type::I64
+                }
+            },
+            ExprKind::Unary { op, expr: inner } => {
+                let inner_ty = self.check_expr(inner, expected);
+                match op {
+                    UnaryOp::Neg => {
+                        if !matches!(inner_ty, Type::I64 | Type::I32 | Type::F64) {
+                            self.errors.push(Diagnostic::error(
+                                "E0212",
+                                format!("cannot apply unary `-` to type `{}`", inner_ty),
+                                expr.span,
+                            ));
+                        }
+                        inner_ty
+                    }
+                    UnaryOp::Not => {
+                        if inner_ty != Type::Bool {
+                            self.errors.push(Diagnostic::error(
+                                "E0212",
+                                format!("cannot apply `!` to type `{}`", inner_ty),
+                                expr.span,
+                            ));
+                        }
+                        Type::Bool
+                    }
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let lhs_ty = self.check_expr(lhs, None);
+                let rhs_ty = self.check_expr(rhs, Some(&lhs_ty));
+                if lhs_ty != rhs_ty {
+                    self.errors.push(Diagnostic::error(
+                        "E0213",
+                        format!(
+                            "mismatched operand types for `{:?}`: `{}` and `{}`",
+                            op, lhs_ty, rhs_ty
+                        ),
+                        expr.span,
+                    ));
+                }
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                        if !lhs_ty.is_numeric() {
+                            self.errors.push(Diagnostic::error(
+                                "E0214",
+                                format!("arithmetic operator requires numeric type, found `{}`", lhs_ty),
+                                expr.span,
+                            ));
+                        }
+                        lhs_ty
+                    }
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
+                        if !lhs_ty.is_integer() {
+                            self.errors.push(Diagnostic::error(
+                                "E0214",
+                                format!("bitwise operator requires integer type, found `{}`", lhs_ty),
+                                expr.span,
+                            ));
+                        }
+                        lhs_ty
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => Type::Bool,
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        if !lhs_ty.is_numeric() {
+                            self.errors.push(Diagnostic::error(
+                                "E0214",
+                                format!("comparison requires numeric type, found `{}`", lhs_ty),
+                                expr.span,
+                            ));
+                        }
+                        Type::Bool
+                    }
+                    BinaryOp::And | BinaryOp::Or => {
+                        if lhs_ty != Type::Bool {
+                            self.errors.push(Diagnostic::error(
+                                "E0214",
+                                format!("logical operator requires `bool`, found `{}`", lhs_ty),
+                                expr.span,
+                            ));
+                        }
+                        Type::Bool
+                    }
+                }
+            }
+            ExprKind::Borrow { mutable, expr: inner } => {
+                let inner_ty = self.check_expr(inner, None);
+                Type::Ref {
+                    mutable: *mutable,
+                    inner: Box::new(inner_ty),
+                }
+            }
+            ExprKind::Deref(inner) => {
+                let inner_ty = self.check_expr(inner, None);
+                match inner_ty {
+                    Type::Ref { inner, .. } => *inner,
+                    Type::Box(inner) => *inner,
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0215",
+                            format!("cannot dereference type `{}`", other),
+                            expr.span,
+                        ));
+                        other
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
+            ExprKind::StructLit { name, fields } => {
+                let Some(info) = self.structs.get(name) else {
+                    self.errors.push(Diagnostic::error(
+                        "E0216",
+                        format!("unknown struct `{}`", name),
+                        expr.span,
+                    ));
+                    return Type::Struct(name.clone());
+                };
+                if fields.len() != info.fields.len() {
+                    self.errors.push(Diagnostic::error(
+                        "E0217",
+                        format!(
+                            "struct `{}` expects {} fields, found {}",
+                            name,
+                            info.fields.len(),
+                            fields.len()
+                        ),
+                        expr.span,
+                    ));
+                }
+                for (fname, fexpr) in fields {
+                    if let Some((_, expected_ty)) = info.fields.iter().find(|(n, _)| n == fname) {
+                        let actual = self.check_expr(fexpr, Some(expected_ty));
+                        if &actual != expected_ty {
+                            self.errors.push(Diagnostic::error(
+                                "E0218",
+                                format!(
+                                    "field `{}` of `{}` expects `{}`, found `{}`",
+                                    fname, name, expected_ty, actual
+                                ),
+                                fexpr.span,
+                            ));
+                        }
+                    } else {
+                        self.errors.push(Diagnostic::error(
+                            "E0219",
+                            format!("struct `{}` has no field `{}`", name, fname),
+                            fexpr.span,
+                        ));
+                    }
+                }
+                Type::Struct(name.clone())
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let base_ty = self.check_expr(base, None);
+                let struct_name = match &base_ty {
+                    Type::Struct(n) => Some(n.as_str()),
+                    Type::Ref { inner, .. } => match inner.as_ref() {
+                        Type::Struct(n) => Some(n.as_str()),
+                        _ => None,
+                    },
+                    Type::Box(inner) => match inner.as_ref() {
+                        Type::Struct(n) => Some(n.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(sname) = struct_name {
+                    if let Some(info) = self.structs.get(sname) {
+                        if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == field) {
+                            fty.clone()
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0219",
+                                format!("struct `{}` has no field `{}`", sname, field),
+                                expr.span,
+                            ));
+                            Type::I64
+                        }
+                    } else {
+                        Type::I64
+                    }
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E0220",
+                        format!("cannot access field `{}` on type `{}`", field, base_ty),
+                        expr.span,
+                    ));
+                    Type::I64
+                }
+            }
+            ExprKind::ArrayLit(elems) => {
+                let expected_elem = match expected {
+                    Some(Type::Array { elem, .. }) => Some(elem.as_ref()),
+                    _ => None,
+                };
+                if elems.is_empty() {
+                    let elem_ty = expected_elem.cloned().unwrap_or(Type::I64);
+                    Type::Array {
+                        elem: Box::new(elem_ty),
+                        len: 0,
+                    }
+                } else {
+                    let first_ty = self.check_expr(&elems[0], expected_elem);
+                    for e in &elems[1..] {
+                        let t = self.check_expr(e, Some(&first_ty));
+                        if t != first_ty {
+                            self.errors.push(Diagnostic::error(
+                                "E0221",
+                                format!(
+                                    "array element type mismatch: expected `{}`, found `{}`",
+                                    first_ty, t
+                                ),
+                                e.span,
+                            ));
+                        }
+                    }
+                    Type::Array {
+                        elem: Box::new(first_ty),
+                        len: elems.len(),
+                    }
+                }
+            }
+            ExprKind::ArrayRepeat { value, len } => {
+                let expected_elem = match expected {
+                    Some(Type::Array { elem, .. }) => Some(elem.as_ref()),
+                    _ => None,
+                };
+                let elem_ty = self.check_expr(value, expected_elem);
+                Type::Array {
+                    elem: Box::new(elem_ty),
+                    len: *len,
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let base_ty = self.check_expr(base, None);
+                let idx_ty = self.check_expr(index, Some(&Type::I64));
+                if !idx_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0222",
+                        format!("array index must be an integer, found `{}`", idx_ty),
+                        index.span,
+                    ));
+                }
+                match base_ty {
+                    Type::Array { elem, .. } => *elem,
+                    Type::Ref { inner, .. } => match *inner {
+                        Type::Array { elem, .. } => *elem,
+                        other => {
+                            self.errors.push(Diagnostic::error(
+                                "E0223",
+                                format!("cannot index into type `{}`", other),
+                                expr.span,
+                            ));
+                            Type::I64
+                        }
+                    },
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0223",
+                            format!("cannot index into type `{}`", other),
+                            expr.span,
+                        ));
+                        Type::I64
+                    }
+                }
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                let from_ty = self.check_expr(inner, None);
+                match resolve_type(ty, self.structs) {
+                    Ok(to_ty) => {
+                        if !(from_ty.is_numeric() || from_ty == Type::Bool)
+                            || !to_ty.is_numeric()
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "E0224",
+                                format!("invalid cast from `{}` to `{}`", from_ty, to_ty),
+                                expr.span,
+                            ));
+                        }
+                        to_ty
+                    }
+                    Err(e) => {
+                        self.errors.push(e);
+                        from_ty
+                    }
+                }
+            }
+        };
+        self.expr_types.insert(expr.id, ty.clone());
+        ty
+    }
+
+    fn check_call(&mut self, callee: &str, args: &[Expr], span: Span) -> Type {
+        // Built-in intrinsics
+        match callee {
+            "print_i64" | "println_i64" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::I64));
+                    if t != Type::I64 {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects `i64`, found `{}`", callee, t),
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::Unit;
+            }
+            "print_f64" | "println_f64" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::F64));
+                    if t != Type::F64 {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects `f64`, found `{}`", callee, t),
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::Unit;
+            }
+            "print_bool" | "println_bool" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                } else {
+                    let t = self.check_expr(&args[0], Some(&Type::Bool));
+                    if t != Type::Bool {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects `bool`, found `{}`", callee, t),
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::Unit;
+            }
+            "box_new" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`box_new` expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Box(Box::new(Type::I64));
+                }
+                let inner = self.check_expr(&args[0], None);
+                return Type::Box(Box::new(inner));
+            }
+            _ => {}
+        }
+
+        let Some(sig) = self.functions.get(callee) else {
+            self.errors.push(Diagnostic::error(
+                "E0227",
+                format!("undefined function `{}`", callee),
+                span,
+            ));
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return Type::Unit;
+        };
+
+        if args.len() != sig.params.len() {
+            self.errors.push(Diagnostic::error(
+                "E0225",
+                format!(
+                    "function `{}` expects {} arguments, found {}",
+                    callee,
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+
+        for (arg, (_, _, expected_ty)) in args.iter().zip(sig.params.iter()) {
+            let actual = self.check_expr(arg, Some(expected_ty));
+            if &actual != expected_ty {
+                self.errors.push(Diagnostic::error(
+                    "E0226",
+                    format!(
+                        "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
+                        callee, expected_ty, actual
+                    ),
+                    arg.span,
+                ));
+            }
+        }
+
+        sig.return_type.clone()
+    }
+}
+
+fn block_always_returns(block: &Block) -> bool {
+    if block.tail_expr.is_some() {
+        return true;
+    }
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Return(_) => return true,
+            StmtKind::If {
+                then_block,
+                else_block: Some(eb),
+                ..
+            } => {
+                if block_always_returns(then_block) && block_always_returns(eb) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}

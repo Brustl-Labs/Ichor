@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+*.o
+*.out
+*.exe
+*.c.tmp
+.ichor-cache/
+benchmarks/bin/

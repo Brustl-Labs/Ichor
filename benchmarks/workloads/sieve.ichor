@@ -1,0 +1,33 @@
+fn sieve_once() -> i64 {
+    let mut is_prime: [i64; 10000] = [1; 10000];
+    is_prime[0] = 0;
+    is_prime[1] = 0;
+    let mut p = 2;
+    while p * p < 10000 {
+        if is_prime[p] == 1 {
+            let mut m = p * p;
+            while m < 10000 {
+                is_prime[m] = 0;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+    let mut count = 0;
+    let mut i = 0;
+    while i < 10000 {
+        count += is_prime[i];
+        i += 1;
+    }
+    return count;
+}
+
+fn main() {
+    let mut total = 0;
+    let mut iter = 0;
+    while iter < 1500 {
+        total += sieve_once();
+        iter += 1;
+    }
+    println_i64(total);
+}
