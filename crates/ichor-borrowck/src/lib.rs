@@ -701,7 +701,10 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 self.check_expr(inner, true);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                if matches!(callee.as_str(), "size_of" | "align_of" | "offset_of") {
+                    return;
+                }
                 let mut temp_holders = Vec::new();
                 for arg in args {
                     if let ExprKind::Borrow { mutable, expr: inner } = &arg.kind {

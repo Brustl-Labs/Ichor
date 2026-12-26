@@ -1,0 +1,33 @@
+// Conformance fixture: @layout(SoA) + @align(64) on a simulation record.
+
+@layout(SoA)
+@align(64)
+struct Particle {
+    px: f64,
+    py: f64,
+    vx: f64,
+    vy: f64,
+    mass: f64,
+}
+
+fn step_particle(p: &mut Particle, dt: f64) {
+    p.px = p.px + p.vx * dt;
+    p.py = p.py + p.vy * dt;
+}
+
+fn main() -> i64 {
+    println_i64(size_of(Particle));
+    println_i64(align_of(Particle));
+
+    let mut p = Particle {
+        px: 1.0,
+        py: 2.0,
+        vx: 3.0,
+        vy: 4.0,
+        mass: 5.0,
+    };
+    step_particle(&mut p, 0.5);
+    println_f64(p.px);
+    println_f64(p.py);
+    return 0;
+}

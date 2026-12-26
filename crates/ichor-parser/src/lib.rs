@@ -134,7 +134,7 @@ impl<'a> Parser<'a> {
                         self.sync_item();
                     }
                 }
-                TokenKind::Struct => {
+                TokenKind::Struct | TokenKind::At => {
                     if let Ok(s) = self.parse_struct() {
                         items.push(Item::Struct(s));
                     } else {
@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Fn | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
+            TokenKind::Fn | TokenKind::Struct | TokenKind::At | TokenKind::Import | TokenKind::Eof
         ) {
             self.bump();
         }
@@ -187,8 +187,124 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_struct_attrs(&mut self) -> Result<(StructAttrs, Option<Span>), ()> {
+        let mut attrs = StructAttrs::default();
+        let mut first_span: Option<Span> = None;
+        let mut explicit_repr = false;
+
+        while self.check(&TokenKind::At) {
+            let at_span = self.bump().span;
+            if first_span.is_none() {
+                first_span = Some(at_span);
+            }
+            let (attr_name, name_span) = self.expect_ident()?;
+            self.expect(&TokenKind::LParen, "`(`")?;
+            match attr_name.as_str() {
+                "repr" => {
+                    let (arg, arg_span) = self.expect_ident()?;
+                    let kind = match arg.as_str() {
+                        "C" => ReprKind::C,
+                        "packed" => ReprKind::Packed,
+                        "ichor" | "Ichor" => ReprKind::Ichor,
+                        _ => {
+                            self.errors.push(Diagnostic::error(
+                                "E0115",
+                                format!(
+                                    "unknown `@repr` argument `{}` (expected `C`, `packed`, or `ichor`)",
+                                    arg
+                                ),
+                                arg_span,
+                            ));
+                            return Err(());
+                        }
+                    };
+                    if explicit_repr && attrs.repr != kind {
+                        self.errors.push(Diagnostic::error(
+                            "E0116",
+                            "conflicting `@repr(...)` attributes on struct",
+                            at_span.merge(arg_span),
+                        ));
+                        return Err(());
+                    }
+                    attrs.repr = kind;
+                    explicit_repr = true;
+                }
+                "align" => {
+                    let tok = self.peek().clone();
+                    match tok.kind {
+                        TokenKind::IntLit(n) => {
+                            self.bump();
+                            if n <= 0 || (n as usize & (n as usize - 1)) != 0 {
+                                self.errors.push(Diagnostic::error(
+                                    "E0242",
+                                    format!(
+                                        "`@align({})` requires a positive power-of-two alignment",
+                                        n
+                                    ),
+                                    tok.span,
+                                ));
+                                return Err(());
+                            }
+                            let align_val = n as usize;
+                            attrs.align = Some(attrs.align.map_or(align_val, |prev| prev.max(align_val)));
+                        }
+                        _ => {
+                            self.errors.push(Diagnostic::error(
+                                "E0117",
+                                format!(
+                                    "expected positive power-of-two integer literal in `@align(...)`, found `{:?}`",
+                                    tok.kind
+                                ),
+                                tok.span,
+                            ));
+                            return Err(());
+                        }
+                    }
+                }
+                "layout" => {
+                    let (arg, arg_span) = self.expect_ident()?;
+                    match arg.as_str() {
+                        "SoA" => {
+                            attrs.layout_soa = true;
+                        }
+                        "AoS" => {
+                            attrs.layout_soa = false;
+                        }
+                        _ => {
+                            self.errors.push(Diagnostic::error(
+                                "E0118",
+                                format!(
+                                    "unknown `@layout` argument `{}` (expected `SoA` or `AoS`)",
+                                    arg
+                                ),
+                                arg_span,
+                            ));
+                            return Err(());
+                        }
+                    }
+                }
+                _ => {
+                    self.errors.push(Diagnostic::error(
+                        "E0115",
+                        format!(
+                            "unknown struct attribute `@{}` (expected `@repr`, `@align`, or `@layout`)",
+                            attr_name
+                        ),
+                        at_span.merge(name_span),
+                    ));
+                    return Err(());
+                }
+            }
+            self.expect(&TokenKind::RParen, "`)`")?;
+        }
+
+        Ok((attrs, first_span))
+    }
+
     fn parse_struct(&mut self) -> Result<StructDef, ()> {
-        let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
+        let (attrs, attr_start) = self.parse_struct_attrs()?;
+        let kw_start = self.expect(&TokenKind::Struct, "`struct`")?.span;
+        let start = attr_start.unwrap_or(kw_start);
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut fields = Vec::new();
@@ -205,6 +321,7 @@ impl<'a> Parser<'a> {
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(StructDef {
             name,
+            attrs,
             fields,
             span: start.merge(end),
         })

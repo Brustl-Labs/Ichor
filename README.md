@@ -43,7 +43,7 @@ Ichor source files use the `.ichor` file extension.
 
 ### CLI Options
 ```text
-ichor build <file.ichor> [-o <out>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--lto=none|thin] [--pgo-generate[=<dir>]|--pgo-use=<path>] [--emit=tokens|ast|mir|c|llvm-ir|clif] [--cache] [--timings]
+ichor build <file.ichor> [-o <out>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--lto=none|thin] [--pgo-generate[=<dir>]|--pgo-use=<path>] [--emit=tokens|ast|mir|layout|c|llvm-ir|clif] [--cache] [--timings]
 ichor run   <file.ichor> [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--timings]
 ichor check <file.ichor> [--timings]
 ```
@@ -122,7 +122,8 @@ See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for tem
 
 ## Architecture
 
-See [docs/architecture.md](docs/architecture.md) for a deep dive into the compiler pipeline, ownership/borrow verification model, MIR drop elaboration, and codegen backends.
+- See [docs/architecture.md](docs/architecture.md) for a deep dive into the compiler pipeline, ownership/borrow verification model, MIR drop elaboration, and codegen backends.
+- See [docs/layout-and-ir-aliasing.md](docs/layout-and-ir-aliasing.md) for the normative specification covering default ABI-free struct layout, niche packing, `@repr(C)` / `@repr(packed)` / `@align(N)` / `@layout(SoA)`, monomorphization, zero-cost iterators, and Ownership-to-LLVM IR aliasing rules.
 
 ## License
 

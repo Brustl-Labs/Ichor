@@ -1,0 +1,71 @@
+// Conformance fixture: ABI-free default struct layout vs @repr(C), @repr(packed), and @align(64).
+
+struct HotRecord {
+    active: bool,
+    timestamp: i64,
+    flags: bool,
+    version: i32,
+}
+
+@repr(C)
+struct CRecord {
+    active: bool,
+    timestamp: i64,
+    flags: bool,
+    version: i32,
+}
+
+@repr(packed)
+struct WireHeader {
+    version: bool,
+    length: i64,
+    crc: i32,
+}
+
+@align(64)
+struct CacheLineCounter {
+    count: i64,
+    epoch: i64,
+}
+
+fn main() -> i64 {
+    // 1. Default ABI-free layout reorders fields by descending alignment:
+    //    timestamp (+0, 8B), version (+8, 4B), active (+12, 1B), flags (+13, 1B) => size 16, align 8
+    println_i64(size_of(HotRecord));
+    println_i64(align_of(HotRecord));
+    println_i64(offset_of(HotRecord, timestamp));
+    println_i64(offset_of(HotRecord, version));
+    println_i64(offset_of(HotRecord, active));
+    println_i64(offset_of(HotRecord, flags));
+
+    // 2. @repr(C) preserves declaration order:
+    //    active (+0), timestamp (+8), flags (+16), version (+20) => size 24, align 8
+    println_i64(size_of(CRecord));
+    println_i64(align_of(CRecord));
+    println_i64(offset_of(CRecord, active));
+    println_i64(offset_of(CRecord, timestamp));
+    println_i64(offset_of(CRecord, flags));
+    println_i64(offset_of(CRecord, version));
+
+    // 3. @repr(packed) eliminates all padding:
+    //    version (+0, 1B), length (+1, 8B), crc (+9, 4B) => size 13, align 1
+    println_i64(size_of(WireHeader));
+    println_i64(align_of(WireHeader));
+    println_i64(offset_of(WireHeader, length));
+    println_i64(offset_of(WireHeader, crc));
+
+    // 4. @align(64) pads to cache-line boundary:
+    //    size 64, align 64
+    println_i64(size_of(CacheLineCounter));
+    println_i64(align_of(CacheLineCounter));
+
+    // Verify runtime field access works accurately on reordered, C, packed, and aligned structs
+    let hr = HotRecord { active: true, timestamp: 1000, flags: false, version: 7 as i32 };
+    let cr = CRecord { active: true, timestamp: 2000, flags: true, version: 9 as i32 };
+    let wh = WireHeader { version: true, length: 42, crc: 11 as i32 };
+    let cl = CacheLineCounter { count: 55, epoch: 3 };
+
+    let total = hr.timestamp + cr.timestamp + wh.length + cl.count + (hr.version as i64) + (cr.version as i64) + (wh.crc as i64) + cl.epoch;
+    println_i64(total);
+    return 0;
+}

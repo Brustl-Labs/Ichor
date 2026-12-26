@@ -27,8 +27,12 @@ pub struct FieldLayout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructLayout {
     pub name: String,
+    pub repr: ReprKind,
+    pub explicit_align: Option<usize>,
+    pub layout_soa: bool,
     pub size: usize,
     pub align: usize,
+    pub padding_bytes: usize,
     pub fields: Vec<FieldLayout>,
 }
 
@@ -188,37 +192,82 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
 }
 
 /// Computes deterministic struct layouts (handles nested structs via fixed-point iteration).
+///
+/// - Default (`ReprKind::Ichor`): ABI-free layout that reorders fields by descending alignment,
+///   then descending size, then ascending declaration order to eliminate avoidable padding.
+/// - `@repr(C)` (`ReprKind::C`): preserves declaration order with C ABI natural alignment.
+/// - `@repr(packed)` (`ReprKind::Packed`): preserves declaration order with alignment = 1.
+/// - `@align(N)`: raises the struct's alignment to `max(natural_align, N)` and rounds total size
+///   up to a multiple of `align`.
 pub fn compute_struct_layouts(structs: &[StructInfo]) -> HashMap<String, StructLayout> {
     let mut map: HashMap<String, StructLayout> = HashMap::new();
     // Iterate up to structs.len() + 1 times so nested structs converge regardless of order.
     for _ in 0..=structs.len() {
         let mut changed = false;
         for s in structs {
+            let repr = s.attrs.repr;
+            let explicit_align = s.attrs.align;
+
+            // Gather (decl_index, name, ty, TypeLayout)
+            let mut ordered: Vec<(usize, &String, &Type, TypeLayout)> = s
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(idx, (fname, fty))| (idx, fname, fty, layout_of(fty, &map)))
+                .collect();
+
+            if repr == ReprKind::Ichor {
+                // Deterministic ABI-free ordering:
+                // 1. Field alignment descending
+                // 2. Field size descending
+                // 3. Original declaration index ascending
+                ordered.sort_by(|a, b| {
+                    b.3.align
+                        .cmp(&a.3.align)
+                        .then_with(|| b.3.size.cmp(&a.3.size))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+            }
+
             let mut offset = 0usize;
             let mut max_align = 1usize;
-            let mut fields = Vec::with_capacity(s.fields.len());
-            for (fname, fty) in &s.fields {
-                let fl = layout_of(fty, &map);
-                offset = align_up(offset, fl.align);
+            let mut sum_field_sizes = 0usize;
+            let mut fields = Vec::with_capacity(ordered.len());
+
+            for (_, fname, fty, fl) in ordered {
+                let effective_align = if repr == ReprKind::Packed { 1 } else { fl.align };
+                offset = align_up(offset, effective_align);
                 fields.push(FieldLayout {
                     name: fname.clone(),
                     ty: fty.clone(),
                     offset,
                     size: fl.size,
-                    align: fl.align,
+                    align: effective_align,
                 });
                 offset += fl.size;
-                max_align = max_align.max(fl.align);
+                sum_field_sizes += fl.size;
+                max_align = max_align.max(effective_align);
             }
-            let total_size = if fields.is_empty() {
-                1
-            } else {
-                align_up(offset, max_align).max(1)
+
+            let struct_align = match explicit_align {
+                Some(a) => max_align.max(a),
+                None => max_align,
             };
+            let total_size = if fields.is_empty() {
+                align_up(1, struct_align)
+            } else {
+                align_up(offset, struct_align).max(1)
+            };
+            let padding_bytes = total_size.saturating_sub(sum_field_sizes);
+
             let new_layout = StructLayout {
                 name: s.name.clone(),
+                repr,
+                explicit_align,
+                layout_soa: s.attrs.layout_soa,
                 size: total_size,
-                align: max_align,
+                align: struct_align,
+                padding_bytes,
                 fields,
             };
             if map.get(&s.name) != Some(&new_layout) {
@@ -231,6 +280,47 @@ pub fn compute_struct_layouts(structs: &[StructInfo]) -> HashMap<String, StructL
         }
     }
     map
+}
+
+/// Formats computed `.ichor` struct layouts in a deterministic, human-readable report
+/// for `--emit=layout`.
+pub fn format_layouts(mir: &MirProgram) -> String {
+    let mut out = String::new();
+    let mut names: Vec<&String> = mir.layouts.keys().collect();
+    names.sort();
+    for name in names {
+        let sl = &mir.layouts[name];
+        let repr_str = match sl.repr {
+            ReprKind::Ichor => "ichor (ABI-free)",
+            ReprKind::C => "C",
+            ReprKind::Packed => "packed",
+        };
+        out.push_str(&format!(
+            "struct {} [repr={}, layout={}, size={}, align={}, padding={}] {{\n",
+            sl.name,
+            repr_str,
+            if sl.layout_soa { "SoA" } else { "AoS" },
+            sl.size,
+            sl.align,
+            sl.padding_bytes
+        ));
+        for fl in &sl.fields {
+            if sl.layout_soa {
+                let col_align = fl.align.max(sl.explicit_align.unwrap_or(1));
+                out.push_str(&format!(
+                    "  column {}: {} (elem_size={}, col_align={}, aos_offset={})\n",
+                    fl.name, fl.ty, fl.size, col_align, fl.offset
+                ));
+            } else {
+                out.push_str(&format!(
+                    "  +{:<4} {}: {} (size={}, align={})\n",
+                    fl.offset, fl.name, fl.ty, fl.size, fl.align
+                ));
+            }
+        }
+        out.push_str("}\n");
+    }
+    out
 }
 
 fn alias_meta_for_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> AliasMeta {
@@ -799,6 +889,40 @@ impl<'a> MirBuilder<'a> {
                 Operand::Copy(Place::Local(tmp))
             }
             ExprKind::Call { callee, args } => {
+                if callee == "size_of" || callee == "align_of" {
+                    let type_name = match &args[0].kind {
+                        ExprKind::Ident(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let target_ty = match type_name {
+                        "i64" => Type::I64,
+                        "i32" => Type::I32,
+                        "u64" => Type::U64,
+                        "f64" => Type::F64,
+                        "bool" => Type::Bool,
+                        other => Type::Struct(other.to_string()),
+                    };
+                    let tl = layout_of(&target_ty, self.layouts);
+                    let val = if callee == "size_of" { tl.size } else { tl.align };
+                    return Operand::ConstInt(val as i64, Type::I64);
+                }
+                if callee == "offset_of" {
+                    let struct_name = match &args[0].kind {
+                        ExprKind::Ident(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let field_name = match &args[1].kind {
+                        ExprKind::Ident(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let off = self
+                        .layouts
+                        .get(struct_name)
+                        .and_then(|sl| sl.fields.iter().find(|f| f.name == field_name))
+                        .map(|f| f.offset)
+                        .unwrap_or(0);
+                    return Operand::ConstInt(off as i64, Type::I64);
+                }
                 if callee == "box_new" {
                     let arg_op = self.lower_expr(&args[0]);
                     let inner_ty = match &ty {
