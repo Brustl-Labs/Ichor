@@ -1,0 +1,57 @@
+// Portable SIMD standard library helpers (`import std::simd;`).
+//
+// Built-in portable vector type `Simd<T, N>` supports integer (`i8`, `u8`,
+// `i16`, `u16`, `i32`, `u32`, `i64`, `u64`), floating-point (`f32`, `f64`),
+// and mask (`bool`) lanes with power-of-two lane counts `N in {2, 4, 8, 16, 32, 64}`.
+
+fn simd_has_avx2() -> bool {
+    return cpu_has_avx2();
+}
+
+fn simd_has_fma() -> bool {
+    return cpu_has_fma();
+}
+
+fn simd_has_sse4_2() -> bool {
+    return cpu_has_sse4_2();
+}
+
+fn simd_f32x8_splat(v: f32) -> Simd<f32, 8> {
+    return Simd<f32, 8>::splat(v);
+}
+
+fn simd_i32x8_splat(v: i32) -> Simd<i32, 8> {
+    return Simd<i32, 8>::splat(v);
+}
+
+fn simd_u8x32_splat(v: u8) -> Simd<u8, 32> {
+    return Simd<u8, 32>::splat(v);
+}
+
+fn simd_f64x4_splat(v: f64) -> Simd<f64, 4> {
+    return Simd<f64, 4>::splat(v);
+}
+
+fn simd_f32x8_fma(a: Simd<f32, 8>, b: Simd<f32, 8>, c: Simd<f32, 8>) -> Simd<f32, 8> {
+    return simd_fma(a, b, c);
+}
+
+fn simd_f32x8_dot(a: Simd<f32, 8>, b: Simd<f32, 8>) -> f32 {
+    let prod = a * b;
+    return simd_reduce_add(prod);
+}
+
+fn simd_i32x8_sum(v: Simd<i32, 8>) -> i32 {
+    return simd_reduce_add(v);
+}
+
+fn simd_u8x32_count_eq(v: Simd<u8, 32>, target: u8) -> i64 {
+    let mask = simd_eq(v, Simd<u8, 32>::splat(target));
+    let mut bits = simd_bitmask(mask);
+    let mut count = 0;
+    while bits != 0 {
+        bits = bits & (bits - 1);
+        count += 1;
+    }
+    return count;
+}

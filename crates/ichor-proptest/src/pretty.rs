@@ -62,6 +62,16 @@ fn write_struct(s: &StructDef, out: &mut String) {
 }
 
 fn write_fn(f: &FnDef, out: &mut String) {
+    for attr in &f.attrs {
+        out.push_str("#[");
+        out.push_str(&attr.name);
+        if !attr.args.is_empty() {
+            out.push('(');
+            out.push_str(&attr.args.join(", "));
+            out.push(')');
+        }
+        out.push_str("]\n");
+    }
     out.push_str("fn ");
     out.push_str(&f.name);
     out.push('(');
@@ -115,6 +125,13 @@ pub fn write_type(ty: &TypeExpr, out: &mut String) {
             out.push_str("; ");
             out.push_str(&len.to_string());
             out.push(']');
+        }
+        TypeExprKind::Simd { elem, lanes } => {
+            out.push_str("Simd<");
+            write_type(elem, out);
+            out.push_str(", ");
+            out.push_str(&lanes.to_string());
+            out.push('>');
         }
     }
 }
@@ -281,6 +298,19 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             }
             out.push(')');
         }
+        ExprKind::SimdAssociatedCall { ty, method, args } => {
+            write_type(ty, out);
+            out.push_str("::");
+            out.push_str(method);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(a, out);
+            }
+            out.push(')');
+        }
         ExprKind::StructLit { name, fields } => {
             out.push_str(name);
             out.push_str(" { ");
@@ -434,6 +464,16 @@ fn type_eq(a: &TypeExpr, b: &TypeExpr) -> bool {
             TypeExprKind::Array { elem: ex, len: lx },
             TypeExprKind::Array { elem: ey, len: ly },
         ) => lx == ly && type_eq(ex, ey),
+        (
+            TypeExprKind::Simd {
+                elem: ex,
+                lanes: lx,
+            },
+            TypeExprKind::Simd {
+                elem: ey,
+                lanes: ly,
+            },
+        ) => lx == ly && type_eq(ex, ey),
         _ => false,
     }
 }
@@ -554,6 +594,23 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
                 args: ay,
             },
         ) => cx == cy && ax.len() == ay.len() && ax.iter().zip(ay).all(|(x, y)| expr_eq(x, y)),
+        (
+            ExprKind::SimdAssociatedCall {
+                ty: tx,
+                method: mx,
+                args: ax,
+            },
+            ExprKind::SimdAssociatedCall {
+                ty: ty_b,
+                method: my,
+                args: ay,
+            },
+        ) => {
+            type_eq(tx, ty_b)
+                && mx == my
+                && ax.len() == ay.len()
+                && ax.iter().zip(ay).all(|(x, y)| expr_eq(x, y))
+        }
         (
             ExprKind::StructLit {
                 name: nx,

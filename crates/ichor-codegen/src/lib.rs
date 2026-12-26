@@ -38,12 +38,60 @@ pub enum PgoMode {
     Use(PathBuf),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetConfig {
+    /// Static target CPU selection (`-C target-cpu=...`, e.g., `native`, `x86-64`).
+    pub target_cpu: Option<String>,
+    /// Static target feature flags (`-C target-feature=+avx2,+fma,-bmi2`).
+    pub target_features: Vec<String>,
+    /// Explicit opt-in for fast-math reordering and FMA contraction (false by default).
+    pub fast_math: bool,
+}
+
+/// Validates and normalizes a single target feature token (e.g. `+avx2`, `-sse4_2`, `bmi1`)
+/// into `(enabled, llvm_feature_name, clang_flag_suffix)`.
+pub fn parse_target_feature(raw: &str) -> Result<(bool, &'static str, &'static str), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty target feature".to_string());
+    }
+    let (enabled, name) = if let Some(rest) = trimmed.strip_prefix('+') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        (false, rest)
+    } else {
+        (true, trimmed)
+    };
+    let (llvm_name, clang_name) = match name {
+        "sse2" => ("sse2", "sse2"),
+        "sse4_1" | "sse4.1" => ("sse4.1", "sse4.1"),
+        "sse4_2" | "sse4.2" => ("sse4.2", "sse4.2"),
+        "avx" => ("avx", "avx"),
+        "avx2" => ("avx2", "avx2"),
+        "fma" => ("fma", "fma"),
+        "bmi1" | "bmi" => ("bmi", "bmi"),
+        "bmi2" => ("bmi2", "bmi2"),
+        "popcnt" => ("popcnt", "popcnt"),
+        "lzcnt" => ("lzcnt", "lzcnt"),
+        "f16c" => ("f16c", "f16c"),
+        "avx512f" => ("avx512f", "avx512f"),
+        other => {
+            return Err(format!(
+                "unsupported target feature `{}` (supported: sse2, sse4_1, sse4_2, avx, avx2, fma, bmi1, bmi2, popcnt, lzcnt, f16c, avx512f)",
+                other
+            ));
+        }
+    };
+    Ok((enabled, llvm_name, clang_name))
+}
+
 #[derive(Debug, Clone)]
 pub struct CodegenOptions {
     pub backend: Backend,
     pub opt_level: u8,
     pub lto: LtoMode,
     pub pgo: PgoMode,
+    pub target: TargetConfig,
 }
 
 impl Default for CodegenOptions {
@@ -53,6 +101,7 @@ impl Default for CodegenOptions {
             opt_level: 2,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            target: TargetConfig::default(),
         }
     }
 }
@@ -62,11 +111,52 @@ pub fn emit_c_source(mir: &MirProgram) -> String {
 }
 
 pub fn emit_llvm_ir(mir: &MirProgram) -> String {
-    llvm_backend::generate_llvm_ir(mir)
+    llvm_backend::generate_llvm_ir_with_target(mir, &TargetConfig::default())
+}
+
+pub fn emit_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+    llvm_backend::generate_llvm_ir_with_target(mir, target)
 }
 
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
     cranelift_backend::emit_clif_ir(mir, opt_level)
+}
+
+fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
+    if target.target_cpu.is_some() || !target.target_features.is_empty() {
+        return true;
+    }
+    for f in &mir.functions {
+        if f.multiversion.is_some() {
+            return true;
+        }
+        if matches!(f.return_type, ichor_typeck::Type::Simd { .. }) {
+            return true;
+        }
+        for l in &f.locals {
+            if matches!(l.ty, ichor_typeck::Type::Simd { .. }) {
+                return true;
+            }
+        }
+        for bb in &f.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    ichor_mir::MirStmt::SimdStore { .. } => return true,
+                    ichor_mir::MirStmt::Assign(_, ichor_mir::Rvalue::SimdOp(_)) => return true,
+                    ichor_mir::MirStmt::Call { callee, .. }
+                        if matches!(
+                            callee.as_str(),
+                            "cpu_has_avx2" | "cpu_has_fma" | "cpu_has_sse4_2"
+                        ) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn compile_to_executable(
@@ -94,6 +184,8 @@ pub fn compile_to_executable(
         Backend::Auto => {
             if uses_c_runtime_intrinsics(mir) {
                 Backend::C
+            } else if program_requires_llvm(mir, &options.target) {
+                Backend::Llvm
             } else if options.opt_level == 0 {
                 if x86_64_backend::supports_program(mir) {
                     Backend::Native
@@ -124,11 +216,12 @@ pub fn compile_to_executable(
                 options.opt_level,
                 options.lto,
                 &options.pgo,
+                &options.target,
             )?;
             Ok(Backend::Llvm)
         }
         Backend::C => {
-            c_backend::compile_via_c(mir, output_path, options.opt_level)?;
+            c_backend::compile_via_c(mir, output_path, options.opt_level, &options.target)?;
             Ok(Backend::C)
         }
         Backend::Auto => Err(Diagnostic::error(

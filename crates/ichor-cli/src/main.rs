@@ -2,9 +2,43 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    check_file, compile_file, default_output_path, load_source_file, render_diagnostics, Backend,
-    CompileOptions, EmitKind, LtoMode, PgoMode,
+    check_file, compile_file, default_output_path, load_source_file, parse_target_feature,
+    render_diagnostics, Backend, CompileOptions, EmitKind, LtoMode, PgoMode,
 };
+
+fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), String> {
+    if let Some(cpu) = flag.strip_prefix("target-cpu=") {
+        if cpu.is_empty() {
+            return Err("`-C target-cpu=` requires a CPU name (e.g. `native`, `x86-64`)".into());
+        }
+        options.target.target_cpu = Some(cpu.to_string());
+        Ok(())
+    } else if let Some(feats) = flag.strip_prefix("target-feature=") {
+        if feats.is_empty() {
+            return Err("`-C target-feature=` requires a comma-separated feature list (e.g. `+avx2,+fma`)".into());
+        }
+        for tok in feats.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            parse_target_feature(trimmed)?;
+            options.target.target_features.push(trimmed.to_string());
+        }
+        Ok(())
+    } else if flag == "fast-math" || flag == "fast-math=true" {
+        options.target.fast_math = true;
+        Ok(())
+    } else if flag == "fast-math=false" {
+        options.target.fast_math = false;
+        Ok(())
+    } else {
+        Err(format!(
+            "unknown `-C` codegen option `{}` (supported: target-cpu=<cpu>, target-feature=<list>, fast-math)",
+            flag
+        ))
+    }
+}
 
 fn print_usage() {
     eprintln!(
@@ -20,6 +54,9 @@ fn print_usage() {
          \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
          \t--opt=0|1|2|3                             Optimization level (default: 2)\n\
+         \t-C target-cpu=<cpu>                       Static target CPU (e.g. native, x86-64)\n\
+         \t-C target-feature=<features>              Static ISA features (+sse4_2,+avx,+avx2,+fma,+bmi1,+bmi2)\n\
+         \t-C fast-math                              Opt-in to fast-math reordering and FMA contraction\n\
          \t--lto=none|thin                           Link-time optimization for LLVM backend\n\
          \t--pgo-generate[=<dir>]                    Enable PGO profile generation (LLVM backend)\n\
          \t--pgo-use=<path>                          Enable PGO profile use (LLVM backend)\n\
@@ -71,6 +108,22 @@ fn main() -> ExitCode {
             options.output_path = Some(PathBuf::from(&args[i + 1]));
             i += 2;
             continue;
+        } else if arg == "-C" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-C` requires a codegen option argument");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = parse_codegen_flag(&args[i + 1], &mut options) {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-C") {
+            if let Err(e) = parse_codegen_flag(val, &mut options) {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
         } else if arg == "--release" {
             if !explicit_backend {
                 options.backend = Backend::Llvm;

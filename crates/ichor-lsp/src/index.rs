@@ -269,6 +269,7 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Ref { mutable: true, inner } => format!("&mut {}", format_type_expr(inner)),
         TypeExprKind::Box(inner) => format!("Box<{}>", format_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("[{}; {}]", format_type_expr(elem), len),
+        TypeExprKind::Simd { elem, lanes } => format!("Simd<{}, {}>", format_type_expr(elem), lanes),
     }
 }
 
@@ -491,7 +492,7 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, index: &mut FileIndex) {
         TypeExprKind::Ref { inner, .. } | TypeExprKind::Box(inner) => {
             visit_type_expr(inner, uri, index);
         }
-        TypeExprKind::Array { elem, .. } => {
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
             visit_type_expr(elem, uri, index);
         }
         TypeExprKind::Unit => {}
@@ -746,6 +747,12 @@ fn visit_expr(
         ExprKind::Cast { expr: inner, ty } => {
             visit_expr(inner, uri, tokens, typed, scopes, index);
             visit_type_expr(ty, uri, index);
+        }
+        ExprKind::SimdAssociatedCall { ty, args, .. } => {
+            visit_type_expr(ty, uri, index);
+            for arg in args {
+                visit_expr(arg, uri, tokens, typed, scopes, index);
+            }
         }
         ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::UnitLit => {}
     }

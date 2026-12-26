@@ -1,0 +1,732 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ichor_driver::{
+    check_source, compile_file, compile_source, Backend, CompileOptions, EmitKind, TargetConfig,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = if ext.is_empty() {
+        format!("ichor_simd_{}_{}_{}", prefix, pid, id)
+    } else {
+        format!("ichor_simd_{}_{}_{}.{}", prefix, pid, id, ext)
+    };
+    std::env::temp_dir().join(name)
+}
+
+fn build_and_run(src: &str, name: &str, opts: CompileOptions) -> (i32, String) {
+    let bin = temp_path(name, "");
+    let mut full_opts = opts;
+    full_opts.output_path = Some(bin.clone());
+    compile_source(src, &full_opts).unwrap_or_else(|diags| {
+        panic!("compilation failed for `{}`: {:#?}", name, diags);
+    });
+    let out = Command::new(&bin).output().expect("execute compiled binary");
+    let _ = std::fs::remove_file(&bin);
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    (code, stdout)
+}
+
+fn disassemble_fn(bin: &Path, symbol_substr: &str) -> String {
+    let objdump = Command::new("objdump")
+        .arg("-d")
+        .arg(bin)
+        .output()
+        .expect("run objdump -d");
+    assert!(objdump.status.success(), "objdump failed");
+    let disasm = String::from_utf8_lossy(&objdump.stdout);
+    let mut collecting = false;
+    let mut out = String::new();
+    for line in disasm.lines() {
+        if line.ends_with(">:") {
+            collecting = line.contains(symbol_substr);
+        }
+        if collecting {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn test_simd_f32x8_i32x8_u8x32_kernels_and_ops() {
+    let src = r#"
+fn kernel_f32x8(a: &[f32; 16], b: &[f32; 16], out: &mut [f32; 16]) -> f32 {
+    let va = Simd<f32, 8>::load(a, 0);
+    let vb = Simd<f32, 8>::load(b, 0);
+    let vc = Simd<f32, 8>::splat(2.0);
+    let vf = simd_fma(va, vb, vc);
+    let sum_v = vf + va - Simd<f32, 8>::splat(1.0);
+    simd_store(out, 0, sum_v);
+
+    // Shuffle reverse first 4 and last 4
+    let rev = simd_shuffle(va, vb, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let lane0 = simd_extract(rev, 0);
+    let upd = simd_insert(rev, 0, lane0 + 1.0);
+    simd_store(out, 8, upd);
+
+    // Comparisons, select, any/all/bitmask
+    let mask = simd_gt(va, Simd<f32, 8>::splat(4.0));
+    let selected = simd_select(mask, va, Simd<f32, 8>::splat(0.0));
+    let rsum = simd_reduce_add(selected);
+    let rmin = simd_reduce_min(va);
+    let rmax = simd_reduce_max(va);
+
+    let mut bonus = 0.0 as f32;
+    if simd_any(mask) && !simd_all(mask) {
+        bonus = simd_bitmask(mask) as f32;
+    }
+    return rsum + rmin + rmax + bonus;
+}
+
+fn kernel_i32x8(a: &[i32; 8], b: &[i32; 8]) -> i32 {
+    let va = Simd<i32, 8>::from_array(*a);
+    let vb = Simd<i32, 8>::from_array(*b);
+    let sum = va + vb;
+    let diff = va - vb;
+    let prod = sum * Simd<i32, 8>::splat(2);
+    let masked = simd_select(simd_ge(va, Simd<i32, 8>::splat(5)), prod, diff);
+    let arr = simd_to_array(masked);
+    return simd_reduce_add(masked) + arr[0] + simd_reduce_min(va) + simd_reduce_max(vb);
+}
+
+fn kernel_u8x32(buf: &[u8; 32], out: &mut [u8; 32]) -> i64 {
+    let v = Simd<u8, 32>::load(buf, 0);
+    let ones = Simd<u8, 32>::splat(1);
+    let inc = v + ones;
+    simd_store(out, 0, inc);
+    let eq_mask = simd_eq(v, Simd<u8, 32>::splat(7));
+    let bits = simd_bitmask(eq_mask);
+    let total = simd_reduce_add(inc) as i64;
+    return total + (bits as i64);
+}
+
+fn kernel_masked_load_store(src: &[f32; 8], dst: &mut [f32; 8]) -> f32 {
+    let idx = Simd<i32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let mask = simd_lt(idx, Simd<i32, 8>::splat(4));
+    let loaded = Simd<f32, 8>::load_masked(src, 0, mask, Simd<f32, 8>::splat(10.0));
+    simd_store_masked(dst, 0, mask, loaded + Simd<f32, 8>::splat(1.0));
+    return simd_reduce_add(loaded);
+}
+
+fn main() {
+    let a: [f32; 16] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let b: [f32; 16] = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut out_f = [0.0 as f32; 16];
+    let rf = kernel_f32x8(&a, &b, &mut out_f);
+    // selected (>4): 5+6+7+8 = 26, rmin = 1, rmax = 8, bitmask = 0b11110000 = 240 => 275
+    println_i64(rf as i64);
+    // out_f[0] = (1*2 + 2) + 1 - 1 = 4, out_f[8] = 8 + 1 = 9
+    println_i64(out_f[0] as i64);
+    println_i64(out_f[8] as i64);
+
+    let ia: [i32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let ib: [i32; 8] = [10, 10, 10, 10, 10, 10, 10, 10];
+    let ri = kernel_i32x8(&ia, &ib);
+    // lanes 0..3 (<5): diff = -9,-8,-7,-6 (sum -30); lanes 4..7 (>=5): (ia+ib)*2 = 30,32,34,36 (sum 132)
+    // reduce_add = 102, arr[0] = -9, rmin = 1, rmax = 10 => 104
+    println_i64(ri as i64);
+
+    let mut ub = [2 as u8; 32];
+    ub[0] = 7;
+    ub[3] = 7;
+    let mut uout = [0 as u8; 32];
+    let ru = kernel_u8x32(&ub, &mut uout);
+    // inc: 30 lanes of 3 (90) + 2 lanes of 8 (16) = 106; bits = (1<<0)|(1<<3) = 9 => 115
+    println_i64(ru);
+
+    let msrc: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 99.0, 99.0, 99.0, 99.0];
+    let mut mdst: [f32; 8] = [50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0];
+    let rm = kernel_masked_load_store(&msrc, &mut mdst);
+    // loaded = [1, 2, 3, 4, 10, 10, 10, 10] => sum = 50
+    // mdst = [2, 3, 4, 5, 50, 50, 50, 50] => mdst[0]=2, mdst[4]=50
+    println_i64(rm as i64);
+    println_i64(mdst[0] as i64);
+    println_i64(mdst[4] as i64);
+}
+"#;
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 3,
+        target: TargetConfig {
+            target_cpu: Some("native".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (code, stdout) = build_and_run(src, "kernels_all", opts);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "275\n4\n9\n104\n115\n50\n2\n50\n");
+}
+
+#[test]
+fn test_simd_disassembly_contains_avx2_and_fma_with_target_cpu_native() {
+    let src = r#"
+fn fma_f32x8(a: &[f32; 8], b: &[f32; 8], c: &[f32; 8], out: &mut [f32; 8]) {
+    let va = Simd<f32, 8>::load(a, 0);
+    let vb = Simd<f32, 8>::load(b, 0);
+    let vc = Simd<f32, 8>::load(c, 0);
+    let r = simd_fma(va, vb, vc);
+    simd_store(out, 0, r);
+}
+
+fn add_i32x8(a: &[i32; 8], b: &[i32; 8], out: &mut [i32; 8]) {
+    let va = Simd<i32, 8>::load(a, 0);
+    let vb = Simd<i32, 8>::load(b, 0);
+    simd_store(out, 0, va + vb);
+}
+
+fn add_u8x32(a: &[u8; 32], b: &[u8; 32], out: &mut [u8; 32]) {
+    let va = Simd<u8, 32>::load(a, 0);
+    let vb = Simd<u8, 32>::load(b, 0);
+    simd_store(out, 0, va + vb);
+}
+
+fn main() {
+    let a = [1.0 as f32; 8];
+    let b = [2.0 as f32; 8];
+    let c = [3.0 as f32; 8];
+    let mut of = [0.0 as f32; 8];
+    fma_f32x8(&a, &b, &c, &mut of);
+
+    let ia = [1 as i32; 8];
+    let ib = [2 as i32; 8];
+    let mut oi = [0 as i32; 8];
+    add_i32x8(&ia, &ib, &mut oi);
+
+    let ua = [3 as u8; 32];
+    let ub = [4 as u8; 32];
+    let mut ou = [0 as u8; 32];
+    add_u8x32(&ua, &ub, &mut ou);
+
+    println_i64((of[0] as i64) + (oi[0] as i64) + (ou[0] as i64));
+}
+"#;
+    // Check LLVM IR lowers directly to native <N x T> vector ops (no scalar fallback loops)
+    let ir_res = compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            target: TargetConfig {
+                target_cpu: Some("native".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("emit llvm ir");
+    let ir = ir_res.emitted_text.unwrap();
+    assert!(ir.contains("<8 x float>"), "expected <8 x float> in IR");
+    assert!(ir.contains("<8 x i32>"), "expected <8 x i32> in IR");
+    assert!(ir.contains("<32 x i8>"), "expected <32 x i8> in IR");
+    assert!(
+        ir.contains("@llvm.fma.v8f32"),
+        "expected @llvm.fma.v8f32 intrinsic in IR"
+    );
+
+    // Compile binary with -C target-cpu=native and verify objdump disassembly
+    let bin = temp_path("simd_disasm", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            target: TargetConfig {
+                target_cpu: Some("native".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("compile native simd binary");
+
+    let fma_asm = disassemble_fn(&bin, "ichor_fn_fma_f32x8");
+    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32x8");
+    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8x32");
+
+    assert!(
+        fma_asm.contains("%ymm") && fma_asm.contains("vfmadd"),
+        "expected AVX2 %ymm + vfmadd in fma_f32x8, got:\n{}",
+        fma_asm
+    );
+    assert!(
+        i32_asm.contains("%ymm") && i32_asm.contains("vpaddd"),
+        "expected AVX2 %ymm + vpaddd in add_i32x8, got:\n{}",
+        i32_asm
+    );
+    assert!(
+        u8_asm.contains("%ymm") && u8_asm.contains("vpaddb"),
+        "expected AVX2 %ymm + vpaddb in add_u8x32, got:\n{}",
+        u8_asm
+    );
+
+    let out = Command::new(&bin).output().expect("run binary");
+    let _ = std::fs::remove_file(&bin);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "15\n");
+}
+
+#[test]
+fn test_scalar_slice_add_and_dot_product_autovectorization() {
+    let src = r#"
+fn slice_add(a: &[f32; 1024], b: &[f32; 1024], out: &mut [f32; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+#[fast_math]
+fn dot_product(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let a = [1.5 as f32; 1024];
+    let b = [2.0 as f32; 1024];
+    let mut out = [0.0 as f32; 1024];
+    slice_add(&a, &b, &mut out);
+    let d = dot_product(&a, &b);
+    println_i64((out[0] as i64) + (d as i64));
+}
+"#;
+    let target = TargetConfig {
+        target_cpu: Some("native".into()),
+        ..Default::default()
+    };
+
+    // 1. Verify LLVM IR carries noalias, align, dereferenceable, and !llvm.loop metadata
+    let ir = compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            target: target.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("emit IR")
+    .emitted_text
+    .unwrap();
+    assert!(ir.contains("noalias"), "expected noalias metadata in IR");
+    assert!(
+        ir.contains("dereferenceable("),
+        "expected dereferenceable metadata in IR"
+    );
+    assert!(
+        ir.contains("!llvm.loop"),
+        "expected !llvm.loop vectorization metadata in IR"
+    );
+
+    // 2. Compile and verify objdump confirms AVX2 vectorization on both loops
+    let bin = temp_path("autovec", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            target,
+            ..Default::default()
+        },
+    )
+    .expect("compile autovec");
+
+    let add_asm = disassemble_fn(&bin, "ichor_fn_slice_add");
+    let dot_asm = disassemble_fn(&bin, "ichor_fn_dot_product");
+    assert!(
+        (add_asm.contains("%ymm") || add_asm.contains("%xmm")) && add_asm.contains("vaddps"),
+        "expected auto-vectorized packed vaddps in slice_add, got:\n{}",
+        add_asm
+    );
+    assert!(
+        (dot_asm.contains("%ymm") || dot_asm.contains("%xmm")) && dot_asm.contains("vfmadd"),
+        "expected auto-vectorized packed vfmadd in dot_product, got:\n{}",
+        dot_asm
+    );
+
+    let out = Command::new(&bin).output().expect("run autovec");
+    let _ = std::fs::remove_file(&bin);
+    assert!(out.status.success());
+    // out[0] = 3.5 -> 3; d = 1024 * 3.0 = 3072 => 3075
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3075\n");
+}
+
+#[test]
+fn test_multiversioning_selective_cloning_and_runtime_dispatch() {
+    let src = r#"
+fn plain_helper(x: i64) -> i64 {
+    return x + 1;
+}
+
+#[multiversion(avx2, sse4_2)]
+fn mv_fma_kernel(a: &[f32; 16], b: &[f32; 16], out: &mut [f32; 16]) -> f32 {
+    let mut acc = Simd<f32, 8>::splat(0.0);
+    let mut i = 0;
+    while i < 16 {
+        let va = Simd<f32, 8>::load(a, i);
+        let vb = Simd<f32, 8>::load(b, i);
+        let res = simd_fma(va, vb, Simd<f32, 8>::splat(1.0));
+        simd_store(out, i, res);
+        acc = acc + res;
+        i += 8;
+    }
+    return simd_reduce_add(acc);
+}
+
+fn main() {
+    let a = [2.0 as f32; 16];
+    let b = [3.0 as f32; 16];
+    let mut out = [0.0 as f32; 16];
+    let total = mv_fma_kernel(&a, &b, &mut out);
+    println_bool(cpu_has_avx2());
+    println_i64(plain_helper(total as i64));
+}
+"#;
+    // Compile WITHOUT -C target-cpu=native so baseline is pure x86-64 (SSE2) while .avx2 clone uses AVX2+FMA
+    let ir = compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            ..Default::default()
+        },
+    )
+    .expect("emit multiversion IR")
+    .emitted_text
+    .unwrap();
+
+    // Only annotated function is cloned; plain_helper is NOT cloned
+    assert!(ir.contains("@ichor_fn_mv_fma_kernel.avx2"));
+    assert!(ir.contains("@ichor_fn_mv_fma_kernel.sse4_2"));
+    assert!(ir.contains("@ichor_fn_mv_fma_kernel.baseline"));
+    assert!(ir.contains("@ichor_mv_ptr_mv_fma_kernel"));
+    assert!(ir.contains("@llvm.global_ctors"));
+    assert!(
+        !ir.contains("@ichor_fn_plain_helper.avx2"),
+        "non-annotated function must NOT be cloned"
+    );
+
+    let bin = temp_path("multiversion", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("compile multiversion binary");
+
+    // Verify .avx2 clone uses AVX2+FMA and .baseline clone does NOT use %ymm or vfmadd
+    let avx2_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.avx2");
+    let base_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.baseline");
+    assert!(
+        avx2_asm.contains("%ymm") && avx2_asm.contains("vfmadd"),
+        "expected AVX2+FMA in .avx2 clone, got:\n{}",
+        avx2_asm
+    );
+    assert!(
+        !base_asm.contains("%ymm") && !base_asm.contains("vfmadd"),
+        "baseline clone must NOT contain AVX2/FMA instructions, got:\n{}",
+        base_asm
+    );
+
+    // 1. Run on host (AVX2 enabled): 16 * (2*3 + 1) = 112, +1 = 113
+    let out_host = Command::new(&bin)
+        .env_remove("ICHOR_DISABLE_AVX2")
+        .env_remove("ICHOR_CPU_FEATURES")
+        .output()
+        .expect("run multiversion on host");
+    assert!(out_host.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_host.stdout), "true\n113\n");
+
+    // 2. Run with ICHOR_DISABLE_AVX2=1 (clean fallback to sse4_2/baseline)
+    let out_no_avx2 = Command::new(&bin)
+        .env("ICHOR_DISABLE_AVX2", "1")
+        .env_remove("ICHOR_CPU_FEATURES")
+        .output()
+        .expect("run multiversion with ICHOR_DISABLE_AVX2=1");
+    assert!(out_no_avx2.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_no_avx2.stdout), "false\n113\n");
+
+    // 3. Run with ICHOR_CPU_FEATURES=baseline (clean fallback to baseline)
+    let out_base = Command::new(&bin)
+        .env("ICHOR_CPU_FEATURES", "baseline")
+        .env_remove("ICHOR_DISABLE_AVX2")
+        .output()
+        .expect("run multiversion with ICHOR_CPU_FEATURES=baseline");
+    let _ = std::fs::remove_file(&bin);
+    assert!(out_base.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_base.stdout), "false\n113\n");
+}
+
+#[test]
+fn test_deterministic_fp_by_default_and_explicit_fast_math_opt_in() {
+    let src_default = r#"
+fn strict_fp(a: f64, b: f64, c: f64) -> f64 {
+    return a * b + c;
+}
+fn main() {
+    println_i64(strict_fp(2.0, 3.0, 4.0) as i64);
+}
+"#;
+    let ir_strict = compile_source(
+        src_default,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            ..Default::default()
+        },
+    )
+    .expect("emit strict IR")
+    .emitted_text
+    .unwrap();
+    assert!(
+        !ir_strict.contains("reassoc") && !ir_strict.contains("contract"),
+        "default FP must be strict IEEE-754 without reassoc/contract"
+    );
+
+    // Opt-in via -C fast-math
+    let ir_cli_fm = compile_source(
+        src_default,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            target: TargetConfig {
+                fast_math: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("emit fast-math IR")
+    .emitted_text
+    .unwrap();
+    assert!(
+        ir_cli_fm.contains("reassoc contract"),
+        "expected reassoc contract when -C fast-math is enabled"
+    );
+
+    // Opt-in via #[fast_math] attribute
+    let src_attr = r#"
+#[fast_math]
+fn opted_in(a: f64, b: f64, c: f64) -> f64 {
+    return a * b + c;
+}
+fn main() {
+    println_i64(opted_in(2.0, 3.0, 4.0) as i64);
+}
+"#;
+    let ir_attr = compile_source(
+        src_attr,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::LlvmIr,
+            ..Default::default()
+        },
+    )
+    .expect("emit #[fast_math] IR")
+    .emitted_text
+    .unwrap();
+    assert!(
+        ir_attr.contains("reassoc contract"),
+        "expected reassoc contract for #[fast_math] function"
+    );
+}
+
+#[test]
+fn test_compile_time_simd_diagnostics() {
+    // 1. Non-power-of-two lane count
+    let err_lanes = check_source(
+        "fn f(x: Simd<f32, 3>) -> Simd<f32, 3> { return x; }\nfn main() {}\n",
+    )
+    .expect_err("expected error for Simd<f32, 3>");
+    assert!(
+        err_lanes.iter().any(|d| d.code == "E0231" && d.message.contains("power of two")),
+        "expected E0231 power-of-two diagnostic, got: {:#?}",
+        err_lanes
+    );
+
+    // 2. Unsupported element type (struct)
+    let err_elem = check_source(
+        "struct Foo { x: i64 }\nfn f(v: Simd<Foo, 4>) {}\nfn main() {}\n",
+    )
+    .expect_err("expected error for Simd<Foo, 4>");
+    assert!(
+        err_elem.iter().any(|d| d.code == "E0230" && d.message.contains("unsupported SIMD lane type")),
+        "expected E0230 lane type diagnostic, got: {:#?}",
+        err_elem
+    );
+
+    // 3. Invalid shuffle mask (out-of-range index -> E0233; wrong length -> E0232)
+    let err_shuf_oob = check_source(
+        r#"
+fn main() {
+    let a = Simd<f32, 4>::splat(1.0);
+    let b = Simd<f32, 4>::splat(2.0);
+    let _c = simd_shuffle(a, b, [0, 1, 2, 99]);
+}
+"#,
+    )
+    .expect_err("expected error for out-of-range shuffle index");
+    assert!(
+        err_shuf_oob.iter().any(|d| d.code == "E0233" && d.message.contains("out of bounds")),
+        "expected E0233 shuffle OOB diagnostic, got: {:#?}",
+        err_shuf_oob
+    );
+
+    let err_shuf_len = check_source(
+        r#"
+fn main() {
+    let a = Simd<f32, 4>::splat(1.0);
+    let b = Simd<f32, 4>::splat(2.0);
+    let _c = simd_shuffle(a, b, [0, 1]);
+}
+"#,
+    )
+    .expect_err("expected error for wrong-length shuffle mask");
+    assert!(
+        err_shuf_len.iter().any(|d| d.code == "E0232"),
+        "expected E0232 shuffle mask length diagnostic, got: {:#?}",
+        err_shuf_len
+    );
+
+    // 4. Constant out-of-bounds vector load
+    let err_oob = check_source(
+        r#"
+fn main() {
+    let a = [1.0 as f32; 8];
+    let _v = Simd<f32, 8>::load(&a, 4);
+}
+"#,
+    )
+    .expect_err("expected error for constant OOB simd_load");
+    assert!(
+        err_oob
+            .iter()
+            .any(|d| d.code == "E0233" && d.message.contains("out-of-bounds")),
+        "expected E0233 OOB diagnostic, got: {:#?}",
+        err_oob
+    );
+}
+
+#[test]
+fn test_runtime_oob_simd_load_traps_safely() {
+    let src = r#"
+fn oob(a: &[f32; 8], idx: i64) -> f32 {
+    let v = Simd<f32, 8>::load(a, idx);
+    return simd_reduce_add(v);
+}
+fn main() {
+    let a = [1.0 as f32; 8];
+    let mut idx = 1;
+    if idx < 0 {
+        idx = 0;
+    }
+    println_i64(oob(&a, idx) as i64);
+}
+"#;
+    let bin = temp_path("oob_trap", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 2,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("compile runtime oob test");
+    let out = Command::new(&bin).output().expect("execute oob binary");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        !out.status.success(),
+        "expected dynamic OOB simd_load to trap and fail, got success"
+    );
+}
+
+#[test]
+fn test_std_simd_import_and_cli_target_flags() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src_file = temp_path("std_simd_prog", "ichor");
+    let bin_file = temp_path("std_simd_bin", "");
+    let src = r#"
+import std::simd;
+
+fn main() {
+    let a = simd_f32x8_splat(2.0);
+    let b = simd_f32x8_splat(3.0);
+    let c = simd_f32x8_splat(1.0);
+    let f = simd_f32x8_fma(a, b, c);
+    let d = simd_f32x8_dot(f, simd_f32x8_splat(1.0));
+    let s = simd_i32x8_sum(simd_i32x8_splat(5));
+    let cnt = simd_u8x32_count_eq(simd_u8x32_splat(9), 9);
+    // f = [7;8], d = 56, s = 40, cnt = 32 => 128
+    println_i64((d as i64) + (s as i64) + cnt);
+}
+"#;
+    std::fs::write(&src_file, src).expect("write temp ichor file");
+
+    // Verify compile_file with ICHOR_STD_PATH resolves std::simd
+    std::env::set_var("ICHOR_STD_PATH", workspace_root);
+    compile_file(
+        &src_file,
+        &CompileOptions {
+            backend: Backend::Auto,
+            opt_level: 3,
+            output_path: Some(bin_file.clone()),
+            target: TargetConfig {
+                target_cpu: None,
+                target_features: vec![
+                    "+sse4_2".into(),
+                    "+avx".into(),
+                    "+avx2".into(),
+                    "+fma".into(),
+                    "+bmi1".into(),
+                    "+bmi2".into(),
+                ],
+                fast_math: false,
+            },
+            ..Default::default()
+        },
+    )
+    .expect("compile std::simd program");
+
+    let out = Command::new(&bin_file).output().expect("run std::simd binary");
+    let _ = std::fs::remove_file(&src_file);
+    let _ = std::fs::remove_file(&bin_file);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "128\n");
+}

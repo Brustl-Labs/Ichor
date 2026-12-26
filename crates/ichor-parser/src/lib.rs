@@ -127,6 +127,28 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !self.check(&TokenKind::Eof) {
             match self.peek().kind {
+                TokenKind::Hash => {
+                    if let Ok(attrs) = self.parse_attributes() {
+                        if self.check(&TokenKind::Fn) {
+                            if let Ok(mut f) = self.parse_fn() {
+                                f.attrs = attrs;
+                                items.push(Item::Function(f));
+                            } else {
+                                self.sync_item();
+                            }
+                        } else {
+                            let tok = self.peek().clone();
+                            self.errors.push(Diagnostic::error(
+                                "E0112",
+                                format!("attributes are only supported on `fn` items, found `{:?}`", tok.kind),
+                                tok.span,
+                            ));
+                            self.sync_item();
+                        }
+                    } else {
+                        self.sync_item();
+                    }
+                }
                 TokenKind::Fn => {
                     if let Ok(f) = self.parse_fn() {
                         items.push(Item::Function(f));
@@ -165,10 +187,37 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Fn | TokenKind::Struct | TokenKind::At | TokenKind::Import | TokenKind::Eof
+            TokenKind::Hash | TokenKind::At | TokenKind::Fn | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
         ) {
             self.bump();
         }
+    }
+
+    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ()> {
+        let mut attrs = Vec::new();
+        while self.check(&TokenKind::Hash) {
+            let start = self.bump().span;
+            self.expect(&TokenKind::LBracket, "`[`")?;
+            let (name, _) = self.expect_ident()?;
+            let mut args = Vec::new();
+            if self.eat(&TokenKind::LParen) {
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    let (arg, _) = self.expect_ident()?;
+                    args.push(arg);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "`)`")?;
+            }
+            let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            attrs.push(Attribute {
+                name,
+                args,
+                span: start.merge(end),
+            });
+        }
+        Ok(attrs)
     }
 
     fn parse_import(&mut self) -> Result<ImportDecl, ()> {
@@ -358,6 +407,7 @@ impl<'a> Parser<'a> {
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Ok(FnDef {
+            attrs: Vec::new(),
             name,
             params,
             return_type,
@@ -422,6 +472,32 @@ impl<'a> Parser<'a> {
                 let end = self.expect(&TokenKind::Gt, "`>`")?.span;
                 Ok(TypeExpr {
                     kind: TypeExprKind::Box(Box::new(inner)),
+                    span: tok.span.merge(end),
+                })
+            }
+            TokenKind::Ident(ref name) if name == "Simd" => {
+                self.bump();
+                self.expect(&TokenKind::Lt, "`<`")?;
+                let elem = self.parse_type()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let lane_tok = self.bump();
+                let lanes = match lane_tok.kind {
+                    TokenKind::IntLit(n) if n >= 0 => n as usize,
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0117",
+                            "SIMD lane count must be a non-negative integer literal",
+                            lane_tok.span,
+                        ));
+                        return Err(());
+                    }
+                };
+                let end = self.expect(&TokenKind::Gt, "`>`")?.span;
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Simd {
+                        elem: Box::new(elem),
+                        lanes,
+                    },
                     span: tok.span.merge(end),
                 })
             }
@@ -613,6 +689,11 @@ impl<'a> Parser<'a> {
             ExprKind::Deref(inner) => ExprKind::Deref(Box::new(self.clone_expr_fresh_ids(inner))),
             ExprKind::Call { callee, args } => ExprKind::Call {
                 callee: callee.clone(),
+                args: args.iter().map(|a| self.clone_expr_fresh_ids(a)).collect(),
+            },
+            ExprKind::SimdAssociatedCall { ty, method, args } => ExprKind::SimdAssociatedCall {
+                ty: ty.clone(),
+                method: method.clone(),
                 args: args.iter().map(|a| self.clone_expr_fresh_ids(a)).collect(),
             },
             ExprKind::StructLit { name, fields } => ExprKind::StructLit {
@@ -972,6 +1053,30 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(name) => {
+                if name == "Simd" && self.peek_at(1).kind == TokenKind::Lt {
+                    let simd_ty = self.parse_type()?;
+                    self.expect(&TokenKind::ColonColon, "`::`")?;
+                    let (method, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let mut args = Vec::new();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        args.push(self.parse_expr(0)?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    let id = self.alloc_id();
+                    return Ok(Expr {
+                        id,
+                        kind: ExprKind::SimdAssociatedCall {
+                            ty: simd_ty,
+                            method,
+                            args,
+                        },
+                        span: tok.span.merge(end),
+                    });
+                }
                 self.bump();
                 if self.check(&TokenKind::LParen) {
                     self.bump();

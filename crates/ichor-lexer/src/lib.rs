@@ -62,6 +62,7 @@ pub enum TokenKind {
     ColonColon,
     Semi,
     Dot,
+    Hash,
     At,
 
     Eof,
@@ -167,6 +168,10 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             }
             b'.' => {
                 tokens.push(Token { kind: TokenKind::Dot, span: Span::new(pos, pos + 1) });
+                pos += 1;
+            }
+            b'#' => {
+                tokens.push(Token { kind: TokenKind::Hash, span: Span::new(pos, pos + 1) });
                 pos += 1;
             }
             b'@' => {

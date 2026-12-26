@@ -8,6 +8,8 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
+use crate::{parse_target_feature, TargetConfig};
+
 fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
@@ -127,6 +129,8 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
     out.push_str("static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
     out.push_str("static inline void ichor_println_f64(double v) { printf(\"%.6f\\n\", v); }\n");
+    out.push_str("static inline void ichor_print_f32(float v) { printf(\"%.6f\", (double)v); }\n");
+    out.push_str("static inline void ichor_println_f32(float v) { printf(\"%.6f\\n\", (double)v); }\n");
     out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
     out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
     // Isolated low-level heap memory intrinsics (used exclusively by std/alloc/allocator.ichor)
@@ -263,6 +267,11 @@ fn collect_array_types(ty: &Type, out: &mut BTreeMap<String, (Type, usize)>) {
             let name = array_typedef_name(elem, *len);
             out.entry(name).or_insert_with(|| ((**elem).clone(), *len));
         }
+        Type::Simd { elem, lanes } => {
+            collect_array_types(elem, out);
+            let name = array_typedef_name(elem, *lanes);
+            out.entry(name).or_insert_with(|| ((**elem).clone(), *lanes));
+        }
         Type::Box(inner) | Type::Ref { inner, .. } => collect_array_types(inner, out),
         _ => {}
     }
@@ -270,9 +279,15 @@ fn collect_array_types(ty: &Type, out: &mut BTreeMap<String, (Type, usize)>) {
 
 fn mangle_type(ty: &Type) -> String {
     match ty {
-        Type::I64 => "i64".into(),
+        Type::I8 => "i8".into(),
+        Type::U8 => "u8".into(),
+        Type::I16 => "i16".into(),
+        Type::U16 => "u16".into(),
         Type::I32 => "i32".into(),
+        Type::U32 => "u32".into(),
+        Type::I64 => "i64".into(),
         Type::U64 => "u64".into(),
+        Type::F32 => "f32".into(),
         Type::F64 => "f64".into(),
         Type::Bool => "bool".into(),
         Type::Unit => "unit".into(),
@@ -281,6 +296,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
         Type::Box(inner) => format!("B_{}", mangle_type(inner)),
         Type::Array { elem, len } => format!("A_{}_{}", mangle_type(elem), len),
+        Type::Simd { elem, lanes } => format!("V_{}_{}", mangle_type(elem), lanes),
     }
 }
 
@@ -290,9 +306,15 @@ fn array_typedef_name(elem: &Type, len: usize) -> String {
 
 fn c_type(ty: &Type) -> String {
     match ty {
-        Type::I64 => "int64_t".into(),
+        Type::I8 => "int8_t".into(),
+        Type::U8 => "uint8_t".into(),
+        Type::I16 => "int16_t".into(),
+        Type::U16 => "uint16_t".into(),
         Type::I32 => "int32_t".into(),
+        Type::U32 => "uint32_t".into(),
+        Type::I64 => "int64_t".into(),
         Type::U64 => "uint64_t".into(),
+        Type::F32 => "float".into(),
         Type::F64 => "double".into(),
         Type::Bool => "bool".into(),
         Type::Unit => "uint8_t".into(),
@@ -301,6 +323,7 @@ fn c_type(ty: &Type) -> String {
         Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
         Type::Box(inner) => format!("{}*", c_type(inner)),
         Type::Array { elem, len } => array_typedef_name(elem, *len),
+        Type::Simd { elem, lanes } => array_typedef_name(elem, *lanes),
     }
 }
 
@@ -430,6 +453,8 @@ fn emit_stmt(
                 "println_i64" => "ichor_println_i64".to_string(),
                 "print_f64" => "ichor_print_f64".to_string(),
                 "println_f64" => "ichor_println_f64".to_string(),
+                "print_f32" => "ichor_print_f32".to_string(),
+                "println_f32" => "ichor_println_f32".to_string(),
                 "print_bool" => "ichor_print_bool".to_string(),
                 "println_bool" => "ichor_println_bool".to_string(),
                 "mem_alloc" => "ichor_mem_alloc".to_string(),
@@ -534,7 +559,13 @@ fn emit_stmt(
                         len, lhs, val_str
                     );
                 }
+                Rvalue::SimdOp(_) => {
+                    let _ = writeln!(out, "    /* SIMD requires --backend=llvm */");
+                }
             }
+        }
+        MirStmt::SimdStore { .. } => {
+            let _ = writeln!(out, "    /* SIMD store requires --backend=llvm */");
         }
     }
 }
@@ -572,11 +603,17 @@ fn emit_place(place: &Place) -> String {
 
 fn emit_operand(op: &Operand) -> String {
     match op {
-        Operand::ConstInt(v, Type::I64) => format!("((int64_t){}LL)", v),
+        Operand::ConstInt(v, Type::I8) => format!("((int8_t){})", v),
+        Operand::ConstInt(v, Type::U8) => format!("((uint8_t){})", *v as u8),
+        Operand::ConstInt(v, Type::I16) => format!("((int16_t){})", v),
+        Operand::ConstInt(v, Type::U16) => format!("((uint16_t){})", *v as u16),
         Operand::ConstInt(v, Type::I32) => format!("((int32_t){})", v),
+        Operand::ConstInt(v, Type::U32) => format!("((uint32_t){}U)", *v as u32),
+        Operand::ConstInt(v, Type::I64) => format!("((int64_t){}LL)", v),
         Operand::ConstInt(v, Type::U64) => format!("((uint64_t){}ULL)", *v as u64),
         Operand::ConstInt(v, _) => format!("((int64_t){}LL)", v),
-        Operand::ConstFloat(f) => format!("{:.17e}", f),
+        Operand::ConstFloat(f, Type::F32) => format!("((float){:.9e})", *f as f32),
+        Operand::ConstFloat(f, _) => format!("{:.17e}", f),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
         Operand::Unit => "0".to_string(),
         Operand::Copy(p) => emit_place(p),
@@ -588,7 +625,20 @@ pub fn compile_via_c(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    target: &TargetConfig,
 ) -> Result<(), Diagnostic> {
+    for func in &mir.functions {
+        if func.multiversion.is_some()
+            || matches!(func.return_type, Type::Simd { .. })
+            || func.locals.iter().any(|l| matches!(l.ty, Type::Simd { .. }))
+        {
+            return Err(Diagnostic::error(
+                "E0404",
+                "C backend does not support portable `Simd<T, N>` or `#[multiversion]`; use `--backend=llvm` or `--backend=auto`",
+                Span::dummy(),
+            ));
+        }
+    }
     let c_src = generate_c(mir);
     let tmp_c = output_path.with_extension("ichor.c");
     std::fs::write(&tmp_c, &c_src).map_err(|e| {
@@ -607,13 +657,26 @@ pub fn compile_via_c(
     };
 
     let compiler = find_c_compiler();
-    let status = Command::new(compiler)
-        .arg("-std=c11")
-        .arg(opt_flag)
-        .arg("-o")
-        .arg(output_path)
-        .arg(&tmp_c)
-        .output();
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-std=c11").arg(opt_flag);
+    if let Some(cpu) = &target.target_cpu {
+        cmd.arg(format!("-march={}", cpu));
+    }
+    for feat in &target.target_features {
+        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+            if enabled {
+                cmd.arg(format!("-m{}", clang_name));
+            } else {
+                cmd.arg(format!("-mno-{}", clang_name));
+            }
+        }
+    }
+    if target.fast_math {
+        cmd.arg("-ffast-math");
+    } else {
+        cmd.arg("-ffp-contract=off");
+    }
+    let status = cmd.arg("-o").arg(output_path).arg(&tmp_c).output();
 
     let _ = std::fs::remove_file(&tmp_c);
 

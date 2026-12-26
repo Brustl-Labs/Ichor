@@ -12,6 +12,7 @@ fn init_arrays(a: &mut [f64; 4096], b: &mut [f64; 4096]) {
     }
 }
 
+#[fast_math]
 fn fma_accum(a: &[f64; 4096], b: &[f64; 4096], out: &mut [f64; 4096], scale: f64) {
     let mut i = 0;
     while i < 4096 {
@@ -20,6 +21,7 @@ fn fma_accum(a: &[f64; 4096], b: &[f64; 4096], out: &mut [f64; 4096], scale: f64
     }
 }
 
+#[fast_math]
 fn dot_reduce(a: &[f64; 4096], b: &[f64; 4096]) -> f64 {
     let mut acc = 0.0;
     let mut i = 0;

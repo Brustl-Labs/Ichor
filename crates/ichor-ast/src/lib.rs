@@ -52,7 +52,15 @@ pub struct FieldDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub attrs: Vec<Attribute>,
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
@@ -81,6 +89,7 @@ pub enum TypeExprKind {
     Ref { mutable: bool, inner: Box<TypeExpr> },
     Box(Box<TypeExpr>),
     Array { elem: Box<TypeExpr>, len: usize },
+    Simd { elem: Box<TypeExpr>, lanes: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +162,11 @@ pub enum ExprKind {
     Deref(Box<Expr>),
     Call {
         callee: String,
+        args: Vec<Expr>,
+    },
+    SimdAssociatedCall {
+        ty: TypeExpr,
+        method: String,
         args: Vec<Expr>,
     },
     StructLit {

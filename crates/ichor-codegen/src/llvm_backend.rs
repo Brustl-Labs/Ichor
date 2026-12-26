@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -8,21 +8,43 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
-use crate::{LtoMode, PgoMode};
+use crate::{parse_target_feature, LtoMode, PgoMode, TargetConfig};
 
 const TARGET_DATALAYOUT: &str =
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
 const TARGET_TRIPLE: &str = "x86_64-pc-linux-gnu";
 
 /// Returns true if a type is passed/returned via pointer/sret in the uniform Ichor ABI.
+/// Including `Type::Simd` guarantees identical SysV ABI across multiversioned ISA clones
+/// (e.g., baseline SSE2 vs AVX2), while SROA promotes all local vectors to YMM/XMM registers.
 pub(crate) fn is_aggregate(ty: &Type) -> bool {
-    matches!(ty, Type::Struct(_) | Type::Array { .. })
+    matches!(ty, Type::Struct(_) | Type::Array { .. } | Type::Simd { .. })
+}
+
+pub fn generate_llvm_ir(mir: &MirProgram) -> String {
+    generate_llvm_ir_with_target(mir, &TargetConfig::default())
 }
 
 /// Emits valid textual LLVM 18 IR (opaque pointers) with `noalias`, `noundef`,
-/// `dereferenceable`, `inbounds`, and explicit loop vectorization metadata.
-pub fn generate_llvm_ir(mir: &MirProgram) -> String {
-    let mut out = String::with_capacity(16384);
+/// `dereferenceable`, `inbounds`, native vector IR for `Simd<T, N>`, loop vectorization
+/// metadata, and optional runtime multiversioning with startup CPUID dispatch.
+pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+    let mut out = String::with_capacity(24576);
+    let mut fn_buf = String::with_capacity(16384);
+    let mut intrinsics: BTreeSet<String> = BTreeSet::new();
+
+    let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
+    let has_cpu_feature_query = mir.functions.iter().any(|f| {
+        f.blocks.iter().any(|bb| {
+            bb.stmts.iter().any(|s| {
+                matches!(
+                    s,
+                    MirStmt::Assign(_, Rvalue::SimdOp(SimdOp::CpuFeature(_)))
+                )
+            })
+        })
+    });
+    let need_cpu_init = has_multiversion || has_cpu_feature_query;
 
     let _ = writeln!(out, "; ModuleID = 'ichor_module'");
     let _ = writeln!(out, "target datalayout = \"{}\"", TARGET_DATALAYOUT);
@@ -85,11 +107,13 @@ pub fn generate_llvm_ir(mir: &MirProgram) -> String {
         out.push('\n');
     }
 
-    // External libc and LLVM intrinsic declarations
+    // External libc and base LLVM intrinsic declarations
     out.push_str("declare i32 @printf(ptr noundef, ...)\n");
     out.push_str("declare noalias ptr @malloc(i64 noundef)\n");
     out.push_str("declare void @free(ptr noundef)\n");
-    out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n\n");
+    out.push_str("declare ptr @getenv(ptr noundef)\n");
+    out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n");
+    out.push_str("declare void @llvm.trap()\n\n");
 
     // Constant format strings for built-in print intrinsics
     out.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\", align 1\n");
@@ -99,10 +123,32 @@ pub fn generate_llvm_ir(mir: &MirProgram) -> String {
     out.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1\n");
     out.push_str("@.fmt_str_ln = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1\n");
     out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
-    out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n\n");
+    out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
+    if need_cpu_init {
+        out.push_str(
+            "@.env_disable_avx2 = private unnamed_addr constant [19 x i8] c\"ICHOR_DISABLE_AVX2\\00\", align 1\n",
+        );
+        out.push_str(
+            "@.env_cpu_features = private unnamed_addr constant [19 x i8] c\"ICHOR_CPU_FEATURES\\00\", align 1\n",
+        );
+        out.push_str("@ichor_cpu_features = internal global i32 0, align 4\n");
+        for func in &mir.functions {
+            if func.multiversion.is_some() {
+                let _ = writeln!(
+                    out,
+                    "@ichor_mv_ptr_{} = internal global ptr @ichor_fn_{}.baseline, align 8",
+                    func.name, func.name
+                );
+            }
+        }
+        out.push_str(
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ichor_init_cpu_features, ptr null }]\n",
+        );
+    }
+    out.push('\n');
 
     // Built-in print helper definitions
-    emit_print_helpers(&mut out);
+    emit_print_helpers(&mut fn_buf);
 
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
@@ -118,48 +164,141 @@ pub fn generate_llvm_ir(mir: &MirProgram) -> String {
         })
         .collect();
 
-    // Emit user functions
+    // Attribute groups:
+    // #0 = default function attributes (with optional static target-cpu/target-features)
+    // #1 = baseline x86-64 (+sse2,-sse4.2,-avx,-avx2,-fma)
+    // #2 = sse4_2 (+sse4.2,-avx,-avx2,-fma)
+    // #3 = avx2 (+avx2,+fma,+bmi,+bmi2)
+    let mut mv_functions: Vec<&MirFunction> = Vec::new();
+
     for func in &mir.functions {
-        let mut emitter = FnEmitter {
-            out: &mut out,
-            mir,
-            func,
-            structs: &struct_map,
-            fn_sigs: &fn_sigs,
-            next_reg: 0,
-        };
-        emitter.emit_function();
+        if let Some(targets) = &func.multiversion {
+            mv_functions.push(func);
+            let want_avx2 = targets.iter().any(|t| matches!(t.as_str(), "avx2" | "fma" | "avx"));
+            let want_sse42 = targets.iter().any(|t| t == "sse4_2");
+
+            // Always emit baseline clone (#1)
+            {
+                let mut emitter = FnEmitter {
+                    out: &mut fn_buf,
+                    mir,
+                    func,
+                    structs: &struct_map,
+                    fn_sigs: &fn_sigs,
+                    intrinsics: &mut intrinsics,
+                    target,
+                    next_reg: 0,
+                };
+                emitter.emit_function_named(&format!("ichor_fn_{}.baseline", func.name), "#1", true);
+            }
+            if want_sse42 {
+                let mut emitter = FnEmitter {
+                    out: &mut fn_buf,
+                    mir,
+                    func,
+                    structs: &struct_map,
+                    fn_sigs: &fn_sigs,
+                    intrinsics: &mut intrinsics,
+                    target,
+                    next_reg: 0,
+                };
+                emitter.emit_function_named(&format!("ichor_fn_{}.sse4_2", func.name), "#2", true);
+            }
+            if want_avx2 {
+                let mut emitter = FnEmitter {
+                    out: &mut fn_buf,
+                    mir,
+                    func,
+                    structs: &struct_map,
+                    fn_sigs: &fn_sigs,
+                    intrinsics: &mut intrinsics,
+                    target,
+                    next_reg: 0,
+                };
+                emitter.emit_function_named(&format!("ichor_fn_{}.avx2", func.name), "#3", true);
+            }
+
+            // Emit runtime dispatch wrapper @ichor_fn_<name>
+            emit_multiversion_dispatcher(&mut fn_buf, mir, func);
+        } else {
+            let mut emitter = FnEmitter {
+                out: &mut fn_buf,
+                mir,
+                func,
+                structs: &struct_map,
+                fn_sigs: &fn_sigs,
+                intrinsics: &mut intrinsics,
+                target,
+                next_reg: 0,
+            };
+            emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
+        }
+    }
+
+    if need_cpu_init {
+        emit_cpu_init_ctor(&mut fn_buf, &mv_functions);
     }
 
     // Emit C main entry point calling @ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        out.push_str("define i32 @main() nounwind {\nentry:\n");
+        fn_buf.push_str("define i32 @main() #0 {\nentry:\n");
         match &main_fn.return_type {
             Type::Unit => {
-                out.push_str("  call void @ichor_fn_main()\n");
-                out.push_str("  ret i32 0\n");
+                fn_buf.push_str("  call void @ichor_fn_main()\n");
+                fn_buf.push_str("  ret i32 0\n");
             }
-            Type::I32 => {
-                out.push_str("  %r = call i32 @ichor_fn_main()\n");
-                out.push_str("  ret i32 %r\n");
+            Type::I32 | Type::U32 => {
+                fn_buf.push_str("  %r = call i32 @ichor_fn_main()\n");
+                fn_buf.push_str("  ret i32 %r\n");
             }
             Type::I64 | Type::U64 => {
-                out.push_str("  %r = call i64 @ichor_fn_main()\n");
-                out.push_str("  %r32 = trunc i64 %r to i32\n");
-                out.push_str("  ret i32 %r32\n");
+                fn_buf.push_str("  %r = call i64 @ichor_fn_main()\n");
+                fn_buf.push_str("  %r32 = trunc i64 %r to i32\n");
+                fn_buf.push_str("  ret i32 %r32\n");
             }
-            Type::Bool => {
-                out.push_str("  %r = call i8 @ichor_fn_main()\n");
-                out.push_str("  %r32 = zext i8 %r to i32\n");
-                out.push_str("  ret i32 %r32\n");
+            Type::I8 | Type::U8 | Type::Bool => {
+                fn_buf.push_str("  %r = call i8 @ichor_fn_main()\n");
+                fn_buf.push_str("  %r32 = zext i8 %r to i32\n");
+                fn_buf.push_str("  ret i32 %r32\n");
+            }
+            Type::I16 | Type::U16 => {
+                fn_buf.push_str("  %r = call i16 @ichor_fn_main()\n");
+                fn_buf.push_str("  %r32 = zext i16 %r to i32\n");
+                fn_buf.push_str("  ret i32 %r32\n");
             }
             _ => {
-                out.push_str("  call void @ichor_fn_main()\n");
-                out.push_str("  ret i32 0\n");
+                fn_buf.push_str("  call void @ichor_fn_main()\n");
+                fn_buf.push_str("  ret i32 0\n");
             }
         }
-        out.push_str("}\n\n");
+        fn_buf.push_str("}\n\n");
     }
+
+    // Insert dynamically required LLVM vector/math intrinsic declarations
+    for decl in &intrinsics {
+        out.push_str(decl);
+        out.push('\n');
+    }
+    if !intrinsics.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&fn_buf);
+
+    // Emit attribute groups
+    let default_attrs = build_default_fn_attrs(target);
+    let _ = writeln!(out, "attributes #0 = {{ {} }}", default_attrs);
+    if has_multiversion {
+        out.push_str(
+            "attributes #1 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse2,-sse4.2,-avx,-avx2,-fma\" }\n",
+        );
+        out.push_str(
+            "attributes #2 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse4.2,-avx,-avx2,-fma\" }\n",
+        );
+        out.push_str(
+            "attributes #3 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+avx2,+fma,+bmi,+bmi2\" }\n",
+        );
+    }
+    out.push('\n');
 
     // Explicit LLVM loop vectorization metadata referenced by loop back-edges
     out.push_str("!0 = distinct !{!0, !1, !2, !3}\n");
@@ -168,6 +307,221 @@ pub fn generate_llvm_ir(mir: &MirProgram) -> String {
     out.push_str("!3 = !{!\"llvm.loop.vectorize.width\", i32 4}\n");
 
     out
+}
+
+fn build_default_fn_attrs(target: &TargetConfig) -> String {
+    let mut parts = vec!["nounwind".to_string()];
+    if let Some(cpu) = &target.target_cpu {
+        if cpu != "native" {
+            parts.push(format!("\"target-cpu\"=\"{}\"", cpu));
+        }
+    }
+    if !target.target_features.is_empty() {
+        let mut feats = Vec::new();
+        for raw in &target.target_features {
+            if let Ok((enabled, llvm_name, _)) = parse_target_feature(raw) {
+                let sign = if enabled { '+' } else { '-' };
+                feats.push(format!("{}{}", sign, llvm_name));
+            }
+        }
+        if !feats.is_empty() {
+            parts.push(format!("\"target-features\"=\"{}\"", feats.join(",")));
+        }
+    }
+    parts.join(" ")
+}
+
+fn emit_multiversion_dispatcher(out: &mut String, mir: &MirProgram, func: &MirFunction) {
+    let ret_is_agg = is_aggregate(&func.return_type);
+    let ret_str = if func.return_type == Type::Unit || ret_is_agg {
+        "void".to_string()
+    } else {
+        format!("noundef {}", llvm_type(&func.return_type))
+    };
+
+    let mut param_decls = Vec::new();
+    let mut call_args = Vec::new();
+    if ret_is_agg {
+        let l = layout_of(&func.return_type, &mir.layouts);
+        param_decls.push(format!(
+            "ptr noalias noundef nonnull align {} dereferenceable({}) %_sret",
+            l.align,
+            l.size.max(1)
+        ));
+        call_args.push(format!("ptr noundef nonnull align {} %_sret", l.align));
+    }
+
+    for &pid in &func.params {
+        let decl = &func.locals[pid];
+        let pty_str = if is_aggregate(&decl.ty) {
+            let l = layout_of(&decl.ty, &mir.layouts);
+            call_args.push(format!("ptr noundef nonnull align {} %_p{}", l.align, decl.id));
+            format!(
+                "ptr noundef nonnull readonly align {} dereferenceable({}) %_p{}",
+                l.align,
+                l.size.max(1),
+                decl.id
+            )
+        } else {
+            let ll = llvm_type(&decl.ty);
+            call_args.push(format!("{} noundef %_p{}", ll, decl.id));
+            format!("{} noundef %_p{}", ll, decl.id)
+        };
+        param_decls.push(pty_str);
+    }
+
+    let _ = writeln!(
+        out,
+        "define {} @ichor_fn_{}({}) #1 {{\nentry:",
+        ret_str,
+        func.name,
+        param_decls.join(", ")
+    );
+    let _ = writeln!(
+        out,
+        "  %fp = load ptr, ptr @ichor_mv_ptr_{}, align 8",
+        func.name
+    );
+    if func.return_type == Type::Unit || ret_is_agg {
+        let _ = writeln!(out, "  call void %fp({})", call_args.join(", "));
+        out.push_str("  ret void\n");
+    } else {
+        let ll_ret = llvm_type(&func.return_type);
+        let _ = writeln!(out, "  %rv = call {} %fp({})", ll_ret, call_args.join(", "));
+        let _ = writeln!(out, "  ret {} %rv", ll_ret);
+    }
+    out.push_str("}\n\n");
+}
+
+fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction]) {
+    // Bitmask layout in @ichor_cpu_features:
+    // bit 0 (1):  sse4_2
+    // bit 1 (2):  avx
+    // bit 2 (4):  fma
+    // bit 3 (8):  avx2
+    // bit 4 (16): bmi1
+    // bit 5 (32): bmi2
+    out.push_str(
+        "define internal void @ichor_init_cpu_features() nounwind {\n\
+entry:\n\
+  ; Query CPUID leaf 1 (SSE4.2, OSXSAVE, AVX, FMA)\n\
+  %leaf1 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n\
+  %ecx1 = extractvalue { i32, i32, i32, i32 } %leaf1, 2\n\
+  %has_sse42_b = and i32 %ecx1, 1048576\n\
+  %has_sse42 = icmp ne i32 %has_sse42_b, 0\n\
+  %m0 = zext i1 %has_sse42 to i32\n\
+  %osxsave_b = and i32 %ecx1, 134217728\n\
+  %avx_b = and i32 %ecx1, 268435456\n\
+  %has_osx = icmp ne i32 %osxsave_b, 0\n\
+  %has_avx_bit = icmp ne i32 %avx_b, 0\n\
+  %can_xgetbv = and i1 %has_osx, %has_avx_bit\n\
+  br i1 %can_xgetbv, label %check_xgetbv, label %after_avx\n\
+\n\
+check_xgetbv:\n\
+  %xcr = call { i32, i32 } asm \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n\
+  %xcr0 = extractvalue { i32, i32 } %xcr, 0\n\
+  %ymm_bits = and i32 %xcr0, 6\n\
+  %os_avx = icmp eq i32 %ymm_bits, 6\n\
+  br i1 %os_avx, label %check_leaf7, label %after_avx\n\
+\n\
+check_leaf7:\n\
+  %m1 = or i32 %m0, 2\n\
+  %fma_b = and i32 %ecx1, 4096\n\
+  %has_fma = icmp ne i32 %fma_b, 0\n\
+  %fma_flag = select i1 %has_fma, i32 4, i32 0\n\
+  %m2 = or i32 %m1, %fma_flag\n\
+  %leaf7 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 7, i32 0)\n\
+  %ebx7 = extractvalue { i32, i32, i32, i32 } %leaf7, 1\n\
+  %avx2_b = and i32 %ebx7, 32\n\
+  %has_avx2 = icmp ne i32 %avx2_b, 0\n\
+  %avx2_flag = select i1 %has_avx2, i32 8, i32 0\n\
+  %bmi1_b = and i32 %ebx7, 8\n\
+  %has_bmi1 = icmp ne i32 %bmi1_b, 0\n\
+  %bmi1_flag = select i1 %has_bmi1, i32 16, i32 0\n\
+  %bmi2_b = and i32 %ebx7, 256\n\
+  %has_bmi2 = icmp ne i32 %bmi2_b, 0\n\
+  %bmi2_flag = select i1 %has_bmi2, i32 32, i32 0\n\
+  %m3 = or i32 %m2, %avx2_flag\n\
+  %m4 = or i32 %m3, %bmi1_flag\n\
+  %m5 = or i32 %m4, %bmi2_flag\n\
+  br label %after_avx\n\
+\n\
+after_avx:\n\
+  %mask_hw = phi i32 [ %m0, %entry ], [ %m0, %check_xgetbv ], [ %m5, %check_leaf7 ]\n\
+  ; Check ICHOR_DISABLE_AVX2 env override for deterministic fallback testing\n\
+  %env_dis = call ptr @getenv(ptr noundef @.env_disable_avx2)\n\
+  %dis_nonnull = icmp ne ptr %env_dis, null\n\
+  br i1 %dis_nonnull, label %check_dis_val, label %check_env_feat\n\
+\n\
+check_dis_val:\n\
+  %dis_c0 = load i8, ptr %env_dis, align 1\n\
+  %dis_is_set = icmp ne i8 %dis_c0, 48\n\
+  %dis_not_empty = icmp ne i8 %dis_c0, 0\n\
+  %do_disable = and i1 %dis_is_set, %dis_not_empty\n\
+  %masked_no_avx2 = and i32 %mask_hw, -13\n\
+  %mask_after_dis = select i1 %do_disable, i32 %masked_no_avx2, i32 %mask_hw\n\
+  br label %check_env_feat\n\
+\n\
+check_env_feat:\n\
+  %mask_pre_feat = phi i32 [ %mask_hw, %after_avx ], [ %mask_after_dis, %check_dis_val ]\n\
+  %env_feat = call ptr @getenv(ptr noundef @.env_cpu_features)\n\
+  %feat_nonnull = icmp ne ptr %env_feat, null\n\
+  br i1 %feat_nonnull, label %parse_env_feat, label %store_features\n\
+\n\
+parse_env_feat:\n\
+  %fc0 = load i8, ptr %env_feat, align 1\n\
+  ; 'b' (98) => baseline (0), 's' (115) => sse4_2 (1)\n\
+  %is_base = icmp eq i8 %fc0, 98\n\
+  %is_sse = icmp eq i8 %fc0, 115\n\
+  %m_sse = select i1 %is_sse, i32 1, i32 %mask_pre_feat\n\
+  %m_override = select i1 %is_base, i32 0, i32 %m_sse\n\
+  br label %store_features\n\
+\n\
+store_features:\n\
+  %final_mask = phi i32 [ %mask_pre_feat, %check_env_feat ], [ %m_override, %parse_env_feat ]\n\
+  store i32 %final_mask, ptr @ichor_cpu_features, align 4\n",
+    );
+
+    if !mv_functions.is_empty() {
+        out.push_str(
+            "  %sel_avx2_bits = and i32 %final_mask, 12\n\
+  %sel_avx2 = icmp eq i32 %sel_avx2_bits, 12\n\
+  %sel_sse42_bits = and i32 %final_mask, 1\n\
+  %sel_sse42 = icmp ne i32 %sel_sse42_bits, 0\n",
+        );
+        for func in mv_functions {
+            let targets = func.multiversion.as_deref().unwrap_or(&[]);
+            let has_avx2 = targets.iter().any(|t| matches!(t.as_str(), "avx2" | "fma" | "avx"));
+            let has_sse42 = targets.iter().any(|t| t == "sse4_2");
+
+            let mut cur_ptr = format!("@ichor_fn_{}.baseline", func.name);
+            if has_sse42 {
+                let r = format!("%p_sse_{}", func.name);
+                let _ = writeln!(
+                    out,
+                    "  {} = select i1 %sel_sse42, ptr @ichor_fn_{}.sse4_2, ptr {}",
+                    r, func.name, cur_ptr
+                );
+                cur_ptr = r;
+            }
+            if has_avx2 {
+                let r = format!("%p_avx2_{}", func.name);
+                let _ = writeln!(
+                    out,
+                    "  {} = select i1 %sel_avx2, ptr @ichor_fn_{}.avx2, ptr {}",
+                    r, func.name, cur_ptr
+                );
+                cur_ptr = r;
+            }
+            let _ = writeln!(
+                out,
+                "  store ptr {}, ptr @ichor_mv_ptr_{}, align 8",
+                cur_ptr, func.name
+            );
+        }
+    }
+
+    out.push_str("  ret void\n}\n\n");
 }
 
 fn emit_print_helpers(out: &mut String) {
@@ -192,6 +546,18 @@ fn emit_print_helpers(out: &mut String) {
          \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %v)\n\
          \x20\x20ret void\n\
          }\n\n\
+         define internal void @ichor_print_f32(float noundef %v) nounwind inlinehint {\n\
+         entry:\n\
+         \x20\x20%d = fpext float %v to double\n\
+         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64, double noundef %d)\n\
+         \x20\x20ret void\n\
+         }\n\n\
+         define internal void @ichor_println_f32(float noundef %v) nounwind inlinehint {\n\
+         entry:\n\
+         \x20\x20%d = fpext float %v to double\n\
+         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %d)\n\
+         \x20\x20ret void\n\
+         }\n\n\
          define internal void @ichor_print_bool(i8 noundef %v) nounwind inlinehint {\n\
          entry:\n\
          \x20\x20%c = icmp ne i8 %v, 0\n\
@@ -211,20 +577,48 @@ fn emit_print_helpers(out: &mut String) {
 
 fn llvm_type(ty: &Type) -> String {
     match ty {
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit => "i8".into(),
+        Type::I16 | Type::U16 => "i16".into(),
+        Type::I32 | Type::U32 => "i32".into(),
         Type::I64 | Type::U64 => "i64".into(),
-        Type::I32 => "i32".into(),
+        Type::F32 => "float".into(),
         Type::F64 => "double".into(),
-        Type::Bool | Type::Unit => "i8".into(),
         Type::Ref { .. } | Type::Box(_) => "ptr".into(),
         Type::Struct(name) => format!("%struct.{}", name),
         Type::Array { elem, len } => format!("[{} x {}]", (*len).max(1), llvm_type(elem)),
+        Type::Simd { elem, lanes } => format!("<{} x {}>", lanes, llvm_type(elem)),
     }
 }
 
-fn format_llvm_f64(v: f64) -> String {
-    // Emit exact IEEE-754 hex representation so LLVM parses every f64 bit-accurately
-    let bits = v.to_bits();
+fn llvm_mangle_scalar(ty: &Type) -> &'static str {
+    match ty {
+        Type::I8 | Type::U8 | Type::Bool => "i8",
+        Type::I16 | Type::U16 => "i16",
+        Type::I32 | Type::U32 => "i32",
+        Type::I64 | Type::U64 => "i64",
+        Type::F32 => "f32",
+        Type::F64 => "f64",
+        _ => "i64",
+    }
+}
+
+fn format_llvm_float(v: f64, ty: &Type) -> String {
+    let bits = if *ty == Type::F32 {
+        (v as f32 as f64).to_bits()
+    } else {
+        v.to_bits()
+    };
     format!("0x{:016X}", bits)
+}
+
+fn bit_width(ty: &Type) -> u32 {
+    match ty {
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit => 8,
+        Type::I16 | Type::U16 => 16,
+        Type::I32 | Type::U32 | Type::F32 => 32,
+        Type::I64 | Type::U64 | Type::F64 => 64,
+        _ => 64,
+    }
 }
 
 struct FnEmitter<'a> {
@@ -233,6 +627,8 @@ struct FnEmitter<'a> {
     func: &'a MirFunction,
     structs: &'a HashMap<String, StructInfo>,
     fn_sigs: &'a HashMap<String, (&'a [LocalId], &'a Type, Vec<Type>)>,
+    intrinsics: &'a mut BTreeSet<String>,
+    target: &'a TargetConfig,
     next_reg: usize,
 }
 
@@ -243,11 +639,32 @@ impl<'a> FnEmitter<'a> {
         format!("%r{}", id)
     }
 
+    fn fast_math(&self) -> bool {
+        self.func.fast_math || self.target.fast_math
+    }
+
+    fn fmf(&self) -> &'static str {
+        if self.fast_math() {
+            "reassoc contract "
+        } else {
+            ""
+        }
+    }
+
     fn layout(&self, ty: &Type) -> TypeLayout {
         layout_of(ty, &self.mir.layouts)
     }
 
-    fn emit_function(&mut self) {
+    fn alloca_align(&self, ty: &Type) -> usize {
+        let l = self.layout(ty);
+        if matches!(ty, Type::Array { .. }) && l.size >= 32 {
+            l.align.max(32)
+        } else {
+            l.align
+        }
+    }
+
+    fn emit_function_named(&mut self, sym_name: &str, attr_group: &str, is_internal: bool) {
         let ret_is_agg = is_aggregate(&self.func.return_type);
         let ret_str = if self.func.return_type == Type::Unit || ret_is_agg {
             "void".to_string()
@@ -255,7 +672,8 @@ impl<'a> FnEmitter<'a> {
             format!("noundef {}", llvm_type(&self.func.return_type))
         };
 
-        let _ = write!(self.out, "define {} @ichor_fn_{}(", ret_str, self.func.name);
+        let linkage = if is_internal { "internal " } else { "" };
+        let _ = write!(self.out, "define {}{} @{}(", linkage, ret_str, sym_name);
 
         let mut param_parts = Vec::new();
         if ret_is_agg {
@@ -273,16 +691,16 @@ impl<'a> FnEmitter<'a> {
         }
 
         self.out.push_str(&param_parts.join(", "));
-        self.out.push_str(") nounwind {\nentry:\n");
+        let _ = writeln!(self.out, ") {} {{\nentry:", attr_group);
 
         // Allocate stack slots for all locals
         for decl in &self.func.locals {
-            let l = self.layout(&decl.ty);
+            let align = self.alloca_align(&decl.ty);
             let ll_ty = llvm_type(&decl.ty);
             let _ = writeln!(
                 self.out,
                 "  %_l{} = alloca {}, align {}",
-                decl.id, ll_ty, l.align
+                decl.id, ll_ty, align
             );
         }
 
@@ -290,7 +708,12 @@ impl<'a> FnEmitter<'a> {
         for &pid in &self.func.params {
             let decl = &self.func.locals[pid];
             let l = self.layout(&decl.ty);
-            if is_aggregate(&decl.ty) {
+            if matches!(decl.ty, Type::Simd { .. }) {
+                let v = self.fresh();
+                let ll = llvm_type(&decl.ty);
+                let _ = writeln!(self.out, "  {} = load {}, ptr %_p{}, align {}", v, ll, decl.id, l.align);
+                let _ = writeln!(self.out, "  store {} {}, ptr %_l{}, align {}", ll, v, decl.id, l.align);
+            } else if is_aggregate(&decl.ty) {
                 let _ = writeln!(
                     self.out,
                     "  call void @llvm.memcpy.p0.p0.i64(ptr align {} %_l{}, ptr align {} %_p{}, i64 {}, i1 false)",
@@ -398,6 +821,19 @@ impl<'a> FnEmitter<'a> {
             Terminator::Return(opt) => {
                 if self.func.return_type == Type::Unit {
                     self.out.push_str("  ret void\n");
+                } else if matches!(self.func.return_type, Type::Simd { .. }) {
+                    if let Some(op) = opt {
+                        let (v, ty) = self.emit_value_operand(op);
+                        let l = self.layout(&ty);
+                        let _ = writeln!(
+                            self.out,
+                            "  store {} {}, ptr %_sret, align {}",
+                            llvm_type(&ty),
+                            v,
+                            l.align
+                        );
+                    }
+                    self.out.push_str("  ret void\n");
                 } else if is_aggregate(&self.func.return_type) {
                     if let Some(op) = opt {
                         let (src_ptr, ty) = self.emit_aggregate_ptr(op);
@@ -445,9 +881,553 @@ impl<'a> FnEmitter<'a> {
             MirStmt::Call { dest, callee, args } => {
                 self.emit_call(*dest, callee, args);
             }
+            MirStmt::SimdStore {
+                base_ptr,
+                offset,
+                mask,
+                value,
+                arr_len,
+                vec_ty,
+            } => {
+                self.emit_simd_store(base_ptr, offset, mask.as_ref(), value, *arr_len, vec_ty);
+            }
             MirStmt::Assign(place, rval) => {
                 let (dst_ptr, dst_ty) = self.emit_place_ptr(place);
                 self.emit_rvalue_into(&dst_ptr, &dst_ty, rval);
+            }
+        }
+    }
+
+    fn emit_bounds_check(&mut self, off_i64: &str, max_inclusive: usize) {
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("simd_oob_{}", uid);
+        let ok_bb = format!("simd_ok_{}", uid);
+        let oob = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {} = icmp ugt i64 {}, {}",
+            oob, off_i64, max_inclusive
+        );
+        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", oob, trap_bb, ok_bb);
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
+    fn emit_offset_as_i64(&mut self, offset: &Operand) -> String {
+        let (val, ty) = self.emit_scalar_operand(offset);
+        if matches!(ty, Type::I64 | Type::U64) {
+            return val;
+        }
+        let r = self.fresh();
+        let op = if ty.is_unsigned() { "zext" } else { "sext" };
+        let _ = writeln!(self.out, "  {} = {} {} {} to i64", r, op, llvm_type(&ty), val);
+        r
+    }
+
+    fn emit_simd_store(
+        &mut self,
+        base_ptr: &Operand,
+        offset: &Operand,
+        mask: Option<&Operand>,
+        value: &Operand,
+        arr_len: usize,
+        vec_ty: &Type,
+    ) {
+        let (elem, lanes) = vec_ty.simd_parts().expect("simd vec_ty");
+        let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+        let off_i64 = self.emit_offset_as_i64(offset);
+        let (vec_val, _) = self.emit_value_operand(value);
+        let max_off = arr_len.saturating_sub(lanes);
+        self.emit_bounds_check(&off_i64, max_off);
+
+        let elem_ll = llvm_type(elem);
+        let elem_l = self.layout(elem);
+        let vec_ll = llvm_type(vec_ty);
+        let gep = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {} = getelementptr inbounds {}, ptr {}, i64 {}",
+            gep, elem_ll, ptr_val, off_i64
+        );
+
+        if let Some(mask_op) = mask {
+            let (m_i8, _) = self.emit_value_operand(mask_op);
+            let m_i1 = self.fresh();
+            let _ = writeln!(
+                self.out,
+                "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                m_i1, lanes, m_i8
+            );
+            let intr = format!("@llvm.masked.store.v{}{}.p0", lanes, llvm_mangle_scalar(elem));
+            self.intrinsics.insert(format!(
+                "declare void {}({}, ptr, i32 immarg, <{} x i1>)",
+                intr, vec_ll, lanes
+            ));
+            let _ = writeln!(
+                self.out,
+                "  call void {}({} {}, ptr {}, i32 {}, <{} x i1> {})",
+                intr, vec_ll, vec_val, gep, elem_l.align, lanes, m_i1
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "  store {} {}, ptr {}, align {}",
+                vec_ll, vec_val, gep, elem_l.align
+            );
+        }
+    }
+
+    fn emit_simd_op(&mut self, dst_ptr: &str, dst_ty: &Type, op: &SimdOp) {
+        match op {
+            SimdOp::Splat { value, vec_ty } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (v, _) = self.emit_scalar_operand(value);
+                let vec_ll = llvm_type(vec_ty);
+                let elem_ll = llvm_type(elem);
+                let t1 = self.fresh();
+                let t2 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = insertelement {} poison, {} {}, i32 0",
+                    t1, vec_ll, elem_ll, v
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {} = shufflevector {} {}, {} poison, <{} x i32> zeroinitializer",
+                    t2, vec_ll, t1, vec_ll, lanes
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, t2, dst_ptr, l.align);
+            }
+            SimdOp::FromArray { array, vec_ty } => {
+                let (arr_ptr, _) = self.emit_aggregate_ptr(array);
+                let vec_ll = llvm_type(vec_ty);
+                let (elem, _) = vec_ty.simd_parts().expect("simd");
+                let elem_l = self.layout(elem);
+                let v = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = load {}, ptr {}, align {}",
+                    v, vec_ll, arr_ptr, elem_l.align
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, v, dst_ptr, l.align);
+            }
+            SimdOp::ToArray { vector, vec_ty } => {
+                let (v, _) = self.emit_value_operand(vector);
+                let vec_ll = llvm_type(vec_ty);
+                let (elem, _) = vec_ty.simd_parts().expect("simd");
+                let elem_l = self.layout(elem);
+                let _ = writeln!(
+                    self.out,
+                    "  store {} {}, ptr {}, align {}",
+                    vec_ll, v, dst_ptr, elem_l.align
+                );
+            }
+            SimdOp::Extract {
+                vector,
+                lane,
+                vec_ty,
+            } => {
+                let (_, lanes) = vec_ty.simd_parts().expect("simd");
+                let (v, _) = self.emit_value_operand(vector);
+                let idx_i64 = self.emit_offset_as_i64(lane);
+                self.emit_bounds_check(&idx_i64, lanes - 1);
+                let r = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = extractelement {} {}, i64 {}",
+                    r,
+                    llvm_type(vec_ty),
+                    v,
+                    idx_i64
+                );
+                let l = self.layout(dst_ty);
+                let _ = writeln!(
+                    self.out,
+                    "  store {} {}, ptr {}, align {}",
+                    llvm_type(dst_ty),
+                    r,
+                    dst_ptr,
+                    l.align
+                );
+            }
+            SimdOp::Insert {
+                vector,
+                lane,
+                value,
+                vec_ty,
+            } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (v, _) = self.emit_value_operand(vector);
+                let idx_i64 = self.emit_offset_as_i64(lane);
+                let (val, _) = self.emit_scalar_operand(value);
+                self.emit_bounds_check(&idx_i64, lanes - 1);
+                let r = self.fresh();
+                let vec_ll = llvm_type(vec_ty);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = insertelement {} {}, {} {}, i64 {}",
+                    r,
+                    vec_ll,
+                    v,
+                    llvm_type(elem),
+                    val,
+                    idx_i64
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, r, dst_ptr, l.align);
+            }
+            SimdOp::Fma { a, b, c, vec_ty } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (av, _) = self.emit_value_operand(a);
+                let (bv, _) = self.emit_value_operand(b);
+                let (cv, _) = self.emit_value_operand(c);
+                let vec_ll = llvm_type(vec_ty);
+                let intr = format!("@llvm.fma.v{}{}", lanes, llvm_mangle_scalar(elem));
+                self.intrinsics.insert(format!(
+                    "declare {} {}({}, {}, {})",
+                    vec_ll, intr, vec_ll, vec_ll, vec_ll
+                ));
+                let r = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call {} {}({} {}, {} {}, {} {})",
+                    r, vec_ll, intr, vec_ll, av, vec_ll, bv, vec_ll, cv
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, r, dst_ptr, l.align);
+            }
+            SimdOp::Cmp {
+                op: cmp_op,
+                lhs,
+                rhs,
+                vec_ty,
+            } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (lv, _) = self.emit_value_operand(lhs);
+                let (rv, _) = self.emit_value_operand(rhs);
+                let vec_ll = llvm_type(vec_ty);
+                let c1 = self.fresh();
+                if elem.is_float() {
+                    let pred = match cmp_op {
+                        BinaryOp::Eq => "oeq",
+                        BinaryOp::Ne => "one",
+                        BinaryOp::Lt => "olt",
+                        BinaryOp::Le => "ole",
+                        BinaryOp::Gt => "ogt",
+                        BinaryOp::Ge => "oge",
+                        _ => "oeq",
+                    };
+                    let _ = writeln!(self.out, "  {} = fcmp {} {} {}, {}", c1, pred, vec_ll, lv, rv);
+                } else {
+                    let is_u = elem.is_unsigned() || *elem == Type::Bool;
+                    let pred = match (cmp_op, is_u) {
+                        (BinaryOp::Eq, _) => "eq",
+                        (BinaryOp::Ne, _) => "ne",
+                        (BinaryOp::Lt, true) => "ult",
+                        (BinaryOp::Le, true) => "ule",
+                        (BinaryOp::Gt, true) => "ugt",
+                        (BinaryOp::Ge, true) => "uge",
+                        (BinaryOp::Lt, false) => "slt",
+                        (BinaryOp::Le, false) => "sle",
+                        (BinaryOp::Gt, false) => "sgt",
+                        (BinaryOp::Ge, false) => "sge",
+                        _ => "eq",
+                    };
+                    let _ = writeln!(self.out, "  {} = icmp {} {} {}, {}", c1, pred, vec_ll, lv, rv);
+                }
+                let m_i8 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = zext <{} x i1> {} to <{} x i8>",
+                    m_i8, lanes, c1, lanes
+                );
+                let l = self.layout(dst_ty);
+                let _ = writeln!(
+                    self.out,
+                    "  store <{} x i8> {}, ptr {}, align {}",
+                    lanes, m_i8, dst_ptr, l.align
+                );
+            }
+            SimdOp::Select {
+                mask,
+                on_true,
+                on_false,
+                vec_ty,
+            } => {
+                let (_, lanes) = vec_ty.simd_parts().expect("simd");
+                let (m_i8, _) = self.emit_value_operand(mask);
+                let (tv, _) = self.emit_value_operand(on_true);
+                let (fv, _) = self.emit_value_operand(on_false);
+                let m_i1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                    m_i1, lanes, m_i8
+                );
+                let vec_ll = llvm_type(vec_ty);
+                let r = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = select <{} x i1> {}, {} {}, {} {}",
+                    r, lanes, m_i1, vec_ll, tv, vec_ll, fv
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, r, dst_ptr, l.align);
+            }
+            SimdOp::MaskAny { mask, lanes } => {
+                let (m_i8, _) = self.emit_value_operand(mask);
+                let m_i1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                    m_i1, lanes, m_i8
+                );
+                let intr = format!("@llvm.vector.reduce.or.v{}i1", lanes);
+                self.intrinsics
+                    .insert(format!("declare i1 {}(<{} x i1>)", intr, lanes));
+                let b1 = self.fresh();
+                let b8 = self.fresh();
+                let _ = writeln!(self.out, "  {} = call i1 {}(<{} x i1> {})", b1, intr, lanes, m_i1);
+                let _ = writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1);
+                let _ = writeln!(self.out, "  store i8 {}, ptr {}, align 1", b8, dst_ptr);
+            }
+            SimdOp::MaskAll { mask, lanes } => {
+                let (m_i8, _) = self.emit_value_operand(mask);
+                let m_i1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                    m_i1, lanes, m_i8
+                );
+                let intr = format!("@llvm.vector.reduce.and.v{}i1", lanes);
+                self.intrinsics
+                    .insert(format!("declare i1 {}(<{} x i1>)", intr, lanes));
+                let b1 = self.fresh();
+                let b8 = self.fresh();
+                let _ = writeln!(self.out, "  {} = call i1 {}(<{} x i1> {})", b1, intr, lanes, m_i1);
+                let _ = writeln!(self.out, "  {} = zext i1 {} to i8", b8, b1);
+                let _ = writeln!(self.out, "  store i8 {}, ptr {}, align 1", b8, dst_ptr);
+            }
+            SimdOp::MaskBitmask { mask, lanes } => {
+                let (m_i8, _) = self.emit_value_operand(mask);
+                let m_i1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                    m_i1, lanes, m_i8
+                );
+                let bits = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = bitcast <{} x i1> {} to i{}",
+                    bits, lanes, m_i1, lanes
+                );
+                let out64 = if *lanes < 64 {
+                    let z = self.fresh();
+                    let _ = writeln!(self.out, "  {} = zext i{} {} to i64", z, lanes, bits);
+                    z
+                } else {
+                    bits
+                };
+                let _ = writeln!(self.out, "  store i64 {}, ptr {}, align 8", out64, dst_ptr);
+            }
+            SimdOp::Reduce {
+                op: rop,
+                vector,
+                vec_ty,
+            } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (v, _) = self.emit_value_operand(vector);
+                let vec_ll = llvm_type(vec_ty);
+                let elem_ll = llvm_type(elem);
+                let mangle = format!("v{}{}", lanes, llvm_mangle_scalar(elem));
+                let r = self.fresh();
+                if elem.is_float() {
+                    match rop {
+                        SimdReduceOp::Add => {
+                            let intr = format!("@llvm.vector.reduce.fadd.{}", mangle);
+                            self.intrinsics.insert(format!(
+                                "declare {} {}({}, {})",
+                                elem_ll, intr, elem_ll, vec_ll
+                            ));
+                            let fmf = self.fmf();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = call {}{} {}({} -0.0, {} {})",
+                                r, fmf, elem_ll, intr, elem_ll, vec_ll, v
+                            );
+                        }
+                        SimdReduceOp::Mul => {
+                            let intr = format!("@llvm.vector.reduce.fmul.{}", mangle);
+                            self.intrinsics.insert(format!(
+                                "declare {} {}({}, {})",
+                                elem_ll, intr, elem_ll, vec_ll
+                            ));
+                            let fmf = self.fmf();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = call {}{} {}({} 1.0, {} {})",
+                                r, fmf, elem_ll, intr, elem_ll, vec_ll, v
+                            );
+                        }
+                        SimdReduceOp::Min => {
+                            let intr = format!("@llvm.vector.reduce.fmin.{}", mangle);
+                            self.intrinsics
+                                .insert(format!("declare {} {}({})", elem_ll, intr, vec_ll));
+                            let _ = writeln!(self.out, "  {} = call {} {}({} {})", r, elem_ll, intr, vec_ll, v);
+                        }
+                        SimdReduceOp::Max => {
+                            let intr = format!("@llvm.vector.reduce.fmax.{}", mangle);
+                            self.intrinsics
+                                .insert(format!("declare {} {}({})", elem_ll, intr, vec_ll));
+                            let _ = writeln!(self.out, "  {} = call {} {}({} {})", r, elem_ll, intr, vec_ll, v);
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let is_u = elem.is_unsigned();
+                    let kind = match (rop, is_u) {
+                        (SimdReduceOp::Add, _) => "add",
+                        (SimdReduceOp::Mul, _) => "mul",
+                        (SimdReduceOp::Min, true) => "umin",
+                        (SimdReduceOp::Min, false) => "smin",
+                        (SimdReduceOp::Max, true) => "umax",
+                        (SimdReduceOp::Max, false) => "smax",
+                        (SimdReduceOp::And, _) => "and",
+                        (SimdReduceOp::Or, _) => "or",
+                        (SimdReduceOp::Xor, _) => "xor",
+                    };
+                    let intr = format!("@llvm.vector.reduce.{}.{}", kind, mangle);
+                    self.intrinsics
+                        .insert(format!("declare {} {}({})", elem_ll, intr, vec_ll));
+                    let _ = writeln!(self.out, "  {} = call {} {}({} {})", r, elem_ll, intr, vec_ll, v);
+                }
+                let l = self.layout(elem);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", elem_ll, r, dst_ptr, l.align);
+            }
+            SimdOp::Shuffle {
+                a,
+                b,
+                indices,
+                vec_ty,
+            } => {
+                let (av, _) = self.emit_value_operand(a);
+                let (bv, _) = self.emit_value_operand(b);
+                let vec_ll = llvm_type(vec_ty);
+                let mask_str: Vec<String> = indices.iter().map(|i| format!("i32 {}", i)).collect();
+                let r = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = shufflevector {} {}, {} {}, <{} x i32> <{}>",
+                    r,
+                    vec_ll,
+                    av,
+                    vec_ll,
+                    bv,
+                    indices.len(),
+                    mask_str.join(", ")
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, r, dst_ptr, l.align);
+            }
+            SimdOp::Load {
+                base_ptr,
+                offset,
+                arr_len,
+                vec_ty,
+            } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+                let off_i64 = self.emit_offset_as_i64(offset);
+                let max_off = arr_len.saturating_sub(lanes);
+                self.emit_bounds_check(&off_i64, max_off);
+
+                let elem_ll = llvm_type(elem);
+                let elem_l = self.layout(elem);
+                let vec_ll = llvm_type(vec_ty);
+                let gep = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = getelementptr inbounds {}, ptr {}, i64 {}",
+                    gep, elem_ll, ptr_val, off_i64
+                );
+                let v = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = load {}, ptr {}, align {}",
+                    v, vec_ll, gep, elem_l.align
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, v, dst_ptr, l.align);
+            }
+            SimdOp::MaskedLoad {
+                base_ptr,
+                offset,
+                mask,
+                default,
+                arr_len,
+                vec_ty,
+            } => {
+                let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+                let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+                let off_i64 = self.emit_offset_as_i64(offset);
+                let (m_i8, _) = self.emit_value_operand(mask);
+                let (def_v, _) = self.emit_value_operand(default);
+                let max_off = arr_len.saturating_sub(lanes);
+                self.emit_bounds_check(&off_i64, max_off);
+
+                let elem_ll = llvm_type(elem);
+                let elem_l = self.layout(elem);
+                let vec_ll = llvm_type(vec_ty);
+                let gep = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = getelementptr inbounds {}, ptr {}, i64 {}",
+                    gep, elem_ll, ptr_val, off_i64
+                );
+                let m_i1 = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = icmp ne <{} x i8> {}, zeroinitializer",
+                    m_i1, lanes, m_i8
+                );
+                let intr = format!("@llvm.masked.load.v{}{}.p0", lanes, llvm_mangle_scalar(elem));
+                self.intrinsics.insert(format!(
+                    "declare {} {}(ptr, i32 immarg, <{} x i1>, {})",
+                    vec_ll, intr, lanes, vec_ll
+                ));
+                let v = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call {} {}(ptr {}, i32 {}, <{} x i1> {}, {} {})",
+                    v, vec_ll, intr, gep, elem_l.align, lanes, m_i1, vec_ll, def_v
+                );
+                let l = self.layout(vec_ty);
+                let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, v, dst_ptr, l.align);
+            }
+            SimdOp::CpuFeature(feat) => {
+                let bit = match feat.as_str() {
+                    "sse4_2" => 1u32,
+                    "avx" => 2u32,
+                    "fma" => 4u32,
+                    "avx2" => 8u32,
+                    "bmi1" => 16u32,
+                    "bmi2" => 32u32,
+                    _ => 0u32,
+                };
+                let fval = self.fresh();
+                let masked = self.fresh();
+                let cmp = self.fresh();
+                let res = self.fresh();
+                let _ = writeln!(self.out, "  {} = load i32, ptr @ichor_cpu_features, align 4", fval);
+                let _ = writeln!(self.out, "  {} = and i32 {}, {}", masked, fval, bit);
+                let _ = writeln!(self.out, "  {} = icmp ne i32 {}, 0", cmp, masked);
+                let _ = writeln!(self.out, "  {} = zext i1 {} to i8", res, cmp);
+                let _ = writeln!(self.out, "  store i8 {}, ptr {}, align 1", res, dst_ptr);
             }
         }
     }
@@ -492,6 +1472,8 @@ impl<'a> FnEmitter<'a> {
             "println_i64" => Some(("@ichor_println_i64", "i64")),
             "print_f64" => Some(("@ichor_print_f64", "double")),
             "println_f64" => Some(("@ichor_println_f64", "double")),
+            "print_f32" => Some(("@ichor_print_f32", "float")),
+            "println_f32" => Some(("@ichor_println_f32", "float")),
             "print_bool" => Some(("@ichor_print_bool", "i8")),
             "println_bool" => Some(("@ichor_println_bool", "i8")),
             _ => None,
@@ -571,7 +1553,18 @@ impl<'a> FnEmitter<'a> {
     fn emit_rvalue_into(&mut self, dst_ptr: &str, dst_ty: &Type, rval: &Rvalue) {
         match rval {
             Rvalue::Use(op) => {
-                if is_aggregate(dst_ty) {
+                if matches!(dst_ty, Type::Simd { .. }) {
+                    let (v, _) = self.emit_value_operand(op);
+                    let l = self.layout(dst_ty);
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr {}, align {}",
+                        llvm_type(dst_ty),
+                        v,
+                        dst_ptr,
+                        l.align
+                    );
+                } else if is_aggregate(dst_ty) {
                     let (src_ptr, _) = self.emit_aggregate_ptr(op);
                     if src_ptr != dst_ptr {
                         let l = self.layout(dst_ty);
@@ -595,18 +1588,41 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Rvalue::Unary(op, inner) => {
-                let (v, ty) = self.emit_scalar_operand(inner);
+                let (v, ty) = self.emit_value_operand(inner);
                 let res = self.fresh();
+                let ll = llvm_type(&ty);
+                let fmf = self.fmf();
                 match op {
                     UnaryOp::Neg => {
-                        if ty == Type::F64 {
-                            let _ = writeln!(self.out, "  {} = fneg reassoc contract double {}", res, v);
+                        if ty.is_float()
+                            || matches!(&ty, Type::Simd { elem, .. } if elem.is_float())
+                        {
+                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", res, fmf, ll, v);
+                        } else if matches!(&ty, Type::Simd { .. }) {
+                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", res, ll, v);
                         } else {
-                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", res, llvm_type(&ty), v);
+                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", res, ll, v);
                         }
                     }
                     UnaryOp::Not => {
-                        let _ = writeln!(self.out, "  {} = xor i8 {}, 1", res, v);
+                        if ty == Type::Bool {
+                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", res, v);
+                        } else if let Type::Simd { elem, lanes } = &ty {
+                            let c = if **elem == Type::Bool { "1" } else { "-1" };
+                            let elem_ll = llvm_type(elem);
+                            let items: Vec<String> =
+                                (0..*lanes).map(|_| format!("{} {}", elem_ll, c)).collect();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = xor {} {}, <{}>",
+                                res,
+                                ll,
+                                v,
+                                items.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", res, ll, v);
+                        }
                     }
                 }
                 let l = self.layout(dst_ty);
@@ -620,8 +1636,8 @@ impl<'a> FnEmitter<'a> {
                 );
             }
             Rvalue::Binary(op, lhs, rhs) => {
-                let (lv, lty) = self.emit_scalar_operand(lhs);
-                let (rv, _) = self.emit_scalar_operand(rhs);
+                let (lv, lty) = self.emit_value_operand(lhs);
+                let (rv, _) = self.emit_value_operand(rhs);
                 let res = self.emit_binary_op(*op, &lty, &lv, &rv);
                 let l = self.layout(dst_ty);
                 let _ = writeln!(
@@ -659,7 +1675,17 @@ impl<'a> FnEmitter<'a> {
                     heap_ptr,
                     l.size.max(1)
                 );
-                if is_aggregate(inner_ty) {
+                if matches!(inner_ty, Type::Simd { .. }) {
+                    let (v, _) = self.emit_value_operand(value);
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr {}, align {}",
+                        llvm_type(inner_ty),
+                        v,
+                        heap_ptr,
+                        l.align
+                    );
+                } else if is_aggregate(inner_ty) {
                     let (src_ptr, _) = self.emit_aggregate_ptr(value);
                     let _ = writeln!(
                         self.out,
@@ -734,11 +1760,11 @@ impl<'a> FnEmitter<'a> {
                 }
                 let arr_ll = format!("[{} x {}]", len, llvm_type(elem_ty));
                 let elem_l = self.layout(elem_ty);
-                let val_repr = if is_aggregate(elem_ty) {
+                let val_repr = if is_aggregate(elem_ty) && !matches!(elem_ty, Type::Simd { .. }) {
                     let (p, _) = self.emit_aggregate_ptr(value);
                     p
                 } else {
-                    let (v, _) = self.emit_scalar_operand(value);
+                    let (v, _) = self.emit_value_operand(value);
                     v
                 };
 
@@ -760,7 +1786,7 @@ impl<'a> FnEmitter<'a> {
                     "  {} = getelementptr inbounds {}, ptr {}, i64 0, i64 {}",
                     eptr, arr_ll, dst_ptr, cur
                 );
-                if is_aggregate(elem_ty) {
+                if is_aggregate(elem_ty) && !matches!(elem_ty, Type::Simd { .. }) {
                     let _ = writeln!(
                         self.out,
                         "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
@@ -788,43 +1814,38 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "{}:", loop_exit);
             }
+            Rvalue::SimdOp(sop) => {
+                self.emit_simd_op(dst_ptr, dst_ty, sop);
+            }
         }
     }
 
     fn emit_binary_op(&mut self, op: BinaryOp, ty: &Type, lv: &str, rv: &str) -> String {
         let res = self.fresh();
-        if *ty == Type::F64 {
+        let ll_ty = llvm_type(ty);
+        let fmf = self.fmf();
+        let is_float =
+            ty.is_float() || matches!(ty, Type::Simd { elem, .. } if elem.is_float());
+        if is_float {
             match op {
                 BinaryOp::Add => {
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = fadd reassoc contract double {}, {}",
-                        res, lv, rv
-                    );
+                    let _ = writeln!(self.out, "  {} = fadd {}{} {}, {}", res, fmf, ll_ty, lv, rv);
                     return res;
                 }
                 BinaryOp::Sub => {
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = fsub reassoc contract double {}, {}",
-                        res, lv, rv
-                    );
+                    let _ = writeln!(self.out, "  {} = fsub {}{} {}, {}", res, fmf, ll_ty, lv, rv);
                     return res;
                 }
                 BinaryOp::Mul => {
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = fmul reassoc contract double {}, {}",
-                        res, lv, rv
-                    );
+                    let _ = writeln!(self.out, "  {} = fmul {}{} {}, {}", res, fmf, ll_ty, lv, rv);
                     return res;
                 }
                 BinaryOp::Div => {
-                    let _ = writeln!(self.out, "  {} = fdiv contract double {}, {}", res, lv, rv);
+                    let _ = writeln!(self.out, "  {} = fdiv {}{} {}, {}", res, fmf, ll_ty, lv, rv);
                     return res;
                 }
                 BinaryOp::Rem => {
-                    let _ = writeln!(self.out, "  {} = frem double {}, {}", res, lv, rv);
+                    let _ = writeln!(self.out, "  {} = frem {} {}, {}", res, ll_ty, lv, rv);
                     return res;
                 }
                 BinaryOp::Eq
@@ -843,7 +1864,7 @@ impl<'a> FnEmitter<'a> {
                         _ => unreachable!(),
                     };
                     let cmp = self.fresh();
-                    let _ = writeln!(self.out, "  {} = fcmp {} double {}, {}", cmp, pred, lv, rv);
+                    let _ = writeln!(self.out, "  {} = fcmp {} {} {}, {}", cmp, pred, ll_ty, lv, rv);
                     let _ = writeln!(self.out, "  {} = zext i1 {} to i8", res, cmp);
                     return res;
                 }
@@ -851,10 +1872,9 @@ impl<'a> FnEmitter<'a> {
             }
         }
 
-        let ll_ty = llvm_type(ty);
-        let is_unsigned = *ty == Type::U64;
+        let is_unsigned =
+            ty.is_unsigned() || matches!(ty, Type::Simd { elem, .. } if elem.is_unsigned());
         match op {
-            // Wrapping integer arithmetic (no nsw/nuw) to match Cranelift semantics exactly
             BinaryOp::Add => {
                 let _ = writeln!(self.out, "  {} = add {} {}, {}", res, ll_ty, lv, rv);
             }
@@ -923,73 +1943,59 @@ impl<'a> FnEmitter<'a> {
         if src == dst {
             return val.to_string();
         }
-        match (src, dst) {
-            (Type::I64, Type::U64) | (Type::U64, Type::I64) => val.to_string(),
-            (Type::I64 | Type::U64, Type::I32) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = trunc i64 {} to i32", r, val);
-                r
-            }
-            (Type::I32, Type::I64 | Type::U64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = sext i32 {} to i64", r, val);
-                r
-            }
-            (Type::I64, Type::F64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = sitofp i64 {} to double", r, val);
-                r
-            }
-            (Type::I32, Type::F64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = sitofp i32 {} to double", r, val);
-                r
-            }
-            (Type::U64, Type::F64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = uitofp i64 {} to double", r, val);
-                r
-            }
-            (Type::F64, Type::I64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = fptosi double {} to i64", r, val);
-                r
-            }
-            (Type::F64, Type::I32) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = fptosi double {} to i32", r, val);
-                r
-            }
-            (Type::F64, Type::U64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = fptoui double {} to i64", r, val);
-                r
-            }
-            (Type::Bool, Type::I64 | Type::U64) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = zext i8 {} to i64", r, val);
-                r
-            }
-            (Type::Bool, Type::I32) => {
-                let r = self.fresh();
-                let _ = writeln!(self.out, "  {} = zext i8 {} to i32", r, val);
-                r
-            }
-            (Type::I64 | Type::U64 | Type::I32, Type::Bool) => {
-                let cmp = self.fresh();
-                let r = self.fresh();
-                let _ = writeln!(
-                    self.out,
-                    "  {} = icmp ne {} {}, 0",
-                    cmp,
-                    llvm_type(src),
-                    val
-                );
-                let _ = writeln!(self.out, "  {} = zext i1 {} to i8", r, cmp);
-                r
-            }
-            _ => val.to_string(),
+        let s_ll = llvm_type(src);
+        let d_ll = llvm_type(dst);
+        if src.is_float() && dst.is_float() {
+            let r = self.fresh();
+            let op = if *src == Type::F32 { "fpext" } else { "fptrunc" };
+            let _ = writeln!(self.out, "  {} = {} {} {} to {}", r, op, s_ll, val, d_ll);
+            return r;
         }
+        if src.is_integer() && dst.is_float() {
+            let r = self.fresh();
+            let op = if src.is_unsigned() { "uitofp" } else { "sitofp" };
+            let _ = writeln!(self.out, "  {} = {} {} {} to {}", r, op, s_ll, val, d_ll);
+            return r;
+        }
+        if src.is_float() && dst.is_integer() {
+            let r = self.fresh();
+            let op = if dst.is_unsigned() { "fptoui" } else { "fptosi" };
+            let _ = writeln!(self.out, "  {} = {} {} {} to {}", r, op, s_ll, val, d_ll);
+            return r;
+        }
+        if *src == Type::Bool && dst.is_integer() {
+            if bit_width(dst) == 8 {
+                return val.to_string();
+            }
+            let r = self.fresh();
+            let _ = writeln!(self.out, "  {} = zext i8 {} to {}", r, val, d_ll);
+            return r;
+        }
+        if src.is_integer() && *dst == Type::Bool {
+            let cmp = self.fresh();
+            let r = self.fresh();
+            let _ = writeln!(self.out, "  {} = icmp ne {} {}, 0", cmp, s_ll, val);
+            let _ = writeln!(self.out, "  {} = zext i1 {} to i8", r, cmp);
+            return r;
+        }
+        if src.is_integer() && dst.is_integer() {
+            let sw = bit_width(src);
+            let dw = bit_width(dst);
+            if sw == dw {
+                return val.to_string();
+            }
+            let r = self.fresh();
+            let op = if dw < sw {
+                "trunc"
+            } else if src.is_unsigned() {
+                "zext"
+            } else {
+                "sext"
+            };
+            let _ = writeln!(self.out, "  {} = {} {} {} to {}", r, op, s_ll, val, d_ll);
+            return r;
+        }
+        val.to_string()
     }
 
     fn emit_place_ptr(&mut self, place: &Place) -> (String, Type) {
@@ -1060,12 +2066,7 @@ impl<'a> FnEmitter<'a> {
                     Type::Array { elem, len } => (*elem, len.max(1)),
                     other => (other, array_len.unwrap_or(1).max(1)),
                 };
-                let (mut idx_val, idx_ty) = self.emit_scalar_operand(index);
-                if idx_ty == Type::I32 {
-                    let ext = self.fresh();
-                    let _ = writeln!(self.out, "  {} = sext i32 {} to i64", ext, idx_val);
-                    idx_val = ext;
-                }
+                let idx_val = self.emit_offset_as_i64(index);
                 let arr_ll = format!("[{} x {}]", len, llvm_type(&elem_ty));
                 let gep = self.fresh();
                 let _ = writeln!(
@@ -1084,6 +2085,11 @@ impl<'a> FnEmitter<'a> {
             Operand::Move(lid) => (format!("%_l{}", lid), self.func.locals[*lid].ty.clone()),
             _ => panic!("expected aggregate operand"),
         }
+    }
+
+    /// Loads either a scalar or a `Simd<T, N>` value into an SSA register.
+    fn emit_value_operand(&mut self, op: &Operand) -> (String, Type) {
+        self.emit_scalar_operand(op)
     }
 
     fn place_align(&self, place: &Place, ty: &Type) -> usize {
@@ -1112,11 +2118,17 @@ impl<'a> FnEmitter<'a> {
             Operand::ConstInt(v, ty) => {
                 let s = match ty {
                     Type::U64 => format!("{}", *v as u64),
+                    Type::U32 => format!("{}", *v as u32),
+                    Type::U16 => format!("{}", *v as u16),
+                    Type::U8 => format!("{}", *v as u8),
+                    Type::I32 => format!("{}", *v as i32),
+                    Type::I16 => format!("{}", *v as i16),
+                    Type::I8 => format!("{}", *v as i8),
                     _ => format!("{}", v),
                 };
                 (s, ty.clone())
             }
-            Operand::ConstFloat(f) => (format_llvm_f64(*f), Type::F64),
+            Operand::ConstFloat(f, ty) => (format_llvm_float(*f, ty), ty.clone()),
             Operand::ConstBool(b) => ((if *b { "1" } else { "0" }).to_string(), Type::Bool),
             Operand::Unit => ("0".to_string(), Type::Unit),
             Operand::Copy(place) => {
@@ -1152,7 +2164,7 @@ impl<'a> FnEmitter<'a> {
 }
 
 /// Compiles Ichor MIR to a native x86_64 executable by emitting textual LLVM 18 IR
-/// and invoking the host `clang` driver with `-O3`, `-march=native` (AVX2/FMA),
+/// and invoking the host `clang` driver with static target-cpu / target-feature flags,
 /// optional ThinLTO, and optional PGO flags.
 pub fn compile_via_llvm(
     mir: &MirProgram,
@@ -1160,8 +2172,9 @@ pub fn compile_via_llvm(
     opt_level: u8,
     lto: LtoMode,
     pgo: &PgoMode,
+    target: &TargetConfig,
 ) -> Result<(), Diagnostic> {
-    let ll_ir = generate_llvm_ir(mir);
+    let ll_ir = generate_llvm_ir_with_target(mir, target);
     let tmp_ll = output_path.with_extension("ichor.ll");
     std::fs::write(&tmp_ll, &ll_ir).map_err(|e| {
         Diagnostic::error(
@@ -1178,11 +2191,40 @@ pub fn compile_via_llvm(
         _ => "-O3",
     };
 
+    let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
+
     let mut cmd = Command::new("clang");
     cmd.arg("-Wno-override-module").arg(opt_flag);
 
-    if opt_level >= 3 {
-        cmd.arg("-march=native").arg("-ffp-contract=fast");
+    // Static target-cpu selection
+    if let Some(cpu) = &target.target_cpu {
+        cmd.arg(format!("-march={}", cpu));
+    } else if opt_level >= 3 && !has_multiversion && target.target_features.is_empty() {
+        cmd.arg("-march=native");
+    }
+
+    // Static target-feature flags
+    for raw in &target.target_features {
+        match parse_target_feature(raw) {
+            Ok((enabled, _, clang_name)) => {
+                if enabled {
+                    cmd.arg(format!("-m{}", clang_name));
+                } else {
+                    cmd.arg(format!("-mno-{}", clang_name));
+                }
+            }
+            Err(msg) => {
+                let _ = std::fs::remove_file(&tmp_ll);
+                return Err(Diagnostic::error("E0413", msg, Span::dummy()));
+            }
+        }
+    }
+
+    // Deterministic floating-point by default; only enable FP contraction on explicit opt-in
+    if target.fast_math {
+        cmd.arg("-ffp-contract=fast");
+    } else {
+        cmd.arg("-ffp-contract=off");
     }
 
     if lto == LtoMode::Thin {
@@ -1199,7 +2241,12 @@ pub fn compile_via_llvm(
         }
     }
 
-    let status = cmd.arg("-o").arg(output_path).arg(&tmp_ll).output();
+    let status = cmd
+        .arg("-o")
+        .arg(output_path)
+        .arg(&tmp_ll)
+        .arg("-lm")
+        .output();
     let _ = std::fs::remove_file(&tmp_ll);
 
     match status {

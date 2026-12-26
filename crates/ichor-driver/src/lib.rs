@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ichor_ast::{Item, Program};
-pub use ichor_codegen::{Backend, CodegenOptions, LtoMode, PgoMode};
+pub use ichor_codegen::{
+    parse_target_feature, Backend, CodegenOptions, LtoMode, PgoMode, TargetConfig,
+};
 use ichor_span::{Diagnostic, Span};
 
 /// Canonical file extension for Ichor source files (`.ichor`).
@@ -86,6 +88,7 @@ pub struct CompileOptions {
     pub cache_dir: Option<PathBuf>,
     pub lto: LtoMode,
     pub pgo: PgoMode,
+    pub target: TargetConfig,
 }
 
 impl Default for CompileOptions {
@@ -98,6 +101,7 @@ impl Default for CompileOptions {
             cache_dir: None,
             lto: LtoMode::None,
             pgo: PgoMode::None,
+            target: TargetConfig::default(),
         }
     }
 }
@@ -338,7 +342,7 @@ pub fn compile_file(
 
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(&combined_source, options.backend, options.opt_level);
+            let key = content_hash(&combined_source, options.backend, options.opt_level, &options.target);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
                 timings.cache_hit = true;
@@ -413,7 +417,7 @@ pub fn compile_file(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir(&mir);
+        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -451,6 +455,7 @@ pub fn compile_file(
             opt_level: options.opt_level,
             lto: options.lto,
             pgo: options.pgo.clone(),
+            target: options.target.clone(),
         },
     )
     .map_err(|d| vec![d])?;
@@ -458,7 +463,7 @@ pub fn compile_file(
 
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(&combined_source, options.backend, options.opt_level);
+            let key = content_hash(&combined_source, options.backend, options.opt_level, &options.target);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
         }
@@ -509,7 +514,7 @@ pub fn compile_source(
     // Check content-addressed incremental binary cache if configured
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(source, options.backend, options.opt_level);
+            let key = content_hash(source, options.backend, options.opt_level, &options.target);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
                 timings.cache_hit = true;
@@ -600,7 +605,7 @@ pub fn compile_source(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir(&mir);
+        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -638,6 +643,7 @@ pub fn compile_source(
             opt_level: options.opt_level,
             lto: options.lto,
             pgo: options.pgo.clone(),
+            target: options.target.clone(),
         },
     )
     .map_err(|d| vec![d])?;
@@ -646,7 +652,7 @@ pub fn compile_source(
     // Populate incremental cache
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(source, options.backend, options.opt_level);
+            let key = content_hash(source, options.backend, options.opt_level, &options.target);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
         }
@@ -677,7 +683,7 @@ pub fn default_output_path(input: &Path) -> PathBuf {
     input.with_file_name(stem)
 }
 
-fn content_hash(source: &str, backend: Backend, opt_level: u8) -> u64 {
+fn content_hash(source: &str, backend: Backend, opt_level: u8, target: &TargetConfig) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in source.as_bytes() {
         h ^= b as u64;
@@ -693,6 +699,20 @@ fn content_hash(source: &str, backend: Backend, opt_level: u8) -> u64 {
     h ^= b_tag;
     h = h.wrapping_mul(0x100000001b3);
     h ^= opt_level as u64;
+    h = h.wrapping_mul(0x100000001b3);
+    if let Some(cpu) = &target.target_cpu {
+        for &b in cpu.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    for feat in &target.target_features {
+        for &b in feat.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h ^= target.fast_math as u64;
     h = h.wrapping_mul(0x100000001b3);
     h
 }

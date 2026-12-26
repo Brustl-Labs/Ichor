@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use ichor_ast::{BinaryOp, UnaryOp};
 use ichor_typeck::Type;
 
-use crate::{BasicBlock, BlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirStmt, Operand, Place, Rvalue, Terminator};
+use crate::{BasicBlock, BlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirStmt, Operand, Place, Rvalue, SimdOp, Terminator};
 
 /// Performs MIR-level optimizations: constant folding, algebraic simplification,
 /// intra-block constant/copy propagation, temporary coalescing, dead-store elimination,
@@ -104,7 +104,7 @@ fn compute_addr_taken(func: &MirFunction) -> Vec<bool> {
 fn operand_type(op: &Operand, locals: &[LocalDecl]) -> Option<Type> {
     match op {
         Operand::ConstInt(_, ty) => Some(ty.clone()),
-        Operand::ConstFloat(_) => Some(Type::F64),
+        Operand::ConstFloat(_, ty) => Some(ty.clone()),
         Operand::ConstBool(_) => Some(Type::Bool),
         Operand::Unit => Some(Type::Unit),
         Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
@@ -124,8 +124,8 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
             *rval = Rvalue::Use(Operand::ConstBool(!*b));
             return true;
         }
-        Rvalue::Unary(UnaryOp::Neg, Operand::ConstFloat(f)) => {
-            *rval = Rvalue::Use(Operand::ConstFloat(-*f));
+        Rvalue::Unary(UnaryOp::Neg, Operand::ConstFloat(f, ty)) => {
+            *rval = Rvalue::Use(Operand::ConstFloat(-*f, ty.clone()));
             return true;
         }
         Rvalue::Binary(op, Operand::ConstInt(a, ty), Operand::ConstInt(b, _)) => {
@@ -386,6 +386,28 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
                         invalidate_local(&mut env, d);
                     }
                 }
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    ..
+                } => {
+                    if subst_operand(base_ptr, &env, locals) {
+                        changed = true;
+                    }
+                    if subst_operand(offset, &env, locals) {
+                        changed = true;
+                    }
+                    if let Some(m) = mask {
+                        if subst_operand(m, &env, locals) {
+                            changed = true;
+                        }
+                    }
+                    if subst_operand(value, &env, locals) {
+                        changed = true;
+                    }
+                }
                 MirStmt::Assign(place, rval) => {
                     if subst_place_indices(place, &env, locals) {
                         changed = true;
@@ -423,6 +445,11 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
                                 }
                             }
                         }
+                        Rvalue::SimdOp(sop) => {
+                            if subst_simd_op(sop, &env, locals) {
+                                changed = true;
+                            }
+                        }
                     }
 
                     // Update env based on written place
@@ -433,7 +460,7 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
                             if !addr_taken[dst] && locals[dst].ty.is_copy() && is_scalar_type(&locals[dst].ty) {
                                 if let Rvalue::Use(op) = rval {
                                     match op {
-                                        Operand::ConstInt(_, _) | Operand::ConstBool(_) | Operand::ConstFloat(_) => {
+                                        Operand::ConstInt(_, _) | Operand::ConstBool(_) | Operand::ConstFloat(_, _) => {
                                             env.insert(dst, op.clone());
                                         }
                                         Operand::Copy(Place::Local(src)) | Operand::Move(src)
@@ -484,49 +511,49 @@ fn is_scalar_type(ty: &Type) -> bool {
     )
 }
 
+fn visit_place_reads(place: &Place, reads: &mut [usize], is_write_target: bool) {
+    match place {
+        Place::Local(lid) => {
+            if !is_write_target && *lid < reads.len() {
+                reads[*lid] += 1;
+            }
+        }
+        Place::Deref(lid) => {
+            if *lid < reads.len() {
+                reads[*lid] += 1;
+            }
+        }
+        Place::Field {
+            base, through_ptr, ..
+        } => {
+            visit_place_reads(base, reads, is_write_target && !*through_ptr);
+        }
+        Place::Index {
+            base,
+            index,
+            through_ptr,
+            ..
+        } => {
+            visit_place_reads(base, reads, is_write_target && !*through_ptr);
+            visit_operand_reads(index, reads);
+        }
+    }
+}
+
+fn visit_operand_reads(op: &Operand, reads: &mut [usize]) {
+    match op {
+        Operand::Copy(place) => visit_place_reads(place, reads, false),
+        Operand::Move(lid) => {
+            if *lid < reads.len() {
+                reads[*lid] += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 fn count_local_reads(func: &MirFunction) -> Vec<usize> {
     let mut reads = vec![0usize; func.locals.len()];
-
-    fn visit_place_reads(place: &Place, reads: &mut [usize], is_write_target: bool) {
-        match place {
-            Place::Local(lid) => {
-                if !is_write_target && *lid < reads.len() {
-                    reads[*lid] += 1;
-                }
-            }
-            Place::Deref(lid) => {
-                if *lid < reads.len() {
-                    reads[*lid] += 1;
-                }
-            }
-            Place::Field {
-                base, through_ptr, ..
-            } => {
-                visit_place_reads(base, reads, is_write_target && !*through_ptr);
-            }
-            Place::Index {
-                base,
-                index,
-                through_ptr,
-                ..
-            } => {
-                visit_place_reads(base, reads, is_write_target && !*through_ptr);
-                visit_operand_reads(index, reads);
-            }
-        }
-    }
-
-    fn visit_operand_reads(op: &Operand, reads: &mut [usize]) {
-        match op {
-            Operand::Copy(place) => visit_place_reads(place, reads, false),
-            Operand::Move(lid) => {
-                if *lid < reads.len() {
-                    reads[*lid] += 1;
-                }
-            }
-            _ => {}
-        }
-    }
 
     for bb in &func.blocks {
         for stmt in &bb.stmts {
@@ -540,6 +567,20 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
                     for a in args {
                         visit_operand_reads(a, &mut reads);
                     }
+                }
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    ..
+                } => {
+                    visit_operand_reads(base_ptr, &mut reads);
+                    visit_operand_reads(offset, &mut reads);
+                    if let Some(m) = mask {
+                        visit_operand_reads(m, &mut reads);
+                    }
+                    visit_operand_reads(value, &mut reads);
                 }
                 MirStmt::Assign(place, rval) => {
                     visit_place_reads(place, &mut reads, true);
@@ -563,6 +604,9 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
                             for e in elems {
                                 visit_operand_reads(e, &mut reads);
                             }
+                        }
+                        Rvalue::SimdOp(sop) => {
+                            visit_simd_op_reads(sop, &mut reads);
                         }
                     }
                 }
@@ -638,6 +682,7 @@ fn is_pure_rvalue(rval: &Rvalue) -> bool {
     match rval {
         Rvalue::BoxNew { .. } => false,
         Rvalue::Binary(BinaryOp::Div | BinaryOp::Rem, _, _) => false,
+        Rvalue::SimdOp(SimdOp::Load { .. } | SimdOp::MaskedLoad { .. }) => false,
         _ => true,
     }
 }
@@ -752,6 +797,9 @@ fn is_inlineable_callee(func: &MirFunction) -> bool {
         return false;
     }
     let total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
+    if func.multiversion.is_some() {
+        return false;
+    }
     if total_stmts > 20 {
         return false;
     }
@@ -769,7 +817,7 @@ fn is_inlineable_callee(func: &MirFunction) -> bool {
         }
         for stmt in &bb.stmts {
             match stmt {
-                MirStmt::Drop(_) => return false,
+                MirStmt::Drop(_) | MirStmt::SimdStore { .. } => return false,
                 MirStmt::Call { callee, .. } => {
                     // Reject self-recursion and builtin/non-leaf calls so inlining stays strictly bounded
                     if callee == &func.name {
@@ -777,7 +825,10 @@ fn is_inlineable_callee(func: &MirFunction) -> bool {
                     }
                     return false;
                 }
-                MirStmt::Assign(_, Rvalue::Ref { .. } | Rvalue::BoxNew { .. }) => return false,
+                MirStmt::Assign(
+                    _,
+                    Rvalue::Ref { .. } | Rvalue::BoxNew { .. } | Rvalue::SimdOp(_),
+                ) => return false,
                 _ => {}
             }
         }
@@ -817,7 +868,7 @@ fn remap_place(place: &Place, base: usize) -> Place {
 fn remap_operand(op: &Operand, base: usize) -> Operand {
     match op {
         Operand::ConstInt(v, ty) => Operand::ConstInt(*v, ty.clone()),
-        Operand::ConstFloat(f) => Operand::ConstFloat(*f),
+        Operand::ConstFloat(f, ty) => Operand::ConstFloat(*f, ty.clone()),
         Operand::ConstBool(b) => Operand::ConstBool(*b),
         Operand::Unit => Operand::Unit,
         Operand::Copy(p) => Operand::Copy(remap_place(p, base)),
@@ -859,6 +910,273 @@ fn remap_rvalue(rval: &Rvalue, base: usize) -> Rvalue {
             len: *len,
             elem_ty: elem_ty.clone(),
         },
+        Rvalue::SimdOp(sop) => Rvalue::SimdOp(remap_simd_op(sop, base)),
+    }
+}
+
+fn subst_simd_op(
+    sop: &mut SimdOp,
+    env: &HashMap<LocalId, Operand>,
+    locals: &[LocalDecl],
+) -> bool {
+    let mut changed = false;
+    match sop {
+        SimdOp::Splat { value, .. } => changed |= subst_operand(value, env, locals),
+        SimdOp::FromArray { array, .. } => changed |= subst_operand(array, env, locals),
+        SimdOp::ToArray { vector, .. } => changed |= subst_operand(vector, env, locals),
+        SimdOp::Extract { vector, lane, .. } => {
+            changed |= subst_operand(vector, env, locals);
+            changed |= subst_operand(lane, env, locals);
+        }
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            ..
+        } => {
+            changed |= subst_operand(vector, env, locals);
+            changed |= subst_operand(lane, env, locals);
+            changed |= subst_operand(value, env, locals);
+        }
+        SimdOp::Fma { a, b, c, .. } => {
+            changed |= subst_operand(a, env, locals);
+            changed |= subst_operand(b, env, locals);
+            changed |= subst_operand(c, env, locals);
+        }
+        SimdOp::Cmp { lhs, rhs, .. } => {
+            changed |= subst_operand(lhs, env, locals);
+            changed |= subst_operand(rhs, env, locals);
+        }
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            ..
+        } => {
+            changed |= subst_operand(mask, env, locals);
+            changed |= subst_operand(on_true, env, locals);
+            changed |= subst_operand(on_false, env, locals);
+        }
+        SimdOp::MaskAny { mask, .. }
+        | SimdOp::MaskAll { mask, .. }
+        | SimdOp::MaskBitmask { mask, .. } => {
+            changed |= subst_operand(mask, env, locals);
+        }
+        SimdOp::Reduce { vector, .. } => {
+            changed |= subst_operand(vector, env, locals);
+        }
+        SimdOp::Shuffle { a, b, .. } => {
+            changed |= subst_operand(a, env, locals);
+            changed |= subst_operand(b, env, locals);
+        }
+        SimdOp::Load {
+            base_ptr, offset, ..
+        } => {
+            changed |= subst_operand(base_ptr, env, locals);
+            changed |= subst_operand(offset, env, locals);
+        }
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            ..
+        } => {
+            changed |= subst_operand(base_ptr, env, locals);
+            changed |= subst_operand(offset, env, locals);
+            changed |= subst_operand(mask, env, locals);
+            changed |= subst_operand(default, env, locals);
+        }
+        SimdOp::CpuFeature(_) => {}
+    }
+    changed
+}
+
+fn visit_simd_op_reads(sop: &SimdOp, reads: &mut [usize]) {
+    match sop {
+        SimdOp::Splat { value, .. } => visit_operand_reads(value, reads),
+        SimdOp::FromArray { array, .. } => visit_operand_reads(array, reads),
+        SimdOp::ToArray { vector, .. } => visit_operand_reads(vector, reads),
+        SimdOp::Extract { vector, lane, .. } => {
+            visit_operand_reads(vector, reads);
+            visit_operand_reads(lane, reads);
+        }
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            ..
+        } => {
+            visit_operand_reads(vector, reads);
+            visit_operand_reads(lane, reads);
+            visit_operand_reads(value, reads);
+        }
+        SimdOp::Fma { a, b, c, .. } => {
+            visit_operand_reads(a, reads);
+            visit_operand_reads(b, reads);
+            visit_operand_reads(c, reads);
+        }
+        SimdOp::Cmp { lhs, rhs, .. } => {
+            visit_operand_reads(lhs, reads);
+            visit_operand_reads(rhs, reads);
+        }
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            ..
+        } => {
+            visit_operand_reads(mask, reads);
+            visit_operand_reads(on_true, reads);
+            visit_operand_reads(on_false, reads);
+        }
+        SimdOp::MaskAny { mask, .. }
+        | SimdOp::MaskAll { mask, .. }
+        | SimdOp::MaskBitmask { mask, .. } => visit_operand_reads(mask, reads),
+        SimdOp::Reduce { vector, .. } => visit_operand_reads(vector, reads),
+        SimdOp::Shuffle { a, b, .. } => {
+            visit_operand_reads(a, reads);
+            visit_operand_reads(b, reads);
+        }
+        SimdOp::Load {
+            base_ptr, offset, ..
+        } => {
+            visit_operand_reads(base_ptr, reads);
+            visit_operand_reads(offset, reads);
+        }
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            ..
+        } => {
+            visit_operand_reads(base_ptr, reads);
+            visit_operand_reads(offset, reads);
+            visit_operand_reads(mask, reads);
+            visit_operand_reads(default, reads);
+        }
+        SimdOp::CpuFeature(_) => {}
+    }
+}
+
+fn remap_simd_op(sop: &SimdOp, base: usize) -> SimdOp {
+    match sop {
+        SimdOp::Splat { value, vec_ty } => SimdOp::Splat {
+            value: remap_operand(value, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::FromArray { array, vec_ty } => SimdOp::FromArray {
+            array: remap_operand(array, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::ToArray { vector, vec_ty } => SimdOp::ToArray {
+            vector: remap_operand(vector, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Extract {
+            vector,
+            lane,
+            vec_ty,
+        } => SimdOp::Extract {
+            vector: remap_operand(vector, base),
+            lane: remap_operand(lane, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            vec_ty,
+        } => SimdOp::Insert {
+            vector: remap_operand(vector, base),
+            lane: remap_operand(lane, base),
+            value: remap_operand(value, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Fma { a, b, c, vec_ty } => SimdOp::Fma {
+            a: remap_operand(a, base),
+            b: remap_operand(b, base),
+            c: remap_operand(c, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Cmp {
+            op,
+            lhs,
+            rhs,
+            vec_ty,
+        } => SimdOp::Cmp {
+            op: *op,
+            lhs: remap_operand(lhs, base),
+            rhs: remap_operand(rhs, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            vec_ty,
+        } => SimdOp::Select {
+            mask: remap_operand(mask, base),
+            on_true: remap_operand(on_true, base),
+            on_false: remap_operand(on_false, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::MaskAny { mask, lanes } => SimdOp::MaskAny {
+            mask: remap_operand(mask, base),
+            lanes: *lanes,
+        },
+        SimdOp::MaskAll { mask, lanes } => SimdOp::MaskAll {
+            mask: remap_operand(mask, base),
+            lanes: *lanes,
+        },
+        SimdOp::MaskBitmask { mask, lanes } => SimdOp::MaskBitmask {
+            mask: remap_operand(mask, base),
+            lanes: *lanes,
+        },
+        SimdOp::Reduce { op, vector, vec_ty } => SimdOp::Reduce {
+            op: *op,
+            vector: remap_operand(vector, base),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Shuffle {
+            a,
+            b,
+            indices,
+            vec_ty,
+        } => SimdOp::Shuffle {
+            a: remap_operand(a, base),
+            b: remap_operand(b, base),
+            indices: indices.clone(),
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::Load {
+            base_ptr,
+            offset,
+            arr_len,
+            vec_ty,
+        } => SimdOp::Load {
+            base_ptr: remap_operand(base_ptr, base),
+            offset: remap_operand(offset, base),
+            arr_len: *arr_len,
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            arr_len,
+            vec_ty,
+        } => SimdOp::MaskedLoad {
+            base_ptr: remap_operand(base_ptr, base),
+            offset: remap_operand(offset, base),
+            mask: remap_operand(mask, base),
+            default: remap_operand(default, base),
+            arr_len: *arr_len,
+            vec_ty: vec_ty.clone(),
+        },
+        SimdOp::CpuFeature(f) => SimdOp::CpuFeature(f.clone()),
     }
 }
 
