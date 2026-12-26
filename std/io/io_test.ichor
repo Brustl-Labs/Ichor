@@ -1,0 +1,224 @@
+// std/io/io_test.ichor
+// Unified std/io integration test suite:
+//   - Passes identically on Linux `io_uring` AND on `poll` fallback (`ICHOR_DISABLE_IO_URING=1`)
+//     without any code changes!
+//   - Tests ZeroCopyRead, ZeroCopyWrite, batched submission, VectoredIo, registered buffers
+//   - Tests BufReader / BufWriter zero-copy Slice access
+//   - Tests large-file (2 MiB) kernel-space `splice_fd_to_fd` integrity & cleanup.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::poll;
+import std::io::traits;
+import std::io::buffered;
+import std::io::splice;
+
+fn test_unified_io_engine_contracts() -> i64 {
+    let er = io_engine_create(64, io_backend_auto());
+    if er.err != 0 { return 1; }
+    let mut eng = er.engine;
+
+    let fd = os_open_temp();
+    if fd < 0 { io_engine_destroy(eng); return 2; }
+
+    // 1. ZeroCopyWrite & ZeroCopyRead on file
+    let wb_res = bytes_mut_with_capacity_in(2048, allocator_tracking());
+    let mut wbuf = wb_res.buf;
+    let mut i = 0;
+    while i < 2048 {
+        bytes_mut_put_u8(&mut wbuf, (i * 29 + 7) & 255);
+        i += 1;
+    }
+    let expected = slice_fnv1a(&bytes_mut_as_slice(&wbuf));
+
+    let wc = zc_write_once(&mut eng, fd, wbuf, 0);
+    if !wc.valid || wc.err != 0 || wc.bytes_transferred != 2048 {
+        return 3;
+    }
+    let wa = bytes_mut_free(wc.buf);
+    if allocator_has_leaks(&wa) { return 4; }
+
+    let rb_res = bytes_mut_with_capacity_in(2048, allocator_tracking());
+    let rc = zc_read_once(&mut eng, fd, rb_res.buf, 2048, 0);
+    if !rc.valid || rc.err != 0 || rc.bytes_transferred != 2048 {
+        return 5;
+    }
+    let actual = slice_fnv1a(&bytes_mut_as_slice(&rc.buf));
+    let ra = bytes_mut_free(rc.buf);
+    if actual != expected || allocator_has_leaks(&ra) { return 6; }
+
+    // 2. VectoredIo (writev + readv)
+    let vl_res = iovec_list_new(4);
+    if vl_res.err != 0 { return 7; }
+    let mut iovs = vl_res.list;
+
+    let b0_r = bytes_mut_with_capacity_in(256, allocator_tracking());
+    let b1_r = bytes_mut_with_capacity_in(256, allocator_tracking());
+    let mut b0 = b0_r.buf;
+    let mut b1 = b1_r.buf;
+    i = 0;
+    while i < 256 {
+        bytes_mut_put_u8(&mut b0, (i + 10) & 255);
+        bytes_mut_put_u8(&mut b1, (i + 90) & 255);
+        i += 1;
+    }
+    let s0 = bytes_mut_as_slice(&b0);
+    let s1 = bytes_mut_as_slice(&b1);
+    iovec_list_push_slice(&mut iovs, &s0);
+    iovec_list_push_slice(&mut iovs, &s1);
+
+    if vectored_prep_writev(&mut eng, fd, &iovs, 4096, 500 as u64) != 0 { return 8; }
+    io_engine_submit_and_wait(&mut eng, 1);
+    let vwc = io_wait_cqe(&mut eng);
+    if !vwc.valid || vwc.res != 512 { return 9; }
+
+    // Read back with registered fixed buffers
+    let r0_r = bytes_mut_with_capacity_in(512, allocator_tracking());
+    let r0 = r0_r.buf;
+    iovec_list_clear(&mut iovs);
+    iovec_list_push_raw(&mut iovs, r0.ptr, 512);
+    if io_register_buffers(&mut eng, &iovs) != 0 { return 10; }
+    if io_prep_read_fixed(&mut eng, fd, r0.ptr, 512, 4096, 0, 501 as u64) != 0 { return 11; }
+    io_engine_submit_and_wait(&mut eng, 1);
+    let frc = io_wait_cqe(&mut eng);
+    if !frc.valid || frc.res != 512 { return 12; }
+    io_unregister_buffers(&mut eng);
+
+    let got_first = slice_from_raw(r0.ptr, 256);
+    let got_second = slice_from_raw(r0.ptr + (256 as u64), 256);
+    if !slice_eq(&got_first, &s0) || !slice_eq(&got_second, &s1) { return 13; }
+
+    bytes_mut_free(b0);
+    bytes_mut_free(b1);
+    bytes_mut_free(r0);
+    iovec_list_free(iovs);
+    os_close(fd);
+
+    // 3. Socketpair ZeroCopyWrite -> ZeroCopyRead (stream offset = -1)
+    let sp = os_socketpair_create(false);
+    if sp.err != 0 { io_engine_destroy(eng); return 14; }
+    let sw_r = bytes_mut_with_capacity_in(128, allocator_tracking());
+    let mut sw = sw_r.buf;
+    i = 0;
+    while i < 128 { bytes_mut_put_u8(&mut sw, (i * 5) & 255); i += 1; }
+    let shash = slice_fnv1a(&bytes_mut_as_slice(&sw));
+    let swc = zc_write_once(&mut eng, sp.fd0, sw, -1);
+    if !swc.valid || swc.bytes_transferred != 128 { return 15; }
+    bytes_mut_free(swc.buf);
+
+    let sr_r = bytes_mut_with_capacity_in(128, allocator_tracking());
+    let src = zc_read_once(&mut eng, sp.fd1, sr_r.buf, 128, -1);
+    if !src.valid || src.bytes_transferred != 128 { return 16; }
+    let got_shash = slice_fnv1a(&bytes_mut_as_slice(&src.buf));
+    bytes_mut_free(src.buf);
+    os_close(sp.fd0);
+    os_close(sp.fd1);
+    io_engine_destroy(eng);
+    if got_shash != shash { return 17; }
+    return 0;
+}
+
+fn test_buffered_reader_and_writer() -> i64 {
+    let sp = os_socketpair_create(false);
+    if sp.err != 0 { return 20; }
+
+    let wr = buf_writer_new_in(sp.fd0, 64, allocator_tracking());
+    let rr = buf_reader_new_in(sp.fd1, 64, allocator_tracking());
+    if wr.err != 0 || rr.err != 0 { return 21; }
+    let mut bw = wr.writer;
+    let mut br = rr.reader;
+
+    let mut i = 0;
+    while i < 40 {
+        if buf_writer_write_u8(&mut bw, 48 + (i % 10)) != 0 { return 22; }
+        i += 1;
+    }
+    // Zero-copy view of pending buffered bytes before flush
+    let pending = buf_writer_buffer(&bw);
+    if slice_len(&pending) != 40 { return 23; }
+    let expected = slice_fnv1a(&pending);
+
+    if buf_writer_flush(&mut bw) != 0 { return 24; }
+    if slice_len(&buf_writer_buffer(&bw)) != 0 { return 25; }
+
+    // Fill BufReader and inspect zero-copy Slice
+    let fr = buf_reader_fill_buf(&mut br);
+    if fr.err != 0 || slice_len(&fr.slice) != 40 { return 26; }
+    if slice_fnv1a(&fr.slice) != expected { return 27; }
+    buf_reader_consume(&mut br, 15);
+    if slice_len(&buf_reader_buffer(&br)) != 25 { return 28; }
+    buf_reader_consume(&mut br, 25);
+    if slice_len(&buf_reader_buffer(&br)) != 0 { return 29; }
+
+    let wa = buf_writer_free(bw);
+    let ra = buf_reader_free(br);
+    os_close(sp.fd0);
+    os_close(sp.fd1);
+    if allocator_has_leaks(&wa) || allocator_has_leaks(&ra) { return 30; }
+    return 0;
+}
+
+fn test_splice_large_file_2mb() -> i64 {
+    let src_fd = os_open_temp();
+    let dst_fd = os_open_temp();
+    if src_fd < 0 || dst_fd < 0 { return 40; }
+
+    let total_size = 2 * 1024 * 1024;
+    let chunk_size = 65536;
+    let chunk_r = bytes_mut_with_capacity_in(chunk_size, allocator_tracking());
+    let mut chunk = chunk_r.buf;
+    let mut i = 0;
+    while i < chunk_size {
+        bytes_mut_put_u8(&mut chunk, (i * 31 + 13) & 255);
+        i += 1;
+    }
+    let chunk_hash = slice_fnv1a(&bytes_mut_as_slice(&chunk));
+
+    let mut off = 0;
+    while off < total_size {
+        let n = os_pwrite(src_fd, chunk.ptr, chunk_size, off);
+        if n != chunk_size { return 41; }
+        off = off + chunk_size;
+    }
+
+    // Kernel-space zero-copy splice transfer of entire 2 MiB file
+    let sres = splice_fd_to_fd(src_fd, 0, dst_fd, 0, total_size);
+    if sres.err != 0 || sres.transferred != total_size {
+        return 42;
+    }
+    if os_file_size(dst_fd) != total_size {
+        return 43;
+    }
+
+    // Verify first, middle, and last 64 KiB chunks match exact FNV-1a checksum
+    let verify_r = bytes_mut_with_capacity_in(chunk_size, allocator_tracking());
+    let vbuf = verify_r.buf;
+    let offsets = [0, 1024 * 1024, total_size - chunk_size];
+    let mut k = 0;
+    while k < 3 {
+        let rn = os_pread(dst_fd, vbuf.ptr, chunk_size, offsets[k]);
+        if rn != chunk_size { return 44; }
+        let vs = slice_from_raw(vbuf.ptr, chunk_size);
+        if slice_fnv1a(&vs) != chunk_hash { return 45; }
+        k += 1;
+    }
+
+    let ca = bytes_mut_free(chunk);
+    let va = bytes_mut_free(vbuf);
+    os_close(src_fd);
+    os_close(dst_fd);
+    if allocator_has_leaks(&ca) || allocator_has_leaks(&va) { return 46; }
+    return 0;
+}
+
+fn main() -> i64 {
+    let r1 = test_unified_io_engine_contracts();
+    if r1 != 0 { println_i64(r1); return r1; }
+    let r2 = test_buffered_reader_and_writer();
+    if r2 != 0 { println_i64(r2); return r2; }
+    let r3 = test_splice_large_file_2mb();
+    if r3 != 0 { println_i64(r3); return r3; }
+    println_i64(0);
+    return 0;
+}

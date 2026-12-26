@@ -1,0 +1,167 @@
+// std/bytes/slice.ichor
+// Zero-copy immutable byte slice view and scanning primitives.
+// Performs zero heap allocations and delegates all raw memory reads to std::alloc::allocator.
+
+import std::alloc::allocator;
+
+struct Slice {
+    ptr: u64,
+    len: i64,
+}
+
+struct SlicePair {
+    left: Slice,
+    right: Slice,
+}
+
+fn slice_empty() -> Slice {
+    return Slice { ptr: 0 as u64, len: 0 };
+}
+
+fn slice_from_raw(ptr: u64, len: i64) -> Slice {
+    if ptr == (0 as u64) || len <= 0 {
+        return slice_empty();
+    }
+    return Slice { ptr: ptr, len: len };
+}
+
+fn slice_len(s: &Slice) -> i64 {
+    return s.len;
+}
+
+fn slice_is_empty(s: &Slice) -> bool {
+    return s.len <= 0 || s.ptr == (0 as u64);
+}
+
+fn slice_ptr(s: &Slice) -> u64 {
+    return s.ptr;
+}
+
+fn slice_get(s: &Slice, index: i64) -> OptionI64 {
+    if index < 0 || index >= s.len || s.ptr == (0 as u64) {
+        return none_i64();
+    }
+    return some_i64(buf_read_u8(s.ptr, index));
+}
+
+fn slice_subslice(s: &Slice, start: i64, end: i64) -> Slice {
+    if start < 0 || end < start || end > s.len || s.ptr == (0 as u64) {
+        return slice_empty();
+    }
+    if start == end {
+        return slice_empty();
+    }
+    return Slice {
+        ptr: s.ptr + (start as u64),
+        len: end - start,
+    };
+}
+
+fn slice_split_at(s: &Slice, mid: i64) -> SlicePair {
+    let mut clamped = mid;
+    if clamped < 0 {
+        clamped = 0;
+    }
+    if clamped > s.len {
+        clamped = s.len;
+    }
+    return SlicePair {
+        left: slice_subslice(s, 0, clamped),
+        right: slice_subslice(s, clamped, s.len),
+    };
+}
+
+fn slice_eq(a: &Slice, b: &Slice) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    if a.len == 0 {
+        return true;
+    }
+    if a.ptr == b.ptr {
+        return true;
+    }
+    let mut i = 0;
+    while i < a.len {
+        if buf_read_u8(a.ptr, i) != buf_read_u8(b.ptr, i) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn slice_starts_with(s: &Slice, prefix: &Slice) -> bool {
+    if prefix.len > s.len {
+        return false;
+    }
+    let head = slice_subslice(s, 0, prefix.len);
+    return slice_eq(&head, prefix);
+}
+
+fn slice_ends_with(s: &Slice, suffix: &Slice) -> bool {
+    if suffix.len > s.len {
+        return false;
+    }
+    let tail = slice_subslice(s, s.len - suffix.len, s.len);
+    return slice_eq(&tail, suffix);
+}
+
+fn slice_find_byte(s: &Slice, needle: i64) -> OptionI64 {
+    if s.ptr == (0 as u64) || s.len <= 0 {
+        return none_i64();
+    }
+    let target = needle & 255;
+    let mut i = 0;
+    while i < s.len {
+        if buf_read_u8(s.ptr, i) == target {
+            return some_i64(i);
+        }
+        i += 1;
+    }
+    return none_i64();
+}
+
+// Finds the index of the first "\r\n" (13, 10) sequence in `s`.
+fn slice_find_crlf(s: &Slice) -> OptionI64 {
+    if s.ptr == (0 as u64) || s.len < 2 {
+        return none_i64();
+    }
+    let mut i = 0;
+    let limit = s.len - 1;
+    while i < limit {
+        if buf_read_u8(s.ptr, i) == 13 && buf_read_u8(s.ptr, i + 1) == 10 {
+            return some_i64(i);
+        }
+        i += 1;
+    }
+    return none_i64();
+}
+
+fn slice_copy_to(src: &Slice, dst_ptr: u64, dst_cap: i64) -> i64 {
+    if src.len <= 0 || src.ptr == (0 as u64) || dst_ptr == (0 as u64) || dst_cap <= 0 {
+        return 0;
+    }
+    let mut n = src.len;
+    if n > dst_cap {
+        n = dst_cap;
+    }
+    buf_copy_bytes(dst_ptr, src.ptr, n);
+    return n;
+}
+
+// Fast FNV-1a 64-bit checksum for zero-copy integrity verification.
+fn slice_fnv1a(s: &Slice) -> u64 {
+    // 0xcbf29ce484222325 = (3421688036 << 32) | 2216829733
+    let hi = 3421688036 as u64;
+    let lo = 2216829733 as u64;
+    let mut hash = (hi << (32 as u64)) | lo;
+    let prime = 1099511628211 as u64;
+    let mut i = 0;
+    while i < s.len {
+        let b = buf_read_u8(s.ptr, i) as u64;
+        hash = (hash ^ b) * prime;
+        i += 1;
+    }
+    return hash;
+}

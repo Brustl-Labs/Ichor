@@ -47,3 +47,6 @@ jobs:
 
       - name: Run manifest ABBA benchmark & parity gate tests
         run: python3 -m unittest -v bench/test_bench.py
+
+      - name: Run zero-copy io_uring vs poll benchmark
+        run: ./target/release/ichor run benchmarks/io_uring_bench.ichor --release --timings

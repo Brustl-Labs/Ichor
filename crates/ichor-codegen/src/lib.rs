@@ -1,6 +1,7 @@
 pub mod c_backend;
 pub mod cranelift_backend;
 pub mod llvm_backend;
+pub mod sys_runtime_c;
 pub mod x86_64_backend;
 
 use std::path::{Path, PathBuf};
@@ -75,11 +76,25 @@ pub fn compile_to_executable(
 ) -> Result<Backend, Diagnostic> {
     let chosen = match options.backend {
         Backend::Native => Backend::Native,
-        Backend::Cranelift => Backend::Cranelift,
-        Backend::Llvm => Backend::Llvm,
+        Backend::Cranelift => {
+            if uses_c_runtime_intrinsics(mir) {
+                Backend::C
+            } else {
+                Backend::Cranelift
+            }
+        }
+        Backend::Llvm => {
+            if uses_c_runtime_intrinsics(mir) {
+                Backend::C
+            } else {
+                Backend::Llvm
+            }
+        }
         Backend::C => Backend::C,
         Backend::Auto => {
-            if options.opt_level == 0 {
+            if uses_c_runtime_intrinsics(mir) {
+                Backend::C
+            } else if options.opt_level == 0 {
                 if x86_64_backend::supports_program(mir) {
                     Backend::Native
                 } else {
@@ -122,4 +137,19 @@ pub fn compile_to_executable(
             Span::dummy(),
         )),
     }
+}
+
+fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("mem_") || callee.starts_with("sys_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

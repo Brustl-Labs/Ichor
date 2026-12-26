@@ -1,0 +1,147 @@
+// std/io/splice.ichor
+// Kernel-space zero-copy data transfer via Linux `splice(2)` (with portable POSIX fallback).
+// Uses safe error results (`SpliceResult`) and delegates OS calls to `std/sys/poll.ichor`.
+
+import std::sys::poll;
+
+fn splice_flag_move() -> i64 { return 1; }
+fn splice_flag_nonblock() -> i64 { return 2; }
+fn splice_flag_more() -> i64 { return 4; }
+
+struct Pipe {
+    read_fd: i64,
+    write_fd: i64,
+}
+
+struct PipeOpenResult {
+    pipe: Pipe,
+    err: i64,
+}
+
+struct SpliceResult {
+    transferred: i64,
+    err: i64,
+}
+
+fn pipe_open() -> PipeOpenResult {
+    let pair = os_pipe_create();
+    if pair.err != 0 {
+        return PipeOpenResult {
+            pipe: Pipe { read_fd: -1, write_fd: -1 },
+            err: pair.err,
+        };
+    }
+    return PipeOpenResult {
+        pipe: Pipe { read_fd: pair.fd0, write_fd: pair.fd1 },
+        err: 0,
+    };
+}
+
+fn pipe_close(p: Pipe) -> i64 {
+    let mut err = 0;
+    if p.read_fd >= 0 {
+        let e1 = os_close(p.read_fd);
+        if e1 != 0 { err = e1; }
+    }
+    if p.write_fd >= 0 {
+        let e2 = os_close(p.write_fd);
+        if e2 != 0 && err == 0 { err = e2; }
+    }
+    return err;
+}
+
+// Performs a single kernel-space splice call. Pass `off_in < 0` or `off_out < 0` for
+// pipes/sockets that do not support explicit offsets.
+fn splice_once(
+    fd_in: i64,
+    off_in: i64,
+    fd_out: i64,
+    off_out: i64,
+    len: i64,
+    flags: i64,
+) -> SpliceResult {
+    if len < 0 {
+        return SpliceResult { transferred: 0, err: -22 };
+    }
+    if len == 0 {
+        return SpliceResult { transferred: 0, err: 0 };
+    }
+    let n = os_splice(fd_in, off_in, fd_out, off_out, len, flags);
+    if n < 0 {
+        return SpliceResult { transferred: 0, err: n };
+    }
+    return SpliceResult { transferred: n, err: 0 };
+}
+
+// Transfers `total_bytes` from `src_fd` (starting at `src_offset`, or -1 for stream)
+// to `dst_fd` (starting at `dst_offset`, or -1 for stream) through an internal kernel pipe
+// with ZERO user-space buffer copies on Linux.
+fn splice_fd_to_fd(
+    src_fd: i64,
+    src_offset: i64,
+    dst_fd: i64,
+    dst_offset: i64,
+    total_bytes: i64,
+) -> SpliceResult {
+    if total_bytes < 0 {
+        return SpliceResult { transferred: 0, err: -22 };
+    }
+    if total_bytes == 0 {
+        return SpliceResult { transferred: 0, err: 0 };
+    }
+    let pr = pipe_open();
+    if pr.err != 0 {
+        return SpliceResult { transferred: 0, err: pr.err };
+    }
+    let p = pr.pipe;
+
+    let mut remaining = total_bytes;
+    let mut cur_src_off = src_offset;
+    let mut cur_dst_off = dst_offset;
+    let mut total_done = 0;
+    let chunk_max = 65536;
+    let mut err = 0;
+
+    while remaining > 0 {
+        let mut to_move = remaining;
+        if to_move > chunk_max {
+            to_move = chunk_max;
+        }
+        let in_res = splice_once(src_fd, cur_src_off, p.write_fd, -1, to_move, splice_flag_move());
+        if in_res.err != 0 {
+            err = in_res.err;
+            break;
+        }
+        if in_res.transferred == 0 {
+            break;
+        }
+        if cur_src_off >= 0 {
+            cur_src_off = cur_src_off + in_res.transferred;
+        }
+
+        let mut in_pipe = in_res.transferred;
+        while in_pipe > 0 {
+            let out_res = splice_once(p.read_fd, -1, dst_fd, cur_dst_off, in_pipe, splice_flag_move());
+            if out_res.err != 0 {
+                err = out_res.err;
+                break;
+            }
+            if out_res.transferred == 0 {
+                err = -32;
+                break;
+            }
+            if cur_dst_off >= 0 {
+                cur_dst_off = cur_dst_off + out_res.transferred;
+            }
+            in_pipe = in_pipe - out_res.transferred;
+            total_done = total_done + out_res.transferred;
+            remaining = remaining - out_res.transferred;
+        }
+        if err != 0 {
+            break;
+        }
+    }
+
+    pipe_close(p);
+    return SpliceResult { transferred: total_done, err: err };
+}

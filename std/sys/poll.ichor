@@ -1,0 +1,641 @@
+// std/sys/poll.ichor
+// Isolated OS syscall wrappers, portable epoll (Linux) / kqueue (macOS/BSD) Poller,
+// and completion-compatible PollEngine fallback backend (using POSIX readv/writev/pread/pwrite).
+// All raw `sys_*` intrinsics for OS/poll/fs/splice are confined strictly to std/sys/.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+
+// ============================================================================
+// Platform & OS Primitive Wrappers (for std/io and std/fs)
+// ============================================================================
+
+fn os_platform_linux() -> i64 { return 1; }
+fn os_platform_macos_bsd() -> i64 { return 2; }
+
+fn os_platform_id() -> i64 {
+    return sys_platform_id();
+}
+
+fn os_uring_disabled_by_env() -> bool {
+    return sys_uring_disabled_by_env();
+}
+
+fn os_last_errno() -> i64 {
+    return sys_last_errno();
+}
+
+fn os_monotonic_ns() -> i64 {
+    return sys_monotonic_ns();
+}
+
+fn os_open_flags_rdonly() -> i64 { return 0; }
+fn os_open_flags_wronly() -> i64 { return 1; }
+fn os_open_flags_rdwr() -> i64 { return 2; }
+fn os_open_flags_creat() -> i64 { return 4; }
+fn os_open_flags_trunc() -> i64 { return 8; }
+fn os_open_flags_append() -> i64 { return 16; }
+
+fn os_open_slice(path: &Slice, flags: i64, mode: i64) -> i64 {
+    return sys_open_bytes(path.ptr, path.len, flags, mode);
+}
+
+fn os_open_temp() -> i64 {
+    return sys_open_temp();
+}
+
+fn os_unlink_slice(path: &Slice) -> i64 {
+    return sys_unlink_bytes(path.ptr, path.len);
+}
+
+fn os_close(fd: i64) -> i64 {
+    return sys_close(fd);
+}
+
+fn os_file_size(fd: i64) -> i64 {
+    return sys_file_size(fd);
+}
+
+fn os_ftruncate(fd: i64, size: i64) -> i64 {
+    return sys_ftruncate(fd, size);
+}
+
+fn os_pread(fd: i64, ptr: u64, len: i64, offset: i64) -> i64 {
+    return sys_pread(fd, ptr, len, offset);
+}
+
+fn os_pwrite(fd: i64, ptr: u64, len: i64, offset: i64) -> i64 {
+    return sys_pwrite(fd, ptr, len, offset);
+}
+
+fn os_read(fd: i64, ptr: u64, len: i64) -> i64 {
+    return sys_read(fd, ptr, len);
+}
+
+fn os_write(fd: i64, ptr: u64, len: i64) -> i64 {
+    return sys_write(fd, ptr, len);
+}
+
+fn os_readv(fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64) -> i64 {
+    return sys_readv(fd, ptrs_arr, lens_arr, count, offset);
+}
+
+fn os_writev(fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64) -> i64 {
+    return sys_writev(fd, ptrs_arr, lens_arr, count, offset);
+}
+
+struct FdPairResult {
+    fd0: i64,
+    fd1: i64,
+    err: i64,
+}
+
+fn os_pipe_create() -> FdPairResult {
+    let mut a = allocator_system();
+    let mem = alloc_allocate(&mut a, layout_array_i64(2));
+    if mem.err != 0 {
+        return FdPairResult { fd0: -1, fd1: -1, err: -12 };
+    }
+    let rc = sys_pipe_create(mem.ptr);
+    let fd0 = buf_read_i64(mem.ptr, 0);
+    let fd1 = buf_read_i64(mem.ptr, 1);
+    alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2));
+    if rc < 0 {
+        return FdPairResult { fd0: -1, fd1: -1, err: rc };
+    }
+    return FdPairResult { fd0: fd0, fd1: fd1, err: 0 };
+}
+
+fn os_socketpair_create(nonblock: bool) -> FdPairResult {
+    let mut a = allocator_system();
+    let mem = alloc_allocate(&mut a, layout_array_i64(2));
+    if mem.err != 0 {
+        return FdPairResult { fd0: -1, fd1: -1, err: -12 };
+    }
+    let rc = sys_socketpair_create(mem.ptr, nonblock);
+    let fd0 = buf_read_i64(mem.ptr, 0);
+    let fd1 = buf_read_i64(mem.ptr, 1);
+    alloc_deallocate(&mut a, mem.ptr, layout_array_i64(2));
+    if rc < 0 {
+        return FdPairResult { fd0: -1, fd1: -1, err: rc };
+    }
+    return FdPairResult { fd0: fd0, fd1: fd1, err: 0 };
+}
+
+fn os_splice(fd_in: i64, off_in: i64, fd_out: i64, off_out: i64, len: i64, flags: i64) -> i64 {
+    return sys_splice(fd_in, off_in, fd_out, off_out, len, flags);
+}
+
+fn os_mmap_ro(fd: i64, len: i64, offset: i64) -> u64 {
+    return sys_mmap_ro(fd, len, offset);
+}
+
+fn os_munmap(addr: u64, len: i64) -> i64 {
+    return sys_munmap(addr, len);
+}
+
+// ============================================================================
+// Portable Readiness Poller (epoll on Linux, kqueue on macOS/BSD)
+// ============================================================================
+
+fn poll_interest_read() -> i64 { return 1; }
+fn poll_interest_write() -> i64 { return 2; }
+fn poll_interest_oneshot() -> i64 { return 4; }
+fn poll_flag_error() -> i64 { return 8; }
+
+struct PollEvent {
+    token: u64,
+    flags: i64,
+    valid: bool,
+}
+
+struct Poller {
+    fd: i64,
+    events_buf: u64,
+    events_cap: i64,
+    alloc: Allocator,
+}
+
+struct PollerCreateResult {
+    poller: Poller,
+    err: i64,
+}
+
+fn poll_create(max_events: i64) -> PollerCreateResult {
+    let mut cap = max_events;
+    if cap <= 0 {
+        cap = 16;
+    }
+    if cap > 64 {
+        cap = 64;
+    }
+    let pfd = sys_poll_create();
+    if pfd < 0 {
+        return PollerCreateResult {
+            poller: Poller { fd: -1, events_buf: 0 as u64, events_cap: 0, alloc: allocator_system() },
+            err: pfd,
+        };
+    }
+    let mut a = allocator_system();
+    let mem = alloc_allocate(&mut a, layout_array_i64(cap * 2));
+    if mem.err != 0 {
+        sys_poll_close(pfd);
+        return PollerCreateResult {
+            poller: Poller { fd: -1, events_buf: 0 as u64, events_cap: 0, alloc: a },
+            err: -12,
+        };
+    }
+    return PollerCreateResult {
+        poller: Poller { fd: pfd, events_buf: mem.ptr, events_cap: cap, alloc: a },
+        err: 0,
+    };
+}
+
+fn poll_register(p: &Poller, fd: i64, interest: i64, token: u64) -> i64 {
+    return sys_poll_add(p.fd, fd, interest, token);
+}
+
+fn poll_modify(p: &Poller, fd: i64, interest: i64, token: u64) -> i64 {
+    return sys_poll_mod(p.fd, fd, interest, token);
+}
+
+fn poll_unregister(p: &Poller, fd: i64) -> i64 {
+    return sys_poll_del(p.fd, fd);
+}
+
+fn poll_wait(p: &Poller, timeout_ms: i64) -> i64 {
+    return sys_poll_wait(p.fd, p.events_buf, p.events_cap, timeout_ms);
+}
+
+fn poll_event_at(p: &Poller, idx: i64, ready_count: i64) -> PollEvent {
+    if idx < 0 || idx >= ready_count || idx >= p.events_cap {
+        return PollEvent { token: 0 as u64, flags: 0, valid: false };
+    }
+    let tok = buf_read_i64(p.events_buf, idx * 2) as u64;
+    let fl = buf_read_i64(p.events_buf, idx * 2 + 1);
+    return PollEvent { token: tok, flags: fl, valid: true };
+}
+
+fn poll_destroy(p: Poller) -> i64 {
+    let mut a = p.alloc;
+    if p.events_buf != (0 as u64) && p.events_cap > 0 {
+        alloc_deallocate(&mut a, p.events_buf, layout_array_i64(p.events_cap * 2));
+    }
+    if p.fd >= 0 {
+        return sys_poll_close(p.fd);
+    }
+    return 0;
+}
+
+// ============================================================================
+// Completion-Compatible PollEngine (Fallback for io_uring)
+//
+// Exposes the exact same submission/completion, batching, vectored I/O,
+// registered-buffer, and ownership-transferring buffer contract as Uring.
+// ============================================================================
+
+struct PollCqe {
+    user_data: u64,
+    res: i64,
+    flags: i64,
+    valid: bool,
+}
+
+struct PollBufCompletion {
+    user_data: u64,
+    bytes_transferred: i64,
+    err: i64,
+    buf: BytesMut,
+    valid: bool,
+}
+
+// SQE slot layout (8 i64s per entry):
+//   [0]=op (1=NOP, 2=READ, 3=WRITE, 4=READV, 5=WRITEV, 6=READ_FIXED, 7=WRITE_FIXED)
+//   [1]=fd, [2]=ptr_or_ptrs, [3]=len_or_lens, [4]=offset, [5]=extra (count or buf_idx),
+//   [6]=user_data, [7]=flags
+// CQE slot layout (3 i64s per entry): [0]=user_data, [1]=res, [2]=flags
+// Buf slot layout (14 i64s per entry, 64 slots): stores moved BytesMut + op_kind + user_data
+struct PollEngine {
+    poll_fd: i64,
+    cap: i64,
+    sq_buf: u64,
+    sq_len: i64,
+    cq_buf: u64,
+    cq_head: i64,
+    cq_tail: i64,
+    reg_ptrs: u64,
+    reg_lens: u64,
+    reg_count: i64,
+    buf_slots: u64,
+    buf_slot_cap: i64,
+    alloc: Allocator,
+}
+
+struct PollEngineCreateResult {
+    engine: PollEngine,
+    err: i64,
+}
+
+fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
+    let mut cap = entries;
+    if cap <= 0 {
+        cap = 64;
+    }
+    if cap > 256 {
+        cap = 256;
+    }
+    let pfd = sys_poll_create();
+    if pfd < 0 {
+        return PollEngineCreateResult {
+            engine: PollEngine {
+                poll_fd: -1, cap: 0, sq_buf: 0 as u64, sq_len: 0,
+                cq_buf: 0 as u64, cq_head: 0, cq_tail: 0,
+                reg_ptrs: 0 as u64, reg_lens: 0 as u64, reg_count: 0,
+                buf_slots: 0 as u64, buf_slot_cap: 0, alloc: allocator_system(),
+            },
+            err: pfd,
+        };
+    }
+    let mut a = allocator_system();
+    let sq_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(cap * 8));
+    let cq_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(cap * 3));
+    let rp_mem = alloc_allocate_zeroed(&mut a, layout_array_u64(64));
+    let rl_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64));
+    let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64 * 14));
+    if sq_mem.err != 0 || cq_mem.err != 0 || rp_mem.err != 0 || rl_mem.err != 0 || bs_mem.err != 0 {
+        if sq_mem.err == 0 { alloc_deallocate(&mut a, sq_mem.ptr, layout_array_i64(cap * 8)); }
+        if cq_mem.err == 0 { alloc_deallocate(&mut a, cq_mem.ptr, layout_array_i64(cap * 3)); }
+        if rp_mem.err == 0 { alloc_deallocate(&mut a, rp_mem.ptr, layout_array_u64(64)); }
+        if rl_mem.err == 0 { alloc_deallocate(&mut a, rl_mem.ptr, layout_array_i64(64)); }
+        if bs_mem.err == 0 { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(64 * 14)); }
+        sys_poll_close(pfd);
+        return PollEngineCreateResult {
+            engine: PollEngine {
+                poll_fd: -1, cap: 0, sq_buf: 0 as u64, sq_len: 0,
+                cq_buf: 0 as u64, cq_head: 0, cq_tail: 0,
+                reg_ptrs: 0 as u64, reg_lens: 0 as u64, reg_count: 0,
+                buf_slots: 0 as u64, buf_slot_cap: 0, alloc: a,
+            },
+            err: -12,
+        };
+    }
+    return PollEngineCreateResult {
+        engine: PollEngine {
+            poll_fd: pfd,
+            cap: cap,
+            sq_buf: sq_mem.ptr,
+            sq_len: 0,
+            cq_buf: cq_mem.ptr,
+            cq_head: 0,
+            cq_tail: 0,
+            reg_ptrs: rp_mem.ptr,
+            reg_lens: rl_mem.ptr,
+            reg_count: 0,
+            buf_slots: bs_mem.ptr,
+            buf_slot_cap: 64,
+            alloc: a,
+        },
+        err: 0,
+    };
+}
+
+fn poll_engine_destroy(e: PollEngine) -> i64 {
+    let mut a = e.alloc;
+    if e.sq_buf != (0 as u64) { alloc_deallocate(&mut a, e.sq_buf, layout_array_i64(e.cap * 8)); }
+    if e.cq_buf != (0 as u64) { alloc_deallocate(&mut a, e.cq_buf, layout_array_i64(e.cap * 3)); }
+    if e.reg_ptrs != (0 as u64) { alloc_deallocate(&mut a, e.reg_ptrs, layout_array_u64(64)); }
+    if e.reg_lens != (0 as u64) { alloc_deallocate(&mut a, e.reg_lens, layout_array_i64(64)); }
+    if e.buf_slots != (0 as u64) { alloc_deallocate(&mut a, e.buf_slots, layout_array_i64(e.buf_slot_cap * 14)); }
+    if e.poll_fd >= 0 {
+        return sys_poll_close(e.poll_fd);
+    }
+    return 0;
+}
+
+fn poll_engine_register_buffers(e: &mut PollEngine, ptrs_arr: u64, lens_arr: u64, count: i64) -> i64 {
+    if count <= 0 || count > 64 {
+        return -22;
+    }
+    let mut i = 0;
+    while i < count {
+        buf_write_u64(e.reg_ptrs, i, buf_read_u64(ptrs_arr, i));
+        buf_write_i64(e.reg_lens, i, buf_read_i64(lens_arr, i));
+        i += 1;
+    }
+    e.reg_count = count;
+    return 0;
+}
+
+fn poll_engine_unregister_buffers(e: &mut PollEngine) -> i64 {
+    e.reg_count = 0;
+    return 0;
+}
+
+fn poll_engine_push_sqe(
+    e: &mut PollEngine,
+    op: i64,
+    fd: i64,
+    p1: u64,
+    p2: i64,
+    offset: i64,
+    extra: i64,
+    user_data: u64,
+) -> i64 {
+    if e.sq_len >= e.cap {
+        return -11;
+    }
+    let base = e.sq_len * 8;
+    buf_write_i64(e.sq_buf, base + 0, op);
+    buf_write_i64(e.sq_buf, base + 1, fd);
+    buf_write_i64(e.sq_buf, base + 2, p1 as i64);
+    buf_write_i64(e.sq_buf, base + 3, p2);
+    buf_write_i64(e.sq_buf, base + 4, offset);
+    buf_write_i64(e.sq_buf, base + 5, extra);
+    buf_write_i64(e.sq_buf, base + 6, user_data as i64);
+    buf_write_i64(e.sq_buf, base + 7, 0);
+    e.sq_len = e.sq_len + 1;
+    return 0;
+}
+
+fn poll_engine_prep_nop(e: &mut PollEngine, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 1, -1, 0 as u64, 0, 0, 0, user_data);
+}
+
+fn poll_engine_prep_read(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 2, fd, buf_ptr, len, offset, 0, user_data);
+}
+
+fn poll_engine_prep_write(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 3, fd, buf_ptr, len, offset, 0, user_data);
+}
+
+fn poll_engine_prep_readv(e: &mut PollEngine, fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 4, fd, ptrs_arr, lens_arr as i64, offset, count, user_data);
+}
+
+fn poll_engine_prep_writev(e: &mut PollEngine, fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 5, fd, ptrs_arr, lens_arr as i64, offset, count, user_data);
+}
+
+fn poll_engine_prep_read_fixed(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, buf_idx: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 6, fd, buf_ptr, len, offset, buf_idx, user_data);
+}
+
+fn poll_engine_prep_write_fixed(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, buf_idx: i64, user_data: u64) -> i64 {
+    return poll_engine_push_sqe(&mut *e, 7, fd, buf_ptr, len, offset, buf_idx, user_data);
+}
+
+fn poll_engine_push_cqe(e: &mut PollEngine, user_data: u64, res: i64, flags: i64) {
+    if e.cq_tail >= e.cap {
+        return;
+    }
+    let base = e.cq_tail * 3;
+    buf_write_i64(e.cq_buf, base + 0, user_data as i64);
+    buf_write_i64(e.cq_buf, base + 1, res);
+    buf_write_i64(e.cq_buf, base + 2, flags);
+    e.cq_tail = e.cq_tail + 1;
+}
+
+fn poll_engine_submit(e: &mut PollEngine) -> i64 {
+    // Compact CQ if fully drained
+    if e.cq_head == e.cq_tail {
+        e.cq_head = 0;
+        e.cq_tail = 0;
+    }
+    let count = e.sq_len;
+    let mut i = 0;
+    while i < count {
+        let base = i * 8;
+        let op = buf_read_i64(e.sq_buf, base + 0);
+        let fd = buf_read_i64(e.sq_buf, base + 1);
+        let p1 = buf_read_i64(e.sq_buf, base + 2) as u64;
+        let p2 = buf_read_i64(e.sq_buf, base + 3);
+        let offset = buf_read_i64(e.sq_buf, base + 4);
+        let extra = buf_read_i64(e.sq_buf, base + 5);
+        let ud = buf_read_i64(e.sq_buf, base + 6) as u64;
+        let mut res = 0;
+        if op == 1 {
+            res = 0;
+        } else if op == 2 {
+            res = sys_pread(fd, p1, p2, offset);
+        } else if op == 3 {
+            res = sys_pwrite(fd, p1, p2, offset);
+        } else if op == 4 {
+            res = sys_readv(fd, p1, p2 as u64, extra, offset);
+        } else if op == 5 {
+            res = sys_writev(fd, p1, p2 as u64, extra, offset);
+        } else if op == 6 {
+            if extra < 0 || extra >= e.reg_count {
+                res = -22;
+            } else {
+                res = sys_pread(fd, p1, p2, offset);
+            }
+        } else if op == 7 {
+            if extra < 0 || extra >= e.reg_count {
+                res = -22;
+            } else {
+                res = sys_pwrite(fd, p1, p2, offset);
+            }
+        } else {
+            res = -22;
+        }
+        poll_engine_push_cqe(&mut *e, ud, res, 0);
+        i += 1;
+    }
+    e.sq_len = 0;
+    return count;
+}
+
+fn poll_engine_submit_and_wait(e: &mut PollEngine, wait_nr: i64) -> i64 {
+    let _w = wait_nr;
+    return poll_engine_submit(&mut *e);
+}
+
+fn poll_engine_peek_cqe(e: &mut PollEngine) -> PollCqe {
+    if e.cq_head >= e.cq_tail {
+        return PollCqe { user_data: 0 as u64, res: 0, flags: 0, valid: false };
+    }
+    let base = e.cq_head * 3;
+    let ud = buf_read_i64(e.cq_buf, base + 0) as u64;
+    let res = buf_read_i64(e.cq_buf, base + 1);
+    let fl = buf_read_i64(e.cq_buf, base + 2);
+    e.cq_head = e.cq_head + 1;
+    if e.cq_head == e.cq_tail {
+        e.cq_head = 0;
+        e.cq_tail = 0;
+    }
+    return PollCqe { user_data: ud, res: res, flags: fl, valid: true };
+}
+
+fn poll_engine_wait_cqe(e: &mut PollEngine) -> PollCqe {
+    if e.cq_head >= e.cq_tail && e.sq_len > 0 {
+        poll_engine_submit(&mut *e);
+    }
+    return poll_engine_peek_cqe(&mut *e);
+}
+
+// ============================================================================
+// Ownership-Transferring Buffer Operations on PollEngine
+// ============================================================================
+
+fn poll_engine_store_buf_slot(e: &mut PollEngine, op_kind: i64, user_data: u64, buf: BytesMut) -> i64 {
+    let mut i = 0;
+    while i < e.buf_slot_cap {
+        let base = i * 14;
+        if buf_read_i64(e.buf_slots, base) == 0 {
+            buf_write_i64(e.buf_slots, base + 0, 1);
+            buf_write_i64(e.buf_slots, base + 1, op_kind);
+            buf_write_i64(e.buf_slots, base + 2, user_data as i64);
+            buf_write_i64(e.buf_slots, base + 3, buf.shared_ptr as i64);
+            buf_write_i64(e.buf_slots, base + 4, buf.shared_cap);
+            buf_write_i64(e.buf_slots, base + 5, buf.ptr as i64);
+            buf_write_i64(e.buf_slots, base + 6, buf.len);
+            buf_write_i64(e.buf_slots, base + 7, buf.cap);
+            buf_write_i64(e.buf_slots, base + 8, buf.alloc.kind);
+            buf_write_i64(e.buf_slots, base + 9, buf.alloc.max_bytes);
+            buf_write_i64(e.buf_slots, base + 10, buf.alloc.live_bytes);
+            buf_write_i64(e.buf_slots, base + 11, buf.alloc.peak_bytes);
+            buf_write_i64(e.buf_slots, base + 12, buf.alloc.alloc_count);
+            buf_write_i64(e.buf_slots, base + 13, buf.alloc.dealloc_count);
+            return i;
+        }
+        i += 1;
+    }
+    return -11;
+}
+
+fn poll_engine_submit_read_buf(
+    e: &mut PollEngine,
+    fd: i64,
+    buf: BytesMut,
+    max_len: i64,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    let mut read_len = max_len;
+    let rem = buf.cap - buf.len;
+    if read_len < 0 || read_len > rem {
+        read_len = rem;
+    }
+    let dst_ptr = buf.ptr + (buf.len as u64);
+    let slot = poll_engine_store_buf_slot(&mut *e, 2, user_data, buf);
+    if slot < 0 {
+        return slot;
+    }
+    return poll_engine_prep_read(&mut *e, fd, dst_ptr, read_len, offset, slot as u64);
+}
+
+fn poll_engine_submit_write_buf(
+    e: &mut PollEngine,
+    fd: i64,
+    buf: BytesMut,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    let src_ptr = buf.ptr;
+    let src_len = buf.len;
+    let slot = poll_engine_store_buf_slot(&mut *e, 3, user_data, buf);
+    if slot < 0 {
+        return slot;
+    }
+    return poll_engine_prep_write(&mut *e, fd, src_ptr, src_len, offset, slot as u64);
+}
+
+fn poll_engine_wait_buf_completion(e: &mut PollEngine) -> PollBufCompletion {
+    let cqe = poll_engine_wait_cqe(&mut *e);
+    if !cqe.valid {
+        return PollBufCompletion {
+            user_data: 0 as u64,
+            bytes_transferred: 0,
+            err: -11,
+            buf: bytes_mut_new(),
+            valid: false,
+        };
+    }
+    let slot = cqe.user_data as i64;
+    if slot < 0 || slot >= e.buf_slot_cap {
+        return PollBufCompletion {
+            user_data: cqe.user_data,
+            bytes_transferred: 0,
+            err: -22,
+            buf: bytes_mut_new(),
+            valid: false,
+        };
+    }
+    let base = slot * 14;
+    let op_kind = buf_read_i64(e.buf_slots, base + 1);
+    let orig_ud = buf_read_i64(e.buf_slots, base + 2) as u64;
+    let mut new_len = buf_read_i64(e.buf_slots, base + 6);
+    let mut err = 0;
+    let mut xfer = cqe.res;
+    if cqe.res < 0 {
+        err = cqe.res;
+        xfer = 0;
+    } else if op_kind == 2 {
+        new_len = new_len + cqe.res;
+    }
+    let restored = BytesMut {
+        shared_ptr: buf_read_i64(e.buf_slots, base + 3) as u64,
+        shared_cap: buf_read_i64(e.buf_slots, base + 4),
+        ptr: buf_read_i64(e.buf_slots, base + 5) as u64,
+        len: new_len,
+        cap: buf_read_i64(e.buf_slots, base + 7),
+        alloc: Allocator {
+            kind: buf_read_i64(e.buf_slots, base + 8),
+            max_bytes: buf_read_i64(e.buf_slots, base + 9),
+            live_bytes: buf_read_i64(e.buf_slots, base + 10),
+            peak_bytes: buf_read_i64(e.buf_slots, base + 11),
+            alloc_count: buf_read_i64(e.buf_slots, base + 12),
+            dealloc_count: buf_read_i64(e.buf_slots, base + 13),
+        },
+    };
+    buf_write_i64(e.buf_slots, base + 0, 0);
+    return PollBufCompletion {
+        user_data: orig_ud,
+        bytes_transferred: xfer,
+        err: err,
+        buf: restored,
+        valid: true,
+    };
+}

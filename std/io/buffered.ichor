@@ -1,0 +1,211 @@
+// std/io/buffered.ichor
+// Slice-based buffered reader (`BufReader`) and buffered writer (`BufWriter`)
+// backed by `BytesMut`, exposing the underlying buffered bytes as zero-copy `Slice` views.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::poll;
+
+// ============================================================================
+// BufReader
+// ============================================================================
+
+struct BufReader {
+    fd: i64,
+    buf: BytesMut,
+    pos: i64,
+    eof: bool,
+}
+
+struct BufReaderCreateResult {
+    reader: BufReader,
+    err: i64,
+}
+
+struct BufReaderFillResult {
+    slice: Slice,
+    err: i64,
+}
+
+fn buf_reader_new_in(fd: i64, capacity: i64, alloc: Allocator) -> BufReaderCreateResult {
+    let mut cap = capacity;
+    if cap <= 0 {
+        cap = 8192;
+    }
+    let bm = bytes_mut_with_capacity_in(cap, alloc);
+    if bm.err != 0 {
+        return BufReaderCreateResult {
+            reader: BufReader { fd: fd, buf: bm.buf, pos: 0, eof: false },
+            err: bm.err,
+        };
+    }
+    return BufReaderCreateResult {
+        reader: BufReader { fd: fd, buf: bm.buf, pos: 0, eof: false },
+        err: 0,
+    };
+}
+
+fn buf_reader_new(fd: i64, capacity: i64) -> BufReaderCreateResult {
+    return buf_reader_new_in(fd, capacity, allocator_system());
+}
+
+// Exposes currently unread buffered bytes as a zero-copy Slice without performing I/O.
+fn buf_reader_buffer(r: &BufReader) -> Slice {
+    let full = bytes_mut_as_slice(&r.buf);
+    return slice_subslice(&full, r.pos, full.len);
+}
+
+// Ensures unread bytes are available in the internal buffer, reading from `fd` only when empty,
+// and returns a zero-copy `Slice` into the internal buffer.
+fn buf_reader_fill_buf(r: &mut BufReader) -> BufReaderFillResult {
+    if r.pos < r.buf.len {
+        return BufReaderFillResult {
+            slice: buf_reader_buffer(&*r),
+            err: 0,
+        };
+    }
+    // Reset cursor to base of buffer to maximize contiguous read capacity
+    r.pos = 0;
+    bytes_mut_clear(&mut r.buf);
+    let n = os_read(r.fd, r.buf.ptr, r.buf.cap);
+    if n < 0 {
+        return BufReaderFillResult { slice: slice_empty(), err: n };
+    }
+    if n == 0 {
+        r.eof = true;
+        return BufReaderFillResult { slice: slice_empty(), err: 0 };
+    }
+    bytes_mut_set_len(&mut r.buf, n);
+    return BufReaderFillResult {
+        slice: buf_reader_buffer(&*r),
+        err: 0,
+    };
+}
+
+fn buf_reader_consume(r: &mut BufReader, amt: i64) {
+    if amt <= 0 {
+        return;
+    }
+    r.pos = r.pos + amt;
+    if r.pos >= r.buf.len {
+        r.pos = 0;
+        bytes_mut_clear(&mut r.buf);
+    }
+}
+
+fn buf_reader_free(r: BufReader) -> Allocator {
+    return bytes_mut_free(r.buf);
+}
+
+// ============================================================================
+// BufWriter
+// ============================================================================
+
+struct BufWriter {
+    fd: i64,
+    buf: BytesMut,
+}
+
+struct BufWriterCreateResult {
+    writer: BufWriter,
+    err: i64,
+}
+
+fn buf_writer_new_in(fd: i64, capacity: i64, alloc: Allocator) -> BufWriterCreateResult {
+    let mut cap = capacity;
+    if cap <= 0 {
+        cap = 8192;
+    }
+    let bm = bytes_mut_with_capacity_in(cap, alloc);
+    if bm.err != 0 {
+        return BufWriterCreateResult {
+            writer: BufWriter { fd: fd, buf: bm.buf },
+            err: bm.err,
+        };
+    }
+    return BufWriterCreateResult {
+        writer: BufWriter { fd: fd, buf: bm.buf },
+        err: 0,
+    };
+}
+
+fn buf_writer_new(fd: i64, capacity: i64) -> BufWriterCreateResult {
+    return buf_writer_new_in(fd, capacity, allocator_system());
+}
+
+// Exposes pending unflushed bytes as a zero-copy Slice.
+fn buf_writer_buffer(w: &BufWriter) -> Slice {
+    return bytes_mut_as_slice(&w.buf);
+}
+
+fn buf_writer_flush(w: &mut BufWriter) -> i64 {
+    let mut written = 0;
+    while written < w.buf.len {
+        let ptr = w.buf.ptr + (written as u64);
+        let rem = w.buf.len - written;
+        let n = os_write(w.fd, ptr, rem);
+        if n < 0 {
+            return n;
+        }
+        if n == 0 {
+            return -32;
+        }
+        written = written + n;
+    }
+    bytes_mut_clear(&mut w.buf);
+    return 0;
+}
+
+fn buf_writer_write_u8(w: &mut BufWriter, b: i64) -> i64 {
+    if w.buf.len >= w.buf.cap {
+        let ferr = buf_writer_flush(&mut *w);
+        if ferr != 0 {
+            return ferr;
+        }
+    }
+    return bytes_mut_put_u8(&mut w.buf, b);
+}
+
+fn buf_writer_write_slice(w: &mut BufWriter, data: &Slice) -> i64 {
+    if data.len <= 0 {
+        return 0;
+    }
+    // If data fits in remaining buffer space, copy into buffer
+    if data.len <= w.buf.cap - w.buf.len {
+        let err = bytes_mut_put_slice(&mut w.buf, data);
+        if err != 0 {
+            return err;
+        }
+        return data.len;
+    }
+    // Flush pending data first
+    let ferr = buf_writer_flush(&mut *w);
+    if ferr != 0 {
+        return ferr;
+    }
+    // If data is larger than buffer capacity, write directly without intermediate copy
+    if data.len >= w.buf.cap {
+        let mut written = 0;
+        while written < data.len {
+            let n = os_write(w.fd, data.ptr + (written as u64), data.len - written);
+            if n < 0 {
+                return n;
+            }
+            if n == 0 {
+                return -32;
+            }
+            written = written + n;
+        }
+        return written;
+    }
+    let err2 = bytes_mut_put_slice(&mut w.buf, data);
+    if err2 != 0 {
+        return err2;
+    }
+    return data.len;
+}
+
+fn buf_writer_free(w: BufWriter) -> Allocator {
+    return bytes_mut_free(w.buf);
+}

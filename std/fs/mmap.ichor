@@ -1,0 +1,129 @@
+// std/fs/mmap.ichor
+// Read-only memory-mapped file view (`MmapView`) for zero-copy large-file scanning.
+//
+// ============================================================================
+// SAFETY INVARIANTS & RISKS (READ CAREFULLY)
+// ============================================================================
+// 1. Concurrent file truncation / size changes:
+//    If another process or file descriptor truncates the underlying file while
+//    an `MmapView` is active, accessing pages beyond the new EOF raises `SIGBUS`
+//    on POSIX systems. Callers must ensure the mapped file is immutable or
+//    externally synchronized for the lifetime of `MmapView`.
+// 2. Invalid page access:
+//    `MmapView` maps pages with `PROT_READ | MAP_PRIVATE` only. Writing through
+//    the address is disallowed and exposed only via immutable `Slice` / `Cursor`.
+// 3. Deterministic cleanup (`munmap`):
+//    `mmap_close(view)` consumes `MmapView` by value (move semantics) and invokes
+//    `munmap(2)` immediately. Ichor's borrow checker (`E0301`) prevents any use of
+//    `MmapView` after `mmap_close`.
+
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::sys::poll;
+
+struct MmapView {
+    ptr: u64,
+    len: i64,
+    owned_fd: i64,
+}
+
+struct MmapResult {
+    view: MmapView,
+    err: i64,
+}
+
+fn mmap_empty_view() -> MmapView {
+    return MmapView {
+        ptr: 0 as u64,
+        len: 0,
+        owned_fd: -1,
+    };
+}
+
+// Maps an open file descriptor read-only. If `len <= 0`, maps the entire file from `offset`.
+// Does not take ownership of `fd` (caller closes `fd` independently; mapping stays valid
+// per POSIX mmap semantics).
+fn mmap_open_fd_ro(fd: i64, offset: i64, len: i64) -> MmapResult {
+    if fd < 0 || offset < 0 {
+        return MmapResult { view: mmap_empty_view(), err: -22 };
+    }
+    let fsize = os_file_size(fd);
+    if fsize < 0 {
+        return MmapResult { view: mmap_empty_view(), err: fsize };
+    }
+    if offset > fsize {
+        return MmapResult { view: mmap_empty_view(), err: -22 };
+    }
+    let mut map_len = len;
+    if map_len <= 0 {
+        map_len = fsize - offset;
+    }
+    if map_len > fsize - offset {
+        return MmapResult { view: mmap_empty_view(), err: -22 };
+    }
+    // Empty file maps safely as a 0-length view without calling mmap(len=0)
+    if map_len == 0 {
+        return MmapResult { view: mmap_empty_view(), err: 0 };
+    }
+    let addr = os_mmap_ro(fd, map_len, offset);
+    if addr == (0 as u64) {
+        let mut e = 0 - os_last_errno();
+        if e == 0 { e = -22; }
+        return MmapResult { view: mmap_empty_view(), err: e };
+    }
+    return MmapResult {
+        view: MmapView { ptr: addr, len: map_len, owned_fd: -1 },
+        err: 0,
+    };
+}
+
+// Opens `path` read-only and maps its entire contents into memory.
+// The opened file descriptor is closed automatically upon `mmap_close`.
+fn mmap_open_path_ro(path: &Slice) -> MmapResult {
+    let fd = os_open_slice(path, os_open_flags_rdonly(), 0);
+    if fd < 0 {
+        return MmapResult { view: mmap_empty_view(), err: fd };
+    }
+    let res = mmap_open_fd_ro(fd, 0, 0);
+    if res.err != 0 {
+        os_close(fd);
+        return res;
+    }
+    return MmapResult {
+        view: MmapView { ptr: res.view.ptr, len: res.view.len, owned_fd: fd },
+        err: 0,
+    };
+}
+
+fn mmap_len(v: &MmapView) -> i64 {
+    return v.len;
+}
+
+fn mmap_is_empty(v: &MmapView) -> bool {
+    return v.len <= 0 || v.ptr == (0 as u64);
+}
+
+// Returns a zero-copy immutable `Slice` over the mapped file pages.
+fn mmap_as_slice(v: &MmapView) -> Slice {
+    return slice_from_raw(v.ptr, v.len);
+}
+
+// Returns a zero-copy `Cursor` over the mapped file pages.
+fn mmap_cursor(v: &MmapView) -> Cursor {
+    return cursor_new(mmap_as_slice(v));
+}
+
+// Consumes `MmapView` by move and unmaps its pages via `munmap(2)`.
+fn mmap_close(v: MmapView) -> i64 {
+    let mut err = 0;
+    if v.ptr != (0 as u64) && v.len > 0 {
+        err = os_munmap(v.ptr, v.len);
+    }
+    if v.owned_fd >= 0 {
+        let cerr = os_close(v.owned_fd);
+        if err == 0 && cerr != 0 {
+            err = cerr;
+        }
+    }
+    return err;
+}

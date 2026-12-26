@@ -1,0 +1,171 @@
+// std/bytes/bytes_test.ichor
+// Unit tests for std/bytes/slice.ichor, cursor.ichor, and bytes.ichor.
+// Verifies zero extra allocations during slicing, splitting, cloning, freezing, and cursor parsing,
+// plus deterministic reference-counted cleanup with zero memory leaks.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+
+fn test_zero_copy_slice_and_cursor() -> i64 {
+    let res = bytes_mut_with_capacity_in(128, allocator_tracking());
+    if res.err != 0 {
+        return 1;
+    }
+    let mut bm = res.buf;
+    let allocs_after_init = allocator_alloc_count(&bm.alloc);
+    if allocs_after_init != 1 {
+        return 2;
+    }
+
+    // Write structured binary frame: u16_be(0x1234), u32_be(0x01020304), u64_be(0x1122334455667788)
+    if bytes_mut_put_u16_be(&mut bm, 4660) != 0 { return 3; }
+    if bytes_mut_put_u32_be(&mut bm, 16909060) != 0 { return 4; }
+    if bytes_mut_put_u64_be(&mut bm, 1234605616436508552) != 0 { return 5; }
+    // Append "GET /ok\r\nHost: x\r\n\r\n" bytes
+    // 'G'=71 'E'=69 'T'=84 ' '=32 '/'=47 'o'=111 'k'=107 '\r'=13 '\n'=10
+    bytes_mut_put_u8(&mut bm, 71);
+    bytes_mut_put_u8(&mut bm, 69);
+    bytes_mut_put_u8(&mut bm, 84);
+    bytes_mut_put_u8(&mut bm, 32);
+    bytes_mut_put_u8(&mut bm, 47);
+    bytes_mut_put_u8(&mut bm, 111);
+    bytes_mut_put_u8(&mut bm, 107);
+    bytes_mut_put_u8(&mut bm, 13);
+    bytes_mut_put_u8(&mut bm, 10);
+    // 'H'=72 'o'=111 's'=115 't'=116 ':'=58 ' '=32 'x'=120 '\r'=13 '\n'=10
+    bytes_mut_put_u8(&mut bm, 72);
+    bytes_mut_put_u8(&mut bm, 111);
+    bytes_mut_put_u8(&mut bm, 115);
+    bytes_mut_put_u8(&mut bm, 116);
+    bytes_mut_put_u8(&mut bm, 58);
+    bytes_mut_put_u8(&mut bm, 32);
+    bytes_mut_put_u8(&mut bm, 120);
+    bytes_mut_put_u8(&mut bm, 13);
+    bytes_mut_put_u8(&mut bm, 10);
+
+    // Freeze BytesMut -> Bytes (0 allocations, 0 copies)
+    let frozen = bytes_mut_freeze(bm);
+    let mut alloc = frozen.alloc;
+    let b = frozen.bytes;
+    if allocator_alloc_count(&alloc) != allocs_after_init {
+        return 6;
+    }
+    if bytes_len(&b) != 32 || bytes_refcount(&b) != 1 {
+        return 7;
+    }
+
+    // Cursor parsing over zero-copy Slice
+    let mut cur = bytes_cursor(&b);
+    let u16v = cursor_get_u16_be(&mut cur);
+    if !u16v.found || u16v.value != 4660 { return 8; }
+    let u32v = cursor_get_u32_be(&mut cur);
+    if !u32v.found || u32v.value != 16909060 { return 9; }
+    let u64v = cursor_get_u64_be(&mut cur);
+    if !u64v.found || u64v.value != 1234605616436508552 { return 10; }
+
+    let line1 = cursor_take_line_crlf(&mut cur);
+    if !line1.found || slice_len(&line1.slice) != 7 { return 11; }
+    let line2 = cursor_take_line_crlf(&mut cur);
+    if !line2.found || slice_len(&line2.slice) != 7 { return 12; }
+    if cursor_remaining(&cur) != 0 { return 13; }
+
+    // Slice split_at & FNV-1a checksum
+    let pair = slice_split_at(&line1.slice, 3);
+    if slice_len(&pair.left) != 3 || slice_len(&pair.right) != 4 { return 14; }
+    if !slice_starts_with(&line1.slice, &pair.left) { return 15; }
+    if !slice_ends_with(&line1.slice, &pair.right) { return 16; }
+
+    // Verify zero additional allocations occurred during freeze + cursor + slice
+    if allocator_alloc_count(&alloc) != allocs_after_init {
+        return 17;
+    }
+
+    bytes_drop(b, &mut alloc);
+    if allocator_has_leaks(&alloc) {
+        return 18;
+    }
+    return 0;
+}
+
+fn test_zero_copy_bytes_splits_and_refcount() -> i64 {
+    let res = bytes_mut_with_capacity_in(64, allocator_tracking());
+    if res.err != 0 { return 21; }
+    let mut bm = res.buf;
+    let mut i = 0;
+    while i < 40 {
+        bytes_mut_put_u8(&mut bm, i + 10);
+        i += 1;
+    }
+    let allocs_before = allocator_alloc_count(&bm.alloc);
+
+    // Split head [0, 10) from BytesMut without allocating
+    let head = bytes_mut_split_to(&mut bm, 10);
+    // Split tail [20, 30) from remaining BytesMut without allocating
+    let tail = bytes_mut_split_off(&mut bm, 20);
+    // Freeze middle [10, 30) -> 20 bytes
+    let fr = bytes_mut_freeze(bm);
+    let mut alloc = fr.alloc;
+    let mut mid = fr.bytes;
+
+    // Must still be exact same allocation count!
+    if allocator_alloc_count(&alloc) != allocs_before {
+        return 22;
+    }
+    if bytes_len(&head) != 10 || bytes_len(&mid) != 20 || bytes_len(&tail) != 10 {
+        return 23;
+    }
+    if bytes_refcount(&mid) != 3 {
+        return 24;
+    }
+
+    // Clone and slice `mid` -> refcount grows to 5, still 0 new allocations
+    let mid_clone = bytes_clone(&mid);
+    let mid_sub = bytes_slice(&mid, 5, 15);
+    let mid_part = bytes_split_to(&mut mid, 5);
+    if bytes_refcount(&mid) != 6 {
+        return 25;
+    }
+    if allocator_alloc_count(&alloc) != allocs_before {
+        return 26;
+    }
+
+    // Verify byte values in sub-views
+    let b0 = bytes_get(&head, 0);
+    let b1 = bytes_get(&mid_sub, 0);
+    let b2 = bytes_get(&tail, 9);
+    if !b0.found || b0.value != 10 { return 27; }
+    if !b1.found || b1.value != 25 { return 28; }
+    if !b2.found || b2.value != 49 { return 29; }
+
+    // Drop all 6 handles -> backing storage freed only on final drop
+    bytes_drop(head, &mut alloc);
+    bytes_drop(tail, &mut alloc);
+    bytes_drop(mid_clone, &mut alloc);
+    bytes_drop(mid_sub, &mut alloc);
+    bytes_drop(mid_part, &mut alloc);
+    if allocator_dealloc_count(&alloc) != 0 {
+        return 30;
+    }
+    bytes_drop(mid, &mut alloc);
+    if allocator_has_leaks(&alloc) {
+        return 31;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let r1 = test_zero_copy_slice_and_cursor();
+    if r1 != 0 {
+        println_i64(r1);
+        return r1;
+    }
+    let r2 = test_zero_copy_bytes_splits_and_refcount();
+    if r2 != 0 {
+        println_i64(r2);
+        return r2;
+    }
+    println_i64(0);
+    return 0;
+}

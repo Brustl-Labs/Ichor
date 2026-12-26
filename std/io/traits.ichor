@@ -1,0 +1,425 @@
+// std/io/traits.ichor
+// Unified completion-based zero-copy I/O contracts (`ZeroCopyRead`, `ZeroCopyWrite`, `VectoredIo`),
+// error codes, scatter/gather `IoVecList`, and portable `IoEngine` dispatching transparently
+// between Linux `io_uring` and `epoll`/`kqueue` (`PollEngine`).
+//
+// Zero raw `sys_*` or `mem_*` intrinsics are used here; all unsafe OS primitives remain
+// isolated inside `std/sys/` and `std/alloc/allocator.ichor`.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::uring;
+import std::sys::poll;
+
+// ============================================================================
+// I/O Error Codes & Backend Selection Constants
+// ============================================================================
+
+fn io_ok() -> i64 { return 0; }
+fn io_err_eof() -> i64 { return -1; }
+fn io_err_would_block() -> i64 { return -11; }
+fn io_err_out_of_memory() -> i64 { return -12; }
+fn io_err_invalid_input() -> i64 { return -22; }
+fn io_err_broken_pipe() -> i64 { return -32; }
+fn io_err_unsupported() -> i64 { return -38; }
+
+fn io_backend_auto() -> i64 { return 0; }
+fn io_backend_uring() -> i64 { return 1; }
+fn io_backend_poll() -> i64 { return 2; }
+
+struct IoError {
+    code: i64,
+}
+
+fn io_error_is_ok(e: &IoError) -> bool {
+    return e.code == 0;
+}
+
+// ============================================================================
+// Scatter/Gather IoVecList (up to 16 slices, backed by Allocator, reusable)
+// ============================================================================
+
+struct IoVecList {
+    ptrs: u64,
+    lens: u64,
+    count: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
+struct IoVecListCreateResult {
+    list: IoVecList,
+    err: i64,
+}
+
+fn iovec_list_new(cap: i64) -> IoVecListCreateResult {
+    let mut c = cap;
+    if c <= 0 { c = 8; }
+    if c > 16 { c = 16; }
+    let mut a = allocator_system();
+    let p_mem = alloc_allocate_zeroed(&mut a, layout_array_u64(c));
+    let l_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(c));
+    if p_mem.err != 0 || l_mem.err != 0 {
+        if p_mem.err == 0 { alloc_deallocate(&mut a, p_mem.ptr, layout_array_u64(c)); }
+        if l_mem.err == 0 { alloc_deallocate(&mut a, l_mem.ptr, layout_array_i64(c)); }
+        return IoVecListCreateResult {
+            list: IoVecList { ptrs: 0 as u64, lens: 0 as u64, count: 0, cap: 0, alloc: a },
+            err: io_err_out_of_memory(),
+        };
+    }
+    return IoVecListCreateResult {
+        list: IoVecList { ptrs: p_mem.ptr, lens: l_mem.ptr, count: 0, cap: c, alloc: a },
+        err: io_ok(),
+    };
+}
+
+fn iovec_list_clear(v: &mut IoVecList) {
+    v.count = 0;
+}
+
+fn iovec_list_push_raw(v: &mut IoVecList, ptr: u64, len: i64) -> i64 {
+    if v.count >= v.cap || len < 0 {
+        return io_err_invalid_input();
+    }
+    buf_write_u64(v.ptrs, v.count, ptr);
+    buf_write_i64(v.lens, v.count, len);
+    v.count = v.count + 1;
+    return io_ok();
+}
+
+fn iovec_list_push_slice(v: &mut IoVecList, s: &Slice) -> i64 {
+    return iovec_list_push_raw(&mut *v, s.ptr, s.len);
+}
+
+fn iovec_list_free(v: IoVecList) {
+    let mut a = v.alloc;
+    if v.ptrs != (0 as u64) && v.cap > 0 {
+        alloc_deallocate(&mut a, v.ptrs, layout_array_u64(v.cap));
+    }
+    if v.lens != (0 as u64) && v.cap > 0 {
+        alloc_deallocate(&mut a, v.lens, layout_array_i64(v.cap));
+    }
+}
+
+// ============================================================================
+// Completion Event Types (Executor-Ready)
+// ============================================================================
+
+struct IoCompletion {
+    user_data: u64,
+    res: i64,
+    flags: i64,
+    valid: bool,
+}
+
+struct IoBufCompletion {
+    user_data: u64,
+    bytes_transferred: i64,
+    err: i64,
+    buf: BytesMut,
+    valid: bool,
+}
+
+// ============================================================================
+// Unified IoEngine (Compile/Runtime Portable Dispatch: io_uring or PollEngine)
+// ============================================================================
+
+struct IoEngine {
+    backend: i64,
+    uring: Uring,
+    poll: PollEngine,
+}
+
+struct IoEngineCreateResult {
+    engine: IoEngine,
+    err: i64,
+}
+
+fn io_empty_uring() -> Uring {
+    return Uring {
+        handle: 0 as u64,
+        cqe_scratch: 0 as u64,
+        buf_slots: 0 as u64,
+        buf_slot_cap: 0,
+        in_flight: 0,
+        alloc: allocator_system(),
+    };
+}
+
+fn io_empty_poll() -> PollEngine {
+    return PollEngine {
+        poll_fd: -1,
+        cap: 0,
+        sq_buf: 0 as u64,
+        sq_len: 0,
+        cq_buf: 0 as u64,
+        cq_head: 0,
+        cq_tail: 0,
+        reg_ptrs: 0 as u64,
+        reg_lens: 0 as u64,
+        reg_count: 0,
+        buf_slots: 0 as u64,
+        buf_slot_cap: 0,
+        alloc: allocator_system(),
+    };
+}
+
+// Creates an IoEngine using `backend_pref`:
+//   - io_backend_auto()  : uses Linux io_uring if supported & not disabled, else PollEngine
+//   - io_backend_uring() : requires Linux io_uring
+//   - io_backend_poll()  : uses portable epoll/kqueue PollEngine
+fn io_engine_create(entries: i64, backend_pref: i64) -> IoEngineCreateResult {
+    let want_uring = backend_pref == io_backend_uring()
+        || (backend_pref == io_backend_auto() && uring_is_supported());
+
+    if want_uring {
+        let ur = uring_create(entries);
+        if ur.err == 0 {
+            return IoEngineCreateResult {
+                engine: IoEngine {
+                    backend: io_backend_uring(),
+                    uring: ur.ring,
+                    poll: io_empty_poll(),
+                },
+                err: io_ok(),
+            };
+        }
+        if backend_pref == io_backend_uring() {
+            return IoEngineCreateResult {
+                engine: IoEngine {
+                    backend: 0,
+                    uring: ur.ring,
+                    poll: io_empty_poll(),
+                },
+                err: ur.err,
+            };
+        }
+    }
+
+    let pr = poll_engine_create(entries);
+    if pr.err != 0 {
+        return IoEngineCreateResult {
+            engine: IoEngine {
+                backend: 0,
+                uring: io_empty_uring(),
+                poll: pr.engine,
+            },
+            err: pr.err,
+        };
+    }
+    return IoEngineCreateResult {
+        engine: IoEngine {
+            backend: io_backend_poll(),
+            uring: io_empty_uring(),
+            poll: pr.engine,
+        },
+        err: io_ok(),
+    };
+}
+
+fn io_engine_active_backend(e: &IoEngine) -> i64 {
+    return e.backend;
+}
+
+fn io_engine_destroy(e: IoEngine) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_destroy(e.uring);
+    }
+    if e.backend == io_backend_poll() {
+        return poll_engine_destroy(e.poll);
+    }
+    return 0;
+}
+
+// ============================================================================
+// ZeroCopyRead & ZeroCopyWrite Contracts (Ownership-Transferring)
+// Moving `buf: BytesMut` into submit guarantees at compile time (E0301) that the
+// caller cannot touch or free the buffer until completion returns it.
+// ============================================================================
+
+fn zc_read_submit(
+    e: &mut IoEngine,
+    fd: i64,
+    buf: BytesMut,
+    max_len: i64,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_submit_read_buf(&mut e.uring, fd, buf, max_len, offset, user_data);
+    }
+    return poll_engine_submit_read_buf(&mut e.poll, fd, buf, max_len, offset, user_data);
+}
+
+fn zc_write_submit(
+    e: &mut IoEngine,
+    fd: i64,
+    buf: BytesMut,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_submit_write_buf(&mut e.uring, fd, buf, offset, user_data);
+    }
+    return poll_engine_submit_write_buf(&mut e.poll, fd, buf, offset, user_data);
+}
+
+fn io_engine_submit(e: &mut IoEngine) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_submit(&e.uring);
+    }
+    return poll_engine_submit(&mut e.poll);
+}
+
+fn io_engine_submit_and_wait(e: &mut IoEngine, wait_nr: i64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_submit_and_wait(&e.uring, wait_nr);
+    }
+    return poll_engine_submit_and_wait(&mut e.poll, wait_nr);
+}
+
+fn zc_wait_buf_completion(e: &mut IoEngine) -> IoBufCompletion {
+    if e.backend == io_backend_uring() {
+        let c = uring_wait_buf_completion(&mut e.uring);
+        return IoBufCompletion {
+            user_data: c.user_data,
+            bytes_transferred: c.bytes_transferred,
+            err: c.err,
+            buf: c.buf,
+            valid: c.valid,
+        };
+    }
+    let c = poll_engine_wait_buf_completion(&mut e.poll);
+    return IoBufCompletion {
+        user_data: c.user_data,
+        bytes_transferred: c.bytes_transferred,
+        err: c.err,
+        buf: c.buf,
+        valid: c.valid,
+    };
+}
+
+// Convenience single-shot ZeroCopyRead (moves `buf` in, submits, waits, returns `buf`).
+fn zc_read_once(e: &mut IoEngine, fd: i64, buf: BytesMut, max_len: i64, offset: i64) -> IoBufCompletion {
+    let rc = zc_read_submit(&mut *e, fd, buf, max_len, offset, 1 as u64);
+    if rc < 0 {
+        return IoBufCompletion {
+            user_data: 1 as u64,
+            bytes_transferred: 0,
+            err: rc,
+            buf: bytes_mut_new(),
+            valid: false,
+        };
+    }
+    io_engine_submit_and_wait(&mut *e, 1);
+    return zc_wait_buf_completion(&mut *e);
+}
+
+// Convenience single-shot ZeroCopyWrite (moves `buf` in, submits, waits, returns `buf`).
+fn zc_write_once(e: &mut IoEngine, fd: i64, buf: BytesMut, offset: i64) -> IoBufCompletion {
+    let rc = zc_write_submit(&mut *e, fd, buf, offset, 2 as u64);
+    if rc < 0 {
+        return IoBufCompletion {
+            user_data: 2 as u64,
+            bytes_transferred: 0,
+            err: rc,
+            buf: bytes_mut_new(),
+            valid: false,
+        };
+    }
+    io_engine_submit_and_wait(&mut *e, 1);
+    return zc_wait_buf_completion(&mut *e);
+}
+
+// ============================================================================
+// VectoredIo & Registered Fixed-Buffer Contracts
+// ============================================================================
+
+fn vectored_prep_readv(
+    e: &mut IoEngine,
+    fd: i64,
+    iovs: &IoVecList,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_readv(&mut e.uring, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+    }
+    return poll_engine_prep_readv(&mut e.poll, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+}
+
+fn vectored_prep_writev(
+    e: &mut IoEngine,
+    fd: i64,
+    iovs: &IoVecList,
+    offset: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_writev(&mut e.uring, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+    }
+    return poll_engine_prep_writev(&mut e.poll, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+}
+
+fn io_register_buffers(e: &mut IoEngine, bufs: &IoVecList) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_register_buffers(&e.uring, bufs.ptrs, bufs.lens, bufs.count);
+    }
+    return poll_engine_register_buffers(&mut e.poll, bufs.ptrs, bufs.lens, bufs.count);
+}
+
+fn io_unregister_buffers(e: &mut IoEngine) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_unregister_buffers(&e.uring);
+    }
+    return poll_engine_unregister_buffers(&mut e.poll);
+}
+
+fn io_prep_read_fixed(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    buf_idx: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_read_fixed(&mut e.uring, fd, buf_ptr, len, offset, buf_idx, user_data);
+    }
+    return poll_engine_prep_read_fixed(&mut e.poll, fd, buf_ptr, len, offset, buf_idx, user_data);
+}
+
+fn io_prep_write_fixed(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    buf_idx: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_write_fixed(&mut e.uring, fd, buf_ptr, len, offset, buf_idx, user_data);
+    }
+    return poll_engine_prep_write_fixed(&mut e.poll, fd, buf_ptr, len, offset, buf_idx, user_data);
+}
+
+fn io_wait_cqe(e: &mut IoEngine) -> IoCompletion {
+    if e.backend == io_backend_uring() {
+        let c = uring_wait_cqe(&mut e.uring);
+        return IoCompletion { user_data: c.user_data, res: c.res, flags: c.flags, valid: c.valid };
+    }
+    let c = poll_engine_wait_cqe(&mut e.poll);
+    return IoCompletion { user_data: c.user_data, res: c.res, flags: c.flags, valid: c.valid };
+}
+
+fn io_peek_cqe(e: &mut IoEngine) -> IoCompletion {
+    if e.backend == io_backend_uring() {
+        let c = uring_peek_cqe(&mut e.uring);
+        return IoCompletion { user_data: c.user_data, res: c.res, flags: c.flags, valid: c.valid };
+    }
+    let c = poll_engine_peek_cqe(&mut e.poll);
+    return IoCompletion { user_data: c.user_data, res: c.res, flags: c.flags, valid: c.valid };
+}

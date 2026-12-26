@@ -960,6 +960,313 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
             }
+            // Isolated OS / io_uring / epoll / kqueue / mmap / splice intrinsics
+            // (used exclusively by std/sys/ modules)
+            "sys_platform_id" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_uring_disabled_by_env" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sys_open_bytes" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_open_temp" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_unlink_bytes" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_close" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_file_size" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_ftruncate" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_pread" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_pwrite" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_read" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_write" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_readv" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_writev" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_pipe_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_socketpair_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::Bool], span);
+                return Type::I64;
+            }
+            "sys_splice" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_mmap_ro" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64, Type::I64], span);
+                return Type::U64;
+            }
+            "sys_munmap" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_last_errno" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_monotonic_ns" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_uring_probe" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sys_uring_create" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sys_uring_destroy" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_register_buffers" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_unregister_buffers" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_prep_nop" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_prep_read" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_write" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_readv" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_writev" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_read_fixed" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_write_fixed" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_submit" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_submit_and_wait" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_uring_wait_cqe" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_peek_cqe" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_poll_create" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_poll_close" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_poll_add" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_poll_mod" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_poll_del" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_poll_wait" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
             _ => {}
         }
 
