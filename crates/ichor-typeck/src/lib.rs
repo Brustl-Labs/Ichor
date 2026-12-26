@@ -90,19 +90,54 @@ pub struct TypedProgram {
 }
 
 pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    let (typed, errors) = check_program_impl(program, None, true);
+    if errors.is_empty() {
+        Ok(typed)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Lossy type checking that always returns the best-effort `TypedProgram` alongside all diagnostics.
+pub fn check_program_lossy(program: &Program) -> (TypedProgram, Vec<Diagnostic>) {
+    check_program_impl(program, None, false)
+}
+
+/// Lossy type checking that resolves all item signatures/structs in `program`, but only checks
+/// bodies and reports diagnostics for items where `item_mask[idx]` is `true`.
+pub fn check_program_lossy_filtered(
+    program: &Program,
+    item_mask: &[bool],
+) -> (TypedProgram, Vec<Diagnostic>) {
+    check_program_impl(program, Some(item_mask), false)
+}
+
+fn check_program_impl(
+    program: &Program,
+    item_mask: Option<&[bool]>,
+    stop_after_pass1_errors: bool,
+) -> (TypedProgram, Vec<Diagnostic>) {
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
     let mut errors = Vec::new();
 
+    let should_report = |idx: usize| -> bool {
+        item_mask
+            .and_then(|m| m.get(idx).copied())
+            .unwrap_or(true)
+    };
+
     // Pass 1a: register struct names so fields can reference other structs
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Struct(s) = item {
             if structs.contains_key(&s.name) {
-                errors.push(Diagnostic::error(
-                    "E0200",
-                    format!("duplicate struct definition `{}`", s.name),
-                    s.span,
-                ));
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0200",
+                        format!("duplicate struct definition `{}`", s.name),
+                        s.span,
+                    ));
+                }
             } else {
                 structs.insert(
                     s.name.clone(),
@@ -117,13 +152,17 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
     }
 
     // Pass 1b: resolve struct field types
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Struct(s) = item {
             let mut resolved_fields = Vec::new();
             for field in &s.fields {
                 match resolve_type(&field.ty, &structs) {
                     Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                    }
                 }
             }
             if let Some(info) = structs.get_mut(&s.name) {
@@ -133,28 +172,36 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
     }
 
     // Pass 1c: resolve function signatures
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Function(f) = item {
             if functions.contains_key(&f.name) {
-                errors.push(Diagnostic::error(
-                    "E0201",
-                    format!("duplicate function definition `{}`", f.name),
-                    f.span,
-                ));
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0201",
+                        format!("duplicate function definition `{}`", f.name),
+                        f.span,
+                    ));
+                }
                 continue;
             }
             let mut params = Vec::new();
             for p in &f.params {
                 match resolve_type(&p.ty, &structs) {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                    }
                 }
             }
             let return_type = match &f.return_type {
                 Some(rt) => match resolve_type(rt, &structs) {
                     Ok(ty) => ty,
                     Err(e) => {
-                        errors.push(e);
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
                         Type::Unit
                     }
                 },
@@ -172,16 +219,24 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
         }
     }
 
-    if !errors.is_empty() {
-        return Err(errors);
+    if stop_after_pass1_errors && !errors.is_empty() {
+        return (
+            TypedProgram {
+                structs,
+                functions,
+                expr_types: HashMap::new(),
+            },
+            errors,
+        );
     }
 
     // Pass 2: check function bodies (parallelized across threads for large programs)
     let fns: Vec<&FnDef> = program
         .items
         .iter()
-        .filter_map(|it| match it {
-            Item::Function(f) => Some(f),
+        .enumerate()
+        .filter_map(|(idx, it)| match it {
+            Item::Function(f) if should_report(idx) => Some(f),
             _ => None,
         })
         .collect();
@@ -226,15 +281,14 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
         }
     }
 
-    if errors.is_empty() {
-        Ok(TypedProgram {
+    (
+        TypedProgram {
             structs,
             functions,
             expr_types,
-        })
-    } else {
-        Err(errors)
-    }
+        },
+        errors,
+    )
 }
 
 fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {

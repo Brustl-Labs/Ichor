@@ -1,0 +1,66 @@
+// Domain 4: Memory allocation & data access throughput (arena allocation + tree traversal)
+// Blood reference implementation matching arena_graph_v1 (seed=4004).
+
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let left: Vec<i64> = Vec.filled(4096, -1)
+    let right: Vec<i64> = Vec.filled(4096, -1)
+    let weight: Vec<i64> = Vec.filled(4096, 0)
+    let subtree: Vec<i64> = Vec.filled(4096, 0)
+    let stack: Vec<i64> = Vec.filled(4096, 0)
+
+    let state: i64 = 4004
+    let i: i64 = 0
+    while i < 4096 {
+        let u: u64 = i.to_u64()
+        let l: i64 = 2 * i + 1
+        let r: i64 = 2 * i + 2
+        if l < 4096 { left[u] = l }
+        if r < 4096 { right[u] = r }
+        state = (state * 1103515245 + 12345) & 2147483647
+        weight[u] = (state % 1024) + 1
+        i += 1
+    }
+
+    let total_checksum: i64 = 0
+    let round: i64 = 0
+    while round < 60 {
+        let idx: i64 = 4095
+        while idx >= 0 {
+            let u: u64 = idx.to_u64()
+            let s: i64 = (weight[u] + round) & 1023
+            let l: i64 = left[u]
+            let r: i64 = right[u]
+            if l != -1 { s = (s + subtree[l.to_u64()]) & 2147483647 }
+            if r != -1 { s = (s + subtree[r.to_u64()]) & 2147483647 }
+            subtree[u] = s
+            idx -= 1
+        }
+
+        let sp: i64 = 1
+        stack[0] = 0
+        let round_acc: i64 = 0
+        while sp > 0 {
+            sp -= 1
+            let cur: i64 = stack[sp.to_u64()]
+            let cu: u64 = cur.to_u64()
+            round_acc = ((round_acc * 31) + (subtree[cu] & 65535)) & 2147483647
+            let r: i64 = right[cu]
+            let l: i64 = left[cu]
+            if r != -1 {
+                stack[sp.to_u64()] = r
+                sp += 1
+            }
+            if l != -1 {
+                stack[sp.to_u64()] = l
+                sp += 1
+            }
+        }
+        total_checksum = (total_checksum ^ round_acc) & 2147483647
+        round += 1
+    }
+
+    let root_sum: i64 = subtree[0]
+    std.sys.Stdio.write_out("${root_sum}\n${total_checksum}\n")?
+}

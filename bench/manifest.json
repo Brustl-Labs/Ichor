@@ -1,0 +1,211 @@
+{
+  "schema_version": "1.0.0",
+  "toolchain_lock_file": "bench/toolchains.json",
+  "runner_defaults": {
+    "warmup_iters": 2,
+    "abba_blocks": 5,
+    "cpu_core": 0,
+    "bootstrap_resamples": 2000,
+    "bootstrap_seed": 20260101,
+    "default_max_regression_pct": 5.0
+  },
+  "domains": {
+    "data_structures_aggregation": {
+      "title": "Core Data Structures & Aggregation",
+      "description": "Hash tables, sorting, and 1BRC-style deterministic aggregation workloads."
+    },
+    "zero_copy_io_streaming": {
+      "title": "Zero-Copy I/O & Streaming",
+      "description": "Zero-copy parsing, streaming log scanning, compression, and CLI log processing."
+    },
+    "lightweight_concurrency_async": {
+      "title": "Lightweight Concurrency & Async Scheduler",
+      "description": "Lightweight tasks, work-stealing schedulers, and async/parallel fan-out workloads (Tokio/Rayon/Blood comparisons)."
+    },
+    "memory_alloc_traversal": {
+      "title": "Memory Allocation & Data Access Throughput",
+      "description": "Pool/arena allocation and contiguous tree/graph traversal workloads."
+    }
+  },
+  "datasets": {
+    "stations_1brc_v1": {
+      "generator": "1brc_stations",
+      "seed": 1001,
+      "output_path": "bench/datasets/stations_1brc_v1.csv",
+      "expected_sha256": "c008755d5b849f5255a80b88702388b862edede7c36b6152359ef6fd8984e2fe",
+      "params": {
+        "num_records": 200000,
+        "num_stations": 256
+      }
+    },
+    "cli_logs_v1": {
+      "generator": "cli_logs",
+      "seed": 2002,
+      "output_path": "bench/datasets/cli_logs_v1.log",
+      "expected_sha256": "2b868dedf3f42e629843dd45cde663fdd5905391c741435c96f90edda9be44cb",
+      "params": {
+        "num_lines": 150000
+      }
+    },
+    "task_graph_v1": {
+      "generator": "task_graph",
+      "seed": 3003,
+      "output_path": "bench/datasets/task_graph_v1.txt",
+      "expected_sha256": "c911bf74722f7559b9924f8099f86dca6d5493ab7fb639cb6053775feeccca16",
+      "params": {
+        "num_tasks": 2048,
+        "min_work": 200,
+        "max_work": 1200
+      }
+    },
+    "arena_graph_v1": {
+      "generator": "arena_graph",
+      "seed": 4004,
+      "output_path": "bench/datasets/arena_graph_v1.txt",
+      "expected_sha256": "a8cc34c028d598ebfd89de0f9edfcfecb43a82d0800cb4f30a31863aaf996ab3",
+      "params": {
+        "num_nodes": 4096,
+        "rounds": 60
+      }
+    }
+  },
+  "suites": [
+    {
+      "id": "hash_agg_1brc",
+      "name": "1BRC-Style Hash Table Aggregation & Sort",
+      "domain": "data_structures_aggregation",
+      "status": "ready",
+      "dataset_id": "stations_1brc_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366"
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.rs",
+          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        }
+      }
+    },
+    {
+      "id": "stream_log_scan",
+      "name": "Zero-Copy Structured CLI Log Stream Scanner",
+      "domain": "zero_copy_io_streaming",
+      "status": "ready",
+      "dataset_id": "cli_logs_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "crc32",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "b15aa60e"
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.rs",
+          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        }
+      }
+    },
+    {
+      "id": "async_work_scheduler",
+      "name": "Lightweight Work-Stealing Task Scheduler",
+      "domain": "lightweight_concurrency_async",
+      "status": "pending",
+      "status_reason": "Ichor lightweight async/task scheduler runtime is not yet implemented in the compiler; Rust multi-threaded reference baseline is ready.",
+      "dataset_id": "task_graph_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "fc01b47590cca3f7b094e8773a9491594d6ad99cbb736d25b18a3b333e99a95e"
+      },
+      "targets": {
+        "ichor": {
+          "status": "pending",
+          "source": "bench/workloads/async_work_scheduler/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/async_work_scheduler/main.rs",
+          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "pending",
+          "source": "bench/workloads/async_work_scheduler/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        }
+      }
+    },
+    {
+      "id": "arena_tree_walk",
+      "name": "Arena Pool Allocation & Tree DFS Traversal",
+      "domain": "memory_alloc_traversal",
+      "status": "ready",
+      "dataset_id": "arena_graph_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86"
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.rs",
+          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}"]
+        }
+      }
+    }
+  ]
+}
