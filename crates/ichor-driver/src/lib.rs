@@ -2534,6 +2534,9 @@ fn compile_single_module_object(
         expr_types,
         method_resolutions: typed_skeleton.method_resolutions.clone(),
         lowered_program: None,
+        effects: typed_skeleton.effects.clone(),
+        effect_impls: typed_skeleton.effect_impls.clone(),
+        fn_needs: typed_skeleton.fn_needs.clone(),
     };
 
     let t_mir = Instant::now();
@@ -2664,6 +2667,9 @@ fn compile_single_module_native(
         expr_types,
         method_resolutions: typed_skeleton.method_resolutions.clone(),
         lowered_program: None,
+        effects: typed_skeleton.effects.clone(),
+        effect_impls: typed_skeleton.effect_impls.clone(),
+        fn_needs: typed_skeleton.fn_needs.clone(),
     };
 
     let t_mir = Instant::now();

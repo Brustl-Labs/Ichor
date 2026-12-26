@@ -421,6 +421,16 @@ fn bc_check_expr(bc: &mut BorrowCk, ast: &Ast, ex_id: i64, consume: i64) {
             bi += 1;
         }
         bc_check_block(&mut *bc, ast, c);
+    } else if kind == ex_path_call() {
+        let base = a * 7;
+        let arg_start = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let mut ai = 0;
+        while ai < arg_count {
+            let aex = ib_get(&ast.idx_list, arg_start + ai);
+            bc_check_expr(&mut *bc, ast, aex, 1);
+            ai += 1;
+        }
     } else if kind == ex_race() {
         // Check for conflicting borrows across concurrent `race` arms
         let mut prev_vars = ib_new();

@@ -372,6 +372,44 @@ fn parse_primary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bo
         let a_off = p_intern_tok(ts, &mut *ast, idx);
         let a_len = p_tok_len(ts, idx);
 
+        // Path call: Effect::op(arg1, arg2, ...)
+        if p_kind(&*p, ts) == tk_coloncolon() {
+            p.pos += 1;
+            let op_idx = p.pos;
+            if p_expect(&mut *p, ts, tk_ident(), "expected operation name after `::`") {
+                let op_off = p_intern_tok(ts, &mut *ast, op_idx);
+                let op_len = p_tok_len(ts, op_idx);
+                p_expect(&mut *p, ts, tk_lparen(), "expected `(` after path operation name");
+                let mut args = ib_new();
+                while p_kind(&*p, ts) != tk_rparen() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+                    let arg = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+                    ib_push(&mut args, arg);
+                    if !p_eat(&mut *p, ts, tk_comma()) {
+                        break;
+                    }
+                }
+                p_expect(&mut *p, ts, tk_rparen(), "expected `)` after path call arguments");
+                let start = ast.idx_list.len;
+                let mut i = 0;
+                while i < args.len {
+                    ib_push(&mut ast.idx_list, ib_get(&args, i));
+                    i += 1;
+                }
+                let count = args.len;
+                ib_free(args);
+                let ec_idx = ast.effect_call_count;
+                ib_push(&mut ast.effect_calls, a_off);
+                ib_push(&mut ast.effect_calls, a_len);
+                ib_push(&mut ast.effect_calls, op_off);
+                ib_push(&mut ast.effect_calls, op_len);
+                ib_push(&mut ast.effect_calls, start);
+                ib_push(&mut ast.effect_calls, count);
+                ib_push(&mut ast.effect_calls, -1);
+                ast.effect_call_count += 1;
+                return ast_add_ex(&mut *ast, ex_path_call(), ec_idx, 0, 0, 0);
+            }
+        }
+
         // Function call: ident(arg1, arg2, ...)
         if p_kind(&*p, ts) == tk_lparen() {
             p.pos += 1;
@@ -825,6 +863,80 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
             ib_push(&mut ast.effects, op_start);
             ib_push(&mut ast.effects, op_count);
             ast.effect_count += 1;
+            ib_truncate(&mut pending_derive_offs, 0);
+            ib_truncate(&mut pending_derive_lens, 0);
+            pending_fn_flags = 0;
+            continue;
+        }
+
+        // Top-level `impl Effect for Handler { fn op(...) [-> Ret] { ... } ... }`
+        if k == tk_impl() {
+            p.pos += 1;
+            let eidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected effect name after `impl`") {
+                break;
+            }
+            let eoff = p_intern_tok(ts, &mut *ast, eidx);
+            let elen = p_tok_len(ts, eidx);
+            p_expect(&mut p, ts, tk_for(), "expected `for` in `impl Effect for Handler`");
+            let hidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected handler struct name after `for`") {
+                break;
+            }
+            let hoff = p_intern_tok(ts, &mut *ast, hidx);
+            let hlen = p_tok_len(ts, hidx);
+            p_expect(&mut p, ts, tk_lbrace(), "expected `\{` in `impl` block");
+            while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
+                p_eat(&mut p, ts, tk_pub());
+                if !p_expect(&mut p, ts, tk_fn(), "expected `fn` in `impl` block") {
+                    break;
+                }
+                let oidx = p.pos;
+                if !p_expect(&mut p, ts, tk_ident(), "expected method name in `impl` block") {
+                    break;
+                }
+                let ooff = p_intern_tok(ts, &mut *ast, oidx);
+                let olen = p_tok_len(ts, oidx);
+                let p_start = ast.fn_param_count;
+                let p_count = parse_param_list(&mut p, ts, &mut *ast);
+                let mut ret_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                if p_eat(&mut p, ts, tk_arrow()) {
+                    ret_ty = parse_type(&mut p, ts, &mut *ast);
+                }
+                let body_blk = parse_block(&mut p, ts, &mut *ast);
+
+                // Synthesize mangled function name: Handler__Effect__op
+                let mut mname = bb_new();
+                bb_push_slice(&mut mname, &ast.pool, hoff, hlen);
+                bb_push_cstr(&mut mname, "__");
+                bb_push_slice(&mut mname, &ast.pool, eoff, elen);
+                bb_push_cstr(&mut mname, "__");
+                bb_push_slice(&mut mname, &ast.pool, ooff, olen);
+                let moff = ast_intern(&mut *ast, mname.ptr, mname.len);
+                let mlen = mname.len;
+                bb_free(mname);
+
+                let fn_idx = ast.fn_count;
+                ib_push(&mut ast.fns, moff);
+                ib_push(&mut ast.fns, mlen);
+                ib_push(&mut ast.fns, p_start);
+                ib_push(&mut ast.fns, p_count);
+                ib_push(&mut ast.fns, ret_ty);
+                ib_push(&mut ast.fns, body_blk);
+                ib_push(&mut ast.fns, 0);
+                ib_push(&mut ast.fn_flags, 0);
+                ast.fn_count += 1;
+
+                ib_push(&mut ast.effect_impls, eoff);
+                ib_push(&mut ast.effect_impls, elen);
+                ib_push(&mut ast.effect_impls, hoff);
+                ib_push(&mut ast.effect_impls, hlen);
+                ib_push(&mut ast.effect_impls, ooff);
+                ib_push(&mut ast.effect_impls, olen);
+                ib_push(&mut ast.effect_impls, fn_idx);
+                ast.effect_impl_count += 1;
+            }
+            p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing `impl` block");
             ib_truncate(&mut pending_derive_offs, 0);
             ib_truncate(&mut pending_derive_lens, 0);
             pending_fn_flags = 0;

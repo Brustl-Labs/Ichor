@@ -37,6 +37,8 @@ fn tk_race() -> i64 { return 30; }
 fn tk_verify() -> i64 { return 31; }
 fn tk_effect() -> i64 { return 32; }
 fn tk_pub() -> i64 { return 33; }
+fn tk_impl() -> i64 { return 34; }
+fn tk_for() -> i64 { return 35; }
 
 // Operators & punctuation (40..99)
 fn tk_plus() -> i64 { return 40; }
@@ -158,6 +160,8 @@ fn classify_keyword(src_ptr: u64, off: i64, len: i64) -> i64 {
     if bytes_eq_cstr(p, len, "verify") { return tk_verify(); }
     if bytes_eq_cstr(p, len, "effect") { return tk_effect(); }
     if bytes_eq_cstr(p, len, "pub") { return tk_pub(); }
+    if bytes_eq_cstr(p, len, "impl") { return tk_impl(); }
+    if bytes_eq_cstr(p, len, "for") { return tk_for(); }
     return tk_ident();
 }
 

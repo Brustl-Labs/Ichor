@@ -1,0 +1,24 @@
+// expect-error: E0500
+// category: effect-safety
+// description: Spawning a detached task with an effectful worker must emit E0500
+
+effect Logger {
+    fn log(code: i64)
+}
+
+struct MyLogger {}
+
+impl Logger for MyLogger {
+    fn log(code: i64) {}
+}
+
+fn worker(x: i64) needs Logger {
+    Logger::log(x)
+}
+
+fn main() {
+    let l = MyLogger {}
+    provide Logger = l {
+        spawn_detached(worker, 1)
+    }
+}

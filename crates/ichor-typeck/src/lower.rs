@@ -73,9 +73,9 @@ pub fn program_needs_lowering(program: &Program) -> bool {
         })
         .collect();
     if program.items.iter().any(|item| {
-        matches!(item, Item::Effect(_) | Item::TypeAlias(_))
-            || matches!(item, Item::Function(f) if !f.fails.is_empty() || !f.needs.is_empty()
-                || f.params.iter().any(|p| type_uses_builtin_collection(&p.ty, &defined_structs))
+        matches!(item, Item::TypeAlias(_))
+            || matches!(item, Item::Function(f) if
+                f.params.iter().any(|p| type_uses_builtin_collection(&p.ty, &defined_structs))
                 || f.return_type.as_ref().is_some_and(|t| type_uses_builtin_collection(t, &defined_structs)))
     }) {
         return false;
@@ -234,7 +234,8 @@ fn expr_needs_lowering(e: &Expr) -> bool {
         | ExprKind::TryOp(_)
         | ExprKind::CallExpr { .. }
         | ExprKind::BlockExpr(_)
-        | ExprKind::IfExpr { .. } => true,
+        | ExprKind::IfExpr { .. }
+        | ExprKind::Provide { .. } => true,
         ExprKind::Call {
             type_args, args, ..
         } => !type_args.is_empty() || args.iter().any(expr_needs_lowering),
@@ -260,17 +261,39 @@ fn expr_needs_lowering(e: &Expr) -> bool {
     }
 }
 
+/// Metadata recorded when `impl Effect for Handler` is lowered to mangled functions.
+#[derive(Debug, Clone)]
+pub struct LoweredEffectImpl {
+    pub handler_type: String,
+    pub effect_name: String,
+    pub effect_type_args: Vec<TypeExpr>,
+    /// `(op_name, mangled_fn_name, span)`
+    pub methods: Vec<(String, String, Span)>,
+    pub span: Span,
+}
+
 /// Lowers high-level constructs (inline mods, traits, impls, generics, closures, path calls)
 /// into a concrete `Program` ready for `ichor-typeck`, `ichor-borrowck`, and `ichor-mir`.
 pub fn lower_high_level_program(program: &Program) -> (Program, Vec<Diagnostic>) {
+    let (lowered, _effect_impls, errors) = lower_high_level_program_with_meta(program);
+    (lowered, errors)
+}
+
+/// Same as `lower_high_level_program`, also returning lowered effect implementation metadata.
+pub fn lower_high_level_program_with_meta(
+    program: &Program,
+) -> (Program, Vec<LoweredEffectImpl>, Vec<Diagnostic>) {
     let mut ctx = LowerCtx::default();
-    ctx.run(program)
+    let (lowered, errors) = ctx.run(program);
+    (lowered, ctx.lowered_effect_impls, errors)
 }
 
 #[derive(Default)]
 struct LowerCtx {
     errors: Vec<Diagnostic>,
     traits: HashMap<String, TraitDef>,
+    effects: HashMap<String, EffectDef>,
+    lowered_effect_impls: Vec<LoweredEffectImpl>,
     generic_structs: HashMap<String, StructDef>,
     generic_enums: HashMap<String, EnumDef>,
     generic_fns: HashMap<String, FnDef>,
@@ -311,6 +334,10 @@ impl LowerCtx {
             match item {
                 Item::Trait(t) => {
                     self.traits.insert(t.name.clone(), t);
+                }
+                Item::Effect(ef) => {
+                    self.effects.insert(ef.name.clone(), ef.clone());
+                    concrete_items.push(Item::Effect(ef));
                 }
                 Item::Struct(s) if !s.generics.is_empty() => {
                     self.generic_structs.insert(s.name.clone(), s);
@@ -474,9 +501,41 @@ impl LowerCtx {
             .map(|m| subst_fn_def(m, &self_subst))
             .collect();
 
-        // Validate trait impl and inject default methods
+        // Validate trait or effect impl and inject default methods
         if let Some(ref tr) = imp.trait_ref {
             let trait_name = base_type_name(tr);
+            if self.effects.contains_key(&trait_name) {
+                let effect_type_args = match &tr.kind {
+                    TypeExprKind::Generic { args, .. } => args
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeArg::Type(t) => Some(t.clone()),
+                            TypeArg::ConstInt(_) => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut out = Vec::new();
+                let mut recorded_methods = Vec::new();
+                for mut m in methods {
+                    let op_name = m.name.clone();
+                    let mangled = format!("{}__{}__{}", target_name, trait_name, op_name);
+                    recorded_methods.push((op_name, mangled.clone(), m.span));
+                    if !self.mono_fns.contains(&mangled) {
+                        self.mono_fns.insert(mangled.clone());
+                        m.name = mangled;
+                        out.push(m);
+                    }
+                }
+                self.lowered_effect_impls.push(LoweredEffectImpl {
+                    handler_type: target_name,
+                    effect_name: trait_name,
+                    effect_type_args,
+                    methods: recorded_methods,
+                    span: imp.span,
+                });
+                return out;
+            }
             self.implemented_traits
                 .insert((target_name.clone(), trait_name.clone()));
             if let Some(trait_def) = self.traits.get(&trait_name).cloned() {
@@ -1011,7 +1070,9 @@ impl LowerCtx {
                         .get(&head)
                         .map(|vs| vs.contains(&tail))
                         .unwrap_or(false);
-                    if is_concrete_enum {
+                    if self.effects.contains_key(&head) {
+                        // Preserve `Effect::op(args)` for effect typechecking and MIR evidence lowering.
+                    } else if is_concrete_enum {
                         let taken_args = std::mem::take(args);
                         expr.kind = ExprKind::EnumVariant {
                             enum_name: Some(head),
@@ -1311,6 +1372,23 @@ impl LowerCtx {
                         fields: lit_fields,
                     };
                 }
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, be) in bindings.iter_mut() {
+                    self.rewrite_expr(be, env, None, new_items);
+                }
+                let mut inner_env = env.clone();
+                self.rewrite_block(body, &mut inner_env, expected, new_items);
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                let mut try_env = env.clone();
+                self.rewrite_block(try_block, &mut try_env, expected, new_items);
+                let mut catch_env = env.clone();
+                self.rewrite_block(catch_block, &mut catch_env, expected, new_items);
             }
             _ => {}
         }
@@ -1615,6 +1693,20 @@ impl LowerCtx {
                 }
             }
             ExprKind::ArrayRepeat { value, .. } => self.renumber_expr(value),
+            ExprKind::Provide { bindings, body } => {
+                for (_, be) in bindings {
+                    self.renumber_expr(be);
+                }
+                self.renumber_block(body);
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.renumber_block(try_block);
+                self.renumber_block(catch_block);
+            }
             _ => {}
         }
     }
@@ -1970,6 +2062,22 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             ty: subst_type_expr(ty, subst),
         },
         ExprKind::UnsafeBlock(b) => ExprKind::UnsafeBlock(subst_block(b, subst)),
+        ExprKind::Provide { bindings, body } => ExprKind::Provide {
+            bindings: bindings
+                .iter()
+                .map(|(p, e)| (p.clone(), subst_expr(e, subst)))
+                .collect(),
+            body: subst_block(body, subst),
+        },
+        ExprKind::TryCatch {
+            try_block,
+            catch_pat,
+            catch_block,
+        } => ExprKind::TryCatch {
+            try_block: subst_block(try_block, subst),
+            catch_pat: catch_pat.clone(),
+            catch_block: subst_block(catch_block, subst),
+        },
         ExprKind::Await(inner) => ExprKind::Await(Box::new(subst_expr(inner, subst))),
         other => other.clone(),
     };
@@ -2069,6 +2177,35 @@ fn collect_free_vars(
             if let Some(eb) = else_branch {
                 collect_free_vars(eb, bound, outer_env, out);
             }
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, be) in bindings {
+                collect_free_vars(be, bound, outer_env, out);
+            }
+            let b_expr = Expr {
+                id: 0,
+                kind: ExprKind::BlockExpr(body.clone()),
+                span: body.span,
+            };
+            collect_free_vars(&b_expr, bound, outer_env, out);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            let t_expr = Expr {
+                id: 0,
+                kind: ExprKind::BlockExpr(try_block.clone()),
+                span: try_block.span,
+            };
+            collect_free_vars(&t_expr, bound, outer_env, out);
+            let c_expr = Expr {
+                id: 0,
+                kind: ExprKind::BlockExpr(catch_block.clone()),
+                span: catch_block.span,
+            };
+            collect_free_vars(&c_expr, bound, outer_env, out);
         }
         _ => {}
     }

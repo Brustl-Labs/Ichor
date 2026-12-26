@@ -372,6 +372,28 @@ fn elf_emit_expr(b: &mut ByteBuf, c: &mut ElfCtx, ast: &Ast, ex_id: i64) {
         } else {
             elf_emit_mov_rax_imm64(&mut *b, 0);
         }
+    } else if kind == ex_path_call() {
+        let base = a * 7;
+        let arg_start = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let fidx = ib_get(&ast.effect_calls, base + 6);
+        if fidx >= 0 {
+            let mut ai = arg_count - 1;
+            while ai >= 0 {
+                elf_emit_expr(&mut *b, &mut *c, ast, ib_get(&ast.idx_list, arg_start + ai));
+                bb_push_byte(&mut *b, 80); // push rax
+                ai -= 1;
+            }
+            if arg_count >= 1 { bb_push_byte(&mut *b, 95); } // pop rdi
+            if arg_count >= 2 { bb_push_byte(&mut *b, 94); } // pop rsi
+            if arg_count >= 3 { bb_push_byte(&mut *b, 90); } // pop rdx
+            if arg_count >= 4 { bb_push_byte(&mut *b, 89); } // pop rcx
+            if arg_count >= 5 { bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 88); } // pop r8
+            if arg_count >= 6 { bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 89); } // pop r9
+            elf_emit_call_fixup(&mut *b, &mut *c, fidx);
+        } else {
+            elf_emit_mov_rax_imm64(&mut *b, 0);
+        }
     } else {
         elf_emit_mov_rax_imm64(&mut *b, 0);
     }

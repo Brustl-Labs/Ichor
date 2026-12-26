@@ -746,6 +746,7 @@ fn operand_type(
         Operand::FnAddr(_) => Some(Type::FnPtr {
             params: Vec::new(),
             ret: Box::new(Type::Unit),
+            effects: Vec::new(),
         }),
         Operand::Unit => Some(Type::Unit),
         Operand::Copy(p) => place_type(p, func, structs),
@@ -1231,6 +1232,7 @@ fn infer_operand_type(op: &Operand, func: &MirFunction) -> Type {
         Operand::FnAddr(_) => Type::FnPtr {
             params: Vec::new(),
             ret: Box::new(Type::Unit),
+            effects: Vec::new(),
         },
         Operand::Unit => Type::Unit,
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => func

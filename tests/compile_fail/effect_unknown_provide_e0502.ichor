@@ -1,0 +1,12 @@
+// expect-error: E0502
+// category: effect-safety
+// description: Providing an undeclared effect must emit E0502
+
+struct Dummy {}
+
+fn main() {
+    let d = Dummy {}
+    provide UnknownEffect = d {
+        let _x: i64 = 1
+    }
+}

@@ -507,6 +507,27 @@ fn cg_emit_expr(out: &mut ByteBuf, ast: &Ast, ex_id: i64) {
             i += 1;
         }
         bb_push_cstr(&mut *out, ")");
+    } else if kind == ex_path_call() {
+        let base = a * 7;
+        let arg_start = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let fidx = ib_get(&ast.effect_calls, base + 6);
+        if fidx >= 0 {
+            let foff = ib_get(&ast.fns, fidx * 7);
+            let flen = ib_get(&ast.fns, fidx * 7 + 1);
+            bb_push_cstr(&mut *out, "ichor_fn_");
+            bb_push_slice(&mut *out, &ast.pool, foff, flen);
+            bb_push_cstr(&mut *out, "(");
+            let mut i = 0;
+            while i < arg_count {
+                if i > 0 { bb_push_cstr(&mut *out, ", "); }
+                cg_emit_expr(&mut *out, ast, ib_get(&ast.idx_list, arg_start + i));
+                i += 1;
+            }
+            bb_push_cstr(&mut *out, ")");
+        } else {
+            bb_push_cstr(&mut *out, "0");
+        }
     }
 }
 

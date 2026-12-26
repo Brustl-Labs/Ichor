@@ -323,6 +323,7 @@ struct BorrowChecker<'a> {
     uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
     concurrency_scopes: Vec<String>,
+    provide_depth: usize,
     errors: Vec<Diagnostic>,
 }
 
@@ -344,6 +345,7 @@ impl<'a> BorrowChecker<'a> {
             uses_normative_modes,
             scopes: vec![HashMap::new()],
             concurrency_scopes: Vec::new(),
+            provide_depth: 0,
             errors: Vec::new(),
         }
     }
@@ -1216,6 +1218,14 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Call { callee, args, .. } => {
                 self.check_call_with_holder(callee, args, holder)
+            }
+            ExprKind::StructLit { fields, .. } => {
+                let mut all_origins = BTreeSet::new();
+                for (_, fe) in fields {
+                    let origins = self.check_expr_for_binding(fe, holder);
+                    all_origins.extend(origins);
+                }
+                all_origins
             }
             _ => {
                 self.check_expr(expr, false);
@@ -2403,10 +2413,19 @@ impl<'a> BorrowChecker<'a> {
                 self.scopes = merge_branch_states(after_try, after_catch);
             }
             ExprKind::Provide { bindings, body } => {
-                for (_, be) in bindings {
-                    self.check_expr(be, false);
+                let depth = self.provide_depth;
+                self.provide_depth += 1;
+                let mut holders = Vec::new();
+                for (idx, (_, be)) in bindings.iter().enumerate() {
+                    let holder = format!("__provide_handler_{}_{}", depth, idx);
+                    self.check_expr_for_binding(be, Some(&holder));
+                    holders.push(holder);
                 }
                 self.check_block(body, false);
+                self.provide_depth = depth;
+                for holder in holders {
+                    self.release_borrows_held_by(&holder);
+                }
             }
             ExprKind::TryOp(inner) => {
                 self.check_expr(inner, false);

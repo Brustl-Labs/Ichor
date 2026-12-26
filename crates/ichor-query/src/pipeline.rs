@@ -1331,6 +1331,7 @@ fn resolve_symbols_from_signatures(
                 ef.name.clone(),
                 EffectInfo {
                     name: ef.name.clone(),
+                    generics: ef.generics.iter().map(|g| g.name().to_string()).collect(),
                     operations: HashMap::new(),
                     span: ef.span,
                 },
@@ -2078,6 +2079,9 @@ fn resolve_symbols_from_signatures(
         expr_types: HashMap::new(),
         method_resolutions: HashMap::new(),
         lowered_program: None,
+        effects: env.effects.clone(),
+        effect_impls: env.effect_impls.clone(),
+        fn_needs: env.fn_needs.clone(),
     };
     (
         ResolvedSymbols {
