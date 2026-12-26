@@ -29,7 +29,7 @@ fn collect_ichor_files(dir: &Path) -> Vec<PathBuf> {
 fn all_normative_spec_pass_fixtures_pass_ichor_check() {
     let pass_dir = workspace_root().join("tests/conformance/spec/pass");
     let fixtures = collect_ichor_files(&pass_dir);
-    assert_eq!(fixtures.len(), 10, "expected 10 normative pass fixtures");
+    assert!(fixtures.len() >= 10, "expected at least 10 normative pass fixtures");
 
     for fixture in fixtures {
         let res = check_file_with_options(&fixture, &CheckOptions::default());

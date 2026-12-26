@@ -359,3 +359,109 @@ fn o3_with_overflow_checks_traps_on_narrow_overflow_and_signed_min_div() {
         );
     }
 }
+
+#[test]
+fn o0_vs_o3_ssa_sccp_gvn_swap_cycle_and_narrow_scalars() {
+    let src = r#"
+        fn add_branch(a: i64, b: i64) -> i64 {
+            if a > 0 {
+                return a + b;
+            } else {
+                return b - a;
+            }
+        }
+
+        fn gvn_expr(x: i64, y: i64) -> i64 {
+            let a = x * y + 7;
+            let b = x * y + 7;
+            let c = y * x + 7;
+            let d = add_branch(10, 5);
+            return a + b + c + d;
+        }
+
+        fn fib_swap(n: i64) -> i64 {
+            let mut a: i64 = 0;
+            let mut b: i64 = 1;
+            let mut i: i64 = 0;
+            while i < n {
+                let next = a + b;
+                a = b;
+                b = next;
+                i += 1;
+            }
+            return a;
+        }
+
+        fn main() {
+            // GVN + inlined cross-block constant folding
+            let r1 = gvn_expr(3, 4);
+            println_i64(r1);
+
+            // Cross-block constant propagation into loop + dead branch pruning
+            let limit: i64 = 10;
+            let flag: i64 = 1;
+            let mut sum: i64 = 0;
+            let mut i: i64 = 0;
+            while i < limit {
+                if flag == 1 {
+                    sum += i + limit;
+                } else {
+                    sum += 999999;
+                }
+                i += 1;
+            }
+            println_i64(sum);
+
+            // Loop phi swap cycle / lost-copy stress test
+            println_i64(fib_swap(12));
+        }
+    "#;
+
+    let expected = "72\n145\n144\n";
+    for backend in [Backend::Cranelift, Backend::Llvm, Backend::Native, Backend::C] {
+        for overflow_checks in [Some(false), Some(true)] {
+            let out = assert_o0_vs_o3_equal(src, backend, overflow_checks);
+            assert_eq!(
+                out, expected,
+                "unexpected output on {:?} overflow={:?}",
+                backend, overflow_checks
+            );
+        }
+    }
+}
+
+#[test]
+fn o0_vs_o3_binary_float_constant_folding_and_narrow_scalars() {
+    let src = r#"
+        fn inc_u8(x: u8) -> u8 {
+            return x + 1;
+        }
+
+        fn add_f32(a: f32, b: f32) -> f32 {
+            return a + b;
+        }
+
+        fn main() {
+            let a: u8 = inc_u8(41);
+            let b: i8 = 10 + 20;
+            let c: i16 = 100 + 200;
+            let d: u16 = 300 + 400;
+            let e: u32 = 1000 + 2000;
+            let f: f32 = add_f32(1.5, 2.5);
+            let g: f64 = (3.25 * 4.0) - (1.5 / 0.5);
+            println_i64(a as i64 + b as i64 + c as i64 + d as i64 + e as i64 + f as i64 + g as i64);
+        }
+    "#;
+
+    let expected = "4086\n";
+    for backend in [Backend::Cranelift, Backend::Llvm, Backend::C] {
+        for overflow_checks in [Some(false), Some(true)] {
+            let out = assert_o0_vs_o3_equal(src, backend, overflow_checks);
+            assert_eq!(
+                out, expected,
+                "unexpected output on {:?} overflow={:?}",
+                backend, overflow_checks
+            );
+        }
+    }
+}
