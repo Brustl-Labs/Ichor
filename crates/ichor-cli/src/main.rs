@@ -2152,7 +2152,7 @@ fn main() -> ExitCode {
     }
 
     // Handle `ichor test` or workspace/manifest-based `ichor build` / `ichor check`
-    let is_manifest_input = input_path.as_ref().map_or(false, |p| {
+    let is_manifest_input = input_path.as_ref().is_some_and(|p| {
         p.is_dir()
             || p.file_name()
                 .and_then(|n| n.to_str())

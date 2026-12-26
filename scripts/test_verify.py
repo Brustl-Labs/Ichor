@@ -50,7 +50,7 @@ class TestVerificationEntryPoints(unittest.TestCase):
             text=True,
             check=True,
         )
-        for cmd in ("build", "test", "fuzz-smoke", "sanitize", "fuzz-nightly"):
+        for cmd in ("build", "lint", "test", "fuzz-smoke", "sanitize", "fuzz-nightly"):
             self.assertIn(cmd, proc.stdout)
 
     def test_verify_unknown_command_fails_cleanly(self) -> None:
@@ -89,7 +89,7 @@ class TestVerificationEntryPoints(unittest.TestCase):
     def test_makefile_defines_required_targets(self) -> None:
         self.assertTrue(MAKEFILE.is_file(), "Makefile must exist")
         content = MAKEFILE.read_text(encoding="utf-8")
-        for target in ("build:", "test:", "fuzz-smoke:", "sanitize:", "fuzz-nightly:"):
+        for target in ("build:", "lint:", "test:", "fuzz-smoke:", "sanitize:", "fuzz-nightly:"):
             self.assertIn(target, content)
 
 

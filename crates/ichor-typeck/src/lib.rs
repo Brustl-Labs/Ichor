@@ -1028,8 +1028,8 @@ fn validate_and_record_effect_impl(
                 non_self_params.iter().zip(op_sig.params.iter())
             {
                 let expected_pty = subst_type_params(op_pty, effect_subst);
-                if !types_compatible(impl_pty, &expected_pty) {
-                    if report {
+                if !types_compatible(impl_pty, &expected_pty)
+                    && report {
                         errors.push(Diagnostic::error(
                             "E0501",
                             format!(
@@ -1039,12 +1039,11 @@ fn validate_and_record_effect_impl(
                             *mspan,
                         ));
                     }
-                }
             }
         }
         let expected_ret = subst_type_params(&op_sig.return_type, effect_subst);
-        if !types_compatible(&impl_sig.return_type, &expected_ret) {
-            if report {
+        if !types_compatible(&impl_sig.return_type, &expected_ret)
+            && report {
                 errors.push(Diagnostic::error(
                     "E0501",
                     format!(
@@ -1054,7 +1053,6 @@ fn validate_and_record_effect_impl(
                     *mspan,
                 ));
             }
-        }
         recorded.insert(
             op_name.clone(),
             EffectImplMethod {
@@ -1524,15 +1522,14 @@ fn check_program_impl(
                     }
                     "cfg" => {
                         // Allow `#[cfg(test)]` for test-only helper functions.
-                        if attr.args.len() != 1 || attr.args[0] != "test" {
-                            if should_report(idx) {
+                        if (attr.args.len() != 1 || attr.args[0] != "test")
+                            && should_report(idx) {
                                 errors.push(Diagnostic::error(
                                     "E0237",
                                     "only `#[cfg(test)]` is supported in `#[cfg(...)]`",
                                     attr.span,
                                 ));
                             }
-                        }
                     }
                     other => {
                         errors.push(Diagnostic::error(
@@ -1720,8 +1717,7 @@ fn check_program_impl(
                         for tm in &tdef.methods {
                             if tm.default_body.is_none()
                                 && !imp.methods.iter().any(|m| m.name == tm.sig.name)
-                            {
-                                if should_report(idx) {
+                                && should_report(idx) {
                                     errors.push(Diagnostic::error(
                                         "E0246",
                                         format!(
@@ -1731,7 +1727,6 @@ fn check_program_impl(
                                         imp.span,
                                     ));
                                 }
-                            }
                         }
                     }
                 }
@@ -1897,7 +1892,13 @@ fn check_program_impl(
                 continue;
             }
             let key = (ti.target_type.clone(), ti.trait_kind);
-            if trait_impls.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = trait_impls.entry(key) {
+                e.insert(TraitImplInfo {
+                        is_unsafe: ti.is_unsafe,
+                        is_negative: ti.is_negative,
+                        span: ti.span,
+                    });
+            } else {
                 if should_report(idx) {
                     errors.push(Diagnostic::error(
                         "E0201",
@@ -1908,15 +1909,6 @@ fn check_program_impl(
                         ti.span,
                     ));
                 }
-            } else {
-                trait_impls.insert(
-                    key,
-                    TraitImplInfo {
-                        is_unsafe: ti.is_unsafe,
-                        is_negative: ti.is_negative,
-                        span: ti.span,
-                    },
-                );
             }
         }
     }
@@ -2207,14 +2199,15 @@ fn check_program_impl(
             .map(|n| n.get())
             .unwrap_or(1)
             .min(fns.len());
-        let chunk_size = (fns.len() + num_threads - 1) / num_threads;
-        let results: Vec<(
+        let chunk_size = fns.len().div_ceil(num_threads);
+        type ParallelCheckChunkResult = (
             HashMap<usize, Type>,
             HashMap<(Span, String), Type>,
             HashMap<usize, (String, Option<bool>)>,
             Vec<Diagnostic>,
             Vec<Diagnostic>,
-        )> = std::thread::scope(|scope| {
+        );
+        let results: Vec<ParallelCheckChunkResult> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in fns.chunks(chunk_size) {
                 let structs_ref = &structs;
@@ -2318,6 +2311,7 @@ fn check_effect_mono_recursion_depth(
             fn_defs.insert(f.name.as_str(), f);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn walk_block<'a>(
         block: &'a Block,
         handlers: &HashMap<String, String>,
@@ -3053,11 +3047,10 @@ impl<'a> FnChecker<'a> {
                 StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::BreakVal(_) => {
                     diverges = true;
                 }
-                StmtKind::Expr(e) => {
-                    if self.expr_types.get(&e.id) == Some(&Type::Never) {
+                StmtKind::Expr(e)
+                    if self.expr_types.get(&e.id) == Some(&Type::Never) => {
                         diverges = true;
                     }
-                }
                 _ => {}
             }
         }
@@ -3145,9 +3138,10 @@ impl<'a> FnChecker<'a> {
                 let variant_name = segments.last().map(|s| s.as_str()).unwrap_or("");
                 let mut field_tys: Vec<Type> = Vec::new();
                 if let Type::Generic { name, args: gargs } = peeled {
-                    if name == "Option" && variant_name == "Some" && !gargs.is_empty() {
-                        field_tys.push(gargs[0].clone());
-                    } else if name == "Result" && variant_name == "Ok" && !gargs.is_empty() {
+                    if ((name == "Option" && variant_name == "Some")
+                        || (name == "Result" && variant_name == "Ok"))
+                        && !gargs.is_empty()
+                    {
                         field_tys.push(gargs[0].clone());
                     } else if name == "Result" && variant_name == "Err" && gargs.len() >= 2 {
                         field_tys.push(gargs[1].clone());
@@ -3227,7 +3221,8 @@ impl<'a> FnChecker<'a> {
                 }
             }
             PatternKind::Or(alts) => {
-                let mut alt_bindings: Vec<(Span, HashMap<String, (Type, Span)>)> = Vec::new();
+                type AltBindings = (Span, HashMap<String, (Type, Span)>);
+                let mut alt_bindings: Vec<AltBindings> = Vec::new();
                 for alt in alts {
                     let mut b = HashMap::new();
                     self.collect_pattern_bindings(alt, ty, &mut b);
@@ -3348,11 +3343,11 @@ impl<'a> FnChecker<'a> {
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let { name, ty, init, .. } => {
-                let annotated = ty.as_ref().and_then(|t| match self.resolve_ty(t) {
-                    Ok(rt) => Some((rt, t.span)),
+                let annotated = ty.as_ref().map(|t| match self.resolve_ty(t) {
+                    Ok(rt) => (rt, t.span),
                     Err(e) => {
                         self.errors.push(e);
-                        Some((Type::Error, t.span))
+                        (Type::Error, t.span)
                     }
                 });
                 let init_ty = self.check_expr(init, annotated.as_ref().map(|(t, _)| t));
@@ -3381,11 +3376,11 @@ impl<'a> FnChecker<'a> {
                 self.insert(name.clone(), final_ty);
             }
             StmtKind::LetPat { pat, ty, init, .. } => {
-                let annotated = ty.as_ref().and_then(|t| match self.resolve_ty(t) {
-                    Ok(rt) => Some((rt, t.span)),
+                let annotated = ty.as_ref().map(|t| match self.resolve_ty(t) {
+                    Ok(rt) => (rt, t.span),
                     Err(e) => {
                         self.errors.push(e);
-                        Some((Type::Error, t.span))
+                        (Type::Error, t.span)
                     }
                 });
                 let init_ty = self.check_expr(init, annotated.as_ref().map(|(t, _)| t));
@@ -3690,12 +3685,12 @@ impl<'a> FnChecker<'a> {
                     UnaryOp::Not => {
                         if inner_ty == Type::Bool {
                             Type::Bool
-                        } else if inner_ty.is_integer() {
-                            inner_ty
-                        } else if matches!(
-                            &inner_ty,
-                            Type::Simd { elem, .. } if elem.is_integer() || **elem == Type::Bool
-                        ) {
+                        } else if inner_ty.is_integer()
+                            || matches!(
+                                &inner_ty,
+                                Type::Simd { elem, .. } if elem.is_integer() || **elem == Type::Bool
+                            )
+                        {
                             inner_ty
                         } else {
                             self.errors.push(Diagnostic::error(
@@ -4906,7 +4901,7 @@ impl<'a> FnChecker<'a> {
                                 args[0].span,
                             ));
                         }
-                        if !len.is_power_of_two() || len < 2 || len > 64 {
+                        if !len.is_power_of_two() || !(2..=64).contains(&len) {
                             self.errors.push(Diagnostic::error(
                                 "E0231",
                                 format!("unsupported SIMD lane count `{}` (must be a power of two between 2 and 64)", len),
@@ -5539,6 +5534,7 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_simd_mem_ref(
         &mut self,
         arr_ref_ty: &Type,
@@ -7540,11 +7536,10 @@ fn block_always_returns(block: &Block) -> bool {
                 ExprKind::Match { arms, .. } if !arms.is_empty() => {
                     return true;
                 }
-                ExprKind::TryCatch { try_block, .. } => {
-                    if block_always_returns(try_block) {
+                ExprKind::TryCatch { try_block, .. }
+                    if block_always_returns(try_block) => {
                         return true;
                     }
-                }
                 _ => {}
             },
             StmtKind::If {
@@ -7556,11 +7551,10 @@ fn block_always_returns(block: &Block) -> bool {
                     return true;
                 }
             }
-            StmtKind::Scope { body } | StmtKind::Loop { body } => {
-                if block_always_returns(body) {
+            StmtKind::Scope { body } | StmtKind::Loop { body }
+                if block_always_returns(body) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }

@@ -318,14 +318,8 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                     if is_unsigned {
                         let ua = as_unsigned_width(*a, ty);
                         let ub = as_unsigned_width(*b, ty);
-                        if ub != 0 {
-                            Some(Operand::ConstInt(
-                                normalize_int((ua / ub) as i64, ty),
-                                ty.clone(),
-                            ))
-                        } else {
-                            None
-                        }
+                        ua.checked_div(ub)
+                            .map(|q| Operand::ConstInt(normalize_int(q as i64, ty), ty.clone()))
                     } else {
                         let sa = normalize_int(*a, ty);
                         let sb = normalize_int(*b, ty);
@@ -839,10 +833,8 @@ fn visit_place_reads(place: &Place, reads: &mut [usize], is_write_target: bool) 
 fn visit_operand_reads(op: &Operand, reads: &mut [usize]) {
     match op {
         Operand::Copy(place) => visit_place_reads(place, reads, false),
-        Operand::Move(lid) => {
-            if *lid < reads.len() {
-                reads[*lid] += 1;
-            }
+        Operand::Move(lid) if *lid < reads.len() => {
+            reads[*lid] += 1;
         }
         _ => {}
     }
@@ -991,7 +983,14 @@ fn is_pure_rvalue(rval: &Rvalue, overflow_checks: bool, locals: &[LocalDecl]) ->
         Rvalue::Unary(UnaryOp::Neg, inner) if overflow_checks => {
             !matches!(operand_type(inner, locals), Some(Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32 | Type::I64 | Type::U64) | None)
         }
-        Rvalue::SimdOp(SimdOp::Load { .. } | SimdOp::MaskedLoad { .. }) => false,
+        Rvalue::SimdOp(sop)
+            if matches!(
+                sop.as_ref(),
+                SimdOp::Load { .. } | SimdOp::MaskedLoad { .. }
+            ) =>
+        {
+            false
+        }
         _ => true,
     }
 }
@@ -1002,18 +1001,14 @@ fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool], overflow_c
 
     for bb in &mut func.blocks {
         let before = bb.stmts.len();
-        bb.stmts.retain(|stmt| match stmt {
-            MirStmt::Assign(Place::Local(lid), rval) => {
-                if reads[*lid] == 0
-                    && !addr_taken[*lid]
-                    && is_pure_rvalue(rval, overflow_checks, &func.locals)
-                {
-                    false
-                } else {
-                    true
-                }
-            }
-            _ => true,
+        bb.stmts.retain(|stmt| {
+            !matches!(
+                stmt,
+                MirStmt::Assign(Place::Local(lid), rval)
+                    if reads[*lid] == 0
+                        && !addr_taken[*lid]
+                        && is_pure_rvalue(rval, overflow_checks, &func.locals)
+            )
         });
         if bb.stmts.len() != before {
             changed = true;
@@ -1114,10 +1109,8 @@ fn refine_fact(fact: &mut RangeFact, op: BinaryOp, val: i64, is_unsigned: bool) 
                 fact.nonneg = true;
             }
         }
-        BinaryOp::Gt => {
-            if !is_unsigned && val >= -1 {
-                fact.nonneg = true;
-            }
+        BinaryOp::Gt if !is_unsigned && val >= -1 => {
+            fact.nonneg = true;
         }
         _ => {}
     }
@@ -1144,12 +1137,7 @@ fn step_range_stmt(
 
             match rval {
                 Rvalue::Use(Operand::ConstInt(c, ty)) => {
-                    if ty.is_unsigned() {
-                        state[lid] = RangeFact {
-                            nonneg: true,
-                            upper_excl: (*c as u64).checked_add(1),
-                        };
-                    } else if *c >= 0 {
+                    if ty.is_unsigned() || *c >= 0 {
                         state[lid] = RangeFact {
                             nonneg: true,
                             upper_excl: (*c as u64).checked_add(1),
@@ -1199,7 +1187,7 @@ fn step_range_stmt(
                                 if u > 0
                                     && (u - 1)
                                         .checked_add(k_u64)
-                                        .map_or(false, |m| m <= max_no_wrap)
+                                        .is_some_and(|m| m <= max_no_wrap)
                                 {
                                     state[lid] = RangeFact {
                                         nonneg: true,
@@ -1277,7 +1265,7 @@ fn bounds_check_provably_safe(index: &Operand, len: usize, state: &[RangeFact]) 
         }
         Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
             if let Some(fact) = state.get(*lid) {
-                fact.nonneg && fact.upper_excl.map_or(false, |u| u <= len as u64)
+                fact.nonneg && fact.upper_excl.is_some_and(|u| u <= len as u64)
             } else {
                 false
             }
@@ -1649,7 +1637,7 @@ fn remap_rvalue(rval: &Rvalue, base: usize) -> Rvalue {
             len: *len,
             elem_ty: elem_ty.clone(),
         },
-        Rvalue::SimdOp(sop) => Rvalue::SimdOp(remap_simd_op(sop, base)),
+        Rvalue::SimdOp(sop) => Rvalue::SimdOp(Box::new(remap_simd_op(sop, base))),
     }
 }
 

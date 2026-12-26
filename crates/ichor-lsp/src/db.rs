@@ -32,6 +32,18 @@ pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
 }
 
+/// Error returned when an LSP analysis or request handler is cancelled via [`CancellationToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 impl CancellationToken {
     pub fn new() -> Self {
         Self {
@@ -382,14 +394,14 @@ impl AnalysisDb {
 
     /// Incrementally analyzes `uri` together with its transitive imports via `ichor-manifest`
     /// and `ichor-query` (`IncrementalFrontend`).
-    /// Returns `Err(())` if cancelled via `token`.
+    /// Returns `Err(Cancelled)` if cancelled via `token`.
     pub fn analyze_file(
         &mut self,
         uri: &str,
         token: &CancellationToken,
-    ) -> Result<Option<AnalyzedFile>, ()> {
+    ) -> Result<Option<AnalyzedFile>, Cancelled> {
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
         if !self.ensure_loaded(uri) {
             return Ok(None);
@@ -400,7 +412,7 @@ impl AnalysisDb {
         };
 
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
 
         let entry_path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri));
@@ -434,7 +446,7 @@ impl AnalysisDb {
             .discover_module_graph(&entry_path, &resolver);
 
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
 
         let mut dep_uris: Vec<String> = Vec::new();
@@ -508,7 +520,7 @@ impl AnalysisDb {
 
         for dep_uri in &dep_uris {
             if token.is_cancelled() {
-                return Err(());
+                return Err(Cancelled);
             }
             let dep_text = if let Some(doc) = self.documents.get(dep_uri) {
                 Some(doc.text.clone())
@@ -556,7 +568,7 @@ impl AnalysisDb {
         diagnostics.extend(import_diags);
 
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
 
         let (typed, type_diags) =
@@ -564,7 +576,7 @@ impl AnalysisDb {
         diagnostics.extend(type_diags);
 
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
 
         let borrow_diags =
@@ -607,7 +619,7 @@ impl AnalysisDb {
         origin_uri: &str,
         key: &SymbolKey,
         token: &CancellationToken,
-    ) -> Result<Option<SymbolDef>, ()> {
+    ) -> Result<Option<SymbolDef>, Cancelled> {
         let matches_key = |def: &SymbolDef| -> bool {
             if &def.key == key {
                 return true;
@@ -662,7 +674,7 @@ impl AnalysisDb {
         origin_uri: &str,
         type_name: &str,
         token: &CancellationToken,
-    ) -> Result<Vec<SymbolDef>, ()> {
+    ) -> Result<Vec<SymbolDef>, Cancelled> {
         let mut methods: Vec<SymbolDef> = Vec::new();
         let mut seen_names = std::collections::HashSet::new();
 
@@ -682,7 +694,7 @@ impl AnalysisDb {
 
         for uri in candidate_uris {
             if token.is_cancelled() {
-                return Err(());
+                return Err(Cancelled);
             }
             let Some(analyzed) = self.analyze_file(&uri, token)? else {
                 continue;

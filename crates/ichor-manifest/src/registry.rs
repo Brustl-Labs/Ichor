@@ -88,6 +88,7 @@ pub fn sparse_index_rel_path(pkg_name: &str) -> String {
 }
 
 /// Fetches a Git dependency pinned by `rev`, `tag`, or `branch` into the local cache.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_git_dependency(
     dep_name: &str,
     url: &str,
@@ -264,6 +265,7 @@ pub fn fetch_git_dependency(
 
 /// Fetches and resolves a package from a sparse HTTP or `file://` registry index.
 /// Verifies SHA-256 of the downloaded archive BEFORE unpacking.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_registry_dependency(
     dep_name: &str,
     version_req_str: &str,
@@ -1023,10 +1025,7 @@ fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
 
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos])
             .map_err(|_| "invalid chunked encoding".to_string())?
             .split(';')

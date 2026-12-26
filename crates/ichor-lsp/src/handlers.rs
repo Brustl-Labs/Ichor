@@ -5,7 +5,7 @@ use ichor_ast::Item;
 use ichor_lexer::TokenKind;
 use ichor_span::{Diagnostic, Severity};
 
-use crate::db::{AnalysisDb, CancellationToken, DocumentState};
+use crate::db::{AnalysisDb, CancellationToken, Cancelled, DocumentState};
 use crate::index::{
     builtin_signature, format_impl_title, format_type_expr, is_valid_identifier, unwrap_struct_name,
     FileIndex, SymbolKey, SymbolKindTag, ALL_BUILTINS, ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
@@ -78,7 +78,7 @@ pub fn handle_hover(
     db: &mut AnalysisDb,
     params: &TextDocumentPositionParams,
     token: &CancellationToken,
-) -> Result<Option<Hover>, ()> {
+) -> Result<Option<Hover>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(None);
@@ -178,7 +178,7 @@ pub fn handle_definition(
     db: &mut AnalysisDb,
     params: &TextDocumentPositionParams,
     token: &CancellationToken,
-) -> Result<Option<Location>, ()> {
+) -> Result<Option<Location>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(None);
@@ -222,7 +222,7 @@ pub fn handle_document_symbol(
     db: &mut AnalysisDb,
     params: &DocumentSymbolParams,
     token: &CancellationToken,
-) -> Result<Vec<DocumentSymbol>, ()> {
+) -> Result<Vec<DocumentSymbol>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(Vec::new());
@@ -578,14 +578,14 @@ pub fn handle_workspace_symbol(
     db: &mut AnalysisDb,
     params: &WorkspaceSymbolParams,
     token: &CancellationToken,
-) -> Result<Vec<SymbolInformation>, ()> {
+) -> Result<Vec<SymbolInformation>, Cancelled> {
     let query_lower = params.query.to_lowercase();
     let uris = db.all_uris();
     let mut results = Vec::new();
 
     for uri in uris {
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
         if db.is_external_uri(&uri) {
             continue;
@@ -634,9 +634,9 @@ pub fn handle_folding_range(
     db: &mut AnalysisDb,
     params: &FoldingRangeParams,
     token: &CancellationToken,
-) -> Result<Vec<FoldingRange>, ()> {
+) -> Result<Vec<FoldingRange>, Cancelled> {
     if token.is_cancelled() {
-        return Err(());
+        return Err(Cancelled);
     }
     let Some(parsed) = db.parsed_file(&params.text_document.uri) else {
         return Ok(Vec::new());
@@ -648,7 +648,7 @@ pub fn handle_completion(
     db: &mut AnalysisDb,
     params: &TextDocumentPositionParams,
     token: &CancellationToken,
-) -> Result<CompletionList, ()> {
+) -> Result<CompletionList, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(doc) = db.get_document(uri).cloned() else {
         return Ok(CompletionList {
@@ -962,7 +962,7 @@ pub fn handle_references(
     db: &mut AnalysisDb,
     params: &ReferenceParams,
     token: &CancellationToken,
-) -> Result<Vec<Location>, ()> {
+) -> Result<Vec<Location>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(Vec::new());
@@ -986,7 +986,7 @@ pub fn handle_references(
     let mut locations = Vec::new();
     for target_uri in target_uris {
         if token.is_cancelled() {
-            return Err(());
+            return Err(Cancelled);
         }
         let Some(file_analyzed) = db.analyze_file(&target_uri, token)? else {
             continue;
@@ -1011,7 +1011,7 @@ pub fn handle_prepare_rename(
     db: &mut AnalysisDb,
     params: &TextDocumentPositionParams,
     token: &CancellationToken,
-) -> Result<Result<PrepareRenameResult, (i32, String)>, ()> {
+) -> Result<Result<PrepareRenameResult, (i32, String)>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(Err((ERR_REQUEST_FAILED, "document not found".to_string())));
@@ -1072,7 +1072,7 @@ pub fn handle_rename(
     db: &mut AnalysisDb,
     params: &RenameParams,
     token: &CancellationToken,
-) -> Result<Result<WorkspaceEdit, (i32, String)>, ()> {
+) -> Result<Result<WorkspaceEdit, (i32, String)>, Cancelled> {
     if !is_valid_identifier(&params.new_name) {
         return Ok(Err((
             ERR_INVALID_PARAMS,
@@ -1136,7 +1136,7 @@ pub fn handle_code_action(
     db: &mut AnalysisDb,
     params: &CodeActionParams,
     token: &CancellationToken,
-) -> Result<Vec<CodeAction>, ()> {
+) -> Result<Vec<CodeAction>, Cancelled> {
     let uri = &params.text_document.uri;
     let Some(analyzed) = db.analyze_file(uri, token)? else {
         return Ok(Vec::new());
@@ -1289,9 +1289,9 @@ pub fn handle_formatting(
     db: &mut AnalysisDb,
     params: &DocumentFormattingParams,
     token: &CancellationToken,
-) -> Result<Vec<TextEdit>, ()> {
+) -> Result<Vec<TextEdit>, Cancelled> {
     if token.is_cancelled() {
-        return Err(());
+        return Err(Cancelled);
     }
     let uri = &params.text_document.uri;
     let Some(doc) = db.get_document(uri).cloned() else {

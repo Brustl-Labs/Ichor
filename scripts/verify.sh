@@ -3,6 +3,7 @@
 #
 # Standard commands:
 #   build        Build the compiler and workspace artifacts
+#   lint         Run Clippy lints across workspace libraries and binaries
 #   test         Run unit, integration, regression, conformance, and property tests
 #   fuzz-smoke   Run fuzz suite unit tests and deterministic corpus/regression replay
 #   sanitize     Run sanitizer verification (ASan+UBSan or Miri) and capture logs
@@ -22,6 +23,7 @@ Usage: ./scripts/verify.sh <command> [options]
 
 Commands:
   build          Build workspace (env: ICHOR_BUILD_PROFILE=release|dev, default: release)
+  lint           Run Clippy lints across workspace libraries and binaries (-D warnings)
   test           Run unit, integration, compile-fail regression, grammar, and property tests
   fuzz-smoke     Run fuzz unit tests and deterministic corpus & regression smoke replay
   sanitize       Run sanitizer verification and write logs to --artifact-dir=<dir>
@@ -54,6 +56,12 @@ cmd_build() {
             return 2
             ;;
     esac
+}
+
+cmd_lint() {
+    cd "$REPO_ROOT"
+    echo "==> [verify:lint] Running Clippy lints across workspace libraries and binaries"
+    cargo clippy --workspace --lib --bins -- -D warnings
 }
 
 cmd_test() {
@@ -355,6 +363,7 @@ shift || true
 
 case "$COMMAND" in
     build)        cmd_build "$@" ;;
+    lint)         cmd_lint "$@" ;;
     test)         cmd_test "$@" ;;
     fuzz-smoke)   cmd_fuzz_smoke "$@" ;;
     sanitize)     cmd_sanitize "$@" ;;

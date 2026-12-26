@@ -42,17 +42,11 @@ impl Default for AstGenConfig {
 
 /// Strategy generating bounded valid `.ichor` [`Program`] ASTs with shrinking.
 #[derive(Debug, Clone, Copy)]
+#[derive(Default)]
 pub struct ProgramAstStrategy {
     pub config: AstGenConfig,
 }
 
-impl Default for ProgramAstStrategy {
-    fn default() -> Self {
-        Self {
-            config: AstGenConfig::default(),
-        }
-    }
-}
 
 fn shrink_program(prog: &Program) -> Vec<Program> {
     let mut cands = Vec::new();
@@ -417,7 +411,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
 #[derive(Debug, Clone, Copy)]
 pub struct InvalidSyntaxStrategy;
 
-fn shrink_invalid_src(s: &String) -> Vec<String> {
+fn shrink_invalid_src(s: &str) -> Vec<String> {
     if s.len() <= 2 {
         return Vec::new();
     }
@@ -446,6 +440,6 @@ impl Strategy for InvalidSyntaxStrategy {
             6 => format!("let top_level_not_allowed = {};", rng.gen_inclusive_i64(0, 100)),
             _ => format!("fn {}() {{ return (1 + / 2); }}", name), // malformed expr
         };
-        CandidateTree::new(s, shrink_invalid_src)
+        CandidateTree::new(s, |src| shrink_invalid_src(src))
     }
 }

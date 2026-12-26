@@ -1543,7 +1543,7 @@ fn run_test_file_with_discovery(
     // Strip any existing `fn main` so our synthesized test runner `main` takes over cleanly.
     let mut kept_items = Vec::with_capacity(ast.items.len() + 1);
     let mut kept_origins = Vec::with_capacity(origins.len() + 1);
-    for (it, orig) in ast.items.into_iter().zip(origins.into_iter()) {
+    for (it, orig) in ast.items.into_iter().zip(origins) {
         if matches!(&it, Item::Function(f) if f.name == "main") {
             continue;
         }
@@ -2357,6 +2357,7 @@ fn hash_backend_opt_target(
     h.write_bool(target.fast_math);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_incremental_full_bin_key(
     frontend: &IncrementalFrontend,
     topo_order: &[ModuleId],
@@ -2437,6 +2438,7 @@ fn compute_module_transitive_sig_fingerprint(
     h.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_module_object_key(
     compiler_version: &str,
     module_path: &str,
@@ -2618,7 +2620,7 @@ fn compile_dirty_module_objects(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(dirty.len());
-    let chunk_size = (dirty.len() + num_threads - 1) / num_threads;
+    let chunk_size = dirty.len().div_ceil(num_threads);
 
     let results: Vec<Result<bool, Diagnostic>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -2767,7 +2769,7 @@ fn compile_dirty_module_native_artifacts(
         .map(|n| n.get())
         .unwrap_or(1)
         .min(dirty.len());
-    let chunk_size = (dirty.len() + num_threads - 1) / num_threads;
+    let chunk_size = dirty.len().div_ceil(num_threads);
 
     let results: Vec<(usize, Result<NativeModuleCompileResult, Diagnostic>)> =
         std::thread::scope(|scope| {
@@ -2819,7 +2821,7 @@ fn compile_dirty_module_native_artifacts(
 }
 
 enum IncrementalNativeAttempt {
-    Compiled(CompileResult),
+    Compiled(Box<CompileResult>),
     FallbackToCranelift,
     FallbackToWholeProgram,
 }
@@ -2979,12 +2981,12 @@ fn try_compile_incremental_native_with_frontend(
         modules_recompiled,
     };
 
-    Ok(IncrementalNativeAttempt::Compiled(CompileResult {
+    Ok(IncrementalNativeAttempt::Compiled(Box::new(CompileResult {
         emitted_text: None,
         output_binary: Some(out_path.to_path_buf()),
         backend_used: Some(Backend::Native),
         timings,
-    }))
+    })))
 }
 
 /// Orchestrates module-level incremental `--dev --cache` compilation backed by `ichor-query`:
@@ -3092,7 +3094,7 @@ fn try_compile_incremental_dev(
             overflow_checks,
             total_start,
         )? {
-            IncrementalNativeAttempt::Compiled(res) => return Ok(Some(res)),
+            IncrementalNativeAttempt::Compiled(res) => return Ok(Some(*res)),
             IncrementalNativeAttempt::FallbackToWholeProgram => return Ok(None),
             IncrementalNativeAttempt::FallbackToCranelift => {
                 if !can_try_cranelift {
