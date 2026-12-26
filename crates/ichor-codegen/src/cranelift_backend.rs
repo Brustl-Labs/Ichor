@@ -179,6 +179,7 @@ fn check_cranelift_supported(mir: &MirProgram) -> Result<(), Diagnostic> {
 fn compile_mir_into_module(
     mir: &MirProgram,
     module: &mut ObjectModule,
+    overflow_checks: bool,
     mut clif_dump: Option<&mut String>,
 ) -> Result<(), Diagnostic> {
     check_cranelift_supported(mir)?;
@@ -239,6 +240,7 @@ fn compile_mir_into_module(
                 user_funcs: &user_funcs,
                 externs: &externs,
                 ptr_ty,
+                overflow_checks,
                 local_slots: Vec::new(),
                 sret_param: None,
                 clif_blocks: Vec::new(),
@@ -314,6 +316,7 @@ struct ClifFnLowerer<'a, 'b> {
     user_funcs: &'a HashMap<String, (FuncId, Type, Vec<Type>)>,
     externs: &'a ExternDecls,
     ptr_ty: types::Type,
+    overflow_checks: bool,
     local_slots: Vec<StackSlot>,
     sret_param: Option<Value>,
     clif_blocks: Vec<cranelift_codegen::ir::Block>,
@@ -456,6 +459,24 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 let (dst_addr, dst_ty) = self.lower_place_addr(place);
                 self.lower_rvalue_into(dst_addr, &dst_ty, rval);
             }
+            MirStmt::BoundsCheck { index, len } => {
+                let (mut idx_val, idx_ty) = self.lower_scalar_operand(index);
+                if !matches!(idx_ty, Type::I64 | Type::U64) {
+                    if idx_ty.is_unsigned() {
+                        idx_val = self.builder.ins().uextend(types::I64, idx_val);
+                    } else {
+                        idx_val = self.builder.ins().sextend(types::I64, idx_val);
+                    }
+                }
+                let limit = self.builder.ins().iconst(types::I64, *len as i64);
+                let oob = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, idx_val, limit);
+                self.builder
+                    .ins()
+                    .trapnz(oob, cranelift_codegen::ir::TrapCode::unwrap_user(1));
+            }
             MirStmt::SimdStore { .. } => {
                 unreachable!("SIMD rejected by check_cranelift_supported");
             }
@@ -584,6 +605,10 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                     UnaryOp::Neg => {
                         if matches!(ty, Type::F32 | Type::F64) {
                             self.builder.ins().fneg(v)
+                        } else if self.overflow_checks && ty.is_integer() {
+                            let cty = clif_scalar_type(&ty, self.ptr_ty);
+                            let zero = self.builder.ins().iconst(cty, 0);
+                            self.lower_checked_int_op(BinaryOp::Sub, &ty, zero, v)
                         } else {
                             self.builder.ins().ineg(v)
                         }
@@ -714,6 +739,84 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
         }
     }
 
+    fn lower_checked_int_op(&mut self, op: BinaryOp, ty: &Type, lv: Value, rv: Value) -> Value {
+        let is_unsigned = ty.is_unsigned();
+        let trap = cranelift_codegen::ir::TrapCode::unwrap_user(2);
+        let cty = clif_scalar_type(ty, self.ptr_ty);
+        match op {
+            BinaryOp::Add => {
+                let res = self.builder.ins().iadd(lv, rv);
+                let ovf = if is_unsigned {
+                    self.builder.ins().icmp(IntCC::UnsignedLessThan, res, lv)
+                } else {
+                    let xa = self.builder.ins().bxor(lv, res);
+                    let xb = self.builder.ins().bxor(rv, res);
+                    let both = self.builder.ins().band(xa, xb);
+                    let zero = self.builder.ins().iconst(cty, 0);
+                    self.builder.ins().icmp(IntCC::SignedLessThan, both, zero)
+                };
+                self.builder.ins().trapnz(ovf, trap);
+                res
+            }
+            BinaryOp::Sub => {
+                let res = self.builder.ins().isub(lv, rv);
+                let ovf = if is_unsigned {
+                    self.builder.ins().icmp(IntCC::UnsignedLessThan, lv, rv)
+                } else {
+                    let x1 = self.builder.ins().bxor(lv, rv);
+                    let x2 = self.builder.ins().bxor(lv, res);
+                    let both = self.builder.ins().band(x1, x2);
+                    let zero = self.builder.ins().iconst(cty, 0);
+                    self.builder.ins().icmp(IntCC::SignedLessThan, both, zero)
+                };
+                self.builder.ins().trapnz(ovf, trap);
+                res
+            }
+            BinaryOp::Mul => {
+                let bits = match ty {
+                    Type::I8 | Type::U8 => 8,
+                    Type::I16 | Type::U16 => 16,
+                    Type::I32 | Type::U32 => 32,
+                    _ => 64,
+                };
+                if bits < 64 {
+                    if is_unsigned {
+                        let a = self.builder.ins().uextend(types::I64, lv);
+                        let b = self.builder.ins().uextend(types::I64, rv);
+                        let prod = self.builder.ins().imul(a, b);
+                        let hi = self.builder.ins().ushr_imm(prod, bits as i64);
+                        let ovf = self.builder.ins().icmp_imm(IntCC::NotEqual, hi, 0);
+                        self.builder.ins().trapnz(ovf, trap);
+                        self.builder.ins().ireduce(cty, prod)
+                    } else {
+                        let a = self.builder.ins().sextend(types::I64, lv);
+                        let b = self.builder.ins().sextend(types::I64, rv);
+                        let prod = self.builder.ins().imul(a, b);
+                        let lo = self.builder.ins().ireduce(cty, prod);
+                        let check = self.builder.ins().sextend(types::I64, lo);
+                        let ovf = self.builder.ins().icmp(IntCC::NotEqual, prod, check);
+                        self.builder.ins().trapnz(ovf, trap);
+                        lo
+                    }
+                } else {
+                    let lo = self.builder.ins().imul(lv, rv);
+                    if is_unsigned {
+                        let hi = self.builder.ins().umulhi(lv, rv);
+                        let ovf = self.builder.ins().icmp_imm(IntCC::NotEqual, hi, 0);
+                        self.builder.ins().trapnz(ovf, trap);
+                    } else {
+                        let hi = self.builder.ins().smulhi(lv, rv);
+                        let sign = self.builder.ins().sshr_imm(lo, 63);
+                        let ovf = self.builder.ins().icmp(IntCC::NotEqual, hi, sign);
+                        self.builder.ins().trapnz(ovf, trap);
+                    }
+                    lo
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn lower_binary_op(&mut self, op: BinaryOp, ty: &Type, lv: Value, rv: Value) -> Value {
         if matches!(ty, Type::F32 | Type::F64) {
             return match op {
@@ -729,6 +832,13 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 BinaryOp::Ge => self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lv, rv),
                 _ => lv,
             };
+        }
+
+        if self.overflow_checks
+            && ty.is_integer()
+            && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+        {
+            return self.lower_checked_int_op(op, ty, lv, rv);
         }
 
         let is_unsigned = ty.is_unsigned();
@@ -1010,9 +1120,13 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
 
 /// Compiles Ichor MIR directly to a native `x86_64` ELF relocatable object file (`.o`)
 /// in memory using pure-Rust Cranelift (zero LLVM build dependencies).
-pub fn compile_to_object(mir: &MirProgram, opt_level: u8) -> Result<Vec<u8>, Diagnostic> {
+pub fn compile_to_object(
+    mir: &MirProgram,
+    opt_level: u8,
+    overflow_checks: bool,
+) -> Result<Vec<u8>, Diagnostic> {
     let mut module = build_object_module(opt_level)?;
-    compile_mir_into_module(mir, &mut module, None)?;
+    compile_mir_into_module(mir, &mut module, overflow_checks, None)?;
     let product = module.finish();
     product
         .emit()
@@ -1021,9 +1135,17 @@ pub fn compile_to_object(mir: &MirProgram, opt_level: u8) -> Result<Vec<u8>, Dia
 
 /// Emits textual Cranelift IR (CLIF) for inspection via `--emit=clif`.
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
+    emit_clif_ir_with_options(mir, opt_level, opt_level == 0)
+}
+
+pub fn emit_clif_ir_with_options(
+    mir: &MirProgram,
+    opt_level: u8,
+    overflow_checks: bool,
+) -> Result<String, Diagnostic> {
     let mut module = build_object_module(opt_level)?;
     let mut dump = String::with_capacity(8192);
-    compile_mir_into_module(mir, &mut module, Some(&mut dump))?;
+    compile_mir_into_module(mir, &mut module, overflow_checks, Some(&mut dump))?;
     Ok(dump)
 }
 
@@ -1092,10 +1214,11 @@ pub fn compile_via_cranelift(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    overflow_checks: bool,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
-    let obj_bytes = compile_to_object(mir, opt_level)?;
+    let obj_bytes = compile_to_object(mir, opt_level, overflow_checks)?;
     let tmp_obj = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_obj, &obj_bytes).map_err(|e| {
         Diagnostic::error(

@@ -141,6 +141,15 @@ pub struct CompileOptions {
     /// Optional explicit linker override (`--linker=<name|path>`).
     /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
     pub linker: Option<String>,
+    /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
+    pub overflow_checks: Option<bool>,
+}
+
+impl CompileOptions {
+    /// Returns `true` when integer arithmetic overflow traps are active.
+    pub fn overflow_checks_enabled(&self) -> bool {
+        self.overflow_checks.unwrap_or(self.opt_level == 0)
+    }
 }
 
 impl Default for CompileOptions {
@@ -155,6 +164,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            overflow_checks: None,
         }
     }
 }
@@ -1196,6 +1206,7 @@ fn compile_file_with_graph(
                 &combined_source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1231,10 +1242,12 @@ fn compile_file_with_graph(
     ichor_borrowck::check_borrows(&ast, &typed)?;
     timings.borrowck_us = t.elapsed().as_micros();
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
     if options.opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
+        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
     }
     timings.mir_us = t.elapsed().as_micros();
 
@@ -1260,7 +1273,7 @@ fn compile_file_with_graph(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source(&mir);
+        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1273,7 +1286,8 @@ fn compile_file_with_graph(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
+        let ll_ir =
+            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1286,7 +1300,9 @@ fn compile_file_with_graph(
 
     if options.emit == EmitKind::Clif {
         let t = Instant::now();
-        let clif_ir = ichor_codegen::emit_clif_ir(&mir, options.opt_level).map_err(|d| vec![d])?;
+        let clif_ir =
+            ichor_codegen::emit_clif_ir_with_options(&mir, options.opt_level, overflow_checks)
+                .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1312,6 +1328,7 @@ fn compile_file_with_graph(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            overflow_checks: options.overflow_checks,
         },
     )
     .map_err(|d| vec![d])?;
@@ -1325,6 +1342,7 @@ fn compile_file_with_graph(
                 &combined_source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1428,6 +1446,7 @@ pub fn compile_source(
                 source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1479,10 +1498,12 @@ pub fn compile_source(
     ichor_borrowck::check_borrows(&ast, &typed)?;
     timings.borrowck_us = t.elapsed().as_micros();
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
     if options.opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
+        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
     }
     timings.mir_us = t.elapsed().as_micros();
 
@@ -1508,7 +1529,7 @@ pub fn compile_source(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source(&mir);
+        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1521,7 +1542,8 @@ pub fn compile_source(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
+        let ll_ir =
+            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1534,7 +1556,9 @@ pub fn compile_source(
 
     if options.emit == EmitKind::Clif {
         let t = Instant::now();
-        let clif_ir = ichor_codegen::emit_clif_ir(&mir, options.opt_level).map_err(|d| vec![d])?;
+        let clif_ir =
+            ichor_codegen::emit_clif_ir_with_options(&mir, options.opt_level, overflow_checks)
+                .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1560,6 +1584,7 @@ pub fn compile_source(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            overflow_checks: options.overflow_checks,
         },
     )
     .map_err(|d| vec![d])?;
@@ -1574,6 +1599,7 @@ pub fn compile_source(
                 source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1660,6 +1686,7 @@ fn content_hash(
     source: &str,
     backend: Backend,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
     linker: Option<&str>,
 ) -> u64 {
@@ -1668,6 +1695,8 @@ fn content_hash(
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
+    h ^= u64::from(overflow_checks);
+    h = h.wrapping_mul(0x100000001b3);
     let b_tag = match backend {
         Backend::Native => 1u64,
         Backend::C => 2u64,

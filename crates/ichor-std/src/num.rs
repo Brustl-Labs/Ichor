@@ -192,6 +192,111 @@ pub fn parse_f64(input: &str) -> Result<f64, ParseNumError> {
     Ok(val)
 }
 
+/// Trait providing explicit checked, wrapping, and saturating integer arithmetic.
+pub trait CheckedArith: Copy + Sized {
+    fn checked_add(self, rhs: Self) -> Option<Self>;
+    fn checked_sub(self, rhs: Self) -> Option<Self>;
+    fn checked_mul(self, rhs: Self) -> Option<Self>;
+    fn wrapping_add(self, rhs: Self) -> Self;
+    fn wrapping_sub(self, rhs: Self) -> Self;
+    fn wrapping_mul(self, rhs: Self) -> Self;
+    fn saturating_add(self, rhs: Self) -> Self;
+    fn saturating_sub(self, rhs: Self) -> Self;
+    fn saturating_mul(self, rhs: Self) -> Self;
+}
+
+macro_rules! impl_checked_arith {
+    ($($t:ty),* $(,)?) => {
+        $(
+            impl CheckedArith for $t {
+                #[inline]
+                fn checked_add(self, rhs: Self) -> Option<Self> {
+                    <$t>::checked_add(self, rhs)
+                }
+                #[inline]
+                fn checked_sub(self, rhs: Self) -> Option<Self> {
+                    <$t>::checked_sub(self, rhs)
+                }
+                #[inline]
+                fn checked_mul(self, rhs: Self) -> Option<Self> {
+                    <$t>::checked_mul(self, rhs)
+                }
+                #[inline]
+                fn wrapping_add(self, rhs: Self) -> Self {
+                    <$t>::wrapping_add(self, rhs)
+                }
+                #[inline]
+                fn wrapping_sub(self, rhs: Self) -> Self {
+                    <$t>::wrapping_sub(self, rhs)
+                }
+                #[inline]
+                fn wrapping_mul(self, rhs: Self) -> Self {
+                    <$t>::wrapping_mul(self, rhs)
+                }
+                #[inline]
+                fn saturating_add(self, rhs: Self) -> Self {
+                    <$t>::saturating_add(self, rhs)
+                }
+                #[inline]
+                fn saturating_sub(self, rhs: Self) -> Self {
+                    <$t>::saturating_sub(self, rhs)
+                }
+                #[inline]
+                fn saturating_mul(self, rhs: Self) -> Self {
+                    <$t>::saturating_mul(self, rhs)
+                }
+            }
+        )*
+    };
+}
+
+impl_checked_arith!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+#[inline]
+pub fn checked_add<T: CheckedArith>(a: T, b: T) -> Option<T> {
+    a.checked_add(b)
+}
+
+#[inline]
+pub fn checked_sub<T: CheckedArith>(a: T, b: T) -> Option<T> {
+    a.checked_sub(b)
+}
+
+#[inline]
+pub fn checked_mul<T: CheckedArith>(a: T, b: T) -> Option<T> {
+    a.checked_mul(b)
+}
+
+#[inline]
+pub fn wrapping_add<T: CheckedArith>(a: T, b: T) -> T {
+    a.wrapping_add(b)
+}
+
+#[inline]
+pub fn wrapping_sub<T: CheckedArith>(a: T, b: T) -> T {
+    a.wrapping_sub(b)
+}
+
+#[inline]
+pub fn wrapping_mul<T: CheckedArith>(a: T, b: T) -> T {
+    a.wrapping_mul(b)
+}
+
+#[inline]
+pub fn saturating_add<T: CheckedArith>(a: T, b: T) -> T {
+    a.saturating_add(b)
+}
+
+#[inline]
+pub fn saturating_sub<T: CheckedArith>(a: T, b: T) -> T {
+    a.saturating_sub(b)
+}
+
+#[inline]
+pub fn saturating_mul<T: CheckedArith>(a: T, b: T) -> T {
+    a.saturating_mul(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +319,46 @@ mod tests {
         assert_eq!(parse_u64("-1"), Err(ParseNumError::Underflow));
         assert!((parse_f64("3.14_159").unwrap() - 3.14159).abs() < 1e-12);
         assert_eq!(parse_f64("NaN"), Err(ParseNumError::InvalidFormat));
+    }
+
+    #[test]
+    fn checked_wrapping_saturating_i64_edge_cases() {
+        assert_eq!(checked_add(i64::MAX, 1), None);
+        assert_eq!(checked_add(i64::MIN, -1), None);
+        assert_eq!(checked_add(i64::MAX, 0), Some(i64::MAX));
+        assert_eq!(checked_sub(i64::MIN, 1), None);
+        assert_eq!(checked_sub(i64::MAX, -1), None);
+        assert_eq!(checked_mul(i64::MAX, 2), None);
+        assert_eq!(checked_mul(i64::MIN, -1), None);
+        assert_eq!(checked_mul(i64::MIN, 0), Some(0));
+
+        assert_eq!(wrapping_add(i64::MAX, 1), i64::MIN);
+        assert_eq!(wrapping_sub(i64::MIN, 1), i64::MAX);
+        assert_eq!(wrapping_mul(i64::MIN, -1), i64::MIN);
+        assert_eq!(wrapping_mul(i64::MAX, 2), -2);
+
+        assert_eq!(saturating_add(i64::MAX, 1), i64::MAX);
+        assert_eq!(saturating_add(i64::MIN, -1), i64::MIN);
+        assert_eq!(saturating_sub(i64::MIN, 1), i64::MIN);
+        assert_eq!(saturating_sub(i64::MAX, -1), i64::MAX);
+        assert_eq!(saturating_mul(i64::MAX, 2), i64::MAX);
+        assert_eq!(saturating_mul(i64::MIN, -1), i64::MAX);
+        assert_eq!(saturating_mul(i64::MAX, -2), i64::MIN);
+    }
+
+    #[test]
+    fn checked_wrapping_saturating_u64_edge_cases() {
+        assert_eq!(checked_add(u64::MAX, 1u64), None);
+        assert_eq!(checked_sub(0u64, 1u64), None);
+        assert_eq!(checked_mul(u64::MAX, 2u64), None);
+        assert_eq!(checked_mul(u64::MAX, 0u64), Some(0u64));
+
+        assert_eq!(wrapping_add(u64::MAX, 1u64), 0u64);
+        assert_eq!(wrapping_sub(0u64, 1u64), u64::MAX);
+        assert_eq!(wrapping_mul(u64::MAX, 2u64), u64::MAX - 1);
+
+        assert_eq!(saturating_add(u64::MAX, 1u64), u64::MAX);
+        assert_eq!(saturating_sub(0u64, 1u64), 0u64);
+        assert_eq!(saturating_mul(u64::MAX, 2u64), u64::MAX);
     }
 }

@@ -103,6 +103,15 @@ pub struct CodegenOptions {
     pub target: TargetConfig,
     /// Optional explicit linker override (`--linker=<name|path>`, `ICHOR_LINKER`, or `ichor.toml`).
     pub linker: Option<String>,
+    /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
+    pub overflow_checks: Option<bool>,
+}
+
+impl CodegenOptions {
+    /// Returns `true` when integer arithmetic overflow traps are active.
+    pub fn overflow_checks_enabled(&self) -> bool {
+        self.overflow_checks.unwrap_or(self.opt_level == 0)
+    }
 }
 
 impl Default for CodegenOptions {
@@ -114,6 +123,7 @@ impl Default for CodegenOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            overflow_checks: None,
         }
     }
 }
@@ -133,6 +143,10 @@ pub fn emit_c_source(mir: &MirProgram) -> String {
     c_backend::generate_c(mir)
 }
 
+pub fn emit_c_source_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
+    c_backend::generate_c_with_options(mir, overflow_checks)
+}
+
 pub fn emit_llvm_ir(mir: &MirProgram) -> String {
     llvm_backend::generate_llvm_ir_with_target(mir, &TargetConfig::default())
 }
@@ -141,8 +155,24 @@ pub fn emit_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> Stri
     llvm_backend::generate_llvm_ir_with_target(mir, target)
 }
 
+pub fn emit_llvm_ir_with_options(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+) -> String {
+    llvm_backend::generate_llvm_ir_with_options(mir, target, overflow_checks)
+}
+
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
     cranelift_backend::emit_clif_ir(mir, opt_level)
+}
+
+pub fn emit_clif_ir_with_options(
+    mir: &MirProgram,
+    opt_level: u8,
+    overflow_checks: bool,
+) -> Result<String, Diagnostic> {
+    cranelift_backend::emit_clif_ir_with_options(mir, opt_level, overflow_checks)
 }
 
 fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
@@ -231,10 +261,12 @@ pub fn compile_to_executable(
         }
     };
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     match chosen {
         Backend::Native => {
             let t = Instant::now();
-            x86_64_backend::compile_elf64(mir, output_path)?;
+            x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
             Ok(CodegenResult {
                 backend: Backend::Native,
                 codegen_us: t.elapsed().as_micros(),
@@ -253,6 +285,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 &resolved,
             )?;
             Ok(CodegenResult {
@@ -273,6 +306,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 options.lto,
                 &options.pgo,
                 &options.target,
@@ -296,6 +330,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 &options.target,
                 &resolved,
             )?;

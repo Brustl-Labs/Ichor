@@ -45,6 +45,12 @@ fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), St
     } else if flag == "fast-math=false" {
         options.target.fast_math = false;
         Ok(())
+    } else if flag == "overflow-checks" || flag == "overflow-checks=true" {
+        options.overflow_checks = Some(true);
+        Ok(())
+    } else if flag == "overflow-checks=false" {
+        options.overflow_checks = Some(false);
+        Ok(())
     } else if let Some(linker) = flag.strip_prefix("linker=") {
         if linker.trim().is_empty() {
             return Err("`-C linker=` requires a linker name or path (e.g. `mold`, `lld`, `/usr/bin/ld.lld`)".into());

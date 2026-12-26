@@ -98,10 +98,16 @@ fn diff_arithmetic_wrapping_and_bitwise() {
             println_bool(!(a < b));
         }
     "#;
-    assert_differential(
-        src,
-        0,
-        "70\n12\n2\n-42\n-9223372036854775808\n58\n128\ntrue\ntrue\n",
+    // Release builds (--opt >= 1) define two's-complement wrapping overflow identically across backends.
+    let (clif_code, clif_out) =
+        compile_and_run_with(src, Backend::Cranelift, 2, LtoMode::None);
+    let (llvm_code, llvm_out) = compile_and_run_with(src, Backend::Llvm, 3, LtoMode::None);
+    assert_eq!(clif_code, 0);
+    assert_eq!(llvm_code, 0);
+    assert_eq!(clif_out, llvm_out);
+    assert_eq!(
+        clif_out,
+        "70\n12\n2\n-42\n-9223372036854775808\n58\n128\ntrue\ntrue\n"
     );
 }
 
@@ -319,7 +325,7 @@ fn test_cranelift_emits_valid_x86_64_elf_object() {
     let typed = ichor_typeck::check_program(&ast).unwrap();
     let mir = ichor_mir::lower_program(&ast, &typed);
 
-    let obj = ichor_codegen::cranelift_backend::compile_to_object(&mir, 0)
+    let obj = ichor_codegen::cranelift_backend::compile_to_object(&mir, 0, true)
         .expect("Cranelift object compilation");
     // Verify ELF64 relocatable object magic, class=64-bit, type=ET_REL(1), machine=EM_X86_64(62)
     assert!(obj.len() > 64);

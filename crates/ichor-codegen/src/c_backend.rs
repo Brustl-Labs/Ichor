@@ -42,6 +42,12 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
 
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
+    generate_c_with_options(mir, false)
+}
+
+/// Generates strict C11 source code from Ichor MIR, optionally emitting
+/// overflow-checked integer arithmetic traps.
+pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
     let mut out = String::with_capacity(if needs_sys || needs_sync { 32768 } else { 8192 });
@@ -292,7 +298,14 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit function bodies
     for func in &mir.functions {
-        emit_fn_body(&mut out, func, &struct_map, &extern_names, &fn_param_tys);
+        emit_fn_body(
+            &mut out,
+            func,
+            &struct_map,
+            &extern_names,
+            &fn_param_tys,
+            overflow_checks,
+        );
     }
 
     // Emit C main entry point calling ichor_fn_main
@@ -473,6 +486,7 @@ fn emit_fn_body(
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
     fn_param_tys: &HashMap<String, Type>,
+    overflow_checks: bool,
 ) {
     emit_fn_sig(out, func);
     out.push_str(" {\n");
@@ -492,7 +506,15 @@ fn emit_fn_body(
     for bb in &func.blocks {
         let _ = writeln!(out, "bb{}:;", bb.id);
         for stmt in &bb.stmts {
-            emit_stmt(out, stmt, func, structs, extern_names, fn_param_tys);
+            emit_stmt(
+                out,
+                stmt,
+                func,
+                structs,
+                extern_names,
+                fn_param_tys,
+                overflow_checks,
+            );
         }
         match &bb.terminator {
             Terminator::Goto(target) => {
@@ -554,6 +576,56 @@ fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<Str
     }
 }
 
+fn place_type(
+    place: &Place,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) -> Option<Type> {
+    match place {
+        Place::Local(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+        Place::Static(_) => Some(Type::I64),
+        Place::Deref(lid) => func.locals.get(*lid).map(|l| match &l.ty {
+            Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                (**inner).clone()
+            }
+            other => other.clone(),
+        }),
+        Place::Field {
+            struct_name, field, ..
+        } => structs.get(struct_name).and_then(|s| {
+            s.fields
+                .iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, ty)| ty.clone())
+        }),
+        Place::Index { base, .. } => place_type(base, func, structs).map(|t| {
+            let inner = match t {
+                Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => *inner,
+                other => other,
+            };
+            match inner {
+                Type::Array { elem, .. } => *elem,
+                other => other,
+            }
+        }),
+    }
+}
+
+fn operand_type(
+    op: &Operand,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) -> Option<Type> {
+    match op {
+        Operand::ConstInt(_, ty) => Some(ty.clone()),
+        Operand::ConstFloat(_, ty) => Some(ty.clone()),
+        Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::Unit => Some(Type::Unit),
+        Operand::Copy(p) => place_type(p, func, structs),
+        Operand::Move(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+    }
+}
+
 fn emit_stmt(
     out: &mut String,
     stmt: &MirStmt,
@@ -561,11 +633,31 @@ fn emit_stmt(
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
     fn_param_tys: &HashMap<String, Type>,
+    overflow_checks: bool,
 ) {
     match stmt {
         MirStmt::Drop(lid) => {
             let ty = &func.locals[*lid].ty;
             emit_drop_code(out, &format!("_l{}", lid), ty, structs);
+        }
+        MirStmt::BoundsCheck { index, len } => {
+            let idx_expr = emit_operand(index);
+            let is_unsigned = operand_type(index, func, structs)
+                .map(|t| t.is_unsigned())
+                .unwrap_or(false);
+            if is_unsigned {
+                let _ = writeln!(
+                    out,
+                    "    if ((uint64_t)({}) >= (uint64_t){}ULL) {{ __builtin_trap(); }}",
+                    idx_expr, len
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    if ((uint64_t)(int64_t)({}) >= (uint64_t){}ULL) {{ __builtin_trap(); }}",
+                    idx_expr, len
+                );
+            }
         }
         MirStmt::Call { dest, callee, args } => {
             if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
@@ -694,6 +786,23 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = {};", lhs, emit_operand(op));
                 }
                 Rvalue::Unary(op, inner) => {
+                    if overflow_checks && matches!(op, UnaryOp::Neg) {
+                        if let Some(ty) = operand_type(inner, func, structs) {
+                            if ty.is_integer() {
+                                let cty = c_type(&ty);
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ {} __ov_res; if (__builtin_sub_overflow(({})0, ({})({}), &__ov_res)) {{ __builtin_trap(); }} {} = __ov_res; }}",
+                                    cty,
+                                    cty,
+                                    cty,
+                                    emit_operand(inner),
+                                    lhs
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let op_s = match op {
                         UnaryOp::Neg => "-",
                         UnaryOp::Not => "!",
@@ -701,6 +810,33 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));
                 }
                 Rvalue::Binary(op, l, r) => {
+                    if overflow_checks
+                        && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                    {
+                        if let Some(ty) = operand_type(l, func, structs) {
+                            if ty.is_integer() {
+                                let cty = c_type(&ty);
+                                let builtin = match op {
+                                    BinaryOp::Add => "__builtin_add_overflow",
+                                    BinaryOp::Sub => "__builtin_sub_overflow",
+                                    BinaryOp::Mul => "__builtin_mul_overflow",
+                                    _ => unreachable!(),
+                                };
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ {} __ov_res; if ({}(({})({}), ({})({}), &__ov_res)) {{ __builtin_trap(); }} {} = __ov_res; }}",
+                                    cty,
+                                    builtin,
+                                    cty,
+                                    emit_operand(l),
+                                    cty,
+                                    emit_operand(r),
+                                    lhs
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let op_s = match op {
                         BinaryOp::Add => "+",
                         BinaryOp::Sub => "-",
@@ -835,6 +971,7 @@ pub fn compile_via_c(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
@@ -851,7 +988,7 @@ pub fn compile_via_c(
         }
     }
     let codegen_start = std::time::Instant::now();
-    let c_src = generate_c(mir);
+    let c_src = generate_c_with_options(mir, overflow_checks);
     let tmp_c = output_path.with_extension("ichor.c");
     let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_c, &c_src).map_err(|e| {
@@ -872,7 +1009,7 @@ pub fn compile_via_c(
     let uses_sync = program_uses_sync_intrinsics(mir);
     let compiler = crate::linker::find_c_driver();
     let mut compile_cmd = Command::new(compiler);
-    compile_cmd.arg("-std=c11").arg(opt_flag);
+    compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
     if let Some(cpu) = &target.target_cpu {
         compile_cmd.arg(format!("-march={}", cpu));
     }
