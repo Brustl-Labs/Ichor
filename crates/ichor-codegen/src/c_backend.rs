@@ -151,6 +151,9 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_println_f32(float v) { printf(\"%.6f\\n\", (double)v); }\n");
     out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
     out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
+    out.push_str("static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"assertion failed\\n\"); exit(101); } }\n");
+    out.push_str("static inline void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, \"assertion failed: %lld != %lld\\n\", (long long)a, (long long)b); exit(101); } }\n");
+    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n");
     // Isolated low-level heap memory intrinsics (used exclusively by std/alloc/allocator.ichor)
     out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
     out.push_str("    (void)align;\n");
@@ -659,6 +662,9 @@ fn emit_stmt(
                 "println_f32" => "ichor_println_f32".to_string(),
                 "print_bool" => "ichor_print_bool".to_string(),
                 "println_bool" => "ichor_println_bool".to_string(),
+                "assert" => "ichor_assert".to_string(),
+                "assert_eq" => "ichor_assert_eq".to_string(),
+                "panic" => "ichor_panic".to_string(),
                 "mem_alloc" => "ichor_mem_alloc".to_string(),
                 "mem_realloc" => "ichor_mem_realloc".to_string(),
                 "mem_dealloc" => "ichor_mem_dealloc".to_string(),
