@@ -1,0 +1,1 @@
+fn main() { let mut x: i64 = 1; let a = &mut x; let b = &mut x; println_i64(*a + *b); }

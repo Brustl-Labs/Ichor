@@ -1,0 +1,32 @@
+[package]
+name = "ichor-fuzz"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "ichor_fuzz"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "ichor-fuzz-replay"
+path = "src/bin/replay.rs"
+
+[dependencies]
+ichor-ast = { path = "../crates/ichor-ast" }
+ichor-borrowck = { path = "../crates/ichor-borrowck" }
+ichor-codegen = { path = "../crates/ichor-codegen" }
+ichor-driver = { path = "../crates/ichor-driver" }
+ichor-lexer = { path = "../crates/ichor-lexer" }
+ichor-mir = { path = "../crates/ichor-mir" }
+ichor-parser = { path = "../crates/ichor-parser" }
+ichor-span = { path = "../crates/ichor-span" }
+ichor-std = { path = "../crates/ichor-std" }
+ichor-typeck = { path = "../crates/ichor-typeck" }
+
+[profile.release]
+opt-level = 3
+debug = true
+lto = false
+codegen-units = 1

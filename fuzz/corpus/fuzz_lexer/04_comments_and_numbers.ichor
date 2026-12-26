@@ -1,0 +1,4 @@
+// line comment
+/* block comment */
+let n = 1_000_000;
+let f = 3.14_159;

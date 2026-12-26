@@ -1,0 +1,2 @@
+struct P { x: i64, y: f64 }
+fn main() { let mut a: [i64; 4] = [0; 4]; a[0] += 1; let p = P { x: 1, y: 2.5 }; }
