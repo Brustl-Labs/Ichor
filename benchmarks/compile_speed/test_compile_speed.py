@@ -20,6 +20,7 @@ from benchmarks.compile_speed.runner import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     aggregate_phase_timings,
     compute_stats,
+    ensure_ichor_binary,
     evaluate_regressions,
     format_markdown_summary,
     load_config,
@@ -357,6 +358,75 @@ class TestCsvAndEndToEnd(unittest.TestCase):
             [],
             f"Artifact name {rendered!r} (from {template!r}) contains invalid characters: {bad_chars}",
         )
+
+    def test_ensure_ichor_binary_resolves_relative_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "ichor"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            import os
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                resolved = ensure_ichor_binary(Path("ichor"))
+                self.assertTrue(resolved.is_absolute())
+                self.assertEqual(resolved, fake_bin.resolve())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_workflow_pr_uses_same_runner_base_comparison(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "compile-speed-benchmark.yml"
+        content = workflow_path.read_text(encoding="utf-8")
+        self.assertIn("fetch-depth: 0", content)
+        self.assertIn("github.event.pull_request.base.sha", content)
+        self.assertIn("--baseline artifacts/baseline-main.json", content)
+        self.assertNotIn("--baseline benchmarks/compile_speed/baseline.json", content)
+
+    def test_markdown_summary_notes_environment_mismatch(self) -> None:
+        sample_report = {
+            "timestamp_utc": "2026-12-25T00:00:00Z",
+            "git": {"commit_sha": "abc123def456", "branch": "main", "dirty": False},
+            "workload": {
+                "name": DEFAULT_WORKLOAD_NAME,
+                "num_modules": 10,
+                "num_functions": 200,
+                "ichor_loc": 2400,
+                "rust_loc": 2400,
+            },
+            "compilers": {"ichor_version": "ichor 0.1.0", "rustc_version": "rustc 1.100.1"},
+            "hardware": {"os": "Linux", "arch": "x86_64", "cpu_model": "RunnerCPU", "cpu_count": 4},
+            "run_config": {"warmup_runs": 2, "measured_runs": 5},
+            "results": {
+                "clean_debug": {
+                    "ichor": {"median_ms": 100.0, "p95_ms": 110.0},
+                    "rustc": {"median_ms": 200.0, "p95_ms": 220.0},
+                    "ichor_to_rustc_ratio": 0.5,
+                    "speedup_vs_rustc": 2.0,
+                    "rustc_reference_ms": 432.0,
+                    "ichor_phases_ms": None,
+                }
+            },
+            "regression": {
+                "compare_metric": "ratio",
+                "warn_threshold_pct": 10.0,
+                "fail_threshold_pct": 25.0,
+                "confirm_on_regression": True,
+                "environment_mismatches": ["cpu_model (DevBox vs RunnerCPU)"],
+                "findings": [
+                    {
+                        "profile": "clean_debug",
+                        "baseline_value": 0.35,
+                        "current_value": 0.5,
+                        "delta_pct": 42.86,
+                        "confirmation_delta_pct": 42.0,
+                        "status": "FAIL",
+                    }
+                ],
+            },
+        }
+        md = format_markdown_summary(sample_report)
+        self.assertIn("Baseline was recorded on a different environment", md)
+        self.assertIn("cpu_model (DevBox vs RunnerCPU)", md)
 
 
 if __name__ == "__main__":

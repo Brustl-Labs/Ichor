@@ -55,6 +55,7 @@ Or pass a custom config file with `--config path/to/custom_config.json`.
 
 The GitHub Actions workflow (`.github/workflows/compile-speed-benchmark.yml`) runs automatically on every `pull_request` and `push` to `main`:
 
+- **Same-Runner Base vs. PR Comparison**: On `pull_request` runs, the workflow builds and benchmarks the PR's base (`main`) commit on the same runner (`artifacts/baseline-main.json`) and compares the PR head against it. This eliminates cross-hardware and `rustc`-version drift across runners.
 - **Median + Re-Verification Rule**: To avoid flaky failures from transient spikes on shared CI runners, the runner compares median durations (or normalized `ichor / rustc` ratios via `--compare-metric ratio`). Whenever a profile exceeds the warning threshold (`+10%` by default), the runner **automatically re-runs that profile** for a confirmation pass:
   - If the confirmation pass returns within threshold, it is reported as `TRANSIENT_SPIKE_CLEARED`.
   - If both passes exceed the warning threshold, it emits a `WARN` (`::warning::` annotation).

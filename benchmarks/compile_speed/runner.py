@@ -372,10 +372,11 @@ def load_config(
 
 def ensure_ichor_binary(ichor_bin: Optional[Path], repo_root: Path = REPO_ROOT) -> Path:
     if ichor_bin is not None:
-        if not ichor_bin.is_file():
+        resolved = ichor_bin.resolve()
+        if not resolved.is_file():
             raise FileNotFoundError(f"Specified ichor binary not found: {ichor_bin}")
-        return ichor_bin
-    default_bin = repo_root / "target" / "release" / "ichor"
+        return resolved
+    default_bin = (repo_root / "target" / "release" / "ichor").resolve()
     if not default_bin.is_file():
         print("Building Ichor compiler (release)...", file=sys.stderr)
         run_timed_cmd(["cargo", "build", "--release", "-p", "ichor-cli"], cwd=repo_root)
@@ -732,6 +733,17 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
                 f"warn > +{reg['warn_threshold_pct']}%, fail > +{reg['fail_threshold_pct']}%, "
                 f"confirm_on_regression={reg['confirm_on_regression']})",
                 "",
+            ]
+        )
+        mismatches = reg.get("environment_mismatches") or []
+        if mismatches:
+            lines.append(
+                f"> **Note**: Baseline was recorded on a different environment ({', '.join(mismatches)}). "
+                "Cross-environment comparisons can exhibit systematic hardware/compiler drift."
+            )
+            lines.append("")
+        lines.extend(
+            [
                 "| Profile | Baseline | Current | Delta | Confirm Delta | Status |",
                 "| --- | ---: | ---: | ---: | ---: | --- |",
             ]
@@ -1015,6 +1027,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 confirm_on_regression=confirm_enabled,
                 confirm_runner=_confirm_profile,
             )
+            baseline_hw = baseline_data.get("hardware", {})
+            baseline_comp = baseline_data.get("compilers", {})
+            env_mismatches: List[str] = []
+            if (
+                baseline_hw.get("cpu_model")
+                and hw_meta.get("cpu_model")
+                and baseline_hw.get("cpu_model") != hw_meta.get("cpu_model")
+            ):
+                env_mismatches.append(
+                    f"cpu_model ({baseline_hw['cpu_model']} vs {hw_meta['cpu_model']})"
+                )
+            if (
+                baseline_comp.get("rustc_version")
+                and rustc_version
+                and baseline_comp.get("rustc_version") != rustc_version
+            ):
+                env_mismatches.append(
+                    f"rustc_version ({baseline_comp['rustc_version']} vs {rustc_version})"
+                )
+
             regression_section = {
                 "baseline_path": str(args.baseline),
                 "baseline_commit_sha": baseline_data.get("git", {}).get("commit_sha", "unknown"),
@@ -1022,6 +1054,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "warn_threshold_pct": warn_pct,
                 "fail_threshold_pct": fail_pct,
                 "confirm_on_regression": confirm_enabled,
+                "environment_mismatches": env_mismatches,
                 "has_warnings": any(f.status == "WARN" for f in findings),
                 "has_failures": any(f.status == "FAIL" for f in findings),
                 "findings": [f.to_dict() for f in findings],
