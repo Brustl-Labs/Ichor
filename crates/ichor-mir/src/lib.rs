@@ -7,9 +7,43 @@ use ichor_typeck::{StructInfo, Type, TypedProgram};
 pub type LocalId = usize;
 pub type BlockId = usize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeLayout {
+    pub size: usize,
+    pub align: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldLayout {
+    pub name: String,
+    pub ty: Type,
+    pub offset: usize,
+    pub size: usize,
+    pub align: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructLayout {
+    pub name: String,
+    pub size: usize,
+    pub align: usize,
+    pub fields: Vec<FieldLayout>,
+}
+
+/// Ownership and aliasing metadata preserved from the Ichor frontend for backend optimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AliasMeta {
+    pub noalias: bool,
+    pub readonly: bool,
+    pub nonnull: bool,
+    pub dereferenceable_bytes: Option<usize>,
+    pub is_owned_heap: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MirProgram {
     pub structs: Vec<StructInfo>,
+    pub layouts: HashMap<String, StructLayout>,
     pub functions: Vec<MirFunction>,
 }
 
@@ -27,6 +61,7 @@ pub struct LocalDecl {
     pub id: LocalId,
     pub name: String,
     pub ty: Type,
+    pub alias: AliasMeta,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +69,8 @@ pub struct BasicBlock {
     pub id: BlockId,
     pub stmts: Vec<MirStmt>,
     pub terminator: Terminator,
+    pub is_loop_header: bool,
+    pub loop_latch_target: Option<BlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +98,7 @@ pub enum Place {
         base: Box<Place>,
         index: Box<Operand>,
         through_ptr: bool,
+        array_len: Option<usize>,
     },
 }
 
@@ -115,9 +153,121 @@ pub enum Terminator {
     Unreachable,
 }
 
+fn align_up(offset: usize, align: usize) -> usize {
+    let a = align.max(1);
+    (offset + a - 1) & !(a - 1)
+}
+
+/// Computes the deterministic C-compatible size and alignment for a type.
+/// Shared by all native backends so memory layout is identical across Cranelift and LLVM.
+pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayout {
+    match ty {
+        Type::I64 | Type::U64 | Type::F64 | Type::Ref { .. } | Type::Box(_) => {
+            TypeLayout { size: 8, align: 8 }
+        }
+        Type::I32 => TypeLayout { size: 4, align: 4 },
+        Type::Bool | Type::Unit => TypeLayout { size: 1, align: 1 },
+        Type::Struct(name) => structs
+            .get(name)
+            .map(|s| TypeLayout {
+                size: s.size,
+                align: s.align,
+            })
+            .unwrap_or(TypeLayout { size: 1, align: 1 }),
+        Type::Array { elem, len } => {
+            let elem_l = layout_of(elem, structs);
+            let stride = align_up(elem_l.size, elem_l.align);
+            TypeLayout {
+                size: stride * (*len).max(1),
+                align: elem_l.align,
+            }
+        }
+    }
+}
+
+/// Computes deterministic struct layouts (handles nested structs via fixed-point iteration).
+pub fn compute_struct_layouts(structs: &[StructInfo]) -> HashMap<String, StructLayout> {
+    let mut map: HashMap<String, StructLayout> = HashMap::new();
+    // Iterate up to structs.len() + 1 times so nested structs converge regardless of order.
+    for _ in 0..=structs.len() {
+        let mut changed = false;
+        for s in structs {
+            let mut offset = 0usize;
+            let mut max_align = 1usize;
+            let mut fields = Vec::with_capacity(s.fields.len());
+            for (fname, fty) in &s.fields {
+                let fl = layout_of(fty, &map);
+                offset = align_up(offset, fl.align);
+                fields.push(FieldLayout {
+                    name: fname.clone(),
+                    ty: fty.clone(),
+                    offset,
+                    size: fl.size,
+                    align: fl.align,
+                });
+                offset += fl.size;
+                max_align = max_align.max(fl.align);
+            }
+            let total_size = if fields.is_empty() {
+                1
+            } else {
+                align_up(offset, max_align).max(1)
+            };
+            let new_layout = StructLayout {
+                name: s.name.clone(),
+                size: total_size,
+                align: max_align,
+                fields,
+            };
+            if map.get(&s.name) != Some(&new_layout) {
+                map.insert(s.name.clone(), new_layout);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    map
+}
+
+fn alias_meta_for_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> AliasMeta {
+    match ty {
+        Type::Ref {
+            mutable: true,
+            inner,
+        } => AliasMeta {
+            noalias: true,
+            readonly: false,
+            nonnull: true,
+            dereferenceable_bytes: Some(layout_of(inner, layouts).size),
+            is_owned_heap: false,
+        },
+        Type::Ref {
+            mutable: false,
+            inner,
+        } => AliasMeta {
+            noalias: false,
+            readonly: true,
+            nonnull: true,
+            dereferenceable_bytes: Some(layout_of(inner, layouts).size),
+            is_owned_heap: false,
+        },
+        Type::Box(inner) => AliasMeta {
+            noalias: true,
+            readonly: false,
+            nonnull: true,
+            dereferenceable_bytes: Some(layout_of(inner, layouts).size),
+            is_owned_heap: true,
+        },
+        _ => AliasMeta::default(),
+    }
+}
+
 pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     let mut structs: Vec<StructInfo> = typed.structs.values().cloned().collect();
     structs.sort_by(|a, b| a.name.cmp(&b.name));
+    let layouts = compute_struct_layouts(&structs);
 
     let fns: Vec<&FnDef> = program
         .items
@@ -137,10 +287,11 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in fns.chunks(chunk_size) {
+                let layouts_ref = &layouts;
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|f| lower_fn(f, typed))
+                        .map(|f| lower_fn(f, typed, layouts_ref))
                         .collect::<Vec<_>>()
                 }));
             }
@@ -150,10 +301,14 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
                 .collect()
         })
     } else {
-        fns.iter().map(|f| lower_fn(f, typed)).collect()
+        fns.iter().map(|f| lower_fn(f, typed, &layouts)).collect()
     };
 
-    MirProgram { structs, functions }
+    MirProgram {
+        structs,
+        layouts,
+        functions,
+    }
 }
 
 /// Performs constant folding and dead-branch simplification on MIR.
@@ -236,6 +391,7 @@ struct LoopTargets {
 
 struct MirBuilder<'a> {
     typed: &'a TypedProgram,
+    layouts: &'a HashMap<String, StructLayout>,
     locals: Vec<LocalDecl>,
     blocks: Vec<BasicBlock>,
     current_bb: BlockId,
@@ -248,10 +404,15 @@ struct MirBuilder<'a> {
     loop_stack: Vec<LoopTargets>,
 }
 
-fn lower_fn(f: &FnDef, typed: &TypedProgram) -> MirFunction {
+fn lower_fn(
+    f: &FnDef,
+    typed: &TypedProgram,
+    layouts: &HashMap<String, StructLayout>,
+) -> MirFunction {
     let sig = &typed.functions[&f.name];
     let mut b = MirBuilder {
         typed,
+        layouts,
         locals: Vec::new(),
         blocks: Vec::new(),
         current_bb: 0,
@@ -297,16 +458,24 @@ fn lower_fn(f: &FnDef, typed: &TypedProgram) -> MirFunction {
 impl<'a> MirBuilder<'a> {
     fn alloc_local(&mut self, name: String, ty: Type) -> LocalId {
         let id = self.locals.len();
-        self.locals.push(LocalDecl { id, name, ty });
+        let alias = alias_meta_for_type(&ty, self.layouts);
+        self.locals.push(LocalDecl {
+            id,
+            name,
+            ty,
+            alias,
+        });
         id
     }
 
     fn alloc_temp(&mut self, ty: Type) -> LocalId {
         let id = self.locals.len();
+        let alias = alias_meta_for_type(&ty, self.layouts);
         self.locals.push(LocalDecl {
             id,
             name: format!("_t{}", id),
             ty,
+            alias,
         });
         id
     }
@@ -317,6 +486,8 @@ impl<'a> MirBuilder<'a> {
             id,
             stmts: Vec::new(),
             terminator: Terminator::Unreachable,
+            is_loop_header: false,
+            loop_latch_target: None,
         });
         id
     }
@@ -481,6 +652,7 @@ impl<'a> MirBuilder<'a> {
                 let cond_bb = self.new_block();
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
+                self.blocks[cond_bb].is_loop_header = true;
 
                 self.terminate(Terminator::Goto(cond_bb));
 
@@ -501,6 +673,7 @@ impl<'a> MirBuilder<'a> {
                 self.current_bb = body_bb;
                 self.lower_block(body);
                 if !self.is_current_terminated() {
+                    self.blocks[self.current_bb].loop_latch_target = Some(cond_bb);
                     self.terminate(Terminator::Goto(cond_bb));
                 }
 
@@ -584,13 +757,22 @@ impl<'a> MirBuilder<'a> {
                     .get(&base.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
-                let through_ptr = matches!(base_ty, Type::Ref { .. });
+                let through_ptr = matches!(base_ty, Type::Ref { .. } | Type::Box(_));
+                let array_len = match &base_ty {
+                    Type::Array { len, .. } => Some(*len),
+                    Type::Ref { inner, .. } | Type::Box(inner) => match inner.as_ref() {
+                        Type::Array { len, .. } => Some(*len),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let base_place = self.lower_place(base);
                 let idx_op = self.lower_expr(index);
                 Place::Index {
                     base: Box::new(base_place),
                     index: Box::new(idx_op),
                     through_ptr,
+                    array_len,
                 }
             }
             _ => {

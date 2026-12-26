@@ -505,6 +505,7 @@ fn emit_place_addr_rax(
             base,
             index,
             through_ptr,
+            ..
         } => {
             emit_place_addr_rax(asm, base, local_offsets, structs);
             if *through_ptr {

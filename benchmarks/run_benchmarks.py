@@ -144,6 +144,8 @@ def main():
 
         compilers = [
             ("ichor (native x86_64)", [ichor_bin, "build", ich_p, "--backend=native", "--opt=0", "-o", tmpdir / "tp_ich_nat"], tmpdir / "tp_ich_nat", locs["ichor"]),
+            ("ichor (cranelift dev)", [ichor_bin, "build", ich_p, "--backend=cranelift", "--opt=0", "-o", tmpdir / "tp_ich_clif"], tmpdir / "tp_ich_clif", locs["ichor"]),
+            ("ichor (llvm --release)", [ichor_bin, "build", ich_p, "--release", "-o", tmpdir / "tp_ich_llvm"], tmpdir / "tp_ich_llvm", locs["ichor"]),
             ("ichor (c -O3)", [ichor_bin, "build", ich_p, "--backend=c", "--opt=3", "-o", tmpdir / "tp_ich_c"], tmpdir / "tp_ich_c", locs["ichor"]),
         ]
         if has_rustc:
@@ -167,7 +169,7 @@ def main():
         # ------------------------------------------------------------------
         # 2. Workload Compile-Latency & Runtime Benchmarks
         # ------------------------------------------------------------------
-        workloads = ["fib_rec", "sieve", "sum_loop"]
+        workloads = ["fib_rec", "sieve", "sum_loop", "vec_fma"]
         print(f"\n=== Workload Benchmarks (median of {repeats} runs) ===")
         print(f"| {'Workload':<10} | {'Compiler':<22} | {'Compile (ms)':>12} | {'Runtime (ms)':>12} | {'Output':>12} |")
         print(f"|{'-'*12}|{'-'*24}|{'-'*14}|{'-'*14}|{'-'*14}|")
@@ -178,9 +180,15 @@ def main():
             c_src = WORKLOADS_DIR / f"{wl}.c"
 
             configs = [
-                ("ichor (native x86_64)", [ichor_bin, "build", ich_src, "--backend=native", "--opt=0", "-o", tmpdir / f"{wl}_ich_nat"], tmpdir / f"{wl}_ich_nat"),
+                ("ichor (cranelift dev)", [ichor_bin, "build", ich_src, "--backend=cranelift", "--opt=0", "-o", tmpdir / f"{wl}_ich_clif"], tmpdir / f"{wl}_ich_clif"),
+                ("ichor (llvm --release)", [ichor_bin, "build", ich_src, "--release", "-o", tmpdir / f"{wl}_ich_llvm"], tmpdir / f"{wl}_ich_llvm"),
                 ("ichor (c -O3)", [ichor_bin, "build", ich_src, "--backend=c", "--opt=3", "-o", tmpdir / f"{wl}_ich_c"], tmpdir / f"{wl}_ich_c"),
             ]
+            if wl != "vec_fma":
+                configs.insert(
+                    0,
+                    ("ichor (native x86_64)", [ichor_bin, "build", ich_src, "--backend=native", "--opt=0", "-o", tmpdir / f"{wl}_ich_nat"], tmpdir / f"{wl}_ich_nat"),
+                )
             if has_rustc:
                 configs.append(("rustc -O", ["rustc", "-O", rs_src, "-o", tmpdir / f"{wl}_rs"], tmpdir / f"{wl}_rs"))
             if c_compiler:

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub use ichor_codegen::{Backend, CodegenOptions};
+pub use ichor_codegen::{Backend, CodegenOptions, LtoMode, PgoMode};
 use ichor_span::Diagnostic;
 
 /// Canonical file extension for Ichor source files (`.ichor`).
@@ -70,6 +70,8 @@ pub enum EmitKind {
     Ast,
     Mir,
     C,
+    LlvmIr,
+    Clif,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +81,8 @@ pub struct CompileOptions {
     pub emit: EmitKind,
     pub output_path: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
+    pub lto: LtoMode,
+    pub pgo: PgoMode,
 }
 
 impl Default for CompileOptions {
@@ -89,6 +93,8 @@ impl Default for CompileOptions {
             emit: EmitKind::Binary,
             output_path: None,
             cache_dir: None,
+            lto: LtoMode::None,
+            pgo: PgoMode::None,
         }
     }
 }
@@ -249,6 +255,32 @@ pub fn compile_source(
         });
     }
 
+    if options.emit == EmitKind::LlvmIr {
+        let t = Instant::now();
+        let ll_ir = ichor_codegen::emit_llvm_ir(&mir);
+        timings.codegen_us = t.elapsed().as_micros();
+        timings.total_us = total_start.elapsed().as_micros();
+        return Ok(CompileResult {
+            emitted_text: Some(ll_ir),
+            output_binary: None,
+            backend_used: Some(Backend::Llvm),
+            timings,
+        });
+    }
+
+    if options.emit == EmitKind::Clif {
+        let t = Instant::now();
+        let clif_ir = ichor_codegen::emit_clif_ir(&mir, options.opt_level).map_err(|d| vec![d])?;
+        timings.codegen_us = t.elapsed().as_micros();
+        timings.total_us = total_start.elapsed().as_micros();
+        return Ok(CompileResult {
+            emitted_text: Some(clif_ir),
+            output_binary: None,
+            backend_used: Some(Backend::Cranelift),
+            timings,
+        });
+    }
+
     let out_path = options
         .output_path
         .clone()
@@ -261,6 +293,8 @@ pub fn compile_source(
         CodegenOptions {
             backend: options.backend,
             opt_level: options.opt_level,
+            lto: options.lto,
+            pgo: options.pgo.clone(),
         },
     )
     .map_err(|d| vec![d])?;
@@ -310,6 +344,8 @@ fn content_hash(source: &str, backend: Backend, opt_level: u8) -> u64 {
         Backend::Native => 1u64,
         Backend::C => 2u64,
         Backend::Auto => 3u64,
+        Backend::Cranelift => 4u64,
+        Backend::Llvm => 5u64,
     };
     h ^= b_tag;
     h = h.wrapping_mul(0x100000001b3);
