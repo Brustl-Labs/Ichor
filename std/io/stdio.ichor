@@ -1,0 +1,53 @@
+// std/io/stdio.ichor
+// Pragmatic stdout / stderr I/O built on `std::sys::ffi`.
+
+import std::sys::ffi;
+
+fn fd_stdin() -> i64 { return 0; }
+fn fd_stdout() -> i64 { return 1; }
+fn fd_stderr() -> i64 { return 2; }
+
+fn write_all_fd(fd: i64, ptr: u64, len: i64) -> i64 {
+    let mut written = 0;
+    while written < len {
+        // SAFETY: `ptr + written` has at least `len - written` readable bytes.
+        let n = unsafe { ichor_rt_write(fd, ptr + (written as u64), len - written) };
+        if n <= 0 {
+            return n;
+        }
+        written += n;
+    }
+    return written;
+}
+
+fn stdout_write(ptr: u64, len: i64) -> i64 {
+    return write_all_fd(fd_stdout(), ptr, len);
+}
+
+fn stderr_write(ptr: u64, len: i64) -> i64 {
+    return write_all_fd(fd_stderr(), ptr, len);
+}
+
+fn stdout_write_cstr(s: *const u8) -> i64 {
+    let p = cstr_ptr_u64(s);
+    let n = cstr_len(s);
+    return stdout_write(p, n);
+}
+
+fn stderr_write_cstr(s: *const u8) -> i64 {
+    let p = cstr_ptr_u64(s);
+    let n = cstr_len(s);
+    return stderr_write(p, n);
+}
+
+fn stdout_writeln_cstr(s: *const u8) -> i64 {
+    let r = stdout_write_cstr(s);
+    stdout_write_cstr("\n");
+    return r;
+}
+
+fn stderr_writeln_cstr(s: *const u8) -> i64 {
+    let r = stderr_write_cstr(s);
+    stderr_write_cstr("\n");
+    return r;
+}

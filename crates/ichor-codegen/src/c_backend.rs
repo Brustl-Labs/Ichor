@@ -27,6 +27,11 @@ fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
 
 fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
+        for l in &func.locals {
+            if matches!(&l.ty, Type::Struct(n) if Type::is_lock_guard_struct(n)) {
+                return true;
+            }
+        }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let MirStmt::Call { callee, .. } = stmt {
@@ -38,6 +43,10 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
         }
     }
     false
+}
+
+fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
+    mir.extern_fns.iter().any(|e| e.name.starts_with("ichor_rt_"))
 }
 
 fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
@@ -65,8 +74,9 @@ pub fn generate_c(mir: &MirProgram) -> String {
 pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
+    let needs_rt = program_uses_rt_bridge(mir);
     let needs_eco = program_uses_eco_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco { 32768 } else { 8192 });
+    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco || needs_rt { 32768 } else { 8192 });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
@@ -231,6 +241,10 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
         out.push('\n');
     }
+    if needs_rt {
+        out.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+        out.push('\n');
+    }
 
     // Emit static globals
     for st in &mir.statics {
@@ -258,6 +272,9 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     let extern_names: std::collections::HashSet<String> =
         mir.extern_fns.iter().map(|e| e.name.clone()).collect();
     for ef in &mir.extern_fns {
+        if needs_rt && ef.name.starts_with("ichor_rt_") {
+            continue;
+        }
         let ret = if ef.return_type == Type::Unit {
             "void".to_string()
         } else {
@@ -335,10 +352,15 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        if needs_sys {
+        if needs_rt || needs_sys {
             out.push_str("int main(int argc, char** argv) {\n");
-            out.push_str("    ichor_saved_argc = argc;\n");
-            out.push_str("    ichor_saved_argv = argv;\n");
+            if needs_rt {
+                out.push_str("    ichor_rt_init_args(argc, argv);\n");
+            }
+            if needs_sys {
+                out.push_str("    ichor_saved_argc = argc;\n");
+                out.push_str("    ichor_saved_argv = argv;\n");
+            }
         } else {
             out.push_str("int main(void) {\n");
         }
@@ -595,11 +617,22 @@ fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<Str
             let _ = writeln!(out, "    free({});", expr);
         }
         Type::Struct(name) => {
-            if let Some(info) = structs.get(name) {
+            if name == "MutexGuard" {
+                let _ = writeln!(out, "    ichor_sync_mutex_unlock(({}).handle);", expr);
+            } else if name == "RwLockReadGuard" || name == "RwLockWriteGuard" {
+                let _ = writeln!(out, "    ichor_sync_rwlock_unlock(({}).handle);", expr);
+            } else if let Some(info) = structs.get(name) {
                 for (fname, fty) in &info.fields {
                     if fty.needs_drop(structs) {
                         emit_drop_code(out, &format!("({}).{}", expr, fname), fty, structs);
                     }
+                }
+            }
+        }
+        Type::Array { elem, len } => {
+            if elem.needs_drop(structs) {
+                for i in 0..*len {
+                    emit_drop_code(out, &format!("({}).data[{}]", expr, i), elem, structs);
                 }
             }
         }
@@ -651,6 +684,10 @@ fn operand_type(
         Operand::ConstInt(_, ty) => Some(ty.clone()),
         Operand::ConstFloat(_, ty) => Some(ty.clone()),
         Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::ConstStr(_) => Some(Type::RawPtr {
+            mutable: false,
+            inner: Box::new(Type::U8),
+        }),
         Operand::Unit => Some(Type::Unit),
         Operand::Copy(p) => place_type(p, func, structs),
         Operand::Move(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
@@ -667,9 +704,13 @@ fn emit_stmt(
     overflow_checks: bool,
 ) {
     match stmt {
-        MirStmt::Drop(lid) => {
-            let ty = &func.locals[*lid].ty;
-            emit_drop_code(out, &format!("_l{}", lid), ty, structs);
+        MirStmt::Drop { place, ty, shallow } => {
+            let expr = emit_place(place);
+            if *shallow {
+                let _ = writeln!(out, "    free({});", expr);
+            } else {
+                emit_drop_code(out, &expr, ty, structs);
+            }
         }
         MirStmt::BoundsCheck { index, len } => {
             let idx_expr = emit_operand(index);
@@ -996,6 +1037,26 @@ fn emit_operand(op: &Operand) -> String {
         Operand::ConstFloat(f, Type::F32) => format!("((float){:.9e})", *f as f32),
         Operand::ConstFloat(f, _) => format!("{:.17e}", f),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
+        Operand::ConstStr(s) => {
+            let mut esc = String::with_capacity(s.len() + 24);
+            esc.push_str("((const uint8_t*)\"");
+            for b in s.bytes() {
+                match b {
+                    b'\\' => esc.push_str("\\\\"),
+                    b'"' => esc.push_str("\\\""),
+                    b'\n' => esc.push_str("\\n"),
+                    b'\r' => esc.push_str("\\r"),
+                    b'\t' => esc.push_str("\\t"),
+                    0 => esc.push_str("\\0"),
+                    0x20..=0x7E => esc.push(b as char),
+                    other => {
+                        let _ = write!(esc, "\\x{:02x}", other);
+                    }
+                }
+            }
+            esc.push_str("\")");
+            esc
+        }
         Operand::Unit => "0".to_string(),
         Operand::Copy(p) => emit_place(p),
         Operand::Move(lid) => format!("_l{}", lid),

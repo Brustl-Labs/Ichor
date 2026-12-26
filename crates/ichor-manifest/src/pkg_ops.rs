@@ -356,7 +356,7 @@ pub fn pkg_add(manifest_path: &Path, opts: &AddOptions) -> Result<String, Diagno
         lock_path.display()
     );
 
-    if let Some(pkg) = graph.packages.get(&dep_name) {
+    if let Some(pkg) = graph.get_package(&dep_name) {
         if !pkg.requested.caps.is_empty()
             || !pkg.requested.test_caps.is_empty()
             || pkg.requested.allow_unsafe
@@ -505,7 +505,7 @@ pub fn pkg_update(
     };
 
     if let Some(name) = target_pkg {
-        if !graph.packages.contains_key(name) {
+        if graph.get_package(name).is_none() {
             return Err(manifest_err(
                 &file_str,
                 format!("package `{}` is not in the dependency graph", name),
@@ -660,8 +660,8 @@ pub fn pkg_why(manifest_path: &Path, target_pkg: &str) -> Result<String, Diagnos
         },
     )?;
 
-    let Some(pkg) = graph.packages.get(target_pkg) else {
-        let known: Vec<&str> = graph.packages.keys().map(String::as_str).collect();
+    let Some(pkg) = graph.get_package(target_pkg) else {
+        let known: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
         return Err(manifest_err(
             &file_str,
             format!(
@@ -681,29 +681,37 @@ pub fn pkg_why(manifest_path: &Path, target_pkg: &str) -> Result<String, Diagnos
     let roots: Vec<String> = if graph.is_workspace {
         graph.workspace_members.clone()
     } else {
-        vec![graph.root_name.clone()]
+        graph
+            .root_package()
+            .map(|p| vec![p.id.clone()])
+            .unwrap_or_default()
     };
 
     fn dfs_paths(
-        current: &str,
-        target: &str,
+        current_id: &str,
+        target_id: &str,
         graph: &PackageGraph,
         stack: &mut Vec<String>,
         visited: &mut BTreeSet<String>,
         out: &mut Vec<Vec<String>>,
     ) {
-        stack.push(current.to_string());
-        if current == target {
+        let display_name = graph
+            .packages
+            .get(current_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| current_id.to_string());
+        stack.push(display_name);
+        if current_id == target_id {
             out.push(stack.clone());
             stack.pop();
             return;
         }
-        if let Some(node) = graph.packages.get(current) {
-            for dep_name in node.direct_deps.values() {
-                if !visited.contains(dep_name) {
-                    visited.insert(dep_name.clone());
-                    dfs_paths(dep_name, target, graph, stack, visited, out);
-                    visited.remove(dep_name);
+        if let Some(node) = graph.packages.get(current_id) {
+            for dep_id in node.direct_deps.values() {
+                if !visited.contains(dep_id) {
+                    visited.insert(dep_id.clone());
+                    dfs_paths(dep_id, target_id, graph, stack, visited, out);
+                    visited.remove(dep_id);
                 }
             }
         }
@@ -714,7 +722,7 @@ pub fn pkg_why(manifest_path: &Path, target_pkg: &str) -> Result<String, Diagnos
         let mut stack = Vec::new();
         let mut visited = BTreeSet::new();
         visited.insert(r.clone());
-        dfs_paths(r, target_pkg, &graph, &mut stack, &mut visited, &mut paths);
+        dfs_paths(r, &pkg.id, &graph, &mut stack, &mut visited, &mut paths);
     }
 
     let mut out = format!(
@@ -767,8 +775,12 @@ pub fn pkg_info(manifest_path: &Path, target_pkg: Option<&str>) -> Result<String
     )?;
 
     let name = target_pkg.unwrap_or(&graph.root_name);
-    let Some(pkg) = graph.packages.get(name) else {
-        let known: Vec<&str> = graph.packages.keys().map(String::as_str).collect();
+    let pkg_opt = match target_pkg {
+        Some(n) => graph.get_package(n),
+        None => graph.root_package(),
+    };
+    let Some(pkg) = pkg_opt else {
+        let known: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
         return Err(manifest_err(
             &file_str,
             format!("package `{}` not found in resolved graph", name),
@@ -783,11 +795,16 @@ pub fn pkg_info(manifest_path: &Path, target_pkg: Option<&str>) -> Result<String
     let deps: Vec<String> = pkg
         .direct_deps
         .iter()
-        .map(|(alias, resolved)| {
-            if alias == resolved {
-                resolved.clone()
+        .map(|(alias, resolved_id)| {
+            let resolved_name = graph
+                .packages
+                .get(resolved_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or(resolved_id.as_str());
+            if alias == resolved_name {
+                resolved_name.to_string()
             } else {
-                format!("{} ({})", alias, resolved)
+                format!("{} ({})", alias, resolved_name)
             }
         })
         .collect();

@@ -145,7 +145,16 @@ fn check_trait_inner(
                     None => Ok(()),
                 }
             } else {
-                Ok(())
+                Err(TraitViolation {
+                    missing_trait: trait_kind,
+                    offending_type: name.clone(),
+                    field_path: Vec::new(),
+                    field_span: None,
+                    reason: format!(
+                        "struct `{}` has no known definition and cannot be proven `{}`",
+                        name, trait_kind
+                    ),
+                })
             };
 
             visiting.remove(&(name.clone(), trait_kind));

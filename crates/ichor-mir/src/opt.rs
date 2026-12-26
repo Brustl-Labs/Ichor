@@ -116,6 +116,10 @@ fn operand_type(op: &Operand, locals: &[LocalDecl]) -> Option<Type> {
         Operand::ConstInt(_, ty) => Some(ty.clone()),
         Operand::ConstFloat(_, ty) => Some(ty.clone()),
         Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::ConstStr(_) => Some(Type::RawPtr {
+            mutable: false,
+            inner: Box::new(Type::U8),
+        }),
         Operand::Unit => Some(Type::Unit),
         Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
             locals.get(*lid).map(|d| d.ty.clone())
@@ -439,6 +443,14 @@ fn invalidate_local(env: &mut HashMap<LocalId, Operand>, target: LocalId) {
     env.retain(|_, val| !matches!(val, Operand::Copy(Place::Local(l)) | Operand::Move(l) if *l == target));
 }
 
+fn place_root_local_opt(place: &Place) -> Option<LocalId> {
+    match place {
+        Place::Local(l) | Place::Deref(l) => Some(*l),
+        Place::Static(_) => None,
+        Place::Field { base, .. } | Place::Index { base, .. } => place_root_local_opt(base),
+    }
+}
+
 fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
     let mut changed = false;
     let locals = &func.locals;
@@ -448,8 +460,13 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
 
         for stmt in &mut bb.stmts {
             match stmt {
-                MirStmt::Drop(lid) => {
-                    invalidate_local(&mut env, *lid);
+                MirStmt::Drop { place, .. } => {
+                    if subst_place_indices(place, &env, locals) {
+                        changed = true;
+                    }
+                    if let Some(lid) = place_root_local_opt(place) {
+                        invalidate_local(&mut env, lid);
+                    }
                 }
                 MirStmt::Call { dest, args, .. } => {
                     for arg in args.iter_mut() {
@@ -647,10 +664,8 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
     for bb in &func.blocks {
         for stmt in &bb.stmts {
             match stmt {
-                MirStmt::Drop(lid) => {
-                    if *lid < reads.len() {
-                        reads[*lid] += 1;
-                    }
+                MirStmt::Drop { place, .. } => {
+                    visit_place_reads(place, &mut reads, false);
                 }
                 MirStmt::Call { args, .. } => {
                     for a in args {
@@ -1341,7 +1356,7 @@ fn is_inlineable_callee(func: &MirFunction) -> bool {
         }
         for stmt in &bb.stmts {
             match stmt {
-                MirStmt::Drop(_) | MirStmt::SimdStore { .. } => return false,
+                MirStmt::Drop { .. } | MirStmt::SimdStore { .. } => return false,
                 MirStmt::Call { callee, .. } => {
                     // Reject self-recursion and builtin/non-leaf calls so inlining stays strictly bounded
                     if callee == &func.name {
@@ -1395,6 +1410,7 @@ fn remap_operand(op: &Operand, base: usize) -> Operand {
         Operand::ConstInt(v, ty) => Operand::ConstInt(*v, ty.clone()),
         Operand::ConstFloat(f, ty) => Operand::ConstFloat(*f, ty.clone()),
         Operand::ConstBool(b) => Operand::ConstBool(*b),
+        Operand::ConstStr(s) => Operand::ConstStr(s.clone()),
         Operand::Unit => Operand::Unit,
         Operand::Copy(p) => Operand::Copy(remap_place(p, base)),
         Operand::Move(l) => Operand::Move(l + base),

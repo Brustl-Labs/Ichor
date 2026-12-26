@@ -1,0 +1,18 @@
+// category: use-after-free
+// description: Passing a struct containing a stack reference into spawn_detached
+// expect-error: E0604
+// expect-substring: spawn_detached
+
+struct RefWrapper {
+    r: &i64,
+}
+
+fn worker(w: RefWrapper) -> i64 {
+    return *w.r;
+}
+
+fn main() {
+    let x: i64 = 123;
+    let w = RefWrapper { r: &x };
+    spawn_detached(worker, w);
+}

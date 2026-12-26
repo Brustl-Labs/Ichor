@@ -190,7 +190,29 @@ See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for tem
 | `sum_loop` (50M LCG) | `rustc -O` | 148.64 | **81.90** |
 | `sum_loop` (50M LCG) | `clang -O3` | 136.46 | 102.94 |
 
+## Self-Hosting Compiler & Native Platform Interop
+
+Ichor features a **Blood-inspired staged self-hosting compiler (`compiler/*.ichor`)** built on top of a **pragmatic C ABI / native platform interop layer** (`runtime/ichor_rt.c` + `std/sys/ffi.ichor`, `std/mem.ichor`, `std/io/stdio.ichor`, `std/fs/file.ichor`, `std/env.ichor`, `std/process.ichor`):
+
+- **Stage 0 (`crates/*`)**: Rust seed compiler (`ichor`).
+- **Stage 1 (`target/bootstrap/stage1/ichorc`)**: Self-hosted `.ichor` compiler compiled by Stage 0.
+- **Stage 2 (`target/bootstrap/stage2/ichorc`)**: Self-hosted `.ichor` compiler self-compiled by Stage 1, with **bit-for-bit deterministic fixed-point verification** (`stage1 --emit=c` == `stage2 --emit=c`).
+
+```bash
+# Run the full Stage 0 -> Stage 1 -> Stage 2 fixed-point bootstrap & example verification
+make bootstrap
+# Or directly:
+./scripts/bootstrap.sh
+
+# Run the native C ABI & platform interop example
+./target/release/ichor run compiler/examples/ffi_platform.ichor
+```
+
+See [docs/self-hosting.md](docs/self-hosting.md) for the full ecosystem layout, bootstrap stages, and native/platform API interop boundary.
+
 ## Architecture & Normative Specifications
+
+- See [docs/self-hosting.md](docs/self-hosting.md) for the self-hosting compiler architecture (`compiler/`), Stage 0 -> Stage 1 -> Stage 2 bootstrap pipeline, and pragmatic C ABI / platform interop layer (`runtime/`, `std/`).
 
 - See [docs/language-spec.md](docs/language-spec.md) for the normative `.ichor` language specification (lexical structure, semicolon-free continuation, lifetime-free ownership modes, typed `fails` errors, algebraic `needs`/`provide` effects, unambiguous header closures, private-by-default visibility, and borrow-by-default collections).
 - See [docs/grammar/ichor.ebnf](docs/grammar/ichor.ebnf) for the machine-readable LALR(1) formal grammar (verified zero shift-reduce / zero reduce-reduce conflicts via `python3 tools/spec_check.py` against `tests/conformance/spec/`).

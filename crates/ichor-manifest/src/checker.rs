@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ichor_ast::{Block, Expr, ExprKind, Item, Stmt, StmtKind, TypeExpr, TypeExprKind};
 use ichor_span::{Diagnostic, Span};
@@ -16,12 +16,23 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
         || matches!(
             name,
             "sys_open"
+                | "sys_open_bytes"
+                | "sys_open_temp"
                 | "sys_read"
                 | "sys_write"
+                | "sys_pread"
+                | "sys_pwrite"
+                | "sys_readv"
+                | "sys_writev"
                 | "sys_close"
                 | "sys_stat"
+                | "sys_file_size"
+                | "sys_ftruncate"
                 | "sys_unlink"
+                | "sys_unlink_bytes"
                 | "sys_mkdir"
+                | "sys_mmap_ro"
+                | "sys_munmap"
         )
     {
         return Some(HostCapability::Fs);
@@ -30,6 +41,7 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
         || matches!(
             name,
             "sys_socket"
+                | "sys_socketpair_create"
                 | "sys_connect"
                 | "sys_bind"
                 | "sys_listen"
@@ -66,7 +78,9 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
     if name.starts_with("sys_tty_") || matches!(name, "sys_isatty" | "sys_term_size") {
         return Some(HostCapability::Tty);
     }
-    if name.starts_with("sys_clock_") || matches!(name, "sys_time" | "sys_sleep") {
+    if name.starts_with("sys_clock_")
+        || matches!(name, "sys_time" | "sys_sleep" | "sys_monotonic_ns")
+    {
         return Some(HostCapability::Clock);
     }
     if name.starts_with("sys_random_") || matches!(name, "sys_rand" | "sys_getrandom") {
@@ -86,10 +100,167 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
         || name.starts_with("sys_epoll_")
         || name.starts_with("sys_kqueue_")
         || name.starts_with("sys_io_")
+        || matches!(name, "sys_pipe_create" | "sys_splice")
     {
         return Some(HostCapability::Io);
     }
     Some(HostCapability::Sys)
+}
+
+/// Computes the transitive `HostCapability` requirements for every loaded `std` function
+/// by building a static call graph over all `Item::Function` items marked `is_std == true`.
+///
+/// Any `std` function that directly or transitively calls a `sys_*` host intrinsic will appear
+/// in the returned map with the full set of required `HostCapability` values so non-`std` callers
+/// are checked at the call site.
+pub fn build_std_capability_summary<'a>(
+    items: impl IntoIterator<Item = (&'a Item, bool)>,
+) -> BTreeMap<String, BTreeSet<HostCapability>> {
+    let mut std_fns: Vec<(&str, &Block)> = Vec::new();
+    let mut std_fn_names: HashSet<String> = HashSet::new();
+
+    for (item, is_std) in items {
+        if is_std {
+            if let Item::Function(f) = item {
+                std_fn_names.insert(f.name.clone());
+                std_fns.push((f.name.as_str(), &f.body));
+            }
+        }
+    }
+
+    let mut summary: BTreeMap<String, BTreeSet<HostCapability>> = BTreeMap::new();
+    let mut call_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (fn_name, body) in std_fns {
+        let mut raw_callees = Vec::new();
+        collect_callees_in_block(body, &mut raw_callees);
+
+        let caps_entry = summary.entry(fn_name.to_string()).or_default();
+        let edges_entry = call_edges.entry(fn_name.to_string()).or_default();
+
+        for callee in raw_callees {
+            if let Some(cap) = intrinsic_required_capability(callee) {
+                caps_entry.insert(cap);
+            }
+            if std_fn_names.contains(callee) && callee != fn_name {
+                edges_entry.insert(callee.to_string());
+            }
+        }
+    }
+
+    // Fixed-point transitive closure over the std call graph.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (fn_name, callees) in &call_edges {
+            let mut to_add: Vec<HostCapability> = Vec::new();
+            for callee in callees {
+                if let Some(callee_caps) = summary.get(callee) {
+                    let current = summary.get(fn_name);
+                    for &cap in callee_caps {
+                        if !current.is_some_and(|s| s.contains(&cap)) {
+                            to_add.push(cap);
+                        }
+                    }
+                }
+            }
+            if !to_add.is_empty() {
+                summary.entry(fn_name.clone()).or_default().extend(to_add);
+                changed = true;
+            }
+        }
+    }
+
+    summary.retain(|_, caps| !caps.is_empty());
+    summary
+}
+
+fn collect_callees_in_block<'a>(block: &'a Block, out: &mut Vec<&'a str>) {
+    for stmt in &block.stmts {
+        collect_callees_in_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_callees_in_expr(tail, out);
+    }
+}
+
+fn collect_callees_in_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
+    match &stmt.kind {
+        StmtKind::Let { init, .. } => collect_callees_in_expr(init, out),
+        StmtKind::Assign { target, value } => {
+            collect_callees_in_expr(target, out);
+            collect_callees_in_expr(value, out);
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) => collect_callees_in_expr(e, out),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_callees_in_expr(cond, out);
+            collect_callees_in_block(then_block, out);
+            if let Some(eb) = else_block {
+                collect_callees_in_block(eb, out);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_callees_in_expr(cond, out);
+            collect_callees_in_block(body, out);
+        }
+        StmtKind::Scope { body } => {
+            collect_callees_in_block(body, out);
+        }
+    }
+}
+
+fn collect_callees_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
+    match &expr.kind {
+        ExprKind::UnsafeBlock(block) => collect_callees_in_block(block, out),
+        ExprKind::Call { callee, args } => {
+            out.push(callee.as_str());
+            for a in args {
+                collect_callees_in_expr(a, out);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_callees_in_expr(lhs, out);
+            collect_callees_in_expr(rhs, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Borrow { expr: inner, .. }
+        | ExprKind::Deref(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Await(inner) => collect_callees_in_expr(inner, out),
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_callees_in_expr(v, out);
+            }
+        }
+        ExprKind::FieldAccess { base, .. } => collect_callees_in_expr(base, out),
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                collect_callees_in_expr(e, out);
+            }
+        }
+        ExprKind::ArrayRepeat { value, .. } => collect_callees_in_expr(value, out),
+        ExprKind::Index { base, index } => {
+            collect_callees_in_expr(base, out);
+            collect_callees_in_expr(index, out);
+        }
+        ExprKind::SimdAssociatedCall { args, .. } => {
+            for a in args {
+                collect_callees_in_expr(a, out);
+            }
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::Error => {}
+    }
 }
 
 /// Validates that every package's manifest-declared requested capabilities (`[package]` / `[capabilities]`
@@ -227,10 +398,33 @@ pub fn check_item_capabilities(
     extern_fn_names: &HashSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let empty_std_caps = BTreeMap::new();
+    check_item_capabilities_with_summary(
+        item,
+        pkg,
+        file_path,
+        extern_fn_names,
+        &empty_std_caps,
+        diags,
+    );
+}
+
+/// Checks a single AST item belonging to `pkg` in `file_path` against `pkg.granted` capabilities,
+/// also enforcing transitive `HostCapability` requirements from `std_fn_caps` at call sites to
+/// privileged `std` wrapper functions.
+pub fn check_item_capabilities_with_summary(
+    item: &Item,
+    pkg: &ResolvedPackage,
+    file_path: &str,
+    extern_fn_names: &HashSet<String>,
+    std_fn_caps: &BTreeMap<String, BTreeSet<HostCapability>>,
+    diags: &mut Vec<Diagnostic>,
+) {
     let mut checker = ItemCapChecker {
         pkg,
         file_path,
         extern_fn_names,
+        std_fn_caps,
         diags,
     };
     checker.check_item(item);
@@ -240,6 +434,7 @@ struct ItemCapChecker<'a> {
     pkg: &'a ResolvedPackage,
     file_path: &'a str,
     extern_fn_names: &'a HashSet<String>,
+    std_fn_caps: &'a BTreeMap<String, BTreeSet<HostCapability>>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
@@ -298,7 +493,13 @@ impl<'a> ItemCapChecker<'a> {
         );
     }
 
-    fn emit_host_cap_denied(&mut self, cap: HostCapability, intrinsic: &str, span: Span) {
+    fn emit_host_cap_denied(
+        &mut self,
+        cap: HostCapability,
+        callee: &str,
+        span: Span,
+        is_std_wrapper: bool,
+    ) {
         if self.pkg.granted.caps.contains(&cap) {
             return;
         }
@@ -317,13 +518,19 @@ impl<'a> ItemCapChecker<'a> {
                 cap.display_name(),
             )
         };
+        let target_kind = if is_std_wrapper {
+            "std host wrapper"
+        } else {
+            "host intrinsic"
+        };
         self.diags.push(
             Diagnostic::error(
                 "E0503",
                 format!(
-                    "{} is not permitted to call host intrinsic `{}` (missing host capability `{}` / `{}`)",
+                    "{} is not permitted to call {} `{}` (missing host capability `{}` / `{}`)",
                     dep_desc,
-                    intrinsic,
+                    target_kind,
+                    callee,
                     cap.display_name(),
                     cap.as_str()
                 ),
@@ -418,7 +625,11 @@ impl<'a> ItemCapChecker<'a> {
                     self.emit_ffi_denied(&format!("call extern FFI function `{}`", callee), expr.span);
                 }
                 if let Some(cap) = intrinsic_required_capability(callee) {
-                    self.emit_host_cap_denied(cap, callee, expr.span);
+                    self.emit_host_cap_denied(cap, callee, expr.span, false);
+                } else if let Some(caps) = self.std_fn_caps.get(callee) {
+                    for &cap in caps {
+                        self.emit_host_cap_denied(cap, callee, expr.span, true);
+                    }
                 }
                 for a in args {
                     self.check_expr(a);
@@ -465,6 +676,7 @@ impl<'a> ItemCapChecker<'a> {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::StringLit(_)
             | ExprKind::UnitLit
             | ExprKind::Ident(_)
             | ExprKind::Error => {}

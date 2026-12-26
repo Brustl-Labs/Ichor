@@ -1,0 +1,11 @@
+// category: unsafe-boundary
+// description: Calling raw lockless sync_mutex_get intrinsic outside an unsafe block
+// expect-error: E0402
+// expect-substring: sync_mutex_get
+
+fn main() -> i64 {
+    let h = sync_mutex_create(10);
+    let v = sync_mutex_get(h);
+    sync_mutex_destroy(h);
+    return v;
+}

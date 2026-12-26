@@ -1,0 +1,100 @@
+// std/sys/ffi.ichor
+// Pragmatic C ABI / native platform runtime interop declarations (`extern "C"`).
+//
+// All host OS/platform runtime calls are isolated behind this FFI boundary,
+// backed by `runtime/ichor_rt.c` (portable C11/POSIX shim).
+
+// SAFETY: `ichor_rt_*` symbols are defined with exact matching C11 ABI signatures in `runtime/ichor_rt.c`.
+extern "C" {
+    fn ichor_rt_alloc(size: i64) -> u64;
+    fn ichor_rt_realloc(ptr: u64, new_size: i64) -> u64;
+    fn ichor_rt_free(ptr: u64);
+    fn ichor_rt_read_u8(ptr: u64, idx: i64) -> i64;
+    fn ichor_rt_write_u8(ptr: u64, idx: i64, val: i64);
+    fn ichor_rt_read_i64(ptr: u64, idx: i64) -> i64;
+    fn ichor_rt_write_i64(ptr: u64, idx: i64, val: i64);
+    fn ichor_rt_memcpy(dst: u64, src: u64, len: i64);
+    fn ichor_rt_memset(dst: u64, val: i64, len: i64);
+
+    fn ichor_rt_cstr_len(s: *const u8) -> i64;
+    fn ichor_rt_cstr_ptr(s: *const u8) -> u64;
+
+    fn ichor_rt_argc() -> i64;
+    fn ichor_rt_argv_len(idx: i64) -> i64;
+    fn ichor_rt_argv_copy(idx: i64, dst: u64, cap: i64) -> i64;
+    fn ichor_rt_getenv_len(name_ptr: u64, name_len: i64) -> i64;
+    fn ichor_rt_getenv_copy(name_ptr: u64, name_len: i64, dst: u64, cap: i64) -> i64;
+    fn ichor_rt_getcwd(dst: u64, cap: i64) -> i64;
+
+    fn ichor_rt_exit(code: i64);
+    fn ichor_rt_exec(cmd_ptr: u64, cmd_len: i64) -> i64;
+    fn ichor_rt_pid() -> i64;
+
+    fn ichor_rt_open(path_ptr: u64, path_len: i64, flags: i64, mode: i64) -> i64;
+    fn ichor_rt_close(fd: i64) -> i64;
+    fn ichor_rt_read(fd: i64, buf_ptr: u64, len: i64) -> i64;
+    fn ichor_rt_write(fd: i64, buf_ptr: u64, len: i64) -> i64;
+    fn ichor_rt_file_size(fd: i64) -> i64;
+    fn ichor_rt_file_exists(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_unlink(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_last_errno() -> i64;
+}
+
+// Returns the byte length of a NUL-terminated C string literal/pointer.
+fn cstr_len(s: *const u8) -> i64 {
+    // SAFETY: `ichor_rt_cstr_len` checks for NULL and reads a valid NUL-terminated C string.
+    return unsafe { ichor_rt_cstr_len(s) };
+}
+
+// Converts a NUL-terminated C string pointer into a raw u64 address for byte-slice interop.
+fn cstr_ptr_u64(s: *const u8) -> u64 {
+    // SAFETY: Pure pointer-to-integer conversion in `runtime/ichor_rt.c`.
+    return unsafe { ichor_rt_cstr_ptr(s) };
+}
+
+// Reads a single byte from a C string at index `idx`.
+fn cstr_byte_at(s: *const u8, idx: i64) -> i64 {
+    let p = cstr_ptr_u64(s);
+    // SAFETY: Caller passes an in-bounds byte index into C string `s`.
+    return unsafe { ichor_rt_read_u8(p, idx) };
+}
+
+// Compares a raw byte span `(ptr, len)` against a NUL-terminated C string `lit`.
+fn bytes_eq_cstr(ptr: u64, len: i64, lit: *const u8) -> bool {
+    let lit_len = cstr_len(lit);
+    if len != lit_len {
+        return false;
+    }
+    let lit_ptr = cstr_ptr_u64(lit);
+    let mut i = 0;
+    while i < len {
+        // SAFETY: `i < len == lit_len`, so both byte reads are in-bounds.
+        let a = unsafe { ichor_rt_read_u8(ptr, i) };
+        // SAFETY: `i < lit_len`, so read from `lit_ptr` is in-bounds.
+        let b = unsafe { ichor_rt_read_u8(lit_ptr, i) };
+        if a != b {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Compares two raw byte spans for byte-for-byte equality.
+fn bytes_eq_raw(a_ptr: u64, a_len: i64, b_ptr: u64, b_len: i64) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    let mut i = 0;
+    while i < a_len {
+        // SAFETY: `i < a_len`, so byte read from `a_ptr` is in-bounds.
+        let a = unsafe { ichor_rt_read_u8(a_ptr, i) };
+        // SAFETY: `i < b_len`, so byte read from `b_ptr` is in-bounds.
+        let b = unsafe { ichor_rt_read_u8(b_ptr, i) };
+        if a != b {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
