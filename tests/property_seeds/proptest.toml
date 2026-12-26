@@ -1,0 +1,15 @@
+# Tracked configuration for the Ichor host-language property testing suite.
+#
+# Environment variable overrides:
+#   ICHOR_PROPTEST_CASES            - override random cases per property test
+#   ICHOR_PROPTEST_SEED             - reproduce a specific 64-bit hex/decimal seed
+#   ICHOR_PROPTEST_MAX_SHRINK_ITERS - override max shrinking steps
+#   ICHOR_PROPTEST_PERSIST          - 1/0 to enable/disable writing new failure seeds
+#   ICHOR_PROPTEST_SEED_DIR         - override path to this regression seed directory
+
+[proptest]
+# Fast default case count for local `cargo test --workspace` runs.
+default_cases = 64
+
+# Maximum shrinking steps attempted when minimizing a failing counterexample.
+max_shrink_iters = 256

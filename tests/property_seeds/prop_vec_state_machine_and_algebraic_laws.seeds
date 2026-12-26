@@ -1,0 +1,4 @@
+# Regression seeds for property test `prop_vec_state_machine_and_algebraic_laws`
+# Replay locally with: ICHOR_PROPTEST_SEED=<seed> cargo test -p ichor-proptest prop_vec_state_machine_and_algebraic_laws
+0x0123456789abcdef # baseline Vec push/pop/reverse/clear regression seed
+0xdeadbeefcafebabe # interleaved set/reverse/clear regression seed
