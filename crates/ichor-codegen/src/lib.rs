@@ -1,5 +1,6 @@
 pub mod c_backend;
 pub mod cranelift_backend;
+pub mod ecosystem_runtime_c;
 pub mod linker;
 pub mod llvm_backend;
 pub mod sync_runtime_c;
@@ -332,6 +333,7 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
                         || callee.starts_with("sys_")
                         || callee.starts_with("sync_")
                         || callee.starts_with("task_rt_")
+                        || callee.starts_with("eco_")
                         || callee.starts_with("__ichor_fn_addr_")
                     {
                         return true;

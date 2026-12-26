@@ -1,0 +1,450 @@
+// std/net/http.ichor
+// High-performance HTTP/1.1 client and server abstractions:
+// methods, status codes, zero-copy request/response parsing, case-insensitive header lookup,
+// path routing, JSON response helpers, and real TCP loopback transport.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::net::tcp;
+
+// HTTP Method constants
+fn http_method_unknown() -> i64 { return 0; }
+fn http_method_get() -> i64 { return 1; }
+fn http_method_post() -> i64 { return 2; }
+fn http_method_put() -> i64 { return 3; }
+fn http_method_delete() -> i64 { return 4; }
+fn http_method_patch() -> i64 { return 5; }
+fn http_method_head() -> i64 { return 6; }
+fn http_method_options() -> i64 { return 7; }
+
+// HTTP Status code constants
+fn http_status_ok() -> i64 { return 200; }
+fn http_status_created() -> i64 { return 201; }
+fn http_status_no_content() -> i64 { return 204; }
+fn http_status_bad_request() -> i64 { return 400; }
+fn http_status_not_found() -> i64 { return 404; }
+fn http_status_method_not_allowed() -> i64 { return 405; }
+fn http_status_internal_error() -> i64 { return 500; }
+
+struct HttpRequestView {
+    valid: bool,
+    method: i64,
+    path: Slice,
+    headers_raw: Slice,
+    body: Slice,
+    content_length: i64,
+}
+
+struct HttpResponseView {
+    valid: bool,
+    status_code: i64,
+    headers_raw: Slice,
+    body: Slice,
+    content_length: i64,
+}
+
+fn http_put_method(b: &mut BytesMut, method: i64) -> i64 {
+    if method == http_method_get() {
+        return buf_put_ascii3(&mut *b, 71, 69, 84); // GET
+    }
+    if method == http_method_post() {
+        return buf_put_ascii4(&mut *b, 80, 79, 83, 84); // POST
+    }
+    if method == http_method_put() {
+        return buf_put_ascii3(&mut *b, 80, 85, 84); // PUT
+    }
+    if method == http_method_delete() {
+        if buf_put_ascii4(&mut *b, 68, 69, 76, 69) != 0 { return -1; }
+        return buf_put_ascii2(&mut *b, 84, 69); // DELETE
+    }
+    if method == http_method_patch() {
+        if buf_put_ascii4(&mut *b, 80, 65, 84, 67) != 0 { return -1; }
+        return bytes_mut_put_u8(&mut *b, 72); // PATCH
+    }
+    if method == http_method_head() {
+        return buf_put_ascii4(&mut *b, 72, 69, 65, 68); // HEAD
+    }
+    if method == http_method_options() {
+        if buf_put_ascii4(&mut *b, 79, 80, 84, 73) != 0 { return -1; }
+        return buf_put_ascii3(&mut *b, 79, 78, 83); // OPTIONS
+    }
+    return buf_put_ascii3(&mut *b, 71, 69, 84);
+}
+
+fn http_parse_method(tok: &Slice) -> i64 {
+    if tok.len == 3 && buf_read_u8(tok.ptr, 0) == 71 && buf_read_u8(tok.ptr, 1) == 69 && buf_read_u8(tok.ptr, 2) == 84 {
+        return http_method_get();
+    }
+    if tok.len == 4 && buf_read_u8(tok.ptr, 0) == 80 && buf_read_u8(tok.ptr, 1) == 79 && buf_read_u8(tok.ptr, 2) == 83 && buf_read_u8(tok.ptr, 3) == 84 {
+        return http_method_post();
+    }
+    if tok.len == 3 && buf_read_u8(tok.ptr, 0) == 80 && buf_read_u8(tok.ptr, 1) == 85 && buf_read_u8(tok.ptr, 2) == 84 {
+        return http_method_put();
+    }
+    if tok.len == 6 && buf_read_u8(tok.ptr, 0) == 68 && buf_read_u8(tok.ptr, 1) == 69 {
+        return http_method_delete();
+    }
+    if tok.len == 5 && buf_read_u8(tok.ptr, 0) == 80 && buf_read_u8(tok.ptr, 1) == 65 {
+        return http_method_patch();
+    }
+    if tok.len == 4 && buf_read_u8(tok.ptr, 0) == 72 && buf_read_u8(tok.ptr, 1) == 69 {
+        return http_method_head();
+    }
+    if tok.len == 7 && buf_read_u8(tok.ptr, 0) == 79 && buf_read_u8(tok.ptr, 1) == 80 {
+        return http_method_options();
+    }
+    return http_method_unknown();
+}
+
+fn http_put_reason_phrase(b: &mut BytesMut, status: i64) -> i64 {
+    if status == 200 {
+        return buf_put_ascii2(&mut *b, 79, 75); // OK
+    }
+    if status == 201 {
+        if buf_put_ascii4(&mut *b, 67, 114, 101, 97) != 0 { return -1; }
+        return buf_put_ascii3(&mut *b, 116, 101, 100); // Created
+    }
+    if status == 204 {
+        if buf_put_ascii4(&mut *b, 78, 111, 32, 67) != 0 { return -1; }
+        if buf_put_ascii4(&mut *b, 111, 110, 116, 101) != 0 { return -1; }
+        return buf_put_ascii2(&mut *b, 110, 116); // No Content
+    }
+    if status == 400 {
+        if buf_put_ascii4(&mut *b, 66, 97, 100, 32) != 0 { return -1; }
+        if buf_put_ascii4(&mut *b, 82, 101, 113, 117) != 0 { return -1; }
+        return buf_put_ascii3(&mut *b, 101, 115, 116); // Bad Request
+    }
+    if status == 404 {
+        if buf_put_ascii4(&mut *b, 78, 111, 116, 32) != 0 { return -1; }
+        if buf_put_ascii4(&mut *b, 70, 111, 117, 110) != 0 { return -1; }
+        return bytes_mut_put_u8(&mut *b, 100); // Not Found
+    }
+    return buf_put_ascii2(&mut *b, 79, 75);
+}
+
+fn http_put_content_length_hdr(b: &mut BytesMut, len: i64) -> i64 {
+    // "Content-Length: <len>\r\n"
+    if buf_put_ascii4(&mut *b, 67, 111, 110, 116) != 0 { return -1; } // Cont
+    if buf_put_ascii4(&mut *b, 101, 110, 116, 45) != 0 { return -1; } // ent-
+    if buf_put_ascii4(&mut *b, 76, 101, 110, 103) != 0 { return -1; } // Leng
+    if buf_put_ascii4(&mut *b, 116, 104, 58, 32) != 0 { return -1; }  // th: 
+    if buf_put_i64_dec(&mut *b, len) != 0 { return -1; }
+    return buf_put_crlf(&mut *b);
+}
+
+fn http_put_content_type_hdr(b: &mut BytesMut, ct: &Slice) -> i64 {
+    if ct.len <= 0 {
+        return 0;
+    }
+    // "Content-Type: <ct>\r\n"
+    if buf_put_ascii4(&mut *b, 67, 111, 110, 116) != 0 { return -1; } // Cont
+    if buf_put_ascii4(&mut *b, 101, 110, 116, 45) != 0 { return -1; } // ent-
+    if buf_put_ascii4(&mut *b, 84, 121, 112, 101) != 0 { return -1; } // Type
+    if buf_put_ascii2(&mut *b, 58, 32) != 0 { return -1; }            // : 
+    if bytes_mut_put_slice(&mut *b, ct) != 0 { return -1; }
+    return buf_put_crlf(&mut *b);
+}
+
+fn http_put_json_content_type_slice(b: &mut BytesMut) {
+    // "application/json"
+    buf_put_ascii4(&mut *b, 97, 112, 112, 108);  // appl
+    buf_put_ascii4(&mut *b, 105, 99, 97, 116);   // icat
+    buf_put_ascii4(&mut *b, 105, 111, 110, 47);  // ion/
+    buf_put_ascii4(&mut *b, 106, 115, 111, 110); // json
+}
+
+// Serializes an HTTP/1.1 request into `dst`.
+fn http_write_request(
+    dst: &mut BytesMut,
+    method: i64,
+    path: &Slice,
+    host: &Slice,
+    content_type: &Slice,
+    body: &Slice,
+) -> i64 {
+    if http_put_method(&mut *dst, method) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, 32) != 0 { return -1; }
+    if bytes_mut_put_slice(&mut *dst, path) != 0 { return -1; }
+    // " HTTP/1.1\r\n"
+    if buf_put_ascii4(&mut *dst, 32, 72, 84, 84) != 0 { return -1; }
+    if buf_put_ascii4(&mut *dst, 80, 47, 49, 46) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, 49) != 0 { return -1; }
+    if buf_put_crlf(&mut *dst) != 0 { return -1; }
+
+    // "Host: <host>\r\n"
+    if buf_put_ascii4(&mut *dst, 72, 111, 115, 116) != 0 { return -1; }
+    if buf_put_ascii2(&mut *dst, 58, 32) != 0 { return -1; }
+    if bytes_mut_put_slice(&mut *dst, host) != 0 { return -1; }
+    if buf_put_crlf(&mut *dst) != 0 { return -1; }
+
+    if http_put_content_type_hdr(&mut *dst, content_type) != 0 { return -1; }
+    if http_put_content_length_hdr(&mut *dst, body.len) != 0 { return -1; }
+    if buf_put_crlf(&mut *dst) != 0 { return -1; }
+    if body.len > 0 {
+        if bytes_mut_put_slice(&mut *dst, body) != 0 { return -1; }
+    }
+    return 0;
+}
+
+// Serializes an HTTP/1.1 response into `dst`.
+fn http_write_response(
+    dst: &mut BytesMut,
+    status: i64,
+    content_type: &Slice,
+    body: &Slice,
+) -> i64 {
+    // "HTTP/1.1 <status> <reason>\r\n"
+    if buf_put_ascii4(&mut *dst, 72, 84, 84, 80) != 0 { return -1; }
+    if buf_put_ascii4(&mut *dst, 47, 49, 46, 49) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, 32) != 0 { return -1; }
+    if buf_put_i64_dec(&mut *dst, status) != 0 { return -1; }
+    if bytes_mut_put_u8(&mut *dst, 32) != 0 { return -1; }
+    if http_put_reason_phrase(&mut *dst, status) != 0 { return -1; }
+    if buf_put_crlf(&mut *dst) != 0 { return -1; }
+
+    if http_put_content_type_hdr(&mut *dst, content_type) != 0 { return -1; }
+    if http_put_content_length_hdr(&mut *dst, body.len) != 0 { return -1; }
+    if buf_put_crlf(&mut *dst) != 0 { return -1; }
+    if body.len > 0 {
+        if bytes_mut_put_slice(&mut *dst, body) != 0 { return -1; }
+    }
+    return 0;
+}
+
+// Finds the byte offset of "\r\n\r\n" in `raw`, or -1 if not yet present.
+fn http_find_header_end(raw: &Slice) -> i64 {
+    let mut i = 0;
+    while i + 3 < raw.len {
+        if buf_read_u8(raw.ptr, i) == 13
+            && buf_read_u8(raw.ptr, i + 1) == 10
+            && buf_read_u8(raw.ptr, i + 2) == 13
+            && buf_read_u8(raw.ptr, i + 3) == 10
+        {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Case-insensitive zero-copy HTTP header lookup over `headers_raw`.
+fn http_find_header(headers_raw: &Slice, name: &Slice) -> Slice {
+    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
+    while cursor_has_remaining(&cur) {
+        let line_res = cursor_take_line_crlf(&mut cur);
+        if !line_res.found {
+            break;
+        }
+        let line = line_res.slice;
+        if line.len == 0 {
+            break;
+        }
+        let colon = slice_find_byte(&line, 58); // ':'
+        if colon.found {
+            let k = slice_subslice(&line, 0, colon.value);
+            if slice_eq_ignore_ascii_case(&k, name) {
+                let raw_val = slice_subslice(&line, colon.value + 1, line.len);
+                return slice_trim_ascii_ws(&raw_val);
+            }
+        }
+    }
+    return slice_empty();
+}
+
+fn http_extract_content_length(headers_raw: &Slice) -> i64 {
+    let mut key_buf = bytes_mut_with_capacity(24);
+    buf_put_ascii4(&mut key_buf.buf, 99, 111, 110, 116); // cont
+    buf_put_ascii4(&mut key_buf.buf, 101, 110, 116, 45); // ent-
+    buf_put_ascii4(&mut key_buf.buf, 108, 101, 110, 103); // leng
+    buf_put_ascii2(&mut key_buf.buf, 116, 104);           // th
+    let key_s = bytes_mut_as_slice(&key_buf.buf);
+    let val = http_find_header(headers_raw, &key_s);
+    bytes_mut_free(key_buf.buf);
+    if val.len <= 0 {
+        return 0;
+    }
+    let parsed = slice_parse_i64(&val);
+    if parsed.found && parsed.value >= 0 {
+        return parsed.value;
+    }
+    return 0;
+}
+
+fn http_invalid_request() -> HttpRequestView {
+    return HttpRequestView {
+        valid: false,
+        method: http_method_unknown(),
+        path: slice_empty(),
+        headers_raw: slice_empty(),
+        body: slice_empty(),
+        content_length: 0,
+    };
+}
+
+fn http_parse_request(raw: &Slice) -> HttpRequestView {
+    let hdr_end = http_find_header_end(raw);
+    if hdr_end < 0 {
+        return http_invalid_request();
+    }
+    let head = slice_subslice(raw, 0, hdr_end + 2);
+    let mut cur = cursor_new(head);
+    let req_line_res = cursor_take_line_crlf(&mut cur);
+    if !req_line_res.found {
+        return http_invalid_request();
+    }
+    let req_line = req_line_res.slice;
+    let sp1 = slice_find_byte(&req_line, 32);
+    if !sp1.found {
+        return http_invalid_request();
+    }
+    let method_tok = slice_subslice(&req_line, 0, sp1.value);
+    let rest = slice_subslice(&req_line, sp1.value + 1, req_line.len);
+    let sp2 = slice_find_byte(&rest, 32);
+    if !sp2.found {
+        return http_invalid_request();
+    }
+    let path = slice_subslice(&rest, 0, sp2.value);
+    let headers_raw = cursor_remaining_slice(&cur);
+    let cl = http_extract_content_length(&headers_raw);
+    let body_start = hdr_end + 4;
+    let mut body_end = body_start + cl;
+    if body_end > raw.len {
+        body_end = raw.len;
+    }
+    let body = slice_subslice(raw, body_start, body_end);
+    return HttpRequestView {
+        valid: true,
+        method: http_parse_method(&method_tok),
+        path: path,
+        headers_raw: headers_raw,
+        body: body,
+        content_length: cl,
+    };
+}
+
+fn http_invalid_response() -> HttpResponseView {
+    return HttpResponseView {
+        valid: false,
+        status_code: 0,
+        headers_raw: slice_empty(),
+        body: slice_empty(),
+        content_length: 0,
+    };
+}
+
+fn http_parse_response(raw: &Slice) -> HttpResponseView {
+    let hdr_end = http_find_header_end(raw);
+    if hdr_end < 0 {
+        return http_invalid_response();
+    }
+    let head = slice_subslice(raw, 0, hdr_end + 2);
+    let mut cur = cursor_new(head);
+    let status_line_res = cursor_take_line_crlf(&mut cur);
+    if !status_line_res.found {
+        return http_invalid_response();
+    }
+    let status_line = status_line_res.slice;
+    let sp1 = slice_find_byte(&status_line, 32);
+    if !sp1.found {
+        return http_invalid_response();
+    }
+    let after_ver = slice_subslice(&status_line, sp1.value + 1, status_line.len);
+    let sp2 = slice_find_byte(&after_ver, 32);
+    let mut code_end = after_ver.len;
+    if sp2.found {
+        code_end = sp2.value;
+    }
+    let code_slice = slice_subslice(&after_ver, 0, code_end);
+    let code_opt = slice_parse_i64(&code_slice);
+    if !code_opt.found {
+        return http_invalid_response();
+    }
+    let headers_raw = cursor_remaining_slice(&cur);
+    let cl = http_extract_content_length(&headers_raw);
+    let body_start = hdr_end + 4;
+    let mut body_end = body_start + cl;
+    if body_end > raw.len {
+        body_end = raw.len;
+    }
+    let body = slice_subslice(raw, body_start, body_end);
+    return HttpResponseView {
+        valid: true,
+        status_code: code_opt.value,
+        headers_raw: headers_raw,
+        body: body,
+        content_length: cl,
+    };
+}
+
+// Path routing helpers
+fn http_route_matches(req: &HttpRequestView, method: i64, exact_path: &Slice) -> bool {
+    return req.valid && req.method == method && slice_eq(&req.path, exact_path);
+}
+
+fn http_route_prefix_matches(req: &HttpRequestView, method: i64, prefix: &Slice) -> bool {
+    return req.valid && req.method == method && slice_starts_with(&req.path, prefix);
+}
+
+// ============================================================================
+// TCP-backed HTTP/1.1 Transport Helpers
+// ============================================================================
+
+// Reads a complete HTTP/1.1 message (headers + Content-Length body) from a TcpStream.
+fn http_read_message(stream: &TcpStream, dst: &mut BytesMut) -> i64 {
+    let mut hdr_end = -1;
+    let mut total_target = -1;
+    let mut guard = 0;
+    while guard < 1024 {
+        let cur_slice = bytes_mut_as_slice(&*dst);
+        if hdr_end < 0 {
+            hdr_end = http_find_header_end(&cur_slice);
+            if hdr_end >= 0 {
+                let hdrs = slice_subslice(&cur_slice, 0, hdr_end + 2);
+                let cl = http_extract_content_length(&hdrs);
+                total_target = hdr_end + 4 + cl;
+            }
+        }
+        if total_target >= 0 && cur_slice.len >= total_target {
+            return cur_slice.len;
+        }
+        let n = tcp_read_chunk(stream, &mut *dst, 4096);
+        if n <= 0 {
+            break;
+        }
+        guard += 1;
+    }
+    return bytes_mut_len(&*dst);
+}
+
+fn http_server_send_json(stream: &TcpStream, status: i64, json_body: &Slice) -> i64 {
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    http_put_json_content_type_slice(&mut ct_buf.buf);
+    let ct = bytes_mut_as_slice(&ct_buf.buf);
+
+    let mut out = bytes_mut_with_capacity(256 + json_body.len);
+    http_write_response(&mut out.buf, status, &ct, json_body);
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = tcp_write_all(stream, &wire);
+    bytes_mut_free(out.buf);
+    bytes_mut_free(ct_buf.buf);
+    return sent;
+}
+
+fn http_client_send_request(
+    stream: &TcpStream,
+    method: i64,
+    path: &Slice,
+    host: &Slice,
+    content_type: &Slice,
+    body: &Slice,
+) -> i64 {
+    let mut out = bytes_mut_with_capacity(256 + body.len);
+    http_write_request(&mut out.buf, method, path, host, content_type, body);
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = tcp_write_all(stream, &wire);
+    bytes_mut_free(out.buf);
+    return sent;
+}

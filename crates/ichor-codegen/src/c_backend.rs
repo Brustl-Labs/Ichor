@@ -40,15 +40,33 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
+fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("eco_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys || needs_sync { 32768 } else { 8192 });
+    let needs_eco = program_uses_eco_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco { 32768 } else { 8192 });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    } else if needs_eco {
+        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
@@ -198,6 +216,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
     }
     if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+        out.push('\n');
+    }
+    if needs_eco {
+        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
         out.push('\n');
     }
 
@@ -673,7 +695,8 @@ fn emit_stmt(
                 other
                     if other.starts_with("sys_")
                         || other.starts_with("sync_")
-                        || other.starts_with("task_rt_") =>
+                        || other.starts_with("task_rt_")
+                        || other.starts_with("eco_") =>
                 {
                     format!("ichor_{}", other)
                 }
@@ -870,6 +893,7 @@ pub fn compile_via_c(
     };
 
     let uses_sync = program_uses_sync_intrinsics(mir);
+    let uses_eco = program_uses_eco_intrinsics(mir);
     let compiler = crate::linker::find_c_driver();
     let mut compile_cmd = Command::new(compiler);
     compile_cmd.arg("-std=c11").arg(opt_flag);
@@ -932,6 +956,9 @@ pub fn compile_via_c(
     link_cmd.arg(&tmp_o);
     if uses_sync {
         link_cmd.arg("-pthread");
+    }
+    if uses_eco {
+        link_cmd.arg("-ldl").arg("-lm");
     }
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
