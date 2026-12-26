@@ -2532,7 +2532,9 @@ fn compile_single_module_object(
         statics: typed_skeleton.statics.clone(),
         trait_impls: typed_skeleton.trait_impls.clone(),
         expr_types,
+        pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
         method_resolutions: typed_skeleton.method_resolutions.clone(),
+        warnings: Vec::new(),
         lowered_program: None,
     };
 
@@ -2662,7 +2664,9 @@ fn compile_single_module_native(
         statics: typed_skeleton.statics.clone(),
         trait_impls: typed_skeleton.trait_impls.clone(),
         expr_types,
+        pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
         method_resolutions: typed_skeleton.method_resolutions.clone(),
+        warnings: Vec::new(),
         lowered_program: None,
     };
 

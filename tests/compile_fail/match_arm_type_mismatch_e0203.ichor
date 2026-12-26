@@ -1,0 +1,16 @@
+// category: type-safety
+// description: Match expression with mismatched arm result types must emit E0203
+// expect-error: E0203
+
+enum Flag {
+    On,
+    Off,
+}
+
+fn bad_match(f: Flag) -> i64 {
+    let x = match f {
+        Flag::On => 42,
+        Flag::Off => true,
+    };
+    return x;
+}

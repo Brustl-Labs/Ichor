@@ -2086,7 +2086,9 @@ fn resolve_symbols_from_signatures(
         statics,
         trait_impls,
         expr_types: HashMap::new(),
+        pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),
+        warnings: Vec::new(),
         lowered_program: None,
     };
     (

@@ -1,0 +1,21 @@
+// category: type-safety
+// description: Non-exhaustive nested enum pattern match must emit E0244 with witness
+// expect-error: E0244
+// expect-substring: Outer::Wrap(Inner::B)
+
+enum Inner {
+    A,
+    B,
+}
+
+enum Outer {
+    Wrap(Inner),
+    Empty,
+}
+
+fn check(o: Outer) -> i64 {
+    match o {
+        Outer::Wrap(Inner::A) => 1,
+        Outer::Empty => 2,
+    }
+}
