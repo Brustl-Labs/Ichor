@@ -1955,13 +1955,15 @@ impl IncrementalFrontend {
         // generics, fails/needs clauses, etc.). If so, delegate semantic checking to
         // the full-program normative typechecker + borrowchecker.
         let mut uses_normative = false;
-        let mut merged_items = Vec::new();
-        for &mid in &topo_order {
-            if let Some(prog) = self.ensure_parsed_ast(mid) {
-                if program_uses_normative_features(&prog) {
-                    uses_normative = true;
+        {
+            let parsed = self.parsed_asts.read().unwrap();
+            for &mid in &topo_order {
+                if let Some(prog) = parsed.get(&mid) {
+                    if program_uses_normative_features(prog) {
+                        uses_normative = true;
+                        break;
+                    }
                 }
-                merged_items.extend(prog.items.iter().cloned());
             }
         }
 
@@ -1982,9 +1984,13 @@ impl IncrementalFrontend {
                     items: reindexed_items,
                 }
             } else {
-                Program {
-                    items: merged_items,
+                let mut items = Vec::new();
+                if let Some(&mid) = topo_order.first() {
+                    if let Some(prog) = self.ensure_parsed_ast(mid) {
+                        items.extend(prog.items.iter().cloned());
+                    }
                 }
+                Program { items }
             };
             let entry_file = self.module_path(entry_id);
             let t_tc = Instant::now();

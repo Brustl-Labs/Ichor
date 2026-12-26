@@ -6047,7 +6047,12 @@ fn block_always_returns(block: &Block) -> bool {
         match &stmt.kind {
             StmtKind::Return(_) => return true,
             StmtKind::Expr(e) => match &e.kind {
-                ExprKind::UnsafeBlock(b) | ExprKind::BlockExpr(b) | ExprKind::Provide { body: b, .. } => {
+                ExprKind::UnsafeBlock(b) | ExprKind::BlockExpr(b) => {
+                    if block_always_returns(b) {
+                        return true;
+                    }
+                }
+                ExprKind::Provide { body: b, .. } => {
                     if block_always_returns(b) {
                         return true;
                     }

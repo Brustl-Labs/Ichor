@@ -464,7 +464,7 @@ pub enum StmtKind {
         init: Expr,
     },
     LetPat {
-        pat: Pattern,
+        pat: Box<Pattern>,
         ty: Option<TypeExpr>,
         init: Expr,
     },
@@ -483,7 +483,7 @@ pub enum StmtKind {
         body: Block,
     },
     For {
-        pat: Pattern,
+        pat: Box<Pattern>,
         iter: Expr,
         body: Block,
     },
@@ -553,7 +553,7 @@ pub enum ExprKind {
         args: Vec<Expr>,
     },
     SimdAssociatedCall {
-        ty: TypeExpr,
+        ty: Box<TypeExpr>,
         method: String,
         args: Vec<Expr>,
     },
@@ -586,7 +586,7 @@ pub enum ExprKind {
     },
     Cast {
         expr: Box<Expr>,
-        ty: TypeExpr,
+        ty: Box<TypeExpr>,
     },
     Closure {
         params: Vec<(String, Option<TypeExpr>)>,
@@ -598,19 +598,19 @@ pub enum ExprKind {
     },
     IfExpr {
         cond: Box<Expr>,
-        then_block: Block,
+        then_block: Box<Block>,
         else_branch: Option<Box<Expr>>,
     },
     LoopExpr(Block),
     BlockExpr(Block),
     TryCatch {
-        try_block: Block,
-        catch_pat: Pattern,
-        catch_block: Block,
+        try_block: Box<Block>,
+        catch_pat: Box<Pattern>,
+        catch_block: Box<Block>,
     },
     Provide {
         bindings: Vec<(Vec<String>, Expr)>,
-        body: Block,
+        body: Box<Block>,
     },
     TryOp(Box<Expr>),
     UnsafeBlock(Block),

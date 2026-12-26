@@ -397,7 +397,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
                 } else {
                     ExprKind::Cast {
                         expr: Box::new(gen_expr(rng, depth - 1, max_array_len)),
-                        ty: gen_type(rng, 0, max_array_len),
+                        ty: Box::new(gen_type(rng, 0, max_array_len)),
                     }
                 }
             }
