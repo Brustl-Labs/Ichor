@@ -3769,7 +3769,7 @@ mod tests {
                 pass_count += 1;
             }
         }
-        assert_eq!(pass_count, 10, "expected 10 positive spec fixtures");
+        assert!(pass_count >= 10, "expected >=10 positive spec fixtures, got {}", pass_count);
 
         let mut fail_count = 0usize;
         for entry in std::fs::read_dir(&fail_dir).unwrap() {

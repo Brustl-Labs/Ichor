@@ -585,6 +585,7 @@ KEYWORDS: Dict[str, str] = {
     "type": "KW_TYPE",
     "mod": "KW_MOD",
     "import": "KW_IMPORT",
+    "use": "KW_USE",
     "pub": "KW_PUB",
     "pkg": "KW_PKG",
     "super": "KW_SUPER",
@@ -620,6 +621,7 @@ KEYWORDS: Dict[str, str] = {
 
 STMT_END_PREV: Set[str] = {
     "IDENT",
+    "KW_VIEW",
     "INT_LIT",
     "FLOAT_LIT",
     "CHAR_LIT",
@@ -649,6 +651,27 @@ STMT_CONTINUE_NEXT: Set[str] = {
     "LBRACE",
     "CLOSURE_OPEN",
     "FAT_ARROW",
+    "PIPE_PIPE",
+    "AMP_AMP",
+    "PLUS",
+    "PIPE",
+}
+
+# Tokens immediately preceding `scope {` where `scope` is a name/path/header
+# identifier rather than a structured concurrency `scope { ... }` block.
+SCOPE_NON_BLOCK_PREV: Set[str] = {
+    "KW_IF",
+    "KW_WHILE",
+    "KW_MATCH",
+    "KW_IN",
+    "KW_STRUCT",
+    "KW_ENUM",
+    "KW_TRAIT",
+    "KW_IMPL",
+    "KW_MOD",
+    "KW_EFFECT",
+    "DOT",
+    "COLON_COLON",
 }
 
 
@@ -1024,6 +1047,20 @@ class _IchorLexer:
 
             raise LexError(f"unexpected character {ch!r}", line, col)
 
+        # Step 1.5: Lexical disambiguation for structured concurrency `scope { ... }`
+        # Emit `SCOPE_OPEN` when `IDENT("scope")` precedes `LBRACE` and is not in
+        # a header/declaration/path identifier position.
+        for idx_r in range(len(raw)):
+            rtok, rsaw_nl = raw[idx_r]
+            if rtok.kind == "IDENT" and rtok.lexeme == "scope":
+                next_kind = raw[idx_r + 1][0].kind if idx_r + 1 < len(raw) else None
+                prev_raw_kind = raw[idx_r - 1][0].kind if idx_r > 0 else None
+                if next_kind == "LBRACE" and prev_raw_kind not in SCOPE_NON_BLOCK_PREV:
+                    raw[idx_r] = (
+                        Token("SCOPE_OPEN", rtok.lexeme, rtok.line, rtok.col),
+                        rsaw_nl,
+                    )
+
         # Step 2: Insert virtual STMT_END tokens for semicolon-free blocks & items,
         # and split `>>` in generic type contexts when appropriate.
         out: List[Token] = []
@@ -1058,8 +1095,13 @@ class _IchorLexer:
 
             out.append(tok)
 
-        # Trailing virtual STMT_END at EOF if needed (e.g. semicolon-free top-level import/const/type)
-        if out and out[-1].kind in STMT_END_PREV and out[-1].kind != "RBRACE":
+        # Trailing virtual STMT_END at EOF if needed (e.g. semicolon-free top-level import/glob/const/type)
+        last_kind = out[-1].kind if out else None
+        last2_kind = out[-2].kind if len(out) >= 2 else None
+        last_can_end = last_kind in STMT_END_PREV or (
+            last_kind == "STAR" and last2_kind == "COLON_COLON"
+        )
+        if out and last_can_end and last_kind != "RBRACE":
             last = out[-1]
             out.append(Token("STMT_END", "\\n", last.line, last.col))
 
@@ -1171,7 +1213,78 @@ REQUIRED_CATEGORIES = [
     "08_header_closures",
     "09_control_flow_and_patterns",
     "10_collections_and_iterators",
+    "11_concurrency",
 ]
+
+SPEC_DOC_FILES = [
+    "docs/language-spec.md",
+    "docs/concurrency-spec.md",
+    "docs/ownership-spec.md",
+]
+
+CORPUS_EXCLUDED_DIRS = {
+    "target",
+    ".git",
+    "fail",
+    "compile-fail",
+    "compile_fail",
+}
+
+
+def discover_corpus_ichor_files(root: Path) -> List[Path]:
+    """Automatically discovers all valid non-failing `.ichor` files in the repository
+    outside `tests/conformance/spec/` (which is validated separately as pass/fail)."""
+    corpus: List[Path] = []
+    for p in sorted(root.rglob("*.ichor")):
+        rel_parts = p.relative_to(root).parts
+        rel_posix = p.relative_to(root).as_posix()
+        if any(part in CORPUS_EXCLUDED_DIRS for part in rel_parts):
+            continue
+        if rel_posix.startswith("tests/conformance/spec/"):
+            continue
+        if rel_posix.startswith("fuzz/corpus/") or rel_posix.startswith("fuzz/regressions/"):
+            continue
+        if rel_posix.startswith("tests/conformance/security/") and rel_posix.endswith("_denied.ichor"):
+            continue
+        corpus.append(p)
+    return corpus
+
+
+def extract_fenced_ichor_blocks(doc_path: Path) -> List[Tuple[int, str]]:
+    """Extracts `(start_line, source)` for every ```ichor fenced block in `doc_path`."""
+    lines = doc_path.read_text(encoding="utf-8").splitlines()
+    blocks: List[Tuple[int, str]] = []
+    in_block = False
+    start_line = 0
+    buf: List[str] = []
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not in_block:
+            if stripped == "```ichor":
+                in_block = True
+                start_line = idx + 1
+                buf = []
+        else:
+            if stripped == "```":
+                blocks.append((start_line, "\n".join(buf)))
+                in_block = False
+                buf = []
+            else:
+                buf.append(line)
+    return blocks
+
+
+def parse_doc_snippet(table: LalrTable, snippet: str) -> None:
+    """Parses a fenced `.ichor` documentation snippet as either a top-level program
+    or a function-body statement sequence."""
+    try:
+        parse_source(table, snippet)
+    except ParseError as top_err:
+        wrapped = f"fn __doc_snippet__() {{\n{snippet}\n}}\n"
+        try:
+            parse_source(table, wrapped)
+        except (LexError, ParseError):
+            raise top_err
 
 
 def _extract_header(src: str, prefix: str) -> Optional[str]:
@@ -1239,18 +1352,8 @@ def run_conformance(root: Path, table: LalrTable) -> Dict[str, object]:
         if f_cnt == 0:
             coverage_gaps.append(f"Missing negative fixtures for category `{cat}`")
 
-    # Backward compatibility check against existing kickoff compiler `.ichor` corpus
-    compat_patterns = [
-        "examples/*.ichor",
-        "tests/conformance/ownership/pass/*.ichor",
-        "tests/conformance/layout/*.ichor",
-        "tests/conformance/security/unsafe_valid_exec.ichor",
-        "std/collections/*.ichor",
-        "std/simd.ichor",
-    ]
-    compat_files: List[Path] = []
-    for pat in compat_patterns:
-        compat_files.extend(sorted(root.glob(pat)))
+    # Full-repository corpus check across all valid non-failing `.ichor` files
+    compat_files = discover_corpus_ichor_files(root)
 
     compat_ok = 0
     for p in compat_files:
@@ -1259,7 +1362,26 @@ def run_conformance(root: Path, table: LalrTable) -> Dict[str, object]:
             parse_source(table, p.read_text(encoding="utf-8"))
             compat_ok += 1
         except (LexError, ParseError) as e:
-            failures.append(f"Existing kickoff scaffold file failed grammar check: {rel}: {e}")
+            failures.append(f"Repository corpus file failed grammar check: {rel}: {e}")
+
+    # Validate fenced `.ichor` blocks in normative specification markdown documents
+    doc_total = 0
+    doc_ok = 0
+    for doc_rel in SPEC_DOC_FILES:
+        doc_path = root / doc_rel
+        if not doc_path.exists():
+            failures.append(f"Missing normative spec document: {doc_rel}")
+            continue
+        blocks = extract_fenced_ichor_blocks(doc_path)
+        for block_idx, (start_line, block_src) in enumerate(blocks, start=1):
+            doc_total += 1
+            try:
+                parse_doc_snippet(table, block_src)
+                doc_ok += 1
+            except (LexError, ParseError) as e:
+                failures.append(
+                    f"Spec doc block failed grammar check: {doc_rel} (block #{block_idx}, line {start_line}): {e}"
+                )
 
     return {
         "pass_total": len(pass_files),
@@ -1268,6 +1390,8 @@ def run_conformance(root: Path, table: LalrTable) -> Dict[str, object]:
         "fail_ok": fail_ok,
         "compat_total": len(compat_files),
         "compat_ok": compat_ok,
+        "doc_total": doc_total,
+        "doc_ok": doc_ok,
         "coverage_gaps": coverage_gaps,
         "failures": failures,
     }
@@ -1338,7 +1462,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(
                 f"Conformance: pass={conf['pass_ok']}/{conf['pass_total']} "
                 f"| fail={conf['fail_ok']}/{conf['fail_total']} "
-                f"| kickoff-compat={conf['compat_ok']}/{conf['compat_total']}"
+                f"| corpus={conf['compat_ok']}/{conf['compat_total']} "
+                f"| docs={conf['doc_ok']}/{conf['doc_total']}"
             )
             for gap in conf["coverage_gaps"]:
                 print(f"  [COVERAGE GAP] {gap}")

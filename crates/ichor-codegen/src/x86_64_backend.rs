@@ -183,9 +183,32 @@ impl NativeModuleArtifact {
     }
 }
 
+struct BackendCtx<'a> {
+    structs: &'a HashMap<String, StructInfo>,
+    layouts: &'a HashMap<String, StructLayout>,
+}
+
+fn resolve_layouts<'a>(
+    mir: &'a MirProgram,
+    computed: &'a mut Option<HashMap<String, StructLayout>>,
+) -> &'a HashMap<String, StructLayout> {
+    if mir.layouts.is_empty() && !mir.structs.is_empty() {
+        computed.insert(compute_struct_layouts(&mir.structs))
+    } else {
+        &mir.layouts
+    }
+}
+
+fn is_aggregate_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Array { .. })
+}
+
 /// Returns true if the direct x86_64 ELF64 backend can natively compile this MIR program.
 pub fn supports_program(mir: &MirProgram) -> bool {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        return false;
+    }
+    if !mir.statics.is_empty() || !mir.extern_fns.is_empty() {
         return false;
     }
     let struct_map: HashMap<String, StructInfo> = mir
@@ -193,23 +216,30 @@ pub fn supports_program(mir: &MirProgram) -> bool {
         .iter()
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
+    let mut computed_layouts = None;
+    let layouts = resolve_layouts(mir, &mut computed_layouts);
+    let mut visiting = Vec::new();
+
     for func in &mir.functions {
         if func.multiversion.is_some() {
             return false;
         }
-        if !supports_type(&func.return_type) {
+        if !supports_type(&func.return_type, &struct_map, &mut visiting) {
             return false;
         }
-        if type_size_bytes(&func.return_type, &struct_map) > 8 {
+        let ret_sz = type_size_bytes(&func.return_type, layouts);
+        if ret_sz > 8 || (is_aggregate_ty(&func.return_type) && !matches!(ret_sz, 1 | 4 | 8)) {
             return false;
         }
         for &pid in &func.params {
-            if type_size_bytes(&func.locals[pid].ty, &struct_map) > 8 {
+            let pty = &func.locals[pid].ty;
+            let psz = type_size_bytes(pty, layouts);
+            if psz > 8 || (is_aggregate_ty(pty) && !matches!(psz, 1 | 4 | 8)) {
                 return false;
             }
         }
         for l in &func.locals {
-            if !supports_type(&l.ty) {
+            if !supports_type(&l.ty, &struct_map, &mut visiting) {
                 return false;
             }
         }
@@ -217,8 +247,14 @@ pub fn supports_program(mir: &MirProgram) -> bool {
             for stmt in &bb.stmts {
                 match stmt {
                     MirStmt::SimdStore { .. } | MirStmt::CallIndirect { .. } => return false,
-                    MirStmt::Assign(_, Rvalue::SimdOp { .. }) => return false,
-                    MirStmt::Call { callee, .. } => {
+                    MirStmt::Assign(place, rval) => {
+                        if !supports_place(place)
+                            || !supports_rvalue(place, rval, &struct_map, &mut visiting)
+                        {
+                            return false;
+                        }
+                    }
+                    MirStmt::Call { callee, args, .. } => {
                         if matches!(
                             callee.as_str(),
                             "print_f64"
@@ -247,8 +283,34 @@ pub fn supports_program(mir: &MirProgram) -> bool {
                         {
                             return false;
                         }
+                        if !args.iter().all(supports_operand) {
+                            return false;
+                        }
                     }
-                    _ => {}
+                    MirStmt::BoundsCheck { index, .. } => {
+                        if !supports_operand(index) {
+                            return false;
+                        }
+                    }
+                    MirStmt::Drop { place, ty, .. } => {
+                        if !supports_place(place) || !supports_type(ty, &struct_map, &mut visiting)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            match &bb.terminator {
+                Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
+                Terminator::Branch { cond, .. } => {
+                    if !supports_operand(cond) {
+                        return false;
+                    }
+                }
+                Terminator::Return(Some(op)) => {
+                    if !supports_operand(op) {
+                        return false;
+                    }
                 }
             }
         }
@@ -256,16 +318,90 @@ pub fn supports_program(mir: &MirProgram) -> bool {
     true
 }
 
-fn supports_type(ty: &Type) -> bool {
+fn supports_place(place: &Place) -> bool {
+    match place {
+        Place::Local(_) | Place::Deref(_) => true,
+        Place::Static(_) => false,
+        Place::Field { base, .. } => supports_place(base),
+        Place::Index { base, index, .. } => supports_place(base) && supports_operand(index),
+    }
+}
+
+fn supports_operand(op: &Operand) -> bool {
+    match op {
+        Operand::ConstInt(_, ty) => matches!(ty, Type::I64 | Type::I32 | Type::U64),
+        Operand::ConstBool(_) | Operand::Unit | Operand::Move(_) => true,
+        Operand::Copy(place) => supports_place(place),
+        Operand::ConstFloat(_, _)
+        | Operand::ConstStr(_)
+        | Operand::ConstCStr(_)
+        | Operand::FnAddr(_) => false,
+    }
+}
+
+fn supports_rvalue(
+    place: &Place,
+    rval: &Rvalue,
+    structs: &HashMap<String, StructInfo>,
+    visiting: &mut Vec<String>,
+) -> bool {
+    match rval {
+        Rvalue::Use(op) | Rvalue::Unary(_, op) => supports_operand(op),
+        Rvalue::Binary(_, l, r) => supports_operand(l) && supports_operand(r),
+        Rvalue::Ref { place: rp, .. } => supports_place(rp),
+        Rvalue::Cast(op, target_ty) => {
+            supports_operand(op) && supports_type(target_ty, structs, visiting)
+        }
+        Rvalue::BoxNew { value, inner_ty } => {
+            supports_operand(value) && supports_type(inner_ty, structs, visiting)
+        }
+        Rvalue::StructInit { name, fields } => {
+            matches!(place, Place::Local(_))
+                && structs.contains_key(name)
+                && fields.iter().all(|(_, op)| supports_operand(op))
+        }
+        Rvalue::ArrayInit { elems, elem_ty } => {
+            matches!(place, Place::Local(_))
+                && supports_type(elem_ty, structs, visiting)
+                && elems.iter().all(supports_operand)
+        }
+        Rvalue::ArrayRepeat { value, elem_ty, .. } => {
+            matches!(place, Place::Local(_))
+                && supports_type(elem_ty, structs, visiting)
+                && supports_operand(value)
+        }
+        Rvalue::SimdOp(_) => false,
+    }
+}
+
+fn supports_type(
+    ty: &Type,
+    structs: &HashMap<String, StructInfo>,
+    visiting: &mut Vec<String>,
+) -> bool {
     match ty {
         Type::I64 | Type::I32 | Type::U64 | Type::Bool | Type::Unit => true,
-        Type::Ref { inner, .. } => supports_type(inner),
-        Type::Box(inner) => supports_type(inner),
+        Type::Ref { inner, .. } => supports_type(inner, structs, visiting),
+        Type::Box(inner) => supports_type(inner, structs, visiting),
         Type::Array { elem, .. } => matches!(
             elem.as_ref(),
             Type::I64 | Type::I32 | Type::U64 | Type::Bool
         ),
-        Type::Struct(_) | Type::Enum(_) => true,
+        Type::Struct(name) | Type::Enum(name) => {
+            if visiting.iter().any(|v| v == name) {
+                return true;
+            }
+            let Some(info) = structs.get(name) else {
+                return false;
+            };
+            visiting.push(name.clone());
+            let ok = info
+                .fields
+                .iter()
+                .all(|(_, fty)| supports_type(fty, structs, visiting));
+            visiting.pop();
+            ok
+        }
         Type::I8
         | Type::U8
         | Type::I16
@@ -332,6 +468,12 @@ pub fn emit_elf64_bytes_with_options(
         .iter()
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
+    let mut computed_layouts = None;
+    let layouts = resolve_layouts(mir, &mut computed_layouts);
+    let ctx = BackendCtx {
+        structs: &struct_map,
+        layouts,
+    };
 
     let uses_heap = program_uses_heap(mir);
     let mut asm = X64Emitter::new();
@@ -393,7 +535,7 @@ pub fn emit_elf64_bytes_with_options(
         }
         let off = asm.pos();
         fn_offsets.insert(func.name.clone(), off);
-        emit_function(&mut asm, func, &struct_map, &mut call_fixups, overflow_checks)?;
+        emit_function(&mut asm, func, &ctx, &mut call_fixups, overflow_checks)?;
     }
 
     // 4. Patch all function call fixups
@@ -474,6 +616,12 @@ pub fn compile_module_artifact(
         .iter()
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
+    let mut computed_layouts = None;
+    let layouts = resolve_layouts(mir, &mut computed_layouts);
+    let ctx = BackendCtx {
+        structs: &struct_map,
+        layouts,
+    };
 
     let uses_heap = program_uses_heap(mir);
     let mut asm = X64Emitter::new();
@@ -490,7 +638,7 @@ pub fn compile_module_artifact(
         if func.name == "main" {
             main_returns_unit = Some(func.return_type == Type::Unit);
         }
-        emit_function(&mut asm, func, &struct_map, &mut call_fixups, overflow_checks)?;
+        emit_function(&mut asm, func, &ctx, &mut call_fixups, overflow_checks)?;
     }
 
     Ok(NativeModuleArtifact {
@@ -668,38 +816,122 @@ pub fn link_module_artifacts_to_file(
     Ok(())
 }
 
-fn type_size_bytes(ty: &Type, structs: &HashMap<String, StructInfo>) -> usize {
-    match ty {
-        Type::Array { elem, len } => type_size_bytes(elem, structs) * (*len).max(1),
-        Type::Struct(name) => structs
-            .get(name)
-            .map(|s| {
-                s.fields
-                    .iter()
-                    .map(|(_, fty)| type_size_bytes(fty, structs))
-                    .sum::<usize>()
-                    .max(8)
-            })
-            .unwrap_or(8),
-        _ => 8,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MemWidth {
+    B1,
+    B4,
+    B8,
+}
+
+fn mem_width_for_size(sz: usize) -> MemWidth {
+    match sz {
+        1 => MemWidth::B1,
+        4 => MemWidth::B4,
+        _ => MemWidth::B8,
     }
+}
+
+fn mem_width_for_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> MemWidth {
+    mem_width_for_size(type_size_bytes(ty, layouts))
+}
+
+fn type_size_bytes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
+    layout_of(ty, layouts).size
+}
+
+fn type_align_bytes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
+    layout_of(ty, layouts).align.max(1)
+}
+
+fn array_elem_stride(elem_ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
+    let elem_l = layout_of(elem_ty, layouts);
+    let align = elem_l.align.max(1);
+    (elem_l.size + align - 1) & !(align - 1)
+}
+
+fn field_layout<'a>(
+    struct_name: &str,
+    field: &str,
+    layouts: &'a HashMap<String, StructLayout>,
+) -> Option<&'a FieldLayout> {
+    layouts
+        .get(struct_name)
+        .and_then(|s| s.fields.iter().find(|f| f.name == field))
 }
 
 fn field_byte_offset(
     struct_name: &str,
     field: &str,
-    structs: &HashMap<String, StructInfo>,
+    layouts: &HashMap<String, StructLayout>,
 ) -> usize {
-    let mut off = 0;
-    if let Some(info) = structs.get(struct_name) {
-        for (fname, fty) in &info.fields {
-            if fname == field {
-                return off;
+    field_layout(struct_name, field, layouts)
+        .map(|f| f.offset)
+        .unwrap_or(0)
+}
+
+fn place_type(
+    place: &Place,
+    func: &MirFunction,
+    layouts: &HashMap<String, StructLayout>,
+) -> Option<Type> {
+    match place {
+        Place::Local(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+        Place::Static(_) => None,
+        Place::Deref(lid) => match &func.locals.get(*lid)?.ty {
+            Type::Ref { inner, .. } | Type::Box(inner) | Type::RawPtr { inner, .. } => {
+                Some((**inner).clone())
             }
-            off += type_size_bytes(fty, structs);
+            _ => None,
+        },
+        Place::Field {
+            struct_name, field, ..
+        } => field_layout(struct_name, field, layouts).map(|f| f.ty.clone()),
+        Place::Index {
+            base, through_ptr, ..
+        } => {
+            let base_ty = place_type(base, func, layouts)?;
+            if *through_ptr {
+                match base_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) | Type::RawPtr { inner, .. } => {
+                        match *inner {
+                            Type::Array { elem, .. } => Some(*elem),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                match base_ty {
+                    Type::Array { elem, .. } => Some(*elem),
+                    _ => None,
+                }
+            }
         }
     }
-    off
+}
+
+fn operand_type(
+    op: &Operand,
+    func: &MirFunction,
+    layouts: &HashMap<String, StructLayout>,
+) -> Option<Type> {
+    match op {
+        Operand::ConstInt(_, ty) => Some(ty.clone()),
+        Operand::ConstFloat(_, ty) => Some(ty.clone()),
+        Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::Unit => Some(Type::Unit),
+        Operand::Move(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+        Operand::Copy(place) => place_type(place, func, layouts),
+        Operand::ConstStr(_) | Operand::ConstCStr(_) | Operand::FnAddr(_) => None,
+    }
+}
+
+fn is_i32_operand(
+    op: &Operand,
+    func: &MirFunction,
+    layouts: &HashMap<String, StructLayout>,
+) -> bool {
+    matches!(operand_type(op, func, layouts), Some(Type::I32))
 }
 
 // ============================================================================
@@ -714,7 +946,6 @@ enum Loc {
 
 struct FnLayout {
     locs: Vec<Loc>,
-    local_sizes: Vec<usize>,
     callee_saved_used: Vec<Reg>,
     use_frame_ptr: bool,
     frame_size: u32,
@@ -763,19 +994,20 @@ fn find_fused_cmp_local(bb: &BasicBlock, local_reads: &[usize]) -> Option<LocalI
     None
 }
 
-fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo>) -> FnLayout {
+fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
     let n_locals = func.locals.len();
     let mut addr_taken = vec![false; n_locals];
     let mut is_leaf = true;
     let mut max_call_args: usize = 0;
     let mut uses_div = false;
-    let mut uses_rcx_special = false; // variable shift or rep movsq/stosq
+    let mut uses_rcx_special = false; // variable shift or rep movsb/stos*
+    let mut uses_rep_string = false; // rep movsb/stos* clobbers rdi/rsi/rcx
     let mut local_reads = vec![0usize; n_locals];
 
     let local_sizes: Vec<usize> = func
         .locals
         .iter()
-        .map(|d| type_size_bytes(&d.ty, structs))
+        .map(|d| type_size_bytes(&d.ty, ctx.layouts))
         .collect();
 
     // Estimate block weights (blocks inside loops get 16x weight)
@@ -947,9 +1179,16 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                     );
                     match rval {
                         Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) => {
-                            if let Operand::Copy(Place::Local(src)) | Operand::Move(src) = op {
-                                if local_sizes[*src] > 8 {
+                            if let Some(pty) = place_type(place, func, ctx.layouts) {
+                                if is_aggregate_ty(&pty) {
                                     uses_rcx_special = true;
+                                    uses_rep_string = true;
+                                }
+                            }
+                            if let Operand::Copy(Place::Local(src)) | Operand::Move(src) = op {
+                                if local_sizes[*src] > 8 || is_aggregate_ty(&func.locals[*src].ty) {
+                                    uses_rcx_special = true;
+                                    uses_rep_string = true;
                                 }
                             }
                             bump_operand(
@@ -961,9 +1200,13 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                                 &mut local_blocks,
                             );
                         }
-                        Rvalue::BoxNew { value, .. } => {
+                        Rvalue::BoxNew { value, inner_ty } => {
                             is_leaf = false;
                             max_call_args = max_call_args.max(1);
+                            if is_aggregate_ty(inner_ty) {
+                                uses_rcx_special = true;
+                                uses_rep_string = true;
+                            }
                             bump_operand(
                                 value,
                                 w,
@@ -975,6 +1218,7 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                         }
                         Rvalue::ArrayRepeat { value, .. } => {
                             uses_rcx_special = true;
+                            uses_rep_string = true;
                             bump_operand(
                                 value,
                                 w,
@@ -1026,8 +1270,14 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                                 false,
                             );
                         }
-                        Rvalue::StructInit { fields, .. } => {
-                            for (_, fop) in fields {
+                        Rvalue::StructInit { name, fields } => {
+                            for (fname, fop) in fields {
+                                if let Some(fl) = field_layout(name, fname, ctx.layouts) {
+                                    if is_aggregate_ty(&fl.ty) {
+                                        uses_rcx_special = true;
+                                        uses_rep_string = true;
+                                    }
+                                }
                                 bump_operand(
                                     fop,
                                     w,
@@ -1161,7 +1411,10 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
     let callee_saved_pool = [Reg::Rbx, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
     let mut caller_saved_pool: Vec<Reg> = Vec::with_capacity(7);
     if is_leaf {
-        caller_saved_pool.extend_from_slice(&[Reg::R8, Reg::R9, Reg::R10, Reg::Rdi, Reg::Rsi]);
+        caller_saved_pool.extend_from_slice(&[Reg::R8, Reg::R9, Reg::R10]);
+        if !uses_rep_string {
+            caller_saved_pool.extend_from_slice(&[Reg::Rdi, Reg::Rsi]);
+        }
         if !uses_div {
             caller_saved_pool.push(Reg::Rdx);
         }
@@ -1171,9 +1424,14 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
     } else {
         // In non-leaf functions, R10 is NEVER a SysV arg reg, and any SysV arg reg
         // with index >= max_call_args is never clobbered during call arg marshaling!
+        let min_free_arg_idx = if uses_rep_string {
+            max_call_args.max(2)
+        } else {
+            max_call_args
+        };
         caller_saved_pool.push(Reg::R10);
         for (i, &r) in SYSV_ARG_REGS.iter().enumerate().rev() {
-            if i >= max_call_args {
+            if i >= min_free_arg_idx {
                 if r == Reg::Rdx && uses_div {
                     continue;
                 }
@@ -1189,7 +1447,7 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
         if fused_cmp_local[lid] || addr_taken[lid] || local_sizes[lid] > 8 {
             return false;
         }
-        !matches!(func.locals[lid].ty, Type::Array { .. } | Type::Struct(_))
+        !is_aggregate_ty(&func.locals[lid].ty)
     };
 
     let mut locs: Vec<Option<Loc>> = vec![None; n_locals];
@@ -1250,8 +1508,9 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
         if let Some(loc) = locs[lid] {
             final_locs.push(loc);
         } else if !fused_cmp_local[lid] && (weights[lid] > 0 || func.params.contains(&lid)) {
-            let sz = local_sizes[lid];
-            total_stack += sz;
+            let sz = local_sizes[lid].max(1);
+            let align = type_align_bytes(&func.locals[lid].ty, ctx.layouts);
+            total_stack = (total_stack + sz + align - 1) & !(align - 1);
             final_locs.push(Loc::Stack(-(total_stack as i32)));
         } else {
             final_locs.push(Loc::Stack(0));
@@ -1275,7 +1534,6 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
 
     FnLayout {
         locs: final_locs,
-        local_sizes,
         callee_saved_used,
         use_frame_ptr,
         frame_size,
@@ -1431,6 +1689,7 @@ fn try_emit_shrink_wrapped_entry(
     asm: &mut X64Emitter,
     func: &MirFunction,
     layout: &FnLayout,
+    ctx: &BackendCtx,
 ) -> Option<BlockId> {
     // Only beneficial when prologue has work to skip (callee-saved pushes or frame setup)
     if layout.use_frame_ptr || layout.callee_saved_used.is_empty() || func.blocks.len() < 2 {
@@ -1489,10 +1748,19 @@ fn try_emit_shrink_wrapped_entry(
 
     // Emit fast early-return guard BEFORE prologue!
     let is_unsigned = is_unsigned_operand(lhs, func);
+    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
     if let Some(imm) = rhs_imm {
-        asm.emit_alu_ri(7, lhs_reg, imm as i64);
+        if is_i32 {
+            asm.emit_alu_ri32(7, lhs_reg, imm);
+        } else {
+            asm.emit_alu_ri(7, lhs_reg, imm as i64);
+        }
     } else if let Some(rr) = rhs_reg {
-        asm.emit_alu_rr(0x39, lhs_reg, rr);
+        if is_i32 {
+            asm.emit_alu_rr32(0x39, lhs_reg, rr);
+        } else {
+            asm.emit_alu_rr(0x39, lhs_reg, rr);
+        }
     }
     let jcc = cmp_op_to_jcc(cmp_op, is_unsigned);
     let j_prologue = asm.emit_jcc_placeholder(jcc ^ 1);
@@ -1500,6 +1768,9 @@ fn try_emit_shrink_wrapped_entry(
     // Fast early return: 0 pushes, 0 pops!
     match ret_op {
         None => asm.emit_xor_r32_r32(Reg::Rax, Reg::Rax),
+        Some(Operand::ConstInt(v, Type::I32)) => {
+            asm.emit_mov_r_imm64(Reg::Rax, (*v as i32 as u32) as u64)
+        }
         Some(Operand::ConstInt(v, _)) => asm.emit_mov_r_imm64(Reg::Rax, *v as u64),
         Some(Operand::ConstBool(b)) => asm.emit_mov_r_imm64(Reg::Rax, if *b { 1 } else { 0 }),
         Some(op) => {
@@ -1517,12 +1788,12 @@ fn try_emit_shrink_wrapped_entry(
 fn emit_function(
     asm: &mut X64Emitter,
     func: &MirFunction,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     call_fixups: &mut Vec<(usize, String)>,
     overflow_checks: bool,
 ) -> Result<(), Diagnostic> {
-    let layout = analyze_and_allocate(func, structs);
-    let shrink_target = try_emit_shrink_wrapped_entry(asm, func, &layout);
+    let layout = analyze_and_allocate(func, ctx);
+    let shrink_target = try_emit_shrink_wrapped_entry(asm, func, &layout, ctx);
     emit_prologue(asm, &layout);
 
     // Move incoming SysV register arguments into their allocated locations.
@@ -1533,7 +1804,8 @@ fn emit_function(
             let src_reg = SYSV_ARG_REGS[idx];
             match layout.locs[pid] {
                 Loc::Stack(off) => {
-                    asm.emit_mov_mem_r(Reg::Rbp, off, src_reg);
+                    let w = mem_width_for_type(&func.locals[pid].ty, ctx.layouts);
+                    asm.emit_mov_mem_r_w(w, Reg::Rbp, off, src_reg);
                 }
                 Loc::Reg(dst_reg) => {
                     reg_moves.push((src_reg, dst_reg));
@@ -1546,11 +1818,12 @@ fn emit_function(
     // Incoming stack arguments (> 6) live at [rbp + 16 + (n-6)*8]
     for (idx, &pid) in func.params.iter().enumerate().skip(6) {
         let arg_off = 16 + ((idx - 6) as i32) * 8;
+        let w = mem_width_for_type(&func.locals[pid].ty, ctx.layouts);
         match layout.locs[pid] {
-            Loc::Reg(dst_reg) => asm.emit_mov_r_mem(dst_reg, Reg::Rbp, arg_off),
+            Loc::Reg(dst_reg) => asm.emit_mov_r_mem_w(w, dst_reg, Reg::Rbp, arg_off),
             Loc::Stack(off) => {
-                asm.emit_mov_r_mem(Reg::Rax, Reg::Rbp, arg_off);
-                asm.emit_mov_mem_r(Reg::Rbp, off, Reg::Rax);
+                asm.emit_mov_r_mem_w(w, Reg::Rax, Reg::Rbp, arg_off);
+                asm.emit_mov_mem_r_w(w, Reg::Rbp, off, Reg::Rax);
             }
         }
     }
@@ -1612,7 +1885,7 @@ fn emit_function(
                 stmt,
                 func,
                 &layout,
-                structs,
+                ctx,
                 call_fixups,
                 &mut trap_fixups,
                 overflow_checks,
@@ -1632,7 +1905,7 @@ fn emit_function(
                 else_bb,
             } => {
                 if let Some((cmp_op, lhs, rhs, is_unsigned)) = fused_cmp {
-                    emit_cmp_operands(asm, lhs, rhs, &layout, structs);
+                    emit_cmp_operands(asm, lhs, rhs, func, &layout, ctx);
                     let jcc = cmp_op_to_jcc(cmp_op, is_unsigned);
                     if Some(*then_bb) == next_bb_id {
                         // Fall through to then_bb, jump to else_bb on inverted condition
@@ -1649,7 +1922,8 @@ fn emit_function(
                         jmp_fixups.push((else_fp, *else_bb));
                     }
                 } else {
-                    let reg = eval_operand_to_reg_or_scratch(asm, cond, Reg::Rax, &layout, structs);
+                    let reg =
+                        eval_operand_to_reg_or_scratch(asm, cond, Reg::Rax, func, &layout, ctx);
                     asm.emit_test_rr(reg, reg);
                     if Some(*then_bb) == next_bb_id {
                         let fp = asm.emit_jcc_placeholder(0x84); // je else_bb
@@ -1667,7 +1941,7 @@ fn emit_function(
             }
             Terminator::Return(opt) => {
                 if let Some(op) = opt {
-                    emit_load_operand_into(asm, op, Reg::Rax, &layout, structs);
+                    emit_load_operand_into(asm, op, Reg::Rax, func, &layout, ctx);
                 } else {
                     asm.emit_xor_r32_r32(Reg::Rax, Reg::Rax);
                 }
@@ -1731,20 +2005,31 @@ fn emit_cmp_operands(
     asm: &mut X64Emitter,
     lhs: &Operand,
     rhs: &Operand,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) {
-    let lhs_reg = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, layout, structs);
+    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
+    let lhs_reg = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, func, layout, ctx);
     if let Some(imm) = operand_imm32(rhs) {
-        asm.emit_alu_ri(7, lhs_reg, imm as i64); // cmp lhs_reg, imm
+        if is_i32 {
+            asm.emit_alu_ri32(7, lhs_reg, imm); // cmp lhs_reg32, imm32
+        } else {
+            asm.emit_alu_ri(7, lhs_reg, imm as i64); // cmp lhs_reg64, imm32
+        }
     } else {
-        let rhs_reg = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, layout, structs);
-        asm.emit_alu_rr(0x39, lhs_reg, rhs_reg); // cmp lhs_reg, rhs_reg
+        let rhs_reg = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
+        if is_i32 {
+            asm.emit_alu_rr32(0x39, lhs_reg, rhs_reg); // cmp lhs_reg32, rhs_reg32
+        } else {
+            asm.emit_alu_rr(0x39, lhs_reg, rhs_reg); // cmp lhs_reg64, rhs_reg64
+        }
     }
 }
 
 fn operand_imm32(op: &Operand) -> Option<i32> {
     match op {
+        Operand::ConstInt(v, Type::I32) => Some(*v as i32),
         Operand::ConstInt(v, _) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => Some(*v as i32),
         Operand::ConstBool(b) => Some(if *b { 1 } else { 0 }),
         _ => None,
@@ -1757,8 +2042,9 @@ fn eval_operand_to_reg_or_scratch(
     asm: &mut X64Emitter,
     op: &Operand,
     scratch: Reg,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) -> Reg {
     match op {
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => {
@@ -1768,8 +2054,37 @@ fn eval_operand_to_reg_or_scratch(
         }
         _ => {}
     }
-    emit_load_operand_into(asm, op, scratch, layout, structs);
+    emit_load_operand_into(asm, op, scratch, func, layout, ctx);
     scratch
+}
+
+fn emit_copy_bytes(asm: &mut X64Emitter, size: usize) {
+    if size == 0 {
+        return;
+    }
+    asm.emit_mov_r_imm64(Reg::Rcx, size as u64);
+    asm.emit(&[0xFC, 0xF3, 0xA4]); // cld; rep movsb
+}
+
+fn emit_operand_addr_into(
+    asm: &mut X64Emitter,
+    op: &Operand,
+    dst: Reg,
+    func: &MirFunction,
+    layout: &FnLayout,
+    ctx: &BackendCtx,
+) {
+    match op {
+        Operand::Move(lid) => {
+            if let Loc::Stack(off) = layout.locs[*lid] {
+                asm.emit_lea_r_mem(dst, Reg::Rbp, off);
+            }
+        }
+        Operand::Copy(place) => {
+            emit_place_addr_into(asm, place, dst, func, layout, ctx);
+        }
+        _ => {}
+    }
 }
 
 fn emit_stmt(
@@ -1777,7 +2092,7 @@ fn emit_stmt(
     stmt: &MirStmt,
     func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     call_fixups: &mut Vec<(usize, String)>,
     trap_fixups: &mut Vec<usize>,
     overflow_checks: bool,
@@ -1793,22 +2108,22 @@ fn emit_stmt(
                     let fp = asm.emit_call_placeholder();
                     call_fixups.push((fp, "__ichor_free".into()));
                 } else {
-                    emit_drop_local(asm, *lid, ty, layout, structs, call_fixups);
+                    emit_drop_local(asm, *lid, ty, layout, ctx, call_fixups);
                 }
             }
             _ => {
-                emit_place_addr_into(asm, place, Reg::Rax, layout, structs);
+                emit_place_addr_into(asm, place, Reg::Rax, func, layout, ctx);
                 if *shallow {
                     asm.emit_mov_r_mem(Reg::Rdi, Reg::Rax, 0);
                     let fp = asm.emit_call_placeholder();
                     call_fixups.push((fp, "__ichor_free".into()));
                 } else {
-                    emit_drop_ptr_value(asm, Reg::Rax, ty, structs, call_fixups);
+                    emit_drop_ptr_value(asm, Reg::Rax, ty, ctx, call_fixups);
                 }
             }
         },
         MirStmt::BoundsCheck { index, len } => {
-            let idx_reg = eval_operand_to_reg_or_scratch(asm, index, Reg::Rax, layout, structs);
+            let idx_reg = eval_operand_to_reg_or_scratch(asm, index, Reg::Rax, func, layout, ctx);
             if *len <= i32::MAX as usize {
                 asm.emit_alu_ri(7, idx_reg, *len as i64); // cmp idx_reg, len
             } else {
@@ -1828,7 +2143,7 @@ fn emit_stmt(
             }
             // Push extra stack args in reverse order
             for arg in args.iter().skip(6).rev() {
-                let r = eval_operand_to_reg_or_scratch(asm, arg, Reg::Rax, layout, structs);
+                let r = eval_operand_to_reg_or_scratch(asm, arg, Reg::Rax, func, layout, ctx);
                 asm.emit_push(r);
             }
 
@@ -1839,7 +2154,7 @@ fn emit_stmt(
             let reg_count = args.len().min(6);
             for (i, arg) in args.iter().take(reg_count).enumerate() {
                 let target = SYSV_ARG_REGS[i];
-                emit_load_operand_into(asm, arg, target, layout, structs);
+                emit_load_operand_into(asm, arg, target, func, layout, ctx);
             }
 
             let fp = asm.emit_call_placeholder();
@@ -1853,52 +2168,76 @@ fn emit_stmt(
             if let Some(d) = dest {
                 match layout.locs[*d] {
                     Loc::Reg(r) => asm.emit_mov_rr(r, Reg::Rax),
-                    Loc::Stack(off) => asm.emit_mov_mem_r(Reg::Rbp, off, Reg::Rax),
+                    Loc::Stack(off) => {
+                        let w = mem_width_for_type(&func.locals[*d].ty, ctx.layouts);
+                        asm.emit_mov_mem_r_w(w, Reg::Rbp, off, Reg::Rax);
+                    }
                 }
             }
         }
         MirStmt::Assign(place, rval) => match rval {
             Rvalue::BoxNew { value, inner_ty } => {
-                let sz = type_size_bytes(inner_ty, structs);
+                let sz = type_size_bytes(inner_ty, ctx.layouts);
                 // Allocate `sz` bytes via __ichor_alloc
-                asm.emit_mov_r_imm64(Reg::Rdi, sz as u64);
+                asm.emit_mov_r_imm64(Reg::Rdi, sz.max(1) as u64);
                 let fp = asm.emit_call_placeholder();
                 call_fixups.push((fp, "__ichor_alloc".into()));
                 // rax = newly allocated pointer
-                if sz <= 8 {
-                    let val_r = eval_operand_to_reg_or_scratch(asm, value, Reg::R11, layout, structs);
-                    asm.emit_mov_mem_r(Reg::Rax, 0, val_r);
-                } else if let Operand::Copy(Place::Local(src)) | Operand::Move(src) = value {
-                    if let Loc::Stack(src_off) = layout.locs[*src] {
-                        let qwords = (sz / 8) as u64;
+                if is_aggregate_ty(inner_ty) {
+                    if let Operand::Copy(Place::Local(src)) | Operand::Move(src) = value {
+                        if let Loc::Stack(src_off) = layout.locs[*src] {
+                            asm.emit_mov_rr(Reg::Rdi, Reg::Rax);
+                            asm.emit_lea_r_mem(Reg::Rsi, Reg::Rbp, src_off);
+                            emit_copy_bytes(asm, sz);
+                            // Note: rax still holds the original pointer!
+                        }
+                    } else {
+                        asm.emit_push(Reg::Rax);
+                        emit_operand_addr_into(asm, value, Reg::Rsi, func, layout, ctx);
+                        asm.emit_pop(Reg::Rax);
                         asm.emit_mov_rr(Reg::Rdi, Reg::Rax);
-                        asm.emit_lea_r_mem(Reg::Rsi, Reg::Rbp, src_off);
-                        asm.emit_mov_r_imm64(Reg::Rcx, qwords);
-                        asm.emit(&[0xFC, 0xF3, 0x48, 0xA5]); // cld; rep movsq
-                        // Note: rax still holds the original pointer!
+                        emit_copy_bytes(asm, sz);
                     }
+                } else {
+                    let val_r =
+                        eval_operand_to_reg_or_scratch(asm, value, Reg::R11, func, layout, ctx);
+                    let w = mem_width_for_type(inner_ty, ctx.layouts);
+                    asm.emit_mov_mem_r_w(w, Reg::Rax, 0, val_r);
                 }
-                emit_store_place_reg(asm, place, Reg::Rax, layout, structs);
+                emit_store_place_reg(asm, place, Reg::Rax, func, layout, ctx);
             }
-            Rvalue::ArrayRepeat { value, len, .. } => {
+            Rvalue::ArrayRepeat {
+                value,
+                len,
+                elem_ty,
+            } => {
                 if let Place::Local(lid) = place {
                     if let Loc::Stack(off) = layout.locs[*lid] {
-                        emit_load_operand_into(asm, value, Reg::Rax, layout, structs);
+                        emit_load_operand_into(asm, value, Reg::Rax, func, layout, ctx);
                         asm.emit_lea_r_mem(Reg::Rdi, Reg::Rbp, off);
                         asm.emit_mov_r_imm64(Reg::Rcx, *len as u64);
-                        asm.emit(&[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosq
+                        match array_elem_stride(elem_ty, ctx.layouts) {
+                            1 => asm.emit(&[0xFC, 0xF3, 0xAA]),       // cld; rep stosb
+                            4 => asm.emit(&[0xFC, 0xF3, 0xAB]),       // cld; rep stosd
+                            _ => asm.emit(&[0xFC, 0xF3, 0x48, 0xAB]), // cld; rep stosq
+                        }
                     }
                 }
             }
-            Rvalue::ArrayInit { elems, .. } => {
+            Rvalue::ArrayInit { elems, elem_ty } => {
                 if let Place::Local(lid) = place {
                     if let Loc::Stack(base_off) = layout.locs[*lid] {
+                        let stride = array_elem_stride(elem_ty, ctx.layouts) as i32;
+                        let w = mem_width_for_type(elem_ty, ctx.layouts);
                         for (i, e) in elems.iter().enumerate() {
+                            let disp = base_off + (i as i32) * stride;
                             if let Some(imm) = operand_imm32(e) {
-                                asm.emit_mov_mem_imm32(Reg::Rbp, base_off + (i as i32) * 8, imm);
+                                asm.emit_mov_mem_imm_w(w, Reg::Rbp, disp, imm);
                             } else {
-                                let r = eval_operand_to_reg_or_scratch(asm, e, Reg::Rax, layout, structs);
-                                asm.emit_mov_mem_r(Reg::Rbp, base_off + (i as i32) * 8, r);
+                                let r = eval_operand_to_reg_or_scratch(
+                                    asm, e, Reg::Rax, func, layout, ctx,
+                                );
+                                asm.emit_mov_mem_r_w(w, Reg::Rbp, disp, r);
                             }
                         }
                     }
@@ -1908,36 +2247,59 @@ fn emit_stmt(
                 if let Place::Local(lid) = place {
                     if let Loc::Stack(base_off) = layout.locs[*lid] {
                         for (fname, fop) in fields {
-                            let foff = field_byte_offset(name, fname, structs) as i32;
-                            if let Some(imm) = operand_imm32(fop) {
-                                asm.emit_mov_mem_imm32(Reg::Rbp, base_off + foff, imm);
+                            let Some(fl) = field_layout(name, fname, ctx.layouts) else {
+                                continue;
+                            };
+                            let foff = fl.offset as i32;
+                            if is_aggregate_ty(&fl.ty) {
+                                emit_operand_addr_into(asm, fop, Reg::Rsi, func, layout, ctx);
+                                asm.emit_lea_r_mem(Reg::Rdi, Reg::Rbp, base_off + foff);
+                                emit_copy_bytes(asm, fl.size);
                             } else {
-                                let r = eval_operand_to_reg_or_scratch(asm, fop, Reg::Rax, layout, structs);
-                                asm.emit_mov_mem_r(Reg::Rbp, base_off + foff, r);
+                                let w = mem_width_for_type(&fl.ty, ctx.layouts);
+                                if let Some(imm) = operand_imm32(fop) {
+                                    asm.emit_mov_mem_imm_w(w, Reg::Rbp, base_off + foff, imm);
+                                } else {
+                                    let r = eval_operand_to_reg_or_scratch(
+                                        asm, fop, Reg::Rax, func, layout, ctx,
+                                    );
+                                    asm.emit_mov_mem_r_w(w, Reg::Rbp, base_off + foff, r);
+                                }
                             }
                         }
                     } else if let Loc::Reg(dst_reg) = layout.locs[*lid] {
                         if let Some((_, fop)) = fields.first() {
-                            emit_load_operand_into(asm, fop, dst_reg, layout, structs);
+                            emit_load_operand_into(asm, fop, dst_reg, func, layout, ctx);
                         }
                     }
                 }
             }
-            Rvalue::Use(Operand::Copy(Place::Local(src)))
-            | Rvalue::Use(Operand::Move(src))
-                if matches!(place, Place::Local(_)) && layout.local_sizes[*src] > 8 =>
+            Rvalue::Use(op)
+                if place_type(place, func, ctx.layouts)
+                    .as_ref()
+                    .is_some_and(is_aggregate_ty) =>
             {
-                if let Place::Local(dst) = place {
+                let dst_ty = place_type(place, func, ctx.layouts).unwrap();
+                let sz = type_size_bytes(&dst_ty, ctx.layouts);
+                if let (
+                    Place::Local(dst),
+                    Operand::Copy(Place::Local(src)) | Operand::Move(src),
+                ) = (place, op)
+                {
                     if let (Loc::Stack(dst_off), Loc::Stack(src_off)) =
                         (layout.locs[*dst], layout.locs[*src])
                     {
-                        let qwords = (layout.local_sizes[*src] / 8) as u64;
                         asm.emit_lea_r_mem(Reg::Rdi, Reg::Rbp, dst_off);
                         asm.emit_lea_r_mem(Reg::Rsi, Reg::Rbp, src_off);
-                        asm.emit_mov_r_imm64(Reg::Rcx, qwords);
-                        asm.emit(&[0xFC, 0xF3, 0x48, 0xA5]); // cld; rep movsq
+                        emit_copy_bytes(asm, sz);
+                        return Ok(());
                     }
                 }
+                emit_operand_addr_into(asm, op, Reg::Rax, func, layout, ctx);
+                asm.emit_push(Reg::Rax);
+                emit_place_addr_into(asm, place, Reg::Rdi, func, layout, ctx);
+                asm.emit_pop(Reg::Rsi);
+                emit_copy_bytes(asm, sz);
             }
             _ => {
                 // Fast path: destination is a register local
@@ -1949,7 +2311,7 @@ fn emit_stmt(
                             dst_reg,
                             func,
                             layout,
-                            structs,
+                            ctx,
                             trap_fixups,
                             overflow_checks,
                         );
@@ -1959,13 +2321,13 @@ fn emit_stmt(
                 // Fast path: storing an immediate directly to an indexed array or stack slot
                 if let Rvalue::Use(op) = rval {
                     if let Some(imm) = operand_imm32(op) {
-                        if try_emit_store_place_imm32(asm, place, imm, layout, structs) {
+                        if try_emit_store_place_imm32(asm, place, imm, func, layout, ctx) {
                             return Ok(());
                         }
                     }
                     if let Operand::Copy(Place::Local(src_lid)) | Operand::Move(src_lid) = op {
                         if let Loc::Reg(src_reg) = layout.locs[*src_lid] {
-                            emit_store_place_reg(asm, place, src_reg, layout, structs);
+                            emit_store_place_reg(asm, place, src_reg, func, layout, ctx);
                             return Ok(());
                         }
                     }
@@ -1976,11 +2338,11 @@ fn emit_stmt(
                     Reg::Rax,
                     func,
                     layout,
-                    structs,
+                    ctx,
                     trap_fixups,
                     overflow_checks,
                 );
-                emit_store_place_reg(asm, place, Reg::Rax, layout, structs);
+                emit_store_place_reg(asm, place, Reg::Rax, func, layout, ctx);
             }
         },
     }
@@ -1992,12 +2354,12 @@ fn emit_drop_local(
     lid: LocalId,
     ty: &Type,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     call_fixups: &mut Vec<(usize, String)>,
 ) {
     match ty {
         Type::Box(inner) => {
-            if !inner.needs_drop(structs) {
+            if !inner.needs_drop(ctx.structs) {
                 match layout.locs[lid] {
                     Loc::Reg(r) => asm.emit_mov_rr(Reg::Rdi, r),
                     Loc::Stack(off) => asm.emit_mov_r_mem(Reg::Rdi, Reg::Rbp, off),
@@ -2013,7 +2375,7 @@ fn emit_drop_local(
                 // Push ptr across inner drop
                 asm.emit_push(Reg::Rax);
                 asm.emit_alu_ri(5, Reg::Rsp, 8); // align 16
-                emit_drop_ptr_value(asm, Reg::Rax, inner, structs, call_fixups);
+                emit_drop_ptr_value(asm, Reg::Rax, inner, ctx, call_fixups);
                 asm.emit_alu_ri(0, Reg::Rsp, 8);
                 asm.emit_pop(Reg::Rdi);
                 let fp = asm.emit_call_placeholder();
@@ -2022,25 +2384,25 @@ fn emit_drop_local(
         }
         Type::Struct(name) => {
             if let Loc::Stack(base_off) = layout.locs[lid] {
-                if let Some(info) = structs.get(name) {
+                if let Some(info) = ctx.structs.get(name) {
                     for (fname, fty) in &info.fields {
-                        if fty.needs_drop(structs) {
-                            let foff = field_byte_offset(name, fname, structs) as i32;
+                        if fty.needs_drop(ctx.structs) {
+                            let foff = field_byte_offset(name, fname, ctx.layouts) as i32;
                             asm.emit_lea_r_mem(Reg::Rax, Reg::Rbp, base_off + foff);
-                            emit_drop_ptr_value(asm, Reg::Rax, fty, structs, call_fixups);
+                            emit_drop_ptr_value(asm, Reg::Rax, fty, ctx, call_fixups);
                         }
                     }
                 }
             }
         }
         Type::Array { elem, len } => {
-            if elem.needs_drop(structs) {
+            if elem.needs_drop(ctx.structs) {
                 if let Loc::Stack(base_off) = layout.locs[lid] {
-                    let elem_sz = type_size_bytes(elem, structs) as i32;
+                    let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
                     for i in 0..*len {
                         let eoff = (i as i32) * elem_sz;
                         asm.emit_lea_r_mem(Reg::Rax, Reg::Rbp, base_off + eoff);
-                        emit_drop_ptr_value(asm, Reg::Rax, elem, structs, call_fixups);
+                        emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
                     }
                 }
             }
@@ -2053,17 +2415,17 @@ fn emit_drop_ptr_value(
     asm: &mut X64Emitter,
     addr_reg: Reg,
     ty: &Type,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     call_fixups: &mut Vec<(usize, String)>,
 ) {
     match ty {
         Type::Box(inner) => {
             // [addr_reg] holds the heap pointer
             asm.emit_mov_r_mem(Reg::Rdi, addr_reg, 0);
-            if inner.needs_drop(structs) {
+            if inner.needs_drop(ctx.structs) {
                 asm.emit_push(Reg::Rdi);
                 asm.emit_alu_ri(5, Reg::Rsp, 8);
-                emit_drop_ptr_value(asm, Reg::Rdi, inner, structs, call_fixups);
+                emit_drop_ptr_value(asm, Reg::Rdi, inner, ctx, call_fixups);
                 asm.emit_alu_ri(0, Reg::Rsp, 8);
                 asm.emit_pop(Reg::Rdi);
             }
@@ -2071,10 +2433,10 @@ fn emit_drop_ptr_value(
             call_fixups.push((fp, "__ichor_free".into()));
         }
         Type::Struct(name) => {
-            if let Some(info) = structs.get(name) {
+            if let Some(info) = ctx.structs.get(name) {
                 for (fname, fty) in &info.fields {
-                    if fty.needs_drop(structs) {
-                        let foff = field_byte_offset(name, fname, structs) as i32;
+                    if fty.needs_drop(ctx.structs) {
+                        let foff = field_byte_offset(name, fname, ctx.layouts) as i32;
                         asm.emit_push(addr_reg);
                         asm.emit_alu_ri(5, Reg::Rsp, 8);
                         if foff > 0 {
@@ -2082,7 +2444,7 @@ fn emit_drop_ptr_value(
                         } else {
                             asm.emit_mov_rr(Reg::Rax, addr_reg);
                         }
-                        emit_drop_ptr_value(asm, Reg::Rax, fty, structs, call_fixups);
+                        emit_drop_ptr_value(asm, Reg::Rax, fty, ctx, call_fixups);
                         asm.emit_alu_ri(0, Reg::Rsp, 8);
                         asm.emit_pop(addr_reg);
                     }
@@ -2090,8 +2452,8 @@ fn emit_drop_ptr_value(
             }
         }
         Type::Array { elem, len } => {
-            if elem.needs_drop(structs) {
-                let elem_sz = type_size_bytes(elem, structs) as i32;
+            if elem.needs_drop(ctx.structs) {
+                let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
                 for i in 0..*len {
                     let eoff = (i as i32) * elem_sz;
                     asm.emit_push(addr_reg);
@@ -2101,7 +2463,7 @@ fn emit_drop_ptr_value(
                     } else {
                         asm.emit_mov_rr(Reg::Rax, addr_reg);
                     }
-                    emit_drop_ptr_value(asm, Reg::Rax, elem, structs, call_fixups);
+                    emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
                     asm.emit_alu_ri(0, Reg::Rsp, 8);
                     asm.emit_pop(addr_reg);
                 }
@@ -2118,30 +2480,67 @@ fn emit_rvalue_into(
     dst: Reg,
     func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     trap_fixups: &mut Vec<usize>,
     overflow_checks: bool,
 ) {
     match rval {
-        Rvalue::Use(op) | Rvalue::Cast(op, _) => {
-            emit_load_operand_into(asm, op, dst, layout, structs);
+        Rvalue::Use(op) => {
+            emit_load_operand_into(asm, op, dst, func, layout, ctx);
+        }
+        Rvalue::Cast(op, target_ty) => {
+            let src_ty = operand_type(op, func, ctx.layouts);
+            emit_load_operand_into(asm, op, dst, func, layout, ctx);
+            match (src_ty.as_ref(), target_ty) {
+                (Some(s), t) if s == t => {}
+                (Some(Type::I64 | Type::U64), Type::I32) => {
+                    asm.emit_mov_rr32(dst, dst);
+                }
+                (Some(Type::I32), Type::I64 | Type::U64) => {
+                    asm.emit_movsxd_rr(dst, dst);
+                }
+                (Some(Type::Bool), Type::I32 | Type::I64 | Type::U64) => {
+                    asm.emit_movzx_r_r8(dst, dst);
+                }
+                (Some(Type::I32), Type::Bool) => {
+                    asm.emit_test_rr32(dst, dst);
+                    asm.emit_setcc_movzx(0x95, dst);
+                }
+                (Some(Type::I64 | Type::U64), Type::Bool) => {
+                    asm.emit_test_rr(dst, dst);
+                    asm.emit_setcc_movzx(0x95, dst);
+                }
+                (Some(Type::I64), Type::U64) | (Some(Type::U64), Type::I64) => {}
+                _ => {}
+            }
         }
         Rvalue::Unary(op, inner) => {
-            emit_load_operand_into(asm, inner, dst, layout, structs);
+            let is_i32 = is_i32_operand(inner, func, ctx.layouts);
+            emit_load_operand_into(asm, inner, dst, func, layout, ctx);
             match op {
                 UnaryOp::Neg => {
-                    asm.emit_neg_r(dst);
+                    if is_i32 {
+                        asm.emit_neg_r32(dst);
+                    } else {
+                        asm.emit_neg_r(dst);
+                    }
                     if overflow_checks {
                         let jcc = if is_unsigned_operand(inner, func) {
                             0x82 // jc (CF=1 iff operand != 0)
                         } else {
-                            0x80 // jo (OF=1 iff operand == i64::MIN)
+                            0x80 // jo (OF=1 iff operand == i32::MIN or i64::MIN)
                         };
                         trap_fixups.push(asm.emit_jcc_placeholder(jcc));
                     }
                 }
-                UnaryOp::Not => asm.emit_alu_ri(6, dst, 1), // xor dst, 1
-                UnaryOp::BitNot => asm.emit_alu_ri(6, dst, -1), // xor dst, -1
+                UnaryOp::Not => asm.emit_alu_ri32(6, dst, 1), // xor dst32, 1
+                UnaryOp::BitNot => {
+                    if is_i32 {
+                        asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
+                    } else {
+                        asm.emit_alu_ri(6, dst, -1); // xor dst64, -1
+                    }
+                }
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {
@@ -2153,13 +2552,13 @@ fn emit_rvalue_into(
                 dst,
                 func,
                 layout,
-                structs,
+                ctx,
                 trap_fixups,
                 overflow_checks,
             );
         }
         Rvalue::Ref { place, .. } => {
-            emit_place_addr_into(asm, place, dst, layout, structs);
+            emit_place_addr_into(asm, place, dst, func, layout, ctx);
         }
         _ => {
             asm.emit_xor_r32_r32(dst, dst);
@@ -2179,16 +2578,17 @@ fn emit_binary_into(
     dst: Reg,
     func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
     trap_fixups: &mut Vec<usize>,
     overflow_checks: bool,
 ) {
     let is_unsigned = is_unsigned_operand(lhs, func);
+    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
 
     // Special case: unsigned Mul with overflow checks uses one-operand `mul r64` (rdx:rax = rax * r64, sets CF/OF if rdx != 0)
     if overflow_checks && is_unsigned && matches!(op, BinaryOp::Mul) {
-        emit_load_operand_into(asm, rhs, Reg::R11, layout, structs);
-        emit_load_operand_into(asm, lhs, Reg::Rax, layout, structs);
+        emit_load_operand_into(asm, rhs, Reg::R11, func, layout, ctx);
+        emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
         asm.emit_mul_r(Reg::R11);
         trap_fixups.push(asm.emit_jcc_placeholder(0x82)); // jc trap_ud2
         asm.emit_mov_rr(dst, Reg::Rax);
@@ -2199,12 +2599,20 @@ fn emit_binary_into(
     if matches!(op, BinaryOp::Mul) {
         if let Some(imm) = operand_imm32(rhs) {
             if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
-                emit_load_operand_into(asm, lhs, dst, layout, structs);
-                asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
+                emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
+                if is_i32 {
+                    asm.emit_shift_ri32(4, dst, imm.trailing_zeros() as u8);
+                } else {
+                    asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
+                }
                 return;
             }
-            let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, layout, structs);
-            asm.emit_imul_rri(dst, lhs_r, imm as i64);
+            let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, func, layout, ctx);
+            if is_i32 {
+                asm.emit_imul_rri32(dst, lhs_r, imm);
+            } else {
+                asm.emit_imul_rri(dst, lhs_r, imm as i64);
+            }
             if overflow_checks {
                 trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
             }
@@ -2212,12 +2620,20 @@ fn emit_binary_into(
         }
         if let Some(imm) = operand_imm32(lhs) {
             if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
-                emit_load_operand_into(asm, rhs, dst, layout, structs);
-                asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
+                emit_load_operand_into(asm, rhs, dst, func, layout, ctx);
+                if is_i32 {
+                    asm.emit_shift_ri32(4, dst, imm.trailing_zeros() as u8);
+                } else {
+                    asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
+                }
                 return;
             }
-            let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::Rax, layout, structs);
-            asm.emit_imul_rri(dst, rhs_r, imm as i64);
+            let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::Rax, func, layout, ctx);
+            if is_i32 {
+                asm.emit_imul_rri32(dst, rhs_r, imm);
+            } else {
+                asm.emit_imul_rri(dst, rhs_r, imm as i64);
+            }
             if overflow_checks {
                 trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
             }
@@ -2227,7 +2643,7 @@ fn emit_binary_into(
 
     // Special case: comparisons (materialized boolean)
     if is_comparison_op(op) {
-        emit_cmp_operands(asm, lhs, rhs, layout, structs);
+        emit_cmp_operands(asm, lhs, rhs, func, layout, ctx);
         let setcc = cmp_op_to_jcc(op, is_unsigned) + 0x10;
         asm.emit_setcc_movzx(setcc, dst);
         return;
@@ -2240,7 +2656,7 @@ fn emit_binary_into(
             if let Operand::ConstInt(v, _) = rhs {
                 let u = *v as u64;
                 if u > 0 && u.is_power_of_two() {
-                    emit_load_operand_into(asm, lhs, dst, layout, structs);
+                    emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
                     if matches!(op, BinaryOp::Div) {
                         asm.emit_shift_ri(5, dst, u.trailing_zeros() as u8); // shr
                     } else if (u - 1) <= i32::MAX as u64 {
@@ -2254,8 +2670,19 @@ fn emit_binary_into(
             }
         }
         // Load divisor into R11 first (before clobbering rax/rdx), then dividend into Rax
-        emit_load_operand_into(asm, rhs, Reg::R11, layout, structs);
-        emit_load_operand_into(asm, lhs, Reg::Rax, layout, structs);
+        emit_load_operand_into(asm, rhs, Reg::R11, func, layout, ctx);
+        emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
+        if is_i32 {
+            asm.emit_cdq();
+            asm.emit_idiv_r32(Reg::R11);
+            let res_reg = if matches!(op, BinaryOp::Div) {
+                Reg::Rax
+            } else {
+                Reg::Rdx
+            };
+            asm.emit_mov_rr32(dst, res_reg);
+            return;
+        }
         if is_unsigned {
             asm.emit_xor_r32_r32(Reg::Rdx, Reg::Rdx);
             asm.emit_div_r(Reg::R11);
@@ -2281,21 +2708,30 @@ fn emit_binary_into(
             _ => unreachable!(),
         };
         if let Operand::ConstInt(sh, _) = rhs {
-            emit_load_operand_into(asm, lhs, dst, layout, structs);
-            asm.emit_shift_ri(ext, dst, (*sh as u8) & 63);
+            emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
+            if is_i32 {
+                asm.emit_shift_ri32(ext, dst, (*sh as u8) & 31);
+            } else {
+                asm.emit_shift_ri(ext, dst, (*sh as u8) & 63);
+            }
             return;
         }
         // Variable shift: load rhs into Rcx first if dst might alias rhs
         let tmp_dst = if dst == Reg::Rcx { Reg::Rax } else { dst };
         if operand_is_reg(rhs, tmp_dst, layout) {
-            emit_load_operand_into(asm, rhs, Reg::Rcx, layout, structs);
-            emit_load_operand_into(asm, lhs, tmp_dst, layout, structs);
+            emit_load_operand_into(asm, rhs, Reg::Rcx, func, layout, ctx);
+            emit_load_operand_into(asm, lhs, tmp_dst, func, layout, ctx);
         } else {
-            emit_load_operand_into(asm, lhs, tmp_dst, layout, structs);
-            emit_load_operand_into(asm, rhs, Reg::Rcx, layout, structs);
+            emit_load_operand_into(asm, lhs, tmp_dst, func, layout, ctx);
+            emit_load_operand_into(asm, rhs, Reg::Rcx, func, layout, ctx);
         }
-        asm.emit_shift_rcl(ext, tmp_dst);
-        asm.emit_mov_rr(dst, tmp_dst);
+        if is_i32 {
+            asm.emit_shift_rcl32(ext, tmp_dst);
+            asm.emit_mov_rr32(dst, tmp_dst);
+        } else {
+            asm.emit_shift_rcl(ext, tmp_dst);
+            asm.emit_mov_rr(dst, tmp_dst);
+        }
         return;
     }
 
@@ -2318,9 +2754,9 @@ fn emit_binary_into(
 
     if let Some((ext, rr_op)) = alu_ext {
         if let Some(imm) = operand_imm32(rhs) {
-            // Fast 1-instruction `lea dst, [lhs + imm]` when lhs != dst and op is Add/Sub!
+            // Fast 1-instruction `lea dst, [lhs + imm]` when lhs != dst and op is 64-bit Add/Sub!
             // Disabled when overflow_checks is enabled because `lea` does not update OF/CF.
-            if !overflow_checks && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            if !overflow_checks && !is_i32 && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                 if let Operand::Copy(Place::Local(l)) | Operand::Move(l) = lhs {
                     if let Loc::Reg(lr) = layout.locs[*l] {
                         if lr != dst {
@@ -2337,19 +2773,32 @@ fn emit_binary_into(
                     }
                 }
             }
-            emit_load_operand_into(asm, lhs, dst, layout, structs);
-            asm.emit_alu_ri(ext, dst, imm as i64);
+            emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
+            if is_i32 {
+                asm.emit_alu_ri32(ext, dst, imm);
+            } else {
+                asm.emit_alu_ri(ext, dst, imm as i64);
+            }
             check_add_sub_ovf(asm, trap_fixups);
             return;
         }
         // Commutative: imm on lhs
         if matches!(
             op,
-            BinaryOp::Add | BinaryOp::BitAnd | BinaryOp::And | BinaryOp::BitOr | BinaryOp::Or | BinaryOp::BitXor
+            BinaryOp::Add
+                | BinaryOp::BitAnd
+                | BinaryOp::And
+                | BinaryOp::BitOr
+                | BinaryOp::Or
+                | BinaryOp::BitXor
         ) {
             if let Some(imm) = operand_imm32(lhs) {
-                emit_load_operand_into(asm, rhs, dst, layout, structs);
-                asm.emit_alu_ri(ext, dst, imm as i64);
+                emit_load_operand_into(asm, rhs, dst, func, layout, ctx);
+                if is_i32 {
+                    asm.emit_alu_ri32(ext, dst, imm);
+                } else {
+                    asm.emit_alu_ri(ext, dst, imm as i64);
+                }
                 check_add_sub_ovf(asm, trap_fixups);
                 return;
             }
@@ -2360,27 +2809,46 @@ fn emit_binary_into(
         if operand_is_reg(rhs, dst, layout) && !operand_is_reg(lhs, dst, layout) {
             if matches!(
                 op,
-                BinaryOp::Add | BinaryOp::BitAnd | BinaryOp::And | BinaryOp::BitOr | BinaryOp::Or | BinaryOp::BitXor
+                BinaryOp::Add
+                    | BinaryOp::BitAnd
+                    | BinaryOp::And
+                    | BinaryOp::BitOr
+                    | BinaryOp::Or
+                    | BinaryOp::BitXor
             ) {
                 // Commutative! Just apply lhs onto dst!
-                let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, layout, structs);
-                asm.emit_alu_rr(rr_op, dst, lhs_r);
+                let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, func, layout, ctx);
+                if is_i32 {
+                    asm.emit_alu_rr32(rr_op, dst, lhs_r);
+                } else {
+                    asm.emit_alu_rr(rr_op, dst, lhs_r);
+                }
                 check_add_sub_ovf(asm, trap_fixups);
                 return;
             } else {
                 // Non-commutative (Sub): compute in Rax then move to dst
-                emit_load_operand_into(asm, lhs, Reg::Rax, layout, structs);
-                asm.emit_alu_rr(rr_op, Reg::Rax, dst);
-                check_add_sub_ovf(asm, trap_fixups);
-                asm.emit_mov_rr(dst, Reg::Rax);
+                emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
+                if is_i32 {
+                    asm.emit_alu_rr32(rr_op, Reg::Rax, dst);
+                    check_add_sub_ovf(asm, trap_fixups);
+                    asm.emit_mov_rr32(dst, Reg::Rax);
+                } else {
+                    asm.emit_alu_rr(rr_op, Reg::Rax, dst);
+                    check_add_sub_ovf(asm, trap_fixups);
+                    asm.emit_mov_rr(dst, Reg::Rax);
+                }
                 return;
             }
         }
 
         // Otherwise load lhs into dst, then op with rhs (in its reg or R11)
-        emit_load_operand_into(asm, lhs, dst, layout, structs);
-        let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, layout, structs);
-        asm.emit_alu_rr(rr_op, dst, rhs_r);
+        emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
+        let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
+        if is_i32 {
+            asm.emit_alu_rr32(rr_op, dst, rhs_r);
+        } else {
+            asm.emit_alu_rr(rr_op, dst, rhs_r);
+        }
         check_add_sub_ovf(asm, trap_fixups);
         return;
     }
@@ -2388,12 +2856,20 @@ fn emit_binary_into(
     // Mul register-register (signed, or unsigned without overflow_checks)
     if matches!(op, BinaryOp::Mul) {
         if operand_is_reg(rhs, dst, layout) && !operand_is_reg(lhs, dst, layout) {
-            let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, layout, structs);
-            asm.emit_imul_rr(dst, lhs_r);
+            let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, func, layout, ctx);
+            if is_i32 {
+                asm.emit_imul_rr32(dst, lhs_r);
+            } else {
+                asm.emit_imul_rr(dst, lhs_r);
+            }
         } else {
-            emit_load_operand_into(asm, lhs, dst, layout, structs);
-            let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, layout, structs);
-            asm.emit_imul_rr(dst, rhs_r);
+            emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
+            let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
+            if is_i32 {
+                asm.emit_imul_rr32(dst, rhs_r);
+            } else {
+                asm.emit_imul_rr(dst, rhs_r);
+            }
         }
         if overflow_checks {
             trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
@@ -2404,15 +2880,26 @@ fn emit_binary_into(
 /// Attempts to recognize direct indexed/local memory addressing for 1-instruction load/store.
 enum DirectAddr {
     BaseDisp(Reg, i32),
-    BaseIdx8Disp(Reg, Reg, i32),
+    BaseIdxDisp(Reg, Reg, u8, i32), // base, idx, scale_shift (0=1x, 1=2x, 2=4x, 3=8x), disp
+}
+
+fn stride_to_scale_shift(stride: usize) -> Option<u8> {
+    match stride {
+        1 => Some(0),
+        2 => Some(1),
+        4 => Some(2),
+        8 => Some(3),
+        _ => None,
+    }
 }
 
 fn try_resolve_direct_addr(
     asm: &mut X64Emitter,
     place: &Place,
     idx_scratch: Reg,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) -> Option<DirectAddr> {
     match place {
         Place::Local(lid) => match layout.locs[*lid] {
@@ -2430,7 +2917,7 @@ fn try_resolve_direct_addr(
             field,
             through_ptr,
         } => {
-            let foff = field_byte_offset(struct_name, field, structs) as i32;
+            let foff = field_byte_offset(struct_name, field, ctx.layouts) as i32;
             match (base.as_ref(), *through_ptr) {
                 (Place::Local(lid), false) => {
                     if let Loc::Stack(base_off) = layout.locs[*lid] {
@@ -2453,12 +2940,14 @@ fn try_resolve_direct_addr(
             through_ptr,
             ..
         } => {
+            let elem_ty = place_type(place, func, ctx.layouts)?;
+            let stride = array_elem_stride(&elem_ty, ctx.layouts);
             // Fast path 1: local stack array `arr[i]`
             if !*through_ptr {
                 if let Place::Local(lid) = base.as_ref() {
                     if let Loc::Stack(base_off) = layout.locs[*lid] {
                         if let Operand::ConstInt(k, _) = index.as_ref() {
-                            if let Some(byte_off) = k.checked_mul(8) {
+                            if let Some(byte_off) = k.checked_mul(stride as i64) {
                                 if let Some(total) = (base_off as i64).checked_add(byte_off) {
                                     if total >= i32::MIN as i64 && total <= i32::MAX as i64 {
                                         return Some(DirectAddr::BaseDisp(Reg::Rbp, total as i32));
@@ -2466,9 +2955,21 @@ fn try_resolve_direct_addr(
                                 }
                             }
                         }
-                        let idx_r =
-                            eval_operand_to_reg_or_scratch(asm, index, idx_scratch, layout, structs);
-                        return Some(DirectAddr::BaseIdx8Disp(Reg::Rbp, idx_r, base_off));
+                        let scale_shift = stride_to_scale_shift(stride)?;
+                        let idx_r = eval_operand_to_reg_or_scratch(
+                            asm,
+                            index,
+                            idx_scratch,
+                            func,
+                            layout,
+                            ctx,
+                        );
+                        return Some(DirectAddr::BaseIdxDisp(
+                            Reg::Rbp,
+                            idx_r,
+                            scale_shift,
+                            base_off,
+                        ));
                     }
                 }
             } else {
@@ -2476,15 +2977,22 @@ fn try_resolve_direct_addr(
                 if let Place::Local(lid) = base.as_ref() {
                     if let Loc::Reg(ptr_r) = layout.locs[*lid] {
                         if let Operand::ConstInt(k, _) = index.as_ref() {
-                            if let Some(byte_off) = k.checked_mul(8) {
+                            if let Some(byte_off) = k.checked_mul(stride as i64) {
                                 if byte_off >= i32::MIN as i64 && byte_off <= i32::MAX as i64 {
                                     return Some(DirectAddr::BaseDisp(ptr_r, byte_off as i32));
                                 }
                             }
                         }
-                        let idx_r =
-                            eval_operand_to_reg_or_scratch(asm, index, idx_scratch, layout, structs);
-                        return Some(DirectAddr::BaseIdx8Disp(ptr_r, idx_r, 0));
+                        let scale_shift = stride_to_scale_shift(stride)?;
+                        let idx_r = eval_operand_to_reg_or_scratch(
+                            asm,
+                            index,
+                            idx_scratch,
+                            func,
+                            layout,
+                            ctx,
+                        );
+                        return Some(DirectAddr::BaseIdxDisp(ptr_r, idx_r, scale_shift, 0));
                     }
                 }
             }
@@ -2497,14 +3005,18 @@ fn try_emit_store_place_imm32(
     asm: &mut X64Emitter,
     place: &Place,
     imm: i32,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) -> bool {
-    if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, layout, structs) {
+    let w = place_type(place, func, ctx.layouts)
+        .map(|t| mem_width_for_type(&t, ctx.layouts))
+        .unwrap_or(MemWidth::B8);
+    if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, func, layout, ctx) {
         match addr {
-            DirectAddr::BaseDisp(base, disp) => asm.emit_mov_mem_imm32(base, disp, imm),
-            DirectAddr::BaseIdx8Disp(base, idx, disp) => {
-                asm.emit_mov_sib8_imm32(base, idx, disp, imm)
+            DirectAddr::BaseDisp(base, disp) => asm.emit_mov_mem_imm_w(w, base, disp, imm),
+            DirectAddr::BaseIdxDisp(base, idx, scale_shift, disp) => {
+                asm.emit_mov_sib_imm_w(w, base, idx, scale_shift, disp, imm)
             }
         }
         return true;
@@ -2516,14 +3028,17 @@ fn emit_place_addr_into(
     asm: &mut X64Emitter,
     place: &Place,
     dst: Reg,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) {
-    if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, layout, structs) {
+    if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, func, layout, ctx) {
         match addr {
             DirectAddr::BaseDisp(base, 0) => asm.emit_mov_rr(dst, base),
             DirectAddr::BaseDisp(base, disp) => asm.emit_lea_r_mem(dst, base, disp),
-            DirectAddr::BaseIdx8Disp(base, idx, disp) => asm.emit_lea_r_sib8(dst, base, idx, disp),
+            DirectAddr::BaseIdxDisp(base, idx, scale_shift, disp) => {
+                asm.emit_lea_r_sib(dst, base, idx, scale_shift, disp)
+            }
         }
         return;
     }
@@ -2534,7 +3049,7 @@ fn emit_place_addr_into(
             Loc::Reg(_) => unreachable!("address-taken local must be on stack"),
         },
         Place::Static(_) => {
-            unreachable!("statics are lowered by C backend")
+            unreachable!("statics are rejected by supports_program")
         }
         Place::Deref(lid) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),
@@ -2546,11 +3061,11 @@ fn emit_place_addr_into(
             field,
             through_ptr,
         } => {
-            emit_place_addr_into(asm, base, dst, layout, structs);
+            emit_place_addr_into(asm, base, dst, func, layout, ctx);
             if *through_ptr {
                 asm.emit_mov_r_mem(dst, dst, 0);
             }
-            let foff = field_byte_offset(struct_name, field, structs) as i32;
+            let foff = field_byte_offset(struct_name, field, ctx.layouts) as i32;
             if foff > 0 {
                 asm.emit_alu_ri(0, dst, foff as i64);
             }
@@ -2561,19 +3076,36 @@ fn emit_place_addr_into(
             through_ptr,
             ..
         } => {
-            emit_place_addr_into(asm, base, dst, layout, structs);
+            let stride = place_type(place, func, ctx.layouts)
+                .map(|t| array_elem_stride(&t, ctx.layouts))
+                .unwrap_or(8);
+            emit_place_addr_into(asm, base, dst, func, layout, ctx);
             if *through_ptr {
                 asm.emit_mov_r_mem(dst, dst, 0);
             }
-            // Avoid clobbering dst when evaluating index
-            if dst == Reg::R11 {
+            if let Some(scale_shift) = stride_to_scale_shift(stride) {
+                // Avoid clobbering dst when evaluating index
+                if dst == Reg::R11 {
+                    asm.emit_push(dst);
+                    let idx_r =
+                        eval_operand_to_reg_or_scratch(asm, index, Reg::Rax, func, layout, ctx);
+                    asm.emit_pop(Reg::R11);
+                    asm.emit_lea_r_sib(dst, Reg::R11, idx_r, scale_shift, 0);
+                } else {
+                    let idx_r =
+                        eval_operand_to_reg_or_scratch(asm, index, Reg::R11, func, layout, ctx);
+                    asm.emit_lea_r_sib(dst, dst, idx_r, scale_shift, 0);
+                }
+            } else if dst == Reg::R11 {
                 asm.emit_push(dst);
-                let idx_r = eval_operand_to_reg_or_scratch(asm, index, Reg::Rax, layout, structs);
+                emit_load_operand_into(asm, index, Reg::Rax, func, layout, ctx);
+                asm.emit_imul_rri(Reg::Rax, Reg::Rax, stride as i64);
                 asm.emit_pop(Reg::R11);
-                asm.emit_lea_r_sib8(dst, Reg::R11, idx_r, 0);
+                asm.emit_alu_rr(0x01, Reg::R11, Reg::Rax);
             } else {
-                let idx_r = eval_operand_to_reg_or_scratch(asm, index, Reg::R11, layout, structs);
-                asm.emit_lea_r_sib8(dst, dst, idx_r, 0);
+                emit_load_operand_into(asm, index, Reg::R11, func, layout, ctx);
+                asm.emit_imul_rri(Reg::R11, Reg::R11, stride as i64);
+                asm.emit_alu_rr(0x01, dst, Reg::R11);
             }
         }
     }
@@ -2583,10 +3115,14 @@ fn emit_load_operand_into(
     asm: &mut X64Emitter,
     op: &Operand,
     dst: Reg,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) {
     match op {
+        Operand::ConstInt(v, Type::I32) => {
+            asm.emit_mov_r_imm64(dst, (*v as i32 as u32) as u64);
+        }
         Operand::ConstInt(v, _) => asm.emit_mov_r_imm64(dst, *v as u64),
         Operand::ConstBool(b) => asm.emit_mov_r_imm64(dst, if *b { 1 } else { 0 }),
         Operand::Unit
@@ -2594,21 +3130,27 @@ fn emit_load_operand_into(
         | Operand::ConstStr(_)
         | Operand::ConstCStr(_)
         | Operand::FnAddr(_) => asm.emit_xor_r32_r32(dst, dst),
-        Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => match layout.locs[*lid] {
-            Loc::Reg(r) => asm.emit_mov_rr(dst, r),
-            Loc::Stack(off) => asm.emit_mov_r_mem(dst, Reg::Rbp, off),
-        },
+        Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => {
+            let w = mem_width_for_type(&func.locals[*lid].ty, ctx.layouts);
+            match layout.locs[*lid] {
+                Loc::Reg(r) => asm.emit_mov_rr(dst, r),
+                Loc::Stack(off) => asm.emit_mov_r_mem_w(w, dst, Reg::Rbp, off),
+            }
+        }
         Operand::Copy(place) => {
-            if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, layout, structs) {
+            let w = place_type(place, func, ctx.layouts)
+                .map(|t| mem_width_for_type(&t, ctx.layouts))
+                .unwrap_or(MemWidth::B8);
+            if let Some(addr) = try_resolve_direct_addr(asm, place, Reg::R11, func, layout, ctx) {
                 match addr {
-                    DirectAddr::BaseDisp(base, disp) => asm.emit_mov_r_mem(dst, base, disp),
-                    DirectAddr::BaseIdx8Disp(base, idx, disp) => {
-                        asm.emit_mov_r_sib8(dst, base, idx, disp)
+                    DirectAddr::BaseDisp(base, disp) => asm.emit_mov_r_mem_w(w, dst, base, disp),
+                    DirectAddr::BaseIdxDisp(base, idx, scale_shift, disp) => {
+                        asm.emit_mov_r_sib_w(w, dst, base, idx, scale_shift, disp)
                     }
                 }
             } else {
-                emit_place_addr_into(asm, place, dst, layout, structs);
-                asm.emit_mov_r_mem(dst, dst, 0);
+                emit_place_addr_into(asm, place, dst, func, layout, ctx);
+                asm.emit_mov_r_mem_w(w, dst, dst, 0);
             }
         }
     }
@@ -2618,13 +3160,17 @@ fn emit_store_place_reg(
     asm: &mut X64Emitter,
     place: &Place,
     val_reg: Reg,
+    func: &MirFunction,
     layout: &FnLayout,
-    structs: &HashMap<String, StructInfo>,
+    ctx: &BackendCtx,
 ) {
+    let w = place_type(place, func, ctx.layouts)
+        .map(|t| mem_width_for_type(&t, ctx.layouts))
+        .unwrap_or(MemWidth::B8);
     if let Place::Local(lid) = place {
         match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(r, val_reg),
-            Loc::Stack(off) => asm.emit_mov_mem_r(Reg::Rbp, off, val_reg),
+            Loc::Stack(off) => asm.emit_mov_mem_r_w(w, Reg::Rbp, off, val_reg),
         }
         return;
     }
@@ -2634,11 +3180,11 @@ fn emit_store_place_reg(
     } else {
         Reg::R11
     };
-    if let Some(addr) = try_resolve_direct_addr(asm, place, idx_scratch, layout, structs) {
+    if let Some(addr) = try_resolve_direct_addr(asm, place, idx_scratch, func, layout, ctx) {
         match addr {
-            DirectAddr::BaseDisp(base, disp) => asm.emit_mov_mem_r(base, disp, val_reg),
-            DirectAddr::BaseIdx8Disp(base, idx, disp) => {
-                asm.emit_mov_sib8_r(base, idx, disp, val_reg)
+            DirectAddr::BaseDisp(base, disp) => asm.emit_mov_mem_r_w(w, base, disp, val_reg),
+            DirectAddr::BaseIdxDisp(base, idx, scale_shift, disp) => {
+                asm.emit_mov_sib_r_w(w, base, idx, scale_shift, disp, val_reg)
             }
         }
         return;
@@ -2646,9 +3192,9 @@ fn emit_store_place_reg(
 
     // General fallback: push val_reg, compute address into Rax, pop into R11, store [Rax], R11
     asm.emit_push(val_reg);
-    emit_place_addr_into(asm, place, Reg::Rax, layout, structs);
+    emit_place_addr_into(asm, place, Reg::Rax, func, layout, ctx);
     asm.emit_pop(Reg::R11);
-    asm.emit_mov_mem_r(Reg::Rax, 0, Reg::R11);
+    asm.emit_mov_mem_r_w(w, Reg::Rax, 0, Reg::R11);
 }
 
 // ============================================================================
@@ -3002,6 +3548,28 @@ impl X64Emitter {
         ]);
     }
 
+    fn emit_mov_rr32(&mut self, dst: Reg, src: Reg) {
+        if src.hi() != 0 || dst.hi() != 0 {
+            self.code.push(rex(false, src.hi(), 0, dst.hi()));
+        }
+        self.emit(&[0x89, 0xC0 | (src.lo() << 3) | dst.lo()]);
+    }
+
+    fn emit_movsxd_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit(&[
+            rex(true, dst.hi(), 0, src.hi()),
+            0x63,
+            0xC0 | (dst.lo() << 3) | src.lo(),
+        ]);
+    }
+
+    fn emit_movzx_r_r8(&mut self, dst: Reg, src: Reg) {
+        if dst.hi() != 0 || (src as u8) >= 4 {
+            self.code.push(rex(false, dst.hi(), 0, src.hi()));
+        }
+        self.emit(&[0x0F, 0xB6, 0xC0 | (dst.lo() << 3) | src.lo()]);
+    }
+
     fn emit_xor_r32_r32(&mut self, dst: Reg, src: Reg) {
         if dst.hi() != 0 || src.hi() != 0 {
             self.code.push(rex(false, src.hi(), 0, dst.hi()));
@@ -3042,6 +3610,13 @@ impl X64Emitter {
         ]);
     }
 
+    fn emit_alu_rr32(&mut self, opcode: u8, dst: Reg, src: Reg) {
+        if src.hi() != 0 || dst.hi() != 0 {
+            self.code.push(rex(false, src.hi(), 0, dst.hi()));
+        }
+        self.emit(&[opcode, 0xC0 | (src.lo() << 3) | dst.lo()]);
+    }
+
     fn emit_alu_ri(&mut self, ext: u8, dst: Reg, imm: i64) {
         if (-128..=127).contains(&imm) {
             self.emit(&[
@@ -3073,6 +3648,21 @@ impl X64Emitter {
         }
     }
 
+    fn emit_alu_ri32(&mut self, ext: u8, dst: Reg, imm: i32) {
+        if (-128..=127).contains(&imm) {
+            if dst.hi() != 0 {
+                self.code.push(rex(false, 0, 0, dst.hi()));
+            }
+            self.emit(&[0x83, 0xC0 | (ext << 3) | dst.lo(), imm as u8]);
+        } else {
+            if dst.hi() != 0 {
+                self.code.push(rex(false, 0, 0, dst.hi()));
+            }
+            self.emit(&[0x81, 0xC0 | (ext << 3) | dst.lo()]);
+            self.emit_i32(imm);
+        }
+    }
+
     fn emit_imul_rr(&mut self, dst: Reg, src: Reg) {
         self.emit(&[
             rex(true, dst.hi(), 0, src.hi()),
@@ -3080,6 +3670,13 @@ impl X64Emitter {
             0xAF,
             0xC0 | (dst.lo() << 3) | src.lo(),
         ]);
+    }
+
+    fn emit_imul_rr32(&mut self, dst: Reg, src: Reg) {
+        if dst.hi() != 0 || src.hi() != 0 {
+            self.code.push(rex(false, dst.hi(), 0, src.hi()));
+        }
+        self.emit(&[0x0F, 0xAF, 0xC0 | (dst.lo() << 3) | src.lo()]);
     }
 
     fn emit_imul_rri(&mut self, dst: Reg, src: Reg, imm: i64) {
@@ -3100,6 +3697,21 @@ impl X64Emitter {
         }
     }
 
+    fn emit_imul_rri32(&mut self, dst: Reg, src: Reg, imm: i32) {
+        if (-128..=127).contains(&imm) {
+            if dst.hi() != 0 || src.hi() != 0 {
+                self.code.push(rex(false, dst.hi(), 0, src.hi()));
+            }
+            self.emit(&[0x6B, 0xC0 | (dst.lo() << 3) | src.lo(), imm as u8]);
+        } else {
+            if dst.hi() != 0 || src.hi() != 0 {
+                self.code.push(rex(false, dst.hi(), 0, src.hi()));
+            }
+            self.emit(&[0x69, 0xC0 | (dst.lo() << 3) | src.lo()]);
+            self.emit_i32(imm);
+        }
+    }
+
     fn emit_shift_ri(&mut self, ext: u8, dst: Reg, imm8: u8) {
         let sh = imm8 & 63;
         if sh == 0 {
@@ -3113,6 +3725,17 @@ impl X64Emitter {
         ]);
     }
 
+    fn emit_shift_ri32(&mut self, ext: u8, dst: Reg, imm8: u8) {
+        let sh = imm8 & 31;
+        if sh == 0 {
+            return;
+        }
+        if dst.hi() != 0 {
+            self.code.push(rex(false, 0, 0, dst.hi()));
+        }
+        self.emit(&[0xC1, 0xC0 | (ext << 3) | dst.lo(), sh]);
+    }
+
     fn emit_shift_rcl(&mut self, ext: u8, dst: Reg) {
         self.emit(&[
             rex(true, 0, 0, dst.hi()),
@@ -3121,12 +3744,37 @@ impl X64Emitter {
         ]);
     }
 
+    fn emit_shift_rcl32(&mut self, ext: u8, dst: Reg) {
+        if dst.hi() != 0 {
+            self.code.push(rex(false, 0, 0, dst.hi()));
+        }
+        self.emit(&[0xD3, 0xC0 | (ext << 3) | dst.lo()]);
+    }
+
     fn emit_neg_r(&mut self, dst: Reg) {
         self.emit(&[rex(true, 0, 0, dst.hi()), 0xF7, 0xD8 | dst.lo()]);
     }
 
+    fn emit_neg_r32(&mut self, dst: Reg) {
+        if dst.hi() != 0 {
+            self.code.push(rex(false, 0, 0, dst.hi()));
+        }
+        self.emit(&[0xF7, 0xD8 | dst.lo()]);
+    }
+
+    fn emit_cdq(&mut self) {
+        self.emit(&[0x99]);
+    }
+
     fn emit_idiv_r(&mut self, divisor: Reg) {
         self.emit(&[rex(true, 0, 0, divisor.hi()), 0xF7, 0xF8 | divisor.lo()]);
+    }
+
+    fn emit_idiv_r32(&mut self, divisor: Reg) {
+        if divisor.hi() != 0 {
+            self.code.push(rex(false, 0, 0, divisor.hi()));
+        }
+        self.emit(&[0xF7, 0xF8 | divisor.lo()]);
     }
 
     fn emit_div_r(&mut self, divisor: Reg) {
@@ -3147,6 +3795,13 @@ impl X64Emitter {
             0x85,
             0xC0 | (b.lo() << 3) | a.lo(),
         ]);
+    }
+
+    fn emit_test_rr32(&mut self, a: Reg, b: Reg) {
+        if b.hi() != 0 || a.hi() != 0 {
+            self.code.push(rex(false, b.hi(), 0, a.hi()));
+        }
+        self.emit(&[0x85, 0xC0 | (b.lo() << 3) | a.lo()]);
     }
 
     fn emit_setcc_movzx(&mut self, setcc_op: u8, dst: Reg) {
@@ -3183,10 +3838,10 @@ impl X64Emitter {
         }
     }
 
-    fn emit_modrm_sib8(&mut self, reg_lo: u8, base: Reg, idx: Reg, disp: i32) {
+    fn emit_modrm_sib(&mut self, reg_lo: u8, base: Reg, idx: Reg, scale_shift: u8, disp: i32) {
         debug_assert_ne!(idx, Reg::Rsp);
         let b_lo = base.lo();
-        let sib = (3 << 6) | (idx.lo() << 3) | b_lo;
+        let sib = ((scale_shift & 3) << 6) | (idx.lo() << 3) | b_lo;
         if disp == 0 && b_lo != 5 {
             self.emit(&[(reg_lo << 3) | 4, sib]);
         } else if (-128..=127).contains(&disp) {
@@ -3202,15 +3857,77 @@ impl X64Emitter {
         self.emit_modrm_disp(dst.lo(), base, disp);
     }
 
+    fn emit_mov_r_mem_w(&mut self, w: MemWidth, dst: Reg, base: Reg, disp: i32) {
+        match w {
+            MemWidth::B8 => self.emit_mov_r_mem(dst, base, disp),
+            MemWidth::B4 => {
+                if dst.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, dst.hi(), 0, base.hi()));
+                }
+                self.code.push(0x8B);
+                self.emit_modrm_disp(dst.lo(), base, disp);
+            }
+            MemWidth::B1 => {
+                if dst.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, dst.hi(), 0, base.hi()));
+                }
+                self.emit(&[0x0F, 0xB6]);
+                self.emit_modrm_disp(dst.lo(), base, disp);
+            }
+        }
+    }
+
     fn emit_mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
         self.emit(&[rex(true, src.hi(), 0, base.hi()), 0x89]);
         self.emit_modrm_disp(src.lo(), base, disp);
+    }
+
+    fn emit_mov_mem_r_w(&mut self, w: MemWidth, base: Reg, disp: i32, src: Reg) {
+        match w {
+            MemWidth::B8 => self.emit_mov_mem_r(base, disp, src),
+            MemWidth::B4 => {
+                if src.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, src.hi(), 0, base.hi()));
+                }
+                self.code.push(0x89);
+                self.emit_modrm_disp(src.lo(), base, disp);
+            }
+            MemWidth::B1 => {
+                if (src as u8) >= 4 || base.hi() != 0 {
+                    self.code.push(rex(false, src.hi(), 0, base.hi()));
+                }
+                self.code.push(0x88);
+                self.emit_modrm_disp(src.lo(), base, disp);
+            }
+        }
     }
 
     fn emit_mov_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
         self.emit(&[rex(true, 0, 0, base.hi()), 0xC7]);
         self.emit_modrm_disp(0, base, disp);
         self.emit_i32(imm);
+    }
+
+    fn emit_mov_mem_imm_w(&mut self, w: MemWidth, base: Reg, disp: i32, imm: i32) {
+        match w {
+            MemWidth::B8 => self.emit_mov_mem_imm32(base, disp, imm),
+            MemWidth::B4 => {
+                if base.hi() != 0 {
+                    self.code.push(rex(false, 0, 0, base.hi()));
+                }
+                self.code.push(0xC7);
+                self.emit_modrm_disp(0, base, disp);
+                self.emit_i32(imm);
+            }
+            MemWidth::B1 => {
+                if base.hi() != 0 {
+                    self.code.push(rex(false, 0, 0, base.hi()));
+                }
+                self.code.push(0xC6);
+                self.emit_modrm_disp(0, base, disp);
+                self.code.push(imm as u8);
+            }
+        }
     }
 
     fn emit_cmp_r_mem(&mut self, reg: Reg, base: Reg, disp: i32) {
@@ -3223,25 +3940,113 @@ impl X64Emitter {
         self.emit_modrm_disp(dst.lo(), base, disp);
     }
 
+    fn emit_mov_r_sib_w(
+        &mut self,
+        w: MemWidth,
+        dst: Reg,
+        base: Reg,
+        idx: Reg,
+        scale_shift: u8,
+        disp: i32,
+    ) {
+        match w {
+            MemWidth::B8 => {
+                self.emit(&[rex(true, dst.hi(), idx.hi(), base.hi()), 0x8B]);
+                self.emit_modrm_sib(dst.lo(), base, idx, scale_shift, disp);
+            }
+            MemWidth::B4 => {
+                if dst.hi() != 0 || idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, dst.hi(), idx.hi(), base.hi()));
+                }
+                self.code.push(0x8B);
+                self.emit_modrm_sib(dst.lo(), base, idx, scale_shift, disp);
+            }
+            MemWidth::B1 => {
+                if dst.hi() != 0 || idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, dst.hi(), idx.hi(), base.hi()));
+                }
+                self.emit(&[0x0F, 0xB6]);
+                self.emit_modrm_sib(dst.lo(), base, idx, scale_shift, disp);
+            }
+        }
+    }
+
+    fn emit_mov_sib_r_w(
+        &mut self,
+        w: MemWidth,
+        base: Reg,
+        idx: Reg,
+        scale_shift: u8,
+        disp: i32,
+        src: Reg,
+    ) {
+        match w {
+            MemWidth::B8 => {
+                self.emit(&[rex(true, src.hi(), idx.hi(), base.hi()), 0x89]);
+                self.emit_modrm_sib(src.lo(), base, idx, scale_shift, disp);
+            }
+            MemWidth::B4 => {
+                if src.hi() != 0 || idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, src.hi(), idx.hi(), base.hi()));
+                }
+                self.code.push(0x89);
+                self.emit_modrm_sib(src.lo(), base, idx, scale_shift, disp);
+            }
+            MemWidth::B1 => {
+                if (src as u8) >= 4 || idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, src.hi(), idx.hi(), base.hi()));
+                }
+                self.code.push(0x88);
+                self.emit_modrm_sib(src.lo(), base, idx, scale_shift, disp);
+            }
+        }
+    }
+
+    fn emit_mov_sib_imm_w(
+        &mut self,
+        w: MemWidth,
+        base: Reg,
+        idx: Reg,
+        scale_shift: u8,
+        disp: i32,
+        imm: i32,
+    ) {
+        match w {
+            MemWidth::B8 => {
+                self.emit(&[rex(true, 0, idx.hi(), base.hi()), 0xC7]);
+                self.emit_modrm_sib(0, base, idx, scale_shift, disp);
+                self.emit_i32(imm);
+            }
+            MemWidth::B4 => {
+                if idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, 0, idx.hi(), base.hi()));
+                }
+                self.code.push(0xC7);
+                self.emit_modrm_sib(0, base, idx, scale_shift, disp);
+                self.emit_i32(imm);
+            }
+            MemWidth::B1 => {
+                if idx.hi() != 0 || base.hi() != 0 {
+                    self.code.push(rex(false, 0, idx.hi(), base.hi()));
+                }
+                self.code.push(0xC6);
+                self.emit_modrm_sib(0, base, idx, scale_shift, disp);
+                self.code.push(imm as u8);
+            }
+        }
+    }
+
+    fn emit_lea_r_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale_shift: u8, disp: i32) {
+        self.emit(&[rex(true, dst.hi(), idx.hi(), base.hi()), 0x8D]);
+        self.emit_modrm_sib(dst.lo(), base, idx, scale_shift, disp);
+    }
+
     fn emit_mov_r_sib8(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
-        self.emit(&[rex(true, dst.hi(), idx.hi(), base.hi()), 0x8B]);
-        self.emit_modrm_sib8(dst.lo(), base, idx, disp);
+        self.emit_mov_r_sib_w(MemWidth::B8, dst, base, idx, 3, disp);
     }
 
     fn emit_mov_sib8_r(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
-        self.emit(&[rex(true, src.hi(), idx.hi(), base.hi()), 0x89]);
-        self.emit_modrm_sib8(src.lo(), base, idx, disp);
-    }
-
-    fn emit_mov_sib8_imm32(&mut self, base: Reg, idx: Reg, disp: i32, imm: i32) {
-        self.emit(&[rex(true, 0, idx.hi(), base.hi()), 0xC7]);
-        self.emit_modrm_sib8(0, base, idx, disp);
-        self.emit_i32(imm);
-    }
-
-    fn emit_lea_r_sib8(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
-        self.emit(&[rex(true, dst.hi(), idx.hi(), base.hi()), 0x8D]);
-        self.emit_modrm_sib8(dst.lo(), base, idx, disp);
+        self.emit_mov_sib_r_w(MemWidth::B8, base, idx, 3, disp, src);
     }
 
     fn emit_call_placeholder(&mut self) -> usize {
@@ -3361,5 +4166,916 @@ mod tests {
         let csum = native_fnv1a_64(&bad_ver[..payload_len]);
         bad_ver[payload_len..].copy_from_slice(&csum.to_le_bytes());
         assert!(NativeModuleArtifact::from_bytes(&bad_ver).is_err());
+    }
+
+    fn make_local(id: LocalId, name: &str, ty: Type) -> LocalDecl {
+        LocalDecl {
+            id,
+            name: name.to_string(),
+            ty,
+            alias: AliasMeta::default(),
+        }
+    }
+
+    fn make_program(structs: Vec<StructInfo>, functions: Vec<MirFunction>) -> MirProgram {
+        let layouts = compute_struct_layouts(&structs);
+        MirProgram {
+            structs,
+            layouts,
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions,
+        }
+    }
+
+    fn make_main(return_type: Type, locals: Vec<LocalDecl>, blocks: Vec<BasicBlock>) -> MirFunction {
+        MirFunction {
+            name: "main".into(),
+            params: Vec::new(),
+            return_type,
+            multiversion: None,
+            fast_math: false,
+            locals,
+            blocks,
+        }
+    }
+
+    fn make_bb(id: BlockId, stmts: Vec<MirStmt>, terminator: Terminator) -> BasicBlock {
+        BasicBlock {
+            id,
+            stmts,
+            terminator,
+            is_loop_header: false,
+            loop_latch_target: None,
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn compile_and_run(mir: &MirProgram, overflow_checks: bool) -> std::process::Output {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ichor_x86_64_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        compile_elf64_with_options(mir, &path, overflow_checks)
+            .expect("x86_64_backend compile_elf64_with_options should succeed");
+        let output = std::process::Command::new(&path)
+            .output()
+            .expect("failed to execute native ELF64 binary");
+        let _ = std::fs::remove_file(&path);
+        output
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn cast_i64_to_i32_truncates_and_i32_to_i64_sign_extends() {
+        // let a: i64 = 4294967297; // 0x1_0000_0001
+        // let b: i32 = a as i32;   // 1
+        // println_i64(b as i64);   // prints 1
+        // let c: i64 = 4294967295; // 0x0_FFFF_FFFF
+        // let d: i32 = c as i32;   // -1
+        // println_i64(d as i64);   // prints -1
+        // let e: bool = (4294967296i64) as bool; // true (non-zero high 32 bits)
+        // println_bool(e);         // prints true
+        // let f: i32 = e as i32;   // 1
+        // println_i64(f as i64);   // prints 1
+        let mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "a", Type::I64),
+                    make_local(1, "b", Type::I32),
+                    make_local(2, "b64", Type::I64),
+                    make_local(3, "c", Type::I64),
+                    make_local(4, "d", Type::I32),
+                    make_local(5, "d64", Type::I64),
+                    make_local(6, "hi", Type::I64),
+                    make_local(7, "e", Type::Bool),
+                    make_local(8, "f", Type::I32),
+                    make_local(9, "f64", Type::I64),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(4_294_967_297, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Cast(Operand::Copy(Place::Local(0)), Type::I32),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Cast(Operand::Copy(Place::Local(1)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(2))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Use(Operand::ConstInt(4_294_967_295, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Cast(Operand::Copy(Place::Local(3)), Type::I32),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Cast(Operand::Copy(Place::Local(4)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(5))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Use(Operand::ConstInt(4_294_967_296, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(7),
+                            Rvalue::Cast(Operand::Copy(Place::Local(6)), Type::Bool),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(7))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(8),
+                            Rvalue::Cast(Operand::Copy(Place::Local(7)), Type::I32),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(9),
+                            Rvalue::Cast(Operand::Copy(Place::Local(8)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(9))],
+                        },
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n-1\ntrue\n1\n");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn i32_overflow_checks_trap_on_add_sub_mul_neg() {
+        // Helper to test an i32 binary op traps with overflow_checks=true and wraps with false
+        let build_bin = |op: BinaryOp, a: i32, b: i32| {
+            make_program(
+                vec![],
+                vec![make_main(
+                    Type::Unit,
+                    vec![
+                        make_local(0, "a", Type::I32),
+                        make_local(1, "b", Type::I32),
+                        make_local(2, "r", Type::I32),
+                        make_local(3, "r64", Type::I64),
+                    ],
+                    vec![make_bb(
+                        0,
+                        vec![
+                            MirStmt::Assign(
+                                Place::Local(0),
+                                Rvalue::Use(Operand::ConstInt(a as i64, Type::I32)),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(1),
+                                Rvalue::Use(Operand::ConstInt(b as i64, Type::I32)),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(2),
+                                Rvalue::Binary(
+                                    op,
+                                    Operand::Copy(Place::Local(0)),
+                                    Operand::Copy(Place::Local(1)),
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(3),
+                                Rvalue::Cast(Operand::Copy(Place::Local(2)), Type::I64),
+                            ),
+                            MirStmt::Call {
+                                dest: None,
+                                callee: "println_i64".into(),
+                                args: vec![Operand::Copy(Place::Local(3))],
+                            },
+                        ],
+                        Terminator::Return(None),
+                    )],
+                )],
+            )
+        };
+
+        // i32::MAX + 1
+        let add_mir = build_bin(BinaryOp::Add, i32::MAX, 1);
+        let trap_out = compile_and_run(&add_mir, true);
+        assert!(!trap_out.status.success(), "i32::MAX + 1 must trap");
+        let wrap_out = compile_and_run(&add_mir, false);
+        assert!(wrap_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&wrap_out.stdout),
+            format!("{}\n", i32::MIN)
+        );
+
+        // i32::MIN - 1
+        let sub_mir = build_bin(BinaryOp::Sub, i32::MIN, 1);
+        assert!(!compile_and_run(&sub_mir, true).status.success());
+
+        // 100_000 * 100_000 overflows i32
+        let mul_mir = build_bin(BinaryOp::Mul, 100_000, 100_000);
+        assert!(!compile_and_run(&mul_mir, true).status.success());
+
+        // -i32::MIN overflows i32
+        let neg_mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "a", Type::I32),
+                    make_local(1, "r", Type::I32),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(i32::MIN as i64, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Unary(UnaryOp::Neg, Operand::Copy(Place::Local(0))),
+                        ),
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+        assert!(!compile_and_run(&neg_mir, true).status.success());
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn i32_shifts_div_and_comparisons_use_32bit_width() {
+        // Test:
+        // 1 << 32 (masked to 0) == 1
+        // 1 << sh (sh=33, masked to 1) == 2
+        // (-8i32) >> 1 == -4
+        // (-7i32) / 2 == -3, (-7i32) % 2 == -1
+        // (-1i32) < 0i32 == true
+        let mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "one", Type::I32),
+                    make_local(1, "sh32", Type::I32),
+                    make_local(2, "sh33_amt", Type::I32),
+                    make_local(3, "sh33", Type::I32),
+                    make_local(4, "neg8", Type::I32),
+                    make_local(5, "sar_res", Type::I32),
+                    make_local(6, "neg7", Type::I32),
+                    make_local(7, "div_res", Type::I32),
+                    make_local(8, "rem_res", Type::I32),
+                    make_local(9, "neg1", Type::I32),
+                    make_local(10, "cmp_res", Type::Bool),
+                    make_local(11, "tmp64", Type::I64),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(1, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Binary(
+                                BinaryOp::Shl,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::ConstInt(32, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(1)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Use(Operand::ConstInt(33, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Binary(
+                                BinaryOp::Shl,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::Copy(Place::Local(2)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(3)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Use(Operand::ConstInt(-8, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Binary(
+                                BinaryOp::Shr,
+                                Operand::Copy(Place::Local(4)),
+                                Operand::ConstInt(1, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(5)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Use(Operand::ConstInt(-7, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(7),
+                            Rvalue::Binary(
+                                BinaryOp::Div,
+                                Operand::Copy(Place::Local(6)),
+                                Operand::ConstInt(2, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(7)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(8),
+                            Rvalue::Binary(
+                                BinaryOp::Rem,
+                                Operand::Copy(Place::Local(6)),
+                                Operand::ConstInt(2, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(8)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(9),
+                            Rvalue::Use(Operand::ConstInt(-1, Type::I32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(10),
+                            Rvalue::Binary(
+                                BinaryOp::Lt,
+                                Operand::Copy(Place::Local(9)),
+                                Operand::ConstInt(0, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(10))],
+                        },
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "1\n2\n-4\n-3\n-1\ntrue\n"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn repr_c_and_repr_packed_struct_layouts_and_box_copy() {
+        let packed_struct = StructInfo {
+            name: "Packed".into(),
+            fields: vec![
+                ("a".into(), Type::Bool),
+                ("b".into(), Type::I32),
+                ("c".into(), Type::Bool),
+            ],
+            field_spans: HashMap::new(),
+            span: Span::dummy(),
+            attrs: ichor_ast::StructAttrs {
+                repr: ichor_ast::ReprKind::Packed,
+                align: None,
+                layout_soa: false,
+                derives: Vec::new(),
+            },
+        };
+        let c_struct = StructInfo {
+            name: "CStruct".into(),
+            fields: vec![
+                ("flag".into(), Type::Bool),
+                ("num".into(), Type::I32),
+                ("wide".into(), Type::I64),
+            ],
+            field_spans: HashMap::new(),
+            span: Span::dummy(),
+            attrs: ichor_ast::StructAttrs {
+                repr: ichor_ast::ReprKind::C,
+                align: None,
+                layout_soa: false,
+                derives: Vec::new(),
+            },
+        };
+
+        let mir = make_program(
+            vec![packed_struct, c_struct],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "p", Type::Struct("Packed".into())),
+                    make_local(1, "p2", Type::Struct("Packed".into())),
+                    make_local(2, "pb", Type::Box(Box::new(Type::Struct("Packed".into())))),
+                    make_local(3, "cs", Type::Struct("CStruct".into())),
+                    make_local(4, "tmp_b", Type::Bool),
+                    make_local(5, "tmp_i", Type::I32),
+                    make_local(6, "tmp_64", Type::I64),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        // Initialize Packed { a: true, b: 0x12345678, c: true }
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::StructInit {
+                                name: "Packed".into(),
+                                fields: vec![
+                                    ("a".into(), Operand::ConstBool(true)),
+                                    ("b".into(), Operand::ConstInt(0x1234_5678, Type::I32)),
+                                    ("c".into(), Operand::ConstBool(true)),
+                                ],
+                            },
+                        ),
+                        // Overwrite field `a` with false and `b` with -42; `c` MUST remain true!
+                        MirStmt::Assign(
+                            Place::Field {
+                                base: Box::new(Place::Local(0)),
+                                struct_name: "Packed".into(),
+                                field: "a".into(),
+                                through_ptr: false,
+                            },
+                            Rvalue::Use(Operand::ConstBool(false)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Field {
+                                base: Box::new(Place::Local(0)),
+                                struct_name: "Packed".into(),
+                                field: "b".into(),
+                                through_ptr: false,
+                            },
+                            Rvalue::Use(Operand::ConstInt(-42, Type::I32)),
+                        ),
+                        // Stack-to-stack copy of 6-byte packed struct (non-8B multiple!)
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Use(Operand::Copy(Place::Local(0))),
+                        ),
+                        // Box::new of 6-byte packed struct
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::BoxNew {
+                                value: Operand::Copy(Place::Local(1)),
+                                inner_ty: Type::Struct("Packed".into()),
+                            },
+                        ),
+                        // Read pb.a, pb.b, pb.c
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Use(Operand::Copy(Place::Field {
+                                base: Box::new(Place::Local(2)),
+                                struct_name: "Packed".into(),
+                                field: "a".into(),
+                                through_ptr: true,
+                            })),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(4))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Use(Operand::Copy(Place::Field {
+                                base: Box::new(Place::Local(2)),
+                                struct_name: "Packed".into(),
+                                field: "b".into(),
+                                through_ptr: true,
+                            })),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Cast(Operand::Copy(Place::Local(5)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(6))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Use(Operand::Copy(Place::Field {
+                                base: Box::new(Place::Local(2)),
+                                struct_name: "Packed".into(),
+                                field: "c".into(),
+                                through_ptr: true,
+                            })),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(4))],
+                        },
+                        // Initialize CStruct { flag: true, num: 77, wide: 999999999999 }
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::StructInit {
+                                name: "CStruct".into(),
+                                fields: vec![
+                                    ("flag".into(), Operand::ConstBool(true)),
+                                    ("num".into(), Operand::ConstInt(77, Type::I32)),
+                                    ("wide".into(), Operand::ConstInt(999_999_999_999, Type::I64)),
+                                ],
+                            },
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Use(Operand::Copy(Place::Field {
+                                base: Box::new(Place::Local(3)),
+                                struct_name: "CStruct".into(),
+                                field: "num".into(),
+                                through_ptr: false,
+                            })),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Cast(Operand::Copy(Place::Local(5)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(6))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Use(Operand::Copy(Place::Field {
+                                base: Box::new(Place::Local(3)),
+                                struct_name: "CStruct".into(),
+                                field: "wide".into(),
+                                through_ptr: false,
+                            })),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(6))],
+                        },
+                        MirStmt::Drop {
+                            place: Place::Local(2),
+                            ty: Type::Box(Box::new(Type::Struct("Packed".into()))),
+                            shallow: false,
+                        },
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        assert_eq!(mir.layouts["Packed"].size, 6);
+        assert_eq!(mir.layouts["Packed"].fields[1].offset, 1);
+        assert_eq!(mir.layouts["Packed"].fields[2].offset, 5);
+        assert_eq!(mir.layouts["CStruct"].size, 16);
+        assert_eq!(mir.layouts["CStruct"].fields[1].offset, 4);
+        assert_eq!(mir.layouts["CStruct"].fields[2].offset, 8);
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "false\n-42\ntrue\n77\n999999999999\n"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn i32_and_bool_arrays_init_repeat_and_indexing() {
+        let mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(
+                        0,
+                        "arr_i32",
+                        Type::Array {
+                            elem: Box::new(Type::I32),
+                            len: 4,
+                        },
+                    ),
+                    make_local(
+                        1,
+                        "arr_bool",
+                        Type::Array {
+                            elem: Box::new(Type::Bool),
+                            len: 4,
+                        },
+                    ),
+                    make_local(2, "idx", Type::I64),
+                    make_local(3, "v32", Type::I32),
+                    make_local(4, "v64", Type::I64),
+                    make_local(5, "vb", Type::Bool),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        // arr_i32 = [10, 20, 30, 40]
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::ArrayInit {
+                                elems: vec![
+                                    Operand::ConstInt(10, Type::I32),
+                                    Operand::ConstInt(20, Type::I32),
+                                    Operand::ConstInt(30, Type::I32),
+                                    Operand::ConstInt(40, Type::I32),
+                                ],
+                                elem_ty: Type::I32,
+                            },
+                        ),
+                        // arr_i32[1] = -99 (must not clobber arr_i32[2])
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Use(Operand::ConstInt(1, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Index {
+                                base: Box::new(Place::Local(0)),
+                                index: Box::new(Operand::Copy(Place::Local(2))),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            },
+                            Rvalue::Use(Operand::ConstInt(-99, Type::I32)),
+                        ),
+                        // Print arr_i32[1] and arr_i32[2]
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Use(Operand::Copy(Place::Index {
+                                base: Box::new(Place::Local(0)),
+                                index: Box::new(Operand::Copy(Place::Local(2))),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            })),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Cast(Operand::Copy(Place::Local(3)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(4))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Use(Operand::Copy(Place::Index {
+                                base: Box::new(Place::Local(0)),
+                                index: Box::new(Operand::ConstInt(2, Type::I64)),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            })),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Cast(Operand::Copy(Place::Local(3)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(4))],
+                        },
+                        // arr_bool = [true; 4], then arr_bool[1] = false, check arr_bool[1] and arr_bool[2]
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::ArrayRepeat {
+                                value: Operand::ConstBool(true),
+                                len: 4,
+                                elem_ty: Type::Bool,
+                            },
+                        ),
+                        MirStmt::Assign(
+                            Place::Index {
+                                base: Box::new(Place::Local(1)),
+                                index: Box::new(Operand::Copy(Place::Local(2))),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            },
+                            Rvalue::Use(Operand::ConstBool(false)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Use(Operand::Copy(Place::Index {
+                                base: Box::new(Place::Local(1)),
+                                index: Box::new(Operand::Copy(Place::Local(2))),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            })),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(5))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Use(Operand::Copy(Place::Index {
+                                base: Box::new(Place::Local(1)),
+                                index: Box::new(Operand::ConstInt(2, Type::I64)),
+                                through_ptr: false,
+                                array_len: Some(4),
+                            })),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(5))],
+                        },
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "-99\n30\nfalse\ntrue\n"
+        );
+    }
+
+    #[test]
+    fn supports_program_rejects_unsupported_constructs() {
+        let base_fn = make_main(
+            Type::Unit,
+            vec![make_local(0, "x", Type::I64)],
+            vec![make_bb(0, vec![], Terminator::Return(None))],
+        );
+
+        // 1. Non-empty statics
+        let mut with_static = make_program(vec![], vec![base_fn.clone()]);
+        with_static.statics.push(MirStatic {
+            name: "G".into(),
+            mutable: false,
+            ty: Type::I64,
+            init_int: 42,
+            init_float: 0.0,
+            init_bool: false,
+        });
+        assert!(!supports_program(&with_static));
+
+        // 2. Non-empty extern_fns
+        let mut with_extern = make_program(vec![], vec![base_fn.clone()]);
+        with_extern.extern_fns.push(MirExternFn {
+            abi: "C".into(),
+            name: "puts".into(),
+            params: vec![Type::I64],
+            return_type: Type::I32,
+        });
+        assert!(!supports_program(&with_extern));
+
+        // 3. Struct with unsupported field type (f64)
+        let bad_struct = StructInfo {
+            name: "WithFloat".into(),
+            fields: vec![("x".into(), Type::F64)],
+            field_spans: HashMap::new(),
+            span: Span::dummy(),
+            attrs: ichor_ast::StructAttrs::default(),
+        };
+        let with_bad_struct = make_program(
+            vec![bad_struct],
+            vec![make_main(
+                Type::Unit,
+                vec![make_local(0, "s", Type::Struct("WithFloat".into()))],
+                vec![make_bb(0, vec![], Terminator::Return(None))],
+            )],
+        );
+        assert!(!supports_program(&with_bad_struct));
+
+        // 4. ConstStr operand
+        let with_const_str = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![make_local(0, "x", Type::I64)],
+                vec![make_bb(
+                    0,
+                    vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::ConstStr("hello".into())),
+                    )],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+        assert!(!supports_program(&with_const_str));
+
+        // 5. Place::Static
+        let with_static_place = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![make_local(0, "x", Type::I64)],
+                vec![make_bb(
+                    0,
+                    vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::Copy(Place::Static("G".into()))),
+                    )],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+        assert!(!supports_program(&with_static_place));
+
+        // 6. Non-local ArrayInit destination
+        let with_nonlocal_array_init = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![make_local(
+                    0,
+                    "p",
+                    Type::Ref {
+                        mutable: true,
+                        inner: Box::new(Type::Array {
+                            elem: Box::new(Type::I32),
+                            len: 2,
+                        }),
+                    },
+                )],
+                vec![make_bb(
+                    0,
+                    vec![MirStmt::Assign(
+                        Place::Deref(0),
+                        Rvalue::ArrayInit {
+                            elems: vec![
+                                Operand::ConstInt(1, Type::I32),
+                                Operand::ConstInt(2, Type::I32),
+                            ],
+                            elem_ty: Type::I32,
+                        },
+                    )],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+        assert!(!supports_program(&with_nonlocal_array_init));
     }
 }
