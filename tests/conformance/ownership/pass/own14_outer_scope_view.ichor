@@ -1,0 +1,10 @@
+// OWN-14: Reassigning a view to another outer-scope variable is safe
+fn main() {
+    let a = 10;
+    let b = 20;
+    let mut r: view i64 = &a;
+    if true {
+        r = &b;
+    }
+    println_i64(*r);
+}

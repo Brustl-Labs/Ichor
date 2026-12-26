@@ -1,0 +1,13 @@
+// expect-error: E0305
+// expect-substring: x
+// OWN-08: Aliasing `mut view T` arguments passed to the same function call
+fn swap(a: mut view i64, b: mut view i64) {
+    let t = *a;
+    *a = *b;
+    *b = t;
+}
+
+fn main() {
+    let mut x = 1;
+    swap(&mut x, &mut x);
+}

@@ -1,0 +1,11 @@
+// expect-error: E0304
+// expect-substring: immutable
+// OWN-06: Mutating through an immutable `view T`
+fn try_write(v: view i64) {
+    *v = 99;
+}
+
+fn main() {
+    let x = 10;
+    try_write(&x);
+}

@@ -1,0 +1,11 @@
+// expect-error: E0309
+// expect-substring: local_x
+// OWN-11: Reborrowing a local view preserves the local origin and rejects escaping return
+fn bad_reborrow() -> view i64 {
+    let local_x = 42;
+    let r1: view i64 = &local_x;
+    let r2: view i64 = &*r1;
+    return r2;
+}
+
+fn main() {}

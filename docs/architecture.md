@@ -43,19 +43,24 @@ Source (.ichor)
 
 ## Compile-Time Memory Safety Model
 
-`ichor-borrowck` verifies every function before MIR lowering and rejects unsafe programs with structured error codes:
+Ichor uses a **lifetime-free ownership model** with `view T` / `mut view T` borrows, deterministic signature-local origin inference, and lexical/arena scope-escape checks. See [docs/ownership-spec.md](ownership-spec.md) for the normative 16-rule specification and [.github/SECURITY.md](../.github/SECURITY.md) for the soundness register and pre-alpha gap tracker.
+
+`ichor-borrowck` verifies every function in linear time (parallelized across CPU cores via `std::thread::scope`) before MIR lowering and rejects unsafe programs with structured error codes:
 
 | Code | Rule Enforced |
 | --- | --- |
-| `E0301` | Use of moved or conditionally moved value (applies to non-`Copy` types: `Box<T>`, structs, `&mut T`). |
+| `E0301` | Use or borrow of moved or conditionally/loop-moved value (applies to non-`Copy` types: `Box<T>`, structs, `mut view T`). |
 | `E0302` | Mutation of an immutable binding or immutable `Box<T>` contents. |
-| `E0303` | Mutable borrow (`&mut x`) of an immutable variable. |
-| `E0304` | Assignment through a shared immutable reference (`&T`). |
-| `E0305` | Mutable borrow while already borrowed (shared or exclusive), including aliasing call arguments. |
-| `E0306` | Shared borrow or read while mutably borrowed. |
-| `E0307` | Mutation of a variable while any borrow is active. |
-| `E0308` | Moving out of a variable while borrowed. |
-| `E0309` | Returning a reference derived from a local variable (dangling reference prevention). |
+| `E0303` | Exclusive mutable borrow (`mut view T` / `&mut x`) of an immutable variable. |
+| `E0304` | Assignment through a shared immutable view (`view T` / `&T`). |
+| `E0305` | Exclusive mutable borrow while already borrowed (shared or exclusive), including aliasing call arguments, moved views, and arena resets. |
+| `E0306` | Shared borrow or read while mutably borrowed or reborrowed. |
+| `E0307` | Mutation of a variable while any view/borrow is active. |
+| `E0308` | Moving out of a variable or arena while borrowed. |
+| `E0309` | Returning a view derived from a local variable (direct, indirect, branch-merged, reborrowed, or call-propagated). |
+| `E0310` | View escaping its owning lexical scope into an outer-scope binding. |
+| `E0311` | View derived from an arena escaping its owning arena scope or function. |
+| `E0313` | Moving a non-`Copy` value or field out of a borrowed `view T` / `mut view T`. |
 
 ### Deterministic RAII Drops
 During MIR lowering (`ichor-mir`), every live local of type `Box<T>` (or a struct transitively containing `Box<T>`) is tracked per lexical scope:

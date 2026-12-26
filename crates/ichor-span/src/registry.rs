@@ -142,7 +142,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
     err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),
 
-    // --- Ownership & Borrow Checking (E0301..E0309) ---
+    // --- Ownership & Borrow Checking (E0301..E0313) ---
     err("E0301", 301, "use_after_move", "Use or borrow of a moved value", DiagnosticCategory::Ownership),
     err("E0302", 302, "assign_to_immutable", "Cannot assign to or mutate an immutable variable", DiagnosticCategory::Ownership),
     err("E0303", 303, "mutable_borrow_of_immutable", "Cannot mutably borrow a variable not declared `mut`", DiagnosticCategory::Ownership),
@@ -152,6 +152,9 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0307", 307, "assign_while_borrowed", "Cannot assign to or mutate a variable while it is borrowed", DiagnosticCategory::Ownership),
     err("E0308", 308, "move_while_borrowed", "Cannot move out of a variable while it is borrowed", DiagnosticCategory::Ownership),
     err("E0309", 309, "escaping_local_reference", "Cannot return a reference to a local variable", DiagnosticCategory::Ownership),
+    err("E0310", 310, "escaping_scope_view", "Borrowed view escapes its owning lexical scope", DiagnosticCategory::Ownership),
+    err("E0311", 311, "escaping_arena_view", "Arena-derived view escapes its owning arena scope or function", DiagnosticCategory::Ownership),
+    err("E0313", 313, "move_out_of_borrowed_view", "Cannot move a non-Copy value or field out of a borrowed view", DiagnosticCategory::Ownership),
 
     // --- Codegen & Linking (E0400..E0439) ---
     err("E0400", 400, "codegen_unsupported_backend", "Selected codegen backend is unavailable or unsupported", DiagnosticCategory::Codegen),

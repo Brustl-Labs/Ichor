@@ -1,0 +1,10 @@
+// OWN-11: Safe reborrow of a `mut view` that ends before parent view is used again
+fn main() {
+    let mut x = 10;
+    let r1: mut view i64 = &mut x;
+    let r2: mut view i64 = &mut *r1;
+    *r2 = 20;
+    // `r2` last used above -> lock on `r1` released
+    *r1 = *r1 + 5;
+    println_i64(*r1);
+}

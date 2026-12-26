@@ -1,0 +1,14 @@
+// OWN-16: Copying a Copy value out of a `view T` is safe
+struct Record {
+    id: i64,
+    payload: Box<i64>,
+}
+
+fn read_id(r: view Record) -> i64 {
+    return r.id;
+}
+
+fn main() {
+    let rec = Record { id: 7, payload: box_new(99) };
+    println_i64(read_id(&rec));
+}

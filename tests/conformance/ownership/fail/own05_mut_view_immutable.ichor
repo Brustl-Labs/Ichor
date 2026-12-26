@@ -1,0 +1,8 @@
+// expect-error: E0303
+// expect-substring: x
+// OWN-05: Taking `mut view` of an immutable variable
+fn main() {
+    let x = 10;
+    let r: mut view i64 = &mut x;
+    *r = 20;
+}

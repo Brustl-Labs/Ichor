@@ -460,6 +460,47 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::Mut => {
+                self.bump();
+                let next = self.peek().clone();
+                match next.kind {
+                    TokenKind::Ident(ref kw) if kw == "view" => {
+                        self.bump();
+                        let inner = self.parse_type()?;
+                        let span = tok.span.merge(inner.span);
+                        Ok(TypeExpr {
+                            kind: TypeExprKind::Ref {
+                                mutable: true,
+                                inner: Box::new(inner),
+                            },
+                            span,
+                        })
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0114",
+                            format!(
+                                "expected `view` after `mut` in type position (use `mut view T` or `&mut T`), found `{:?}`",
+                                next.kind
+                            ),
+                            next.span,
+                        ));
+                        Err(())
+                    }
+                }
+            }
+            TokenKind::Ident(ref name) if name == "view" => {
+                self.bump();
+                let inner = self.parse_type()?;
+                let span = tok.span.merge(inner.span);
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Ref {
+                        mutable: false,
+                        inner: Box::new(inner),
+                    },
+                    span,
+                })
+            }
             TokenKind::LBracket => {
                 self.bump();
                 let elem = self.parse_type()?;
@@ -1333,5 +1374,37 @@ mod tests {
         let tokens = lex(src).unwrap();
         let prog = parse(&tokens).unwrap();
         assert_eq!(prog.items.len(), 1);
+    }
+
+    #[test]
+    fn parses_view_and_mut_view_types_without_breaking_view_ident() {
+        let src = r#"
+            struct Buffer { len: i64 }
+            fn inspect(b: view Buffer, out: mut view i64) -> view i64 {
+                let view: view i64 = &b.len;
+                *out = *view;
+                return view;
+            }
+        "#;
+        let tokens = lex(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        assert_eq!(prog.items.len(), 2);
+        match &prog.items[1] {
+            Item::Function(f) => {
+                assert!(matches!(
+                    f.params[0].ty.kind,
+                    TypeExprKind::Ref { mutable: false, .. }
+                ));
+                assert!(matches!(
+                    f.params[1].ty.kind,
+                    TypeExprKind::Ref { mutable: true, .. }
+                ));
+                assert!(matches!(
+                    f.return_type.as_ref().unwrap().kind,
+                    TypeExprKind::Ref { mutable: false, .. }
+                ));
+            }
+            _ => panic!("expected function item"),
+        }
     }
 }

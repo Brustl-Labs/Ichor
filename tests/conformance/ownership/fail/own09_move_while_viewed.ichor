@@ -1,0 +1,10 @@
+// expect-error: E0308
+// expect-substring: owner
+// OWN-09: Moving owner while a `view T` is active
+fn main() {
+    let owner = box_new(10);
+    let v: view Box<i64> = &owner;
+    let moved = owner;
+    println_i64(**v);
+    println_i64(*moved);
+}
