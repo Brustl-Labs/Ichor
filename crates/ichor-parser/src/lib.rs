@@ -240,7 +240,7 @@ impl<'a> Parser<'a> {
                 let m = self.parse_mod(visibility)?;
                 Ok(vec![Item::Mod(m)])
             }
-            TokenKind::Import => {
+            TokenKind::Import | TokenKind::Use => {
                 let mut imp = self.parse_import()?;
                 imp.attrs = fn_attrs;
                 Ok(vec![Item::Import(imp)])
@@ -271,7 +271,7 @@ impl<'a> Parser<'a> {
                 Ok(vec![Item::Const(c)])
             }
             TokenKind::Static => {
-                let st = self.parse_static()?;
+                let st = self.parse_static(visibility)?;
                 Ok(vec![Item::Static(st)])
             }
             TokenKind::Extern => {
@@ -332,6 +332,7 @@ impl<'a> Parser<'a> {
                     | TokenKind::Type
                     | TokenKind::Mod
                     | TokenKind::Import
+                    | TokenKind::Use
             ) {
                 break;
             }
@@ -502,7 +503,7 @@ impl<'a> Parser<'a> {
                         }
                         self.expect(&TokenKind::RParen, "`)`")?;
                     }
-                    "inline" | "fast_math" | "multiversion" => {
+                    "inline" | "fast_math" | "multiversion" | "test" | "ignore" | "should_panic" => {
                         let mut args = Vec::new();
                         let mut end = name_span;
                         if self.eat(&TokenKind::LParen) {
@@ -601,7 +602,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_import(&mut self) -> Result<ImportDecl, ()> {
-        let start = self.expect(&TokenKind::Import, "`import`")?.span;
+        let start = if self.check(&TokenKind::Use) {
+            self.bump().span
+        } else {
+            self.expect(&TokenKind::Import, "`import`")?.span
+        };
         let mut decl = self.parse_import_tree()?;
         let end = self.eat_stmt_end()?;
         decl.span = start.merge(end);
@@ -679,7 +684,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_static(&mut self) -> Result<StaticDef, ()> {
+    fn parse_static(&mut self, visibility: Visibility) -> Result<StaticDef, ()> {
         let start = self.expect(&TokenKind::Static, "`static`")?.span;
         let mutable = self.eat(&TokenKind::Mut);
         let (name, _) = self.expect_ident()?;
@@ -689,6 +694,7 @@ impl<'a> Parser<'a> {
         let init = self.parse_expr(0)?;
         let end = self.eat_stmt_end()?;
         Ok(StaticDef {
+            visibility,
             name,
             mutable,
             ty,
@@ -1186,6 +1192,36 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
             let p_start = self.peek().span;
+            if self.eat(&TokenKind::Amp) {
+                let ref_mut = self.eat(&TokenKind::Mut);
+                let (pname, pspan) = self.expect_ident()?;
+                let ty = TypeExpr {
+                    kind: TypeExprKind::Ref {
+                        mutable: ref_mut,
+                        inner: Box::new(TypeExpr {
+                            kind: TypeExprKind::Named("Self".to_string()),
+                            span: pspan,
+                        }),
+                    },
+                    span: p_start.merge(pspan),
+                };
+                let span = p_start.merge(pspan);
+                params.push(Param {
+                    name: pname,
+                    mutable: false,
+                    mode: if ref_mut {
+                        ParamMode::Mut
+                    } else {
+                        ParamMode::Borrow
+                    },
+                    ty,
+                    span,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
             let (mode, mutable) = if self.eat(&TokenKind::Mut) {
                 (ParamMode::Mut, true)
             } else if self.eat(&TokenKind::Move) {
@@ -1714,7 +1750,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::Continue
                 | TokenKind::Fn
                 | TokenKind::Struct
-                | TokenKind::Import => break,
+                | TokenKind::Import
+                | TokenKind::Use => break,
                 _ => {
                     self.bump();
                 }
@@ -2028,8 +2065,17 @@ impl<'a> Parser<'a> {
             ExprKind::Move(e) => ExprKind::Move(Box::new(self.clone_expr_fresh_ids(e))),
             ExprKind::MutArg(e) => ExprKind::MutArg(Box::new(self.clone_expr_fresh_ids(e))),
             ExprKind::Deref(inner) => ExprKind::Deref(Box::new(self.clone_expr_fresh_ids(inner))),
-            ExprKind::Call { callee, args } => ExprKind::Call {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => ExprKind::Call {
                 callee: callee.clone(),
+                type_args: type_args.clone(),
+                args: args.iter().map(|a| self.clone_expr_fresh_ids(a)).collect(),
+            },
+            ExprKind::CallExpr { callee, args } => ExprKind::CallExpr {
+                callee: Box::new(self.clone_expr_fresh_ids(callee)),
                 args: args.iter().map(|a| self.clone_expr_fresh_ids(a)).collect(),
             },
             ExprKind::MethodCall {
@@ -2055,12 +2101,36 @@ impl<'a> Parser<'a> {
                 method: method.clone(),
                 args: args.iter().map(|a| self.clone_expr_fresh_ids(a)).collect(),
             },
-            ExprKind::StructLit { name, fields } => ExprKind::StructLit {
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => ExprKind::StructLit {
                 name: name.clone(),
+                type_args: type_args.clone(),
                 fields: fields
                     .iter()
                     .map(|(k, v)| (k.clone(), self.clone_expr_fresh_ids(v)))
                     .collect(),
+            },
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                fields,
+            } => ExprKind::EnumVariant {
+                enum_name: enum_name.clone(),
+                variant: variant.clone(),
+                fields: match fields {
+                    EnumVariantInit::Unit => EnumVariantInit::Unit,
+                    EnumVariantInit::Tuple(es) => EnumVariantInit::Tuple(
+                        es.iter().map(|e| self.clone_expr_fresh_ids(e)).collect(),
+                    ),
+                    EnumVariantInit::Struct(fs) => EnumVariantInit::Struct(
+                        fs.iter()
+                            .map(|(k, v)| (k.clone(), self.clone_expr_fresh_ids(v)))
+                            .collect(),
+                    ),
+                },
             },
             ExprKind::FieldAccess { base, field } => ExprKind::FieldAccess {
                 base: Box::new(self.clone_expr_fresh_ids(base)),
@@ -3015,16 +3085,36 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::TryOp(Box::new(expr)),
                     span,
                 };
+            } else if !self.peek().newline_before && self.check(&TokenKind::LParen) {
+                let (args, rp) = self.parse_call_args()?;
+                let span = expr.span.merge(rp);
+                let id = self.alloc_id();
+                expr = Expr {
+                    id,
+                    kind: ExprKind::CallExpr {
+                        callee: Box::new(expr),
+                        args,
+                    },
+                    span,
+                };
             } else if self.check(&TokenKind::ClosureOpen) {
                 let closure = self.parse_trailing_closure()?;
                 let span = expr.span.merge(closure.span);
                 let id = self.alloc_id();
                 expr = match expr.kind {
-                    ExprKind::Call { callee, mut args } => {
+                    ExprKind::Call {
+                        callee,
+                        type_args,
+                        mut args,
+                    } => {
                         args.push(closure);
                         Expr {
                             id,
-                            kind: ExprKind::Call { callee, args },
+                            kind: ExprKind::Call {
+                                callee,
+                                type_args,
+                                args,
+                            },
                             span,
                         }
                     }
@@ -3048,6 +3138,7 @@ impl<'a> Parser<'a> {
                         id,
                         kind: ExprKind::Call {
                             callee,
+                            type_args: Vec::new(),
                             args: vec![closure],
                         },
                         span,
@@ -3294,6 +3385,9 @@ impl<'a> Parser<'a> {
             TokenKind::ClosureOpen => self.parse_trailing_closure(),
             TokenKind::Pipe | TokenKind::PipePipe => {
                 let params = self.parse_closure_params()?;
+                if self.eat(&TokenKind::Arrow) {
+                    let _ = self.parse_type()?;
+                }
                 let body = self.parse_expr(0)?;
                 let span = tok.span.merge(body.span);
                 let id = self.alloc_id();
@@ -3424,7 +3518,18 @@ impl<'a> Parser<'a> {
                 if self.check(&TokenKind::ColonColon) {
                     let mut path = vec![name];
                     let mut end = name_span;
+                    let mut turbo_types: Vec<TypeExpr> = Vec::new();
                     while self.eat(&TokenKind::ColonColon) {
+                        if self.eat(&TokenKind::Lt) {
+                            while !self.check(&TokenKind::Gt) && !self.check(&TokenKind::Eof) {
+                                turbo_types.push(self.parse_type()?);
+                                if !self.eat(&TokenKind::Comma) {
+                                    break;
+                                }
+                            }
+                            end = self.expect(&TokenKind::Gt, "`>`")?.span;
+                            break;
+                        }
                         let (seg, sp) = self.expect_ident()?;
                         path.push(seg);
                         end = sp;
@@ -3432,11 +3537,22 @@ impl<'a> Parser<'a> {
                     if !self.peek().newline_before && self.check(&TokenKind::LParen) {
                         let (args, rp) = self.parse_call_args()?;
                         let id = self.alloc_id();
+                        if path.len() == 1 {
+                            return Ok(Expr {
+                                id,
+                                kind: ExprKind::Call {
+                                    callee: path.into_iter().next().unwrap(),
+                                    type_args: turbo_types,
+                                    args,
+                                },
+                                span: name_span.merge(rp),
+                            });
+                        }
                         return Ok(Expr {
                             id,
                             kind: ExprKind::PathCall {
                                 path,
-                                type_args: Vec::new(),
+                                type_args: turbo_types.into_iter().map(TypeArg::Type).collect(),
                                 args,
                             },
                             span: name_span.merge(rp),
@@ -3451,6 +3567,7 @@ impl<'a> Parser<'a> {
                             id,
                             kind: ExprKind::StructLit {
                                 name: path.join("::"),
+                                type_args: turbo_types,
                                 fields,
                             },
                             span: name_span.merge(rb),
@@ -3469,7 +3586,11 @@ impl<'a> Parser<'a> {
                     let id = self.alloc_id();
                     Ok(Expr {
                         id,
-                        kind: ExprKind::Call { callee: name, args },
+                        kind: ExprKind::Call {
+                            callee: name,
+                            type_args: Vec::new(),
+                            args,
+                        },
                         span: name_span.merge(end),
                     })
                 } else if allow_struct_lit
@@ -3480,7 +3601,11 @@ impl<'a> Parser<'a> {
                     let id = self.alloc_id();
                     Ok(Expr {
                         id,
-                        kind: ExprKind::StructLit { name, fields },
+                        kind: ExprKind::StructLit {
+                            name,
+                            type_args: Vec::new(),
+                            fields,
+                        },
                         span: name_span.merge(end),
                     })
                 } else {

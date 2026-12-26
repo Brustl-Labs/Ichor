@@ -14,6 +14,12 @@ pub enum Visibility {
     PubSuper,
 }
 
+impl Visibility {
+    pub fn is_public(&self) -> bool {
+        !matches!(self, Visibility::Private)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParamMode {
     #[default]
@@ -74,6 +80,7 @@ pub struct ExternFnDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticDef {
+    pub visibility: Visibility,
     pub name: String,
     pub mutable: bool,
     pub ty: TypeExpr,
@@ -132,6 +139,17 @@ impl ImportDecl {
                 || (a.name == "cfg" && a.args.iter().any(|arg| arg == "test"))
         })
     }
+
+    /// Returns explicit symbol names for grouped imports like `use a::b::{x, y};`.
+    pub fn symbols(&self) -> Vec<String> {
+        match &self.kind {
+            ImportKind::Group(items) => items
+                .iter()
+                .filter_map(|d| d.path.last().cloned())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +164,15 @@ pub enum GenericParam {
         ty: TypeExpr,
         span: Span,
     },
+}
+
+impl GenericParam {
+    pub fn name(&self) -> &str {
+        match self {
+            GenericParam::Type { name, .. } => name,
+            GenericParam::Const { name, .. } => name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -509,6 +536,13 @@ pub struct Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariantInit {
+    Unit,
+    Tuple(Vec<Expr>),
+    Struct(Vec<(String, Expr)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     IntLit(i64),
     FloatLit(f64),
@@ -540,6 +574,11 @@ pub enum ExprKind {
     Deref(Box<Expr>),
     Call {
         callee: String,
+        type_args: Vec<TypeExpr>,
+        args: Vec<Expr>,
+    },
+    CallExpr {
+        callee: Box<Expr>,
         args: Vec<Expr>,
     },
     MethodCall {
@@ -559,7 +598,13 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr)>,
+    },
+    EnumVariant {
+        enum_name: Option<String>,
+        variant: String,
+        fields: EnumVariantInit,
     },
     FieldAccess {
         base: Box<Expr>,

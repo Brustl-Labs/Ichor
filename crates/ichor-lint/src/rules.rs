@@ -733,11 +733,30 @@ fn lint_expr(ctx: &mut RuleEmitter<'_>, expr: &Expr, in_loop: bool) {
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::TryOp(e)
         | ExprKind::Await(e) => lint_expr(ctx, e, in_loop),
+        ExprKind::CallExpr { callee, args } => {
+            lint_expr(ctx, callee, in_loop);
+            for a in args {
+                lint_expr(ctx, a, in_loop);
+            }
+        }
         ExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
                 lint_expr(ctx, v, in_loop);
             }
         }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    lint_expr(ctx, e, in_loop);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, v) in fs {
+                    lint_expr(ctx, v, in_loop);
+                }
+            }
+        },
         ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
             for e in elems {
                 lint_expr(ctx, e, in_loop);
@@ -1013,11 +1032,30 @@ fn collect_expr_usage(
                 collect_expr_usage(source, a, bindings, scope, false);
             }
         }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_usage(source, callee, bindings, scope, false);
+            for a in args {
+                collect_expr_usage(source, a, bindings, scope, false);
+            }
+        }
         ExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
                 collect_expr_usage(source, v, bindings, scope, false);
             }
         }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    collect_expr_usage(source, e, bindings, scope, false);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, v) in fs {
+                    collect_expr_usage(source, v, bindings, scope, false);
+                }
+            }
+        },
         ExprKind::Tuple(es) | ExprKind::ArrayLit(es) | ExprKind::StringInterp { exprs: es, .. } => {
             for e in es {
                 collect_expr_usage(source, e, bindings, scope, false);
@@ -1370,8 +1408,21 @@ fn collect_expr_refs(expr: &Expr, out: &mut HashSet<String>) {
                 out.insert(s.clone());
             }
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             out.insert(callee.clone());
+            for ty in type_args {
+                collect_type_refs(ty, out);
+            }
+            for a in args {
+                collect_expr_refs(a, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_refs(callee, out);
             for a in args {
                 collect_expr_refs(a, out);
             }
@@ -1390,10 +1441,40 @@ fn collect_expr_refs(expr: &Expr, out: &mut HashSet<String>) {
                 collect_expr_refs(a, out);
             }
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            type_args,
+            fields,
+        } => {
             out.insert(name.clone());
+            for ty in type_args {
+                collect_type_refs(ty, out);
+            }
             for (_, v) in fields {
                 collect_expr_refs(v, out);
+            }
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            if let Some(en) = enum_name {
+                out.insert(en.clone());
+            }
+            out.insert(variant.clone());
+            match fields {
+                EnumVariantInit::Unit => {}
+                EnumVariantInit::Tuple(es) => {
+                    for e in es {
+                        collect_expr_refs(e, out);
+                    }
+                }
+                EnumVariantInit::Struct(fs) => {
+                    for (_, v) in fs {
+                        collect_expr_refs(v, out);
+                    }
+                }
             }
         }
         ExprKind::Unary { expr: e, .. }

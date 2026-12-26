@@ -462,6 +462,7 @@ fn is_keyword_token(kind: &TokenKind) -> bool {
             | TokenKind::Effect
             | TokenKind::Type
             | TokenKind::Mod
+            | TokenKind::Use
             | TokenKind::Import
             | TokenKind::Pub
             | TokenKind::Pkg

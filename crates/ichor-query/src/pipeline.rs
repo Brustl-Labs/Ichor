@@ -308,7 +308,9 @@ fn expr_uses_normative(expr: &Expr) -> bool {
         | ExprKind::BlockExpr(_)
         | ExprKind::TryCatch { .. }
         | ExprKind::Provide { .. }
-        | ExprKind::TryOp(_) => true,
+        | ExprKind::TryOp(_)
+        | ExprKind::CallExpr { .. }
+        | ExprKind::EnumVariant { .. } => true,
         ExprKind::Unary { op, expr } => *op == UnaryOp::BitNot || expr_uses_normative(expr),
         ExprKind::Binary { lhs, rhs, .. } => expr_uses_normative(lhs) || expr_uses_normative(rhs),
         ExprKind::Borrow { expr, .. }
@@ -438,6 +440,7 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     h.write_usize(sig.statics.len());
     for st in &sig.statics {
         let dummy_st = StaticDef {
+            visibility: Visibility::Private,
             name: st.name.clone(),
             mutable: st.mutable,
             ty: st.ty.clone(),
@@ -971,10 +974,13 @@ fn resolve_symbols_from_signatures(
     (
         TypedProgram {
             structs,
+            enums: HashMap::new(),
             functions,
             statics,
             trait_impls,
             expr_types: HashMap::new(),
+            method_resolutions: HashMap::new(),
+            lowered_program: None,
         },
         errors,
     )

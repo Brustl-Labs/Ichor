@@ -10,11 +10,11 @@ use ichor_driver::{
     render_diagnostics_formatted, render_guide_json, render_guide_list_json,
     render_guide_list_text, render_guide_text, render_map_json, render_map_text, render_show_json,
     render_show_text, render_test_report_json, render_test_report_pretty, run_tests,
-    scaffold_new_project, show_symbol, toolchain_install, toolchain_pin, toolchain_show,
-    toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions, ColorMode,
-    CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode, PublishOptions,
-    RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError, TestRunOptions,
-    TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    scaffold_new_project, show_symbol, test_single_file, toolchain_install, toolchain_pin,
+    toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions,
+    ColorMode, CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode,
+    PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError,
+    TestRunOptions, TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn run_test_command(args: &[String]) -> ExitCode {
@@ -393,7 +393,7 @@ fn print_usage() {
          \tichor build [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
-         \tichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor test  [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor fmt   [path...] [--check] [--diff] [--stdin] [--format text|json]\n\
          \tichor lint  [path...] [--fix [--dry-run]] [--format text|json] [--config <path>]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
@@ -2160,7 +2160,12 @@ fn main() -> ExitCode {
                 .unwrap_or(false)
     });
 
-    if subcmd == "test"
+    let is_ichor_file_input = input_path
+        .as_ref()
+        .map(|p| p.extension().and_then(|e| e.to_str()) == Some("ichor"))
+        .unwrap_or(false);
+
+    if (subcmd == "test" && !is_ichor_file_input)
         || workspace_mode
         || manifest_path_opt.is_some()
         || is_manifest_input
@@ -2262,6 +2267,30 @@ fn main() -> ExitCode {
         render_options.format,
         OutputFormat::Json | OutputFormat::Sarif
     );
+
+    if subcmd == "test" {
+        return match test_single_file(&input, &options) {
+            Ok(tests) => {
+                println!(
+                    "Passed {} test(s) in {}",
+                    tests.len(),
+                    input.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(diags) => {
+                let sorted = collect_and_sort(diags, max_errors_per_file);
+                let rendered =
+                    render_diagnostics_formatted(&filename, &source, &sorted, &render_options);
+                if is_machine_format {
+                    print!("{}", rendered);
+                } else {
+                    eprint!("{}", rendered);
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if subcmd == "check" {
         let check_opts = CheckOptions {

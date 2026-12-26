@@ -1,0 +1,48 @@
+/// Process environment variables, CLI arguments, and working directory utilities.
+
+import std::env::raw;
+
+pub fn env_arg(index: i64) -> Option<str> {
+    if index < 0 || index >= rt_env_argc() {
+        return Option::None;
+    }
+    let p = rt_env_argv_ptr(index);
+    let n = rt_env_argv_len(index);
+    if p == (0 as u64) {
+        return Option::None;
+    }
+    Option::Some(str_from_raw(p, n))
+}
+
+pub fn env_var(key: str) -> Option<str> {
+    let n = rt_env_get_len(str_ptr(key), str_len(key));
+    if n < 0 {
+        return Option::None;
+    }
+    let p = rt_env_get_ptr(str_ptr(key), str_len(key));
+    if p == (0 as u64) {
+        return Option::None;
+    }
+    Option::Some(str_from_raw(p, n))
+}
+
+pub fn env_set_var(key: str, val: str) -> Result<i64, i64> {
+    let rc = rt_env_set(str_ptr(key), str_len(key), str_ptr(val), str_len(val));
+    if rc == 0 {
+        Result::Ok(0)
+    } else {
+        Result::Err(rc)
+    }
+}
+
+pub fn env_current_dir() -> Option<str> {
+    let n = rt_env_cwd_len();
+    if n < 0 {
+        return Option::None;
+    }
+    let p = rt_env_cwd_ptr();
+    if p == (0 as u64) {
+        return Option::None;
+    }
+    Option::Some(str_from_raw(p, n))
+}

@@ -360,6 +360,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
                     .collect();
                 ExprKind::Call {
                     callee: gen_ident(rng),
+                    type_args: Vec::new(),
                     args,
                 }
             }
@@ -370,6 +371,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
                     .collect();
                 ExprKind::StructLit {
                     name: gen_type_ident(rng),
+                    type_args: Vec::new(),
                     fields,
                 }
             }

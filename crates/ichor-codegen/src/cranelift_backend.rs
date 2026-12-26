@@ -563,8 +563,8 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                     .ins()
                     .trapnz(oob, cranelift_codegen::ir::TrapCode::unwrap_user(1));
             }
-            MirStmt::SimdStore { .. } => {
-                unreachable!("SIMD rejected by check_cranelift_supported");
+            MirStmt::CallIndirect { .. } | MirStmt::SimdStore { .. } => {
+                unreachable!("CallIndirect/SIMD routed to C/LLVM backend");
             }
         }
     }
@@ -1228,14 +1228,16 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
                 Type::Bool,
             ),
-            Operand::ConstStr(_) => (
+            Operand::ConstCStr(_) => (
                 self.builder.ins().iconst(self.ptr_ty, 0),
                 Type::RawPtr {
                     mutable: false,
                     inner: Box::new(Type::U8),
                 },
             ),
-            Operand::Unit => (self.builder.ins().iconst(types::I8, 0), Type::Unit),
+            Operand::Unit | Operand::ConstStr(_) | Operand::FnAddr(_) => {
+                (self.builder.ins().iconst(types::I8, 0), Type::Unit)
+            }
             Operand::Copy(place) => {
                 let (addr, ty) = self.lower_place_addr(place);
                 let cty = clif_scalar_type(&ty, self.ptr_ty);

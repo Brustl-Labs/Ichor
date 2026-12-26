@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use ichor_ast::{Block, Expr, ExprKind, Item, Stmt, StmtKind, TypeExpr, TypeExprKind};
+use ichor_ast::{Block, EnumVariantInit, Expr, ExprKind, Item, Stmt, StmtKind, TypeExpr, TypeExprKind};
 use ichor_span::{Diagnostic, Span};
 
 use crate::{HostCapability, PackageGraph, ResolvedPackage};
@@ -225,12 +225,31 @@ fn collect_callees_in_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
 fn collect_callees_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
     match &expr.kind {
         ExprKind::UnsafeBlock(block) => collect_callees_in_block(block, out),
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             out.push(callee.as_str());
             for a in args {
                 collect_callees_in_expr(a, out);
             }
         }
+        ExprKind::CallExpr { callee, args } => {
+            collect_callees_in_expr(callee, out);
+            for a in args {
+                collect_callees_in_expr(a, out);
+            }
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    collect_callees_in_expr(e, out);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, v) in fs {
+                    collect_callees_in_expr(v, out);
+                }
+            }
+        },
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_callees_in_expr(lhs, out);
             collect_callees_in_expr(rhs, out);
@@ -722,7 +741,7 @@ impl<'a> ItemCapChecker<'a> {
                 self.emit_unsafe_denied("use an `unsafe` block", expr.span);
                 self.check_block(block);
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 if self.extern_fn_names.contains(callee) {
                     self.emit_ffi_denied(&format!("call extern FFI function `{}`", callee), expr.span);
                 }
@@ -737,6 +756,25 @@ impl<'a> ItemCapChecker<'a> {
                     self.check_expr(a);
                 }
             }
+            ExprKind::CallExpr { callee, args } => {
+                self.check_expr(callee);
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::EnumVariant { fields, .. } => match fields {
+                EnumVariantInit::Unit => {}
+                EnumVariantInit::Tuple(es) => {
+                    for e in es {
+                        self.check_expr(e);
+                    }
+                }
+                EnumVariantInit::Struct(fs) => {
+                    for (_, v) in fs {
+                        self.check_expr(v);
+                    }
+                }
+            },
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.check_expr(lhs);
                 self.check_expr(rhs);

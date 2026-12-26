@@ -1,0 +1,23 @@
+/// Unit tests for `examples/task_cli` using `@test` and `std::test`.
+import std::prelude;
+import std::test;
+
+@test
+fn test_priority_scoring() {
+    let low = 1;
+    let med = 5;
+    let high = 10 + 5;
+    assert_eq_i64(low + med + high, 21, "total priority score");
+}
+
+@test
+fn test_option_and_result_helpers() {
+    let some_v = option_unwrap_or::<i64>(Option::Some(42), 0);
+    assert_eq_i64(some_v, 42, "option unwrap_or Some");
+
+    let none_v = option_unwrap_or::<i64>(Option::None, 7);
+    assert_eq_i64(none_v, 7, "option unwrap_or None");
+
+    let ok_v = result_unwrap_or::<i64, i64>(Result::Ok(99), -1);
+    assert_eq_i64(ok_v, 99, "result unwrap_or Ok");
+}

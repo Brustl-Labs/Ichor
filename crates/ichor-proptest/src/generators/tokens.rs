@@ -21,6 +21,7 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Type => "type".into(),
         TokenKind::Mod => "mod".into(),
         TokenKind::Import => "import".into(),
+        TokenKind::Use => "use".into(),
         TokenKind::Pub => "pub".into(),
         TokenKind::Pkg => "pkg".into(),
         TokenKind::Super => "super".into(),

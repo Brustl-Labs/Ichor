@@ -1,0 +1,83 @@
+/// Portable filesystem path manipulation utilities.
+import std::string;
+
+pub fn path_is_absolute(path: str) -> bool {
+    str_len(path) > 0 && str_byte_at(path, 0) == 47
+}
+
+pub fn path_join(base: str, child: str) -> String {
+    if path_is_absolute(child) {
+        return string_from(child);
+    }
+    let mut out = string_from(base);
+    let blen = str_len(base);
+    if blen > 0 && str_byte_at(base, blen - 1) != 47 {
+        string_push_byte(&mut out, 47);
+    }
+    string_push_str(&mut out, child);
+    out
+}
+
+pub fn path_file_name(path: str) -> Option<str> {
+    let len = str_len(path);
+    if len == 0 {
+        return Option::None;
+    }
+    let mut end = len;
+    while end > 0 && str_byte_at(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return Option::None;
+    }
+    let mut i = end - 1;
+    let mut start = 0;
+    while i >= 0 {
+        if str_byte_at(path, i) == 47 {
+            start = i + 1;
+            break;
+        }
+        i = i - 1;
+    }
+    Option::Some(str_from_raw(str_ptr(path) + (start as u64), end - start))
+}
+
+pub fn path_extension(path: str) -> Option<str> {
+    let fname = path_file_name(path)?;
+    let len = str_len(fname);
+    let mut i = len - 1;
+    while i > 0 {
+        if str_byte_at(fname, i) == 46 {
+            let ext_start = i + 1;
+            let ext_len = len - ext_start;
+            if ext_len == 0 {
+                return Option::None;
+            }
+            return Option::Some(str_from_raw(str_ptr(fname) + (ext_start as u64), ext_len));
+        }
+        i = i - 1;
+    }
+    Option::None
+}
+
+pub fn path_parent(path: str) -> Option<str> {
+    let len = str_len(path);
+    if len == 0 {
+        return Option::None;
+    }
+    let mut end = len;
+    while end > 1 && str_byte_at(path, end - 1) == 47 {
+        end = end - 1;
+    }
+    let mut i = end - 1;
+    while i >= 0 {
+        if str_byte_at(path, i) == 47 {
+            if i == 0 {
+                return Option::Some(str_from_raw(str_ptr(path), 1));
+            }
+            return Option::Some(str_from_raw(str_ptr(path), i));
+        }
+        i = i - 1;
+    }
+    Option::None
+}

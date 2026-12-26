@@ -18,7 +18,10 @@ const TARGET_TRIPLE: &str = "x86_64-pc-linux-gnu";
 /// Including `Type::Simd` guarantees identical SysV ABI across multiversioned ISA clones
 /// (e.g., baseline SSE2 vs AVX2), while SROA promotes all local vectors to YMM/XMM registers.
 pub(crate) fn is_aggregate(ty: &Type) -> bool {
-    matches!(ty, Type::Struct(_) | Type::Array { .. } | Type::Simd { .. })
+    matches!(
+        ty,
+        Type::Struct(_) | Type::Enum(_) | Type::Array { .. } | Type::Simd { .. }
+    )
 }
 
 pub fn generate_llvm_ir(mir: &MirProgram) -> String {
@@ -632,14 +635,13 @@ fn llvm_type(ty: &Type) -> String {
         Type::Ref { .. }
         | Type::RawPtr { .. }
         | Type::Box(_)
-        | Type::Str
-        | Type::Enum(_)
         | Type::Generic { .. }
         | Type::Tuple(_)
         | Type::Slice(_)
         | Type::FnPtr { .. }
         | Type::TypeParam(_) => "ptr".into(),
-        Type::Struct(name) => format!("%struct.{}", name),
+        Type::Str => "{ ptr, i64 }".into(),
+        Type::Struct(name) | Type::Enum(name) => format!("%struct.{}", name),
         Type::Array { elem, len } => format!("[{} x {}]", (*len).max(1), llvm_type(elem)),
         Type::Simd { elem, lanes } => format!("<{} x {}>", lanes, llvm_type(elem)),
     }
@@ -940,6 +942,7 @@ impl<'a> FnEmitter<'a> {
             MirStmt::Call { dest, callee, args } => {
                 self.emit_call(*dest, callee, args);
             }
+            MirStmt::CallIndirect { .. } => {}
             MirStmt::SimdStore {
                 base_ptr,
                 offset,
@@ -2331,14 +2334,16 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::ConstFloat(f, ty) => (format_llvm_float(*f, ty), ty.clone()),
             Operand::ConstBool(b) => ((if *b { "1" } else { "0" }).to_string(), Type::Bool),
-            Operand::ConstStr(_) => (
+            Operand::ConstCStr(_) => (
                 "null".to_string(),
                 Type::RawPtr {
                     mutable: false,
                     inner: Box::new(Type::U8),
                 },
             ),
-            Operand::Unit => ("0".to_string(), Type::Unit),
+            Operand::Unit | Operand::ConstStr(_) | Operand::FnAddr(_) => {
+                ("0".to_string(), Type::Unit)
+            }
             Operand::Copy(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place);
                 let align = self.place_align(place, &ty);

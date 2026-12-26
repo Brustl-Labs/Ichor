@@ -1,0 +1,45 @@
+/// Everyday filesystem operations returning `Result` values.
+import std::string;
+
+pub fn fs_exists(path: str) -> bool {
+    rt_fs_exists(str_ptr(path), str_len(path))
+}
+
+pub fn fs_create_dir(path: str) -> Result<i64, i64> {
+    let rc = rt_fs_mkdir(str_ptr(path), str_len(path));
+    if rc == 0 {
+        Result::Ok(0)
+    } else {
+        Result::Err(rc)
+    }
+}
+
+pub fn fs_remove_file(path: str) -> Result<i64, i64> {
+    let rc = rt_fs_remove(str_ptr(path), str_len(path));
+    if rc == 0 {
+        Result::Ok(0)
+    } else {
+        Result::Err(rc)
+    }
+}
+
+pub fn fs_write_str(path: str, contents: str) -> Result<i64, i64> {
+    let rc = rt_fs_write(str_ptr(path), str_len(path), str_ptr(contents), str_len(contents));
+    if rc == 0 {
+        Result::Ok(str_len(contents))
+    } else {
+        Result::Err(rc)
+    }
+}
+
+pub fn fs_read_to_string(path: str) -> Result<String, i64> {
+    let len = rt_fs_read_len(str_ptr(path), str_len(path));
+    if len < 0 {
+        return Result::Err(len);
+    }
+    let ptr = rt_fs_read_ptr(str_ptr(path), str_len(path));
+    if ptr == (0 as u64) {
+        return Result::Err(-1);
+    }
+    Result::Ok(string_from_raw_owned(ptr, len))
+}

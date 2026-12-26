@@ -478,6 +478,21 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
                         invalidate_local(&mut env, d);
                     }
                 }
+                MirStmt::CallIndirect {
+                    dest, callee, args, ..
+                } => {
+                    if subst_operand(callee, &env, locals) {
+                        changed = true;
+                    }
+                    for arg in args.iter_mut() {
+                        if subst_operand(arg, &env, locals) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(d) = *dest {
+                        invalidate_local(&mut env, d);
+                    }
+                }
                 MirStmt::BoundsCheck { index, .. } => {
                     if subst_operand(index, &env, locals) {
                         changed = true;
@@ -668,6 +683,12 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
                     visit_place_reads(place, &mut reads, false);
                 }
                 MirStmt::Call { args, .. } => {
+                    for a in args {
+                        visit_operand_reads(a, &mut reads);
+                    }
+                }
+                MirStmt::CallIndirect { callee, args, .. } => {
+                    visit_operand_reads(callee, &mut reads);
                     for a in args {
                         visit_operand_reads(a, &mut reads);
                     }
@@ -1411,6 +1432,8 @@ fn remap_operand(op: &Operand, base: usize) -> Operand {
         Operand::ConstFloat(f, ty) => Operand::ConstFloat(*f, ty.clone()),
         Operand::ConstBool(b) => Operand::ConstBool(*b),
         Operand::ConstStr(s) => Operand::ConstStr(s.clone()),
+        Operand::ConstCStr(s) => Operand::ConstCStr(s.clone()),
+        Operand::FnAddr(name) => Operand::FnAddr(name.clone()),
         Operand::Unit => Operand::Unit,
         Operand::Copy(p) => Operand::Copy(remap_place(p, base)),
         Operand::Move(l) => Operand::Move(l + base),
