@@ -307,8 +307,8 @@ fn test_llvm_ir_emits_required_metadata_and_thinlto() {
         "expected `getelementptr inbounds` in LLVM IR"
     );
     assert!(
-        ir.contains("llvm.loop.vectorize.enable"),
-        "expected vectorization hint metadata in LLVM IR"
+        !ir.contains("!llvm.loop") && !ir.contains("llvm.loop.vectorize.enable"),
+        "expected LLVM IR to omit hardcoded !llvm.loop vectorization metadata"
     );
 
     // Also verify ThinLTO compilation succeeds on host clang 18.1.3
