@@ -161,6 +161,18 @@ pub fn hash_type_expr(h: &mut Hasher128, ty: &TypeExpr) {
             h.write_u8(10);
             h.write_str(name);
             h.write_usize(args.len());
+            for arg in args {
+                match arg {
+                    TypeArg::Type(t) => {
+                        h.write_u8(0);
+                        hash_type_expr(h, t);
+                    }
+                    TypeArg::ConstInt(v) => {
+                        h.write_u8(1);
+                        h.write_i64(*v);
+                    }
+                }
+            }
         }
         TypeExprKind::Tuple(elems) => {
             h.write_u8(11);
@@ -192,7 +204,33 @@ pub fn hash_type_expr(h: &mut Hasher128, ty: &TypeExpr) {
 pub fn hash_param(h: &mut Hasher128, p: &Param) {
     h.write_str(&p.name);
     h.write_bool(p.mutable);
+    h.write_u8(match p.mode {
+        ParamMode::Borrow => 0,
+        ParamMode::Mut => 1,
+        ParamMode::Move => 2,
+    });
     hash_type_expr(h, &p.ty);
+}
+
+pub fn hash_generic_param(h: &mut Hasher128, g: &GenericParam) {
+    match g {
+        GenericParam::Type { name, bounds, .. } => {
+            h.write_u8(0);
+            h.write_str(name);
+            h.write_usize(bounds.len());
+            for b in bounds {
+                h.write_usize(b.len());
+                for seg in b {
+                    h.write_str(seg);
+                }
+            }
+        }
+        GenericParam::Const { name, ty, .. } => {
+            h.write_u8(1);
+            h.write_str(name);
+            hash_type_expr(h, ty);
+        }
+    }
 }
 
 pub fn hash_attr(h: &mut Hasher128, a: &Attribute) {
@@ -218,6 +256,10 @@ pub fn hash_struct_attrs(h: &mut Hasher128, attrs: &StructAttrs) {
         None => h.write_u8(0),
     }
     h.write_bool(attrs.layout_soa);
+    h.write_usize(attrs.derives.len());
+    for d in &attrs.derives {
+        h.write_str(d);
+    }
 }
 
 /// Hashes only a function's public signature (ignoring body and byte-offset spans).
@@ -226,9 +268,14 @@ pub fn hash_fn_sig_semantic(h: &mut Hasher128, f: &FnDef) {
     h.write_str(&f.name);
     h.write_bool(f.is_unsafe);
     h.write_bool(f.is_async);
+    h.write_bool(f.is_const);
     h.write_usize(f.attrs.len());
     for a in &f.attrs {
         hash_attr(h, a);
+    }
+    h.write_usize(f.generics.len());
+    for g in &f.generics {
+        hash_generic_param(h, g);
     }
     h.write_usize(f.params.len());
     for p in &f.params {
@@ -241,16 +288,135 @@ pub fn hash_fn_sig_semantic(h: &mut Hasher128, f: &FnDef) {
         }
         None => h.write_u8(0),
     }
+    h.write_usize(f.fails.len());
+    for ft in &f.fails {
+        hash_type_expr(h, ft);
+    }
+    h.write_usize(f.needs.len());
+    for n in &f.needs {
+        h.write_usize(n.len());
+        for seg in n {
+            h.write_str(seg);
+        }
+    }
+}
+
+pub fn hash_fn_sig_def_semantic(h: &mut Hasher128, f: &FnSigDef) {
+    h.write_u8(0x15);
+    h.write_str(&f.name);
+    h.write_bool(f.is_unsafe);
+    h.write_bool(f.is_async);
+    h.write_bool(f.is_const);
+    h.write_usize(f.attrs.len());
+    for a in &f.attrs {
+        hash_attr(h, a);
+    }
+    h.write_usize(f.generics.len());
+    for g in &f.generics {
+        hash_generic_param(h, g);
+    }
+    h.write_usize(f.params.len());
+    for p in &f.params {
+        hash_param(h, p);
+    }
+    match &f.return_type {
+        Some(rt) => {
+            h.write_u8(1);
+            hash_type_expr(h, rt);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_usize(f.fails.len());
+    for ft in &f.fails {
+        hash_type_expr(h, ft);
+    }
+    h.write_usize(f.needs.len());
+    for n in &f.needs {
+        h.write_usize(n.len());
+        for seg in n {
+            h.write_str(seg);
+        }
+    }
 }
 
 pub fn hash_struct_def_semantic(h: &mut Hasher128, s: &StructDef) {
     h.write_u8(0x11);
     h.write_str(&s.name);
+    h.write_usize(s.generics.len());
+    for g in &s.generics {
+        hash_generic_param(h, g);
+    }
     hash_struct_attrs(h, &s.attrs);
+    match &s.kind {
+        StructKind::Named => h.write_u8(0),
+        StructKind::Tuple(tys) => {
+            h.write_u8(1);
+            h.write_usize(tys.len());
+            for t in tys {
+                hash_type_expr(h, t);
+            }
+        }
+        StructKind::Unit => h.write_u8(2),
+    }
     h.write_usize(s.fields.len());
     for f in &s.fields {
         h.write_str(&f.name);
         hash_type_expr(h, &f.ty);
+    }
+}
+
+pub fn hash_enum_def_semantic(h: &mut Hasher128, e: &EnumDef) {
+    h.write_u8(0x16);
+    h.write_str(&e.name);
+    h.write_usize(e.generics.len());
+    for g in &e.generics {
+        hash_generic_param(h, g);
+    }
+    hash_struct_attrs(h, &e.attrs);
+    h.write_usize(e.variants.len());
+    for v in &e.variants {
+        h.write_str(&v.name);
+        match &v.kind {
+            VariantKind::Unit => h.write_u8(0),
+            VariantKind::Tuple(tys) => {
+                h.write_u8(1);
+                h.write_usize(tys.len());
+                for t in tys {
+                    hash_type_expr(h, t);
+                }
+            }
+            VariantKind::Struct(fields) => {
+                h.write_u8(2);
+                h.write_usize(fields.len());
+                for f in fields {
+                    h.write_str(&f.name);
+                    hash_type_expr(h, &f.ty);
+                }
+            }
+        }
+    }
+}
+
+pub fn hash_type_alias_semantic(h: &mut Hasher128, ta: &TypeAliasDef) {
+    h.write_u8(0x17);
+    h.write_str(&ta.name);
+    h.write_usize(ta.generics.len());
+    for g in &ta.generics {
+        hash_generic_param(h, g);
+    }
+    hash_type_expr(h, &ta.ty);
+}
+
+pub fn hash_effect_def_semantic(h: &mut Hasher128, ef: &EffectDef) {
+    h.write_u8(0x18);
+    h.write_str(&ef.name);
+    h.write_usize(ef.generics.len());
+    for g in &ef.generics {
+        hash_generic_param(h, g);
+    }
+    h.write_usize(ef.operations.len());
+    for op in &ef.operations {
+        hash_fn_sig_def_semantic(h, op);
     }
 }
 
@@ -725,6 +891,16 @@ pub fn fingerprint_static_init(st: &StaticDef) -> Fingerprint {
     let mut h = Hasher128::new();
     hash_static_sig_semantic(&mut h, st);
     hash_expr_semantic(&mut h, &st.init);
+    h.finish()
+}
+
+/// Computes the semantic fingerprint of a const initializer.
+pub fn fingerprint_const_init(c: &ConstDef) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_u8(0x19);
+    h.write_str(&c.name);
+    hash_type_expr(&mut h, &c.ty);
+    hash_expr_semantic(&mut h, &c.init);
     h.finish()
 }
 
