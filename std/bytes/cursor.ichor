@@ -1,0 +1,176 @@
+// std/bytes/cursor.ichor
+// Zero-copy position-tracking byte reader over a Slice.
+// Performs zero heap allocations on all reads, seeks, and sub-slice extractions.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+
+struct Cursor {
+    slice: Slice,
+    pos: i64,
+}
+
+struct CursorSliceResult {
+    found: bool,
+    slice: Slice,
+}
+
+fn cursor_new(s: Slice) -> Cursor {
+    return Cursor { slice: s, pos: 0 };
+}
+
+fn cursor_position(c: &Cursor) -> i64 {
+    return c.pos;
+}
+
+fn cursor_set_position(c: &mut Cursor, pos: i64) {
+    if pos < 0 {
+        c.pos = 0;
+    } else if pos > c.slice.len {
+        c.pos = c.slice.len;
+    } else {
+        c.pos = pos;
+    }
+}
+
+fn cursor_remaining(c: &Cursor) -> i64 {
+    let rem = c.slice.len - c.pos;
+    if rem < 0 {
+        return 0;
+    }
+    return rem;
+}
+
+fn cursor_has_remaining(c: &Cursor) -> bool {
+    return c.pos < c.slice.len;
+}
+
+fn cursor_remaining_slice(c: &Cursor) -> Slice {
+    return slice_subslice(&c.slice, c.pos, c.slice.len);
+}
+
+fn cursor_advance(c: &mut Cursor, cnt: i64) -> bool {
+    if cnt < 0 || cnt > cursor_remaining(&*c) {
+        return false;
+    }
+    c.pos = c.pos + cnt;
+    return true;
+}
+
+fn cursor_peek_u8(c: &Cursor) -> OptionI64 {
+    return slice_get(&c.slice, c.pos);
+}
+
+fn cursor_get_u8(c: &mut Cursor) -> OptionI64 {
+    if c.pos >= c.slice.len || c.slice.ptr == (0 as u64) {
+        return none_i64();
+    }
+    let v = buf_read_u8(c.slice.ptr, c.pos);
+    c.pos = c.pos + 1;
+    return some_i64(v);
+}
+
+fn cursor_get_u16_be(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 2 {
+        return none_i64();
+    }
+    let b0 = buf_read_u8(c.slice.ptr, c.pos);
+    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    c.pos = c.pos + 2;
+    return some_i64((b0 << 8) | b1);
+}
+
+fn cursor_get_u16_le(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 2 {
+        return none_i64();
+    }
+    let b0 = buf_read_u8(c.slice.ptr, c.pos);
+    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    c.pos = c.pos + 2;
+    return some_i64(b0 | (b1 << 8));
+}
+
+fn cursor_get_u32_be(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 4 {
+        return none_i64();
+    }
+    let b0 = buf_read_u8(c.slice.ptr, c.pos);
+    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    let b2 = buf_read_u8(c.slice.ptr, c.pos + 2);
+    let b3 = buf_read_u8(c.slice.ptr, c.pos + 3);
+    c.pos = c.pos + 4;
+    return some_i64((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+}
+
+fn cursor_get_u32_le(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 4 {
+        return none_i64();
+    }
+    let b0 = buf_read_u8(c.slice.ptr, c.pos);
+    let b1 = buf_read_u8(c.slice.ptr, c.pos + 1);
+    let b2 = buf_read_u8(c.slice.ptr, c.pos + 2);
+    let b3 = buf_read_u8(c.slice.ptr, c.pos + 3);
+    c.pos = c.pos + 4;
+    return some_i64(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+fn cursor_get_u64_be(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 8 {
+        return none_i64();
+    }
+    let mut val = 0;
+    let mut i = 0;
+    while i < 8 {
+        val = (val << 8) | buf_read_u8(c.slice.ptr, c.pos + i);
+        i += 1;
+    }
+    c.pos = c.pos + 8;
+    return some_i64(val);
+}
+
+fn cursor_get_u64_le(c: &mut Cursor) -> OptionI64 {
+    if cursor_remaining(&*c) < 8 {
+        return none_i64();
+    }
+    let mut val = 0;
+    let mut i = 0;
+    while i < 8 {
+        val = val | (buf_read_u8(c.slice.ptr, c.pos + i) << (i * 8));
+        i += 1;
+    }
+    c.pos = c.pos + 8;
+    return some_i64(val);
+}
+
+fn cursor_take_slice(c: &mut Cursor, n: i64) -> CursorSliceResult {
+    if n < 0 || n > cursor_remaining(&*c) {
+        return CursorSliceResult { found: false, slice: slice_empty() };
+    }
+    let sub = slice_subslice(&c.slice, c.pos, c.pos + n);
+    c.pos = c.pos + n;
+    return CursorSliceResult { found: true, slice: sub };
+}
+
+// Extracts a zero-copy slice up to (and excluding) `delim`, advancing past `delim`.
+fn cursor_take_until_byte(c: &mut Cursor, delim: i64) -> CursorSliceResult {
+    let rem = cursor_remaining_slice(&*c);
+    let pos_opt = slice_find_byte(&rem, delim);
+    if !pos_opt.found {
+        return CursorSliceResult { found: false, slice: slice_empty() };
+    }
+    let sub = slice_subslice(&c.slice, c.pos, c.pos + pos_opt.value);
+    c.pos = c.pos + pos_opt.value + 1;
+    return CursorSliceResult { found: true, slice: sub };
+}
+
+// Extracts a zero-copy line terminated by "\r\n", excluding the CRLF bytes.
+fn cursor_take_line_crlf(c: &mut Cursor) -> CursorSliceResult {
+    let rem = cursor_remaining_slice(&*c);
+    let pos_opt = slice_find_crlf(&rem);
+    if !pos_opt.found {
+        return CursorSliceResult { found: false, slice: slice_empty() };
+    }
+    let sub = slice_subslice(&c.slice, c.pos, c.pos + pos_opt.value);
+    c.pos = c.pos + pos_opt.value + 2;
+    return CursorSliceResult { found: true, slice: sub };
+}

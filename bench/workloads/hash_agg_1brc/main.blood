@@ -1,0 +1,80 @@
+// Domain 1: Data structures & aggregation (1BRC-style open-addressing hash table + sort)
+// Blood reference implementation matching stations_1brc_v1 (seed=1001).
+
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let keys: Vec<i64> = Vec.filled(512, -1)
+    let counts: Vec<i64> = Vec.filled(512, 0)
+    let sums: Vec<i64> = Vec.filled(512, 0)
+    let mins: Vec<i64> = Vec.filled(512, 0)
+    let maxs: Vec<i64> = Vec.filled(512, 0)
+
+    let state: i64 = 1001
+    let i: i64 = 0
+    while i < 200000 {
+        state = (state * 1103515245 + 12345) & 2147483647
+        let station: i64 = state % 256
+        state = (state * 1103515245 + 12345) & 2147483647
+        let temp: i64 = (state % 1000) - 500
+
+        let slot: i64 = ((station * 2654435761) >> 23) & 511
+        let done: i64 = 0
+        while done == 0 {
+            let u: u64 = slot.to_u64()
+            let cur: i64 = keys[u]
+            if cur == -1 {
+                keys[u] = station
+                counts[u] = 1
+                sums[u] = temp
+                mins[u] = temp
+                maxs[u] = temp
+                done = 1
+            } else if cur == station {
+                counts[u] = counts[u] + 1
+                sums[u] = sums[u] + temp
+                if temp < mins[u] {
+                    mins[u] = temp
+                }
+                if temp > maxs[u] {
+                    maxs[u] = temp
+                }
+                done = 1
+            } else {
+                slot = (slot + 1) & 511
+            }
+        }
+        i += 1
+    }
+
+    let s_keys: Vec<i64> = Vec.filled(256, 0)
+    let s_idx: Vec<i64> = Vec.filled(256, 0)
+    let n: i64 = 0
+    let slot: i64 = 0
+    while slot < 512 {
+        let su: u64 = slot.to_u64()
+        if keys[su] != -1 {
+            let k: i64 = keys[su]
+            let pos: i64 = n
+            while pos > 0 && s_keys[(pos - 1).to_u64()] > k {
+                s_keys[pos.to_u64()] = s_keys[(pos - 1).to_u64()]
+                s_idx[pos.to_u64()] = s_idx[(pos - 1).to_u64()]
+                pos -= 1
+            }
+            s_keys[pos.to_u64()] = k
+            s_idx[pos.to_u64()] = slot
+            n += 1
+        }
+        slot += 1
+    }
+
+    let checksum: i64 = 0
+    let j: i64 = 0
+    while j < n {
+        let idx: u64 = s_idx[j.to_u64()].to_u64()
+        let entry_val: i64 = (s_keys[j.to_u64()] * 31 + counts[idx] * 17 + (mins[idx] + 500) * 13 + (maxs[idx] + 500) * 7 + (sums[idx] & 65535)) & 2147483647
+        checksum = ((checksum * 33) + entry_val) & 2147483647
+        j += 1
+    }
+    std.sys.Stdio.write_out("${n}\n${checksum}\n")?
+}

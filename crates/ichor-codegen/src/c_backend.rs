@@ -10,9 +10,28 @@ use ichor_typeck::{StructInfo, Type};
 
 use crate::{parse_target_feature, TargetConfig};
 
+fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("sys_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
-    let mut out = String::with_capacity(8192);
+    let needs_sys = program_uses_sys_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys { 24576 } else { 8192 });
+    if needs_sys {
+        out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
+    }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdio.h>\n");
@@ -69,8 +88,33 @@ pub fn generate_c(mir: &MirProgram) -> String {
     // Define structs in topological order (value-embedded struct fields defined before containers)
     let ordered_structs = topo_sort_structs(&mir.structs, &struct_map);
     for s in &ordered_structs {
-        let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
-        if s.fields.is_empty() {
+        let sl = mir.layouts.get(&s.name);
+        let is_packed = sl.map(|l| l.repr == ichor_ast::ReprKind::Packed).unwrap_or(false);
+        let explicit_align = sl.and_then(|l| l.explicit_align);
+        if is_packed {
+            let _ = writeln!(out, "struct __attribute__((packed)) ichor_struct_{} {{", s.name);
+        } else {
+            let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
+        }
+        if let Some(layout) = sl {
+            if layout.fields.is_empty() {
+                if let Some(a) = explicit_align {
+                    let _ = writeln!(out, "    _Alignas({}) uint8_t _empty;", a);
+                } else {
+                    out.push_str("    uint8_t _empty;\n");
+                }
+            } else {
+                for (i, fl) in layout.fields.iter().enumerate() {
+                    if i == 0 {
+                        if let Some(a) = explicit_align {
+                            let _ = writeln!(out, "    _Alignas({}) {} {};", a, c_type(&fl.ty), fl.name);
+                            continue;
+                        }
+                    }
+                    let _ = writeln!(out, "    {} {};", c_type(&fl.ty), fl.name);
+                }
+            }
+        } else if s.fields.is_empty() {
             out.push_str("    uint8_t _empty;\n");
         } else {
             for (fname, fty) in &s.fields {
@@ -130,6 +174,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
     out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
     out.push_str("}\n\n");
+    if needs_sys {
+        out.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+        out.push('\n');
+    }
 
     // Forward declare all user functions
     for func in &mir.functions {
@@ -420,6 +468,7 @@ fn emit_stmt(
                 "mem_write_u8" => "ichor_mem_write_u8".to_string(),
                 "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
                 "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
+                other if other.starts_with("sys_") => format!("ichor_{}", other),
                 other => format!("ichor_fn_{}", other),
             };
             let arg_str: Vec<String> = args.iter().map(emit_operand).collect();

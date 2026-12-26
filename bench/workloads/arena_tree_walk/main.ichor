@@ -1,0 +1,77 @@
+// Domain 4: Memory allocation & data access throughput (arena allocation + tree traversal)
+// Deterministic dataset: arena_graph_v1 (seed=4004, num_nodes=4096, rounds=60)
+
+fn main() {
+    let mut left: [i64; 4096] = [-1; 4096];
+    let mut right: [i64; 4096] = [-1; 4096];
+    let mut weight: [i64; 4096] = [0; 4096];
+    let mut subtree: [i64; 4096] = [0; 4096];
+    let mut stack: [i64; 4096] = [0; 4096];
+
+    // Initialize binary tree topology in arena (parent(i) = (i - 1) / 2)
+    let mut state: i64 = 4004;
+    let mut i: i64 = 0;
+    while i < 4096 {
+        let l = 2 * i + 1;
+        let r = 2 * i + 2;
+        if l < 4096 {
+            left[i] = l;
+        } else {
+            left[i] = -1;
+        }
+        if r < 4096 {
+            right[i] = r;
+        } else {
+            right[i] = -1;
+        }
+        state = (state * 1103515245 + 12345) & 2147483647;
+        weight[i] = (state % 1024) + 1;
+        i += 1;
+    }
+
+    let mut total_checksum: i64 = 0;
+    let mut round: i64 = 0;
+    while round < 60 {
+        // Bottom-up subtree aggregation over arena nodes
+        let mut idx: i64 = 4095;
+        while idx >= 0 {
+            let mut s = (weight[idx] + round) & 1023;
+            let l = left[idx];
+            let r = right[idx];
+            if l != -1 {
+                s = (s + subtree[l]) & 2147483647;
+            }
+            if r != -1 {
+                s = (s + subtree[r]) & 2147483647;
+            }
+            subtree[idx] = s;
+            idx -= 1;
+        }
+
+        // Pre-order DFS traversal with explicit stack
+        let mut sp: i64 = 0;
+        stack[0] = 0;
+        sp = 1;
+        let mut round_acc: i64 = 0;
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            round_acc = ((round_acc * 31) + (subtree[cur] & 65535)) & 2147483647;
+            let r = right[cur];
+            let l = left[cur];
+            if r != -1 {
+                stack[sp] = r;
+                sp += 1;
+            }
+            if l != -1 {
+                stack[sp] = l;
+                sp += 1;
+            }
+        }
+        total_checksum = (total_checksum ^ round_acc) & 2147483647;
+        round += 1;
+    }
+
+    println_i64(subtree[0]);
+    println_i64(total_checksum);
+}

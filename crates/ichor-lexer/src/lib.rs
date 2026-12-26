@@ -63,6 +63,7 @@ pub enum TokenKind {
     Semi,
     Dot,
     Hash,
+    At,
 
     Eof,
 }
@@ -75,6 +76,16 @@ pub struct Token {
 
 /// Fast single-pass byte-slice lexer.
 pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    let (tokens, errors) = lex_lossy(source);
+    if errors.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Error-recovering single-pass lexer that always returns all valid tokens alongside any diagnostics.
+pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -161,6 +172,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             b'#' => {
                 tokens.push(Token { kind: TokenKind::Hash, span: Span::new(pos, pos + 1) });
+                pos += 1;
+            }
+            b'@' => {
+                tokens.push(Token { kind: TokenKind::At, span: Span::new(pos, pos + 1) });
                 pos += 1;
             }
             b'%' => {
@@ -379,11 +394,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
     tokens.push(Token { kind: TokenKind::Eof, span: Span::new(len, len) });
 
-    if errors.is_empty() {
-        Ok(tokens)
-    } else {
-        Err(errors)
-    }
+    (tokens, errors)
 }
 
 #[cfg(test)]
@@ -402,8 +413,16 @@ mod tests {
     }
 
     #[test]
+    fn lexes_layout_attributes() {
+        let src = "@repr(C) @align(64) @layout(SoA) struct Foo { a: i64 }";
+        let tokens = lex(src).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::At);
+        assert_eq!(tokens[1].kind, TokenKind::Ident("repr".into()));
+    }
+
+    #[test]
     fn rejects_invalid_character() {
-        let res = lex("fn main() { @ }");
+        let res = lex("fn main() { $ }");
         assert!(res.is_err());
     }
 }

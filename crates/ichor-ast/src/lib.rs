@@ -18,9 +18,28 @@ pub struct ImportDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReprKind {
+    /// Default ABI-free layout: compiler reorders fields by descending alignment.
+    #[default]
+    Ichor,
+    /// `@repr(C)`: preserves field declaration order and C ABI alignment rules.
+    C,
+    /// `@repr(packed)`: preserves field declaration order with alignment = 1 (unaligned storage).
+    Packed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StructAttrs {
+    pub repr: ReprKind,
+    pub align: Option<usize>,
+    pub layout_soa: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
     pub name: String,
+    pub attrs: StructAttrs,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }

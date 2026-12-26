@@ -73,6 +73,7 @@ pub enum EmitKind {
     Tokens,
     Ast,
     Mir,
+    Layout,
     C,
     LlvmIr,
     Clif,
@@ -391,6 +392,16 @@ pub fn compile_file(
         });
     }
 
+    if options.emit == EmitKind::Layout {
+        timings.total_us = total_start.elapsed().as_micros();
+        return Ok(CompileResult {
+            emitted_text: Some(ichor_mir::format_layouts(&mir)),
+            output_binary: None,
+            backend_used: None,
+            timings,
+        });
+    }
+
     if options.emit == EmitKind::C {
         let t = Instant::now();
         let c_code = ichor_codegen::emit_c_source(&mir);
@@ -563,6 +574,16 @@ pub fn compile_source(
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
             emitted_text: Some(mir.to_string()),
+            output_binary: None,
+            backend_used: None,
+            timings,
+        });
+    }
+
+    if options.emit == EmitKind::Layout {
+        timings.total_us = total_start.elapsed().as_micros();
+        return Ok(CompileResult {
+            emitted_text: Some(ichor_mir::format_layouts(&mir)),
             output_binary: None,
             backend_used: None,
             timings,

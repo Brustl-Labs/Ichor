@@ -1,0 +1,107 @@
+// std/fs/mmap_test.ichor
+// Integration tests for std/fs/mmap.ichor:
+//   - Large 2 MiB read-only memory-mapped file scan via zero-copy Slice and Cursor
+//   - Empty file mapping and invalid fd error handling
+//   - Deterministic munmap cleanup
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+import std::sys::poll;
+import std::fs::mmap;
+
+fn test_mmap_large_file_2mb() -> i64 {
+    let fd = os_open_temp();
+    if fd < 0 { return 1; }
+
+    let total_size = 2 * 1024 * 1024;
+    let chunk_size = 65536;
+    let cr = bytes_mut_with_capacity_in(chunk_size, allocator_tracking());
+    let mut chunk = cr.buf;
+    let mut i = 0;
+    while i < chunk_size {
+        bytes_mut_put_u8(&mut chunk, (i * 19 + 41) & 255);
+        i += 1;
+    }
+    let chunk_hash = slice_fnv1a(&bytes_mut_as_slice(&chunk));
+
+    let mut off = 0;
+    while off < total_size {
+        if os_pwrite(fd, chunk.ptr, chunk_size, off) != chunk_size {
+            return 2;
+        }
+        off = off + chunk_size;
+    }
+    let ca = bytes_mut_free(chunk);
+    if allocator_has_leaks(&ca) { return 3; }
+
+    // Map entire 2 MiB file read-only
+    let mr = mmap_open_fd_ro(fd, 0, 0);
+    if mr.err != 0 { os_close(fd); return 4; }
+    let view = mr.view;
+    if mmap_len(&view) != total_size || mmap_is_empty(&view) {
+        mmap_close(view);
+        os_close(fd);
+        return 5;
+    }
+
+    // Zero-copy Slice scan across all 32 x 64 KiB chunks
+    let full = mmap_as_slice(&view);
+    let mut c = 0;
+    while c < 32 {
+        let sub = slice_subslice(&full, c * chunk_size, (c + 1) * chunk_size);
+        if slice_fnv1a(&sub) != chunk_hash {
+            mmap_close(view);
+            os_close(fd);
+            return 6;
+        }
+        c += 1;
+    }
+
+    // Zero-copy Cursor read at the start of the mapping
+    let mut cur = mmap_cursor(&view);
+    let b0 = cursor_get_u8(&mut cur);
+    let b1 = cursor_get_u8(&mut cur);
+    if !b0.found || b0.value != 41 || !b1.found || b1.value != 60 {
+        mmap_close(view);
+        os_close(fd);
+        return 7;
+    }
+
+    // Deterministic munmap
+    let cerr = mmap_close(view);
+    os_close(fd);
+    if cerr != 0 { return 8; }
+    return 0;
+}
+
+fn test_mmap_edge_cases() -> i64 {
+    // Invalid fd returns error
+    let bad = mmap_open_fd_ro(-1, 0, 100);
+    if bad.err == 0 { return 10; }
+
+    // Empty file returns valid 0-length view
+    let empty_fd = os_open_temp();
+    if empty_fd < 0 { return 11; }
+    let em = mmap_open_fd_ro(empty_fd, 0, 0);
+    if em.err != 0 || !mmap_is_empty(&em.view) || mmap_len(&em.view) != 0 {
+        os_close(empty_fd);
+        return 12;
+    }
+    if mmap_close(em.view) != 0 {
+        os_close(empty_fd);
+        return 13;
+    }
+    os_close(empty_fd);
+    return 0;
+}
+
+fn main() -> i64 {
+    let r1 = test_mmap_large_file_2mb();
+    if r1 != 0 { println_i64(r1); return r1; }
+    let r2 = test_mmap_edge_cases();
+    if r2 != 0 { println_i64(r2); return r2; }
+    println_i64(0);
+    return 0;
+}

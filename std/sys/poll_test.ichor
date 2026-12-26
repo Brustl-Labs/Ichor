@@ -1,0 +1,120 @@
+// std/sys/poll_test.ichor
+// End-to-end tests for std/sys/poll.ichor:
+//   - Portable readiness Poller (epoll on Linux, kqueue on macOS/BSD) on socketpair
+//   - PollEngine fallback backend: NOP batching, BytesMut ownership transfer,
+//     vectored I/O (readv/writev), and registered buffers.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::poll;
+
+fn test_poller_readiness_socketpair() -> i64 {
+    let sp = os_socketpair_create(true);
+    if sp.err != 0 { return 1; }
+    let pr = poll_create(16);
+    if pr.err != 0 {
+        os_close(sp.fd0);
+        os_close(sp.fd1);
+        return 2;
+    }
+    let p = pr.poller;
+    if poll_register(&p, sp.fd1, poll_interest_read(), 42 as u64) != 0 {
+        poll_destroy(p);
+        os_close(sp.fd0);
+        os_close(sp.fd1);
+        return 3;
+    }
+
+    // Write 16 bytes into fd0
+    let mut a = allocator_tracking();
+    let wbuf = alloc_allocate(&mut a, layout_array_u8(16));
+    let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
+    let mut i = 0;
+    while i < 16 {
+        buf_write_u8(wbuf.ptr, i, 65 + i);
+        i += 1;
+    }
+    let wn = os_write(sp.fd0, wbuf.ptr, 16);
+    if wn != 16 { return 4; }
+
+    // Wait for read readiness on fd1
+    let ready = poll_wait(&p, 1000);
+    if ready < 1 { return 5; }
+    let ev = poll_event_at(&p, 0, ready);
+    if !ev.valid || ev.token != (42 as u64) || (ev.flags & poll_interest_read()) == 0 {
+        return 6;
+    }
+
+    let rn = os_read(sp.fd1, rbuf.ptr, 16);
+    if rn != 16 { return 7; }
+    let sw = slice_from_raw(wbuf.ptr, 16);
+    let sr = slice_from_raw(rbuf.ptr, 16);
+    if !slice_eq(&sw, &sr) { return 8; }
+
+    poll_unregister(&p, sp.fd1);
+    poll_destroy(p);
+    os_close(sp.fd0);
+    os_close(sp.fd1);
+    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(16));
+    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(16));
+    if allocator_has_leaks(&a) { return 9; }
+    return 0;
+}
+
+fn test_poll_engine_fallback_parity() -> i64 {
+    let fd = os_open_temp();
+    if fd < 0 { return 10; }
+    let er = poll_engine_create(32);
+    if er.err != 0 { os_close(fd); return 11; }
+    let mut eng = er.engine;
+
+    // Batch NOPs
+    poll_engine_prep_nop(&mut eng, 10 as u64);
+    poll_engine_prep_nop(&mut eng, 20 as u64);
+    let sub = poll_engine_submit_and_wait(&mut eng, 2);
+    if sub != 2 { return 12; }
+    let c1 = poll_engine_wait_cqe(&mut eng);
+    let c2 = poll_engine_wait_cqe(&mut eng);
+    if !c1.valid || !c2.valid || (c1.user_data as i64) + (c2.user_data as i64) != 30 {
+        return 13;
+    }
+
+    // Ownership-transferring BytesMut write & read
+    let bm_res = bytes_mut_with_capacity_in(512, allocator_tracking());
+    let mut wbuf = bm_res.buf;
+    let mut i = 0;
+    while i < 512 {
+        bytes_mut_put_u8(&mut wbuf, (i * 11 + 5) & 255);
+        i += 1;
+    }
+    let expected = slice_fnv1a(&bytes_mut_as_slice(&wbuf));
+    poll_engine_submit_write_buf(&mut eng, fd, wbuf, 0, 55 as u64);
+    poll_engine_submit(&mut eng);
+    let wc = poll_engine_wait_buf_completion(&mut eng);
+    if !wc.valid || wc.err != 0 || wc.bytes_transferred != 512 { return 14; }
+    let wa = bytes_mut_free(wc.buf);
+    if allocator_has_leaks(&wa) { return 15; }
+
+    let rm_res = bytes_mut_with_capacity_in(512, allocator_tracking());
+    poll_engine_submit_read_buf(&mut eng, fd, rm_res.buf, 512, 0, 66 as u64);
+    poll_engine_submit(&mut eng);
+    let rc = poll_engine_wait_buf_completion(&mut eng);
+    if !rc.valid || rc.err != 0 || rc.bytes_transferred != 512 { return 16; }
+    let actual = slice_fnv1a(&bytes_mut_as_slice(&rc.buf));
+    let ra = bytes_mut_free(rc.buf);
+    poll_engine_destroy(eng);
+    os_close(fd);
+    if actual != expected { return 17; }
+    if allocator_has_leaks(&ra) { return 18; }
+    return 0;
+}
+
+fn main() -> i64 {
+    let r1 = test_poller_readiness_socketpair();
+    if r1 != 0 { println_i64(r1); return r1; }
+    let r2 = test_poll_engine_fallback_parity();
+    if r2 != 0 { println_i64(r2); return r2; }
+    println_i64(0);
+    return 0;
+}

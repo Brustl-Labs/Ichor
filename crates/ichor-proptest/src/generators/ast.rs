@@ -122,6 +122,7 @@ fn gen_struct(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> StructDef {
     }
     StructDef {
         name,
+        attrs: StructAttrs::default(),
         fields,
         span: DUMMY_SPAN,
     }

@@ -1,0 +1,236 @@
+// std/sys/uring_test.ichor
+// End-to-end tests for Linux io_uring (std/sys/uring.ichor):
+//   - Ring setup, NOP, and batched submit/wait
+//   - Ownership-transferring BytesMut read/write on file & socketpair
+//   - Vectored I/O (READV / WRITEV)
+//   - Registered fixed buffers (REGISTER_BUFFERS + READ_FIXED / WRITE_FIXED)
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::poll;
+import std::sys::uring;
+
+fn test_uring_nop_and_batch() -> i64 {
+    let ur = uring_create(32);
+    if ur.err != 0 {
+        return 1;
+    }
+    let mut ring = ur.ring;
+    let mut i = 0;
+    while i < 8 {
+        if uring_prep_nop(&mut ring, (100 + i) as u64) != 0 {
+            uring_destroy(ring);
+            return 2;
+        }
+        i += 1;
+    }
+    let submitted = uring_submit_and_wait(&ring, 8);
+    if submitted != 8 {
+        uring_destroy(ring);
+        return 3;
+    }
+    let mut seen_sum = 0;
+    let mut j = 0;
+    while j < 8 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid || cqe.res != 0 {
+            uring_destroy(ring);
+            return 4;
+        }
+        seen_sum = seen_sum + (cqe.user_data as i64);
+        j += 1;
+    }
+    // sum(100..107) = 828
+    if seen_sum != 828 {
+        uring_destroy(ring);
+        return 5;
+    }
+    uring_destroy(ring);
+    return 0;
+}
+
+fn test_uring_buf_ownership_and_file_io() -> i64 {
+    let fd = os_open_temp();
+    if fd < 0 { return 10; }
+    let ur = uring_create(32);
+    if ur.err != 0 { os_close(fd); return 11; }
+    let mut ring = ur.ring;
+
+    // Prepare write buffer with tracking allocator
+    let wr_res = bytes_mut_with_capacity_in(4096, allocator_tracking());
+    if wr_res.err != 0 { uring_destroy(ring); os_close(fd); return 12; }
+    let mut wbuf = wr_res.buf;
+    let mut i = 0;
+    while i < 4096 {
+        bytes_mut_put_u8(&mut wbuf, (i * 17 + 3) & 255);
+        i += 1;
+    }
+    let expected_hash = slice_fnv1a(&bytes_mut_as_slice(&wbuf));
+
+    // Move `wbuf` into io_uring submission (compile-time E0301 prevents touching `wbuf` until completion)
+    if uring_submit_write_buf(&mut ring, fd, wbuf, 0, 77 as u64) != 0 {
+        uring_destroy(ring);
+        os_close(fd);
+        return 13;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let wcomp = uring_wait_buf_completion(&mut ring);
+    if !wcomp.valid || wcomp.err != 0 || wcomp.bytes_transferred != 4096 || wcomp.user_data != (77 as u64) {
+        bytes_mut_free(wcomp.buf);
+        uring_destroy(ring);
+        os_close(fd);
+        return 14;
+    }
+    let wa = bytes_mut_free(wcomp.buf);
+    if allocator_has_leaks(&wa) {
+        uring_destroy(ring);
+        os_close(fd);
+        return 15;
+    }
+
+    // Read back with a fresh BytesMut moved into io_uring
+    let rd_res = bytes_mut_with_capacity_in(4096, allocator_tracking());
+    if rd_res.err != 0 { uring_destroy(ring); os_close(fd); return 16; }
+    if uring_submit_read_buf(&mut ring, fd, rd_res.buf, 4096, 0, 88 as u64) != 0 {
+        uring_destroy(ring);
+        os_close(fd);
+        return 17;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let rcomp = uring_wait_buf_completion(&mut ring);
+    if !rcomp.valid || rcomp.err != 0 || rcomp.bytes_transferred != 4096 || rcomp.user_data != (88 as u64) {
+        bytes_mut_free(rcomp.buf);
+        uring_destroy(ring);
+        os_close(fd);
+        return 18;
+    }
+    let actual_hash = slice_fnv1a(&bytes_mut_as_slice(&rcomp.buf));
+    let ra = bytes_mut_free(rcomp.buf);
+    uring_destroy(ring);
+    os_close(fd);
+    if actual_hash != expected_hash { return 19; }
+    if allocator_has_leaks(&ra) { return 20; }
+    return 0;
+}
+
+fn test_uring_vectored_and_registered_buffers() -> i64 {
+    let fd = os_open_temp();
+    if fd < 0 { return 30; }
+    let ur = uring_create(32);
+    if ur.err != 0 { os_close(fd); return 31; }
+    let mut ring = ur.ring;
+
+    let mut a = allocator_tracking();
+    let b0 = alloc_allocate(&mut a, layout_array_u8(128));
+    let b1 = alloc_allocate(&mut a, layout_array_u8(256));
+    let b2 = alloc_allocate(&mut a, layout_array_u8(128));
+    let r0 = alloc_allocate_zeroed(&mut a, layout_array_u8(128));
+    let r1 = alloc_allocate_zeroed(&mut a, layout_array_u8(256));
+    let r2 = alloc_allocate_zeroed(&mut a, layout_array_u8(128));
+    let ptrs = alloc_allocate(&mut a, layout_array_u64(4));
+    let lens = alloc_allocate(&mut a, layout_array_i64(4));
+
+    let mut i = 0;
+    while i < 128 { buf_write_u8(b0.ptr, i, (i + 1) & 255); i += 1; }
+    i = 0;
+    while i < 256 { buf_write_u8(b1.ptr, i, (i + 50) & 255); i += 1; }
+    i = 0;
+    while i < 128 { buf_write_u8(b2.ptr, i, (i + 100) & 255); i += 1; }
+
+    // 1. Vectored WRITEV of 3 buffers (total 512 bytes)
+    buf_write_u64(ptrs.ptr, 0, b0.ptr);
+    buf_write_u64(ptrs.ptr, 1, b1.ptr);
+    buf_write_u64(ptrs.ptr, 2, b2.ptr);
+    buf_write_i64(lens.ptr, 0, 128);
+    buf_write_i64(lens.ptr, 1, 256);
+    buf_write_i64(lens.ptr, 2, 128);
+
+    if uring_prep_writev(&mut ring, fd, ptrs.ptr, lens.ptr, 3, 0, 201 as u64) != 0 {
+        return 32;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let wcqe = uring_wait_cqe(&mut ring);
+    if !wcqe.valid || wcqe.res != 512 {
+        return 33;
+    }
+
+    // 2. Vectored READV into 3 disjoint buffers
+    buf_write_u64(ptrs.ptr, 0, r0.ptr);
+    buf_write_u64(ptrs.ptr, 1, r1.ptr);
+    buf_write_u64(ptrs.ptr, 2, r2.ptr);
+    if uring_prep_readv(&mut ring, fd, ptrs.ptr, lens.ptr, 3, 0, 202 as u64) != 0 {
+        return 34;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let rcqe = uring_wait_cqe(&mut ring);
+    if !rcqe.valid || rcqe.res != 512 {
+        return 35;
+    }
+    let s_b1 = slice_from_raw(b1.ptr, 256);
+    let s_r1 = slice_from_raw(r1.ptr, 256);
+    if !slice_eq(&s_b1, &s_r1) {
+        return 36;
+    }
+
+    // 3. Registered fixed buffers (write_fixed + read_fixed)
+    buf_write_u64(ptrs.ptr, 0, b1.ptr);
+    buf_write_u64(ptrs.ptr, 1, r1.ptr);
+    buf_write_i64(lens.ptr, 0, 256);
+    buf_write_i64(lens.ptr, 1, 256);
+    if uring_register_buffers(&ring, ptrs.ptr, lens.ptr, 2) != 0 {
+        return 37;
+    }
+    buf_zero_bytes(r1.ptr, 256);
+    if uring_prep_write_fixed(&mut ring, fd, b1.ptr, 256, 512, 0, 301 as u64) != 0 {
+        return 38;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let fwc = uring_wait_cqe(&mut ring);
+    if !fwc.valid || fwc.res != 256 {
+        return 39;
+    }
+    if uring_prep_read_fixed(&mut ring, fd, r1.ptr, 256, 512, 1, 302 as u64) != 0 {
+        return 40;
+    }
+    uring_submit_and_wait(&ring, 1);
+    let frc = uring_wait_cqe(&mut ring);
+    if !frc.valid || frc.res != 256 {
+        return 41;
+    }
+    if !slice_eq(&s_b1, &s_r1) {
+        return 42;
+    }
+    if uring_unregister_buffers(&ring) != 0 {
+        return 43;
+    }
+
+    alloc_deallocate(&mut a, b0.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, b1.ptr, layout_array_u8(256));
+    alloc_deallocate(&mut a, b2.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, r0.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, r1.ptr, layout_array_u8(256));
+    alloc_deallocate(&mut a, r2.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(4));
+    alloc_deallocate(&mut a, lens.ptr, layout_array_i64(4));
+    uring_destroy(ring);
+    os_close(fd);
+    if allocator_has_leaks(&a) { return 44; }
+    return 0;
+}
+
+fn main() -> i64 {
+    if !uring_is_supported() {
+        // On non-Linux or disabled environments, print 0 (covered by poll_test)
+        println_i64(0);
+        return 0;
+    }
+    let r1 = test_uring_nop_and_batch();
+    if r1 != 0 { println_i64(r1); return r1; }
+    let r2 = test_uring_buf_ownership_and_file_io();
+    if r2 != 0 { println_i64(r2); return r2; }
+    let r3 = test_uring_vectored_and_registered_buffers();
+    if r3 != 0 { println_i64(r3); return r3; }
+    println_i64(0);
+    return 0;
+}

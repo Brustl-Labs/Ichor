@@ -50,10 +50,47 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
     let _ = writeln!(out, "target datalayout = \"{}\"", TARGET_DATALAYOUT);
     let _ = writeln!(out, "target triple = \"{}\"\n", TARGET_TRIPLE);
 
-    // Struct type definitions
+    // Struct type definitions (emitted in physical layout order from `mir.layouts`)
     for s in &mir.structs {
-        let _ = write!(out, "%struct.{} = type {{ ", s.name);
-        if s.fields.is_empty() {
+        let sl = mir.layouts.get(&s.name);
+        let is_packed = sl
+            .map(|l| l.repr == ichor_ast::ReprKind::Packed)
+            .unwrap_or(false);
+        let (open_brace, close_brace) = if is_packed { ("<{ ", " }>") } else { ("{ ", " }") };
+        let _ = write!(out, "%struct.{} = type {}", s.name, open_brace);
+        if let Some(layout) = sl {
+            if layout.fields.is_empty() {
+                if layout.size > 1 {
+                    let _ = write!(out, "[{} x i8]", layout.size);
+                } else {
+                    out.push_str("i8");
+                }
+            } else {
+                for (i, fl) in layout.fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&llvm_type(&fl.ty));
+                }
+                // If `@align(N)` rounds total size beyond the natural struct size,
+                // append explicit tail padding so LLVM struct size and array stride match `layout.size`.
+                let last_end = layout
+                    .fields
+                    .last()
+                    .map(|f| f.offset + f.size)
+                    .unwrap_or(0);
+                let natural_align = if is_packed {
+                    1
+                } else {
+                    layout.fields.iter().map(|f| f.align).max().unwrap_or(1)
+                };
+                let natural_size = ((last_end + natural_align - 1) & !(natural_align - 1)).max(1);
+                if layout.size > natural_size {
+                    let pad = layout.size - last_end;
+                    let _ = write!(out, ", [{} x i8]", pad);
+                }
+            }
+        } else if s.fields.is_empty() {
             out.push_str("i8");
         } else {
             for (i, (_, fty)) in s.fields.iter().enumerate() {
@@ -63,7 +100,8 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                 out.push_str(&llvm_type(fty));
             }
         }
-        out.push_str(" }\n");
+        out.push_str(close_brace);
+        out.push('\n');
     }
     if !mir.structs.is_empty() {
         out.push('\n');
@@ -1669,6 +1707,7 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::StructInit { name, fields } => {
                 if let Some(sl) = self.mir.layouts.get(name).cloned() {
+                    let is_packed = sl.repr == ichor_ast::ReprKind::Packed;
                     for (fname, fop) in fields {
                         if let Some((idx, fl)) = sl
                             .fields
@@ -1682,7 +1721,18 @@ impl<'a> FnEmitter<'a> {
                                 "  {} = getelementptr inbounds %struct.{}, ptr {}, i32 0, i32 {}",
                                 fptr, name, dst_ptr, idx
                             );
-                            self.emit_rvalue_into(&fptr, &fl.ty, &Rvalue::Use(fop.clone()));
+                            if is_packed && !is_aggregate(&fl.ty) && fl.ty != Type::Unit {
+                                let (val, _) = self.emit_scalar_operand(fop);
+                                let _ = writeln!(
+                                    self.out,
+                                    "  store {} {}, ptr {}, align 1",
+                                    llvm_type(&fl.ty),
+                                    val,
+                                    fptr
+                                );
+                            } else {
+                                self.emit_rvalue_into(&fptr, &fl.ty, &Rvalue::Use(fop.clone()));
+                            }
                         }
                     }
                 }
@@ -2042,6 +2092,27 @@ impl<'a> FnEmitter<'a> {
         self.emit_scalar_operand(op)
     }
 
+    fn place_align(&self, place: &Place, ty: &Type) -> usize {
+        match place {
+            Place::Field {
+                base, struct_name, ..
+            } => {
+                if self
+                    .mir
+                    .layouts
+                    .get(struct_name)
+                    .map(|sl| sl.repr == ichor_ast::ReprKind::Packed)
+                    .unwrap_or(false)
+                {
+                    1
+                } else {
+                    self.place_align(base, ty)
+                }
+            }
+            _ => self.layout(ty).align,
+        }
+    }
+
     fn emit_scalar_operand(&mut self, op: &Operand) -> (String, Type) {
         match op {
             Operand::ConstInt(v, ty) => {
@@ -2062,7 +2133,7 @@ impl<'a> FnEmitter<'a> {
             Operand::Unit => ("0".to_string(), Type::Unit),
             Operand::Copy(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place);
-                let l = self.layout(&ty);
+                let align = self.place_align(place, &ty);
                 let r = self.fresh();
                 let _ = writeln!(
                     self.out,
@@ -2070,7 +2141,7 @@ impl<'a> FnEmitter<'a> {
                     r,
                     llvm_type(&ty),
                     ptr,
-                    l.align
+                    align
                 );
                 (r, ty)
             }

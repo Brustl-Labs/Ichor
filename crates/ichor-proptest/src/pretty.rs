@@ -37,6 +37,17 @@ pub fn pretty_print_program(program: &Program) -> String {
 }
 
 fn write_struct(s: &StructDef, out: &mut String) {
+    match s.attrs.repr {
+        ReprKind::Ichor => {}
+        ReprKind::C => out.push_str("@repr(C)\n"),
+        ReprKind::Packed => out.push_str("@repr(packed)\n"),
+    }
+    if let Some(align) = s.attrs.align {
+        out.push_str(&format!("@align({})\n", align));
+    }
+    if s.attrs.layout_soa {
+        out.push_str("@layout(SoA)\n");
+    }
     out.push_str("struct ");
     out.push_str(&s.name);
     out.push_str(" {\n");
@@ -405,6 +416,7 @@ fn item_eq(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Struct(x), Item::Struct(y)) => {
             x.name == y.name
+                && x.attrs == y.attrs
                 && x.fields.len() == y.fields.len()
                 && x.fields
                     .iter()

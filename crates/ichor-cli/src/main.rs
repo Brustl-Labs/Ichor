@@ -46,7 +46,8 @@ fn print_usage() {
          USAGE:\n\
          \tichor build <file.ichor> [OPTIONS]\n\
          \tichor run   <file.ichor> [OPTIONS]\n\
-         \tichor check <file.ichor> [--timings]\n\n\
+         \tichor check <file.ichor> [--timings]\n\
+         \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
@@ -59,7 +60,7 @@ fn print_usage() {
          \t--lto=none|thin                           Link-time optimization for LLVM backend\n\
          \t--pgo-generate[=<dir>]                    Enable PGO profile generation (LLVM backend)\n\
          \t--pgo-use=<path>                          Enable PGO profile use (LLVM backend)\n\
-         \t--emit=tokens|ast|mir|c|llvm-ir|ll|clif   Emit intermediate representation instead of binary\n\
+         \t--emit=tokens|ast|mir|layout|c|llvm-ir|ll|clif Emit intermediate representation or type layouts\n\
          \t--cache                                   Enable content-addressed incremental binary cache\n\
          \t--timings                                 Print per-phase compilation timings\n\
          \t-h, --help                                Show this help message"
@@ -78,6 +79,13 @@ fn main() -> ExitCode {
     }
 
     let subcmd = args[0].as_str();
+    if subcmd == "lsp" {
+        if let Err(e) = ichor_lsp::run_stdio() {
+            eprintln!("error: ichor lsp failed: {}", e);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if !matches!(subcmd, "build" | "run" | "check") {
         eprintln!("error: unknown subcommand `{}`", subcmd);
         print_usage();
@@ -175,6 +183,7 @@ fn main() -> ExitCode {
                 "tokens" => EmitKind::Tokens,
                 "ast" => EmitKind::Ast,
                 "mir" => EmitKind::Mir,
+                "layout" | "layouts" => EmitKind::Layout,
                 "c" => EmitKind::C,
                 "llvm-ir" | "ll" => EmitKind::LlvmIr,
                 "clif" => EmitKind::Clif,

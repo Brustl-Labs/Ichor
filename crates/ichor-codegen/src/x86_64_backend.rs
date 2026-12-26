@@ -69,7 +69,8 @@ pub fn supports_program(mir: &MirProgram) -> bool {
                                 | "mem_write_u8"
                                 | "mem_copy_bytes"
                                 | "mem_zero_bytes"
-                        ) {
+                        ) || callee.starts_with("sys_")
+                        {
                             return false;
                         }
                     }

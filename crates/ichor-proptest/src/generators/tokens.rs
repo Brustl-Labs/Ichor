@@ -64,6 +64,7 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Semi => ";".into(),
         TokenKind::Dot => ".".into(),
         TokenKind::Hash => "#".into(),
+        TokenKind::At => "@".into(),
         TokenKind::Eof => String::new(),
     }
 }
@@ -170,6 +171,8 @@ impl Strategy for TokenKindStrategy {
                     TokenKind::Colon,
                     TokenKind::Semi,
                     TokenKind::Dot,
+                    TokenKind::Hash,
+                    TokenKind::At,
                 ])
                 .clone(),
         };
@@ -207,7 +210,7 @@ impl Strategy for InvalidLexInputStrategy {
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
         let bad = match rng.gen_inclusive_usize(0, 3) {
             0 => {
-                let ch = *rng.choose(&['@', '$', '~', '`', '?', '\\']);
+                let ch = *rng.choose(&['$', '~', '`', '?', '\\']);
                 let prefix = gen_ident(rng);
                 format!("fn {}() {{ {} }}", prefix, ch)
             }
@@ -223,7 +226,7 @@ impl Strategy for InvalidLexInputStrategy {
                 format!("fn main() {{ let x = {}; }}", digits)
             }
             _ => {
-                let ch1 = *rng.choose(&['@', '$', '~']);
+                let ch1 = *rng.choose(&['$', '~', '\\']);
                 let ch2 = *rng.choose(&['~', '`', '?']);
                 format!("let a = 1; {} /* {}", ch1, ch2)
             }

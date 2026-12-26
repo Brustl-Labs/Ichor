@@ -129,6 +129,7 @@ impl fmt::Display for Type {
 #[derive(Debug, Clone)]
 pub struct StructInfo {
     pub name: String,
+    pub attrs: StructAttrs,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
@@ -187,24 +188,60 @@ pub fn is_simd_builtin(name: &str) -> bool {
 }
 
 pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    let (typed, errors) = check_program_impl(program, None, true);
+    if errors.is_empty() {
+        Ok(typed)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Lossy type checking that always returns the best-effort `TypedProgram` alongside all diagnostics.
+pub fn check_program_lossy(program: &Program) -> (TypedProgram, Vec<Diagnostic>) {
+    check_program_impl(program, None, false)
+}
+
+/// Lossy type checking that resolves all item signatures/structs in `program`, but only checks
+/// bodies and reports diagnostics for items where `item_mask[idx]` is `true`.
+pub fn check_program_lossy_filtered(
+    program: &Program,
+    item_mask: &[bool],
+) -> (TypedProgram, Vec<Diagnostic>) {
+    check_program_impl(program, Some(item_mask), false)
+}
+
+fn check_program_impl(
+    program: &Program,
+    item_mask: Option<&[bool]>,
+    stop_after_pass1_errors: bool,
+) -> (TypedProgram, Vec<Diagnostic>) {
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
     let mut errors = Vec::new();
 
+    let should_report = |idx: usize| -> bool {
+        item_mask
+            .and_then(|m| m.get(idx).copied())
+            .unwrap_or(true)
+    };
+
     // Pass 1a: register struct names so fields can reference other structs
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Struct(s) = item {
             if structs.contains_key(&s.name) {
-                errors.push(Diagnostic::error(
-                    "E0200",
-                    format!("duplicate struct definition `{}`", s.name),
-                    s.span,
-                ));
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0200",
+                        format!("duplicate struct definition `{}`", s.name),
+                        s.span,
+                    ));
+                }
             } else {
                 structs.insert(
                     s.name.clone(),
                     StructInfo {
                         name: s.name.clone(),
+                        attrs: s.attrs.clone(),
                         fields: Vec::new(),
                         span: s.span,
                     },
@@ -214,13 +251,17 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
     }
 
     // Pass 1b: resolve struct field types
-    for item in &program.items {
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Struct(s) = item {
             let mut resolved_fields = Vec::new();
             for field in &s.fields {
                 match resolve_type(&field.ty, &structs) {
                     Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                    }
                 }
             }
             if let Some(info) = structs.get_mut(&s.name) {
@@ -229,29 +270,82 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
         }
     }
 
-    // Pass 1c: resolve function signatures
+    // Pass 1b.5: validate struct layout attributes (@layout(SoA), @repr(C), @align(N))
     for item in &program.items {
+        if let Item::Struct(s) = item {
+            if let Some(align) = s.attrs.align {
+                if align == 0 || (align & (align - 1)) != 0 {
+                    errors.push(Diagnostic::error(
+                        "E0242",
+                        format!(
+                            "`@align({})` on struct `{}` requires a positive power-of-two alignment",
+                            align, s.name
+                        ),
+                        s.span,
+                    ));
+                }
+            }
+            if s.attrs.layout_soa {
+                if s.attrs.repr == ReprKind::C || s.attrs.repr == ReprKind::Packed {
+                    errors.push(Diagnostic::error(
+                        "E0240",
+                        format!(
+                            "struct `{}` cannot combine `@layout(SoA)` with `@repr({})`",
+                            s.name,
+                            if s.attrs.repr == ReprKind::C { "C" } else { "packed" }
+                        ),
+                        s.span,
+                    ));
+                }
+                if let Some(info) = structs.get(&s.name) {
+                    for (fname, fty) in &info.fields {
+                        if type_violates_soa(&s.name, fty, &structs, &mut std::collections::HashSet::new()) {
+                            errors.push(Diagnostic::error(
+                                "E0241",
+                                format!(
+                                    "`@layout(SoA)` struct `{}` cannot contain reference or self-referential field `{}: {}`",
+                                    s.name, fname, fty
+                                ),
+                                s.span,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 1c: resolve function signatures
+    for (idx, item) in program.items.iter().enumerate() {
         if let Item::Function(f) = item {
             if functions.contains_key(&f.name) {
-                errors.push(Diagnostic::error(
-                    "E0201",
-                    format!("duplicate function definition `{}`", f.name),
-                    f.span,
-                ));
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0201",
+                        format!("duplicate function definition `{}`", f.name),
+                        f.span,
+                    ));
+                }
                 continue;
             }
             let mut params = Vec::new();
             for p in &f.params {
                 match resolve_type(&p.ty, &structs) {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
-                    Err(e) => errors.push(e),
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                    }
                 }
             }
             let return_type = match &f.return_type {
                 Some(rt) => match resolve_type(rt, &structs) {
                     Ok(ty) => ty,
                     Err(e) => {
-                        errors.push(e);
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
                         Type::Unit
                     }
                 },
@@ -316,16 +410,24 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
         }
     }
 
-    if !errors.is_empty() {
-        return Err(errors);
+    if stop_after_pass1_errors && !errors.is_empty() {
+        return (
+            TypedProgram {
+                structs,
+                functions,
+                expr_types: HashMap::new(),
+            },
+            errors,
+        );
     }
 
     // Pass 2: check function bodies (parallelized across threads for large programs)
     let fns: Vec<&FnDef> = program
         .items
         .iter()
-        .filter_map(|it| match it {
-            Item::Function(f) => Some(f),
+        .enumerate()
+        .filter_map(|(idx, it)| match it {
+            Item::Function(f) if should_report(idx) => Some(f),
             _ => None,
         })
         .collect();
@@ -370,39 +472,79 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
         }
     }
 
-    if errors.is_empty() {
-        Ok(TypedProgram {
+    (
+        TypedProgram {
             structs,
             functions,
             expr_types,
-        })
-    } else {
-        Err(errors)
+        },
+        errors,
+    )
+}
+
+fn resolve_named_type(
+    name: &str,
+    structs: &HashMap<String, StructInfo>,
+    span: Span,
+) -> Result<Type, Diagnostic> {
+    match name {
+        "i8" => Ok(Type::I8),
+        "u8" => Ok(Type::U8),
+        "i16" => Ok(Type::I16),
+        "u16" => Ok(Type::U16),
+        "i32" => Ok(Type::I32),
+        "u32" => Ok(Type::U32),
+        "i64" => Ok(Type::I64),
+        "u64" => Ok(Type::U64),
+        "f32" => Ok(Type::F32),
+        "f64" => Ok(Type::F64),
+        "bool" => Ok(Type::Bool),
+        other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
+        other => Err(Diagnostic::error(
+            "E0202",
+            format!("unknown type `{}`", other),
+            span,
+        )),
+    }
+}
+
+/// Returns `true` if `ty` contains a reference (`&T` / `&mut T`) or a self-referential
+/// cycle back to `root_struct` (directly or via `Box<T>` / nested structs), which is
+/// prohibited in `@layout(SoA)` types.
+fn type_violates_soa(
+    root_struct: &str,
+    ty: &Type,
+    structs: &HashMap<String, StructInfo>,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
+    match ty {
+        Type::Ref { .. } => true,
+        Type::Box(inner) => type_violates_soa(root_struct, inner, structs, visited),
+        Type::Array { elem, .. } => type_violates_soa(root_struct, elem, structs, visited),
+        Type::Struct(name) => {
+            if name == root_struct {
+                return true;
+            }
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            if let Some(info) = structs.get(name) {
+                for (_, fty) in &info.fields {
+                    if type_violates_soa(root_struct, fty, structs, visited) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {
     match &ty.kind {
         TypeExprKind::Unit => Ok(Type::Unit),
-        TypeExprKind::Named(name) => match name.as_str() {
-            "i8" => Ok(Type::I8),
-            "u8" => Ok(Type::U8),
-            "i16" => Ok(Type::I16),
-            "u16" => Ok(Type::U16),
-            "i32" => Ok(Type::I32),
-            "u32" => Ok(Type::U32),
-            "i64" => Ok(Type::I64),
-            "u64" => Ok(Type::U64),
-            "f32" => Ok(Type::F32),
-            "f64" => Ok(Type::F64),
-            "bool" => Ok(Type::Bool),
-            other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
-            other => Err(Diagnostic::error(
-                "E0202",
-                format!("unknown type `{}`", other),
-                ty.span,
-            )),
-        },
+        TypeExprKind::Named(name) => resolve_named_type(name, structs, ty.span),
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
             mutable: *mutable,
             inner: Box::new(resolve_type(inner, structs)?),
@@ -1888,6 +2030,78 @@ impl<'a> FnChecker<'a> {
                 let inner = self.check_expr(&args[0], None);
                 return Type::Box(Box::new(inner));
             }
+            "size_of" | "align_of" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 type argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(type_name) => {
+                        if resolve_named_type(type_name, self.structs, args[0].span).is_err() {
+                            self.errors.push(Diagnostic::error(
+                                "E0203",
+                                format!("unknown type `{}` in `{}`", type_name, callee),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects a type name", callee),
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
+            "offset_of" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!(
+                            "`offset_of` expects 2 arguments (StructType, field), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match (&args[0].kind, &args[1].kind) {
+                    (ExprKind::Ident(struct_name), ExprKind::Ident(field_name)) => {
+                        if let Some(sinfo) = self.structs.get(struct_name) {
+                            if !sinfo.fields.iter().any(|(f, _)| f == field_name) {
+                                self.errors.push(Diagnostic::error(
+                                    "E0215",
+                                    format!(
+                                        "struct `{}` has no field `{}` in `offset_of`",
+                                        struct_name, field_name
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0203",
+                                format!("unknown struct `{}` in `offset_of`", struct_name),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`offset_of` expects `(StructName, field_name)` identifiers",
+                            span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
             "mem_alloc" => {
                 self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
                 return Type::U64;
@@ -1936,6 +2150,313 @@ impl<'a> FnChecker<'a> {
             "mem_zero_bytes" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
+            }
+            // Isolated OS / io_uring / epoll / kqueue / mmap / splice intrinsics
+            // (used exclusively by std/sys/ modules)
+            "sys_platform_id" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_uring_disabled_by_env" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sys_open_bytes" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_open_temp" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_unlink_bytes" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_close" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_file_size" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_ftruncate" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_pread" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_pwrite" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_read" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_write" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_readv" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_writev" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_pipe_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_socketpair_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::Bool], span);
+                return Type::I64;
+            }
+            "sys_splice" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_mmap_ro" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64, Type::I64], span);
+                return Type::U64;
+            }
+            "sys_munmap" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_last_errno" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_monotonic_ns" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_uring_probe" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sys_uring_create" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sys_uring_destroy" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_register_buffers" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::I64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_unregister_buffers" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_prep_nop" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_prep_read" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_write" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_readv" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_writev" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_read_fixed" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_prep_write_fixed" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[
+                        Type::U64,
+                        Type::I64,
+                        Type::U64,
+                        Type::I64,
+                        Type::I64,
+                        Type::I64,
+                        Type::U64,
+                    ],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_uring_submit" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_submit_and_wait" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_uring_wait_cqe" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_uring_peek_cqe" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "sys_poll_create" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_poll_close" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
+            "sys_poll_add" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_poll_mod" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::I64;
+            }
+            "sys_poll_del" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sys_poll_wait" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::I64;
             }
             _ => {}
         }

@@ -7,11 +7,38 @@ use ichor_typeck::{Type, TypedProgram};
 /// Verifies ownership, move semantics, mutability, aliasing XOR mutability,
 /// and escaping reference safety for all functions in the program.
 pub fn check_borrows(program: &Program, typed: &TypedProgram) -> Result<(), Vec<Diagnostic>> {
+    check_borrows_impl(program, typed, None)
+}
+
+/// Verifies ownership and borrows only for items where `item_mask[idx]` is `true`.
+pub fn check_borrows_filtered(
+    program: &Program,
+    typed: &TypedProgram,
+    item_mask: &[bool],
+) -> Vec<Diagnostic> {
+    match check_borrows_impl(program, typed, Some(item_mask)) {
+        Ok(()) => Vec::new(),
+        Err(errs) => errs,
+    }
+}
+
+fn check_borrows_impl(
+    program: &Program,
+    typed: &TypedProgram,
+    item_mask: Option<&[bool]>,
+) -> Result<(), Vec<Diagnostic>> {
     let fns: Vec<&FnDef> = program
         .items
         .iter()
-        .filter_map(|it| match it {
-            Item::Function(f) => Some(f),
+        .enumerate()
+        .filter_map(|(idx, it)| match it {
+            Item::Function(f)
+                if item_mask
+                    .and_then(|m| m.get(idx).copied())
+                    .unwrap_or(true) =>
+            {
+                Some(f)
+            }
             _ => None,
         })
         .collect();
@@ -675,6 +702,9 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(inner, true);
             }
             ExprKind::Call { callee, args } => {
+                if matches!(callee.as_str(), "size_of" | "align_of" | "offset_of") {
+                    return;
+                }
                 let reborrow_first =
                     matches!(callee.as_str(), "simd_store" | "simd_store_masked");
                 let mut temp_holders = Vec::new();
