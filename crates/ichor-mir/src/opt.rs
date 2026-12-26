@@ -79,8 +79,6 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
     for _pass in 0..4 {
         let mut changed = false;
 
-        let addr_taken = compute_addr_taken(func);
-
         // 1. Constant folding & algebraic simplification
         for bb in &mut func.blocks {
             for stmt in &mut bb.stmts {
@@ -92,12 +90,21 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
             }
         }
 
-        // 2. Intra-block constant & copy propagation
+        // 2. Dominator-based internal SSA + SCCP + Scoped GVN
+        let addr_taken = compute_addr_taken(func);
+        if run_ssa_sccp_gvn(func, &addr_taken, overflow_checks) {
+            changed = true;
+        }
+
+        // Recompute addr_taken in case SSA destruction allocated new locals.
+        let addr_taken = compute_addr_taken(func);
+
+        // 3. Intra-block constant & copy propagation
         if propagate_copies_and_consts(func, &addr_taken) {
             changed = true;
         }
 
-        // 3. Re-fold after propagation
+        // 4. Re-fold after propagation
         for bb in &mut func.blocks {
             for stmt in &mut bb.stmts {
                 if let MirStmt::Assign(_, rval) = stmt {
@@ -108,22 +115,22 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
             }
         }
 
-        // 4. Adjacent temporary coalescing: `_t = rval; x = _t;` -> `x = rval;`
+        // 5. Adjacent temporary coalescing: `_t = rval; x = _t;` -> `x = rval;`
         if coalesce_temps(func, &addr_taken) {
             changed = true;
         }
 
-        // 5. Range-check elimination (constant in-bounds + provably bounded loop induction vars)
+        // 6. Range-check elimination (constant in-bounds + provably bounded loop induction vars)
         if eliminate_bounds_checks(func, &addr_taken) {
             changed = true;
         }
 
-        // 6. Dead store elimination
+        // 7. Dead store elimination
         if eliminate_dead_stores(func, &addr_taken, overflow_checks) {
             changed = true;
         }
 
-        // 7. CFG simplification (constant branches + jump threading)
+        // 8. CFG simplification (constant branches + jump threading)
         if simplify_cfg(func) {
             changed = true;
         }
@@ -131,6 +138,21 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
         if !changed {
             break;
         }
+    }
+}
+
+fn run_ssa_sccp_gvn(func: &mut MirFunction, addr_taken: &[bool], overflow_checks: bool) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let (mut ssa, _dom) = crate::ssa::construct_ssa(func, addr_taken);
+    let sccp_changed = crate::sccp::run_sccp(&mut ssa, &func.locals, overflow_checks);
+    let gvn_changed = crate::gvn::run_gvn(&mut ssa, &func.locals, overflow_checks);
+    if sccp_changed || gvn_changed {
+        crate::ssa::destroy_ssa(&ssa, func);
+        true
+    } else {
+        false
     }
 }
 
@@ -184,16 +206,376 @@ fn int_bit_width(ty: &Type) -> Option<u32> {
     }
 }
 
-fn normalize_int(v: i64, ty: &Type) -> i64 {
+pub(crate) fn normalize_int(v: i64, ty: &Type) -> i64 {
     match ty {
         Type::I8 => (v as i8) as i64,
         Type::U8 => (v as u8) as i64,
         Type::I16 => (v as i16) as i64,
         Type::U16 => (v as u16) as i64,
         Type::I32 => (v as i32) as i64,
-        Type::U32 => (v as u32) as i64,
+        Type::U32 | Type::Char => (v as u32) as i64,
         Type::I64 | Type::U64 => v,
         _ => v,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ConstVal {
+    Int(i64, Type),
+    Float(f64, Type),
+    Bool(bool),
+    Unit,
+}
+
+impl ConstVal {
+    pub(crate) fn int(v: i64, ty: Type) -> Self {
+        let nv = normalize_int(v, &ty);
+        ConstVal::Int(nv, ty)
+    }
+
+    pub(crate) fn float(f: f64, ty: Type) -> Self {
+        let nf = if ty == Type::F32 { (f as f32) as f64 } else { f };
+        ConstVal::Float(nf, ty)
+    }
+
+    pub(crate) fn same_const(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ConstVal::Int(a, ta), ConstVal::Int(b, tb)) => a == b && ta == tb,
+            (ConstVal::Float(a, ta), ConstVal::Float(b, tb)) => {
+                a.to_bits() == b.to_bits() && ta == tb
+            }
+            (ConstVal::Bool(a), ConstVal::Bool(b)) => a == b,
+            (ConstVal::Unit, ConstVal::Unit) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn to_mir_operand(&self) -> Operand {
+        match self {
+            ConstVal::Int(v, ty) => Operand::ConstInt(*v, ty.clone()),
+            ConstVal::Float(f, ty) => Operand::ConstFloat(*f, ty.clone()),
+            ConstVal::Bool(b) => Operand::ConstBool(*b),
+            ConstVal::Unit => Operand::Unit,
+        }
+    }
+
+    pub(crate) fn to_ssa_operand(&self) -> crate::ssa::SsaOperand {
+        match self {
+            ConstVal::Int(v, ty) => crate::ssa::SsaOperand::ConstInt(*v, ty.clone()),
+            ConstVal::Float(f, ty) => crate::ssa::SsaOperand::ConstFloat(*f, ty.clone()),
+            ConstVal::Bool(b) => crate::ssa::SsaOperand::ConstBool(*b),
+            ConstVal::Unit => crate::ssa::SsaOperand::Unit,
+        }
+    }
+}
+
+pub(crate) fn fold_float_binop(op: BinaryOp, a: f64, b: f64, ty: &Type) -> Option<ConstVal> {
+    if *ty == Type::F32 {
+        let fa = a as f32;
+        let fb = b as f32;
+        match op {
+            BinaryOp::Add => {
+                let r = fa + fb;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            }
+            BinaryOp::Sub => {
+                let r = fa - fb;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            }
+            BinaryOp::Mul => {
+                let r = fa * fb;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            }
+            BinaryOp::Div => {
+                let r = fa / fb;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            }
+            BinaryOp::Rem => {
+                let r = fa % fb;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            }
+            BinaryOp::Eq => Some(ConstVal::Bool(fa == fb)),
+            BinaryOp::Ne => Some(ConstVal::Bool(fa != fb)),
+            BinaryOp::Lt => Some(ConstVal::Bool(fa < fb)),
+            BinaryOp::Le => Some(ConstVal::Bool(fa <= fb)),
+            BinaryOp::Gt => Some(ConstVal::Bool(fa > fb)),
+            BinaryOp::Ge => Some(ConstVal::Bool(fa >= fb)),
+            _ => None,
+        }
+    } else {
+        match op {
+            BinaryOp::Add => {
+                let r = a + b;
+                r.is_finite().then(|| ConstVal::Float(r, ty.clone()))
+            }
+            BinaryOp::Sub => {
+                let r = a - b;
+                r.is_finite().then(|| ConstVal::Float(r, ty.clone()))
+            }
+            BinaryOp::Mul => {
+                let r = a * b;
+                r.is_finite().then(|| ConstVal::Float(r, ty.clone()))
+            }
+            BinaryOp::Div => {
+                let r = a / b;
+                r.is_finite().then(|| ConstVal::Float(r, ty.clone()))
+            }
+            BinaryOp::Rem => {
+                let r = a % b;
+                r.is_finite().then(|| ConstVal::Float(r, ty.clone()))
+            }
+            BinaryOp::Eq => Some(ConstVal::Bool(a == b)),
+            BinaryOp::Ne => Some(ConstVal::Bool(a != b)),
+            BinaryOp::Lt => Some(ConstVal::Bool(a < b)),
+            BinaryOp::Le => Some(ConstVal::Bool(a <= b)),
+            BinaryOp::Gt => Some(ConstVal::Bool(a > b)),
+            BinaryOp::Ge => Some(ConstVal::Bool(a >= b)),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn fold_unary_const(
+    op: UnaryOp,
+    val: &ConstVal,
+    overflow_checks: bool,
+) -> Option<ConstVal> {
+    match (op, val) {
+        (UnaryOp::Neg, ConstVal::Int(v, ty)) => {
+            if overflow_checks {
+                checked_neg_int(*v, ty).map(|r| ConstVal::Int(r, ty.clone()))
+            } else {
+                Some(ConstVal::Int(wrapping_neg_int(*v, ty), ty.clone()))
+            }
+        }
+        (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!*b)),
+        (UnaryOp::Neg, ConstVal::Float(f, ty)) => {
+            let nf = if *ty == Type::F32 {
+                (-(*f as f32)) as f64
+            } else {
+                -*f
+            };
+            nf.is_finite().then(|| ConstVal::Float(nf, ty.clone()))
+        }
+        (UnaryOp::BitNot, ConstVal::Int(v, ty)) if ty.is_integer() => {
+            Some(ConstVal::Int(normalize_int(!normalize_int(*v, ty), ty), ty.clone()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn fold_binary_const(
+    op: BinaryOp,
+    lhs: &ConstVal,
+    rhs: &ConstVal,
+    overflow_checks: bool,
+) -> Option<ConstVal> {
+    match (lhs, rhs) {
+        (ConstVal::Int(a, ty), ConstVal::Int(b, _)) => {
+            let is_unsigned = ty.is_unsigned() || *ty == Type::Char;
+            let bit_width = int_bit_width(ty).unwrap_or(64);
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                    if overflow_checks {
+                        checked_binop_int(op, *a, *b, ty).map(|res| ConstVal::Int(res, ty.clone()))
+                    } else {
+                        wrapping_binop_int(op, *a, *b, ty)
+                            .map(|res| ConstVal::Int(res, ty.clone()))
+                    }
+                }
+                BinaryOp::Div => {
+                    if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        if ub != 0 {
+                            Some(ConstVal::Int(
+                                normalize_int((ua / ub) as i64, ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        if sb != 0 && !(signed_min_for_type(ty) == Some(sa) && sb == -1) {
+                            Some(ConstVal::Int(
+                                normalize_int(sa.wrapping_div(sb), ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                BinaryOp::Rem => {
+                    if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        if ub != 0 {
+                            Some(ConstVal::Int(
+                                normalize_int((ua % ub) as i64, ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        if sb != 0 && !(signed_min_for_type(ty) == Some(sa) && sb == -1) {
+                            Some(ConstVal::Int(
+                                normalize_int(sa.wrapping_rem(sb), ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge => {
+                    let res = if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        match op {
+                            BinaryOp::Eq => ua == ub,
+                            BinaryOp::Ne => ua != ub,
+                            BinaryOp::Lt => ua < ub,
+                            BinaryOp::Le => ua <= ub,
+                            BinaryOp::Gt => ua > ub,
+                            BinaryOp::Ge => ua >= ub,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        match op {
+                            BinaryOp::Eq => sa == sb,
+                            BinaryOp::Ne => sa != sb,
+                            BinaryOp::Lt => sa < sb,
+                            BinaryOp::Le => sa <= sb,
+                            BinaryOp::Gt => sa > sb,
+                            BinaryOp::Ge => sa >= sb,
+                            _ => unreachable!(),
+                        }
+                    };
+                    Some(ConstVal::Bool(res))
+                }
+                BinaryOp::BitAnd => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(ConstVal::Int(normalize_int(na & nb, ty), ty.clone()))
+                }
+                BinaryOp::BitOr => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(ConstVal::Int(normalize_int(na | nb, ty), ty.clone()))
+                }
+                BinaryOp::BitXor => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(ConstVal::Int(normalize_int(na ^ nb, ty), ty.clone()))
+                }
+                BinaryOp::Shl => {
+                    let sh = (*b as u32) & (bit_width - 1);
+                    let na = normalize_int(*a, ty);
+                    Some(ConstVal::Int(
+                        normalize_int(na.wrapping_shl(sh), ty),
+                        ty.clone(),
+                    ))
+                }
+                BinaryOp::Shr => {
+                    let sh = (*b as u32) & (bit_width - 1);
+                    if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        Some(ConstVal::Int(
+                            normalize_int((ua >> sh) as i64, ty),
+                            ty.clone(),
+                        ))
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        Some(ConstVal::Int(
+                            normalize_int(sa.wrapping_shr(sh), ty),
+                            ty.clone(),
+                        ))
+                    }
+                }
+                _ => None,
+            }
+        }
+        (ConstVal::Float(a, ty), ConstVal::Float(b, _)) => fold_float_binop(op, *a, *b, ty),
+        (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+            BinaryOp::And => Some(ConstVal::Bool(*a && *b)),
+            BinaryOp::Or => Some(ConstVal::Bool(*a || *b)),
+            BinaryOp::Eq => Some(ConstVal::Bool(a == b)),
+            BinaryOp::Ne => Some(ConstVal::Bool(a != b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn fold_cast_const(val: &ConstVal, target_ty: &Type) -> Option<ConstVal> {
+    match val {
+        ConstVal::Int(v, src_ty) => {
+            if target_ty.is_integer() || *target_ty == Type::Char {
+                let raw = if src_ty.is_unsigned() || *src_ty == Type::Char {
+                    as_unsigned_width(*v, src_ty) as i64
+                } else {
+                    normalize_int(*v, src_ty)
+                };
+                Some(ConstVal::Int(
+                    normalize_int(raw, target_ty),
+                    target_ty.clone(),
+                ))
+            } else if *target_ty == Type::F32 {
+                let f = if src_ty.is_unsigned() || *src_ty == Type::Char {
+                    as_unsigned_width(*v, src_ty) as f32
+                } else {
+                    normalize_int(*v, src_ty) as f32
+                };
+                f.is_finite().then(|| ConstVal::Float(f as f64, Type::F32))
+            } else if *target_ty == Type::F64 {
+                let f = if src_ty.is_unsigned() || *src_ty == Type::Char {
+                    as_unsigned_width(*v, src_ty) as f64
+                } else {
+                    normalize_int(*v, src_ty) as f64
+                };
+                f.is_finite().then(|| ConstVal::Float(f, Type::F64))
+            } else {
+                None
+            }
+        }
+        ConstVal::Bool(b) => {
+            if target_ty.is_integer() {
+                Some(ConstVal::Int(if *b { 1 } else { 0 }, target_ty.clone()))
+            } else if *target_ty == Type::Bool {
+                Some(ConstVal::Bool(*b))
+            } else {
+                None
+            }
+        }
+        ConstVal::Float(f, src_ty) => {
+            if *target_ty == Type::F32 {
+                let r = *f as f32;
+                r.is_finite().then(|| ConstVal::Float(r as f64, Type::F32))
+            } else if *target_ty == Type::F64 {
+                let r = if *src_ty == Type::F32 {
+                    (*f as f32) as f64
+                } else {
+                    *f
+                };
+                r.is_finite().then(|| ConstVal::Float(r, Type::F64))
+            } else {
+                None
+            }
+        }
+        ConstVal::Unit => None,
     }
 }
 
@@ -201,7 +583,7 @@ fn as_unsigned_width(v: i64, ty: &Type) -> u64 {
     match ty {
         Type::U8 => (v as u8) as u64,
         Type::U16 => (v as u16) as u64,
-        Type::U32 => (v as u32) as u64,
+        Type::U32 | Type::Char => (v as u32) as u64,
         Type::U64 => v as u64,
         _ => v as u64,
     }
@@ -435,6 +817,12 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
             };
             if let Some(opnd) = folded {
                 *rval = Rvalue::Use(opnd);
+                return true;
+            }
+        }
+        Rvalue::Binary(op, Operand::ConstFloat(a, ty), Operand::ConstFloat(b, _)) => {
+            if let Some(folded) = fold_float_binop(*op, *a, *b, ty) {
+                *rval = Rvalue::Use(folded.to_mir_operand());
                 return true;
             }
         }
@@ -785,7 +1173,7 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
     changed
 }
 
-fn is_scalar_type(ty: &Type) -> bool {
+pub(crate) fn is_scalar_type(ty: &Type) -> bool {
     matches!(
         ty,
         Type::I8
@@ -799,6 +1187,7 @@ fn is_scalar_type(ty: &Type) -> bool {
             | Type::F32
             | Type::F64
             | Type::Bool
+            | Type::Char
             | Type::Unit
             | Type::Ref { .. }
             | Type::RawPtr { .. }
@@ -2656,15 +3045,15 @@ mod tests {
         );
         assert_eq!(
             f_un.blocks[0].stmts.len(),
-            1,
-            "DSE should remove dead stores (a, dead, cond) and leave only live b = 5"
+            0,
+            "SCCP propagates b = 5 across Goto into bb3 and DSE removes all dead stores in bb0"
         );
         assert!(
             matches!(
-                f_un.blocks[0].stmts[0],
-                MirStmt::Assign(Place::Local(1), Rvalue::Use(Operand::ConstInt(5, Type::I32)))
+                f_un.blocks[3].terminator,
+                Terminator::Return(Some(Operand::ConstInt(5, Type::I32)))
             ),
-            "copy propagation + constant folding should simplify b to 5"
+            "SCCP should propagate b = 5 across blocks directly into bb3's return"
         );
         assert!(
             matches!(f_un.blocks[0].terminator, Terminator::Goto(3)),
@@ -2821,6 +3210,401 @@ mod tests {
         );
         assert!(!has_call(&prog_o2, "tiny"), "opt_level 2 should inline tiny helper");
         assert!(!has_call(&prog_o2, "multi_block"), "opt_level 2 should inline multi-block helper");
+    }
+
+    #[test]
+    fn binary_float_constant_folding_f32_and_f64_ieee754() {
+        let fold_f = |op: BinaryOp, a: f64, b: f64, ty: Type| -> (bool, Rvalue) {
+            let mut rval = Rvalue::Binary(
+                op,
+                Operand::ConstFloat(a, ty.clone()),
+                Operand::ConstFloat(b, ty),
+            );
+            let changed = fold_and_simplify_rvalue(&mut rval, &[], false);
+            (changed, rval)
+        };
+
+        // Finite f64 arithmetic
+        assert!(matches!(
+            fold_f(BinaryOp::Add, 1.5, 2.25, Type::F64),
+            (true, Rvalue::Use(Operand::ConstFloat(v, Type::F64))) if v == 3.75
+        ));
+        assert!(matches!(
+            fold_f(BinaryOp::Sub, 5.5, 2.0, Type::F64),
+            (true, Rvalue::Use(Operand::ConstFloat(v, Type::F64))) if v == 3.5
+        ));
+        assert!(matches!(
+            fold_f(BinaryOp::Mul, 3.0, 2.5, Type::F64),
+            (true, Rvalue::Use(Operand::ConstFloat(v, Type::F64))) if v == 7.5
+        ));
+        assert!(matches!(
+            fold_f(BinaryOp::Div, 7.5, 2.5, Type::F64),
+            (true, Rvalue::Use(Operand::ConstFloat(v, Type::F64))) if v == 3.0
+        ));
+
+        // Finite f32 arithmetic preserves f32 rounding
+        assert!(matches!(
+            fold_f(BinaryOp::Add, 1.5, 2.5, Type::F32),
+            (true, Rvalue::Use(Operand::ConstFloat(v, Type::F32))) if v == 4.0
+        ));
+        let (changed_f32, rval_f32) = fold_f(BinaryOp::Div, 1.0, 3.0, Type::F32);
+        assert!(changed_f32);
+        match rval_f32 {
+            Rvalue::Use(Operand::ConstFloat(v, Type::F32)) => {
+                assert_eq!(v, (1.0f32 / 3.0f32) as f64);
+            }
+            other => panic!("expected ConstFloat F32, got {:?}", other),
+        }
+
+        // Non-finite results (div by zero, overflow to Inf, NaN) must stay unfolded
+        assert!(!fold_f(BinaryOp::Div, 1.0, 0.0, Type::F64).0);
+        assert!(!fold_f(BinaryOp::Div, 0.0, 0.0, Type::F64).0);
+        assert!(!fold_f(BinaryOp::Div, 1.0, 0.0, Type::F32).0);
+        assert!(!fold_f(BinaryOp::Mul, 1e308, 1e10, Type::F64).0);
+        assert!(!fold_f(BinaryOp::Add, f64::NAN, 1.0, Type::F64).0);
+
+        // IEEE-754 float comparisons (including NaN) fold to ConstBool
+        assert!(matches!(
+            fold_f(BinaryOp::Lt, 1.5, 2.5, Type::F64),
+            (true, Rvalue::Use(Operand::ConstBool(true)))
+        ));
+        assert!(matches!(
+            fold_f(BinaryOp::Eq, f64::NAN, f64::NAN, Type::F64),
+            (true, Rvalue::Use(Operand::ConstBool(false)))
+        ));
+        assert!(matches!(
+            fold_f(BinaryOp::Ne, f64::NAN, f64::NAN, Type::F64),
+            (true, Rvalue::Use(Operand::ConstBool(true)))
+        ));
+    }
+
+    #[test]
+    fn sccp_propagates_constants_into_loop_and_prunes_dead_branch() {
+        // bb0: limit = 10; flag = 1; sum = 0; i = 0; goto bb1
+        // bb1 (loop): cond = i < limit; branch cond -> bb2, bb5
+        // bb2: cmp = flag == 1; branch cmp -> bb3, bb4
+        // bb3: t = i + limit; sum = sum + t; i = i + 1; goto bb1
+        // bb4 (dead): sum = sum + 9999; i = i + 1; goto bb1
+        // bb5: return sum
+        let func = mk_simple_fn(
+            "loop_prop",
+            vec![],
+            Type::I64,
+            vec![
+                mk_local(0, "limit", Type::I64),
+                mk_local(1, "flag", Type::I64),
+                mk_local(2, "sum", Type::I64),
+                mk_local(3, "i", Type::I64),
+                mk_local(4, "cond", Type::Bool),
+                mk_local(5, "cmp", Type::Bool),
+                mk_local(6, "t", Type::I64),
+            ],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::ConstInt(10, Type::I64))),
+                        MirStmt::Assign(Place::Local(1), Rvalue::Use(Operand::ConstInt(1, Type::I64))),
+                        MirStmt::Assign(Place::Local(2), Rvalue::Use(Operand::ConstInt(0, Type::I64))),
+                        MirStmt::Assign(Place::Local(3), Rvalue::Use(Operand::ConstInt(0, Type::I64))),
+                    ],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(4),
+                        Rvalue::Binary(
+                            BinaryOp::Lt,
+                            Operand::Copy(Place::Local(3)),
+                            Operand::Copy(Place::Local(0)),
+                        ),
+                    )],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(4)),
+                        then_bb: 2,
+                        else_bb: 5,
+                    },
+                    is_loop_header: true,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(5),
+                        Rvalue::Binary(
+                            BinaryOp::Eq,
+                            Operand::Copy(Place::Local(1)),
+                            Operand::ConstInt(1, Type::I64),
+                        ),
+                    )],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(5)),
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(3)),
+                                Operand::Copy(Place::Local(0)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::Copy(Place::Local(6)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(3)),
+                                Operand::ConstInt(1, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: Some(1),
+                },
+                BasicBlock {
+                    id: 4,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::ConstInt(9999, Type::I64),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(3)),
+                                Operand::ConstInt(1, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: Some(1),
+                },
+                BasicBlock {
+                    id: 5,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(2)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        let mut mir = mk_program(vec![func]);
+        optimize_mir(&mut mir);
+        let f = &mir.functions[0];
+
+        // Dead else branch bb4 must be pruned to Unreachable with no stmts.
+        assert!(f.blocks[4].stmts.is_empty(), "dead branch bb4 should be cleared");
+        assert!(
+            matches!(f.blocks[4].terminator, Terminator::Unreachable),
+            "dead branch bb4 should be Unreachable"
+        );
+        // Entry constant `limit = 10` should propagate into bb1 (`i < 10`) and bb3 (`i + 10`).
+        assert!(
+            f.blocks[1].stmts.iter().any(|s| matches!(
+                s,
+                MirStmt::Assign(_, Rvalue::Binary(BinaryOp::Lt, _, Operand::ConstInt(10, Type::I64)))
+            )),
+            "limit = 10 should propagate into loop header comparison"
+        );
+        assert!(
+            f.blocks[3].stmts.iter().any(|s| matches!(
+                s,
+                MirStmt::Assign(_, Rvalue::Binary(BinaryOp::Add, _, Operand::ConstInt(10, Type::I64)))
+            )),
+            "limit = 10 should propagate into loop body"
+        );
+    }
+
+    #[test]
+    fn gvn_deduplicates_redundant_expressions_and_respects_addr_taken_and_overflow_checks() {
+        // Compute x * y + 7 twice (second time commuted as y * x + 7) across a Goto edge.
+        let func = mk_simple_fn(
+            "gvn_test",
+            vec![0, 1],
+            Type::I64,
+            vec![
+                mk_local(0, "x", Type::I64),
+                mk_local(1, "y", Type::I64),
+                mk_local(2, "m1", Type::I64),
+                mk_local(3, "a1", Type::I64),
+                mk_local(4, "m2", Type::I64),
+                mk_local(5, "a2", Type::I64),
+                mk_local(6, "res", Type::I64),
+            ],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Mul,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::Copy(Place::Local(1)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::ConstInt(7, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Binary(
+                                BinaryOp::Mul,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::Copy(Place::Local(0)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(4)),
+                                Operand::ConstInt(7, Type::I64),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(3)),
+                                Operand::Copy(Place::Local(5)),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(6)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        let count_muls = |f: &MirFunction| -> usize {
+            f.blocks
+                .iter()
+                .flat_map(|bb| bb.stmts.iter())
+                .filter(|s| matches!(s, MirStmt::Assign(_, Rvalue::Binary(BinaryOp::Mul, ..))))
+                .count()
+        };
+
+        // Release mode (overflow_checks = false): GVN deduplicates both Mul and Add + 7.
+        let mut mir_release = mk_program(vec![func.clone()]);
+        optimize_mir_with_options(&mut mir_release, false);
+        assert_eq!(
+            count_muls(&mir_release.functions[0]),
+            1,
+            "GVN must eliminate redundant commuted multiplication across blocks"
+        );
+
+        // Checked mode (overflow_checks = true): integer Mul/Add stay untouched.
+        let mut mir_checked = mk_program(vec![func]);
+        optimize_mir_with_options(&mut mir_checked, true);
+        assert_eq!(
+            count_muls(&mir_checked.functions[0]),
+            2,
+            "GVN must respect overflow_checks = true and not eliminate checked integer Mul"
+        );
+    }
+
+    #[test]
+    fn narrow_scalar_types_including_char_are_scalar_and_inlineable() {
+        for ty in [
+            Type::I8,
+            Type::U8,
+            Type::I16,
+            Type::U16,
+            Type::I32,
+            Type::U32,
+            Type::I64,
+            Type::U64,
+            Type::F32,
+            Type::F64,
+            Type::Bool,
+            Type::Char,
+            Type::Unit,
+        ] {
+            assert!(is_scalar_type(&ty), "{:?} must be classified as scalar", ty);
+        }
+
+        // Verify a char helper is inlined and constant-propagated.
+        let id_char = mk_simple_fn(
+            "id_char",
+            vec![0],
+            Type::Char,
+            vec![mk_local(0, "c", Type::Char)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let caller = mk_simple_fn(
+            "caller",
+            vec![],
+            Type::Char,
+            vec![mk_local(0, "r", Type::Char)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(0),
+                    callee: "id_char".to_string(),
+                    args: vec![Operand::ConstInt('A' as i64, Type::Char)],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let mut mir = mk_program(vec![id_char, caller]);
+        optimize_mir(&mut mir);
+        let caller_fn = mir.functions.iter().find(|f| f.name == "caller").unwrap();
+        assert!(
+            matches!(
+                caller_fn.blocks[0].terminator,
+                Terminator::Return(Some(Operand::ConstInt(65, Type::Char)))
+            ),
+            "char helper should inline and propagate ConstInt('A', Char)"
+        );
     }
 }
 
