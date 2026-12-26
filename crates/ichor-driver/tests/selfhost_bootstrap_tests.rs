@@ -849,14 +849,16 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
         .arg(&fail_src)
         .args(["-o"])
         .arg(&fail_c_bin)
-        .output()
+        .output_retry()
         .expect("stage1 build C assert_fail");
     assert!(
         c_build.status.success(),
         "Stage 1 C build failed:\n{}",
         String::from_utf8_lossy(&c_build.stderr)
     );
-    let c_run = Command::new(&fail_c_bin).output().expect("run assert_fail C");
+    let c_run = Command::new(&fail_c_bin)
+        .output_retry()
+        .expect("run assert_fail C");
     assert_eq!(
         c_run.status.code(),
         Some(101),
@@ -875,14 +877,16 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
         .arg(&fail_src)
         .args(["-o"])
         .arg(&fail_elf_bin)
-        .output()
+        .output_retry()
         .expect("stage1 build ELF assert_fail");
     assert!(
         elf_build.status.success(),
         "Stage 1 ELF build failed:\n{}",
         String::from_utf8_lossy(&elf_build.stderr)
     );
-    let elf_run = Command::new(&fail_elf_bin).output().expect("run assert_fail ELF");
+    let elf_run = Command::new(&fail_elf_bin)
+        .output_retry()
+        .expect("run assert_fail ELF");
     assert_eq!(
         elf_run.status.code(),
         Some(101),
@@ -901,7 +905,7 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
         .arg(&fail_src)
         .args(["-o"])
         .arg(&fail_wasm)
-        .output()
+        .output_retry()
         .expect("stage1 build WASM assert_fail");
     assert!(
         wasm_build.status.success(),

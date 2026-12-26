@@ -253,7 +253,7 @@ fn main() {
     let mut child = Command::new(&bin_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_retry()
         .expect("spawn h2c interop server");
 
     let mut port_line = String::new();

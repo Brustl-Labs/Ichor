@@ -3617,7 +3617,7 @@ impl<'a> FnChecker<'a> {
     fn check_mut_borrow_place(&mut self, place: &Expr, borrow_span: Span) {
         match &place.kind {
             ExprKind::Deref(inner) => {
-                if let Some(inner_ty) = self.expr_types.get(&inner.id).cloned() {
+                if let Some(inner_ty) = self.expr_types.get(&inner.key()).cloned() {
                     match inner_ty {
                         Type::Ref { mutable: false, .. } => {
                             self.errors.push(Diagnostic::error(
@@ -3648,7 +3648,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::FieldAccess { base, .. }
             | ExprKind::TupleIndex { base, .. }
             | ExprKind::Index { base, .. } => {
-                if let Some(base_ty) = self.expr_types.get(&base.id).cloned() {
+                if let Some(base_ty) = self.expr_types.get(&base.key()).cloned() {
                     match base_ty {
                         Type::Ref { mutable: false, .. } => {
                             self.errors.push(Diagnostic::error(

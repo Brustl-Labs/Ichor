@@ -896,12 +896,12 @@ impl<'a> BorrowChecker<'a> {
                 ) {
                     let target_ty = self
                         .expr_types
-                        .get(&target.id)
+                        .get(&target.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let val_ty = self
                         .expr_types
-                        .get(&value.id)
+                        .get(&value.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     if self.type_contains_ref(&target_ty) || self.type_contains_ref(&val_ty) {
@@ -1191,7 +1191,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 let inner_ty = self
                     .expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -1241,7 +1241,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { base, .. } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if matches!(base_ty, Type::Ref { .. }) {
@@ -1352,7 +1352,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { base, .. } => {
                 let expr_ty = self
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if self.type_contains_ref(&expr_ty) {
@@ -1634,7 +1634,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { .. } => {
                 let expr_ty = self
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(expr);
@@ -2261,7 +2261,7 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_mut_borrow_pointee(&self, place: &Expr) -> Result<(), (&'static str, String)> {
         match &place.kind {
-            ExprKind::Deref(inner) => match self.expr_types.get(&inner.id) {
+            ExprKind::Deref(inner) => match self.expr_types.get(&inner.key()) {
                 Some(Type::Ref { mutable: false, .. }) => Err((
                     "E0304",
                     "cannot borrow as mutable through immutable reference `view T` (`&T`)"
@@ -2284,7 +2284,7 @@ impl<'a> BorrowChecker<'a> {
             },
             ExprKind::FieldAccess { base, .. }
             | ExprKind::TupleIndex { base, .. }
-            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.id) {
+            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.key()) {
                 Some(Type::Ref { mutable: false, .. }) => Err((
                     "E0304",
                     "cannot borrow as mutable through immutable reference `view T` (`&T`)"

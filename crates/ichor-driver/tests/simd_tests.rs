@@ -867,7 +867,9 @@ fn main() {
     );
 
     if host_has_avx2 {
-        let out = Command::new(&bin).output().expect("run autovec_ymm_widths");
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("run autovec_ymm_widths");
         assert!(out.status.success());
         // 4 + 30 + 7 = 41
         assert_eq!(String::from_utf8_lossy(&out.stdout), "41\n");
@@ -990,7 +992,9 @@ fn main() {
     );
 
     if host_has_avx2 {
-        let out = Command::new(&bin).output().expect("run fp_strict_vs_fast");
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("run fp_strict_vs_fast");
         assert!(out.status.success());
         // 3072 + 3072 = 6144
         assert_eq!(String::from_utf8_lossy(&out.stdout), "6144\n");
