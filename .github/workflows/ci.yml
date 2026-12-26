@@ -45,6 +45,12 @@ jobs:
       - name: Run CI pipeline & verification harness tests
         run: python3 -m unittest -v scripts/test_verify.py
 
+      - name: Verify normative EBNF grammar & full corpus conformance
+        run: python3 tools/spec_check.py
+
+      - name: Run normative spec checker unit tests
+        run: python3 -m unittest -v tools/test_spec_check.py
+
       - name: Run example programs
         run: |
           ./target/release/ichor run examples/hello.ichor --backend=native --opt=0 --timings

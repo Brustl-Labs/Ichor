@@ -1,0 +1,15 @@
+// Positive fixture: Chapter 5 — Contextual `view` identifier in non-type positions
+// while `view T` remains reserved in type expressions.
+
+struct Holder {
+    view: i64,
+}
+
+fn read_view(view: i64) -> i64 {
+    let h = Holder { view: view }
+    let local = h.view
+    let view_ref: view i64 = &local
+    let view: view i64 = view_ref
+    let Holder { view: extracted } = h
+    *view + extracted
+}
