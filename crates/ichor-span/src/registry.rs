@@ -196,6 +196,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0502", 502, "unknown_effect", "Reference to an undeclared effect", DiagnosticCategory::Effect),
     err("E0503", 503, "missing_host_capability", "Package uses a host capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
     err("E0504", 504, "invalid_capability_manifest", "Invalid or malformed `ichor.toml` capability manifest", DiagnosticCategory::Io),
+    err("E0505", 505, "package_test_failed", "Package or workspace test execution failed", DiagnosticCategory::Io),
 
     // --- Concurrency & Thread Safety (E0601..E0606) ---
     err("E0601", 601, "non_send_across_thread_boundary", "Value does not implement `Send` and cannot be transferred across a thread boundary", DiagnosticCategory::Type),
