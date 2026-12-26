@@ -33,6 +33,24 @@ fn temp_bin_path(prefix: &str) -> PathBuf {
     ))
 }
 
+fn execute_compiled_binary(bin: &Path) -> Output {
+    const MAX_ATTEMPTS: usize = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        match Command::new(bin).output() {
+            Ok(output) => return output,
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(26))
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
+        }
+    }
+    unreachable!()
+}
+
 fn compile_and_run_source(
     source: &str,
     backend: Backend,
@@ -58,9 +76,7 @@ fn compile_and_run_source(
             render_diagnostics("test.ichor", source, &diags)
         );
     }
-    let output = Command::new(&bin)
-        .output()
-        .expect("failed to execute compiled binary");
+    let output = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     output
 }
@@ -544,7 +560,7 @@ fn std_num_arithmetic_helpers_work_at_debug_and_release() {
 
     for opt_level in [0u8, 2u8] {
         let bin = compile_file_temp_source(src, Backend::Auto, opt_level);
-        let out = Command::new(&bin).output().expect("run std_num test");
+        let out = execute_compiled_binary(&bin);
         let _ = std::fs::remove_file(&bin);
         assert!(
             out.status.success(),
@@ -581,8 +597,8 @@ fn hasher_default_secure_produces_distinct_keys_across_processes() {
     "#;
 
     let bin = compile_file_temp_source(src, Backend::Auto, 0);
-    let out1 = Command::new(&bin).output().expect("run process 1");
-    let out2 = Command::new(&bin).output().expect("run process 2");
+    let out1 = execute_compiled_binary(&bin);
+    let out2 = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
 
     assert!(out1.status.success(), "process 1 failed: {:?}", out1.status);
