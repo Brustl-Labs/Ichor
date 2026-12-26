@@ -4,17 +4,17 @@ use std::process::{Command, ExitCode};
 use ichor_driver::{
     audit_package, build_workspace, check_file_with_cache, check_package,
     check_package_with_options, collect_and_sort, compile_file, compile_package_for_run,
-    default_output_path, discover_manifest, find_guide, format_new_project_summary,
+    default_output_path, discover_manifest, find_guide, format_new_project_summary, format_path,
     load_source_file, map_target, parse_target_feature, pkg_add, pkg_audit, pkg_fetch, pkg_info,
     pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
     render_diagnostics_formatted, render_guide_json, render_guide_list_json,
     render_guide_list_text, render_guide_text, render_map_json, render_map_text, render_show_json,
     render_show_text, render_test_report_json, render_test_report_pretty, run_tests,
-    scaffold_new_project, show_symbol, toolchain_install, toolchain_pin, toolchain_show,
-    toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions, ColorMode,
-    CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode, PublishOptions,
-    RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError, TestRunOptions,
-    TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    scaffold_new_project, show_symbol, test_single_file, toolchain_install, toolchain_pin,
+    toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions,
+    ColorMode, CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode,
+    PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError,
+    TestRunOptions, TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn run_test_command(args: &[String]) -> ExitCode {
@@ -393,7 +393,8 @@ fn print_usage() {
          \tichor build [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
-         \tichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor test  [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor fmt   [path] [--check]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
          \tichor toolchain <pin|install|verify|show> [ARGS]\n\
          \tichor audit [path/to/ichor.toml] [--write-lock]\n\
@@ -440,6 +441,64 @@ fn print_manifest_diags(manifest_path: &Path, diags: &[ichor_driver::Diagnostic]
     let manifest_src = std::fs::read_to_string(manifest_path).unwrap_or_default();
     let manifest_name = manifest_path.display().to_string();
     eprint!("{}", render_diagnostics(&manifest_name, &manifest_src, diags));
+}
+
+fn run_fmt_command(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut target: Option<PathBuf> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                eprintln!(
+                    "USAGE: ichor fmt [path] [--check]\n\n\
+                     Formats `.ichor` source files in place (or checks formatting with `--check`).\n\
+                     Defaults to the current directory `.` when no path is provided."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--check" => check_only = true,
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor fmt`", other);
+                return ExitCode::FAILURE;
+            }
+            other => {
+                if target.is_none() {
+                    target = Some(PathBuf::from(other));
+                } else {
+                    eprintln!("error: unexpected argument `{}` for `ichor fmt`", other);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+    let path = target.unwrap_or_else(|| PathBuf::from("."));
+    match format_path(&path, check_only) {
+        Ok(report) => {
+            if check_only {
+                if report.files_changed.is_empty() {
+                    println!("All {} file(s) properly formatted.", report.files_checked);
+                    ExitCode::SUCCESS
+                } else {
+                    for f in &report.files_changed {
+                        eprintln!("unformatted: {}", f.display());
+                    }
+                    ExitCode::FAILURE
+                }
+            } else {
+                println!(
+                    "Formatted {} of {} file(s).",
+                    report.files_changed.len(),
+                    report.files_checked
+                );
+                ExitCode::SUCCESS
+            }
+        }
+        Err(diags) => {
+            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            eprint!("{}", render_diagnostics(&path.display().to_string(), &src, &diags));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_pkg_command(args: &[String]) -> ExitCode {
@@ -1462,6 +1521,9 @@ fn main() -> ExitCode {
     if subcmd == "show" {
         return run_show_command(&args[1..]);
     }
+    if subcmd == "fmt" {
+        return run_fmt_command(&args[1..]);
+    }
     if subcmd == "lsp" {
         if let Err(e) = ichor_lsp::run_stdio() {
             eprintln!("error: ichor lsp failed: {}", e);
@@ -1762,7 +1824,12 @@ fn main() -> ExitCode {
                 .unwrap_or(false)
     });
 
-    if subcmd == "test"
+    let is_ichor_file_input = input_path
+        .as_ref()
+        .map(|p| p.extension().and_then(|e| e.to_str()) == Some("ichor"))
+        .unwrap_or(false);
+
+    if (subcmd == "test" && !is_ichor_file_input)
         || workspace_mode
         || manifest_path_opt.is_some()
         || is_manifest_input
@@ -1864,6 +1931,30 @@ fn main() -> ExitCode {
         render_options.format,
         OutputFormat::Json | OutputFormat::Sarif
     );
+
+    if subcmd == "test" {
+        return match test_single_file(&input, &options) {
+            Ok(tests) => {
+                println!(
+                    "Passed {} test(s) in {}",
+                    tests.len(),
+                    input.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(diags) => {
+                let sorted = collect_and_sort(diags, max_errors_per_file);
+                let rendered =
+                    render_diagnostics_formatted(&filename, &source, &sorted, &render_options);
+                if is_machine_format {
+                    print!("{}", rendered);
+                } else {
+                    eprint!("{}", rendered);
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if subcmd == "check" {
         let check_opts = CheckOptions {

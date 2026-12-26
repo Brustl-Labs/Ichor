@@ -38,3 +38,8 @@ Complete reference for `ichor` subcommands and flags.
 - `ichor toolchain <pin|install|verify|show>`
 - `ichor audit [path/to/ichor.toml] [--write-lock]`
 - `ichor lsp` — start LSP 3.17 language server over stdio
+
+## Formatting & Test Discovery
+
+- `ichor fmt [path] [--check]` — formats `.ichor` source files in place or checks formatting in CI.
+- `ichor test [file.ichor]` — discovers and runs `@test` / `#[test]` functions in standalone files or `ichor.toml` workspaces.

@@ -1,0 +1,39 @@
+/// Multi-file CLI example showcasing Ichor's general-purpose language & stdlib.
+import std::prelude;
+import std::fs;
+import std::path;
+
+mod model;
+mod store;
+
+use model::Priority;
+use model::make_task;
+use store::save_summary;
+use store::load_summary;
+
+fn run_demo() -> Result<i64, i64> {
+    let t1 = make_task(1, "Ship stdlib", Priority::High(5));
+    let t2 = make_task(2, "Write docs", Priority::Medium);
+    let total_weight = t1.weight() + t2.weight();
+
+    let mut report = string_from("tasks_weight=");
+    string_push_i64(&mut report, total_weight);
+
+    let out_path = path_join("/tmp", "ichor_task_cli_demo.txt");
+    let _ = save_summary(string_as_str(&out_path), string_as_str(&report))?;
+    let loaded = load_summary(string_as_str(&out_path))?;
+    println_str(string_as_str(&loaded));
+
+    let _ = fs_remove_file(string_as_str(&out_path))?;
+    string_free(loaded);
+    string_free(out_path);
+    string_free(report);
+    Result::Ok(total_weight)
+}
+
+fn main() -> i64 {
+    match run_demo() {
+        Result::Ok(_) => 0,
+        Result::Err(code) => code,
+    }
+}

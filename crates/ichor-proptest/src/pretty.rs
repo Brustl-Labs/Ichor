@@ -415,7 +415,11 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             write_expr_atom(inner, out);
             out.push(')');
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            args,
+            ..
+        } => {
             out.push_str(callee);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
@@ -439,7 +443,11 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             }
             out.push(')');
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            fields,
+            ..
+        } => {
             out.push_str(name);
             out.push_str(" { ");
             for (i, (fname, fval)) in fields.iter().enumerate() {
@@ -598,6 +606,53 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
         ExprKind::TryOp(inner) => {
             write_expr(inner, out);
             out.push('?');
+        }
+        ExprKind::CallExpr { callee, args } => {
+            write_expr_atom(callee, out);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(a, out);
+            }
+            out.push(')');
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            if let Some(en) = enum_name {
+                out.push_str(en);
+                out.push_str("::");
+            }
+            out.push_str(variant);
+            match fields {
+                EnumVariantInit::Unit => {}
+                EnumVariantInit::Tuple(es) => {
+                    out.push('(');
+                    for (i, e) in es.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_expr(e, out);
+                    }
+                    out.push(')');
+                }
+                EnumVariantInit::Struct(fs) => {
+                    out.push_str(" { ");
+                    for (i, (fname, fval)) in fs.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(fname);
+                        out.push_str(": ");
+                        write_expr(fval, out);
+                    }
+                    out.push_str(" }");
+                }
+            }
         }
     }
 }
@@ -838,10 +893,12 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
             ExprKind::Call {
                 callee: cx,
                 args: ax,
+                ..
             },
             ExprKind::Call {
                 callee: cy,
                 args: ay,
+                ..
             },
         ) => cx == cy && ax.len() == ay.len() && ax.iter().zip(ay).all(|(x, y)| expr_eq(x, y)),
         (
@@ -865,10 +922,12 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
             ExprKind::StructLit {
                 name: nx,
                 fields: fx,
+                ..
             },
             ExprKind::StructLit {
                 name: ny,
                 fields: fy,
+                ..
             },
         ) => {
             nx == ny

@@ -1,0 +1,45 @@
+/// Testing and assertion helpers for `@test` / `#[test]` test suites.
+
+pub fn assert_true(cond: bool, msg: str) {
+    if !cond {
+        rt_panic_str(msg);
+    }
+}
+
+pub fn assert_eq_i64(actual: i64, expected: i64, msg: str) {
+    if actual != expected {
+        print_str("assertion failed: ");
+        print_str(msg);
+        print_str(" (actual=");
+        print_i64(actual);
+        print_str(", expected=");
+        print_i64(expected);
+        println_str(")");
+        rt_panic_str(msg);
+    }
+}
+
+pub fn assert_ne_i64(actual: i64, unexpected: i64, msg: str) {
+    if actual == unexpected {
+        rt_panic_str(msg);
+    }
+}
+
+pub fn assert_eq_bool(actual: bool, expected: bool, msg: str) {
+    if actual != expected {
+        rt_panic_str(msg);
+    }
+}
+
+pub fn assert_eq_str(actual: str, expected: str, msg: str) {
+    if !str_eq(actual, expected) {
+        print_str("assertion failed: ");
+        print_str(msg);
+        print_str(" (actual=\"");
+        print_str(actual);
+        print_str("\", expected=\"");
+        print_str(expected);
+        println_str("\")");
+        rt_panic_str(msg);
+    }
+}

@@ -1,0 +1,12 @@
+/// Child process execution and process exit utilities.
+
+import std::process::raw;
+
+pub fn process_run(command: str) -> Result<i64, i64> {
+    let code = rt_proc_run(str_ptr(command), str_len(command));
+    if code >= 0 {
+        Result::Ok(code)
+    } else {
+        Result::Err(code)
+    }
+}

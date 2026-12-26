@@ -1,23 +1,23 @@
-// std/process.ichor
-// Process lifecycle, exit codes, PID, and native command execution built on `std::sys::ffi`.
+// std/process/raw.ichor
+// Low-level process lifecycle, exit codes, PID, and native command execution built on `std::sys::ffi`.
 
 import std::sys::ffi;
 
-fn process_exit(code: i64) {
+pub fn process_exit(code: i64) {
     // SAFETY: Flushes stdio and terminates the process with exit code `code`.
     unsafe { ichor_rt_exit(code); }
 }
 
-fn process_exec(cmd_ptr: u64, cmd_len: i64) -> i64 {
+pub fn process_exec(cmd_ptr: u64, cmd_len: i64) -> i64 {
     // SAFETY: `ichor_rt_exec` allocates a NUL-terminated copy and executes via `system(3)`.
     return unsafe { ichor_rt_exec(cmd_ptr, cmd_len) };
 }
 
-fn process_exec_cstr(cmd: *const u8) -> i64 {
+pub fn process_exec_cstr(cmd: *const u8) -> i64 {
     return process_exec(cstr_ptr_u64(cmd), cstr_len(cmd));
 }
 
-fn process_pid() -> i64 {
+pub fn process_pid() -> i64 {
     // SAFETY: Pure POSIX `getpid(2)` call.
     return unsafe { ichor_rt_pid() };
 }

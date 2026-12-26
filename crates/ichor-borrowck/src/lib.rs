@@ -84,13 +84,13 @@ fn collect_fns_and_modes<'a>(
                     }
                 }
             }
-            Item::Enum(_)
-            | Item::Trait(_)
+            Item::Trait(_)
             | Item::Effect(_)
             | Item::TypeAlias(_)
             | Item::Const(_) => {
                 *uses_normative_modes = true;
             }
+            Item::Enum(_) => {}
             Item::Mod(m) => {
                 *uses_normative_modes = true;
                 if let Some(sub) = &m.items {
@@ -114,6 +114,7 @@ fn check_borrows_impl(
     typed: &TypedProgram,
     item_mask: Option<&[bool]>,
 ) -> Result<(), Vec<Diagnostic>> {
+    let program = typed.lowered_program.as_ref().unwrap_or(program);
     let mut fns: Vec<&FnDef> = Vec::new();
     let mut param_modes: HashMap<String, Vec<ParamMode>> = HashMap::new();
     let mut uses_normative_modes = false;
@@ -993,7 +994,7 @@ impl<'a> BorrowChecker<'a> {
                 .map(|(_, info)| info.origins.clone())
                 .unwrap_or_default(),
             ExprKind::Cast { expr: inner, .. } => self.infer_expr_origins(inner),
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 let mut out = BTreeSet::new();
                 if let Some(sig) = self.typed.functions.get(callee) {
                     if matches!(sig.return_type, Type::Ref { .. }) {
@@ -1214,7 +1215,7 @@ impl<'a> BorrowChecker<'a> {
                     BTreeSet::new()
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 self.check_call_with_holder(callee, args, holder)
             }
             _ => {
@@ -2117,9 +2118,28 @@ impl<'a> BorrowChecker<'a> {
                     self.check_expr(inner, true);
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 self.check_call_with_holder(callee, args, None);
             }
+            ExprKind::CallExpr { callee, args } => {
+                self.check_expr(callee, false);
+                for arg in args {
+                    self.check_expr(arg, true);
+                }
+            }
+            ExprKind::EnumVariant { fields, .. } => match fields {
+                EnumVariantInit::Unit => {}
+                EnumVariantInit::Tuple(es) => {
+                    for e in es {
+                        self.check_expr(e, true);
+                    }
+                }
+                EnumVariantInit::Struct(fs) => {
+                    for (_, v) in fs {
+                        self.check_expr(v, true);
+                    }
+                }
+            },
             ExprKind::SimdAssociatedCall { args, .. } => {
                 let mut temp_holders = Vec::new();
                 for arg in args {

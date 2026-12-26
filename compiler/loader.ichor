@@ -6,7 +6,7 @@
 import std::sys::ffi;
 import std::io::stdio;
 import std::fs::file;
-import std::env;
+import std::env::raw;
 import compiler::buf;
 import compiler::lexer;
 import compiler::ast;

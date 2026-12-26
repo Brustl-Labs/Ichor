@@ -1,0 +1,26 @@
+/// Error-handling value type representing either `Ok(T)` or `Err(E)`.
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+pub fn result_is_ok<T, E>(res: Result<T, E>) -> bool {
+    match res {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn result_is_err<T, E>(res: Result<T, E>) -> bool {
+    match res {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+pub fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
+    match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => default,
+    }
+}

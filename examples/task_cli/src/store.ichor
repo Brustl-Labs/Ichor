@@ -1,0 +1,13 @@
+/// File-backed task summary persistence using `std::fs` and `?`.
+import std::prelude;
+import std::fs;
+
+pub fn save_summary(path: str, text: str) -> Result<i64, i64> {
+    let bytes = fs_write_str(path, text)?;
+    Result::Ok(bytes)
+}
+
+pub fn load_summary(path: str) -> Result<String, i64> {
+    let contents = fs_read_to_string(path)?;
+    Result::Ok(contents)
+}

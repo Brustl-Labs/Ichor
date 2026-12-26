@@ -20,3 +20,11 @@ Explore live standard library modules with `ichor map std --sig` and `ichor show
 - Heap allocation: `box_new<T>(value: T) -> Box<T>`
 - Assertions & math: `assert`, `abs_i64`, `min_i64`, `max_i64`, `sqrt_f64`
 - SIMD intrinsics: `simd_splat`, `simd_fma`, `simd_reduce_add`, `simd_load`, `simd_store`
+
+## Everyday Batteries (`std/`)
+
+- `std::prelude` — `Option<T>`, `Result<T, E>`, `String`, and `str` helpers.
+- `std::option` & `std::result` — ergonomic algebraic error handling with `?`.
+- `std::string` & `std::path` — growable UTF-8 `String`, slice search/trimming, and path manipulation.
+- `std::fs`, `std::env`, `std::process` — everyday filesystem, environment, CLI args, and process APIs.
+- `std::test` — assertions for `@test` / `#[test]` test functions run via `ichor test`.

@@ -1,0 +1,206 @@
+/// Owned, growable UTF-8 string (`String`) and string slice (`str`) utilities.
+
+pub struct String {
+    pub ptr: u64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+pub fn string_new() -> String {
+    String { ptr: 0 as u64, len: 0, cap: 0 }
+}
+
+pub fn string_with_capacity(cap: i64) -> String {
+    if cap <= 0 {
+        return string_new();
+    }
+    let p = mem_alloc(cap, 1);
+    String { ptr: p, len: 0, cap: cap }
+}
+
+pub fn string_from(s: str) -> String {
+    let n = str_len(s);
+    if n <= 0 {
+        return string_new();
+    }
+    let cap = if n < 16 { 16 } else { n };
+    let p = mem_alloc(cap, 1);
+    mem_copy_bytes(p, str_ptr(s), n);
+    String { ptr: p, len: n, cap: cap }
+}
+
+pub fn string_from_raw_owned(ptr: u64, len: i64) -> String {
+    String { ptr: ptr, len: len, cap: len }
+}
+
+pub fn string_as_str(s: &String) -> str {
+    str_from_raw(s.ptr, s.len)
+}
+
+pub fn string_len(s: &String) -> i64 {
+    s.len
+}
+
+pub fn string_is_empty(s: &String) -> bool {
+    s.len == 0
+}
+
+pub fn string_reserve(s: &mut String, additional: i64) {
+    let needed = s.len + additional;
+    if needed <= s.cap {
+        return;
+    }
+    let mut new_cap = if s.cap == 0 { 16 } else { s.cap * 2 };
+    while new_cap < needed {
+        new_cap = new_cap * 2;
+    }
+    let new_ptr = if s.ptr == (0 as u64) {
+        mem_alloc(new_cap, 1)
+    } else {
+        mem_realloc(s.ptr, s.cap, new_cap, 1)
+    };
+    s.ptr = new_ptr;
+    s.cap = new_cap;
+}
+
+pub fn string_push_byte(s: &mut String, byte: i64) {
+    string_reserve(&mut *s, 1);
+    mem_write_u8(s.ptr, s.len, byte);
+    s.len = s.len + 1;
+}
+
+pub fn string_push_str(s: &mut String, slice: str) {
+    let n = str_len(slice);
+    if n <= 0 {
+        return;
+    }
+    string_reserve(&mut *s, n);
+    let dst = s.ptr + (s.len as u64);
+    mem_copy_bytes(dst, str_ptr(slice), n);
+    s.len = s.len + n;
+}
+
+pub fn string_push_i64(s: &mut String, val: i64) {
+    if val == 0 {
+        string_push_byte(&mut *s, 48);
+        return;
+    }
+    let mut n = val;
+    if n < 0 {
+        string_push_byte(&mut *s, 45);
+        n = 0 - n;
+    }
+    let mut digits: [i64; 24] = [0; 24];
+    let mut count = 0;
+    while n > 0 {
+        digits[count] = 48 + (n % 10);
+        n = n / 10;
+        count = count + 1;
+    }
+    let mut i = count - 1;
+    while i >= 0 {
+        string_push_byte(&mut *s, digits[i]);
+        i = i - 1;
+    }
+}
+
+pub fn string_from_i64(val: i64) -> String {
+    let mut s = string_new();
+    string_push_i64(&mut s, val);
+    s
+}
+
+pub fn string_eq_str(s: &String, other: str) -> bool {
+    str_eq(string_as_str(s), other)
+}
+
+pub fn string_free(s: String) {
+    if s.ptr != (0 as u64) {
+        mem_dealloc(s.ptr, s.cap, 1);
+    }
+}
+
+pub fn str_starts_with(haystack: str, prefix: str) -> bool {
+    let plen = str_len(prefix);
+    let hlen = str_len(haystack);
+    if plen > hlen {
+        return false;
+    }
+    let mut i = 0;
+    while i < plen {
+        if str_byte_at(haystack, i) != str_byte_at(prefix, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn str_ends_with(haystack: str, suffix: str) -> bool {
+    let slen = str_len(suffix);
+    let hlen = str_len(haystack);
+    if slen > hlen {
+        return false;
+    }
+    let offset = hlen - slen;
+    let mut i = 0;
+    while i < slen {
+        if str_byte_at(haystack, offset + i) != str_byte_at(suffix, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn str_contains(haystack: str, needle: str) -> bool {
+    let nlen = str_len(needle);
+    let hlen = str_len(haystack);
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hlen {
+        return false;
+    }
+    let limit = hlen - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let mut j = 0;
+        let mut matched = true;
+        while j < nlen {
+            if str_byte_at(haystack, i + j) != str_byte_at(needle, j) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if matched {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+pub fn str_trim_ascii(s: str) -> str {
+    let len = str_len(s);
+    let mut start = 0;
+    while start < len {
+        let b = str_byte_at(s, start);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = len;
+    while end > start {
+        let b = str_byte_at(s, end - 1);
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    str_from_raw(str_ptr(s) + (start as u64), end - start)
+}

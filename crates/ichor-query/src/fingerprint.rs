@@ -459,9 +459,25 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             h.write_u8(9);
             hash_expr_semantic(h, inner);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             h.write_u8(10);
             h.write_str(callee);
+            h.write_usize(type_args.len());
+            for ta in type_args {
+                hash_type_expr(h, ta);
+            }
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            h.write_u8(40);
+            hash_expr_semantic(h, callee);
             h.write_usize(args.len());
             for a in args {
                 hash_expr_semantic(h, a);
@@ -476,13 +492,51 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
                 hash_expr_semantic(h, a);
             }
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            type_args,
+            fields,
+        } => {
             h.write_u8(12);
             h.write_str(name);
+            h.write_usize(type_args.len());
+            for ta in type_args {
+                hash_type_expr(h, ta);
+            }
             h.write_usize(fields.len());
             for (fname, fexpr) in fields {
                 h.write_str(fname);
                 hash_expr_semantic(h, fexpr);
+            }
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            h.write_u8(41);
+            h.write_bool(enum_name.is_some());
+            if let Some(en) = enum_name {
+                h.write_str(en);
+            }
+            h.write_str(variant);
+            match fields {
+                EnumVariantInit::Unit => h.write_u8(0),
+                EnumVariantInit::Tuple(es) => {
+                    h.write_u8(1);
+                    h.write_usize(es.len());
+                    for e in es {
+                        hash_expr_semantic(h, e);
+                    }
+                }
+                EnumVariantInit::Struct(fs) => {
+                    h.write_u8(2);
+                    h.write_usize(fs.len());
+                    for (fnm, fe) in fs {
+                        h.write_str(fnm);
+                        hash_expr_semantic(h, fe);
+                    }
+                }
             }
         }
         ExprKind::FieldAccess { base, field } => {

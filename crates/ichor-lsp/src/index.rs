@@ -718,7 +718,7 @@ fn visit_expr(
             visit_expr(lhs, uri, tokens, typed, scopes, index);
             visit_expr(rhs, uri, tokens, typed, scopes, index);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             let callee_span = find_ident_span_in(tokens, callee, expr.span);
             index.occurrences.push(SymbolOccurrence {
                 key: SymbolKey::Function(callee.clone()),
@@ -732,7 +732,7 @@ fn visit_expr(
                 visit_expr(a, uri, tokens, typed, scopes, index);
             }
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit { name, fields, .. } => {
             let name_span = find_ident_span_in(tokens, name, expr.span);
             index.occurrences.push(SymbolOccurrence {
                 key: SymbolKey::Struct(name.clone()),
@@ -834,6 +834,25 @@ fn visit_expr(
         | ExprKind::TryCatch { .. }
         | ExprKind::Provide { .. }
         | ExprKind::TryOp(_) => {}
+        ExprKind::CallExpr { callee, args } => {
+            visit_expr(callee, uri, tokens, typed, scopes, index);
+            for a in args {
+                visit_expr(a, uri, tokens, typed, scopes, index);
+            }
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            ichor_ast::EnumVariantInit::Unit => {}
+            ichor_ast::EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    visit_expr(e, uri, tokens, typed, scopes, index);
+                }
+            }
+            ichor_ast::EnumVariantInit::Struct(fs) => {
+                for (_, e) in fs {
+                    visit_expr(e, uri, tokens, typed, scopes, index);
+                }
+            }
+        },
     }
 }
 

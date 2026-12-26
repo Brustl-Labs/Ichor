@@ -1,3 +1,4 @@
+pub mod fmt;
 pub mod guide;
 pub mod inspect;
 pub mod scaffold;
@@ -8,6 +9,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+pub use fmt::{format_path, format_source, FormatReport};
 
 pub use guide::{
     find_guide, list_guides, parse_guide_sections, render_guide_json, render_guide_list_json,
@@ -259,6 +262,402 @@ pub struct CompileResult {
 pub(crate) struct ItemOrigin {
     pub(crate) file_path: String,
     pub(crate) is_std: bool,
+    pub(crate) loaded_via_mod: bool,
+    pub(crate) mod_name: Option<String>,
+}
+
+const BUILTIN_PRELUDE_SRC: &str = r#"
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+"#;
+
+/// Prepends built-in `Option<T>` and `Result<T, E>` enums unless already declared in the program.
+fn inject_builtin_prelude(program: &mut Program, origins: Option<&mut Vec<ItemOrigin>>) {
+    let has_option = program
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Option"));
+    let has_result = program
+        .items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Result"));
+    if has_option && has_result {
+        return;
+    }
+    let Ok(tokens) = ichor_lexer::lex(BUILTIN_PRELUDE_SRC) else {
+        return;
+    };
+    let Ok((prelude_prog, _)) = ichor_parser::parse_with_id_offset(&tokens, 1_000_000) else {
+        return;
+    };
+    let mut to_prepend = Vec::new();
+    for item in prelude_prog.items {
+        if let Item::Enum(ref e) = item {
+            if (e.name == "Option" && has_option) || (e.name == "Result" && has_result) {
+                continue;
+            }
+        }
+        to_prepend.push(item);
+    }
+    if to_prepend.is_empty() {
+        return;
+    }
+    let count = to_prepend.len();
+    let old_items = std::mem::take(&mut program.items);
+    program.items = to_prepend;
+    program.items.extend(old_items);
+    if let Some(origs) = origins {
+        let old_origs = std::mem::take(origs);
+        for _ in 0..count {
+            origs.push(ItemOrigin {
+                file_path: "<std/prelude>".to_string(),
+                is_std: true,
+                loaded_via_mod: false,
+                mod_name: None,
+            });
+        }
+        origs.extend(old_origs);
+    }
+}
+
+fn resolve_mod_path(
+    current_file: &Path,
+    mod_name: &str,
+    span: Span,
+) -> Result<PathBuf, Diagnostic> {
+    let base_dir = current_file.parent().unwrap_or_else(|| Path::new("."));
+    let direct = base_dir.join(format!("{}.{}", mod_name, SOURCE_EXTENSION));
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let nested = base_dir
+        .join(mod_name)
+        .join(format!("mod.{}", SOURCE_EXTENSION));
+    if nested.is_file() {
+        return Ok(nested);
+    }
+    Err(Diagnostic::error(
+        "E0121",
+        format!(
+            "module `{}` not found (looked for `{}` and `{}`)",
+            mod_name,
+            direct.display(),
+            nested.display()
+        ),
+        span,
+    )
+    .with_file(current_file.display().to_string()))
+}
+
+fn resolve_import_path_flexible(
+    current_file: &Path,
+    path: &[String],
+    span: Span,
+    graph: Option<&PackageGraph>,
+) -> Result<PathBuf, Diagnostic> {
+    if let Ok(p) = resolve_import_path(current_file, path, span, graph) {
+        return Ok(p);
+    }
+    if path.len() >= 2 {
+        if let Ok(p) = resolve_import_path(current_file, &path[..path.len() - 1], span, graph) {
+            return Ok(p);
+        }
+    }
+    resolve_import_path(current_file, path, span, graph)
+}
+
+/// Enforces `pub` visibility for items defined in `mod`-loaded submodules (`E0265`).
+fn check_module_visibility(
+    ast: &Program,
+    origins: &[ItemOrigin],
+) -> Result<(), Vec<Diagnostic>> {
+    let mut private_items: HashMap<String, (String, String)> = HashMap::new();
+    for (item, origin) in ast.items.iter().zip(origins.iter()) {
+        if !origin.loaded_via_mod {
+            continue;
+        }
+        let mod_name = origin
+            .mod_name
+            .clone()
+            .unwrap_or_else(|| origin.file_path.clone());
+        match item {
+            Item::Function(f) if f.visibility == ichor_ast::Visibility::Private => {
+                private_items.insert(f.name.clone(), (origin.file_path.clone(), mod_name));
+            }
+            Item::Struct(s) if s.visibility == ichor_ast::Visibility::Private => {
+                private_items.insert(s.name.clone(), (origin.file_path.clone(), mod_name));
+            }
+            Item::Enum(e) if e.visibility == ichor_ast::Visibility::Private => {
+                private_items.insert(e.name.clone(), (origin.file_path.clone(), mod_name));
+            }
+            Item::Static(st) if st.visibility == ichor_ast::Visibility::Private => {
+                private_items.insert(st.name.clone(), (origin.file_path.clone(), mod_name));
+            }
+            _ => {}
+        }
+    }
+    if private_items.is_empty() {
+        return Ok(());
+    }
+
+    let mut errors = Vec::new();
+    fn check_ref(
+        name: &str,
+        span: Span,
+        caller_file: &str,
+        private_items: &HashMap<String, (String, String)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        if let Some((def_file, mod_name)) = private_items.get(name) {
+            if def_file != caller_file {
+                errors.push(
+                    Diagnostic::error(
+                        "E0265",
+                        format!("item `{}` is private in module `{}`", name, mod_name),
+                        span,
+                    )
+                    .with_file(caller_file.to_string())
+                    .with_note("mark it `pub` to access it from outside its defining module", None),
+                );
+            }
+        }
+    }
+
+    fn visit_type_vis(
+        ty: &ichor_ast::TypeExpr,
+        caller_file: &str,
+        private_items: &HashMap<String, (String, String)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        match &ty.kind {
+            ichor_ast::TypeExprKind::Named(n) => check_ref(n, ty.span, caller_file, private_items, errors),
+            ichor_ast::TypeExprKind::Generic { name, args } => {
+                check_ref(name, ty.span, caller_file, private_items, errors);
+                for a in args {
+                    if let ichor_ast::TypeArg::Type(t) = a {
+                        visit_type_vis(t, caller_file, private_items, errors);
+                    }
+                }
+            }
+            ichor_ast::TypeExprKind::Ref { inner, .. }
+            | ichor_ast::TypeExprKind::RawPtr { inner, .. }
+            | ichor_ast::TypeExprKind::Box(inner)
+            | ichor_ast::TypeExprKind::Slice(inner)
+            | ichor_ast::TypeExprKind::Array { elem: inner, .. }
+            | ichor_ast::TypeExprKind::Simd { elem: inner, .. } => {
+                visit_type_vis(inner, caller_file, private_items, errors);
+            }
+            ichor_ast::TypeExprKind::Tuple(elems) => {
+                for e in elems {
+                    visit_type_vis(e, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::TypeExprKind::FnPtr { params, ret } => {
+                for p in params {
+                    visit_type_vis(p, caller_file, private_items, errors);
+                }
+                if let Some(ret) = ret {
+                    visit_type_vis(ret, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::TypeExprKind::Path(_)
+            | ichor_ast::TypeExprKind::Unit
+            | ichor_ast::TypeExprKind::Error => {}
+        }
+    }
+
+    fn visit_block_vis(
+        block: &ichor_ast::Block,
+        caller_file: &str,
+        private_items: &HashMap<String, (String, String)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                ichor_ast::StmtKind::Let { ty, init, .. } => {
+                    if let Some(t) = ty {
+                        visit_type_vis(t, caller_file, private_items, errors);
+                    }
+                    visit_expr_vis(init, caller_file, private_items, errors);
+                }
+                ichor_ast::StmtKind::Assign { target, value } => {
+                    visit_expr_vis(target, caller_file, private_items, errors);
+                    visit_expr_vis(value, caller_file, private_items, errors);
+                }
+                ichor_ast::StmtKind::Return(Some(e)) | ichor_ast::StmtKind::Expr(e) => {
+                    visit_expr_vis(e, caller_file, private_items, errors);
+                }
+                ichor_ast::StmtKind::If {
+                    cond,
+                    then_block,
+                    else_block,
+                } => {
+                    visit_expr_vis(cond, caller_file, private_items, errors);
+                    visit_block_vis(then_block, caller_file, private_items, errors);
+                    if let Some(eb) = else_block {
+                        visit_block_vis(eb, caller_file, private_items, errors);
+                    }
+                }
+                ichor_ast::StmtKind::While { cond, body } => {
+                    visit_expr_vis(cond, caller_file, private_items, errors);
+                    visit_block_vis(body, caller_file, private_items, errors);
+                }
+                ichor_ast::StmtKind::Scope { body } => {
+                    visit_block_vis(body, caller_file, private_items, errors);
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = &block.tail_expr {
+            visit_expr_vis(tail, caller_file, private_items, errors);
+        }
+    }
+
+    fn visit_expr_vis(
+        expr: &ichor_ast::Expr,
+        caller_file: &str,
+        private_items: &HashMap<String, (String, String)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        match &expr.kind {
+            ichor_ast::ExprKind::Call { callee, args, .. } => {
+                check_ref(callee, expr.span, caller_file, private_items, errors);
+                for a in args {
+                    visit_expr_vis(a, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::StructLit { name, fields, .. } => {
+                check_ref(name, expr.span, caller_file, private_items, errors);
+                for (_, v) in fields {
+                    visit_expr_vis(v, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::EnumVariant {
+                enum_name: Some(en),
+                fields,
+                ..
+            } => {
+                check_ref(en, expr.span, caller_file, private_items, errors);
+                match fields {
+                    ichor_ast::EnumVariantInit::Unit => {}
+                    ichor_ast::EnumVariantInit::Tuple(es) => {
+                        for e in es {
+                            visit_expr_vis(e, caller_file, private_items, errors);
+                        }
+                    }
+                    ichor_ast::EnumVariantInit::Struct(fs) => {
+                        for (_, e) in fs {
+                            visit_expr_vis(e, caller_file, private_items, errors);
+                        }
+                    }
+                }
+            }
+            ichor_ast::ExprKind::Binary { lhs, rhs, .. } => {
+                visit_expr_vis(lhs, caller_file, private_items, errors);
+                visit_expr_vis(rhs, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::Unary { expr: inner, .. }
+            | ichor_ast::ExprKind::Borrow { expr: inner, .. }
+            | ichor_ast::ExprKind::Deref(inner)
+            | ichor_ast::ExprKind::TryOp(inner)
+            | ichor_ast::ExprKind::Await(inner)
+            | ichor_ast::ExprKind::Cast { expr: inner, .. } => {
+                visit_expr_vis(inner, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::MethodCall { receiver, args, .. } => {
+                visit_expr_vis(receiver, caller_file, private_items, errors);
+                for a in args {
+                    visit_expr_vis(a, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::CallExpr { callee, args } => {
+                visit_expr_vis(callee, caller_file, private_items, errors);
+                for a in args {
+                    visit_expr_vis(a, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::Match { scrutinee, arms } => {
+                visit_expr_vis(scrutinee, caller_file, private_items, errors);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr_vis(g, caller_file, private_items, errors);
+                    }
+                    visit_expr_vis(&arm.body, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                visit_expr_vis(cond, caller_file, private_items, errors);
+                visit_block_vis(then_block, caller_file, private_items, errors);
+                if let Some(eb) = else_branch {
+                    visit_expr_vis(eb, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::BlockExpr(b) | ichor_ast::ExprKind::UnsafeBlock(b) => {
+                visit_block_vis(b, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::Closure { body, .. } => {
+                visit_expr_vis(body, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::FieldAccess { base, .. } => {
+                visit_expr_vis(base, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::ArrayLit(es) => {
+                for e in es {
+                    visit_expr_vis(e, caller_file, private_items, errors);
+                }
+            }
+            ichor_ast::ExprKind::ArrayRepeat { value, .. } => {
+                visit_expr_vis(value, caller_file, private_items, errors);
+            }
+            ichor_ast::ExprKind::Index { base, index } => {
+                visit_expr_vis(base, caller_file, private_items, errors);
+                visit_expr_vis(index, caller_file, private_items, errors);
+            }
+            _ => {}
+        }
+    }
+
+    for (item, origin) in ast.items.iter().zip(origins.iter()) {
+        if origin.is_std {
+            continue;
+        }
+        match item {
+            Item::Function(f) => {
+                for p in &f.params {
+                    visit_type_vis(&p.ty, &origin.file_path, &private_items, &mut errors);
+                }
+                if let Some(rt) = &f.return_type {
+                    visit_type_vis(rt, &origin.file_path, &private_items, &mut errors);
+                }
+                visit_block_vis(&f.body, &origin.file_path, &private_items, &mut errors);
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    visit_block_vis(&m.body, &origin.file_path, &private_items, &mut errors);
+                }
+            }
+            Item::Static(st) => {
+                visit_expr_vis(&st.init, &origin.file_path, &private_items, &mut errors);
+            }
+            _ => {}
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 /// Returns `true` strictly when `file_path` canonicalizes inside `trusted_std_root`.
@@ -371,15 +770,66 @@ fn resolve_import_path(
         dir_opt = dir.parent();
     }
 
-    // 2. Check relative to current working directory
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join(&rel);
+    // 2. Check relative to ICHOR_STD_PATH if configured
+    if let Ok(std_root) = std::env::var("ICHOR_STD_PATH") {
+        let candidate = PathBuf::from(&std_root).join(&rel);
         if candidate.is_file() {
             return Ok(candidate);
         }
-        let candidate_mod = cwd.join(&rel_mod);
+        let candidate_mod = PathBuf::from(&std_root).join(&rel_mod);
         if candidate_mod.is_file() {
             return Ok(candidate_mod);
+        }
+        // Also allow ICHOR_STD_PATH to point directly at the `std` directory
+        if module_path.first().map(|s| s.as_str()) == Some("std") {
+            let mut stripped = PathBuf::new();
+            for seg in &module_path[1..] {
+                stripped.push(seg);
+            }
+            let mut stripped_mod = stripped.clone();
+            stripped_mod.push("mod");
+            stripped_mod.set_extension(SOURCE_EXTENSION);
+            stripped.set_extension(SOURCE_EXTENSION);
+            let candidate2 = PathBuf::from(&std_root).join(&stripped);
+            if candidate2.is_file() {
+                return Ok(candidate2);
+            }
+            let candidate2_mod = PathBuf::from(&std_root).join(&stripped_mod);
+            if candidate2_mod.is_file() {
+                return Ok(candidate2_mod);
+            }
+        }
+    }
+
+    // 3. Check relative to current working directory and its ancestors (for `std::*` etc.)
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut dir_opt: Option<&Path> = Some(&cwd);
+        while let Some(dir) = dir_opt {
+            let candidate = dir.join(&rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            let candidate_mod = dir.join(&rel_mod);
+            if candidate_mod.is_file() {
+                return Ok(candidate_mod);
+            }
+            dir_opt = dir.parent();
+        }
+    }
+
+    // 4. Check relative to the compiler executable's ancestors (so `ichor` works from `/tmp` etc.)
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir_opt = exe.parent();
+        while let Some(dir) = dir_opt {
+            let candidate = dir.join(&rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            let candidate_mod = dir.join(&rel_mod);
+            if candidate_mod.is_file() {
+                return Ok(candidate_mod);
+            }
+            dir_opt = dir.parent();
         }
     }
 
@@ -418,6 +868,8 @@ pub(crate) fn load_program_with_imports(
     fn visit(
         file_path: &Path,
         trusted_std_root: Option<&Path>,
+        loaded_via_mod: bool,
+        mod_name: Option<String>,
         include_tests: bool,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
@@ -470,7 +922,7 @@ pub(crate) fn load_program_with_imports(
         *next_expr_id = updated_id;
         timings.parse_us += t.elapsed().as_micros();
 
-        // First recursively load all imported modules (dependencies before dependents)
+        // First recursively load all imported modules and `mod` declarations
         let mut own_items = Vec::new();
         for item in prog.items {
             match item {
@@ -478,11 +930,14 @@ pub(crate) fn load_program_with_imports(
                     if !include_tests && imp.is_test_only() {
                         continue;
                     }
-                    let target = resolve_import_path(file_path, &imp.path, imp.span, graph)
-                        .map_err(|d| vec![d])?;
+                    let target =
+                        resolve_import_path_flexible(file_path, &imp.path, imp.span, graph)
+                            .map_err(|d| vec![d])?;
                     visit(
                         &target,
                         trusted_std_root,
+                        false,
+                        None,
                         include_tests,
                         graph,
                         visited,
@@ -493,6 +948,29 @@ pub(crate) fn load_program_with_imports(
                         combined_source,
                         timings,
                     )?;
+                }
+                Item::Mod(m) => {
+                    if let Some(inline_items) = m.items {
+                        own_items.extend(inline_items);
+                    } else {
+                        let target =
+                            resolve_mod_path(file_path, &m.name, m.span).map_err(|d| vec![d])?;
+                        visit(
+                            &target,
+                            trusted_std_root,
+                            true,
+                            Some(m.name.clone()),
+                            include_tests,
+                            graph,
+                            visited,
+                            active_stack,
+                            merged_items,
+                            merged_origins,
+                            next_expr_id,
+                            combined_source,
+                            timings,
+                        )?;
+                    }
                 }
                 Item::Function(f) => {
                     if !include_tests && f.is_test_only() {
@@ -509,6 +987,8 @@ pub(crate) fn load_program_with_imports(
             merged_origins.push(ItemOrigin {
                 file_path: file_str.clone(),
                 is_std,
+                loaded_via_mod,
+                mod_name: mod_name.clone(),
             });
         }
         active_stack.remove(&canonical);
@@ -519,6 +999,8 @@ pub(crate) fn load_program_with_imports(
     visit(
         entry_path,
         trusted_std_root.as_deref(),
+        false,
+        None,
         include_tests,
         graph,
         &mut visited,
@@ -530,7 +1012,11 @@ pub(crate) fn load_program_with_imports(
         timings,
     )?;
 
-    Ok((Program { items: merged_items }, merged_origins, combined_source))
+    let mut program = Program { items: merged_items };
+    inject_builtin_prelude(&mut program, Some(&mut merged_origins));
+    check_module_visibility(&program, &merged_origins)?;
+
+    Ok((program, merged_origins, combined_source))
 }
 
 /// Verifies manifest-level and AST-level capabilities for all loaded items against the
@@ -611,6 +1097,8 @@ fn load_program_with_imports_lossy(
     fn visit(
         file_path: &Path,
         trusted_std_root: Option<&Path>,
+        loaded_via_mod: bool,
+        mod_name: Option<String>,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
@@ -674,10 +1162,12 @@ fn load_program_with_imports_lossy(
         for item in prog.items {
             match item {
                 Item::Import(imp) => {
-                    match resolve_import_path(file_path, &imp.path, imp.span, graph) {
+                    match resolve_import_path_flexible(file_path, &imp.path, imp.span, graph) {
                         Ok(target) => visit(
                             &target,
                             trusted_std_root,
+                            false,
+                            None,
                             graph,
                             visited,
                             active_stack,
@@ -691,6 +1181,30 @@ fn load_program_with_imports_lossy(
                         Err(d) => diagnostics.push(d.with_file(file_str.clone())),
                     }
                 }
+                Item::Mod(m) => {
+                    if let Some(inline_items) = m.items {
+                        own_items.extend(inline_items);
+                    } else {
+                        match resolve_mod_path(file_path, &m.name, m.span) {
+                            Ok(target) => visit(
+                                &target,
+                                trusted_std_root,
+                                true,
+                                Some(m.name.clone()),
+                                graph,
+                                visited,
+                                active_stack,
+                                merged_items,
+                                merged_origins,
+                                next_expr_id,
+                                combined_source,
+                                diagnostics,
+                                timings,
+                            ),
+                            Err(d) => diagnostics.push(d.with_file(file_str.clone())),
+                        }
+                    }
+                }
                 other => own_items.push(other),
             }
         }
@@ -700,6 +1214,8 @@ fn load_program_with_imports_lossy(
             merged_origins.push(ItemOrigin {
                 file_path: file_str.clone(),
                 is_std,
+                loaded_via_mod,
+                mod_name: mod_name.clone(),
             });
         }
         active_stack.remove(&canonical);
@@ -709,6 +1225,8 @@ fn load_program_with_imports_lossy(
     visit(
         entry_path,
         trusted_std_root.as_deref(),
+        false,
+        None,
         graph,
         &mut visited,
         &mut active_stack,
@@ -720,12 +1238,13 @@ fn load_program_with_imports_lossy(
         timings,
     );
 
-    (
-        Program { items: merged_items },
-        merged_origins,
-        combined_source,
-        diagnostics,
-    )
+    let mut program = Program { items: merged_items };
+    inject_builtin_prelude(&mut program, Some(&mut merged_origins));
+    if let Err(vis_errs) = check_module_visibility(&program, &merged_origins) {
+        diagnostics.extend(vis_errs);
+    }
+
+    (program, merged_origins, combined_source, diagnostics)
 }
 
 /// Runs static checking on a package or workspace rooted at `manifest_path` (`ichor.toml`).
@@ -893,8 +1412,205 @@ pub fn build_workspace(
     })
 }
 
-/// Tests a single package or all members of a workspace (running any `tests/*.ichor`
-/// files and checking/executing member packages under one shared `ichor.lock`).
+/// Compiles a pre-loaded AST program (with optional test harness) into an executable binary.
+fn compile_ast_to_binary(
+    ast: &Program,
+    origins: &[ItemOrigin],
+    options: &CompileOptions,
+    graph: Option<&PackageGraph>,
+) -> Result<CompileResult, Vec<Diagnostic>> {
+    let total_start = Instant::now();
+    let mut timings = PhaseTimings::default();
+
+    if let Some(g) = graph {
+        check_program_capabilities(ast, origins, g)?;
+    }
+    let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
+
+    let t = Instant::now();
+    let typed = ichor_typeck::check_program(ast)?;
+    timings.typeck_us = t.elapsed().as_micros();
+
+    let t = Instant::now();
+    ichor_borrowck::check_borrows(ast, &typed)?;
+    timings.borrowck_us = t.elapsed().as_micros();
+
+    let t = Instant::now();
+    let mut mir = ichor_mir::lower_program(ast, &typed);
+    if options.opt_level > 0 {
+        ichor_mir::optimize_mir(&mut mir);
+    }
+    timings.mir_us = t.elapsed().as_micros();
+
+    let out_path = options
+        .output_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("a.out"));
+
+    let t = Instant::now();
+    let codegen_res = ichor_codegen::compile_to_executable(
+        &mir,
+        &out_path,
+        CodegenOptions {
+            backend: options.backend,
+            opt_level: options.opt_level,
+            lto: options.lto,
+            pgo: options.pgo.clone(),
+            target: options.target.clone(),
+            linker: effective_linker,
+            sanitizer: options.sanitizer,
+            overflow_checks: options.overflow_checks,
+        },
+    )
+    .map_err(|d| vec![d])?;
+    timings.codegen_us = t.elapsed().as_micros();
+    timings.total_us = total_start.elapsed().as_micros();
+
+    Ok(CompileResult {
+        emitted_text: None,
+        output_binary: Some(out_path),
+        backend_used: Some(codegen_res.backend),
+        timings,
+    })
+}
+
+/// Discovers `@test` / `#[test]` functions in `file_path` (or falls back to `fn main` if none
+/// exist), synthesizes a test runner `main`, compiles, and executes it.
+fn run_test_file_with_discovery(
+    file_path: &Path,
+    out_bin: &Path,
+    label: &str,
+    options: &CompileOptions,
+    graph: Option<&PackageGraph>,
+    only_if_annotated: bool,
+) -> Result<Option<Vec<String>>, Vec<Diagnostic>> {
+    let mut timings = PhaseTimings::default();
+    let (mut ast, mut origins, _) =
+        load_program_with_imports(file_path, graph, true, &mut timings)?;
+
+    let test_fns: Vec<String> = ast
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Function(f) if f.attrs.iter().any(|a| a.name == "test") => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+
+    if test_fns.is_empty() {
+        if only_if_annotated {
+            return Ok(None);
+        }
+        // Legacy test file with explicit `fn main()`
+        let mut test_opts = options.clone();
+        test_opts.output_path = Some(out_bin.to_path_buf());
+        compile_file_with_graph(file_path, &test_opts, graph)?;
+        let status = std::process::Command::new(out_bin).status();
+        match status {
+            Ok(st) if st.success() => return Ok(Some(vec![label.to_string()])),
+            Ok(st) => {
+                return Err(vec![Diagnostic::error(
+                    "E0505",
+                    format!(
+                        "test `{}` exited with non-zero status {:?}",
+                        label,
+                        st.code()
+                    ),
+                    Span::dummy(),
+                )
+                .with_file(file_path.display().to_string())]);
+            }
+            Err(e) => {
+                return Err(vec![Diagnostic::error(
+                    "E0505",
+                    format!("failed to execute test `{}`: {}", label, e),
+                    Span::dummy(),
+                )
+                .with_file(file_path.display().to_string())]);
+            }
+        }
+    }
+
+    // Strip any existing `fn main` so our synthesized test runner `main` takes over cleanly.
+    let mut kept_items = Vec::with_capacity(ast.items.len() + 1);
+    let mut kept_origins = Vec::with_capacity(origins.len() + 1);
+    for (it, orig) in ast.items.into_iter().zip(origins.into_iter()) {
+        if matches!(&it, Item::Function(f) if f.name == "main") {
+            continue;
+        }
+        kept_items.push(it);
+        kept_origins.push(orig);
+    }
+
+    // Synthesize `fn main() -> i64` that invokes every `@test` function and prints results.
+    let mut harness_src = String::from("fn main() -> i64 {\n");
+    for tf in &test_fns {
+        harness_src.push_str(&format!("    {}();\n", tf));
+        harness_src.push_str(&format!("    println_str(\"test {} ... ok\");\n", tf));
+    }
+    harness_src.push_str("    0\n}\n");
+
+    let tokens = ichor_lexer::lex(&harness_src)?;
+    let (harness_prog, _) = ichor_parser::parse_with_id_offset(&tokens, 2_000_000)?;
+    for it in harness_prog.items {
+        kept_items.push(it);
+        kept_origins.push(ItemOrigin {
+            file_path: file_path.display().to_string(),
+            is_std: false,
+            loaded_via_mod: false,
+            mod_name: None,
+        });
+    }
+    ast.items = kept_items;
+    origins = kept_origins;
+
+    let mut test_opts = options.clone();
+    test_opts.output_path = Some(out_bin.to_path_buf());
+    compile_ast_to_binary(&ast, &origins, &test_opts, graph)?;
+
+    let status = std::process::Command::new(out_bin).status();
+    match status {
+        Ok(st) if st.success() => Ok(Some(test_fns)),
+        Ok(st) => Err(vec![Diagnostic::error(
+            "E0505",
+            format!(
+                "test `{}` failed with exit status {:?}",
+                label,
+                st.code()
+            ),
+            Span::dummy(),
+        )
+        .with_file(file_path.display().to_string())]),
+        Err(e) => Err(vec![Diagnostic::error(
+            "E0505",
+            format!("failed to execute test `{}`: {}", label, e),
+            Span::dummy(),
+        )
+        .with_file(file_path.display().to_string())]),
+    }
+}
+
+/// Discovers and runs `@test` / `#[test]` functions (or `fn main`) in a single `.ichor` file.
+pub fn test_single_file(
+    file_path: &Path,
+    options: &CompileOptions,
+) -> Result<Vec<String>, Vec<Diagnostic>> {
+    validate_source_path(file_path).map_err(|e| {
+        vec![Diagnostic::error("E0123", e, Span::dummy()).with_file(file_path.display().to_string())]
+    })?;
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("test");
+    let out_bin = std::env::temp_dir().join(format!("ichor_test_{}_{}", stem, std::process::id()));
+    let label = file_path.display().to_string();
+    let res = run_test_file_with_discovery(file_path, &out_bin, &label, options, None, false);
+    let _ = std::fs::remove_file(&out_bin);
+    res.map(|opt| opt.unwrap_or_default())
+}
+
+/// Tests a single package or all members of a workspace (running `@test`/`#[test]` functions
+/// in `src/` and `tests/`, as well as standalone `tests/*.ichor` test binaries).
 pub fn test_workspace(
     manifest_path: &Path,
     options: &CompileOptions,
@@ -943,7 +1659,7 @@ pub fn test_workspace(
         let Some(pkg) = graph.packages.get(name) else {
             continue;
         };
-        // 1. Check member's main/lib entry
+        // 1. Check member's main/lib entry and run any inline `@test` / `#[test]` functions
         if pkg.entry_file.is_file() {
             if let Err(d) = check_file_with_graph_and_options(
                 &pkg.entry_file,
@@ -952,6 +1668,21 @@ pub fn test_workspace(
             ) {
                 all_diags.extend(d);
                 continue;
+            }
+            let out_bin = test_bin_dir.join(format!("{}_unit", pkg.name));
+            match run_test_file_with_discovery(
+                &pkg.entry_file,
+                &out_bin,
+                &format!("{}::unit", pkg.name),
+                options,
+                Some(&graph),
+                true,
+            ) {
+                Ok(Some(_)) => {
+                    outputs.push((format!("{}::unit", pkg.name), Some(out_bin)));
+                }
+                Ok(None) => {}
+                Err(d) => all_diags.extend(d),
             }
         }
         // 2. Discover and execute any `tests/*.ichor` test files in this member
@@ -964,45 +1695,19 @@ pub fn test_workspace(
                         .and_then(|s| s.to_str())
                         .unwrap_or("test");
                     let out_bin = test_bin_dir.join(format!("{}_{}", pkg.name, stem));
-                    let mut test_opts = options.clone();
-                    test_opts.output_path = Some(out_bin.clone());
-                    match compile_file_with_graph(&tf, &test_opts, Some(&graph)) {
-                        Ok(_) => {
-                            let status = std::process::Command::new(&out_bin).status();
-                            match status {
-                                Ok(st) if st.success() => {
-                                    outputs.push((format!("{}::{}", pkg.name, stem), Some(out_bin)));
-                                }
-                                Ok(st) => {
-                                    all_diags.push(
-                                        Diagnostic::error(
-                                            "E0505",
-                                            format!(
-                                                "test `{}::{}` exited with non-zero status {:?}",
-                                                pkg.name,
-                                                stem,
-                                                st.code()
-                                            ),
-                                            Span::dummy(),
-                                        )
-                                        .with_file(tf.display().to_string()),
-                                    );
-                                }
-                                Err(e) => {
-                                    all_diags.push(
-                                        Diagnostic::error(
-                                            "E0505",
-                                            format!(
-                                                "failed to execute test `{}::{}`: {}",
-                                                pkg.name, stem, e
-                                            ),
-                                            Span::dummy(),
-                                        )
-                                        .with_file(tf.display().to_string()),
-                                    );
-                                }
-                            }
+                    let label = format!("{}::{}", pkg.name, stem);
+                    match run_test_file_with_discovery(
+                        &tf,
+                        &out_bin,
+                        &label,
+                        options,
+                        Some(&graph),
+                        false,
+                    ) {
+                        Ok(Some(_)) => {
+                            outputs.push((label, Some(out_bin)));
                         }
+                        Ok(None) => {}
                         Err(d) => all_diags.extend(d),
                     }
                 }
@@ -1180,7 +1885,25 @@ pub fn check_file_with_cache(
         Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
         None => None,
     };
-    if graph.is_some() {
+    let has_external_mod_file = std::fs::read_to_string(path)
+        .map(|s| {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            s.lines().any(|l| {
+                let t = l.trim();
+                let rest = t
+                    .strip_prefix("pub mod ")
+                    .or_else(|| t.strip_prefix("mod "));
+                if let Some(r) = rest {
+                    if let Some(mod_name) = r.strip_suffix(';').map(|n| n.trim()) {
+                        return parent.join(format!("{}.ichor", mod_name)).is_file()
+                            || parent.join(mod_name).join("mod.ichor").is_file();
+                    }
+                }
+                false
+            })
+        })
+        .unwrap_or(false);
+    if graph.is_some() || has_external_mod_file {
         let timings = check_file_with_graph_and_options(path, graph.as_ref(), options)?;
         return Ok((timings, QueryStats::default()));
     }
@@ -1707,10 +2430,13 @@ fn compile_single_module_object(
     let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
     let mod_typed = ichor_typeck::TypedProgram {
         structs: typed_skeleton.structs.clone(),
+        enums: typed_skeleton.enums.clone(),
         functions: typed_skeleton.functions.clone(),
         statics: typed_skeleton.statics.clone(),
         trait_impls: typed_skeleton.trait_impls.clone(),
         expr_types,
+        method_resolutions: typed_skeleton.method_resolutions.clone(),
+        lowered_program: None,
     };
 
     let t_mir = Instant::now();
@@ -2083,11 +2809,12 @@ fn check_source_impl(
     }
 
     let t = Instant::now();
-    let (ast, parse_errs) = ichor_parser::parse_lossy(&tokens);
+    let (mut ast, parse_errs) = ichor_parser::parse_lossy(&tokens);
     timings.parse_us = t.elapsed().as_micros();
     for d in parse_errs {
         collector.push(tag(d));
     }
+    inject_builtin_prelude(&mut ast, None);
 
     let t = Instant::now();
     let (typed, type_errs) = ichor_typeck::check_program_lossy(&ast);
@@ -2181,6 +2908,7 @@ pub fn compile_source(
             timings,
         });
     }
+    inject_builtin_prelude(&mut ast, None);
 
     let t = Instant::now();
     let typed = ichor_typeck::check_program(&ast)?;

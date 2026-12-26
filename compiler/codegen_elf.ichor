@@ -5,7 +5,7 @@
 import std::sys::ffi;
 import std::io::stdio;
 import std::fs::file;
-import std::process;
+import std::process::raw;
 import compiler::buf;
 import compiler::lexer;
 import compiler::ast;

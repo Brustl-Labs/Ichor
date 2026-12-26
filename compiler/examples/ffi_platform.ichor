@@ -6,8 +6,8 @@ import std::sys::ffi;
 import std::mem;
 import std::io::stdio;
 import std::fs::file;
-import std::env;
-import std::process;
+import std::env::raw;
+import std::process::raw;
 
 // SAFETY: Standard C library `labs(long)` matches `(i64) -> i64` on LP64 targets.
 extern "C" fn labs(x: i64) -> i64;

@@ -11,8 +11,8 @@
 import std::sys::ffi;
 import std::io::stdio;
 import std::fs::file;
-import std::env;
-import std::process;
+import std::env::raw;
+import std::process::raw;
 import compiler::buf;
 import compiler::ast;
 import compiler::loader;
