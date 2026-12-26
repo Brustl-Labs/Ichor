@@ -294,7 +294,9 @@ fn inject_builtin_prelude(program: &mut Program, origins: Option<&mut Vec<ItemOr
     let Ok(tokens) = ichor_lexer::lex(BUILTIN_PRELUDE_SRC) else {
         return;
     };
-    let Ok((prelude_prog, _)) = ichor_parser::parse_with_id_offset(&tokens, 1_000_000) else {
+    let Ok(prelude_prog) =
+        ichor_parser::parse_with_module_id(&tokens, ichor_ast::ModuleId::PRELUDE)
+    else {
         return;
     };
     let mut to_prepend = Vec::new();
@@ -862,7 +864,7 @@ pub(crate) fn load_program_with_imports(
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
     let mut merged_origins: Vec<ItemOrigin> = Vec::new();
-    let mut next_expr_id: usize = 0;
+    let mut next_module_id: u32 = 0;
     let mut combined_source = String::new();
 
     #[allow(clippy::too_many_arguments)]
@@ -877,7 +879,7 @@ pub(crate) fn load_program_with_imports(
         active_stack: &mut HashSet<PathBuf>,
         merged_items: &mut Vec<Item>,
         merged_origins: &mut Vec<ItemOrigin>,
-        next_expr_id: &mut usize,
+        next_module_id: &mut u32,
         combined_source: &mut String,
         timings: &mut PhaseTimings,
     ) -> Result<(), Vec<Diagnostic>> {
@@ -913,14 +915,14 @@ pub(crate) fn load_program_with_imports(
         timings.lex_us += t.elapsed().as_micros();
 
         let t = Instant::now();
-        let (prog, updated_id) =
-            ichor_parser::parse_with_id_offset(&tokens, *next_expr_id).map_err(|diags| {
-                diags
-                    .into_iter()
-                    .map(|d| d.with_file(&file_str))
-                    .collect::<Vec<_>>()
-            })?;
-        *next_expr_id = updated_id;
+        let mod_id = ichor_ast::ModuleId(*next_module_id);
+        *next_module_id = next_module_id.wrapping_add(1);
+        let prog = ichor_parser::parse_with_module_id(&tokens, mod_id).map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| d.with_file(&file_str))
+                .collect::<Vec<_>>()
+        })?;
         timings.parse_us += t.elapsed().as_micros();
 
         // First recursively load all imported modules and `mod` declarations
@@ -945,7 +947,7 @@ pub(crate) fn load_program_with_imports(
                         active_stack,
                         merged_items,
                         merged_origins,
-                        next_expr_id,
+                        next_module_id,
                         combined_source,
                         timings,
                     )?;
@@ -967,7 +969,7 @@ pub(crate) fn load_program_with_imports(
                             active_stack,
                             merged_items,
                             merged_origins,
-                            next_expr_id,
+                            next_module_id,
                             combined_source,
                             timings,
                         )?;
@@ -1008,7 +1010,7 @@ pub(crate) fn load_program_with_imports(
         &mut active_stack,
         &mut merged_items,
         &mut merged_origins,
-        &mut next_expr_id,
+        &mut next_module_id,
         &mut combined_source,
         timings,
     )?;
@@ -1090,7 +1092,7 @@ fn load_program_with_imports_lossy(
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
     let mut merged_origins: Vec<ItemOrigin> = Vec::new();
-    let mut next_expr_id: usize = 0;
+    let mut next_module_id: u32 = 0;
     let mut combined_source = String::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
 
@@ -1105,7 +1107,7 @@ fn load_program_with_imports_lossy(
         active_stack: &mut HashSet<PathBuf>,
         merged_items: &mut Vec<Item>,
         merged_origins: &mut Vec<ItemOrigin>,
-        next_expr_id: &mut usize,
+        next_module_id: &mut u32,
         combined_source: &mut String,
         diagnostics: &mut Vec<Diagnostic>,
         timings: &mut PhaseTimings,
@@ -1151,9 +1153,9 @@ fn load_program_with_imports_lossy(
         }
 
         let t = Instant::now();
-        let (prog, updated_id, parse_errs) =
-            ichor_parser::parse_lossy_with_id_offset(&tokens, *next_expr_id);
-        *next_expr_id = updated_id;
+        let mod_id = ichor_ast::ModuleId(*next_module_id);
+        *next_module_id = next_module_id.wrapping_add(1);
+        let (prog, parse_errs) = ichor_parser::parse_lossy_with_module_id(&tokens, mod_id);
         timings.parse_us += t.elapsed().as_micros();
         for d in parse_errs {
             diagnostics.push(d.with_file(file_str.clone()));
@@ -1174,7 +1176,7 @@ fn load_program_with_imports_lossy(
                             active_stack,
                             merged_items,
                             merged_origins,
-                            next_expr_id,
+                            next_module_id,
                             combined_source,
                             diagnostics,
                             timings,
@@ -1197,7 +1199,7 @@ fn load_program_with_imports_lossy(
                                 active_stack,
                                 merged_items,
                                 merged_origins,
-                                next_expr_id,
+                                next_module_id,
                                 combined_source,
                                 diagnostics,
                                 timings,
@@ -1233,7 +1235,7 @@ fn load_program_with_imports_lossy(
         &mut active_stack,
         &mut merged_items,
         &mut merged_origins,
-        &mut next_expr_id,
+        &mut next_module_id,
         &mut combined_source,
         &mut diagnostics,
         timings,
@@ -1560,7 +1562,8 @@ fn run_test_file_with_discovery(
     harness_src.push_str("    0\n}\n");
 
     let tokens = ichor_lexer::lex(&harness_src)?;
-    let (harness_prog, _) = ichor_parser::parse_with_id_offset(&tokens, 2_000_000)?;
+    let harness_prog =
+        ichor_parser::parse_with_module_id(&tokens, ichor_ast::ModuleId::TEST_HARNESS)?;
     for it in harness_prog.items {
         kept_items.push(it);
         kept_origins.push(ItemOrigin {
@@ -1894,29 +1897,7 @@ pub fn check_file_with_cache(
         Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
         None => None,
     };
-    let has_external_mod_file = std::fs::read_to_string(path)
-        .map(|s| {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            s.lines().any(|l| {
-                let t = l.trim();
-                let rest = t
-                    .strip_prefix("pub mod ")
-                    .or_else(|| t.strip_prefix("mod "));
-                if let Some(r) = rest {
-                    if let Some(mod_name) = r.strip_suffix(';').map(|n| n.trim()) {
-                        return parent.join(format!("{}.ichor", mod_name)).is_file()
-                            || parent.join(mod_name).join("mod.ichor").is_file();
-                    }
-                }
-                false
-            })
-        })
-        .unwrap_or(false);
-    if graph.is_some() || has_external_mod_file {
-        let timings = check_file_with_graph_and_options(path, graph.as_ref(), options)?;
-        return Ok((timings, QueryStats::default()));
-    }
-    let out = check_file_incremental(path, cache_dir, options);
+    let out = check_file_incremental_with_graph(path, cache_dir, graph.as_ref(), options);
     let timings = PhaseTimings {
         lex_us: out.timings.lex_us,
         parse_us: out.timings.parse_us,
@@ -1945,16 +1926,102 @@ pub fn check_file_incremental(
     cache_dir: Option<&Path>,
     options: &CheckOptions,
 ) -> FrontendCheckOutput {
+    check_file_incremental_with_graph(path, cache_dir, None, options)
+}
+
+/// Runs the query-based red-green parallel frontend with optional manifest `PackageGraph`
+/// resolution, enforcing manifest capabilities and external `mod` visibility over cached ASTs.
+pub(crate) fn check_file_incremental_with_graph(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    graph: Option<&PackageGraph>,
+    options: &CheckOptions,
+) -> FrontendCheckOutput {
     let query_opts = FrontendCheckOptions {
         cache_dir: cache_dir.map(|p| p.to_path_buf()),
         compiler_version: active_toolchain_version().to_string(),
         max_errors_per_file: options.max_errors_per_file,
         parallel: true,
     };
-    let resolver = |cur: &Path, mod_path: &[String], span: Span| {
-        resolve_import_path(cur, mod_path, span, None)
+    let frontend = match &query_opts.cache_dir {
+        Some(dir) => IncrementalFrontend::load_or_new(dir, &query_opts.compiler_version),
+        None => IncrementalFrontend::new(query_opts.compiler_version.clone()),
     };
-    check_project_incremental(path, &resolver, &query_opts)
+    let resolver = |cur: &Path, mod_path: &[String], span: Span| {
+        resolve_import_path_flexible(cur, mod_path, span, graph)
+    };
+    let mut out = frontend.check_project(path, &resolver, &query_opts);
+    frontend.ensure_mod_loaded_populated(&out.topo_order);
+
+    let need_caps = graph.is_some();
+    let need_vis = frontend.has_mod_loaded();
+    if need_caps || need_vis {
+        let trusted_std_root = locate_trusted_std_dir();
+        let mut merged_items: Vec<Item> = Vec::new();
+        let mut merged_origins: Vec<ItemOrigin> = Vec::new();
+        for &mid in &out.topo_order {
+            let Some(prog) = frontend.ensure_parsed_ast_for_codegen(mid) else {
+                continue;
+            };
+            let file_path = frontend.module_path_str(mid).unwrap_or_default();
+            let is_std = is_trusted_std_file(Path::new(&file_path), trusted_std_root.as_deref());
+            let mod_name = frontend.mod_loaded_name(mid);
+            let loaded_via_mod = mod_name.is_some();
+            for item in &prog.items {
+                match item {
+                    Item::Import(_) => {}
+                    Item::Mod(m) => {
+                        if let Some(inline_items) = &m.items {
+                            for inline in inline_items {
+                                merged_items.push(inline.clone());
+                                merged_origins.push(ItemOrigin {
+                                    file_path: file_path.clone(),
+                                    is_std,
+                                    loaded_via_mod,
+                                    mod_name: mod_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                    other => {
+                        merged_items.push(other.clone());
+                        merged_origins.push(ItemOrigin {
+                            file_path: file_path.clone(),
+                            is_std,
+                            loaded_via_mod,
+                            mod_name: mod_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        let ast = Program {
+            items: merged_items,
+        };
+        let mut extra_diags = Vec::new();
+        if let Some(g) = graph {
+            if let Err(cap_diags) = check_program_capabilities(&ast, &merged_origins, g) {
+                extra_diags.extend(cap_diags);
+            }
+        }
+        if need_vis {
+            if let Err(vis_diags) = check_module_visibility(&ast, &merged_origins) {
+                extra_diags.extend(vis_diags);
+            }
+        }
+        if !extra_diags.is_empty() {
+            let mut collector =
+                DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
+            collector.extend(out.diagnostics);
+            collector.extend(extra_diags);
+            out.diagnostics = collector.finalize();
+        }
+    }
+
+    if let Some(dir) = &query_opts.cache_dir {
+        let _ = frontend.save_to_dir(dir);
+    }
+    out
 }
 
 pub(crate) fn check_file_with_graph_and_options(

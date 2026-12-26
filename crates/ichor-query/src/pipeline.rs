@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -360,7 +361,8 @@ fn expr_uses_normative(expr: &Expr) -> bool {
 fn program_needs_whole_program_lowering(prog: &Program) -> bool {
     for item in &prog.items {
         match item {
-            Item::Mod(_) | Item::Trait(_) | Item::Impl(_) => return true,
+            Item::Mod(m) if m.items.is_some() => return true,
+            Item::Trait(_) | Item::Impl(_) => return true,
             Item::Struct(s) if !s.generics.is_empty() => return true,
             Item::Enum(e) if !e.generics.is_empty() => return true,
             Item::Function(f) => {
@@ -540,220 +542,6 @@ fn expr_needs_whole_program_lowering(expr: &Expr) -> bool {
         | ExprKind::Ident(_)
         | ExprKind::PathExpr(_)
         | ExprKind::Error => false,
-    }
-}
-
-/// Re-assigns globally unique sequential expression IDs across merged in-memory module ASTs
-/// so whole-program lowering/typechecking never needs to re-read or re-parse files from disk.
-fn offset_item_expr_ids(item: &mut Item, next_id: &mut usize) {
-    match item {
-        Item::Function(f) => offset_block_expr_ids(&mut f.body, next_id),
-        Item::Static(st) => offset_expr_ids(&mut st.init, next_id),
-        Item::Const(c) => offset_expr_ids(&mut c.init, next_id),
-        Item::Trait(t) => {
-            for m in &mut t.methods {
-                if let Some(b) = &mut m.default_body {
-                    offset_block_expr_ids(b, next_id);
-                }
-            }
-        }
-        Item::Impl(imp) => {
-            for c in &mut imp.consts {
-                offset_expr_ids(&mut c.init, next_id);
-            }
-            for m in &mut imp.methods {
-                offset_block_expr_ids(&mut m.body, next_id);
-            }
-        }
-        Item::Mod(m) => {
-            if let Some(sub) = &mut m.items {
-                for it in sub {
-                    offset_item_expr_ids(it, next_id);
-                }
-            }
-        }
-        Item::ExternFn(_)
-        | Item::Struct(_)
-        | Item::Enum(_)
-        | Item::TraitImpl(_)
-        | Item::Effect(_)
-        | Item::TypeAlias(_)
-        | Item::Import(_) => {}
-    }
-}
-
-fn offset_block_expr_ids(block: &mut Block, next_id: &mut usize) {
-    for stmt in &mut block.stmts {
-        offset_stmt_expr_ids(stmt, next_id);
-    }
-    if let Some(tail) = &mut block.tail_expr {
-        offset_expr_ids(tail, next_id);
-    }
-}
-
-fn offset_stmt_expr_ids(stmt: &mut Stmt, next_id: &mut usize) {
-    match &mut stmt.kind {
-        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
-            offset_expr_ids(init, next_id);
-        }
-        StmtKind::Assign { target, value } => {
-            offset_expr_ids(target, next_id);
-            offset_expr_ids(value, next_id);
-        }
-        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
-            offset_expr_ids(e, next_id);
-        }
-        StmtKind::If {
-            cond,
-            then_block,
-            else_block,
-        } => {
-            offset_expr_ids(cond, next_id);
-            offset_block_expr_ids(then_block, next_id);
-            if let Some(eb) = else_block {
-                offset_block_expr_ids(eb, next_id);
-            }
-        }
-        StmtKind::While { cond, body } => {
-            offset_expr_ids(cond, next_id);
-            offset_block_expr_ids(body, next_id);
-        }
-        StmtKind::For { iter, body, .. } => {
-            offset_expr_ids(iter, next_id);
-            offset_block_expr_ids(body, next_id);
-        }
-        StmtKind::Loop { body } | StmtKind::Scope { body } => {
-            offset_block_expr_ids(body, next_id);
-        }
-        StmtKind::Return(None)
-        | StmtKind::Break
-        | StmtKind::BreakVal(None)
-        | StmtKind::Continue
-        | StmtKind::Error => {}
-    }
-}
-
-fn offset_expr_ids(expr: &mut Expr, next_id: &mut usize) {
-    expr.id = *next_id;
-    *next_id += 1;
-    match &mut expr.kind {
-        ExprKind::StringInterp { exprs, .. }
-        | ExprKind::ArrayLit(exprs)
-        | ExprKind::Tuple(exprs) => {
-            for e in exprs {
-                offset_expr_ids(e, next_id);
-            }
-        }
-        ExprKind::Unary { expr: e, .. }
-        | ExprKind::Borrow { expr: e, .. }
-        | ExprKind::Move(e)
-        | ExprKind::MutArg(e)
-        | ExprKind::Deref(e)
-        | ExprKind::FieldAccess { base: e, .. }
-        | ExprKind::TupleIndex { base: e, .. }
-        | ExprKind::ArrayRepeat { value: e, .. }
-        | ExprKind::Cast { expr: e, .. }
-        | ExprKind::Closure { body: e, .. }
-        | ExprKind::TryOp(e)
-        | ExprKind::Await(e) => {
-            offset_expr_ids(e, next_id);
-        }
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Index {
-            base: lhs,
-            index: rhs,
-        }
-        | ExprKind::Range {
-            start: lhs,
-            end: rhs,
-            ..
-        } => {
-            offset_expr_ids(lhs, next_id);
-            offset_expr_ids(rhs, next_id);
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::PathCall { args, .. }
-        | ExprKind::SimdAssociatedCall { args, .. } => {
-            for a in args {
-                offset_expr_ids(a, next_id);
-            }
-        }
-        ExprKind::CallExpr { callee, args } => {
-            offset_expr_ids(callee, next_id);
-            for a in args {
-                offset_expr_ids(a, next_id);
-            }
-        }
-        ExprKind::MethodCall { receiver, args, .. } => {
-            offset_expr_ids(receiver, next_id);
-            for a in args {
-                offset_expr_ids(a, next_id);
-            }
-        }
-        ExprKind::StructLit { fields, .. } => {
-            for (_, e) in fields {
-                offset_expr_ids(e, next_id);
-            }
-        }
-        ExprKind::EnumVariant { fields, .. } => match fields {
-            EnumVariantInit::Unit => {}
-            EnumVariantInit::Tuple(es) => {
-                for e in es {
-                    offset_expr_ids(e, next_id);
-                }
-            }
-            EnumVariantInit::Struct(fs) => {
-                for (_, e) in fs {
-                    offset_expr_ids(e, next_id);
-                }
-            }
-        },
-        ExprKind::Match { scrutinee, arms } => {
-            offset_expr_ids(scrutinee, next_id);
-            for arm in arms {
-                if let Some(g) = &mut arm.guard {
-                    offset_expr_ids(g, next_id);
-                }
-                offset_expr_ids(&mut arm.body, next_id);
-            }
-        }
-        ExprKind::IfExpr {
-            cond,
-            then_block,
-            else_branch,
-        } => {
-            offset_expr_ids(cond, next_id);
-            offset_block_expr_ids(then_block, next_id);
-            if let Some(eb) = else_branch {
-                offset_expr_ids(eb, next_id);
-            }
-        }
-        ExprKind::LoopExpr(b) | ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
-            offset_block_expr_ids(b, next_id);
-        }
-        ExprKind::TryCatch {
-            try_block,
-            catch_block,
-            ..
-        } => {
-            offset_block_expr_ids(try_block, next_id);
-            offset_block_expr_ids(catch_block, next_id);
-        }
-        ExprKind::Provide { bindings, body } => {
-            for (_, e) in bindings {
-                offset_expr_ids(e, next_id);
-            }
-            offset_block_expr_ids(body, next_id);
-        }
-        ExprKind::IntLit(_)
-        | ExprKind::FloatLit(_)
-        | ExprKind::BoolLit(_)
-        | ExprKind::CharLit(_)
-        | ExprKind::StringLit(_)
-        | ExprKind::UnitLit
-        | ExprKind::Ident(_)
-        | ExprKind::PathExpr(_)
-        | ExprKind::Error => {}
     }
 }
 
@@ -988,7 +776,8 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
             mutable: st.mutable,
             ty: st.ty.clone(),
             init: Expr {
-                id: 0,
+                module_id: ModuleId::ROOT,
+                id: LocalExprId(0),
                 kind: ExprKind::UnitLit,
                 span: Span::dummy(),
             },
@@ -2106,24 +1895,200 @@ fn resolve_symbols_from_signatures(
     )
 }
 
+const MODULE_SHARDS: usize = 64;
+
+#[inline]
+fn hash_key<K: Hash>(key: &K) -> usize {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish() as usize
+}
+
+/// 64-way module-ID-sharded concurrent map eliminating coarse `RwLock` contention
+/// across parallel frontend phases.
+struct ShardedModuleMap<V> {
+    shards: [RwLock<HashMap<ModuleId, V>>; MODULE_SHARDS],
+}
+
+impl<V> ShardedModuleMap<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn from_map(map: HashMap<ModuleId, V>) -> Self {
+        let mut buckets: [HashMap<ModuleId, V>; MODULE_SHARDS] =
+            std::array::from_fn(|_| HashMap::new());
+        for (k, v) in map {
+            buckets[(k.0 as usize) & (MODULE_SHARDS - 1)].insert(k, v);
+        }
+        Self {
+            shards: buckets.map(RwLock::new),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, id: ModuleId) -> &RwLock<HashMap<ModuleId, V>> {
+        &self.shards[(id.0 as usize) & (MODULE_SHARDS - 1)]
+    }
+
+    fn insert(&self, id: ModuleId, val: V) {
+        self.shard(id).write().unwrap().insert(id, val);
+    }
+
+    fn contains_key(&self, id: ModuleId) -> bool {
+        self.shard(id).read().unwrap().contains_key(&id)
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            s.write().unwrap().clear();
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shards.iter().all(|s| s.read().unwrap().is_empty())
+    }
+
+    fn keys(&self) -> Vec<ModuleId> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.read().unwrap().keys().copied());
+        }
+        out
+    }
+
+    fn with_val<R>(&self, id: ModuleId, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let guard = self.shard(id).read().unwrap();
+        guard.get(&id).map(f)
+    }
+}
+
+impl<V: Clone> ShardedModuleMap<V> {
+    fn get_cloned(&self, id: ModuleId) -> Option<V> {
+        self.shard(id).read().unwrap().get(&id).cloned()
+    }
+
+    fn to_map(&self) -> HashMap<ModuleId, V> {
+        let mut out = HashMap::new();
+        for s in &self.shards {
+            let guard = s.read().unwrap();
+            out.extend(guard.iter().map(|(&k, v)| (k, v.clone())));
+        }
+        out
+    }
+}
+
+/// 64-way hash-sharded concurrent map for non-`ModuleId` keys (`String`, `(ModuleId, String)`).
+struct ShardedMap<K, V> {
+    shards: [RwLock<HashMap<K, V>>; MODULE_SHARDS],
+}
+
+impl<K: Eq + Hash, V> ShardedMap<K, V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn from_map(map: HashMap<K, V>) -> Self {
+        let mut buckets: [HashMap<K, V>; MODULE_SHARDS] =
+            std::array::from_fn(|_| HashMap::new());
+        for (k, v) in map {
+            let idx = hash_key(&k) & (MODULE_SHARDS - 1);
+            buckets[idx].insert(k, v);
+        }
+        Self {
+            shards: buckets.map(RwLock::new),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: &K) -> &RwLock<HashMap<K, V>> {
+        &self.shards[hash_key(key) & (MODULE_SHARDS - 1)]
+    }
+
+    fn insert(&self, key: K, val: V) {
+        self.shard(&key).write().unwrap().insert(key, val);
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            s.write().unwrap().clear();
+        }
+    }
+
+    fn with_val<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        let guard = self.shard(key).read().unwrap();
+        guard.get(key).map(f)
+    }
+}
+
+const BUILTIN_PRELUDE_SRC: &str = r#"
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+"#;
+
+fn inject_builtin_prelude_items(items: &mut Vec<Item>) {
+    let has_option = items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Option"));
+    let has_result = items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Result"));
+    if has_option && has_result {
+        return;
+    }
+    let Ok(tokens) = ichor_lexer::lex(BUILTIN_PRELUDE_SRC) else {
+        return;
+    };
+    let Ok(prelude_prog) = ichor_parser::parse_with_module_id(&tokens, ModuleId::PRELUDE) else {
+        return;
+    };
+    let mut to_prepend = Vec::new();
+    for item in prelude_prog.items {
+        if let Item::Enum(ref e) = item {
+            if (e.name == "Option" && has_option) || (e.name == "Result" && has_result) {
+                continue;
+            }
+        }
+        to_prepend.push(item);
+    }
+    if to_prepend.is_empty() {
+        return;
+    }
+    let old = std::mem::take(items);
+    *items = to_prepend;
+    items.extend(old);
+}
+
 /// Stateful incremental frontend session backed by the red-green `QueryRuntime`.
 ///
 /// Can be reused in-memory across revisions OR hydrated from / persisted to a local disk cache.
 pub struct IncrementalFrontend {
     runtime: QueryRuntime,
     compiler_version: String,
-    path_to_id: RwLock<HashMap<String, ModuleId>>,
-    id_to_path: RwLock<HashMap<ModuleId, String>>,
+    path_to_id: ShardedMap<String, ModuleId>,
+    id_to_path: ShardedModuleMap<String>,
     next_module_id: AtomicU64,
-    // Persistent across revisions / disk cache:
-    module_imports: RwLock<HashMap<ModuleId, Vec<ModuleId>>>,
-    module_signatures: RwLock<HashMap<ModuleId, CachedModuleSignature>>,
-    module_fn_names: RwLock<HashMap<ModuleId, Vec<String>>>,
-    module_has_statics: RwLock<HashMap<ModuleId, bool>>,
-    module_uses_normative: RwLock<HashMap<ModuleId, bool>>,
+    // Persistent across revisions / disk cache (64-way module-ID sharded):
+    module_imports: ShardedModuleMap<Vec<ModuleId>>,
+    module_signatures: ShardedModuleMap<CachedModuleSignature>,
+    module_fn_names: ShardedModuleMap<Vec<String>>,
+    module_has_statics: ShardedModuleMap<bool>,
+    module_uses_normative: ShardedModuleMap<bool>,
+    // External `mod name;` tracking (`target_mod_id -> mod_name`):
+    mod_loaded: ShardedModuleMap<String>,
     // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
-    parsed_asts: RwLock<HashMap<ModuleId, Arc<Program>>>,
-    fn_expr_types: RwLock<HashMap<(ModuleId, String), HashMap<usize, Type>>>,
+    parsed_asts: ShardedModuleMap<Arc<Program>>,
+    fn_expr_types: ShardedMap<(ModuleId, String), HashMap<(ModuleId, LocalExprId), Type>>,
     // In-memory source overlays (e.g., unsaved editor buffers in ichor-lsp) consulted before disk:
     source_overlays: RwLock<HashMap<String, String>>,
     ensure_parsed_ast_calls: AtomicU64,
@@ -2135,16 +2100,17 @@ impl IncrementalFrontend {
         Self {
             runtime: QueryRuntime::new(Revision(1)),
             compiler_version: compiler_version.into(),
-            path_to_id: RwLock::new(HashMap::new()),
-            id_to_path: RwLock::new(HashMap::new()),
+            path_to_id: ShardedMap::new(),
+            id_to_path: ShardedModuleMap::new(),
             next_module_id: AtomicU64::new(1),
-            module_imports: RwLock::new(HashMap::new()),
-            module_signatures: RwLock::new(HashMap::new()),
-            module_fn_names: RwLock::new(HashMap::new()),
-            module_has_statics: RwLock::new(HashMap::new()),
-            module_uses_normative: RwLock::new(HashMap::new()),
-            parsed_asts: RwLock::new(HashMap::new()),
-            fn_expr_types: RwLock::new(HashMap::new()),
+            module_imports: ShardedModuleMap::new(),
+            module_signatures: ShardedModuleMap::new(),
+            module_fn_names: ShardedModuleMap::new(),
+            module_has_statics: ShardedModuleMap::new(),
+            module_uses_normative: ShardedModuleMap::new(),
+            mod_loaded: ShardedModuleMap::new(),
+            parsed_asts: ShardedModuleMap::new(),
+            fn_expr_types: ShardedMap::new(),
             source_overlays: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
         }
@@ -2169,16 +2135,17 @@ impl IncrementalFrontend {
                 Self {
                     runtime: QueryRuntime::from_loaded_memos(next_rev, data.memos, true, false),
                     compiler_version: compiler_version.to_string(),
-                    path_to_id: RwLock::new(path_to_id),
-                    id_to_path: RwLock::new(id_to_path),
+                    path_to_id: ShardedMap::from_map(path_to_id),
+                    id_to_path: ShardedModuleMap::from_map(id_to_path),
                     next_module_id: AtomicU64::new(max_id + 1),
-                    module_imports: RwLock::new(data.module_imports),
-                    module_signatures: RwLock::new(data.module_signatures),
-                    module_fn_names: RwLock::new(data.module_fn_names),
-                    module_has_statics: RwLock::new(data.module_has_statics),
-                    module_uses_normative: RwLock::new(data.module_uses_normative),
-                    parsed_asts: RwLock::new(HashMap::new()),
-                    fn_expr_types: RwLock::new(HashMap::new()),
+                    module_imports: ShardedModuleMap::from_map(data.module_imports),
+                    module_signatures: ShardedModuleMap::from_map(data.module_signatures),
+                    module_fn_names: ShardedModuleMap::from_map(data.module_fn_names),
+                    module_has_statics: ShardedModuleMap::from_map(data.module_has_statics),
+                    module_uses_normative: ShardedModuleMap::from_map(data.module_uses_normative),
+                    mod_loaded: ShardedModuleMap::new(),
+                    parsed_asts: ShardedModuleMap::new(),
+                    fn_expr_types: ShardedMap::new(),
                     source_overlays: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
                 }
@@ -2243,23 +2210,17 @@ impl IncrementalFrontend {
         if !self.runtime.is_dirty() && cache_path.is_file() {
             return Ok(());
         }
-        let modules: Vec<(ModuleId, String)> = self
-            .id_to_path
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (*k, v.clone()))
-            .collect();
+        let modules: Vec<(ModuleId, String)> = self.id_to_path.to_map().into_iter().collect();
         let data = DiskCacheData {
             compiler_version: self.compiler_version.clone(),
             revision: self.runtime.current_revision(),
             modules,
             memos: self.runtime.snapshot_memos(),
-            module_imports: self.module_imports.read().unwrap().clone(),
-            module_signatures: self.module_signatures.read().unwrap().clone(),
-            module_fn_names: self.module_fn_names.read().unwrap().clone(),
-            module_has_statics: self.module_has_statics.read().unwrap().clone(),
-            module_uses_normative: self.module_uses_normative.read().unwrap().clone(),
+            module_imports: self.module_imports.to_map(),
+            module_signatures: self.module_signatures.to_map(),
+            module_fn_names: self.module_fn_names.to_map(),
+            module_has_statics: self.module_has_statics.to_map(),
+            module_uses_normative: self.module_uses_normative.to_map(),
         };
         save_disk_cache(&cache_path, &data)?;
         self.runtime.clear_dirty();
@@ -2269,8 +2230,8 @@ impl IncrementalFrontend {
     /// Advances the session to a new revision (for repeated in-memory incremental checks).
     pub fn next_revision(&self) {
         self.runtime.bump_revision();
-        self.parsed_asts.write().unwrap().clear();
-        self.fn_expr_types.write().unwrap().clear();
+        self.parsed_asts.clear();
+        self.fn_expr_types.clear();
         self.ensure_parsed_ast_calls.store(0, Ordering::Relaxed);
     }
 
@@ -2309,44 +2270,91 @@ impl IncrementalFrontend {
 
     /// Returns the canonical file path string for `mod_id`.
     pub fn module_path_str(&self, mod_id: ModuleId) -> Option<String> {
-        self.id_to_path.read().unwrap().get(&mod_id).cloned()
+        self.id_to_path.get_cloned(mod_id)
+    }
+
+    /// Returns the `mod` name if `mod_id` was loaded via an external `mod <name>;` declaration.
+    pub fn mod_loaded_name(&self, mod_id: ModuleId) -> Option<String> {
+        self.mod_loaded.get_cloned(mod_id)
+    }
+
+    /// Returns `true` if any module in this session was loaded via an external `mod <name>;` declaration.
+    pub fn has_mod_loaded(&self) -> bool {
+        !self.mod_loaded.is_empty()
+    }
+
+    /// Ensures `mod_loaded` is populated even on warm disk-cache runs where
+    /// `query_module_imports` hit green. Uses an in-memory source scan first so
+    /// projects without external `mod` declarations perform zero parses and zero disk I/O.
+    pub fn ensure_mod_loaded_populated(&self, topo_order: &[ModuleId]) {
+        if !self.mod_loaded.is_empty() || topo_order.len() <= 1 {
+            return;
+        }
+        for &mid in topo_order {
+            let cur_path = PathBuf::from(self.module_path(mid));
+            let Ok(src) = self.read_source(&cur_path) else {
+                continue;
+            };
+            if !src.contains("mod ") {
+                continue;
+            }
+            let Some(prog) = self.ensure_parsed_ast(mid, None, None) else {
+                continue;
+            };
+            let parent = cur_path.parent().unwrap_or_else(|| Path::new("."));
+            for item in &prog.items {
+                if let Item::Mod(m) = item {
+                    if m.items.is_none() {
+                        let direct = parent.join(format!("{}.ichor", m.name));
+                        let dir_mod = parent.join(&m.name).join("mod.ichor");
+                        let target = if direct.is_file() {
+                            Some(direct)
+                        } else if dir_mod.is_file() {
+                            Some(dir_mod)
+                        } else {
+                            None
+                        };
+                        if let Some(target) = target {
+                            let (_, canon) = canonical_path_str(&target);
+                            if let Some(target_id) = self.path_to_id.with_val(&canon, |id| *id) {
+                                self.mod_loaded.insert(target_id, m.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Returns the resolved direct imports of `mod_id`.
     pub fn module_imports_of(&self, mod_id: ModuleId) -> Vec<ModuleId> {
-        self.module_imports
-            .read()
-            .unwrap()
-            .get(&mod_id)
-            .cloned()
-            .unwrap_or_default()
+        self.module_imports.get_cloned(mod_id).unwrap_or_default()
     }
 
     /// Returns `mod_id` and all its transitive imports in deterministic post-order
     /// (dependencies before dependents, `mod_id` last), guarding against import cycles.
     pub fn transitive_imports_topo(&self, mod_id: ModuleId) -> Vec<ModuleId> {
-        let imports_map = self.module_imports.read().unwrap();
         let mut visited: HashSet<ModuleId> = HashSet::new();
         let mut order: Vec<ModuleId> = Vec::new();
 
         fn dfs(
             mid: ModuleId,
-            imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
+            imports_map: &ShardedModuleMap<Vec<ModuleId>>,
             visited: &mut HashSet<ModuleId>,
             order: &mut Vec<ModuleId>,
         ) {
             if !visited.insert(mid) {
                 return;
             }
-            if let Some(deps) = imports_map.get(&mid) {
-                for &dep in deps {
+            if let Some(deps) = imports_map.get_cloned(mid) {
+                for dep in deps {
                     dfs(dep, imports_map, visited, order);
                 }
             }
             order.push(mid);
         }
 
-        dfs(mod_id, &imports_map, &mut visited, &mut order);
+        dfs(mod_id, &self.module_imports, &mut visited, &mut order);
         order
     }
 
@@ -2357,24 +2365,39 @@ impl IncrementalFrontend {
 
     /// Returns the sorted list of `ModuleId`s whose ASTs were parsed during this session.
     pub fn parsed_module_ids(&self) -> Vec<ModuleId> {
-        let mut ids: Vec<ModuleId> = self.parsed_asts.read().unwrap().keys().copied().collect();
+        let mut ids = self.parsed_asts.keys();
         ids.sort();
         ids
     }
 
     /// Returns `true` if any module in `topo_order` uses normative language features.
     pub fn any_module_uses_normative(&self, topo_order: &[ModuleId]) -> bool {
-        let norm_map = self.module_uses_normative.read().unwrap();
         topo_order
             .iter()
-            .any(|mid| norm_map.get(mid).copied().unwrap_or(false))
+            .any(|&mid| self.module_uses_normative.get_cloned(mid).unwrap_or(false))
+    }
+
+    fn snapshot_paths_and_sigs(
+        &self,
+        topo_order: &[ModuleId],
+    ) -> (HashMap<ModuleId, String>, HashMap<ModuleId, CachedModuleSignature>) {
+        let mut paths = HashMap::with_capacity(topo_order.len());
+        let mut sigs = HashMap::with_capacity(topo_order.len());
+        for &mid in topo_order {
+            if let Some(p) = self.id_to_path.get_cloned(mid) {
+                paths.insert(mid, p);
+            }
+            if let Some(s) = self.module_signatures.get_cloned(mid) {
+                sigs.insert(mid, s);
+            }
+        }
+        (paths, sigs)
     }
 
     /// Reconstructs the resolved global `TypedProgram` symbol skeleton (structs, function
     /// signatures, statics, trait impls) from cached module signatures without re-parsing files.
     pub fn build_resolved_symbols(&self, topo_order: &[ModuleId]) -> TypedProgram {
-        let paths = self.id_to_path.read().unwrap();
-        let sigs = self.module_signatures.read().unwrap();
+        let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
         let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
         resolved.typed
     }
@@ -2386,23 +2409,23 @@ impl IncrementalFrontend {
         &self,
         mod_id: ModuleId,
         typed: &TypedProgram,
-    ) -> HashMap<usize, Type> {
+    ) -> HashMap<(ModuleId, LocalExprId), Type> {
         let mut combined = HashMap::new();
         let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) else {
             return combined;
         };
-        let cached_map = self.fn_expr_types.read().unwrap();
         let mut missing: Vec<&FnDef> = Vec::new();
         for item in &prog.items {
             if let Item::Function(f) = item {
-                if let Some(et) = cached_map.get(&(mod_id, f.name.clone())) {
+                let key = (mod_id, f.name.clone());
+                let found = self.fn_expr_types.with_val(&key, |et| {
                     combined.extend(et.iter().map(|(&k, v)| (k, v.clone())));
-                } else {
+                });
+                if found.is_none() {
                     missing.push(f);
                 }
             }
         }
-        drop(cached_map);
         for f in missing {
             let (et, _) = ichor_typeck::check_single_fn(
                 f,
@@ -2419,15 +2442,17 @@ impl IncrementalFrontend {
     /// Returns `true` if any module in `topo_order` declares `extern` functions, `static` items,
     /// or `async fn` items (which require whole-program C backend or async state-machine lowering).
     pub fn has_non_cranelift_signatures(&self, topo_order: &[ModuleId]) -> bool {
-        let sigs = self.module_signatures.read().unwrap();
         for &mid in topo_order {
-            if let Some(sig) = sigs.get(&mid) {
-                if !sig.extern_fns.is_empty() || !sig.statics.is_empty() {
-                    return true;
-                }
-                if sig.fn_sigs.iter().any(|f| f.is_async) {
-                    return true;
-                }
+            let is_non_clif = self
+                .module_signatures
+                .with_val(mid, |sig| {
+                    !sig.extern_fns.is_empty()
+                        || !sig.statics.is_empty()
+                        || sig.fn_sigs.iter().any(|f| f.is_async)
+                })
+                .unwrap_or(false);
+            if is_non_clif {
+                return true;
             }
         }
         false
@@ -2435,26 +2460,22 @@ impl IncrementalFrontend {
 
     fn intern_module(&self, path: &Path) -> (ModuleId, String) {
         let (_, key_str) = canonical_path_str(path);
-        if let Some(&id) = self.path_to_id.read().unwrap().get(&key_str) {
+        if let Some(id) = self.path_to_id.with_val(&key_str, |&id| id) {
             return (id, key_str);
         }
-        let mut p2i = self.path_to_id.write().unwrap();
+        let mut p2i = self.path_to_id.shard(&key_str).write().unwrap();
         if let Some(&id) = p2i.get(&key_str) {
             return (id, key_str);
         }
         let id = ModuleId(self.next_module_id.fetch_add(1, Ordering::SeqCst) as u32);
         p2i.insert(key_str.clone(), id);
-        self.id_to_path.write().unwrap().insert(id, key_str.clone());
+        drop(p2i);
+        self.id_to_path.insert(id, key_str.clone());
         (id, key_str)
     }
 
     fn module_path(&self, id: ModuleId) -> String {
-        self.id_to_path
-            .read()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .unwrap_or_default()
+        self.id_to_path.get_cloned(id).unwrap_or_default()
     }
 
     /// Executes `FileSource`, `LexModule`, `ParseModule`, and `ModuleImports` for a single module
@@ -2542,7 +2563,7 @@ impl IncrementalFrontend {
             .try_mark_green(&QueryKey::ModuleImports(mod_id), &verify_early_dep)?
             .is_some()
         {
-            if let Some(cached_imps) = self.module_imports.read().unwrap().get(&mod_id).cloned() {
+            if let Some(cached_imps) = self.module_imports.get_cloned(mod_id) {
                 return Ok(cached_imps);
             }
         }
@@ -2571,11 +2592,8 @@ impl IncrementalFrontend {
                 Vec::new(),
                 0,
             );
-            self.module_imports.write().unwrap().insert(mod_id, Vec::new());
-            self.module_uses_normative
-                .write()
-                .unwrap()
-                .insert(mod_id, false);
+            self.module_imports.insert(mod_id, Vec::new());
+            self.module_uses_normative.insert(mod_id, false);
             return Ok(Vec::new());
         };
 
@@ -2607,7 +2625,7 @@ impl IncrementalFrontend {
             QueryRuntime::with_query_frame(QueryKey::ParseModule(mod_id), || {
                 QueryRuntime::record_dependency(QueryKey::LexModule(mod_id));
                 let t = Instant::now();
-                let (prog, _next_id, errs) = ichor_parser::parse_lossy_with_id_offset(&tokens, 0);
+                let (prog, errs) = ichor_parser::parse_lossy_with_module_id(&tokens, mod_id);
                 parse_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
                 let diags: Vec<Diagnostic> = errs
                     .into_iter()
@@ -2624,14 +2642,8 @@ impl IncrementalFrontend {
         };
         let prog_arc = Arc::new(prog);
         let is_normative = program_uses_normative_features(&prog_arc);
-        self.module_uses_normative
-            .write()
-            .unwrap()
-            .insert(mod_id, is_normative);
-        self.parsed_asts
-            .write()
-            .unwrap()
-            .insert(mod_id, Arc::clone(&prog_arc));
+        self.module_uses_normative.insert(mod_id, is_normative);
+        self.parsed_asts.insert(mod_id, Arc::clone(&prog_arc));
         self.runtime.record_execution(
             QueryKey::ParseModule(mod_id),
             parse_fp,
@@ -2664,9 +2676,23 @@ impl IncrementalFrontend {
                             }
                         }
                         Item::Mod(m) if m.items.is_none() => {
-                            let mod_seg = [m.name.clone()];
-                            if let Ok(target_path) = resolver(&file_path, &mod_seg, m.span) {
+                            let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+                            let direct =
+                                base_dir.join(format!("{}.{}", m.name, SOURCE_EXTENSION));
+                            let nested = base_dir
+                                .join(&m.name)
+                                .join(format!("mod.{}", SOURCE_EXTENSION));
+                            let resolved = if direct.is_file() {
+                                Some(direct)
+                            } else if nested.is_file() {
+                                Some(nested)
+                            } else {
+                                let mod_seg = [m.name.clone()];
+                                resolver(&file_path, &mod_seg, m.span).ok()
+                            };
+                            if let Some(target_path) = resolved {
                                 let (target_id, _) = self.intern_module(&target_path);
+                                self.mod_loaded.insert(target_id, m.name.clone());
                                 if !imps.contains(&target_id) {
                                     imps.push(target_id);
                                 }
@@ -2687,10 +2713,7 @@ impl IncrementalFrontend {
             h.write_fingerprint(fingerprint_diagnostics(&import_diags));
             h.finish()
         };
-        self.module_imports
-            .write()
-            .unwrap()
-            .insert(mod_id, resolved_imports.clone());
+        self.module_imports.insert(mod_id, resolved_imports.clone());
         self.runtime.record_execution(
             QueryKey::ModuleImports(mod_id),
             imports_fp,
@@ -2714,14 +2737,14 @@ impl IncrementalFrontend {
         };
 
         if let Some(ch) = self.runtime.try_mark_green(&key, &verify_dep)? {
-            if self.module_signatures.read().unwrap().contains_key(&mod_id) {
+            if self.module_signatures.contains_key(mod_id) {
                 return Ok(ch);
             }
         }
 
         let ((sig, fn_names, has_statics), deps) = QueryRuntime::with_query_frame(key.clone(), || {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
-            let prog = self.parsed_asts.read().unwrap().get(&mod_id).cloned();
+            let prog = self.parsed_asts.get_cloned(mod_id);
             if let Some(p) = prog {
                 Ok(extract_module_signature(&p))
             } else {
@@ -2730,15 +2753,9 @@ impl IncrementalFrontend {
         })?;
 
         let sig_fp = fingerprint_module_signature(&sig);
-        self.module_signatures.write().unwrap().insert(mod_id, sig);
-        self.module_fn_names
-            .write()
-            .unwrap()
-            .insert(mod_id, fn_names);
-        self.module_has_statics
-            .write()
-            .unwrap()
-            .insert(mod_id, has_statics);
+        self.module_signatures.insert(mod_id, sig);
+        self.module_fn_names.insert(mod_id, fn_names);
+        self.module_has_statics.insert(mod_id, has_statics);
 
         let (changed_at, _early_cutoff) =
             self.runtime
@@ -2782,8 +2799,7 @@ impl IncrementalFrontend {
             for &m in topo_order {
                 QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
             }
-            let paths = self.id_to_path.read().unwrap();
-            let sigs = self.module_signatures.read().unwrap();
+            let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
             Ok(resolve_symbols_from_signatures(topo_order, &paths, &sigs))
         })?;
 
@@ -2830,8 +2846,7 @@ impl IncrementalFrontend {
                 QueryRuntime::record_dependency(QueryKey::ModuleImports(m));
                 QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
             }
-            let paths = self.id_to_path.read().unwrap();
-            let sigs = self.module_signatures.read().unwrap();
+            let (paths, sigs) = self.snapshot_paths_and_sigs(&scoped_topo);
             Ok(resolve_symbols_from_signatures(&scoped_topo, &paths, &sigs))
         })?;
 
@@ -2851,7 +2866,7 @@ impl IncrementalFrontend {
         parse_us: Option<&AtomicU64>,
     ) -> Option<Arc<Program>> {
         self.ensure_parsed_ast_calls.fetch_add(1, Ordering::Relaxed);
-        if let Some(ast) = self.parsed_asts.read().unwrap().get(&mod_id).cloned() {
+        if let Some(ast) = self.parsed_asts.get_cloned(mod_id) {
             return Some(ast);
         }
         let file_str = self.module_path(mod_id);
@@ -2862,15 +2877,12 @@ impl IncrementalFrontend {
             acc.fetch_add(t_lex.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let t_parse = Instant::now();
-        let (prog, _, _) = ichor_parser::parse_lossy_with_id_offset(&toks, 0);
+        let (prog, _) = ichor_parser::parse_lossy_with_module_id(&toks, mod_id);
         if let Some(acc) = parse_us {
             acc.fetch_add(t_parse.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let arc = Arc::new(prog);
-        self.parsed_asts
-            .write()
-            .unwrap()
-            .insert(mod_id, Arc::clone(&arc));
+        self.parsed_asts.insert(mod_id, Arc::clone(&arc));
         Some(arc)
     }
 
@@ -2966,8 +2978,7 @@ impl IncrementalFrontend {
             if let Some(s) = guard.clone() {
                 s
             } else {
-                let paths = self.id_to_path.read().unwrap();
-                let sigs = self.module_signatures.read().unwrap();
+                let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
                 let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
                 let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
@@ -3012,8 +3023,6 @@ impl IncrementalFrontend {
             borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
 
             self.fn_expr_types
-                .write()
-                .unwrap()
                 .insert((mod_id, fn_name.to_string()), expr_types);
 
             let mut all_diags = Vec::with_capacity(tc_errs.len() + bc_errs.len());
@@ -3062,8 +3071,7 @@ impl IncrementalFrontend {
             if let Some(s) = guard.clone() {
                 s
             } else {
-                let paths = self.id_to_path.read().unwrap();
-                let sigs = self.module_signatures.read().unwrap();
+                let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
                 let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
                 let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
@@ -3206,15 +3214,13 @@ impl IncrementalFrontend {
         let mut topo_order: Vec<ModuleId> = Vec::new();
         let mut cycle_diags: Vec<Diagnostic> = Vec::new();
         {
-            let imports_map = self.module_imports.read().unwrap();
-            let paths_map = self.id_to_path.read().unwrap();
             let mut visited: HashSet<ModuleId> = HashSet::new();
             let mut active: Vec<ModuleId> = Vec::new();
 
             fn dfs_topo(
                 mid: ModuleId,
-                imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
-                paths_map: &HashMap<ModuleId, String>,
+                imports_map: &ShardedModuleMap<Vec<ModuleId>>,
+                paths_map: &ShardedModuleMap<String>,
                 visited: &mut HashSet<ModuleId>,
                 active: &mut Vec<ModuleId>,
                 topo_order: &mut Vec<ModuleId>,
@@ -3226,9 +3232,9 @@ impl IncrementalFrontend {
                 if let Some(pos) = active.iter().position(|&id| id == mid) {
                     let mut chain: Vec<String> = active[pos..]
                         .iter()
-                        .map(|id| paths_map.get(id).cloned().unwrap_or_default())
+                        .map(|&id| paths_map.get_cloned(id).unwrap_or_default())
                         .collect();
-                    let cur_path = paths_map.get(&mid).cloned().unwrap_or_default();
+                    let cur_path = paths_map.get_cloned(mid).unwrap_or_default();
                     chain.push(cur_path.clone());
                     cycle_diags.push(
                         Diagnostic::error(
@@ -3245,8 +3251,8 @@ impl IncrementalFrontend {
                     return;
                 }
                 active.push(mid);
-                if let Some(deps) = imports_map.get(&mid) {
-                    for &dep in deps {
+                if let Some(deps) = imports_map.get_cloned(mid) {
+                    for dep in deps {
                         dfs_topo(
                             dep,
                             imports_map,
@@ -3265,8 +3271,8 @@ impl IncrementalFrontend {
 
             dfs_topo(
                 entry_id,
-                &imports_map,
-                &paths_map,
+                &self.module_imports,
+                &self.id_to_path,
                 &mut visited,
                 &mut active,
                 &mut topo_order,
@@ -3303,28 +3309,58 @@ impl IncrementalFrontend {
         }
 
         // Check cached per-module lowering flags (without parsing green modules!)
-        let needs_lowering = {
-            let sigs = self.module_signatures.read().unwrap();
-            topo_order
-                .iter()
-                .any(|mid| sigs.get(mid).is_some_and(|s| s.needs_lowering))
-        };
+        let needs_lowering = topo_order.iter().any(|&mid| {
+            self.module_signatures
+                .with_val(mid, |s| s.needs_lowering)
+                .unwrap_or(false)
+        });
 
         if needs_lowering {
-            let mut next_expr_id = 0usize;
+            // If any green module lacks an in-memory AST, populate missing ASTs in parallel
+            // before merging so each file is read and parsed at most once.
+            let missing_mids: Vec<ModuleId> = topo_order
+                .iter()
+                .copied()
+                .filter(|&mid| !self.parsed_asts.contains_key(mid))
+                .collect();
+            if opts.parallel && missing_mids.len() > 1 {
+                let num_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(missing_mids.len());
+                let chunk_size = (missing_mids.len() + num_threads - 1) / num_threads;
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = missing_mids
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            let lex_ref = &lex_us;
+                            let parse_ref = &parse_us;
+                            scope.spawn(move || {
+                                for &mid in chunk {
+                                    let _ = self.ensure_parsed_ast(mid, Some(lex_ref), Some(parse_ref));
+                                }
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        h.join().unwrap();
+                    }
+                });
+            }
+
             let mut merged_items = Vec::new();
-            let multi_module = topo_order.len() > 1;
             for &mid in &topo_order {
                 if let Some(prog) = self.ensure_parsed_ast(mid, Some(&lex_us), Some(&parse_us)) {
                     for item in &prog.items {
-                        let mut cloned = item.clone();
-                        if multi_module {
-                            offset_item_expr_ids(&mut cloned, &mut next_expr_id);
+                        match item {
+                            Item::Import(_) => {}
+                            Item::Mod(m) if m.items.is_none() => {}
+                            other => merged_items.push(other.clone()),
                         }
-                        merged_items.push(cloned);
                     }
                 }
             }
+            inject_builtin_prelude_items(&mut merged_items);
             let merged_prog = Program {
                 items: merged_items,
             };
@@ -3365,11 +3401,10 @@ impl IncrementalFrontend {
             let diagnostics = collector.finalize();
             let stats = self.runtime.snapshot_stats();
 
-            let paths_map = self.id_to_path.read().unwrap();
             let mut module_files = Vec::with_capacity(topo_order.len());
             let mut module_ids = HashMap::with_capacity(topo_order.len());
             for &mid in &topo_order {
-                if let Some(p) = paths_map.get(&mid) {
+                if let Some(p) = self.id_to_path.get_cloned(mid) {
                     let pb = PathBuf::from(p);
                     module_files.push(pb.clone());
                     module_ids.insert(pb, mid);
@@ -3432,18 +3467,14 @@ impl IncrementalFrontend {
         // Phase 4: Parallel per-function TypecheckFnBody (+ borrowck) and static/const checks
         let mut fn_work: Vec<(ModuleId, String)> = Vec::new();
         let mut static_work: Vec<ModuleId> = Vec::new();
-        {
-            let fn_names_map = self.module_fn_names.read().unwrap();
-            let has_statics_map = self.module_has_statics.read().unwrap();
-            for &mid in &topo_order {
-                if let Some(names) = fn_names_map.get(&mid) {
-                    for name in names {
-                        fn_work.push((mid, name.clone()));
-                    }
+        for &mid in &topo_order {
+            if let Some(names) = self.module_fn_names.get_cloned(mid) {
+                for name in names {
+                    fn_work.push((mid, name));
                 }
-                if has_statics_map.get(&mid).copied().unwrap_or(false) {
-                    static_work.push(mid);
-                }
+            }
+            if self.module_has_statics.get_cloned(mid).unwrap_or(false) {
+                static_work.push(mid);
             }
         }
 
@@ -3539,11 +3570,10 @@ impl IncrementalFrontend {
         let diagnostics = collector.finalize();
         let stats = self.runtime.snapshot_stats();
 
-        let paths_map = self.id_to_path.read().unwrap();
         let mut module_files = Vec::with_capacity(topo_order.len());
         let mut module_ids = HashMap::with_capacity(topo_order.len());
         for &mid in &topo_order {
-            if let Some(p) = paths_map.get(&mid) {
+            if let Some(p) = self.id_to_path.get_cloned(mid) {
                 let pb = PathBuf::from(p);
                 module_files.push(pb.clone());
                 module_ids.insert(pb, mid);
@@ -3604,15 +3634,13 @@ impl IncrementalFrontend {
         let mut topo_order: Vec<ModuleId> = Vec::new();
         let mut cycle_diagnostics: Vec<Diagnostic> = Vec::new();
         {
-            let imports_map = self.module_imports.read().unwrap();
-            let paths_map = self.id_to_path.read().unwrap();
             let mut visited: HashSet<ModuleId> = HashSet::new();
             let mut active: Vec<ModuleId> = Vec::new();
 
             fn dfs_topo(
                 mid: ModuleId,
-                imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
-                paths_map: &HashMap<ModuleId, String>,
+                imports_map: &ShardedModuleMap<Vec<ModuleId>>,
+                paths_map: &ShardedModuleMap<String>,
                 visited: &mut HashSet<ModuleId>,
                 active: &mut Vec<ModuleId>,
                 topo_order: &mut Vec<ModuleId>,
@@ -3624,9 +3652,9 @@ impl IncrementalFrontend {
                 if let Some(pos) = active.iter().position(|&id| id == mid) {
                     let mut chain: Vec<String> = active[pos..]
                         .iter()
-                        .map(|id| paths_map.get(id).cloned().unwrap_or_default())
+                        .map(|&id| paths_map.get_cloned(id).unwrap_or_default())
                         .collect();
-                    let cur_path = paths_map.get(&mid).cloned().unwrap_or_default();
+                    let cur_path = paths_map.get_cloned(mid).unwrap_or_default();
                     chain.push(cur_path.clone());
                     cycle_diags.push(
                         Diagnostic::error(
@@ -3643,8 +3671,8 @@ impl IncrementalFrontend {
                     return;
                 }
                 active.push(mid);
-                if let Some(deps) = imports_map.get(&mid) {
-                    for &dep in deps {
+                if let Some(deps) = imports_map.get_cloned(mid) {
+                    for dep in deps {
                         dfs_topo(
                             dep,
                             imports_map,
@@ -3663,8 +3691,8 @@ impl IncrementalFrontend {
 
             dfs_topo(
                 entry_id,
-                &imports_map,
-                &paths_map,
+                &self.module_imports,
+                &self.id_to_path,
                 &mut visited,
                 &mut active,
                 &mut topo_order,
@@ -3678,10 +3706,9 @@ impl IncrementalFrontend {
             .map(|m| m.diagnostics)
             .unwrap_or_default();
 
-        let paths_map = self.id_to_path.read().unwrap();
         let module_files: Vec<PathBuf> = topo_order
             .iter()
-            .filter_map(|mid| paths_map.get(mid).map(PathBuf::from))
+            .filter_map(|&mid| self.id_to_path.get_cloned(mid).map(PathBuf::from))
             .collect();
 
         ModuleGraphDiscovery {

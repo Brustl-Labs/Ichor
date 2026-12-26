@@ -399,12 +399,12 @@ struct LowerCtx {
     /// Pending concrete items produced during lowering.
     out_items: Vec<Item>,
     next_closure_id: usize,
-    next_expr_id: usize,
+    next_expr_id: u32,
 }
 
 impl LowerCtx {
-    fn alloc_id(&mut self) -> usize {
-        let id = self.next_expr_id;
+    fn alloc_id(&mut self) -> LocalExprId {
+        let id = LocalExprId(self.next_expr_id);
         self.next_expr_id += 1;
         id
     }
@@ -1130,11 +1130,13 @@ impl LowerCtx {
                 {
                     let eb_span = eb.span;
                     block.tail_expr = Some(Box::new(Expr {
+                        module_id: ModuleId::SYNTHETIC,
                         id: self.alloc_id(),
                         kind: ExprKind::IfExpr {
                             cond: Box::new(cond),
                             then_block,
                             else_branch: Some(Box::new(Expr {
+                                module_id: ModuleId::SYNTHETIC,
                                 id: self.alloc_id(),
                                 kind: ExprKind::BlockExpr(eb),
                                 span: eb_span,
@@ -1481,10 +1483,12 @@ impl LowerCtx {
                     if sname.starts_with("__closure_env_") {
                         let call_fn = format!("{}__call", sname);
                         let env_arg = Expr {
+                            module_id: ModuleId::SYNTHETIC,
                             id: self.alloc_id(),
                             kind: ExprKind::Borrow {
                                 mutable: false,
                                 expr: Box::new(Expr {
+                                    module_id: ModuleId::SYNTHETIC,
                                     id: self.alloc_id(),
                                     kind: ExprKind::Ident(callee.clone()),
                                     span,
@@ -1626,6 +1630,7 @@ impl LowerCtx {
                         lit_fields.push((
                             v.clone(),
                             Expr {
+                                module_id: ModuleId::SYNTHETIC,
                                 id: self.alloc_id(),
                                 kind: ExprKind::Ident(v.clone()),
                                 span,
@@ -2296,6 +2301,7 @@ impl LowerCtx {
     }
 
     fn renumber_expr(&mut self, e: &mut Expr) {
+        e.module_id = ModuleId::SYNTHETIC;
         e.id = self.alloc_id();
         match &mut e.kind {
             ExprKind::Unary { expr, .. }
@@ -2785,6 +2791,7 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
         other => other.clone(),
     };
     Expr {
+        module_id: e.module_id,
         id: e.id,
         kind,
         span: e.span,
@@ -2945,7 +2952,8 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
             let field = n.clone();
             e.kind = ExprKind::FieldAccess {
                 base: Box::new(Expr {
-                    id: 0,
+                    module_id: ModuleId::SYNTHETIC,
+                    id: LocalExprId(0),
                     kind: ExprKind::Ident("__env".to_string()),
                     span,
                 }),
@@ -3102,9 +3110,10 @@ mod tests {
         }
     }
 
-    fn expr(id: usize, kind: ExprKind) -> Expr {
+    fn expr(id: u32, kind: ExprKind) -> Expr {
         Expr {
-            id,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(id),
             kind,
             span: sp(),
         }
