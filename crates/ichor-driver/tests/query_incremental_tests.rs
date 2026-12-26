@@ -1268,7 +1268,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
     payload.extend_from_slice(&checksum.to_le_bytes());
     std::fs::write(&cache_file, &payload).unwrap();
 
-    // Direct load must return FormatVersionMismatch { expected: 3, found: 1 }
+    // Direct load must return FormatVersionMismatch { expected: CACHE_FORMAT_VERSION, found: 1 }
     let err = load_disk_cache(&cache_file, ver).unwrap_err();
     assert_eq!(
         err,
@@ -1277,7 +1277,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
             found: 1,
         }
     );
-    assert_eq!(CACHE_FORMAT_VERSION, 3);
+    assert_eq!(CACHE_FORMAT_VERSION, 4);
 
     // Incremental check must fall back cleanly without panicking or stale hits
     let out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
@@ -1285,7 +1285,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
     assert!(out.stats.disk_cache_fallback);
     assert!(!out.stats.disk_cache_loaded);
 
-    // Subsequent check loads the freshly written v3 cache cleanly
+    // Subsequent check loads the freshly written v4 cache cleanly
     let out2 = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
     assert!(out2.diagnostics.is_empty());
     assert!(out2.stats.disk_cache_loaded);
