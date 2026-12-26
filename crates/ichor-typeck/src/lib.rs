@@ -660,6 +660,76 @@ fn extract_type_name(ty: &TypeExpr) -> Option<String> {
     }
 }
 
+fn mangle_resolved_type(ty: &Type) -> String {
+    match ty {
+        Type::I8 => "i8".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::I16 => "i16".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::I32 => "i32".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::I64 => "i64".to_string(),
+        Type::U64 => "u64".to_string(),
+        Type::F32 => "f32".to_string(),
+        Type::F64 => "f64".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Char => "char".to_string(),
+        Type::Str => "str".to_string(),
+        Type::Unit => "unit".to_string(),
+        Type::Never => "never".to_string(),
+        Type::Struct(n) | Type::Enum(n) | Type::TypeParam(n) => n.clone(),
+        Type::Generic { name, args } => mangle_generic_type(name, args),
+        Type::Tuple(elems) => {
+            let mut s = "tup".to_string();
+            for e in elems {
+                s.push('_');
+                s.push_str(&mangle_resolved_type(e));
+            }
+            s
+        }
+        Type::Slice(inner) => format!("slice_{}", mangle_resolved_type(inner)),
+        Type::Ref {
+            mutable: false,
+            inner,
+        } => format!("ref_{}", mangle_resolved_type(inner)),
+        Type::Ref {
+            mutable: true,
+            inner,
+        } => format!("mutref_{}", mangle_resolved_type(inner)),
+        Type::RawPtr {
+            mutable: false,
+            inner,
+        } => format!("ptr_{}", mangle_resolved_type(inner)),
+        Type::RawPtr {
+            mutable: true,
+            inner,
+        } => format!("mutptr_{}", mangle_resolved_type(inner)),
+        Type::Box(inner) => format!("Box_{}", mangle_resolved_type(inner)),
+        Type::Array { elem, len } => format!("arr_{}_{}", mangle_resolved_type(elem), len),
+        Type::Simd { elem, lanes } => format!("simd_{}_{}", mangle_resolved_type(elem), lanes),
+        Type::FnPtr { params, ret } => {
+            let mut s = "fn".to_string();
+            for p in params {
+                s.push('_');
+                s.push_str(&mangle_resolved_type(p));
+            }
+            s.push_str("_to_");
+            s.push_str(&mangle_resolved_type(ret));
+            s
+        }
+        Type::Error => "err".to_string(),
+    }
+}
+
+fn mangle_generic_type(name: &str, args: &[Type]) -> String {
+    let mut s = name.to_string();
+    for a in args {
+        s.push_str("__");
+        s.push_str(&mangle_resolved_type(a));
+    }
+    s
+}
+
 fn types_compatible(actual: &Type, expected: &Type) -> bool {
     if actual == expected || actual.is_error() || expected.is_error() {
         return true;
@@ -718,10 +788,12 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
                     || (a1.len() == a2.len()
                         && a1.iter().zip(a2.iter()).all(|(x, y)| types_compatible(x, y))))
         }
-        (Type::Struct(n1), Type::Generic { name: n2, .. })
-        | (Type::Generic { name: n1, .. }, Type::Struct(n2))
-        | (Type::Enum(n1), Type::Generic { name: n2, .. })
-        | (Type::Generic { name: n1, .. }, Type::Enum(n2)) => n1 == n2,
+        (Type::Struct(n1), Type::Generic { name: n2, args })
+        | (Type::Generic { name: n2, args }, Type::Struct(n1))
+        | (Type::Enum(n1), Type::Generic { name: n2, args })
+        | (Type::Generic { name: n2, args }, Type::Enum(n1)) => {
+            n1 == n2 || (!args.is_empty() && n1 == &mangle_generic_type(n2, args))
+        }
         (
             Type::FnPtr {
                 params: p1,
