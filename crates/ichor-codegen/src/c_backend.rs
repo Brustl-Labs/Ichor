@@ -627,9 +627,13 @@ fn emit_stmt(
     fn_param_tys: &HashMap<String, Type>,
 ) {
     match stmt {
-        MirStmt::Drop(lid) => {
-            let ty = &func.locals[*lid].ty;
-            emit_drop_code(out, &format!("_l{}", lid), ty, structs);
+        MirStmt::Drop { place, ty, shallow } => {
+            let expr = emit_place(place);
+            if *shallow {
+                let _ = writeln!(out, "    free({});", expr);
+            } else {
+                emit_drop_code(out, &expr, ty, structs);
+            }
         }
         MirStmt::Call { dest, callee, args } => {
             if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {

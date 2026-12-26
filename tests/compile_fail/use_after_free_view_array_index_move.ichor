@@ -1,0 +1,14 @@
+// category: use-after-free
+// description: Moving a non-Copy Box<i64> element out of a borrowed array view via indexing
+// expect-error: E0313
+// expect-pattern: cannot move non-Copy element of type `Box<i64>` out of borrowed array view
+
+fn take_from_view(v: &[Box<i64>; 2]) -> Box<i64> {
+    return v[0];
+}
+
+fn main() {
+    let arr: [Box<i64>; 2] = [box_new(10), box_new(20)];
+    let x = take_from_view(&arr);
+    println_i64(*x);
+}

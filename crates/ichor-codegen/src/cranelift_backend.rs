@@ -518,13 +518,13 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
 
     fn lower_stmt(&mut self, stmt: &MirStmt) {
         match stmt {
-            MirStmt::Drop(lid) => {
-                let ty = self.func.locals[*lid].ty.clone();
-                let addr = self
-                    .builder
-                    .ins()
-                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
-                self.lower_drop_addr(addr, &ty);
+            MirStmt::Drop { place, ty, shallow } => {
+                let (addr, _) = self.lower_place_addr(place);
+                if *shallow {
+                    self.lower_shallow_box_drop_addr(addr);
+                } else {
+                    self.lower_drop_addr(addr, ty);
+                }
             }
             MirStmt::Call { dest, callee, args } => {
                 self.lower_call(*dest, callee, args);
@@ -537,6 +537,17 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 unreachable!("SIMD rejected by check_cranelift_supported");
             }
         }
+    }
+
+    fn lower_shallow_box_drop_addr(&mut self, slot_addr: Value) {
+        let heap_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::trusted(), slot_addr, 0);
+        let free_ref = self
+            .module
+            .declare_func_in_func(self.externs.free, self.builder.func);
+        self.builder.ins().call(free_ref, &[heap_ptr]);
     }
 
     fn lower_drop_addr(&mut self, slot_addr: Value, ty: &Type) {
@@ -565,6 +576,20 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                             };
                             self.lower_drop_addr(faddr, &field.ty);
                         }
+                    }
+                }
+            }
+            Type::Array { elem, len } => {
+                if elem.needs_drop(self.structs) {
+                    let elem_sz = layout_of(elem, &self.mir.layouts).size;
+                    for i in 0..*len {
+                        let off = (i * elem_sz) as i64;
+                        let eaddr = if off == 0 {
+                            slot_addr
+                        } else {
+                            self.builder.ins().iadd_imm(slot_addr, off)
+                        };
+                        self.lower_drop_addr(eaddr, elem);
                     }
                 }
             }
