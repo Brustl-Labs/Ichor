@@ -2375,24 +2375,48 @@ fn compute_incremental_full_bin_key(
     fp.0 ^ fp.1
 }
 
-fn compute_global_sig_fingerprint(
+fn collect_transitive_imports_topo(
     frontend: &IncrementalFrontend,
-    entry_id: ModuleId,
-    topo_order: &[ModuleId],
+    root: ModuleId,
+) -> Vec<ModuleId> {
+    fn dfs(
+        frontend: &IncrementalFrontend,
+        mid: ModuleId,
+        visited: &mut HashSet<ModuleId>,
+        order: &mut Vec<ModuleId>,
+    ) {
+        if !visited.insert(mid) {
+            return;
+        }
+        for dep in frontend.module_imports_of(mid) {
+            dfs(frontend, dep, visited, order);
+        }
+        order.push(mid);
+    }
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    dfs(frontend, root, &mut visited, &mut order);
+    order
+}
+
+fn compute_module_transitive_sig_fingerprint(
+    frontend: &IncrementalFrontend,
+    mid: ModuleId,
 ) -> Fingerprint {
+    let scoped_topo = collect_transitive_imports_topo(frontend, mid);
     let mut h = Hasher128::new();
-    h.write_str("ichor-global-sig-v1");
-    let nr_fp = frontend
-        .name_resolution_fingerprint(entry_id)
+    h.write_str("ichor-mod-sig-v2");
+    let mnr_fp = frontend
+        .module_name_resolution_fingerprint(mid)
         .unwrap_or(Fingerprint::ZERO);
-    h.write_fingerprint(nr_fp);
-    h.write_usize(topo_order.len());
-    for &mid in topo_order {
-        if let Some(p) = frontend.module_path_str(mid) {
+    h.write_fingerprint(mnr_fp);
+    h.write_usize(scoped_topo.len());
+    for dep_id in scoped_topo {
+        if let Some(p) = frontend.module_path_str(dep_id) {
             h.write_str(&p);
         }
         let sig_fp = frontend
-            .module_signature_fingerprint(mid)
+            .module_signature_fingerprint(dep_id)
             .unwrap_or(Fingerprint::ZERO);
         h.write_fingerprint(sig_fp);
     }
@@ -2403,18 +2427,18 @@ fn compute_module_object_key(
     compiler_version: &str,
     module_path: &str,
     source_fp: Fingerprint,
-    global_sig_fp: Fingerprint,
+    module_sig_fp: Fingerprint,
     backend: Backend,
     opt_level: u8,
     overflow_checks: bool,
     target: &TargetConfig,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-clif-obj-v1");
+    h.write_str("ichor-clif-obj-v2");
     h.write_str(compiler_version);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
-    h.write_fingerprint(global_sig_fp);
+    h.write_fingerprint(module_sig_fp);
     hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.finish()
 }
@@ -2423,15 +2447,15 @@ fn compute_native_module_key(
     compiler_version: &str,
     module_path: &str,
     source_fp: Fingerprint,
-    global_sig_fp: Fingerprint,
+    module_sig_fp: Fingerprint,
     overflow_checks: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-native-obj-v1");
+    h.write_str("ichor-native-obj-v2");
     h.write_str(compiler_version);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
-    h.write_fingerprint(global_sig_fp);
+    h.write_fingerprint(module_sig_fp);
     h.write_bool(overflow_checks);
     h.finish()
 }
@@ -2786,9 +2810,6 @@ fn try_compile_incremental_native_with_frontend(
     let native_dir = cache_dir.join("native-objects");
     let _ = std::fs::create_dir_all(&native_dir);
 
-    let global_sig_fp =
-        compute_global_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
-
     let mod_count = check_out.topo_order.len();
     let mut all_modules: Vec<(usize, ModuleId, PathBuf)> = Vec::with_capacity(mod_count);
     let mut dirty_modules: Vec<(usize, ModuleId, PathBuf)> = Vec::new();
@@ -2800,11 +2821,12 @@ fn try_compile_incremental_native_with_frontend(
         let src_fp = frontend
             .module_source_fingerprint(mid)
             .unwrap_or(Fingerprint::ZERO);
+        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
         let art_key = compute_native_module_key(
             compiler_version,
             &mod_path,
             src_fp,
-            global_sig_fp,
+            module_sig_fp,
             overflow_checks,
         );
         let art_path = native_dir.join(format!("{:016x}{:016x}.nat", art_key.0, art_key.1));
@@ -3093,9 +3115,6 @@ fn try_compile_incremental_cranelift(
     let objects_dir = cache_dir.join("objects");
     let _ = std::fs::create_dir_all(&objects_dir);
 
-    let global_sig_fp =
-        compute_global_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
-
     let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
     let mut dirty_modules: Vec<(ModuleId, PathBuf)> = Vec::new();
     let mut cached_obj_paths: Vec<PathBuf> = Vec::new();
@@ -3105,11 +3124,12 @@ fn try_compile_incremental_cranelift(
         let src_fp = frontend
             .module_source_fingerprint(mid)
             .unwrap_or(Fingerprint::ZERO);
+        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
         let obj_key = compute_module_object_key(
             compiler_version,
             &mod_path,
             src_fp,
-            global_sig_fp,
+            module_sig_fp,
             options.backend,
             options.opt_level,
             overflow_checks,

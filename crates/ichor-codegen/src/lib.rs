@@ -338,7 +338,7 @@ pub fn compile_to_executable(
             }
         }
         Backend::Llvm => {
-            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() {
                 Backend::C
             } else {
                 Backend::Llvm
@@ -346,18 +346,20 @@ pub fn compile_to_executable(
         }
         Backend::C => Backend::C,
         Backend::Auto => {
-            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() {
                 Backend::C
             } else if program_requires_llvm(mir, &options.target) {
                 Backend::Llvm
+            } else if options.opt_level >= 3 {
+                Backend::Llvm
+            } else if uses_c_runtime_intrinsics(mir) {
+                Backend::C
             } else if options.opt_level == 0 {
                 if x86_64_backend::supports_program(mir) {
                     Backend::Native
                 } else {
                     Backend::Cranelift
                 }
-            } else if options.opt_level >= 3 {
-                Backend::Llvm
             } else {
                 Backend::C
             }

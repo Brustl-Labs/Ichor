@@ -1123,6 +1123,13 @@ impl IncrementalFrontend {
             .map(|m| m.value_fingerprint)
     }
 
+    /// Returns the `ModuleNameResolution` fingerprint recorded for `mod_id` in the current session.
+    pub fn module_name_resolution_fingerprint(&self, mod_id: ModuleId) -> Option<Fingerprint> {
+        self.runtime
+            .get_memo(&QueryKey::ModuleNameResolution(mod_id))
+            .map(|m| m.value_fingerprint)
+    }
+
     /// Returns the canonical file path string for `mod_id`.
     pub fn module_path_str(&self, mod_id: ModuleId) -> Option<String> {
         self.id_to_path.read().unwrap().get(&mod_id).cloned()
@@ -1136,6 +1143,34 @@ impl IncrementalFrontend {
             .get(&mod_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Returns `mod_id` and all its transitive imports in deterministic post-order
+    /// (dependencies before dependents, `mod_id` last), guarding against import cycles.
+    pub fn transitive_imports_topo(&self, mod_id: ModuleId) -> Vec<ModuleId> {
+        let imports_map = self.module_imports.read().unwrap();
+        let mut visited: HashSet<ModuleId> = HashSet::new();
+        let mut order: Vec<ModuleId> = Vec::new();
+
+        fn dfs(
+            mid: ModuleId,
+            imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
+            visited: &mut HashSet<ModuleId>,
+            order: &mut Vec<ModuleId>,
+        ) {
+            if !visited.insert(mid) {
+                return;
+            }
+            if let Some(deps) = imports_map.get(&mid) {
+                for &dep in deps {
+                    dfs(dep, imports_map, visited, order);
+                }
+            }
+            order.push(mid);
+        }
+
+        dfs(mod_id, &imports_map, &mut visited, &mut order);
+        order
     }
 
     /// Returns the parsed AST for `mod_id`, lazily lexing and parsing it if it was green.
@@ -1570,6 +1605,56 @@ impl IncrementalFrontend {
         Ok((changed_at, Some(Arc::new(typed))))
     }
 
+    /// Executes or verifies `ModuleNameResolution(mod_id)` scoped only to `mod_id` and its
+    /// transitive imports, depending only on `ModuleImports(m)` and `ModuleSignature(m)` for
+    /// modules in that transitive closure.
+    fn query_module_name_resolution(&self, mod_id: ModuleId) -> Result<Revision, QueryCycleError> {
+        let key = QueryKey::ModuleNameResolution(mod_id);
+        let scoped_topo = self.transitive_imports_topo(mod_id);
+        let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
+            Ok(self
+                .runtime
+                .get_memo(dep)
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision()))
+        };
+
+        let mut expected_deps: Vec<QueryKey> = Vec::with_capacity(scoped_topo.len() * 2);
+        for &m in &scoped_topo {
+            expected_deps.push(QueryKey::ModuleImports(m));
+            expected_deps.push(QueryKey::ModuleSignature(m));
+        }
+
+        let deps_match = self
+            .runtime
+            .get_memo(&key)
+            .map(|m| m.dependencies == expected_deps)
+            .unwrap_or(false);
+
+        if deps_match {
+            if let Some(ch) = self.runtime.try_mark_green(&key, &verify_dep)? {
+                return Ok(ch);
+            }
+        }
+
+        let ((typed, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
+            for &m in &scoped_topo {
+                QueryRuntime::record_dependency(QueryKey::ModuleImports(m));
+                QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
+            }
+            let paths = self.id_to_path.read().unwrap();
+            let sigs = self.module_signatures.read().unwrap();
+            Ok(resolve_symbols_from_signatures(&scoped_topo, &paths, &sigs))
+        })?;
+
+        let fp = fingerprint_resolved_symbols(&typed, &diags);
+        // Diagnostics are already collected from whole-program `NameResolution(entry_id)`;
+        // hashing `&diags` into `fp` still invalidates downstream queries when scoped errors change.
+        let (changed_at, _early_cutoff) =
+            self.runtime.record_execution(key, fp, deps, Vec::new(), 0);
+        Ok(changed_at)
+    }
+
     /// Ensures the parsed AST for `mod_id` is available in memory (lazily parsing if needed).
     fn ensure_parsed_ast(&self, mod_id: ModuleId) -> Option<Arc<Program>> {
         if let Some(ast) = self.parsed_asts.read().unwrap().get(&mod_id).cloned() {
@@ -1635,7 +1720,6 @@ impl IncrementalFrontend {
     /// Executes or verifies `TypecheckFnBody(mod_id, fn_name)` (typeck + borrowck).
     fn query_typecheck_fn_body(
         &self,
-        entry_id: ModuleId,
         mod_id: ModuleId,
         fn_name: &str,
         topo_order: &[ModuleId],
@@ -1687,7 +1771,7 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let (diags, deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
+            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
             QueryRuntime::record_dependency(QueryKey::FnBodyAst(mod_id, fn_name.to_string()));
 
             let Some(prog) = self.ensure_parsed_ast(mod_id) else {
@@ -1742,7 +1826,6 @@ impl IncrementalFrontend {
     /// Executes or verifies `TypecheckModuleStatics(mod_id)`.
     fn query_typecheck_statics(
         &self,
-        entry_id: ModuleId,
         mod_id: ModuleId,
         topo_order: &[ModuleId],
         shared_symbols: &RwLock<Option<Arc<TypedProgram>>>,
@@ -1779,7 +1862,7 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let ((fp, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
+            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
 
             let Some(prog) = self.ensure_parsed_ast(mod_id) else {
@@ -2114,11 +2197,39 @@ impl IncrementalFrontend {
             };
         }
 
-        // Phase 3: NameResolution (depends only on ModuleSignature fingerprints!)
+        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + per-module scoped
+        // ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics deps)
         let (_nr_changed_at, initial_symbols) = self
             .query_name_resolution(entry_id, &topo_order)
             .unwrap_or((self.runtime.current_revision(), None));
         let shared_symbols = RwLock::new(initial_symbols);
+
+        if opts.parallel && topo_order.len() > 1 {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(topo_order.len());
+            let chunk_size = (topo_order.len() + num_threads - 1) / num_threads;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = topo_order
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            for &mid in chunk {
+                                let _ = self.query_module_name_resolution(mid);
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+        } else {
+            for &mid in &topo_order {
+                let _ = self.query_module_name_resolution(mid);
+            }
+        }
 
         // Phase 4: Parallel per-function TypecheckFnBody (+ borrowck) and static checks
         let mut fn_work: Vec<(ModuleId, String)> = Vec::new();
@@ -2154,7 +2265,7 @@ impl IncrementalFrontend {
                     handles.push(scope.spawn(move || {
                         for (mid, fname) in chunk {
                             let _ = self.query_typecheck_fn_body(
-                                entry_id, *mid, fname, topo_ref, sym_ref, tc_ref, bc_ref,
+                                *mid, fname, topo_ref, sym_ref, tc_ref, bc_ref,
                             );
                         }
                     }));
@@ -2166,7 +2277,6 @@ impl IncrementalFrontend {
         } else {
             for (mid, fname) in &fn_work {
                 let _ = self.query_typecheck_fn_body(
-                    entry_id,
                     *mid,
                     fname,
                     &topo_order,
@@ -2179,7 +2289,6 @@ impl IncrementalFrontend {
 
         for mid in &static_work {
             let _ = self.query_typecheck_statics(
-                entry_id,
                 *mid,
                 &topo_order,
                 &shared_symbols,

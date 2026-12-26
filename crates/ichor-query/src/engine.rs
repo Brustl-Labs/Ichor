@@ -40,9 +40,12 @@ pub enum QueryKey {
     /// Resolves all visible types, functions, statics, and trait impls for a module and its
     /// transitive imports, checking for duplicate definitions and circular struct type cycles.
     NameResolution(ModuleId),
+    /// Resolves symbols scoped to a single module and its transitive imports, depending only on
+    /// `ModuleImports(m)` and `ModuleSignature(m)` for that transitive closure.
+    ModuleNameResolution(ModuleId),
     /// Extracts a single function's AST and computes its semantic body fingerprint.
     FnBodyAst(ModuleId, String),
-    /// Type-checks and borrow-checks a single function body against `NameResolution(ModuleId)`.
+    /// Type-checks and borrow-checks a single function body against `ModuleNameResolution(ModuleId)`.
     TypecheckFnBody(ModuleId, String),
     /// Type-checks all `static` initializers in a module.
     TypecheckModuleStatics(ModuleId),
