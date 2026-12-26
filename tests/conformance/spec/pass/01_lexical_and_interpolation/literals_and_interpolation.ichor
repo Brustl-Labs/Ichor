@@ -1,0 +1,14 @@
+// Positive fixture: Chapter 2 — Lexical literals, nested block comments, and string interpolation.
+/* outer comment /* nested comment */ still inside outer */
+
+pub fn format_report(name: str, count: i64, ratio: f64) -> str {
+    let hex_mask = 0xFF_00
+    let bin_flags = 0b1010_0101
+    let oct_mode = 0o755
+    let ch = 'A'
+    let esc_ch = '\n'
+    let raw = r"raw\path\{not_interpolated}"
+    let literal_braces = "escaped {{braces}} and {name}"
+    let computed = "user={name}, next={count + 1}, ratio={ratio:.2}, mask={hex_mask}"
+    computed
+}

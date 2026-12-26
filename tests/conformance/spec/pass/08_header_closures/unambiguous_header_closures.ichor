@@ -1,0 +1,32 @@
+// Positive fixture: Chapter 2.7 & 9.1 — Unambiguous unparenthesized trailing closures in
+// `if`, `while`, `for`, and `match` headers (eliminating Blood's header-closure trap).
+
+fn exercise_all_header_closures(items: Vec<i64>, mut queue: Vec<Job>, target: i64) {
+    // 1. `if` header with unparenthesized trailing closure
+    if items.iter().any { |x| x > 10 } {
+        handle_large(items)
+    } else if items.iter().all { |x| x >= 0 } {
+        handle_non_negative(items)
+    }
+
+    // 2. `if` header with zero-parameter trailing closure `{ || ... }`
+    if queue.check_with { || is_system_ready() } {
+        start_processing()
+    }
+
+    // 3. `while` header with unparenthesized trailing closure
+    while queue.iter().any { |job| job.is_ready() } {
+        run_next(mut queue)
+    }
+
+    // 4. `for` header with chained unparenthesized trailing closure
+    for x in items.iter().filter { |x| x > 0 } {
+        record(x)
+    }
+
+    // 5. `match` header with unparenthesized trailing closure
+    match items.iter().find { |x| x == target } {
+        Some(found) => use_found(found)
+        None => handle_missing(target)
+    }
+}

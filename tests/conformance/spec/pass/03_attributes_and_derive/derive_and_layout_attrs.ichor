@@ -1,0 +1,20 @@
+// Positive fixture: Chapter 4 — @derive, @repr, @align, @layout, and legacy #[...] compatibility.
+
+@derive(Debug, Clone, PartialEq, Eq, Hash)
+pub struct UserId {
+    pub raw: u64
+}
+
+@repr(C)
+@align(64)
+@layout(SoA)
+pub struct Particle {
+    px: f64
+    py: f64
+    mass: f64
+}
+
+#[inline]
+fn fast_add(a: i64, b: i64) -> i64 {
+    a + b
+}

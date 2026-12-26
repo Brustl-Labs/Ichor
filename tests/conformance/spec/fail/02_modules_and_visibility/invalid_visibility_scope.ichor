@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: Invalid visibility scope `pub(world)` is rejected.
+
+pub(world) fn invalid_vis() -> i64 {
+    42
+}

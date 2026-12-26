@@ -1,0 +1,7 @@
+// expect-error: lex
+// Negative fixture: Empty interpolation braces `{}` are rejected at lex time.
+
+fn bad_empty_interp() -> str {
+    let s = "hello {}"
+    s
+}

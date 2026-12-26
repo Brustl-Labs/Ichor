@@ -1,0 +1,32 @@
+// Positive fixture: Chapter 3 — Private-by-default top-level visibility, pub/pub(pkg)/pub(super), mod, import.
+
+import std::collections::Vec
+import std::collections::{Map, Set}
+import std::io::File as IoFile
+import std::simd::*
+
+mod external_submod
+
+pub mod public_api {
+    // Private by default
+    const INTERNAL_LIMIT: i64 = 128
+
+    // Package-internal visibility
+    pub(pkg) struct PackageState {
+        pub(super) count: i64,
+        secret: i64,
+    }
+
+    pub fn version() -> i64 {
+        INTERNAL_LIMIT
+    }
+}
+
+// Private top-level helper by default (eliminates Blood's public-by-default trap)
+fn private_helper(x: i64) -> i64 {
+    x + 1
+}
+
+pub(pkg) fn pkg_helper(x: i64) -> i64 {
+    private_helper(x)
+}

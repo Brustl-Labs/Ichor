@@ -1,0 +1,887 @@
+// =============================================================================
+// Ichor Programming Language (.ichor) — Normative Formal Grammar (v0.1)
+// =============================================================================
+// License: MIT (Brustl-Labs/Ichor)
+//
+// Notation (ISO-style EBNF):
+//   lhs ::= rhs ;         Production rule
+//   A | B                 Alternation
+//   [ A ]                 Optional (0 or 1)
+//   { A }                 Repetition (0 or more)
+//   ( A )                 Grouping
+//   UPPER_CASE            Terminal token (declared via %token)
+//   lower_case            Non-terminal symbol
+//
+// Determinism Guarantee:
+//   This grammar is strictly LALR(1) with ZERO shift-reduce conflicts and
+//   ZERO reduce-reduce conflicts under single-pass lookahead.
+//   Verified automatically by `python3 tools/spec_check.py`.
+//
+// Lexical Disambiguation Tokens (normatively specified in docs/language-spec.md):
+//   STMT_END      Explicit `;` or newline after a statement-ending token when
+//                 not inside `(...)` or `[...]`, and not followed by a
+//                 continuation token (`.`, `else`, `where`, `fails`, `needs`,
+//                 `catch`, `{`, `=>`). Consecutive STMT_END tokens coalesce.
+//   CLOSURE_OPEN  `{` immediately followed (skipping horizontal whitespace and
+//                 comments) by `|` or `||`, enabling unambiguous unparenthesized
+//                 trailing closures in `if`, `while`, `for`, and `match` headers.
+// =============================================================================
+
+// --- Keywords ---
+%token KW_FN KW_ASYNC KW_AWAIT KW_STRUCT KW_ENUM KW_TRAIT KW_IMPL KW_EFFECT
+%token KW_TYPE KW_MOD KW_IMPORT KW_PUB KW_PKG KW_SUPER KW_LET KW_MUT KW_MOVE
+%token KW_VIEW KW_IF KW_ELSE KW_WHILE KW_FOR KW_IN KW_LOOP KW_MATCH KW_RETURN
+%token KW_BREAK KW_CONTINUE KW_PROVIDE KW_TRY KW_CATCH KW_FAILS KW_NEEDS
+%token KW_WHERE KW_UNSAFE KW_EXTERN KW_STATIC KW_CONST KW_AS KW_TRUE KW_FALSE
+%token KW_SIMD
+
+// --- Identifiers & Literals ---
+%token IDENT INT_LIT FLOAT_LIT CHAR_LIT STRING_LIT
+%token INTERP_START INTERP_MID INTERP_END
+
+// --- Operators & Delimiters ---
+%token LPAREN RPAREN LBRACE RBRACE LBRACKET RBRACKET
+%token COMMA COLON COLON_COLON DOT DOT_DOT DOT_DOT_EQ QUESTION AT HASH
+%token ARROW FAT_ARROW
+%token EQ PLUS_EQ MINUS_EQ STAR_EQ SLASH_EQ PERCENT_EQ
+%token PLUS MINUS STAR SLASH PERCENT
+%token EQ_EQ BANG_EQ LT LE GT GE
+%token AMP_AMP PIPE_PIPE BANG
+%token AMP PIPE CARET SHL SHR TILDE
+
+// --- Lexical Disambiguation Terminals ---
+%token STMT_END CLOSURE_OPEN
+
+// =============================================================================
+// 1. Program & Top-Level Items
+// =============================================================================
+
+program
+    ::= { top_item }
+    ;
+
+top_item
+    ::= STMT_END
+    |   attr_list item_body
+    |   item_body
+    ;
+
+item_body
+    ::= visibility item_decl
+    |   item_decl
+    ;
+
+visibility
+    ::= KW_PUB
+    |   KW_PUB LPAREN KW_PKG RPAREN
+    |   KW_PUB LPAREN KW_SUPER RPAREN
+    ;
+
+item_decl
+    ::= mod_decl
+    |   import_decl
+    |   fn_def
+    |   extern_item
+    |   struct_def
+    |   enum_def
+    |   trait_def
+    |   impl_def
+    |   effect_def
+    |   type_alias_def
+    |   static_def
+    |   const_def
+    ;
+
+// =============================================================================
+// 2. Attributes & Derives (`@derive`, `@repr`, `@align`, `@layout`, `#[...]`)
+// =============================================================================
+
+attr_list
+    ::= attr { attr }
+    ;
+
+attr
+    ::= AT IDENT [ LPAREN attr_arg_list RPAREN ] [ STMT_END ]
+    |   HASH LBRACKET IDENT [ LPAREN attr_arg_list RPAREN ] RBRACKET [ STMT_END ]
+    ;
+
+attr_arg_list
+    ::= attr_arg { COMMA attr_arg } [ COMMA ]
+    ;
+
+attr_arg
+    ::= IDENT [ EQ attr_value ]
+    |   INT_LIT
+    |   STRING_LIT
+    ;
+
+attr_value
+    ::= IDENT
+    |   INT_LIT
+    |   STRING_LIT
+    |   KW_TRUE
+    |   KW_FALSE
+    ;
+
+// =============================================================================
+// 3. Modules & Imports
+// =============================================================================
+
+mod_decl
+    ::= KW_MOD IDENT STMT_END
+    |   KW_MOD IDENT LBRACE program RBRACE
+    ;
+
+import_decl
+    ::= KW_IMPORT import_tree STMT_END
+    ;
+
+import_tree
+    ::= IDENT
+    |   IDENT KW_AS IDENT
+    |   IDENT COLON_COLON import_tail
+    ;
+
+import_tail
+    ::= STAR
+    |   LBRACE import_group_list RBRACE
+    |   import_tree
+    ;
+
+import_group_list
+    ::= import_tree { COMMA import_tree } [ COMMA ]
+    ;
+
+// =============================================================================
+// 4. Functions, Ownership Modes, Errors (`fails`), & Effects (`needs`)
+// =============================================================================
+
+fn_def
+    ::= fn_sig block
+    ;
+
+fn_sig
+    ::= fn_qualifiers KW_FN IDENT [ generic_params ] LPAREN [ param_list ] RPAREN [ ret_clause ] [ fails_clause ] [ needs_clause ] [ where_clause ]
+    |   KW_FN IDENT [ generic_params ] LPAREN [ param_list ] RPAREN [ ret_clause ] [ fails_clause ] [ needs_clause ] [ where_clause ]
+    ;
+
+fn_qualifiers
+    ::= KW_ASYNC
+    |   KW_UNSAFE
+    |   KW_CONST
+    |   KW_ASYNC KW_UNSAFE
+    |   KW_UNSAFE KW_ASYNC
+    ;
+
+param_list
+    ::= param { COMMA param } [ COMMA ]
+    ;
+
+// Ownership modes:
+//   `x: T`       -> shared borrow by default (equivalent to `view T`)
+//   `mut x: T`   -> exclusive mutable borrow (equivalent to `mut view T`)
+//   `move x: T`  -> explicit ownership transfer
+param
+    ::= IDENT COLON type_expr
+    |   KW_MUT IDENT COLON type_expr
+    |   KW_MOVE IDENT COLON type_expr
+    ;
+
+ret_clause
+    ::= ARROW type_expr
+    ;
+
+fails_clause
+    ::= KW_FAILS type_union
+    ;
+
+type_union
+    ::= type_expr { PIPE type_expr }
+    ;
+
+needs_clause
+    ::= KW_NEEDS effect_ref_list
+    ;
+
+effect_ref_list
+    ::= path_type { COMMA path_type }
+    ;
+
+where_clause
+    ::= KW_WHERE where_pred { COMMA where_pred } [ COMMA ]
+    ;
+
+where_pred
+    ::= IDENT COLON trait_bound_list
+    ;
+
+trait_bound_list
+    ::= path_type { PLUS path_type }
+    ;
+
+// =============================================================================
+// 5. Extern FFI, Statics, Constants, & Type Aliases
+// =============================================================================
+
+extern_item
+    ::= KW_EXTERN [ STRING_LIT ] fn_sig STMT_END
+    |   KW_EXTERN [ STRING_LIT ] LBRACE { extern_member } RBRACE
+    ;
+
+extern_member
+    ::= STMT_END
+    |   fn_sig STMT_END
+    ;
+
+static_def
+    ::= KW_STATIC IDENT COLON type_expr EQ expr STMT_END
+    |   KW_STATIC KW_MUT IDENT COLON type_expr EQ expr STMT_END
+    ;
+
+const_def
+    ::= KW_CONST IDENT COLON type_expr EQ expr STMT_END
+    ;
+
+type_alias_def
+    ::= KW_TYPE IDENT [ generic_params ] EQ type_expr STMT_END
+    ;
+
+// =============================================================================
+// 6. Structs, Enums, Traits, Impls, & Algebraic Effects
+// =============================================================================
+
+struct_def
+    ::= KW_STRUCT IDENT [ generic_params ] [ where_clause ] LBRACE [ field_def_list ] RBRACE
+    |   KW_STRUCT IDENT [ generic_params ] LPAREN [ type_list ] RPAREN STMT_END
+    |   KW_STRUCT IDENT [ generic_params ] STMT_END
+    ;
+
+field_def_list
+    ::= field_def { field_sep field_def } [ field_sep ]
+    ;
+
+field_sep
+    ::= COMMA
+    |   STMT_END
+    ;
+
+field_def
+    ::= [ visibility ] IDENT COLON type_expr
+    ;
+
+enum_def
+    ::= KW_ENUM IDENT [ generic_params ] [ where_clause ] LBRACE [ variant_list ] RBRACE
+    ;
+
+variant_list
+    ::= variant_def { field_sep variant_def } [ field_sep ]
+    ;
+
+variant_def
+    ::= IDENT
+    |   IDENT LPAREN [ type_list ] RPAREN
+    |   IDENT LBRACE [ field_def_list ] RBRACE
+    ;
+
+trait_def
+    ::= KW_TRAIT IDENT [ generic_params ] [ COLON trait_bound_list ] [ where_clause ] LBRACE { trait_member } RBRACE
+    ;
+
+trait_member
+    ::= STMT_END
+    |   attr_list trait_member_body
+    |   trait_member_body
+    ;
+
+trait_member_body
+    ::= fn_sig STMT_END
+    |   fn_sig block
+    |   KW_TYPE IDENT [ COLON trait_bound_list ] STMT_END
+    ;
+
+impl_def
+    ::= KW_IMPL [ generic_params ] type_expr [ KW_FOR type_expr ] [ where_clause ] LBRACE { impl_member } RBRACE
+    ;
+
+impl_member
+    ::= STMT_END
+    |   attr_list impl_member_body
+    |   impl_member_body
+    ;
+
+impl_member_body
+    ::= visibility fn_def
+    |   fn_def
+    |   type_alias_def
+    |   const_def
+    ;
+
+effect_def
+    ::= KW_EFFECT IDENT [ generic_params ] [ where_clause ] LBRACE { effect_member } RBRACE
+    ;
+
+effect_member
+    ::= STMT_END
+    |   fn_sig STMT_END
+    ;
+
+// =============================================================================
+// 7. Generics & Types
+// =============================================================================
+
+generic_params
+    ::= LT generic_param { COMMA generic_param } [ COMMA ] GT
+    ;
+
+generic_param
+    ::= IDENT [ COLON trait_bound_list ]
+    |   KW_CONST IDENT COLON type_expr
+    ;
+
+type_expr
+    ::= KW_MUT KW_VIEW non_mut_view_type
+    |   non_mut_view_type
+    ;
+
+non_mut_view_type
+    ::= KW_VIEW non_mut_view_type
+    |   AMP non_mut_view_type
+    |   AMP KW_MUT non_mut_view_type
+    |   STAR KW_CONST non_mut_view_type
+    |   STAR KW_MUT non_mut_view_type
+    |   atom_type
+    ;
+
+atom_type
+    ::= LPAREN RPAREN
+    |   LPAREN type_expr RPAREN
+    |   LPAREN type_expr COMMA [ type_list ] RPAREN
+    |   LBRACKET type_expr RBRACKET
+    |   LBRACKET type_expr STMT_END INT_LIT RBRACKET
+    |   KW_FN LPAREN [ type_list ] RPAREN [ ARROW atom_type ]
+    |   KW_SIMD LT type_expr COMMA INT_LIT GT
+    |   path_type
+    ;
+
+cast_type
+    ::= KW_MUT KW_VIEW non_mut_view_cast_type
+    |   non_mut_view_cast_type
+    ;
+
+non_mut_view_cast_type
+    ::= KW_VIEW non_mut_view_cast_type
+    |   AMP non_mut_view_cast_type
+    |   AMP KW_MUT non_mut_view_cast_type
+    |   STAR KW_CONST non_mut_view_cast_type
+    |   STAR KW_MUT non_mut_view_cast_type
+    |   IDENT
+    ;
+
+path_type
+    ::= type_path_seg { COLON_COLON type_path_seg }
+    ;
+
+type_path_seg
+    ::= IDENT [ LT type_arg_list GT ]
+    ;
+
+type_arg_list
+    ::= type_arg { COMMA type_arg } [ COMMA ]
+    ;
+
+type_arg
+    ::= type_expr
+    |   INT_LIT
+    ;
+
+type_list
+    ::= type_expr { COMMA type_expr } [ COMMA ]
+    ;
+
+// =============================================================================
+// 8. Blocks & Semicolon-Free Statements
+// =============================================================================
+
+block
+    ::= LBRACE block_body RBRACE
+    ;
+
+block_body
+    ::= /* empty */
+    |   block_stmt_list
+    |   block_stmt_list block_tail
+    |   block_tail
+    ;
+
+block_stmt_list
+    ::= block_stmt
+    |   block_stmt_list block_stmt
+    ;
+
+block_stmt
+    ::= STMT_END
+    |   let_stmt STMT_END
+    |   return_stmt STMT_END
+    |   break_stmt STMT_END
+    |   continue_stmt STMT_END
+    |   expr_without_block STMT_END
+    |   expr_with_block
+    |   while_stmt
+    |   for_stmt
+    ;
+
+block_tail
+    ::= expr_without_block
+    |   return_stmt
+    |   break_stmt
+    |   continue_stmt
+    ;
+
+let_stmt
+    ::= KW_LET pattern [ COLON type_expr ] EQ expr
+    ;
+
+return_stmt
+    ::= KW_RETURN [ expr ]
+    ;
+
+break_stmt
+    ::= KW_BREAK [ expr ]
+    ;
+
+continue_stmt
+    ::= KW_CONTINUE
+    ;
+
+// =============================================================================
+// 9. Control Flow & Unambiguous Header Closures
+// =============================================================================
+// Control headers (`if`, `while`, `for`, `match`) accept `header_expr`, which
+// allows unparenthesized trailing closures (`CLOSURE_OPEN ... RBRACE`) with
+// zero lookahead ambiguity against the control body (`LBRACE ... RBRACE`),
+// while forbidding unparenthesized struct literals.
+
+if_expr
+    ::= KW_IF header_expr block [ KW_ELSE else_branch ]
+    ;
+
+else_branch
+    ::= block
+    |   if_expr
+    ;
+
+while_stmt
+    ::= KW_WHILE header_expr block
+    ;
+
+for_stmt
+    ::= KW_FOR pattern KW_IN header_expr block
+    ;
+
+loop_expr
+    ::= KW_LOOP block
+    ;
+
+match_expr
+    ::= KW_MATCH header_expr LBRACE [ match_arm_list ] RBRACE
+    ;
+
+match_arm_list
+    ::= match_arm { match_arm_sep match_arm } [ match_arm_sep ]
+    ;
+
+match_arm_sep
+    ::= COMMA
+    |   STMT_END
+    ;
+
+match_arm
+    ::= pattern [ KW_IF expr ] FAT_ARROW expr
+    ;
+
+unsafe_block
+    ::= KW_UNSAFE block
+    ;
+
+provide_expr
+    ::= KW_PROVIDE provide_binding { COMMA provide_binding } block
+    ;
+
+provide_binding
+    ::= path_type EQ header_expr
+    ;
+
+try_expr
+    ::= KW_TRY block KW_CATCH LPAREN pattern RPAREN block
+    ;
+
+// =============================================================================
+// 10. Patterns
+// =============================================================================
+
+pattern
+    ::= or_pattern
+    ;
+
+or_pattern
+    ::= atomic_pattern { PIPE atomic_pattern }
+    ;
+
+atomic_pattern
+    ::= KW_MUT IDENT
+    |   INT_LIT
+    |   INT_LIT DOT_DOT INT_LIT
+    |   INT_LIT DOT_DOT_EQ INT_LIT
+    |   FLOAT_LIT
+    |   CHAR_LIT
+    |   STRING_LIT
+    |   KW_TRUE
+    |   KW_FALSE
+    |   MINUS INT_LIT
+    |   LPAREN [ pattern_list ] RPAREN
+    |   LBRACKET [ pattern_list ] RBRACKET
+    |   IDENT [ pattern_suffix ]
+    ;
+
+pattern_suffix
+    ::= LPAREN [ pattern_list ] RPAREN
+    |   LBRACE [ field_pattern_list ] RBRACE
+    |   COLON_COLON IDENT [ pattern_suffix ]
+    ;
+
+pattern_list
+    ::= pattern { COMMA pattern } [ COMMA ]
+    ;
+
+field_pattern_list
+    ::= field_pattern { COMMA field_pattern } [ COMMA ]
+    ;
+
+field_pattern
+    ::= IDENT [ COLON pattern ]
+    |   DOT_DOT
+    ;
+
+// =============================================================================
+// 11. Expressions (Full Precedence Hierarchy)
+// =============================================================================
+
+expr
+    ::= expr_without_block
+    |   expr_with_block
+    ;
+
+expr_with_block
+    ::= if_expr
+    |   match_expr
+    |   loop_expr
+    |   unsafe_block
+    |   provide_expr
+    |   try_expr
+    |   block
+    ;
+
+expr_without_block
+    ::= assign_expr
+    |   closure_expr
+    ;
+
+assign_expr
+    ::= range_expr [ assign_op expr ]
+    ;
+
+assign_op
+    ::= EQ
+    |   PLUS_EQ
+    |   MINUS_EQ
+    |   STAR_EQ
+    |   SLASH_EQ
+    |   PERCENT_EQ
+    ;
+
+range_expr
+    ::= logic_or_expr [ range_op logic_or_expr ]
+    ;
+
+range_op
+    ::= DOT_DOT
+    |   DOT_DOT_EQ
+    ;
+
+logic_or_expr
+    ::= logic_and_expr { PIPE_PIPE logic_and_expr }
+    ;
+
+logic_and_expr
+    ::= eq_expr { AMP_AMP eq_expr }
+    ;
+
+eq_expr
+    ::= rel_expr { eq_op rel_expr }
+    ;
+
+eq_op
+    ::= EQ_EQ
+    |   BANG_EQ
+    ;
+
+rel_expr
+    ::= bit_or_expr { rel_op bit_or_expr }
+    ;
+
+rel_op
+    ::= LT
+    |   LE
+    |   GT
+    |   GE
+    ;
+
+bit_or_expr
+    ::= bit_xor_expr { PIPE bit_xor_expr }
+    ;
+
+bit_xor_expr
+    ::= bit_and_expr { CARET bit_and_expr }
+    ;
+
+bit_and_expr
+    ::= shift_expr { AMP shift_expr }
+    ;
+
+shift_expr
+    ::= add_expr { shift_op add_expr }
+    ;
+
+shift_op
+    ::= SHL
+    |   SHR
+    ;
+
+add_expr
+    ::= mul_expr { add_op mul_expr }
+    ;
+
+add_op
+    ::= PLUS
+    |   MINUS
+    ;
+
+mul_expr
+    ::= cast_expr { mul_op cast_expr }
+    ;
+
+mul_op
+    ::= STAR
+    |   SLASH
+    |   PERCENT
+    ;
+
+cast_expr
+    ::= unary_expr { KW_AS cast_type }
+    ;
+
+unary_expr
+    ::= MINUS unary_expr
+    |   BANG unary_expr
+    |   TILDE unary_expr
+    |   STAR unary_expr
+    |   AMP unary_expr
+    |   AMP KW_MUT unary_expr
+    |   KW_AWAIT unary_expr
+    |   KW_MOVE unary_expr
+    |   postfix_expr
+    ;
+
+postfix_expr
+    ::= primary_expr { postfix_op }
+    ;
+
+postfix_op
+    ::= LPAREN [ arg_list ] RPAREN
+    |   DOT IDENT
+    |   DOT INT_LIT
+    |   DOT KW_AWAIT
+    |   LBRACKET expr RBRACKET
+    |   QUESTION
+    |   trailing_closure
+    ;
+
+// Unambiguous trailing closure using lexically distinct CLOSURE_OPEN:
+//   `items.any { |x| x > 0 }`
+//   `items.ready { || check() }`
+trailing_closure
+    ::= CLOSURE_OPEN PIPE [ closure_param_list ] PIPE block_body RBRACE
+    |   CLOSURE_OPEN PIPE_PIPE block_body RBRACE
+    ;
+
+// Standalone inline closure expression:
+//   `|x| x + 1`, `|x: i64| -> i64 { x + 1 }`, `|| 42`
+closure_expr
+    ::= PIPE [ closure_param_list ] PIPE [ ret_clause ] expr
+    |   PIPE_PIPE [ ret_clause ] expr
+    ;
+
+closure_param_list
+    ::= closure_param { COMMA closure_param } [ COMMA ]
+    ;
+
+closure_param
+    ::= IDENT [ COLON type_expr ]
+    |   KW_MUT IDENT [ COLON type_expr ]
+    |   KW_MOVE IDENT [ COLON type_expr ]
+    ;
+
+primary_expr
+    ::= INT_LIT
+    |   FLOAT_LIT
+    |   CHAR_LIT
+    |   STRING_LIT
+    |   interp_string
+    |   KW_TRUE
+    |   KW_FALSE
+    |   LPAREN RPAREN
+    |   LPAREN expr RPAREN
+    |   LPAREN expr COMMA [ arg_list ] RPAREN
+    |   LBRACKET RBRACKET
+    |   LBRACKET expr STMT_END expr RBRACKET
+    |   LBRACKET expr COMMA [ arg_list ] RBRACKET
+    |   LBRACKET expr RBRACKET
+    |   KW_SIMD LT type_expr COMMA INT_LIT GT COLON_COLON IDENT LPAREN [ arg_list ] RPAREN
+    |   IDENT [ primary_ident_suffix ]
+    ;
+
+primary_ident_suffix
+    ::= LBRACE [ field_init_list ] RBRACE
+    |   COLON_COLON path_expr_tail
+    ;
+
+path_expr_tail
+    ::= IDENT [ primary_ident_suffix ]
+    |   LT type_arg_list GT
+    ;
+
+field_init_list
+    ::= field_init { COMMA field_init } [ COMMA ]
+    ;
+
+field_init
+    ::= IDENT [ COLON expr ]
+    ;
+
+arg_list
+    ::= arg { COMMA arg } [ COMMA ]
+    ;
+
+arg
+    ::= expr
+    |   KW_MUT expr
+    ;
+
+interp_string
+    ::= INTERP_START expr { INTERP_MID expr } INTERP_END
+    ;
+
+// =============================================================================
+// 12. Header Expressions (Struct-Literal-Free, Trailing-Closure-Enabled)
+// =============================================================================
+// Used in `if`, `while`, `for`, `match`, and `provide` headers.
+// Identical precedence to `expr_without_block`, except unparenthesized struct
+// literals (`Ident { ... }`) are disallowed so `LBRACE` always starts the
+// control-flow body block while `CLOSURE_OPEN` unambiguously starts a trailing
+// closure.
+
+header_expr
+    ::= hdr_range_expr
+    ;
+
+hdr_range_expr
+    ::= hdr_logic_or_expr [ range_op hdr_logic_or_expr ]
+    ;
+
+hdr_logic_or_expr
+    ::= hdr_logic_and_expr { PIPE_PIPE hdr_logic_and_expr }
+    ;
+
+hdr_logic_and_expr
+    ::= hdr_eq_expr { AMP_AMP hdr_eq_expr }
+    ;
+
+hdr_eq_expr
+    ::= hdr_rel_expr { eq_op hdr_rel_expr }
+    ;
+
+hdr_rel_expr
+    ::= hdr_bit_or_expr { rel_op hdr_bit_or_expr }
+    ;
+
+hdr_bit_or_expr
+    ::= hdr_bit_xor_expr { PIPE hdr_bit_xor_expr }
+    ;
+
+hdr_bit_xor_expr
+    ::= hdr_bit_and_expr { CARET hdr_bit_and_expr }
+    ;
+
+hdr_bit_and_expr
+    ::= hdr_shift_expr { AMP hdr_shift_expr }
+    ;
+
+hdr_shift_expr
+    ::= hdr_add_expr { shift_op hdr_add_expr }
+    ;
+
+hdr_add_expr
+    ::= hdr_mul_expr { add_op hdr_mul_expr }
+    ;
+
+hdr_mul_expr
+    ::= hdr_cast_expr { mul_op hdr_cast_expr }
+    ;
+
+hdr_cast_expr
+    ::= hdr_unary_expr { KW_AS cast_type }
+    ;
+
+hdr_unary_expr
+    ::= MINUS hdr_unary_expr
+    |   BANG hdr_unary_expr
+    |   TILDE hdr_unary_expr
+    |   STAR hdr_unary_expr
+    |   AMP hdr_unary_expr
+    |   AMP KW_MUT hdr_unary_expr
+    |   KW_AWAIT hdr_unary_expr
+    |   KW_MOVE hdr_unary_expr
+    |   hdr_postfix_expr
+    ;
+
+hdr_postfix_expr
+    ::= hdr_primary_expr { postfix_op }
+    ;
+
+hdr_primary_expr
+    ::= INT_LIT
+    |   FLOAT_LIT
+    |   CHAR_LIT
+    |   STRING_LIT
+    |   interp_string
+    |   KW_TRUE
+    |   KW_FALSE
+    |   LPAREN RPAREN
+    |   LPAREN expr RPAREN
+    |   LPAREN expr COMMA [ arg_list ] RPAREN
+    |   LBRACKET RBRACKET
+    |   LBRACKET expr STMT_END expr RBRACKET
+    |   LBRACKET expr COMMA [ arg_list ] RBRACKET
+    |   LBRACKET expr RBRACKET
+    |   KW_SIMD LT type_expr COMMA INT_LIT GT COLON_COLON IDENT LPAREN [ arg_list ] RPAREN
+    |   IDENT [ hdr_path_suffix ]
+    ;
+
+hdr_path_suffix
+    ::= COLON_COLON hdr_path_tail
+    ;
+
+hdr_path_tail
+    ::= IDENT [ hdr_path_suffix ]
+    |   LT type_arg_list GT
+    ;

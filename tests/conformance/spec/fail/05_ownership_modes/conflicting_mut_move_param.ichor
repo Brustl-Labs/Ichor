@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: Combining `mut` and `move` modes on the same parameter is forbidden.
+
+fn bad_conflicting_mode(mut move x: i64) -> i64 {
+    x
+}

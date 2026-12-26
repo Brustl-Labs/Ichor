@@ -1,0 +1,8 @@
+// expect-error: parse
+// Negative fixture: Unclosed trailing closure in `while` header is rejected.
+
+fn unclosed_while_closure(items: Vec<i64>) {
+    while items.any { |x| x > 0 {
+        step()
+    }
+}

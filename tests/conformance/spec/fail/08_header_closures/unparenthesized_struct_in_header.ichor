@@ -1,0 +1,9 @@
+// expect-error: parse
+// Negative fixture: Unparenthesized struct literal in `if` header is rejected to preserve
+// zero-conflict LALR(1) parsing (must be parenthesized as `if (Point { x: 1 }).valid()`).
+
+fn unparenthesized_struct_in_if() {
+    if Point { x: 1 } {
+        do_work()
+    }
+}

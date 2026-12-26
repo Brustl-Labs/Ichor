@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: `needs` clause must follow `fails` clause (canonical signature ordering).
+
+fn wrong_clause_order(path: str) -> Config needs Logger fails IoError {
+    read_file(path)?
+}
