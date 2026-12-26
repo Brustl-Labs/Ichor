@@ -36,6 +36,9 @@ fn ex_cast() -> i64 { return 15; }      // a = inner_ex, b = ty_id
 fn ex_unsafe() -> i64 { return 16; }    // a = blk_id
 fn ex_array_lit() -> i64 { return 17; } // a = elem_list_start, b = elem_count
 fn ex_array_rep() -> i64 { return 18; } // a = val_ex, b = len
+fn ex_provide() -> i64 { return 19; }   // a = bind_start, b = bind_count, c = blk_id
+fn ex_race() -> i64 { return 20; }      // a = arm_blk_list_start, b = arm_count
+fn ex_verify() -> i64 { return 21; }    // a = blk_id, b = name_off, c = name_len
 
 // ============================================================================
 // Statement Node Kinds
@@ -105,6 +108,33 @@ struct Ast {
     // Import declarations: 2 i64s per import (path_off, path_len) stored as "a/b/c" in pool
     imports: I64Buf,
     import_count: i64,
+
+    // Struct @derive entries: 3 i64s per entry (struct_idx, trait_off, trait_len)
+    struct_derives: I64Buf,
+    struct_derive_count: i64,
+
+    // Per-function flags: 1 i64 per fn (bit 0 = @test)
+    fn_flags: I64Buf,
+
+    // Function `needs` clauses: 3 i64s per entry (fn_idx, eff_off, eff_len)
+    fn_needs: I64Buf,
+    fn_need_count: i64,
+
+    // Effect declarations: 4 i64s per effect (name_off, name_len, op_start, op_count)
+    effects: I64Buf,
+    effect_count: i64,
+
+    // Effect operations: 5 i64s per op (name_off, name_len, param_start, param_count, ret_ty)
+    effect_ops: I64Buf,
+    effect_op_count: i64,
+
+    // `provide` bindings: 3 i64s per binding (eff_off, eff_len, handler_ex)
+    provide_binds: I64Buf,
+    provide_bind_count: i64,
+
+    // Top-level `verify` blocks: 3 i64s per block (name_off, name_len, blk_id)
+    verify_blocks: I64Buf,
+    verify_block_count: i64,
 }
 
 fn ast_new() -> Ast {
@@ -135,6 +165,19 @@ fn ast_new() -> Ast {
         static_count: 0,
         imports: ib_new(),
         import_count: 0,
+        struct_derives: ib_new(),
+        struct_derive_count: 0,
+        fn_flags: ib_new(),
+        fn_needs: ib_new(),
+        fn_need_count: 0,
+        effects: ib_new(),
+        effect_count: 0,
+        effect_ops: ib_new(),
+        effect_op_count: 0,
+        provide_binds: ib_new(),
+        provide_bind_count: 0,
+        verify_blocks: ib_new(),
+        verify_block_count: 0,
     };
 }
 
@@ -153,6 +196,13 @@ fn ast_free(a: Ast) {
     ib_free(a.externs);
     ib_free(a.statics);
     ib_free(a.imports);
+    ib_free(a.struct_derives);
+    ib_free(a.fn_flags);
+    ib_free(a.fn_needs);
+    ib_free(a.effects);
+    ib_free(a.effect_ops);
+    ib_free(a.provide_binds);
+    ib_free(a.verify_blocks);
 }
 
 fn ast_intern(a: &mut Ast, src_ptr: u64, src_len: i64) -> i64 {

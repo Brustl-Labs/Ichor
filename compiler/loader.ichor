@@ -16,6 +16,7 @@ struct Loader {
     visited_pool: ByteBuf,
     visited_offs: I64Buf,
     visited_lens: I64Buf,
+    visited_hashes: I64Buf,
     visited_count: i64,
 }
 
@@ -24,6 +25,7 @@ fn loader_new() -> Loader {
         visited_pool: bb_new(),
         visited_offs: ib_new(),
         visited_lens: ib_new(),
+        visited_hashes: ib_new(),
         visited_count: 0,
     };
 }
@@ -32,6 +34,22 @@ fn loader_free(l: Loader) {
     bb_free(l.visited_pool);
     ib_free(l.visited_offs);
     ib_free(l.visited_lens);
+    ib_free(l.visited_hashes);
+}
+
+fn loader_hash_bytes(ptr: u64, len: i64) -> i64 {
+    let mut h = 2166136261 as u64;
+    let prime = 1099511628211 as u64;
+    let mut i = 0;
+    while i < len {
+        let b = mem_rt_read_u8(ptr, i) as u64;
+        h = (h ^ b) * prime;
+        i += 1;
+    }
+    h = h ^ (h >> (33 as u64));
+    h = h * (4902865225728275645 as u64);
+    h = h ^ (h >> (33 as u64));
+    return h as i64;
 }
 
 fn loader_is_visited(l: &Loader, path: &ByteBuf) -> bool {
@@ -47,12 +65,15 @@ fn loader_is_visited(l: &Loader, path: &ByteBuf) -> bool {
     return false;
 }
 
-fn loader_mark_visited(l: &mut Loader, path: &ByteBuf) {
+fn loader_mark_visited(l: &mut Loader, path: &ByteBuf, hash: i64) -> i64 {
+    let idx = l.visited_count;
     let off = l.visited_pool.len;
     bb_push_buf(&mut l.visited_pool, path);
     ib_push(&mut l.visited_offs, off);
     ib_push(&mut l.visited_lens, path.len);
+    ib_push(&mut l.visited_hashes, hash);
     l.visited_count += 1;
+    return idx;
 }
 
 fn path_parent_len(path: &ByteBuf) -> i64 {
@@ -104,7 +125,10 @@ fn resolve_import(current_file: &ByteBuf, rel_ptr: u64, rel_len: i64, out: &mut 
             done = true;
         } else {
             let mut next = dir_len - 1;
-            while next >= 0 && bb_byte_at(current_file, next) != 47 {
+            while next >= 0 {
+                if bb_byte_at(current_file, next) == 47 {
+                    break;
+                }
                 next -= 1;
             }
             if next <= 0 {
@@ -147,7 +171,7 @@ fn load_file_recursive(loader: &mut Loader, file_path: &ByteBuf, ast: &mut Ast) 
     if loader_is_visited(&*loader, file_path) {
         return 0;
     }
-    loader_mark_visited(&mut *loader, file_path);
+    let v_idx = loader_mark_visited(&mut *loader, file_path, 0);
 
     let fb = fs_read_file(file_path.ptr, file_path.len);
     if fb.err != 0 {
@@ -156,6 +180,9 @@ fn load_file_recursive(loader: &mut Loader, file_path: &ByteBuf, ast: &mut Ast) 
         stderr_write_cstr("\n");
         return 1;
     }
+
+    let content_hash = loader_hash_bytes(fb.ptr, fb.len);
+    ib_set(&mut loader.visited_hashes, v_idx, content_hash);
 
     let ts = lex_source(fb.ptr, fb.len);
     fs_free_file_bytes(fb);

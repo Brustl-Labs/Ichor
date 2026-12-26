@@ -451,6 +451,31 @@ fn cg_emit_expr(out: &mut ByteBuf, ast: &Ast, ex_id: i64) {
         } else {
             bb_push_cstr(&mut *out, "0");
         }
+    } else if kind == ex_provide() {
+        let tail = ast_blk_tail(ast, c);
+        if tail >= 0 {
+            bb_push_cstr(&mut *out, "(");
+            cg_emit_expr(&mut *out, ast, tail);
+            bb_push_cstr(&mut *out, ")");
+        } else {
+            bb_push_cstr(&mut *out, "0");
+        }
+    } else if kind == ex_race() {
+        if b > 0 {
+            let first_blk = ib_get(&ast.idx_list, a);
+            let tail = ast_blk_tail(ast, first_blk);
+            if tail >= 0 {
+                bb_push_cstr(&mut *out, "(");
+                cg_emit_expr(&mut *out, ast, tail);
+                bb_push_cstr(&mut *out, ")");
+            } else {
+                bb_push_cstr(&mut *out, "0");
+            }
+        } else {
+            bb_push_cstr(&mut *out, "0");
+        }
+    } else if kind == ex_verify() {
+        bb_push_cstr(&mut *out, "0");
     } else if kind == ex_call() {
         if bb_slice_eq_cstr(&ast.pool, a, b, "box_new") {
             let box_ty = ast_ex_ty(ast, ex_id);
@@ -463,6 +488,8 @@ fn cg_emit_expr(out: &mut ByteBuf, ast: &Ast, ex_id: i64) {
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_f64")
             || bb_slice_eq_cstr(&ast.pool, a, b, "print_bool")
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_bool")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "assert")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "assume")
         {
             bb_push_cstr(&mut *out, "ichor_");
             bb_push_slice(&mut *out, &ast.pool, a, b);
@@ -541,11 +568,47 @@ fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
             cg_emit_expr(&mut *out, ast, sb);
             bb_push_cstr(&mut *out, ";\n");
         } else if sk == st_expr() {
-            if ast_ex_kind(ast, sa) == ex_unsafe() {
+            let ek = ast_ex_kind(ast, sa);
+            if ek == ex_unsafe() || ek == ex_verify() {
                 let ublk = ast_ex_a(ast, sa);
                 cg_emit_indent(&mut *out, depth);
                 bb_push_cstr(&mut *out, "{\n");
                 cg_emit_block(&mut *out, ast, ublk, depth + 1);
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "}\n");
+            } else if ek == ex_provide() {
+                let b_start = ast_ex_a(ast, sa);
+                let b_count = ast_ex_b(ast, sa);
+                let pblk = ast_ex_c(ast, sa);
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "{\n");
+                let mut bi = 0;
+                while bi < b_count {
+                    let hex = ib_get(&ast.provide_binds, (b_start + bi) * 3 + 2);
+                    cg_emit_indent(&mut *out, depth + 1);
+                    bb_push_cstr(&mut *out, "(void)(");
+                    cg_emit_expr(&mut *out, ast, hex);
+                    bb_push_cstr(&mut *out, ");\n");
+                    bi += 1;
+                }
+                cg_emit_block(&mut *out, ast, pblk, depth + 1);
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "}\n");
+            } else if ek == ex_race() {
+                let a_start = ast_ex_a(ast, sa);
+                let a_count = ast_ex_b(ast, sa);
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "{\n");
+                let mut ri = 0;
+                while ri < a_count {
+                    let ablk = ib_get(&ast.idx_list, a_start + ri);
+                    cg_emit_indent(&mut *out, depth + 1);
+                    bb_push_cstr(&mut *out, "{\n");
+                    cg_emit_block(&mut *out, ast, ablk, depth + 2);
+                    cg_emit_indent(&mut *out, depth + 1);
+                    bb_push_cstr(&mut *out, "}\n");
+                    ri += 1;
+                }
                 cg_emit_indent(&mut *out, depth);
                 bb_push_cstr(&mut *out, "}\n");
             } else {
@@ -594,11 +657,47 @@ fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
     }
 
     if tail >= 0 {
-        if ast_ex_kind(ast, tail) == ex_unsafe() {
+        let tek = ast_ex_kind(ast, tail);
+        if tek == ex_unsafe() || tek == ex_verify() {
             let ublk = ast_ex_a(ast, tail);
             cg_emit_indent(&mut *out, depth);
             bb_push_cstr(&mut *out, "{\n");
             cg_emit_block(&mut *out, ast, ublk, depth + 1);
+            cg_emit_indent(&mut *out, depth);
+            bb_push_cstr(&mut *out, "}\n");
+        } else if tek == ex_provide() {
+            let b_start = ast_ex_a(ast, tail);
+            let b_count = ast_ex_b(ast, tail);
+            let pblk = ast_ex_c(ast, tail);
+            cg_emit_indent(&mut *out, depth);
+            bb_push_cstr(&mut *out, "{\n");
+            let mut bi = 0;
+            while bi < b_count {
+                let hex = ib_get(&ast.provide_binds, (b_start + bi) * 3 + 2);
+                cg_emit_indent(&mut *out, depth + 1);
+                bb_push_cstr(&mut *out, "(void)(");
+                cg_emit_expr(&mut *out, ast, hex);
+                bb_push_cstr(&mut *out, ");\n");
+                bi += 1;
+            }
+            cg_emit_block(&mut *out, ast, pblk, depth + 1);
+            cg_emit_indent(&mut *out, depth);
+            bb_push_cstr(&mut *out, "}\n");
+        } else if tek == ex_race() {
+            let a_start = ast_ex_a(ast, tail);
+            let a_count = ast_ex_b(ast, tail);
+            cg_emit_indent(&mut *out, depth);
+            bb_push_cstr(&mut *out, "{\n");
+            let mut ri = 0;
+            while ri < a_count {
+                let ablk = ib_get(&ast.idx_list, a_start + ri);
+                cg_emit_indent(&mut *out, depth + 1);
+                bb_push_cstr(&mut *out, "{\n");
+                cg_emit_block(&mut *out, ast, ablk, depth + 2);
+                cg_emit_indent(&mut *out, depth + 1);
+                bb_push_cstr(&mut *out, "}\n");
+                ri += 1;
+            }
             cg_emit_indent(&mut *out, depth);
             bb_push_cstr(&mut *out, "}\n");
         } else {
@@ -646,13 +745,15 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     bb_push_cstr(&mut out, "/* Generated by ichorc (Self-Hosted Ichor Compiler) */\n");
     bb_push_cstr(&mut out, "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
 
-    // Built-in print helpers
+    // Built-in print & verify helpers
     bb_push_cstr(&mut out, "static inline void ichor_print_i64(int64_t v) { printf(\"%lld\", (long long)v); }\n");
     bb_push_cstr(&mut out, "static inline void ichor_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
     bb_push_cstr(&mut out, "static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
     bb_push_cstr(&mut out, "static inline void ichor_println_f64(double v) { printf(\"%.6f\\n\", v); }\n");
     bb_push_cstr(&mut out, "static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
-    bb_push_cstr(&mut out, "static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n\n");
+    bb_push_cstr(&mut out, "static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
+    bb_push_cstr(&mut out, "static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"ichor verify assertion failed\\n\"); abort(); } }\n");
+    bb_push_cstr(&mut out, "static inline void ichor_assume(bool cond) { (void)cond; }\n\n");
 
     if needs_rt {
         cg_emit_rt_bridge(&mut out);
@@ -693,6 +794,63 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
 
     // Box<T> allocation helpers
     cg_emit_box_helpers(&mut out, ast);
+
+    // @derive generated helpers (PartialEq, Clone, Default)
+    let mut ds = 0;
+    while ds < ast.struct_count {
+        let snoff = ib_get(&ast.structs, ds * 4);
+        let snlen = ib_get(&ast.structs, ds * 4 + 1);
+        let sf_start = ib_get(&ast.structs, ds * 4 + 2);
+        let sf_count = ib_get(&ast.structs, ds * 4 + 3);
+        if sema_struct_has_derive(ast, ds, "PartialEq") {
+            bb_push_cstr(&mut out, "static inline bool ichor_fn_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "_eq(const ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "* a, const ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "* b) { return ");
+            if sf_count == 0 {
+                bb_push_cstr(&mut out, "true");
+            } else {
+                let mut fi = 0;
+                while fi < sf_count {
+                    if fi > 0 { bb_push_cstr(&mut out, " && "); }
+                    let foff = ib_get(&ast.struct_fields, (sf_start + fi) * 3);
+                    let flen = ib_get(&ast.struct_fields, (sf_start + fi) * 3 + 1);
+                    bb_push_cstr(&mut out, "(a->");
+                    bb_push_slice(&mut out, &ast.pool, foff, flen);
+                    bb_push_cstr(&mut out, " == b->");
+                    bb_push_slice(&mut out, &ast.pool, foff, flen);
+                    bb_push_cstr(&mut out, ")");
+                    fi += 1;
+                }
+            }
+            bb_push_cstr(&mut out, "; }\n");
+        }
+        if sema_struct_has_derive(ast, ds, "Clone") {
+            bb_push_cstr(&mut out, "static inline ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, " ichor_fn_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "_clone(const ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "* a) { return *a; }\n");
+        }
+        if sema_struct_has_derive(ast, ds, "Default") {
+            bb_push_cstr(&mut out, "static inline ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, " ichor_fn_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, "_default(void) { ichor_struct_");
+            bb_push_slice(&mut out, &ast.pool, snoff, snlen);
+            bb_push_cstr(&mut out, " z; memset(&z, 0, sizeof(z)); return z; }\n");
+        }
+        ds += 1;
+    }
+    if ast.struct_derive_count > 0 {
+        bb_push_cstr(&mut out, "\n");
+    }
 
     // Extern "C" declarations (skip ichor_rt_* already defined by bridge)
     let mut e = 0;
@@ -769,6 +927,18 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
         fb += 1;
     }
 
+    // Emit top-level `verify` blocks
+    let mut vb = 0;
+    while vb < ast.verify_block_count {
+        bb_push_cstr(&mut out, "static void ichor_verify_");
+        bb_push_i64(&mut out, vb);
+        bb_push_cstr(&mut out, "(void) {\n");
+        let vblk = ib_get(&ast.verify_blocks, vb * 3 + 2);
+        cg_emit_block(&mut out, ast, vblk, 1);
+        bb_push_cstr(&mut out, "}\n\n");
+        vb += 1;
+    }
+
     // Emit C main entry point
     let mut m = 0;
     while m < ast.fn_count {
@@ -781,6 +951,13 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
                 bb_push_cstr(&mut out, "    ichor_rt_init_args(argc, argv);\n");
             } else {
                 bb_push_cstr(&mut out, "    (void)argc; (void)argv;\n");
+            }
+            let mut vi = 0;
+            while vi < ast.verify_block_count {
+                bb_push_cstr(&mut out, "    ichor_verify_");
+                bb_push_i64(&mut out, vi);
+                bb_push_cstr(&mut out, "();\n");
+                vi += 1;
             }
             if ret_ty < 0 || ast_ty_kind(ast, ret_ty) == ty_unit() {
                 bb_push_cstr(&mut out, "    ichor_fn_main();\n    return 0;\n");

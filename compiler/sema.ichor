@@ -15,6 +15,10 @@ struct Sema {
     loc_lens: I64Buf,
     loc_tys: I64Buf,
     loc_count: i64,
+    // Active effect environment (from `needs` and `provide`)
+    eff_offs: I64Buf,
+    eff_lens: I64Buf,
+    eff_count: i64,
     unsafe_depth: i64,
     errors: i64,
 }
@@ -25,6 +29,9 @@ fn sema_new() -> Sema {
         loc_lens: ib_new(),
         loc_tys: ib_new(),
         loc_count: 0,
+        eff_offs: ib_new(),
+        eff_lens: ib_new(),
+        eff_count: 0,
         unsafe_depth: 0,
         errors: 0,
     };
@@ -34,6 +41,81 @@ fn sema_free(s: Sema) {
     ib_free(s.loc_offs);
     ib_free(s.loc_lens);
     ib_free(s.loc_tys);
+    ib_free(s.eff_offs);
+    ib_free(s.eff_lens);
+}
+
+fn sema_push_effect(s: &mut Sema, off: i64, len: i64) {
+    ib_push(&mut s.eff_offs, off);
+    ib_push(&mut s.eff_lens, len);
+    s.eff_count += 1;
+}
+
+fn sema_pop_effects(s: &mut Sema, mark: i64) {
+    ib_truncate(&mut s.eff_offs, mark);
+    ib_truncate(&mut s.eff_lens, mark);
+    s.eff_count = mark;
+}
+
+fn sema_has_effect(s: &Sema, ast: &Ast, off: i64, len: i64) -> bool {
+    let mut i = s.eff_count - 1;
+    while i >= 0 {
+        if bb_slice_eq(&ast.pool, ib_get(&s.eff_offs, i), ib_get(&s.eff_lens, i), &ast.pool, off, len) {
+            return true;
+        }
+        i -= 1;
+    }
+    return false;
+}
+
+fn sema_struct_has_derive(ast: &Ast, sidx: i64, trait_name: *const u8) -> bool {
+    let mut i = 0;
+    while i < ast.struct_derive_count {
+        if ib_get(&ast.struct_derives, i * 3) == sidx {
+            let toff = ib_get(&ast.struct_derives, i * 3 + 1);
+            let tlen = ib_get(&ast.struct_derives, i * 3 + 2);
+            if bb_slice_eq_cstr(&ast.pool, toff, tlen, trait_name) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn sema_is_known_derive(ast: &Ast, off: i64, len: i64) -> bool {
+    return bb_slice_eq_cstr(&ast.pool, off, len, "Debug")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Clone")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Copy")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "PartialEq")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Eq")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "PartialOrd")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Ord")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Hash")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "Default");
+}
+
+fn sema_find_derive_helper_ret(ast: &mut Ast, off: i64, len: i64) -> i64 {
+    let mut i = 0;
+    while i < ast.struct_count {
+        let so = ib_get(&ast.structs, i * 4);
+        let sl = ib_get(&ast.structs, i * 4 + 1);
+        if len > sl + 1 && bb_slice_eq(&ast.pool, off, sl, &ast.pool, so, sl) {
+            let rem_off = off + sl;
+            let rem_len = len - sl;
+            if bb_slice_eq_cstr(&ast.pool, rem_off, rem_len, "_eq") && sema_struct_has_derive(&*ast, i, "PartialEq") {
+                return sema_mk_named(&mut *ast, "bool");
+            }
+            if bb_slice_eq_cstr(&ast.pool, rem_off, rem_len, "_clone") && sema_struct_has_derive(&*ast, i, "Clone") {
+                return ast_add_ty(&mut *ast, ty_named(), so, sl);
+            }
+            if bb_slice_eq_cstr(&ast.pool, rem_off, rem_len, "_default") && sema_struct_has_derive(&*ast, i, "Default") {
+                return ast_add_ty(&mut *ast, ty_named(), so, sl);
+            }
+        }
+        i += 1;
+    }
+    return -1;
 }
 
 fn sema_push_local(s: &mut Sema, off: i64, len: i64, ty_id: i64) {
@@ -211,6 +293,35 @@ fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
         s.unsafe_depth += 1;
         res_ty = sema_check_block(&mut *s, &mut *ast, a);
         s.unsafe_depth -= 1;
+    } else if kind == ex_provide() {
+        let emark = s.eff_count;
+        let mut bi = 0;
+        while bi < b {
+            let idx = a + bi;
+            let eoff = ib_get(&ast.provide_binds, idx * 3);
+            let elen = ib_get(&ast.provide_binds, idx * 3 + 1);
+            let hex = ib_get(&ast.provide_binds, idx * 3 + 2);
+            sema_check_expr(&mut *s, &mut *ast, hex);
+            sema_push_effect(&mut *s, eoff, elen);
+            bi += 1;
+        }
+        res_ty = sema_check_block(&mut *s, &mut *ast, c);
+        sema_pop_effects(&mut *s, emark);
+    } else if kind == ex_race() {
+        let mut arm_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+        let mut ri = 0;
+        while ri < b {
+            let ablk = ib_get(&ast.idx_list, a + ri);
+            let t = sema_check_block(&mut *s, &mut *ast, ablk);
+            if ri == 0 {
+                arm_ty = t;
+            }
+            ri += 1;
+        }
+        res_ty = arm_ty;
+    } else if kind == ex_verify() {
+        sema_check_block(&mut *s, &mut *ast, a);
+        res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
     } else if kind == ex_struct_lit() {
         let mut i = 0;
         while i < d {
@@ -280,28 +391,52 @@ fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_f64")
             || bb_slice_eq_cstr(&ast.pool, a, b, "print_bool")
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_bool")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "assert")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "assume")
         {
             res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
         } else {
             let fidx = sema_find_fn(&*ast, a, b);
             if fidx >= 0 {
+                // Verify all `needs` effects of callee are satisfied in current scope
+                let mut ni = 0;
+                while ni < ast.fn_need_count {
+                    if ib_get(&ast.fn_needs, ni * 3) == fidx {
+                        let eoff = ib_get(&ast.fn_needs, ni * 3 + 1);
+                        let elen = ib_get(&ast.fn_needs, ni * 3 + 2);
+                        if !sema_has_effect(&*s, &*ast, eoff, elen) {
+                            stderr_write_cstr("ichorc: error[E0701]: unhandled effect `");
+                            stderr_write(ast.pool.ptr + (eoff as u64), elen);
+                            stderr_write_cstr("` required by `");
+                            stderr_write(ast.pool.ptr + (a as u64), b);
+                            stderr_writeln_cstr("`");
+                            s.errors += 1;
+                        }
+                    }
+                    ni += 1;
+                }
                 res_ty = ib_get(&ast.fns, fidx * 7 + 4);
             } else {
-                let eidx = sema_find_extern(&*ast, a, b);
-                if eidx >= 0 {
-                    if s.unsafe_depth == 0 {
-                        stderr_write_cstr("ichorc: error[E0403]: call to extern FFI function `");
-                        stderr_write(ast.pool.ptr + (a as u64), b);
-                        stderr_writeln_cstr("` requires an `unsafe` block");
-                        s.errors += 1;
-                    }
-                    res_ty = ib_get(&ast.externs, eidx * 5 + 4);
+                let dret = sema_find_derive_helper_ret(&mut *ast, a, b);
+                if dret >= 0 {
+                    res_ty = dret;
                 } else {
-                    stderr_write_cstr("ichorc: error[E0204]: undefined function `");
-                    stderr_write(ast.pool.ptr + (a as u64), b);
-                    stderr_writeln_cstr("`");
-                    s.errors += 1;
-                    res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                    let eidx = sema_find_extern(&*ast, a, b);
+                    if eidx >= 0 {
+                        if s.unsafe_depth == 0 {
+                            stderr_write_cstr("ichorc: error[E0403]: call to extern FFI function `");
+                            stderr_write(ast.pool.ptr + (a as u64), b);
+                            stderr_writeln_cstr("` requires an `unsafe` block");
+                            s.errors += 1;
+                        }
+                        res_ty = ib_get(&ast.externs, eidx * 5 + 4);
+                    } else {
+                        stderr_write_cstr("ichorc: error[E0204]: undefined function `");
+                        stderr_write(ast.pool.ptr + (a as u64), b);
+                        stderr_writeln_cstr("`");
+                        s.errors += 1;
+                        res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                    }
                 }
             }
         }
@@ -370,6 +505,20 @@ fn sema_check_block(s: &mut Sema, ast: &mut Ast, blk_id: i64) -> i64 {
 fn sema_check_program(ast: &mut Ast) -> i64 {
     let mut s = sema_new();
 
+    // Validate @derive traits on structs
+    let mut di = 0;
+    while di < ast.struct_derive_count {
+        let toff = ib_get(&ast.struct_derives, di * 3 + 1);
+        let tlen = ib_get(&ast.struct_derives, di * 3 + 2);
+        if !sema_is_known_derive(&*ast, toff, tlen) {
+            stderr_write_cstr("ichorc: error[E0209]: unknown `@derive` trait `");
+            stderr_write(ast.pool.ptr + (toff as u64), tlen);
+            stderr_writeln_cstr("`");
+            s.errors += 1;
+        }
+        di += 1;
+    }
+
     // Check every function body
     let mut i = 0;
     while i < ast.fn_count {
@@ -379,6 +528,7 @@ fn sema_check_program(ast: &mut Ast) -> i64 {
         let is_unsafe = ib_get(&ast.fns, i * 7 + 6);
 
         let mark = s.loc_count;
+        let emark = s.eff_count;
         let mut p = 0;
         while p < p_count {
             let pidx = p_start + p;
@@ -388,6 +538,16 @@ fn sema_check_program(ast: &mut Ast) -> i64 {
             sema_push_local(&mut s, poff, plen, pty);
             p += 1;
         }
+        // Push function's `needs` effects into active effect scope
+        let mut ni = 0;
+        while ni < ast.fn_need_count {
+            if ib_get(&ast.fn_needs, ni * 3) == i {
+                let eoff = ib_get(&ast.fn_needs, ni * 3 + 1);
+                let elen = ib_get(&ast.fn_needs, ni * 3 + 2);
+                sema_push_effect(&mut s, eoff, elen);
+            }
+            ni += 1;
+        }
         if is_unsafe != 0 {
             s.unsafe_depth += 1;
         }
@@ -395,8 +555,17 @@ fn sema_check_program(ast: &mut Ast) -> i64 {
         if is_unsafe != 0 {
             s.unsafe_depth -= 1;
         }
+        sema_pop_effects(&mut s, emark);
         sema_pop_to(&mut s, mark);
         i += 1;
+    }
+
+    // Check top-level `verify` blocks
+    let mut vi = 0;
+    while vi < ast.verify_block_count {
+        let vblk = ib_get(&ast.verify_blocks, vi * 3 + 2);
+        sema_check_block(&mut s, &mut *ast, vblk);
+        vi += 1;
     }
 
     let errs = s.errors;

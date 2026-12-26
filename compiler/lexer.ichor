@@ -31,6 +31,12 @@ fn tk_unsafe() -> i64 { return 24; }
 fn tk_extern() -> i64 { return 25; }
 fn tk_static() -> i64 { return 26; }
 fn tk_const() -> i64 { return 27; }
+fn tk_needs() -> i64 { return 28; }
+fn tk_provide() -> i64 { return 29; }
+fn tk_race() -> i64 { return 30; }
+fn tk_verify() -> i64 { return 31; }
+fn tk_effect() -> i64 { return 32; }
+fn tk_pub() -> i64 { return 33; }
 
 // Operators & punctuation (40..99)
 fn tk_plus() -> i64 { return 40; }
@@ -146,6 +152,12 @@ fn classify_keyword(src_ptr: u64, off: i64, len: i64) -> i64 {
     if bytes_eq_cstr(p, len, "extern") { return tk_extern(); }
     if bytes_eq_cstr(p, len, "static") { return tk_static(); }
     if bytes_eq_cstr(p, len, "const") { return tk_const(); }
+    if bytes_eq_cstr(p, len, "needs") { return tk_needs(); }
+    if bytes_eq_cstr(p, len, "provide") { return tk_provide(); }
+    if bytes_eq_cstr(p, len, "race") { return tk_race(); }
+    if bytes_eq_cstr(p, len, "verify") { return tk_verify(); }
+    if bytes_eq_cstr(p, len, "effect") { return tk_effect(); }
+    if bytes_eq_cstr(p, len, "pub") { return tk_pub(); }
     return tk_ident();
 }
 

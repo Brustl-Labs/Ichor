@@ -291,3 +291,431 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn build_stage2_in(dir: &Path) -> PathBuf {
+    let root = workspace_root();
+    let compiler_entry = root.join("compiler/main.ichor");
+    let stage1 = dir.join("ichorc_stage1");
+    let stage2 = dir.join("ichorc_stage2");
+    compile_with_stage0(&compiler_entry, &stage1);
+    let s1_build = Command::new(&stage1)
+        .current_dir(&root)
+        .args(["build", "compiler/main.ichor", "--opt=1", "-o"])
+        .arg(&stage2)
+        .output()
+        .expect("stage1 build stage2");
+    assert!(
+        s1_build.status.success(),
+        "Stage 1 failed to build Stage 2: {}",
+        String::from_utf8_lossy(&s1_build.stderr)
+    );
+    stage2
+}
+
+#[test]
+fn test_stage2_direct_native_elf64_and_wasm_emission() {
+    let root = workspace_root();
+    let dir = fresh_temp_dir("native_wasm");
+    let stage2 = build_stage2_in(&dir);
+
+    // 1. Direct native x86_64 ELF64 emission on Linux x86_64
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let hello_elf = dir.join("hello_native");
+        let b = Command::new(&stage2)
+            .current_dir(&root)
+            .args(["build", "examples/hello.ichor", "--backend=native", "-o"])
+            .arg(&hello_elf)
+            .output()
+            .expect("stage2 build --backend=native");
+        assert!(
+            b.status.success(),
+            "Stage 2 native ELF64 build failed: {}",
+            String::from_utf8_lossy(&b.stderr)
+        );
+        let bytes = fs::read(&hello_elf).expect("read hello_native");
+        assert!(bytes.len() > 120 && &bytes[0..4] == b"\x7fELF", "expected valid ELF64 header");
+        let run = Command::new(&hello_elf).output().expect("run hello_native");
+        assert!(run.status.success(), "hello_native exited with {:?}", run.status.code());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "55");
+
+        // Custom program with loops, break/continue, and return code via --emit=elf
+        let loop_src = dir.join("loop_native.ichor");
+        let loop_elf = dir.join("loop_native");
+        fs::write(
+            &loop_src,
+            r#"
+fn sum_even(limit: i64) -> i64 {
+    let mut i = 0;
+    let mut acc = 0;
+    while i < 100 {
+        i += 1;
+        if i > limit {
+            break;
+        }
+        if (i % 2) != 0 {
+            continue;
+        }
+        acc += i;
+    }
+    return acc;
+}
+fn main() -> i64 {
+    println_i64(sum_even(10));
+    return 0;
+}
+"#,
+        )
+        .expect("write loop_native.ichor");
+        let b2 = Command::new(&stage2)
+            .args(["build"])
+            .arg(&loop_src)
+            .args(["--emit=elf", "-o"])
+            .arg(&loop_elf)
+            .output()
+            .expect("stage2 build --emit=elf");
+        assert!(b2.status.success(), "loop_native build failed: {}", String::from_utf8_lossy(&b2.stderr));
+        let r2 = Command::new(&loop_elf).output().expect("run loop_native");
+        assert!(r2.status.success());
+        assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), "30");
+    }
+
+    // 2. Direct WebAssembly 1.0 (.wasm) emission
+    let wasm_src = dir.join("wasm_math.ichor");
+    let wasm_out = dir.join("wasm_math.wasm");
+    fs::write(
+        &wasm_src,
+        r#"
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+fn sum_to(n: i64) -> i64 {
+    let mut i = 1;
+    let mut acc = 0;
+    while i <= n {
+        acc += i;
+        i += 1;
+    }
+    return acc;
+}
+"#,
+    )
+    .expect("write wasm_math.ichor");
+    let wb = Command::new(&stage2)
+        .args(["build"])
+        .arg(&wasm_src)
+        .args(["--emit=wasm", "-o"])
+        .arg(&wasm_out)
+        .output()
+        .expect("stage2 build --emit=wasm");
+    assert!(
+        wb.status.success(),
+        "Stage 2 Wasm build failed: {}",
+        String::from_utf8_lossy(&wb.stderr)
+    );
+    let wbytes = fs::read(&wasm_out).expect("read wasm_math.wasm");
+    assert!(
+        wbytes.len() > 8 && &wbytes[0..8] == b"\x00asm\x01\x00\x00\x00",
+        "expected valid WebAssembly 1.0 magic & version"
+    );
+
+    // If node is installed, validate and execute exported Wasm functions end-to-end
+    if let Ok(node_check) = Command::new("node").arg("--version").output() {
+        if node_check.status.success() {
+            let script = format!(
+                "const fs=require('fs');const b=fs.readFileSync({});if(!WebAssembly.validate(b))process.exit(2);WebAssembly.instantiate(b).then(m=>{{const e=m.instance.exports;console.log(e.fib(10n).toString()+','+e.sum_to(10n).toString());}});",
+                serde_json_escape(&wasm_out.display().to_string())
+            );
+            let nrun = Command::new("node").args(["-e", &script]).output().expect("run node wasm");
+            assert!(
+                nrun.status.success(),
+                "node Wasm execution failed: {}",
+                String::from_utf8_lossy(&nrun.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&nrun.stdout).trim(), "55,55");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn serde_json_escape(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[test]
+fn test_stage2_selfhosted_borrowck_diagnostics() {
+    let dir = fresh_temp_dir("borrowck");
+    let stage2 = build_stage2_in(&dir);
+
+    let cases = [
+        (
+            "move_after_use.ichor",
+            "struct Own { x: i64 }\nfn consume(o: Own) {}\nfn main() { let a = Own { x: 1 }; consume(a); consume(a); }\n",
+            "E0301",
+        ),
+        (
+            "assign_immut.ichor",
+            "fn main() { let x = 1; x = 2; }\n",
+            "E0302",
+        ),
+        (
+            "mut_borrow_immut.ichor",
+            "fn touch(p: &mut i64) { *p = 2; }\nfn main() { let x = 1; touch(&mut x); }\n",
+            "E0303",
+        ),
+        (
+            "assign_while_borrowed.ichor",
+            "fn main() { let mut x = 1; let r = &x; x = 2; }\n",
+            "E0304",
+        ),
+        (
+            "double_mut_borrow.ichor",
+            "fn pair(a: &mut i64, b: &mut i64) {}\nfn main() { let mut x = 1; pair(&mut x, &mut x); }\n",
+            "E0305",
+        ),
+        (
+            "imm_while_mut_borrowed.ichor",
+            "fn main() { let mut x = 1; let r1 = &mut x; let r2 = &x; }\n",
+            "E0306",
+        ),
+    ];
+
+    for (name, src, expected_code) in cases {
+        let p = dir.join(name);
+        fs::write(&p, src).expect("write borrowck negative case");
+        let out = Command::new(&stage2)
+            .args(["check"])
+            .arg(&p)
+            .output()
+            .expect("run stage2 check");
+        assert!(
+            !out.status.success(),
+            "Stage 2 borrowck should reject {} ({})",
+            name,
+            expected_code
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "expected {} for {}, got:\n{}",
+            expected_code,
+            name,
+            stderr
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_incremental_cache_and_affected_tests() {
+    let dir = fresh_temp_dir("incremental");
+    let stage2 = build_stage2_in(&dir);
+    let cache_dir = dir.join("cache");
+
+    let lib_a = dir.join("lib_a.ichor");
+    let lib_b = dir.join("lib_b.ichor");
+    let test_a = dir.join("test_a.ichor");
+    let test_b = dir.join("test_b.ichor");
+
+    fs::write(&lib_a, "fn val_a() -> i64 { return 10; }\n").expect("write lib_a");
+    fs::write(&lib_b, "fn val_b() -> i64 { return 20; }\n").expect("write lib_b");
+    fs::write(&test_a, "import lib_a;\nfn main() -> i64 { return val_a(); }\n").expect("write test_a");
+    fs::write(&test_b, "import lib_b;\nfn main() -> i64 { return val_b(); }\n").expect("write test_b");
+
+    let cache_arg = format!("--cache-dir={}", cache_dir.display());
+
+    // 1. Incremental check: cold miss -> warm hit -> edit -> miss
+    let c1 = Command::new(&stage2)
+        .args(["check"])
+        .arg(&test_a)
+        .args(["--incremental", &cache_arg])
+        .output()
+        .expect("check 1");
+    assert!(c1.status.success(), "check 1 failed: {}", String::from_utf8_lossy(&c1.stderr));
+    assert!(!String::from_utf8_lossy(&c1.stdout).contains("incremental cache hit"));
+
+    let c2 = Command::new(&stage2)
+        .args(["check"])
+        .arg(&test_a)
+        .args(["--incremental", &cache_arg])
+        .output()
+        .expect("check 2");
+    assert!(c2.status.success());
+    assert!(
+        String::from_utf8_lossy(&c2.stdout).contains("incremental cache hit (2 modules unchanged)"),
+        "expected cache hit, got: {}",
+        String::from_utf8_lossy(&c2.stdout)
+    );
+
+    // 2. Affected-test selection: cold (both AFFECTED) -> clean (both SKIPPED) -> edit lib_a (test_a AFFECTED, test_b SKIPPED)
+    let a1 = Command::new(&stage2)
+        .args(["affected-tests", &cache_arg])
+        .arg(&test_a)
+        .arg(&test_b)
+        .output()
+        .expect("affected 1");
+    assert!(a1.status.success());
+    let a1_out = String::from_utf8_lossy(&a1.stdout);
+    assert!(a1_out.contains("AFFECTED:") && !a1_out.contains("SKIPPED:"), "cold affected output: {}", a1_out);
+
+    let a2 = Command::new(&stage2)
+        .args(["affected-tests", &cache_arg])
+        .arg(&test_a)
+        .arg(&test_b)
+        .output()
+        .expect("affected 2");
+    assert!(a2.status.success());
+    let a2_out = String::from_utf8_lossy(&a2.stdout);
+    assert!(a2_out.contains("SKIPPED:") && !a2_out.contains("AFFECTED:"), "clean affected output: {}", a2_out);
+
+    // Edit lib_a.ichor -> only test_a should be affected!
+    fs::write(&lib_a, "fn val_a() -> i64 { return 99; }\n").expect("update lib_a");
+    let a3 = Command::new(&stage2)
+        .args(["affected-tests", &cache_arg])
+        .arg(&test_a)
+        .arg(&test_b)
+        .output()
+        .expect("affected 3");
+    assert!(a3.status.success());
+    let a3_out = String::from_utf8_lossy(&a3.stdout);
+    assert!(
+        a3_out.contains(&format!("AFFECTED: {}", test_a.display())),
+        "expected test_a affected, got:\n{}",
+        a3_out
+    );
+    assert!(
+        a3_out.contains(&format!("SKIPPED: {}", test_b.display())),
+        "expected test_b skipped, got:\n{}",
+        a3_out
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_high_level_language_features() {
+    let dir = fresh_temp_dir("high_level_lang");
+    let stage2 = build_stage2_in(&dir);
+
+    // 1. Positive end-to-end test: @derive, effect/needs/provide, race, verify
+    let ok_src = dir.join("features_ok.ichor");
+    let ok_bin = dir.join("features_ok_bin");
+    fs::write(
+        &ok_src,
+        r#"
+@derive(Copy, Clone, PartialEq, Default)
+pub struct Point {
+    x: i64,
+    y: i64,
+}
+
+pub effect Audit {
+    fn record(code: i64);
+}
+
+fn audited_sum(p: Point) -> i64 needs Audit {
+    return p.x + p.y;
+}
+
+verify basic_math {
+    assert(2 + 2 == 4);
+    assume(true);
+}
+
+fn main() {
+    let z = Point_default();
+    let p = Point { x: 20, y: 22 };
+    let c = Point_clone(&p);
+    assert(Point_eq(&p, &c));
+    assert(!Point_eq(&z, &p));
+
+    let mut a = 1;
+    let mut b = 2;
+    race {
+        { a += 10; },
+        { b += 20; },
+    }
+    verify inline_check {
+        assert(a == 11);
+        assert(b == 22);
+    }
+
+    provide Audit = 1 {
+        // Point has @derive(Copy), so it can be passed twice without E0301
+        let r1 = audited_sum(p);
+        let r2 = audited_sum(p);
+        println_i64(r1 + r2);
+    }
+}
+"#,
+    )
+    .expect("write features_ok.ichor");
+
+    let build = Command::new(&stage2)
+        .args(["build"])
+        .arg(&ok_src)
+        .args(["--opt=1", "-o"])
+        .arg(&ok_bin)
+        .output()
+        .expect("build features_ok");
+    assert!(
+        build.status.success(),
+        "Stage 2 failed to build high-level features program:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&ok_bin).output().expect("run features_ok_bin");
+    assert!(run.status.success(), "features_ok_bin failed");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "84");
+
+    // 2. Negative test: unhandled `needs` effect (E0701)
+    let bad_eff = dir.join("bad_effect.ichor");
+    fs::write(
+        &bad_eff,
+        "effect Clock { fn now() -> i64; }\nfn tick() -> i64 needs Clock { return 1; }\nfn main() { tick(); }\n",
+    )
+    .expect("write bad_effect");
+    let eff_res = Command::new(&stage2).args(["check"]).arg(&bad_eff).output().expect("check bad_effect");
+    assert!(!eff_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&eff_res.stderr).contains("E0701"),
+        "expected E0701, got: {}",
+        String::from_utf8_lossy(&eff_res.stderr)
+    );
+
+    // 3. Negative test: conflicting mutable borrow across `race` arms (E0305)
+    let bad_race = dir.join("bad_race.ichor");
+    fs::write(
+        &bad_race,
+        "fn main() { let mut x = 0; race { { x += 1; }, { x += 2; }, } }\n",
+    )
+    .expect("write bad_race");
+    let race_res = Command::new(&stage2).args(["check"]).arg(&bad_race).output().expect("check bad_race");
+    assert!(!race_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&race_res.stderr).contains("E0305"),
+        "expected E0305 for race data race, got: {}",
+        String::from_utf8_lossy(&race_res.stderr)
+    );
+
+    // 4. Negative test: unknown `@derive` trait (E0209)
+    let bad_derive = dir.join("bad_derive.ichor");
+    fs::write(
+        &bad_derive,
+        "@derive(BogusTrait)\nstruct Foo { x: i64 }\nfn main() {}\n",
+    )
+    .expect("write bad_derive");
+    let drv_res = Command::new(&stage2).args(["check"]).arg(&bad_derive).output().expect("check bad_derive");
+    assert!(!drv_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&drv_res.stderr).contains("E0209"),
+        "expected E0209 for unknown derive, got: {}",
+        String::from_utf8_lossy(&drv_res.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

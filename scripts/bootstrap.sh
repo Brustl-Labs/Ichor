@@ -103,4 +103,23 @@ verify_example "examples/hello.ichor" "55"
 verify_example "examples/ownership.ichor" "350"
 verify_example "compiler/examples/ffi_platform.ichor" "ichor-ffi-platform-ok"
 
+if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+    echo "==> [bootstrap] Verifying Stage 2 direct native x86_64 ELF64 emission (--backend=native)"
+    "$STAGE2" build examples/hello.ichor --backend=native -o "$OUT_DIR/verify/s2_hello_native"
+    native_out="$("$OUT_DIR/verify/s2_hello_native")"
+    if [[ "$native_out" != "55" ]]; then
+        echo "error: Stage 2 native ELF64 output mismatch (expected='55', got='$native_out')" >&2
+        exit 1
+    fi
+    echo "    [ok] examples/hello.ichor (--backend=native ELF64) -> $native_out"
+fi
+
+echo "==> [bootstrap] Verifying Stage 2 direct WebAssembly emission (--emit=wasm)"
+"$STAGE2" build examples/hello.ichor --emit=wasm -o "$OUT_DIR/verify/s2_hello.wasm"
+if [[ ! -s "$OUT_DIR/verify/s2_hello.wasm" ]]; then
+    echo "error: Stage 2 emitted empty .wasm file" >&2
+    exit 1
+fi
+echo "    [ok] examples/hello.ichor (--emit=wasm) -> $(wc -c < "$OUT_DIR/verify/s2_hello.wasm") bytes"
+
 echo "==> [bootstrap] Self-hosting bootstrap succeeded!"

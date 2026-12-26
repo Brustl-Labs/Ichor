@@ -9,13 +9,17 @@ Ichor/
 ├── crates/                 # Stage 0 Rust seed compiler (ichor-lexer..ichor-cli)
 ├── compiler/               # Self-hosted Ichor compiler written in `.ichor` (`ichorc`)
 │   ├── buf.ichor           # Growable ByteBuf / I64Buf arena utilities
-│   ├── lexer.ichor         # Single-pass `.ichor` lexer
-│   ├── ast.ichor           # Arena-allocated AST definitions
+│   ├── lexer.ichor         # Single-pass `.ichor` lexer (incl. `needs`, `provide`, `race`, `verify`, `effect`, `pub`)
+│   ├── ast.ichor           # Arena-allocated AST definitions (incl. `@derive`, effects, `race`, `verify`)
 │   ├── parser.ichor        # Recursive-descent `.ichor` parser
-│   ├── loader.ichor        # Multi-file `.ichor` module & `import` resolver
-│   ├── sema.ichor          # Type & semantic checker (including E0403 `unsafe` FFI gate)
+│   ├── loader.ichor        # Multi-file `.ichor` module & `import` resolver + content hashing
+│   ├── sema.ichor          # Type, effect (`E0701`), `@derive` (`E0209`), & `unsafe` (`E0403`) checker
+│   ├── borrowck.ichor      # Ownership & borrow checker (`E0301`–`E0306`, `@derive(Copy)`, `race` safety)
+│   ├── incremental.ichor   # Content/dependency fingerprinting, disk cache, & `affected-tests` selection
 │   ├── codegen_c.ichor     # Deterministic ISO C11 codegen + host C compiler driver
-│   ├── main.ichor          # `ichorc` CLI driver (`build`, `check`, `version`, `help`)
+│   ├── codegen_elf.ichor   # Direct Linux x86_64 ELF64 native executable emitter (`--backend=native` / `--emit=elf`)
+│   ├── codegen_wasm.ichor  # Direct WebAssembly 1.0 `.wasm` binary emitter (`--backend=wasm` / `--emit=wasm`)
+│   ├── main.ichor          # `ichorc` CLI driver (`build`, `check`, `affected-tests`, `version`, `help`)
 │   └── examples/
 │       └── ffi_platform.ichor # Runnable native C ABI & platform interop example
 ├── runtime/                # Pragmatic C11/POSIX host runtime bridge (single source of truth)
