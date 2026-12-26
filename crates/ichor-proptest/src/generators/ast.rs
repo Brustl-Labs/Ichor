@@ -149,6 +149,7 @@ fn gen_fn(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> FnDef {
     FnDef {
         attrs: Vec::new(),
         is_unsafe: false,
+        is_async: false,
         name,
         params,
         return_type,

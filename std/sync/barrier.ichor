@@ -1,0 +1,27 @@
+// std/sync/barrier.ichor
+// Reusable generation barrier for phased multi-core synchronization.
+
+struct Barrier {
+    handle: u64,
+    parties: i64,
+}
+
+fn barrier_new(parties: i64) -> Barrier {
+    return Barrier {
+        handle: sync_barrier_create(parties),
+        parties: parties,
+    };
+}
+
+fn barrier_raw(b: &Barrier) -> u64 {
+    return b.handle;
+}
+
+// Blocks until all `parties` arrive. Returns `true` for the single leader per phase.
+fn barrier_wait(b: &Barrier) -> bool {
+    return sync_barrier_wait(b.handle);
+}
+
+fn barrier_free(b: Barrier) {
+    sync_barrier_destroy(b.handle);
+}

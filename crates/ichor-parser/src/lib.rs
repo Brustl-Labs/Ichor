@@ -1,6 +1,6 @@
 use ichor_ast::*;
 use ichor_lexer::{Token, TokenKind};
-use ichor_span::{Diagnostic, Span};
+use ichor_span::{Diagnostic, DiagnosticFix, FixApplicability, Span};
 
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
     parse_with_id_offset(tokens, 0).map(|(prog, _)| prog)
@@ -10,18 +10,11 @@ pub fn parse_with_id_offset(
     tokens: &[Token],
     start_expr_id: usize,
 ) -> Result<(Program, usize), Vec<Diagnostic>> {
-    let mut parser = Parser {
-        tokens,
-        pos: 0,
-        next_expr_id: start_expr_id,
-        errors: Vec::new(),
-        recover_stmts: false,
-    };
-    let prog = parser.parse_program();
-    if parser.errors.is_empty() {
-        Ok((prog, parser.next_expr_id))
+    let (prog, next_id, errors) = parse_lossy_with_id_offset(tokens, start_expr_id);
+    if errors.is_empty() {
+        Ok((prog, next_id))
     } else {
-        Err(parser.errors)
+        Err(errors)
     }
 }
 
@@ -91,16 +84,35 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn prev_end(&self) -> usize {
+        if self.pos > 0 {
+            self.tokens[(self.pos - 1).min(self.tokens.len() - 1)].span.end
+        } else {
+            0
+        }
+    }
+
     fn expect(&mut self, kind: &TokenKind, expected_desc: &str) -> Result<Token, ()> {
         if self.check(kind) {
             Ok(self.bump())
         } else {
             let tok = self.peek().clone();
-            self.errors.push(Diagnostic::error(
+            let mut diag = Diagnostic::error(
                 "E0110",
                 format!("expected {}, found `{:?}`", expected_desc, tok.kind),
                 tok.span,
-            ));
+            )
+            .with_primary_label(format!("expected {} here", expected_desc));
+            if matches!(kind, TokenKind::Semi) {
+                let insert_at = self.prev_end();
+                diag = diag.with_fix(DiagnosticFix::new(
+                    "insert missing `;`",
+                    Span::new(insert_at, insert_at),
+                    ";",
+                    FixApplicability::MachineApplicable,
+                ));
+            }
+            self.errors.push(diag);
             Err(())
         }
     }
@@ -126,15 +138,19 @@ impl<'a> Parser<'a> {
     fn parse_program(&mut self) -> Program {
         let mut items = Vec::new();
         while !self.check(&TokenKind::Eof) {
+            let prev_pos = self.pos;
             match self.peek().kind {
                 TokenKind::Hash => {
                     if let Ok(attrs) = self.parse_attributes() {
-                        if self.check(&TokenKind::Fn) || self.check(&TokenKind::Unsafe) {
+                        if self.check(&TokenKind::Fn)
+                            || self.check(&TokenKind::Unsafe)
+                            || self.check(&TokenKind::Async)
+                        {
                             if let Ok(mut f) = self.parse_fn() {
                                 f.attrs = attrs;
                                 items.push(Item::Function(f));
                             } else {
-                                self.sync_item();
+                                self.sync_item_after(prev_pos);
                             }
                         } else {
                             let tok = self.peek().clone();
@@ -143,17 +159,17 @@ impl<'a> Parser<'a> {
                                 format!("attributes are only supported on `fn` items, found `{:?}`", tok.kind),
                                 tok.span,
                             ));
-                            self.sync_item();
+                            self.sync_item_after(prev_pos);
                         }
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
-                TokenKind::Fn | TokenKind::Unsafe => {
+                TokenKind::Fn | TokenKind::Unsafe | TokenKind::Async => {
                     if let Ok(f) = self.parse_fn() {
                         items.push(Item::Function(f));
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
                 TokenKind::Extern => {
@@ -162,28 +178,28 @@ impl<'a> Parser<'a> {
                             items.push(Item::ExternFn(ef));
                         }
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
                 TokenKind::Static => {
                     if let Ok(st) = self.parse_static() {
                         items.push(Item::Static(st));
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
                 TokenKind::Struct | TokenKind::At => {
                     if let Ok(s) = self.parse_struct() {
                         items.push(Item::Struct(s));
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
                 TokenKind::Import => {
                     if let Ok(imp) = self.parse_import() {
                         items.push(Item::Import(imp));
                     } else {
-                        self.sync_item();
+                        self.sync_item_after(prev_pos);
                     }
                 }
                 _ => {
@@ -193,20 +209,28 @@ impl<'a> Parser<'a> {
                         format!("expected top-level `fn`, `unsafe fn`, `extern`, `static`, `struct`, or `import`, found `{:?}`", tok.kind),
                         tok.span,
                     ));
-                    self.sync_item();
+                    self.sync_item_after(prev_pos);
                 }
+            }
+            // Progress invariant: every iteration must advance or hit Eof
+            if self.pos == prev_pos && !self.check(&TokenKind::Eof) {
+                self.bump();
             }
         }
         Program { items }
     }
 
-    fn sync_item(&mut self) {
+    fn sync_item_after(&mut self, prev_pos: usize) {
+        if self.pos == prev_pos && !self.check(&TokenKind::Eof) {
+            self.bump();
+        }
         while !matches!(
             self.peek().kind,
             TokenKind::Hash
                 | TokenKind::At
                 | TokenKind::Fn
                 | TokenKind::Unsafe
+                | TokenKind::Async
                 | TokenKind::Extern
                 | TokenKind::Static
                 | TokenKind::Struct
@@ -401,14 +425,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self) -> Result<FnDef, ()> {
-        let unsafe_span = if self.check(&TokenKind::Unsafe) {
-            Some(self.bump().span)
-        } else {
-            None
-        };
+        let mut first_span: Option<Span> = None;
+        let mut is_unsafe = false;
+        let mut is_async = false;
+        loop {
+            if !is_unsafe && self.check(&TokenKind::Unsafe) {
+                let sp = self.bump().span;
+                first_span.get_or_insert(sp);
+                is_unsafe = true;
+            } else if !is_async && self.check(&TokenKind::Async) {
+                let sp = self.bump().span;
+                first_span.get_or_insert(sp);
+                is_async = true;
+            } else {
+                break;
+            }
+        }
         let fn_span = self.expect(&TokenKind::Fn, "`fn`")?.span;
-        let start = unsafe_span.unwrap_or(fn_span);
-        let is_unsafe = unsafe_span.is_some();
+        let start = first_span.unwrap_or(fn_span);
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
@@ -440,6 +474,7 @@ impl<'a> Parser<'a> {
         Ok(FnDef {
             attrs: Vec::new(),
             is_unsafe,
+            is_async,
             name,
             params,
             return_type,
@@ -826,12 +861,40 @@ impl<'a> Parser<'a> {
                         Ok(None)
                     } else {
                         let tok = self.peek().clone();
-                        self.errors.push(Diagnostic::error(
-                            "E0115",
-                            format!("expected `;` after expression, found `{:?}`", tok.kind),
-                            tok.span,
-                        ));
-                        Err(())
+                        let insert_at = expr.span.end;
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0115",
+                                format!("expected `;` after expression, found `{:?}`", tok.kind),
+                                tok.span,
+                            )
+                            .with_primary_label("expected `;` before this token")
+                            .with_fix(DiagnosticFix::new(
+                                "insert missing `;`",
+                                Span::new(insert_at, insert_at),
+                                ";",
+                                FixApplicability::MachineApplicable,
+                            )),
+                        );
+                        // If the next token starts a new statement, recover immediately without
+                        // discarding the expression or the next statement.
+                        if matches!(
+                            tok.kind,
+                            TokenKind::Let
+                                | TokenKind::If
+                                | TokenKind::While
+                                | TokenKind::Return
+                                | TokenKind::Break
+                                | TokenKind::Continue
+                        ) {
+                            let span = expr.span;
+                            Ok(Some(Stmt {
+                                kind: StmtKind::Expr(expr),
+                                span,
+                            }))
+                        } else {
+                            Err(())
+                        }
                     }
                 })(),
             };
@@ -841,10 +904,16 @@ impl<'a> Parser<'a> {
                 Ok(None) => break,
                 Err(()) => {
                     if self.recover_stmts {
-                        if self.pos == prev_pos {
+                        let err_start = self.tokens[prev_pos.min(self.tokens.len() - 1)].span;
+                        if self.pos == prev_pos && !self.check(&TokenKind::Eof) {
                             self.bump();
                         }
                         self.sync_stmt();
+                        let err_end = self.tokens[(self.pos.saturating_sub(1)).min(self.tokens.len() - 1)].span;
+                        stmts.push(Stmt {
+                            kind: StmtKind::Error,
+                            span: err_start.merge(err_end),
+                        });
                     } else {
                         return Err(());
                     }
@@ -928,6 +997,8 @@ impl<'a> Parser<'a> {
                 ty: ty.clone(),
             },
             ExprKind::UnsafeBlock(block) => ExprKind::UnsafeBlock(self.clone_block_fresh_ids(block)),
+            ExprKind::Await(inner) => ExprKind::Await(Box::new(self.clone_expr_fresh_ids(inner))),
+            ExprKind::Error => ExprKind::Error,
         };
         Expr {
             id,
@@ -976,6 +1047,7 @@ impl<'a> Parser<'a> {
                     }
                     StmtKind::Break => StmtKind::Break,
                     StmtKind::Continue => StmtKind::Continue,
+                    StmtKind::Error => StmtKind::Error,
                 };
                 Stmt { kind, span: s.span }
             })
@@ -1006,15 +1078,92 @@ impl<'a> Parser<'a> {
     fn parse_let_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::Let, "`let`")?.span;
         let mutable = self.eat(&TokenKind::Mut);
-        let (name, _) = self.expect_ident()?;
+        let (name, name_span) = self.expect_ident()?;
         let ty = if self.eat(&TokenKind::Colon) {
-            Some(self.parse_type()?)
+            match self.parse_type() {
+                Ok(t) => Some(t),
+                Err(()) if self.recover_stmts => {
+                    let err_span = self.peek().span;
+                    // Skip until `=`, `;`, or statement boundary
+                    while !matches!(
+                        self.peek().kind,
+                        TokenKind::Eq
+                            | TokenKind::Semi
+                            | TokenKind::RBrace
+                            | TokenKind::Let
+                            | TokenKind::If
+                            | TokenKind::While
+                            | TokenKind::Return
+                            | TokenKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                    Some(TypeExpr {
+                        kind: TypeExprKind::Error,
+                        span: err_span,
+                    })
+                }
+                Err(()) => return Err(()),
+            }
         } else {
             None
         };
-        self.expect(&TokenKind::Eq, "`=`")?;
-        let init = self.parse_expr(0)?;
-        let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+        if self.expect(&TokenKind::Eq, "`=`").is_err() {
+            if self.recover_stmts {
+                let err_span = self.peek().span;
+                self.sync_stmt();
+                let id = self.alloc_id();
+                return Ok(Stmt {
+                    kind: StmtKind::Let {
+                        name,
+                        mutable,
+                        ty,
+                        init: Expr {
+                            id,
+                            kind: ExprKind::Error,
+                            span: err_span,
+                        },
+                    },
+                    span: start.merge(name_span),
+                });
+            }
+            return Err(());
+        }
+        let init = match self.parse_expr(0) {
+            Ok(e) => e,
+            Err(()) if self.recover_stmts => {
+                let err_span = self.peek().span;
+                // Advance to `;` or next statement boundary without consuming next statement
+                while !matches!(
+                    self.peek().kind,
+                    TokenKind::Semi
+                        | TokenKind::RBrace
+                        | TokenKind::Let
+                        | TokenKind::If
+                        | TokenKind::While
+                        | TokenKind::Return
+                        | TokenKind::Break
+                        | TokenKind::Continue
+                        | TokenKind::Fn
+                        | TokenKind::Struct
+                        | TokenKind::Eof
+                ) {
+                    self.bump();
+                }
+                let id = self.alloc_id();
+                Expr {
+                    id,
+                    kind: ExprKind::Error,
+                    span: err_span,
+                }
+            }
+            Err(()) => return Err(()),
+        };
+        let end = match self.expect(&TokenKind::Semi, "`;`") {
+            Ok(tok) => tok.span,
+            Err(()) if self.recover_stmts => init.span,
+            Err(()) => return Err(()),
+        };
         Ok(Stmt {
             kind: StmtKind::Let {
                 name,
@@ -1191,6 +1340,17 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::Await => {
+                self.bump();
+                let inner = self.parse_prefix(allow_struct_lit)?;
+                let span = tok.span.merge(inner.span);
+                let id = self.alloc_id();
+                Ok(Expr {
+                    id,
+                    kind: ExprKind::Await(Box::new(inner)),
+                    span,
+                })
+            }
             _ => self.parse_postfix(allow_struct_lit),
         }
     }
@@ -1201,17 +1361,28 @@ impl<'a> Parser<'a> {
             match self.peek().kind {
                 TokenKind::Dot => {
                     self.bump();
-                    let (field, fspan) = self.expect_ident()?;
-                    let span = expr.span.merge(fspan);
-                    let id = self.alloc_id();
-                    expr = Expr {
-                        id,
-                        kind: ExprKind::FieldAccess {
-                            base: Box::new(expr),
-                            field,
-                        },
-                        span,
-                    };
+                    if self.check(&TokenKind::Await) {
+                        let aspan = self.bump().span;
+                        let span = expr.span.merge(aspan);
+                        let id = self.alloc_id();
+                        expr = Expr {
+                            id,
+                            kind: ExprKind::Await(Box::new(expr)),
+                            span,
+                        };
+                    } else {
+                        let (field, fspan) = self.expect_ident()?;
+                        let span = expr.span.merge(fspan);
+                        let id = self.alloc_id();
+                        expr = Expr {
+                            id,
+                            kind: ExprKind::FieldAccess {
+                                base: Box::new(expr),
+                                field,
+                            },
+                            span,
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump();

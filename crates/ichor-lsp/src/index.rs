@@ -276,6 +276,7 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Box(inner) => format!("Box<{}>", format_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("[{}; {}]", format_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("Simd<{}, {}>", format_type_expr(elem), lanes),
+        TypeExprKind::Error => "<error>".to_string(),
     }
 }
 
@@ -514,7 +515,7 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, index: &mut FileIndex) {
         TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
             visit_type_expr(elem, uri, index);
         }
-        TypeExprKind::Unit => {}
+        TypeExprKind::Unit | TypeExprKind::Error => {}
     }
 }
 
@@ -615,7 +616,7 @@ fn visit_block(
                     visit_expr(e, uri, tokens, typed, scopes, index);
                 }
             }
-            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
         }
     }
     if let Some(tail) = &block.tail_expr {
@@ -678,7 +679,8 @@ fn visit_expr(
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Borrow { expr: inner, .. }
-        | ExprKind::Deref(inner) => {
+        | ExprKind::Deref(inner)
+        | ExprKind::Await(inner) => {
             visit_expr(inner, uri, tokens, typed, scopes, index);
         }
         ExprKind::Binary { lhs, rhs, .. } => {
@@ -777,7 +779,11 @@ fn visit_expr(
             let mut inner_scopes = scopes.to_vec();
             visit_block(block, uri, "", tokens, typed, false, &mut inner_scopes, index);
         }
-        ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::UnitLit => {}
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Error => {}
     }
 }
 

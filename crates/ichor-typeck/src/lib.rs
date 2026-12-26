@@ -2,7 +2,42 @@ use std::collections::HashMap;
 use std::fmt;
 
 use ichor_ast::*;
-use ichor_span::{Diagnostic, Span};
+use ichor_span::{
+    format_suggestion_note, suggest_near_names, Diagnostic, DiagnosticFix, FixApplicability, Span,
+};
+
+const PRIMITIVE_TYPE_NAMES: &[&str] = &[
+    "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool",
+];
+
+const COMMON_BUILTIN_NAMES: &[&str] = &[
+    "println_i64",
+    "print_i64",
+    "println_u64",
+    "println_f64",
+    "println_bool",
+    "box_new",
+    "assert",
+    "abs_i64",
+    "min_i64",
+    "max_i64",
+    "sqrt_f64",
+    "simd_splat",
+    "simd_from_array",
+    "simd_to_array",
+    "simd_extract",
+    "simd_insert",
+    "simd_fma",
+    "simd_select",
+    "simd_reduce_add",
+    "simd_reduce_mul",
+    "simd_reduce_min",
+    "simd_reduce_max",
+    "simd_shuffle",
+    "simd_swizzle",
+    "simd_load",
+    "simd_store",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -24,6 +59,8 @@ pub enum Type {
     Box(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Simd { elem: Box<Type>, lanes: usize },
+    /// Poisoned type produced from error nodes or unresolved names to suppress cascading errors.
+    Error,
 }
 
 impl Type {
@@ -42,7 +79,8 @@ impl Type {
             | Type::Bool
             | Type::Unit
             | Type::Simd { .. }
-            | Type::RawPtr { .. } => true,
+            | Type::RawPtr { .. }
+            | Type::Error => true,
             Type::Ref { mutable: false, .. } => true,
             Type::Array { elem, .. } => elem.is_copy(),
             Type::Box(_) | Type::Struct(_) | Type::Ref { mutable: true, .. } => false,
@@ -77,6 +115,10 @@ impl Type {
 
     pub fn is_numeric(&self) -> bool {
         self.is_integer() || self.is_float()
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Type::Error)
     }
 
     pub fn is_simd_lane(&self) -> bool {
@@ -126,6 +168,7 @@ impl fmt::Display for Type {
             Type::Box(inner) => write!(f, "Box<{}>", inner),
             Type::Array { elem, len } => write!(f, "[{}; {}]", elem, len),
             Type::Simd { elem, lanes } => write!(f, "Simd<{}, {}>", elem, lanes),
+            Type::Error => write!(f, "<error>"),
         }
     }
 }
@@ -152,6 +195,7 @@ pub struct FnSig {
     pub is_unsafe: bool,
     pub is_extern: bool,
     pub extern_abi: Option<String>,
+    pub is_async: bool,
     pub params: Vec<(String, bool, Type)>,
     pub return_type: Type,
     pub multiversion: Option<Vec<String>>,
@@ -420,6 +464,7 @@ fn check_program_impl(
                     is_unsafe: f.is_unsafe,
                     is_extern: false,
                     extern_abi: None,
+                    is_async: f.is_async,
                     params,
                     return_type,
                     multiversion,
@@ -468,6 +513,7 @@ fn check_program_impl(
                     is_unsafe: true,
                     is_extern: true,
                     extern_abi: Some(ef.abi.clone()),
+                    is_async: false,
                     params,
                     return_type,
                     multiversion: None,
@@ -623,11 +669,31 @@ fn resolve_named_type(
         "f64" => Ok(Type::F64),
         "bool" => Ok(Type::Bool),
         other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
-        other => Err(Diagnostic::error(
-            "E0202",
-            format!("unknown type `{}`", other),
-            span,
-        )),
+        other => {
+            let candidates = PRIMITIVE_TYPE_NAMES
+                .iter()
+                .copied()
+                .chain(structs.keys().map(|s| s.as_str()));
+            let suggestions = suggest_near_names(other, candidates, 3);
+            let mut diag = Diagnostic::error(
+                "E0202",
+                format!("unknown type `{}`", other),
+                span,
+            )
+            .with_primary_label("not found in this scope");
+            if let Some(note) = format_suggestion_note(&suggestions) {
+                diag = diag.with_note(note, None);
+            }
+            if let Some(best) = suggestions.first() {
+                diag = diag.with_fix(DiagnosticFix::new(
+                    format!("replace with `{}`", best),
+                    span,
+                    best.clone(),
+                    FixApplicability::MaybeIncorrect,
+                ));
+            }
+            Err(diag)
+        }
     }
 }
 
@@ -667,6 +733,7 @@ fn type_violates_soa(
 fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {
     match &ty.kind {
         TypeExprKind::Unit => Ok(Type::Unit),
+        TypeExprKind::Error => Ok(Type::Error),
         TypeExprKind::Named(name) => resolve_named_type(name, structs, ty.span),
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
             mutable: *mutable,
@@ -716,6 +783,8 @@ struct FnChecker<'a> {
     functions: &'a HashMap<String, FnSig>,
     statics: &'a HashMap<String, StaticInfo>,
     expected_return: Type,
+    in_async_fn: bool,
+    return_type_span: Option<Span>,
     scopes: Vec<HashMap<String, Type>>,
     expr_types: HashMap<usize, Type>,
     errors: Vec<Diagnostic>,
@@ -731,15 +800,17 @@ impl<'a> FnChecker<'a> {
         fn_name: &str,
         is_unsafe: bool,
     ) -> Self {
-        let expected_return = functions
+        let (expected_return, in_async_fn) = functions
             .get(fn_name)
-            .map(|s| s.return_type.clone())
-            .unwrap_or(Type::Unit);
+            .map(|s| (s.return_type.clone(), s.is_async))
+            .unwrap_or((Type::Unit, false));
         Self {
             structs,
             functions,
             statics,
             expected_return,
+            in_async_fn,
+            return_type_span: None,
             scopes: vec![HashMap::new()],
             expr_types: HashMap::new(),
             errors: Vec::new(),
@@ -764,25 +835,34 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_fn(&mut self, f: &FnDef) {
+        self.return_type_span = f.return_type.as_ref().map(|t| t.span);
         if let Some(sig) = self.functions.get(&f.name) {
             for (name, _, ty) in &sig.params {
                 self.insert(name.clone(), ty.clone());
             }
         }
         let body_ty = self.check_block(&f.body, Some(&self.expected_return.clone()));
-        if self.expected_return != Type::Unit {
+        if self.expected_return != Type::Unit && !self.expected_return.is_error() {
             if let Some(tail) = &f.body.tail_expr {
-                if body_ty != self.expected_return {
-                    self.errors.push(Diagnostic::error(
+                if !body_ty.is_error() && body_ty != self.expected_return {
+                    let mut diag = Diagnostic::error(
                         "E0203",
                         format!(
                             "mismatched return type: expected `{}`, found `{}`",
                             self.expected_return, body_ty
                         ),
                         tail.span,
-                    ));
+                    )
+                    .with_primary_label(format!("expected `{}`, found `{}`", self.expected_return, body_ty));
+                    if let Some(ret_span) = self.return_type_span {
+                        diag = diag.with_secondary_span(
+                            ret_span,
+                            format!("expected `{}` because of return type", self.expected_return),
+                        );
+                    }
+                    self.errors.push(diag);
                 }
-            } else if !block_always_returns(&f.body) {
+            } else if !block_always_returns(&f.body) && !block_has_error_stmt(&f.body) {
                 self.errors.push(Diagnostic::error(
                     "E0204",
                     format!(
@@ -813,23 +893,27 @@ impl<'a> FnChecker<'a> {
         match &stmt.kind {
             StmtKind::Let { name, ty, init, .. } => {
                 let annotated = ty.as_ref().and_then(|t| match resolve_type(t, self.structs) {
-                    Ok(rt) => Some(rt),
+                    Ok(rt) => Some((rt, t.span)),
                     Err(e) => {
                         self.errors.push(e);
-                        None
+                        Some((Type::Error, t.span))
                     }
                 });
-                let init_ty = self.check_expr(init, annotated.as_ref());
-                let final_ty = if let Some(ann) = annotated {
-                    if ann != init_ty {
-                        self.errors.push(Diagnostic::error(
-                            "E0205",
-                            format!(
-                                "type mismatch in `let {}`: expected `{}`, found `{}`",
-                                name, ann, init_ty
-                            ),
-                            init.span,
-                        ));
+                let init_ty = self.check_expr(init, annotated.as_ref().map(|(t, _)| t));
+                let final_ty = if let Some((ann, ann_span)) = annotated {
+                    if !ann.is_error() && !init_ty.is_error() && ann != init_ty {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0205",
+                                format!(
+                                    "type mismatch in `let {}`: expected `{}`, found `{}`",
+                                    name, ann, init_ty
+                                ),
+                                init.span,
+                            )
+                            .with_primary_label(format!("expected `{}`, found `{}`", ann, init_ty))
+                            .with_secondary_span(ann_span, "expected due to this type annotation"),
+                        );
                     }
                     ann
                 } else {
@@ -853,15 +937,19 @@ impl<'a> FnChecker<'a> {
                 }
                 let target_ty = self.check_expr(target, None);
                 let val_ty = self.check_expr(value, Some(&target_ty));
-                if target_ty != val_ty {
-                    self.errors.push(Diagnostic::error(
-                        "E0206",
-                        format!(
-                            "type mismatch in assignment: cannot assign `{}` to `{}`",
-                            val_ty, target_ty
-                        ),
-                        value.span,
-                    ));
+                if !target_ty.is_error() && !val_ty.is_error() && target_ty != val_ty {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0206",
+                            format!(
+                                "type mismatch in assignment: cannot assign `{}` to `{}`",
+                                val_ty, target_ty
+                            ),
+                            value.span,
+                        )
+                        .with_primary_label(format!("expected `{}`, found `{}`", target_ty, val_ty))
+                        .with_secondary_span(target.span, format!("target has type `{}`", target_ty)),
+                    );
                 }
             }
             StmtKind::Expr(e) => {
@@ -873,7 +961,7 @@ impl<'a> FnChecker<'a> {
                 else_block,
             } => {
                 let cond_ty = self.check_expr(cond, Some(&Type::Bool));
-                if cond_ty != Type::Bool {
+                if !cond_ty.is_error() && cond_ty != Type::Bool {
                     self.errors.push(Diagnostic::error(
                         "E0207",
                         format!("`if` condition must be `bool`, found `{}`", cond_ty),
@@ -887,7 +975,7 @@ impl<'a> FnChecker<'a> {
             }
             StmtKind::While { cond, body } => {
                 let cond_ty = self.check_expr(cond, Some(&Type::Bool));
-                if cond_ty != Type::Bool {
+                if !cond_ty.is_error() && cond_ty != Type::Bool {
                     self.errors.push(Diagnostic::error(
                         "E0208",
                         format!("`while` condition must be `bool`, found `{}`", cond_ty),
@@ -904,15 +992,23 @@ impl<'a> FnChecker<'a> {
                     Some(e) => self.check_expr(e, Some(&expected)),
                     None => Type::Unit,
                 };
-                if actual != expected {
-                    self.errors.push(Diagnostic::error(
+                if !expected.is_error() && !actual.is_error() && actual != expected {
+                    let mut diag = Diagnostic::error(
                         "E0203",
                         format!(
                             "mismatched return type: expected `{}`, found `{}`",
                             expected, actual
                         ),
-                        stmt.span,
-                    ));
+                        opt_expr.as_ref().map(|e| e.span).unwrap_or(stmt.span),
+                    )
+                    .with_primary_label(format!("expected `{}`, found `{}`", expected, actual));
+                    if let Some(ret_span) = self.return_type_span {
+                        diag = diag.with_secondary_span(
+                            ret_span,
+                            format!("expected `{}` because of return type", expected),
+                        );
+                    }
+                    self.errors.push(diag);
                 }
             }
             StmtKind::Break => {
@@ -933,6 +1029,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
             }
+            StmtKind::Error => {}
         }
     }
 
@@ -970,17 +1067,40 @@ impl<'a> FnChecker<'a> {
                         }
                         st.ty.clone()
                     } else {
-                        self.errors.push(Diagnostic::error(
+                        let candidates = self
+                            .scopes
+                            .iter()
+                            .flat_map(|s| s.keys().map(|k| k.as_str()))
+                            .chain(self.statics.keys().map(|k| k.as_str()));
+                        let suggestions = suggest_near_names(name, candidates, 3);
+                        let mut diag = Diagnostic::error(
                             "E0211",
                             format!("undefined variable `{}`", name),
                             expr.span,
-                        ));
-                        Type::I64
+                        )
+                        .with_primary_label("not found in this scope");
+                        if let Some(note) = format_suggestion_note(&suggestions) {
+                            diag = diag.with_note(note, None);
+                        }
+                        if let Some(best) = suggestions.first() {
+                            diag = diag.with_fix(DiagnosticFix::new(
+                                format!("replace with `{}`", best),
+                                expr.span,
+                                best.clone(),
+                                FixApplicability::MaybeIncorrect,
+                            ));
+                        }
+                        self.errors.push(diag);
+                        Type::Error
                     }
                 }
             },
+            ExprKind::Error => Type::Error,
             ExprKind::Unary { op, expr: inner } => {
                 let inner_ty = self.check_expr(inner, expected);
+                if inner_ty.is_error() {
+                    return Type::Error;
+                }
                 match op {
                     UnaryOp::Neg => {
                         let valid = inner_ty.is_signed_int()
@@ -1023,15 +1143,23 @@ impl<'a> FnChecker<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let lhs_ty = self.check_expr(lhs, expected);
                 let rhs_ty = self.check_expr(rhs, Some(&lhs_ty));
+                if lhs_ty.is_error() || rhs_ty.is_error() {
+                    return Type::Error;
+                }
                 if lhs_ty != rhs_ty {
-                    self.errors.push(Diagnostic::error(
-                        "E0213",
-                        format!(
-                            "mismatched operand types for `{:?}`: `{}` and `{}`",
-                            op, lhs_ty, rhs_ty
-                        ),
-                        expr.span,
-                    ));
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0213",
+                            format!(
+                                "mismatched operand types for `{:?}`: `{}` and `{}`",
+                                op, lhs_ty, rhs_ty
+                            ),
+                            expr.span,
+                        )
+                        .with_primary_label(format!("cannot apply `{:?}` to `{}` and `{}`", op, lhs_ty, rhs_ty))
+                        .with_secondary_span(lhs.span, format!("this has type `{}`", lhs_ty))
+                        .with_secondary_span(rhs.span, format!("this has type `{}`", rhs_ty)),
+                    );
                 }
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
@@ -1105,6 +1233,9 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Deref(inner) => {
                 let inner_ty = self.check_expr(inner, None);
+                if inner_ty.is_error() {
+                    return Type::Error;
+                }
                 match inner_ty {
                     Type::Ref { inner, .. } => *inner,
                     Type::Box(inner) => *inner,
@@ -1140,12 +1271,31 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::StructLit { name, fields } => {
                 let Some(info) = self.structs.get(name) else {
-                    self.errors.push(Diagnostic::error(
+                    let suggestions = suggest_near_names(
+                        name,
+                        self.structs.keys().map(|s| s.as_str()),
+                        3,
+                    );
+                    let mut diag = Diagnostic::error(
                         "E0216",
                         format!("unknown struct `{}`", name),
                         expr.span,
-                    ));
-                    return Type::Struct(name.clone());
+                    )
+                    .with_primary_label("not found in this scope");
+                    if let Some(note) = format_suggestion_note(&suggestions) {
+                        diag = diag.with_note(note, None);
+                    }
+                    if let Some(best) = suggestions.first() {
+                        let name_span = Span::new(expr.span.start, expr.span.start + name.len());
+                        diag = diag.with_fix(DiagnosticFix::new(
+                            format!("replace with `{}`", best),
+                            name_span,
+                            best.clone(),
+                            FixApplicability::MaybeIncorrect,
+                        ));
+                    }
+                    self.errors.push(diag);
+                    return Type::Error;
                 };
                 if fields.len() != info.fields.len() {
                     self.errors.push(Diagnostic::error(
@@ -1162,7 +1312,7 @@ impl<'a> FnChecker<'a> {
                 for (fname, fexpr) in fields {
                     if let Some((_, expected_ty)) = info.fields.iter().find(|(n, _)| n == fname) {
                         let actual = self.check_expr(fexpr, Some(expected_ty));
-                        if &actual != expected_ty {
+                        if !actual.is_error() && !expected_ty.is_error() && &actual != expected_ty {
                             self.errors.push(Diagnostic::error(
                                 "E0218",
                                 format!(
@@ -1173,17 +1323,29 @@ impl<'a> FnChecker<'a> {
                             ));
                         }
                     } else {
-                        self.errors.push(Diagnostic::error(
+                        let suggestions = suggest_near_names(
+                            fname,
+                            info.fields.iter().map(|(n, _)| n.as_str()),
+                            3,
+                        );
+                        let mut diag = Diagnostic::error(
                             "E0219",
                             format!("struct `{}` has no field `{}`", name, fname),
                             fexpr.span,
-                        ));
+                        );
+                        if let Some(note) = format_suggestion_note(&suggestions) {
+                            diag = diag.with_note(note, None);
+                        }
+                        self.errors.push(diag);
                     }
                 }
                 Type::Struct(name.clone())
             }
             ExprKind::FieldAccess { base, field } => {
                 let base_ty = self.check_expr(base, None);
+                if base_ty.is_error() {
+                    return Type::Error;
+                }
                 let struct_name = match &base_ty {
                     Type::Struct(n) => Some(n.as_str()),
                     Type::Ref { inner, .. } => match inner.as_ref() {
@@ -1201,15 +1363,37 @@ impl<'a> FnChecker<'a> {
                         if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == field) {
                             fty.clone()
                         } else {
-                            self.errors.push(Diagnostic::error(
+                            let suggestions = suggest_near_names(
+                                field,
+                                info.fields.iter().map(|(n, _)| n.as_str()),
+                                3,
+                            );
+                            let field_span = Span::new(
+                                expr.span.end.saturating_sub(field.len()),
+                                expr.span.end,
+                            );
+                            let mut diag = Diagnostic::error(
                                 "E0219",
                                 format!("struct `{}` has no field `{}`", sname, field),
                                 expr.span,
-                            ));
-                            Type::I64
+                            )
+                            .with_primary_label(format!("unknown field on `{}`", sname));
+                            if let Some(note) = format_suggestion_note(&suggestions) {
+                                diag = diag.with_note(note, None);
+                            }
+                            if let Some(best) = suggestions.first() {
+                                diag = diag.with_fix(DiagnosticFix::new(
+                                    format!("replace with `{}`", best),
+                                    field_span,
+                                    best.clone(),
+                                    FixApplicability::MaybeIncorrect,
+                                ));
+                            }
+                            self.errors.push(diag);
+                            Type::Error
                         }
                     } else {
-                        Type::I64
+                        Type::Error
                     }
                 } else {
                     self.errors.push(Diagnostic::error(
@@ -1217,7 +1401,7 @@ impl<'a> FnChecker<'a> {
                         format!("cannot access field `{}` on type `{}`", field, base_ty),
                         expr.span,
                     ));
-                    Type::I64
+                    Type::Error
                 }
             }
             ExprKind::ArrayLit(elems) => {
@@ -1235,7 +1419,7 @@ impl<'a> FnChecker<'a> {
                     let first_ty = self.check_expr(&elems[0], expected_elem);
                     for e in &elems[1..] {
                         let t = self.check_expr(e, Some(&first_ty));
-                        if t != first_ty {
+                        if !first_ty.is_error() && !t.is_error() && t != first_ty {
                             self.errors.push(Diagnostic::error(
                                 "E0221",
                                 format!(
@@ -1266,12 +1450,15 @@ impl<'a> FnChecker<'a> {
             ExprKind::Index { base, index } => {
                 let base_ty = self.check_expr(base, None);
                 let idx_ty = self.check_expr(index, Some(&Type::I64));
-                if !idx_ty.is_integer() {
+                if !idx_ty.is_error() && !idx_ty.is_integer() {
                     self.errors.push(Diagnostic::error(
                         "E0222",
                         format!("array index must be an integer, found `{}`", idx_ty),
                         index.span,
                     ));
+                }
+                if base_ty.is_error() {
+                    return Type::Error;
                 }
                 match base_ty {
                     Type::Array { elem, .. } => *elem,
@@ -1310,8 +1497,8 @@ impl<'a> FnChecker<'a> {
                             ) | (Type::I64 | Type::U64, Type::RawPtr { .. })
                                 | (Type::RawPtr { .. }, Type::I64 | Type::U64)
                         );
-                        if is_safe_cast {
-                            // Allowed in safe and unsafe contexts
+                        if from_ty.is_error() || to_ty.is_error() || is_safe_cast {
+                            // Allowed in safe and unsafe contexts (or poisoned error type)
                         } else if is_unchecked_cast {
                             if self.unsafe_depth == 0 {
                                 self.errors.push(
@@ -1349,6 +1536,34 @@ impl<'a> FnChecker<'a> {
                 let ty = self.check_block(block, expected);
                 self.unsafe_depth -= 1;
                 ty
+            }
+            ExprKind::Await(inner) => {
+                if !self.in_async_fn {
+                    self.errors.push(Diagnostic::error(
+                        "E0260",
+                        "`await` is only allowed inside an `async fn`",
+                        expr.span,
+                    ));
+                }
+                let fut_ty = self.check_expr(inner, None);
+                match &fut_ty {
+                    Type::Struct(s) if s == "__YieldNow" => Type::Unit,
+                    Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+                        let target_fn = &s["__AsyncFrame_".len()..];
+                        self.functions
+                            .get(target_fn)
+                            .map(|sig| sig.return_type.clone())
+                            .unwrap_or(Type::Unit)
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0261",
+                            format!("cannot `await` value of non-Future type `{}`", other),
+                            inner.span,
+                        ));
+                        Type::Unit
+                    }
+                }
             }
         };
         self.expr_types.insert(expr.id, ty.clone());
@@ -2673,19 +2888,248 @@ impl<'a> FnChecker<'a> {
                 );
                 return Type::I64;
             }
+            // Stackless async/await & function pointer intrinsics
+            "yield_now" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Struct("__YieldNow".to_string());
+            }
+            "block_on" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`block_on` expects 1 future argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let fut_ty = self.check_expr(&args[0], None);
+                match &fut_ty {
+                    Type::Struct(s) if s == "__YieldNow" => return Type::Unit,
+                    Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+                        let target_fn = &s["__AsyncFrame_".len()..];
+                        return self
+                            .functions
+                            .get(target_fn)
+                            .map(|sig| sig.return_type.clone())
+                            .unwrap_or(Type::Unit);
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0262",
+                            format!("`block_on` expects an async Future, found `{}`", other),
+                            args[0].span,
+                        ));
+                        return Type::Unit;
+                    }
+                }
+            }
+            "async_frame_size" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`async_frame_size` expects 1 async fn name, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(fn_name) => {
+                        match self.functions.get(fn_name) {
+                            Some(sig) if sig.is_async => {}
+                            Some(_) => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0263",
+                                    format!("`{}` is not an `async fn`", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                            None => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0227",
+                                    format!("undefined async function `{}`", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`async_frame_size` expects an `async fn` identifier",
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
+            "fn_addr" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`fn_addr` expects 1 function name, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::U64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(fn_name) => {
+                        if let Some(sig) = self.functions.get(fn_name) {
+                            if sig.is_async {
+                                self.errors.push(Diagnostic::error(
+                                    "E0264",
+                                    format!("cannot take raw `fn_addr` of async fn `{}` directly", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0227",
+                                format!("undefined function `{}` in `fn_addr`", fn_name),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`fn_addr` expects a function identifier",
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::U64;
+            }
+            // Isolated std/sync atomic, mutex, barrier, semaphore, latch, channel intrinsics
+            "sync_cache_line_size" | "sync_hw_concurrency" | "task_rt_monotonic_ns" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sync_cpu_relax" | "sync_thread_yield" | "task_rt_yield_now" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Unit;
+            }
+            "sync_sleep_ns" | "sync_atomic_fence" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_create" | "sync_mutex_create" | "sync_barrier_create"
+            | "sync_sem_create" | "sync_latch_create" | "sync_chan_bounded_create"
+            | "task_rt_create" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sync_chan_unbounded_create" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::U64;
+            }
+            "sync_atomic_destroy" | "sync_mutex_destroy" | "sync_mutex_lock"
+            | "sync_mutex_unlock" | "sync_barrier_destroy" | "sync_sem_destroy"
+            | "sync_sem_acquire" | "sync_latch_destroy" | "sync_latch_count_down"
+            | "sync_latch_wait" | "sync_chan_destroy" | "sync_chan_close"
+            | "task_rt_destroy" | "task_rt_cancel" | "task_rt_handle_destroy"
+            | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_load" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_atomic_store" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_fetch_add" | "sync_atomic_fetch_sub" | "sync_atomic_swap"
+            | "sync_atomic_fetch_and" | "sync_atomic_fetch_or" | "sync_atomic_fetch_xor" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_atomic_cas" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::Bool;
+            }
+            "sync_mutex_try_lock" | "sync_barrier_wait" | "sync_sem_try_acquire"
+            | "sync_latch_try_wait" | "sync_chan_is_closed" | "task_rt_is_cancelled"
+            | "task_rt_cancel_token_is_cancelled" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::Bool;
+            }
+            "task_rt_current_cancelled" | "task_rt_coop_tick" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sync_mutex_get" | "sync_sem_available" | "sync_latch_count" | "sync_chan_len"
+            | "task_rt_worker_count" | "task_rt_steal_count" | "task_rt_join" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sync_mutex_set" | "sync_sem_release" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_chan_send" | "sync_chan_try_send" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_chan_recv" | "sync_chan_try_recv" | "task_rt_try_join" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "task_rt_cancel_token_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_spawn" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_spawn_with_cancel" | "task_rt_spawn_poll" | "task_rt_spawn_blocking" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::U64],
+                    span,
+                );
+                return Type::U64;
+            }
             _ => {}
         }
 
         let Some(sig) = self.functions.get(callee) else {
-            self.errors.push(Diagnostic::error(
+            let candidates = self
+                .functions
+                .keys()
+                .map(|s| s.as_str())
+                .chain(COMMON_BUILTIN_NAMES.iter().copied());
+            let suggestions = suggest_near_names(callee, candidates, 3);
+            let callee_span = Span::new(span.start, (span.start + callee.len()).min(span.end));
+            let mut diag = Diagnostic::error(
                 "E0227",
                 format!("undefined function `{}`", callee),
-                span,
-            ));
+                callee_span,
+            )
+            .with_primary_label("not found in this scope");
+            if let Some(note) = format_suggestion_note(&suggestions) {
+                diag = diag.with_note(note, None);
+            }
+            if let Some(best) = suggestions.first() {
+                diag = diag.with_fix(DiagnosticFix::new(
+                    format!("replace with `{}`", best),
+                    callee_span,
+                    best.clone(),
+                    FixApplicability::MaybeIncorrect,
+                ));
+            }
+            self.errors.push(diag);
             for a in args {
                 self.check_expr(a, None);
             }
-            return Type::Unit;
+            return Type::Error;
         };
 
         if sig.is_extern && self.unsafe_depth == 0 {
@@ -2735,19 +3179,27 @@ impl<'a> FnChecker<'a> {
 
         for (arg, (_, _, expected_ty)) in args.iter().zip(sig.params.iter()) {
             let actual = self.check_expr(arg, Some(expected_ty));
-            if &actual != expected_ty {
-                self.errors.push(Diagnostic::error(
-                    "E0226",
-                    format!(
-                        "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
-                        callee, expected_ty, actual
-                    ),
-                    arg.span,
-                ));
+            if !actual.is_error() && !expected_ty.is_error() && &actual != expected_ty {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0226",
+                        format!(
+                            "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
+                            callee, expected_ty, actual
+                        ),
+                        arg.span,
+                    )
+                    .with_primary_label(format!("expected `{}`, found `{}`", expected_ty, actual))
+                    .with_secondary_span(sig.span, format!("function `{}` defined here", callee)),
+                );
             }
         }
 
-        sig.return_type.clone()
+        if sig.is_async {
+            Type::Struct(format!("__AsyncFrame_{}", sig.name))
+        } else {
+            sig.return_type.clone()
+        }
     }
 
     fn check_builtin_args(
@@ -2775,7 +3227,7 @@ impl<'a> FnChecker<'a> {
         }
         for (arg, exp) in args.iter().zip(expected.iter()) {
             let actual = self.check_expr(arg, Some(exp));
-            if &actual != exp {
+            if !actual.is_error() && !exp.is_error() && &actual != exp {
                 self.errors.push(Diagnostic::error(
                     "E0226",
                     format!(
@@ -2787,6 +3239,10 @@ impl<'a> FnChecker<'a> {
             }
         }
     }
+}
+
+fn block_has_error_stmt(block: &Block) -> bool {
+    block.stmts.iter().any(|s| matches!(s.kind, StmtKind::Error))
 }
 
 fn block_always_returns(block: &Block) -> bool {

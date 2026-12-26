@@ -107,6 +107,9 @@ fn write_fn(f: &FnDef, out: &mut String) {
     if f.is_unsafe {
         out.push_str("unsafe ");
     }
+    if f.is_async {
+        out.push_str("async ");
+    }
     out.push_str("fn ");
     out.push_str(&f.name);
     out.push('(');
@@ -176,6 +179,7 @@ pub fn write_type(ty: &TypeExpr, out: &mut String) {
             out.push_str(&lanes.to_string());
             out.push('>');
         }
+        TypeExprKind::Error => out.push_str("/*error*/"),
     }
 }
 
@@ -262,6 +266,7 @@ fn write_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
         }
         StmtKind::Break => out.push_str("break;"),
         StmtKind::Continue => out.push_str("continue;"),
+        StmtKind::Error => out.push_str("/*error*/;"),
     }
 }
 
@@ -296,6 +301,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
         }
         ExprKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
         ExprKind::UnitLit => out.push_str("()"),
+        ExprKind::Error => out.push_str("/*error*/"),
         ExprKind::Ident(s) => out.push_str(s),
         ExprKind::Unary { op, expr } => {
             out.push('(');
@@ -405,6 +411,11 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
         ExprKind::UnsafeBlock(block) => {
             out.push_str("unsafe ");
             write_block(block, 0, out);
+        }
+        ExprKind::Await(inner) => {
+            out.push_str("(await ");
+            write_expr(inner, out);
+            out.push(')');
         }
     }
 }

@@ -1,0 +1,74 @@
+// std/sync/atomic.ichor
+// Cache-line-aligned atomic integer operations with explicit C11 memory orderings.
+
+fn ordering_relaxed() -> i64 { return 0; }
+fn ordering_acquire() -> i64 { return 1; }
+fn ordering_release() -> i64 { return 2; }
+fn ordering_acq_rel() -> i64 { return 3; }
+fn ordering_seq_cst() -> i64 { return 4; }
+
+struct AtomicI64 {
+    handle: u64,
+}
+
+fn atomic_new(init: i64) -> AtomicI64 {
+    return AtomicI64 { handle: sync_atomic_create(init) };
+}
+
+fn atomic_from_raw(handle: u64) -> AtomicI64 {
+    return AtomicI64 { handle: handle };
+}
+
+fn atomic_raw(a: &AtomicI64) -> u64 {
+    return a.handle;
+}
+
+fn atomic_load(a: &AtomicI64, order: i64) -> i64 {
+    return sync_atomic_load(a.handle, order);
+}
+
+fn atomic_store(a: &AtomicI64, val: i64, order: i64) {
+    sync_atomic_store(a.handle, val, order);
+}
+
+fn atomic_fetch_add(a: &AtomicI64, delta: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_add(a.handle, delta, order);
+}
+
+fn atomic_fetch_sub(a: &AtomicI64, delta: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_sub(a.handle, delta, order);
+}
+
+fn atomic_swap(a: &AtomicI64, val: i64, order: i64) -> i64 {
+    return sync_atomic_swap(a.handle, val, order);
+}
+
+fn atomic_compare_exchange(
+    a: &AtomicI64,
+    expected: i64,
+    desired: i64,
+    success_order: i64,
+    failure_order: i64,
+) -> bool {
+    return sync_atomic_cas(a.handle, expected, desired, success_order, failure_order);
+}
+
+fn atomic_fetch_and(a: &AtomicI64, mask: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_and(a.handle, mask, order);
+}
+
+fn atomic_fetch_or(a: &AtomicI64, mask: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_or(a.handle, mask, order);
+}
+
+fn atomic_fetch_xor(a: &AtomicI64, mask: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_xor(a.handle, mask, order);
+}
+
+fn atomic_fence(order: i64) {
+    sync_atomic_fence(order);
+}
+
+fn atomic_free(a: AtomicI64) {
+    sync_atomic_destroy(a.handle);
+}

@@ -1,0 +1,112 @@
+// std/tasks/executor.ichor
+// M:N work-stealing executor with per-worker Chase-Lev deques, global overflow queue,
+// stackless pollable task support, and a dedicated dynamic blocking thread pool (`spawn_blocking`).
+
+import std::tasks::future;
+import std::tasks::cancel;
+
+struct Executor {
+    handle: u64,
+    workers: i64,
+}
+
+struct TaskHandle {
+    handle: u64,
+}
+
+struct TryJoinResult {
+    ready: bool,
+    value: i64,
+}
+
+// Creates an M:N work-stealing executor with `num_workers` threads (0 = hardware concurrency).
+fn executor_new(num_workers: i64) -> Executor {
+    let h = task_rt_create(num_workers);
+    let w = task_rt_worker_count(h);
+    return Executor { handle: h, workers: w };
+}
+
+fn executor_new_default() -> Executor {
+    return executor_new(0);
+}
+
+fn executor_raw(exec: &Executor) -> u64 {
+    return exec.handle;
+}
+
+fn executor_worker_count(exec: &Executor) -> i64 {
+    return exec.workers;
+}
+
+fn executor_steal_count(exec: &Executor) -> i64 {
+    return task_rt_steal_count(exec.handle);
+}
+
+fn executor_spawn(exec: &Executor, task_fn: u64, arg: u64) -> TaskHandle {
+    return TaskHandle { handle: task_rt_spawn(exec.handle, task_fn, arg) };
+}
+
+fn executor_spawn_with_cancel(
+    exec: &Executor,
+    task_fn: u64,
+    arg: u64,
+    cancel: &CancelToken,
+) -> TaskHandle {
+    return TaskHandle {
+        handle: task_rt_spawn_with_cancel(exec.handle, task_fn, arg, cancel.handle),
+    };
+}
+
+// Spawns a stackless pollable Future (state machine) onto the M:N work-stealing pool.
+// When `poll_fn(state_ptr)` returns 0 (Pending), the task is cooperatively re-queued
+// without holding any OS stack.
+fn executor_spawn_future(exec: &Executor, fut: Future, cancel: &CancelToken) -> TaskHandle {
+    return TaskHandle {
+        handle: task_rt_spawn_poll(exec.handle, fut.poll_fn, fut.state_ptr, cancel.handle),
+    };
+}
+
+// Spawns a blocking syscall or long-running CPU-bound task onto the dedicated
+// blocking thread pool so work-stealing worker threads never starve (prevents w5 starvation).
+fn executor_spawn_blocking(
+    exec: &Executor,
+    task_fn: u64,
+    arg: u64,
+    cancel: &CancelToken,
+) -> TaskHandle {
+    return TaskHandle {
+        handle: task_rt_spawn_blocking(exec.handle, task_fn, arg, cancel.handle),
+    };
+}
+
+fn task_join(h: &TaskHandle) -> i64 {
+    return task_rt_join(h.handle);
+}
+
+fn task_try_join(h: &TaskHandle) -> TryJoinResult {
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, 0);
+    let rc = task_rt_try_join(h.handle, slot);
+    let val = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    if rc == 0 {
+        return TryJoinResult { ready: true, value: val };
+    }
+    return TryJoinResult { ready: false, value: 0 };
+}
+
+fn task_cancel(h: &TaskHandle) {
+    task_rt_cancel(h.handle);
+}
+
+fn task_is_cancelled(h: &TaskHandle) -> bool {
+    return task_rt_is_cancelled(h.handle);
+}
+
+fn task_handle_free(h: TaskHandle) {
+    task_rt_handle_destroy(h.handle);
+}
+
+fn executor_destroy(exec: Executor) {
+    task_rt_destroy(exec.handle);
+}

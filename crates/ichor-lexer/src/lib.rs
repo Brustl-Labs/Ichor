@@ -4,6 +4,8 @@ use ichor_span::{Diagnostic, Span};
 pub enum TokenKind {
     // Keywords
     Fn,
+    Async,
+    Await,
     Struct,
     Import,
     Let,
@@ -411,6 +413,8 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 let ident = &source[start..pos];
                 let kind = match ident {
                     "fn" => TokenKind::Fn,
+                    "async" => TokenKind::Async,
+                    "await" => TokenKind::Await,
                     "struct" => TokenKind::Struct,
                     "import" => TokenKind::Import,
                     "let" => TokenKind::Let,

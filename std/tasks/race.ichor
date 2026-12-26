@@ -1,0 +1,114 @@
+// std/tasks/race.ichor
+// Structured Race and Timeout primitives with guaranteed loser cancellation and clean wind-down.
+
+import std::tasks::cancel;
+import std::tasks::executor;
+
+struct RaceResult {
+    winner_idx: i64,
+    value: i64,
+    loser_cancelled: bool,
+}
+
+struct TimeoutResult {
+    timed_out: bool,
+    value: i64,
+}
+
+// Races two concurrent tasks on `exec`. The first branch to finish wins;
+// the losing branch is immediately signalled via the shared CancelToken and
+// cleanly awaited before returning (zero orphan tasks).
+fn race_two(exec: &Executor, fn_a: u64, arg_a: u64, fn_b: u64, arg_b: u64) -> RaceResult {
+    let tok = cancel_token_new();
+    let ha = task_rt_spawn_with_cancel(exec.handle, fn_a, arg_a, tok.handle);
+    let hb = task_rt_spawn_with_cancel(exec.handle, fn_b, arg_b, tok.handle);
+
+    let slot = mem_alloc(8, 8);
+    let mut winner_idx = -1;
+    let mut win_val = 0;
+
+    while winner_idx < 0 {
+        if task_rt_try_join(ha, slot) == 0 {
+            winner_idx = 0;
+            win_val = mem_read_i64(slot, 0);
+            cancel_token_cancel(&tok);
+            task_rt_cancel(hb);
+            break;
+        }
+        if task_rt_try_join(hb, slot) == 0 {
+            winner_idx = 1;
+            win_val = mem_read_i64(slot, 0);
+            cancel_token_cancel(&tok);
+            task_rt_cancel(ha);
+            break;
+        }
+        task_rt_yield_now();
+    }
+
+    // Await losing branch clean wind-down so no orphan task outlives the race
+    let mut loser_cancelled = false;
+    if winner_idx == 0 {
+        let lres = task_rt_join(hb);
+        if lres == -125 || task_rt_is_cancelled(hb) {
+            loser_cancelled = true;
+        }
+    } else {
+        let lres = task_rt_join(ha);
+        if lres == -125 || task_rt_is_cancelled(ha) {
+            loser_cancelled = true;
+        }
+    }
+
+    mem_dealloc(slot, 8, 8);
+    task_rt_handle_destroy(ha);
+    task_rt_handle_destroy(hb);
+    cancel_token_free(tok);
+
+    return RaceResult {
+        winner_idx: winner_idx,
+        value: win_val,
+        loser_cancelled: loser_cancelled,
+    };
+}
+
+// Runs a task with a nanosecond deadline. If the deadline expires before completion,
+// cancels the task cleanly and awaits wind-down before returning `timed_out = true`.
+fn with_timeout(exec: &Executor, task_fn: u64, arg: u64, timeout_ns: i64) -> TimeoutResult {
+    let tok = cancel_token_new();
+    let h = task_rt_spawn_with_cancel(exec.handle, task_fn, arg, tok.handle);
+    let deadline = task_rt_monotonic_ns() + timeout_ns;
+    let slot = mem_alloc(8, 8);
+
+    let mut done = false;
+    let mut timed_out = false;
+    let mut val = 0;
+
+    while !done {
+        if task_rt_try_join(h, slot) == 0 {
+            val = mem_read_i64(slot, 0);
+            done = true;
+            break;
+        }
+        if task_rt_monotonic_ns() >= deadline {
+            cancel_token_cancel(&tok);
+            task_rt_cancel(h);
+            timed_out = true;
+            done = true;
+            break;
+        }
+        task_rt_yield_now();
+    }
+
+    if timed_out {
+        task_rt_join(h);
+    }
+
+    mem_dealloc(slot, 8, 8);
+    task_rt_handle_destroy(h);
+    cancel_token_free(tok);
+
+    return TimeoutResult {
+        timed_out: timed_out,
+        value: val,
+    };
+}

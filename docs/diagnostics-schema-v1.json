@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Brustl-Labs/Ichor/blob/main/docs/diagnostics-schema-v1.json",
+  "title": "Ichor Compiler Diagnostics Report v1.0.0",
+  "type": "object",
+  "required": ["schema_version", "ok", "diagnostics"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+\\.[0-9]+$"
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Diagnostic"
+      }
+    }
+  },
+  "$defs": {
+    "Span": {
+      "type": "object",
+      "required": [
+        "file",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_col",
+        "end_line",
+        "end_col",
+        "is_primary",
+        "label"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": { "type": "string" },
+        "start_byte": { "type": "integer", "minimum": 0 },
+        "end_byte": { "type": "integer", "minimum": 0 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "start_col": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "end_col": { "type": "integer", "minimum": 1 },
+        "is_primary": { "type": "boolean" },
+        "label": { "type": ["string", "null"] }
+      }
+    },
+    "Note": {
+      "type": "object",
+      "required": ["message", "span"],
+      "additionalProperties": false,
+      "properties": {
+        "message": { "type": "string" },
+        "span": {
+          "oneOf": [
+            { "$ref": "#/$defs/Span" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "Fix": {
+      "type": "object",
+      "required": [
+        "message",
+        "file",
+        "start_byte",
+        "end_byte",
+        "start_line",
+        "start_col",
+        "end_line",
+        "end_col",
+        "replacement",
+        "applicability"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "message": { "type": "string" },
+        "file": { "type": "string" },
+        "start_byte": { "type": "integer", "minimum": 0 },
+        "end_byte": { "type": "integer", "minimum": 0 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "start_col": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "end_col": { "type": "integer", "minimum": 1 },
+        "replacement": { "type": "string" },
+        "applicability": {
+          "type": "string",
+          "enum": ["machine_applicable", "maybe_incorrect"]
+        }
+      }
+    },
+    "Diagnostic": {
+      "type": "object",
+      "required": [
+        "code",
+        "code_name",
+        "code_id",
+        "category",
+        "severity",
+        "message",
+        "spans",
+        "notes",
+        "fixes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[EW][0-9]{4}$"
+        },
+        "code_name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "code_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": ["lexer", "parser", "resolution", "type", "ownership", "effect", "codegen", "io"]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning", "note"]
+        },
+        "message": { "type": "string" },
+        "spans": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/Span" }
+        },
+        "notes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Note" }
+        },
+        "fixes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Fix" }
+        }
+      }
+    }
+  }
+}

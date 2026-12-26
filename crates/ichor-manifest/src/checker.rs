@@ -323,6 +323,7 @@ impl<'a> ItemCapChecker<'a> {
                 self.check_expr(cond);
                 self.check_block(body);
             }
+            StmtKind::Error => {}
         }
     }
 
@@ -384,11 +385,13 @@ impl<'a> ItemCapChecker<'a> {
                     self.check_expr(a);
                 }
             }
+            ExprKind::Await(inner) => self.check_expr(inner),
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
             | ExprKind::UnitLit
-            | ExprKind::Ident(_) => {}
+            | ExprKind::Ident(_)
+            | ExprKind::Error => {}
         }
     }
 }

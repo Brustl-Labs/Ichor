@@ -1,3 +1,4 @@
+pub mod async_lower;
 pub mod opt;
 
 use std::collections::HashMap;
@@ -302,7 +303,9 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         | Type::Box(_) => TypeLayout { size: 8, align: 8 },
         Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit => TypeLayout { size: 1, align: 1 },
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => {
+            TypeLayout { size: 1, align: 1 }
+        }
         Type::Simd { elem, lanes } => {
             let elem_l = layout_of(elem, structs);
             let total = (elem_l.size * (*lanes)).max(1);
@@ -495,7 +498,7 @@ fn alias_meta_for_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Al
 pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     let mut structs: Vec<StructInfo> = typed.structs.values().cloned().collect();
     structs.sort_by(|a, b| a.name.cmp(&b.name));
-    let layouts = compute_struct_layouts(&structs);
+    let mut layouts = compute_struct_layouts(&structs);
 
     let mut extern_fns = Vec::new();
     let mut statics = Vec::new();
@@ -537,7 +540,7 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
         })
         .collect();
 
-    let functions: Vec<MirFunction> = if fns.len() >= 32 {
+    let mut functions: Vec<MirFunction> = if fns.len() >= 32 {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -562,6 +565,8 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     } else {
         fns.iter().map(|f| lower_fn(f, typed, &layouts)).collect()
     };
+
+    async_lower::lower_async_functions(&mut structs, &mut layouts, &mut functions, typed);
 
     MirProgram {
         structs,
@@ -779,6 +784,7 @@ impl<'a> MirBuilder<'a> {
 
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::Error => {}
             StmtKind::Let { name, init, .. } => {
                 let ty = self
                     .typed
@@ -1033,7 +1039,7 @@ impl<'a> MirBuilder<'a> {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
             ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
-            ExprKind::UnitLit => Operand::Unit,
+            ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
                 if let Some(lid) = self.lookup_var(name) {
                     if self.locals[lid].ty.is_copy() {
@@ -1122,6 +1128,107 @@ impl<'a> MirBuilder<'a> {
                         .map(|f| f.offset)
                         .unwrap_or(0);
                     return Operand::ConstInt(off as i64, Type::I64);
+                }
+                if callee == "yield_now" {
+                    return Operand::Unit;
+                }
+                if callee == "async_frame_size" {
+                    let fn_name = match &args[0].kind {
+                        ExprKind::Ident(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let tmp = self.alloc_temp(Type::I64);
+                    self.push_stmt(MirStmt::Call {
+                        dest: Some(tmp),
+                        callee: format!("{}{}", async_lower::ASYNC_FRAME_SIZE_PREFIX, fn_name),
+                        args: Vec::new(),
+                    });
+                    return Operand::Copy(Place::Local(tmp));
+                }
+                if callee == "fn_addr" {
+                    let fn_name = match &args[0].kind {
+                        ExprKind::Ident(n) => n.as_str(),
+                        _ => "",
+                    };
+                    let tmp = self.alloc_temp(Type::U64);
+                    self.push_stmt(MirStmt::Call {
+                        dest: Some(tmp),
+                        callee: format!("__ichor_fn_addr_{}", fn_name),
+                        args: Vec::new(),
+                    });
+                    return Operand::Copy(Place::Local(tmp));
+                }
+                if callee == "block_on" {
+                    let fut_ty = self
+                        .typed
+                        .expr_types
+                        .get(&args[0].id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    let fut_op = self.lower_expr(&args[0]);
+                    if let Type::Struct(frame_name) = &fut_ty {
+                        if let Some(sub_fn) = frame_name.strip_prefix("__AsyncFrame_") {
+                            let frame_local = self.alloc_temp(fut_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(frame_local),
+                                Rvalue::Use(fut_op),
+                            ));
+                            let frame_ref = self.alloc_temp(Type::Ref {
+                                mutable: true,
+                                inner: Box::new(fut_ty.clone()),
+                            });
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(frame_ref),
+                                Rvalue::Ref {
+                                    mutable: true,
+                                    place: Place::Local(frame_local),
+                                },
+                            ));
+
+                            let loop_bb = self.new_block();
+                            let done_bb = self.new_block();
+                            self.terminate(Terminator::Goto(loop_bb));
+
+                            self.current_bb = loop_bb;
+                            let poll_res = self.alloc_temp(Type::I64);
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(poll_res),
+                                callee: format!("__poll_{}", sub_fn),
+                                args: vec![Operand::Copy(Place::Local(frame_ref))],
+                            });
+                            let is_ready = self.alloc_temp(Type::Bool);
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(is_ready),
+                                Rvalue::Binary(
+                                    BinaryOp::Ne,
+                                    Operand::Copy(Place::Local(poll_res)),
+                                    Operand::ConstInt(0, Type::I64),
+                                ),
+                            ));
+                            self.terminate(Terminator::Branch {
+                                cond: Operand::Copy(Place::Local(is_ready)),
+                                then_bb: done_bb,
+                                else_bb: loop_bb,
+                            });
+
+                            self.current_bb = done_bb;
+                            if ty == Type::Unit {
+                                return Operand::Unit;
+                            }
+                            let out_tmp = self.alloc_temp(ty);
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(out_tmp),
+                                Rvalue::Use(Operand::Copy(Place::Field {
+                                    base: Box::new(Place::Local(frame_local)),
+                                    struct_name: frame_name.clone(),
+                                    field: "__result".to_string(),
+                                    through_ptr: false,
+                                })),
+                            ));
+                            return Operand::Copy(Place::Local(out_tmp));
+                        }
+                    }
+                    return Operand::Unit;
                 }
                 if callee == "box_new" {
                     let arg_op = self.lower_expr(&args[0]);
@@ -1249,6 +1356,50 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::UnsafeBlock(block) => {
                 self.lower_block(block).unwrap_or(Operand::Unit)
+            }
+            ExprKind::Await(inner) => {
+                let fut_ty = self
+                    .typed
+                    .expr_types
+                    .get(&inner.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let fut_op = self.lower_expr(inner);
+                match &fut_ty {
+                    Type::Struct(s) if s == "__YieldNow" => {
+                        self.push_stmt(MirStmt::Call {
+                            dest: None,
+                            callee: async_lower::AWAIT_YIELD_MARKER.to_string(),
+                            args: Vec::new(),
+                        });
+                        Operand::Unit
+                    }
+                    Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+                        let sub_fn = &s["__AsyncFrame_".len()..];
+                        let fut_local = self.alloc_temp(fut_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            Place::Local(fut_local),
+                            Rvalue::Use(fut_op),
+                        ));
+                        if ty == Type::Unit {
+                            self.push_stmt(MirStmt::Call {
+                                dest: None,
+                                callee: format!("{}{}", async_lower::AWAIT_FRAME_PREFIX, sub_fn),
+                                args: vec![Operand::Move(fut_local)],
+                            });
+                            Operand::Unit
+                        } else {
+                            let res_tmp = self.alloc_temp(ty);
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(res_tmp),
+                                callee: format!("{}{}", async_lower::AWAIT_FRAME_PREFIX, sub_fn),
+                                args: vec![Operand::Move(fut_local)],
+                            });
+                            Operand::Copy(Place::Local(res_tmp))
+                        }
+                    }
+                    _ => Operand::Unit,
+                }
             }
         }
     }

@@ -100,7 +100,8 @@ fn supports_type(ty: &Type) -> bool {
         | Type::F32
         | Type::F64
         | Type::RawPtr { .. }
-        | Type::Simd { .. } => false,
+        | Type::Simd { .. }
+        | Type::Error => false,
     }
 }
 

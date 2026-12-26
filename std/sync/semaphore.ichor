@@ -1,0 +1,34 @@
+// std/sync/semaphore.ichor
+// Counting semaphore for throttling concurrent access to bounded resources.
+
+struct Semaphore {
+    handle: u64,
+}
+
+fn semaphore_new(permits: i64) -> Semaphore {
+    return Semaphore { handle: sync_sem_create(permits) };
+}
+
+fn semaphore_raw(s: &Semaphore) -> u64 {
+    return s.handle;
+}
+
+fn semaphore_acquire(s: &Semaphore) {
+    sync_sem_acquire(s.handle);
+}
+
+fn semaphore_try_acquire(s: &Semaphore) -> bool {
+    return sync_sem_try_acquire(s.handle);
+}
+
+fn semaphore_release(s: &Semaphore, count: i64) {
+    sync_sem_release(s.handle, count);
+}
+
+fn semaphore_available(s: &Semaphore) -> i64 {
+    return sync_sem_available(s.handle);
+}
+
+fn semaphore_free(s: Semaphore) {
+    sync_sem_destroy(s.handle);
+}

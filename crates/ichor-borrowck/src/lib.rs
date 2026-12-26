@@ -532,7 +532,7 @@ impl<'a> BorrowChecker<'a> {
                     self.check_escaping_return(e);
                 }
             }
-            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
         }
     }
 
@@ -892,7 +892,10 @@ impl<'a> BorrowChecker<'a> {
         args: &[Expr],
         holder: Option<&str>,
     ) -> BTreeSet<Origin> {
-        if matches!(callee, "size_of" | "align_of" | "offset_of") {
+        if matches!(
+            callee,
+            "size_of" | "align_of" | "offset_of" | "fn_addr" | "async_frame_size"
+        ) {
             return BTreeSet::new();
         }
         let sig = self.typed.functions.get(callee).cloned();
@@ -1076,11 +1079,21 @@ impl<'a> BorrowChecker<'a> {
 
     /// `in_place_ctx`: true when reading through a deref/field/index without moving the base.
     fn check_expr(&mut self, expr: &Expr, in_place_ctx: bool) {
+        if self
+            .typed
+            .expr_types
+            .get(&expr.id)
+            .map(|t| t.is_error())
+            .unwrap_or(false)
+        {
+            return;
+        }
         match &expr.kind {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
-            | ExprKind::UnitLit => {}
+            | ExprKind::UnitLit
+            | ExprKind::Error => {}
             ExprKind::Ident(name) => {
                 let mut err = None;
                 if let Some(info) = self.find_var_mut(name) {
@@ -1092,6 +1105,8 @@ impl<'a> BorrowChecker<'a> {
                                     format!("use of moved value `{}`", name),
                                     expr.span,
                                 )
+                                .with_primary_label("value used here after move")
+                                .with_secondary_span(mspan, "value moved here")
                                 .with_note("value moved here", Some(mspan)),
                             );
                         }
@@ -1102,6 +1117,8 @@ impl<'a> BorrowChecker<'a> {
                                     format!("use of possibly moved value `{}`", name),
                                     expr.span,
                                 )
+                                .with_primary_label("value used here after possible move")
+                                .with_secondary_span(mspan, "value may have been moved here")
                                 .with_note("value may have been moved here", Some(mspan)),
                             );
                         }
@@ -1164,7 +1181,9 @@ impl<'a> BorrowChecker<'a> {
                     self.errors.push(e);
                 }
             }
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Await(inner) => {
                 self.check_expr(inner, false);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -1417,7 +1436,7 @@ fn collect_stmt_uses(stmt: &Stmt, out: &mut HashSet<String>) {
                 collect_expr_uses(e, out);
             }
         }
-        StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
     }
 }
 
@@ -1439,6 +1458,7 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         | ExprKind::Borrow { expr: e, .. }
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Await(e)
         | ExprKind::FieldAccess { base: e, .. }
         | ExprKind::ArrayRepeat { value: e, .. } => collect_expr_uses(e, out),
         ExprKind::Binary { lhs, rhs, .. } => {
