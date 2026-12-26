@@ -1787,3 +1787,221 @@ pub fn load_disk_cache(
         module_uses_normative,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CACHE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_cache_path(name: &str) -> std::path::PathBuf {
+        let seq = CACHE_TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_query_cache_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(CACHE_FILENAME)
+    }
+
+    fn named_ty(name: &str, span: Span) -> TypeExpr {
+        TypeExpr {
+            kind: TypeExprKind::Named(name.to_string()),
+            span,
+        }
+    }
+
+    #[test]
+    fn type_expr_kind_and_param_mode_round_trip_losslessly() {
+        let cache_path = temp_cache_path("lossless_round_trip");
+
+        let generic_ty = TypeExpr {
+            kind: TypeExprKind::Generic {
+                name: "Matrix".to_string(),
+                args: vec![
+                    TypeArg::Type(named_ty("f64", Span::new(10, 13))),
+                    TypeArg::ConstInt(4),
+                    TypeArg::ConstInt(-16),
+                    TypeArg::ConstInt(i64::MAX),
+                    TypeArg::ConstInt(i64::MIN),
+                ],
+            },
+            span: Span::new(1, 20),
+        };
+
+        let tuple_ty = TypeExpr {
+            kind: TypeExprKind::Tuple(vec![
+                named_ty("i64", Span::new(21, 24)),
+                TypeExpr {
+                    kind: TypeExprKind::Slice(Box::new(named_ty("u8", Span::new(25, 27)))),
+                    span: Span::new(24, 28),
+                },
+                TypeExpr {
+                    kind: TypeExprKind::Unit,
+                    span: Span::new(28, 30),
+                },
+            ]),
+            span: Span::new(20, 31),
+        };
+
+        let slice_ty = TypeExpr {
+            kind: TypeExprKind::Slice(Box::new(generic_ty.clone())),
+            span: Span::new(32, 45),
+        };
+
+        let fn_ptr_with_ret = TypeExpr {
+            kind: TypeExprKind::FnPtr {
+                params: vec![named_ty("i32", Span::new(50, 53)), slice_ty.clone()],
+                ret: Some(Box::new(tuple_ty.clone())),
+            },
+            span: Span::new(46, 70),
+        };
+
+        let fn_ptr_no_ret = TypeExpr {
+            kind: TypeExprKind::FnPtr {
+                params: vec![named_ty("bool", Span::new(71, 75))],
+                ret: None,
+            },
+            span: Span::new(70, 80),
+        };
+
+        let fn_sig = CachedFnSig {
+            attrs: Vec::new(),
+            is_unsafe: false,
+            is_async: false,
+            is_const: false,
+            name: "complex_sig".to_string(),
+            generics: Vec::new(),
+            params: vec![
+                Param {
+                    name: "a".to_string(),
+                    mutable: false,
+                    mode: ParamMode::Borrow,
+                    ty: generic_ty.clone(),
+                    span: Span::new(100, 110),
+                },
+                Param {
+                    name: "b".to_string(),
+                    mutable: true,
+                    mode: ParamMode::Mut,
+                    ty: tuple_ty.clone(),
+                    span: Span::new(111, 120),
+                },
+                Param {
+                    name: "c".to_string(),
+                    mutable: false,
+                    mode: ParamMode::Move,
+                    ty: slice_ty.clone(),
+                    span: Span::new(121, 130),
+                },
+                Param {
+                    name: "cb".to_string(),
+                    mutable: false,
+                    mode: ParamMode::Move,
+                    ty: fn_ptr_with_ret.clone(),
+                    span: Span::new(131, 145),
+                },
+            ],
+            return_type: Some(fn_ptr_no_ret.clone()),
+            fails: vec![named_ty("MyError", Span::new(146, 153))],
+            needs: Vec::new(),
+            span: Span::new(90, 160),
+        };
+
+        let mut module_signatures = HashMap::new();
+        module_signatures.insert(
+            ModuleId(0),
+            CachedModuleSignature {
+                fn_sigs: vec![fn_sig.clone()],
+                ..Default::default()
+            },
+        );
+
+        let data = DiskCacheData {
+            compiler_version: "0.1.0-test".to_string(),
+            revision: Revision(3),
+            modules: vec![(ModuleId(0), "main.ichor".to_string())],
+            memos: HashMap::new(),
+            module_imports: HashMap::new(),
+            module_signatures,
+            module_fn_names: HashMap::new(),
+            module_has_statics: HashMap::new(),
+            module_uses_normative: HashMap::new(),
+        };
+
+        save_disk_cache(&cache_path, &data).expect("save_disk_cache should succeed");
+        let loaded = load_disk_cache(&cache_path, "0.1.0-test")
+            .expect("load_disk_cache should round-trip cleanly");
+
+        let loaded_sig = &loaded.module_signatures[&ModuleId(0)].fn_sigs[0];
+        assert_eq!(loaded_sig, &fn_sig);
+        assert_eq!(loaded_sig.params[0].mode, ParamMode::Borrow);
+        assert_eq!(loaded_sig.params[1].mode, ParamMode::Mut);
+        assert_eq!(loaded_sig.params[2].mode, ParamMode::Move);
+        assert_eq!(loaded_sig.params[3].mode, ParamMode::Move);
+        assert_eq!(loaded_sig.params[0].ty, generic_ty);
+        assert_eq!(loaded_sig.params[1].ty, tuple_ty);
+        assert_eq!(loaded_sig.params[2].ty, slice_ty);
+        assert_eq!(loaded_sig.params[3].ty, fn_ptr_with_ret);
+        assert_eq!(loaded_sig.return_type, Some(fn_ptr_no_ret));
+
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
+    }
+
+    #[test]
+    fn type_expr_depth_limit_rejects_excessive_nesting() {
+        // Build a nested Slice type 66 levels deep (exceeds depth > 64 limit)
+        let mut ty = named_ty("i64", Span::new(0, 3));
+        for _ in 0..66 {
+            ty = TypeExpr {
+                kind: TypeExprKind::Slice(Box::new(ty)),
+                span: Span::new(0, 10),
+            };
+        }
+
+        let mut w = BinWriter::new();
+        w.write_type_expr(&ty);
+
+        let mut r = BinReader::new(&w.buf);
+        let err = r.read_type_expr(0).unwrap_err();
+        match err {
+            CacheLoadError::CorruptData(msg) => {
+                assert!(
+                    msg.contains("nesting too deep"),
+                    "unexpected error message: {}",
+                    msg
+                );
+            }
+            other => panic!("expected CorruptData for excessive nesting, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn load_disk_cache_rejects_v1_format_version() {
+        let cache_path = temp_cache_path("reject_v1");
+
+        let mut w = BinWriter::new();
+        w.buf.extend_from_slice(CACHE_MAGIC);
+        w.write_u32(1); // v1 format
+        w.write_str("0.1.0-test");
+        let checksum = fnv1a_64(&w.buf);
+        w.write_u64(checksum);
+        std::fs::write(&cache_path, &w.buf).unwrap();
+
+        let err = load_disk_cache(&cache_path, "0.1.0-test").unwrap_err();
+        assert_eq!(
+            err,
+            CacheLoadError::FormatVersionMismatch {
+                expected: CACHE_FORMAT_VERSION,
+                found: 1,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
+    }
+}
+
