@@ -1,0 +1,15 @@
+// category: use-after-free
+// description: Returning an array containing a view to a local stack variable
+// expect-error: E0309
+// expect-substring: local variable
+
+fn make_dangling_array() -> [&i64; 1] {
+    let local: i64 = 42;
+    let arr: [&i64; 1] = [&local];
+    return arr;
+}
+
+fn main() {
+    let a = make_dangling_array();
+    println_i64(*a[0]);
+}

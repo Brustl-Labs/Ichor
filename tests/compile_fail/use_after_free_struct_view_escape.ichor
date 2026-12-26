@@ -1,0 +1,18 @@
+// category: use-after-free
+// description: Returning a struct containing a view to a local stack variable
+// expect-error: E0309
+// expect-substring: local variable
+
+struct RefBox {
+    r: &i64,
+}
+
+fn make_dangling() -> RefBox {
+    let local: i64 = 42;
+    return RefBox { r: &local };
+}
+
+fn main() {
+    let b = make_dangling();
+    println_i64(*b.r);
+}

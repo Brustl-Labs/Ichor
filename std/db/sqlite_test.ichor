@@ -138,8 +138,9 @@ fn test_sqlite_end_to_end() -> i64 {
     if tx1.err != sql_ok() { return 5; }
 
     // Row 1: (1, "alpha", 92.5)
+    let name1_bind = bytes_mut_as_slice(&name1_buf.buf);
     sqlite_bind_value(&ins_stmt, 1, &sql_val_i64(1));
-    sqlite_bind_value(&ins_stmt, 2, &sql_val_text(name1));
+    sqlite_bind_value(&ins_stmt, 2, &sql_val_text(name1_bind));
     sqlite_bind_value(&ins_stmt, 3, &sql_val_f64(92.5));
     if sqlite_step(&ins_stmt) != sql_done() { return 6; }
     sqlite_reset(&ins_stmt);

@@ -1,0 +1,13 @@
+// category: use-after-free
+// description: Returning a reference to a temporary rvalue expression
+// expect-error: E0309
+// expect-substring: local variable
+
+fn bad_rvalue(x: i64) -> &i64 {
+    return &(x + 1);
+}
+
+fn main() {
+    let r = bad_rvalue(41);
+    println_i64(*r);
+}

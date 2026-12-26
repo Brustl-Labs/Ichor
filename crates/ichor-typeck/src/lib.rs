@@ -3554,6 +3554,71 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn check_mut_borrow_place(&mut self, place: &Expr, borrow_span: Span) {
+        match &place.kind {
+            ExprKind::Deref(inner) => {
+                if let Some(inner_ty) = self.expr_types.get(&inner.id).cloned() {
+                    match inner_ty {
+                        Type::Ref { mutable: false, .. } => {
+                            self.errors.push(Diagnostic::error(
+                                "E0304",
+                                "cannot borrow as mutable through immutable reference `view T` (`&T`)",
+                                borrow_span,
+                            ));
+                        }
+                        Type::RawPtr { mutable: false, .. } => {
+                            self.errors.push(Diagnostic::error(
+                                "E0304",
+                                "cannot borrow as mutable through immutable raw pointer `*const T`",
+                                borrow_span,
+                            ));
+                        }
+                        Type::Ref { mutable: true, .. } => {
+                            if !matches!(inner.kind, ExprKind::Ident(_)) {
+                                self.check_mut_borrow_place(inner, borrow_span);
+                            }
+                        }
+                        Type::Box(_) => {
+                            self.check_mut_borrow_place(inner, borrow_span);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => {
+                if let Some(base_ty) = self.expr_types.get(&base.id).cloned() {
+                    match base_ty {
+                        Type::Ref { mutable: false, .. } => {
+                            self.errors.push(Diagnostic::error(
+                                "E0304",
+                                "cannot borrow as mutable through immutable reference `view T` (`&T`)",
+                                borrow_span,
+                            ));
+                        }
+                        Type::RawPtr { mutable: false, .. } => {
+                            self.errors.push(Diagnostic::error(
+                                "E0304",
+                                "cannot borrow as mutable through immutable raw pointer `*const T`",
+                                borrow_span,
+                            ));
+                        }
+                        Type::Ref { mutable: true, .. } => {
+                            if !matches!(base.kind, ExprKind::Ident(_)) {
+                                self.check_mut_borrow_place(base, borrow_span);
+                            }
+                        }
+                        _ => {
+                            self.check_mut_borrow_place(base, borrow_span);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
         let ty = match &expr.kind {
             ExprKind::IntLit(_) => match expected {
@@ -3820,6 +3885,9 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Borrow { mutable, expr: inner } => {
                 let inner_ty = self.check_expr(inner, None);
+                if *mutable && !inner_ty.is_error() {
+                    self.check_mut_borrow_place(inner, expr.span);
+                }
                 Type::Ref {
                     mutable: *mutable,
                     inner: Box::new(inner_ty),
