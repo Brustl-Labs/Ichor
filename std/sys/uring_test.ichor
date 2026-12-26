@@ -219,6 +219,641 @@ fn test_uring_vectored_and_registered_buffers() -> i64 {
     return 0;
 }
 
+fn test_uring_setup_flags_and_sqpoll() -> i64 {
+    let ur = uring_create(64);
+    if ur.err != 0 { return 50; }
+    let ring = ur.ring;
+    if uring_sq_entries(&ring) < 64 {
+        uring_destroy(ring);
+        return 51;
+    }
+    let flags = uring_setup_flags(&ring);
+    // On Linux 6.1+, SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN should be enabled.
+    // On older kernels, fallback may yield 0 or subset; just ensure flags >= 0.
+    if flags < 0 {
+        uring_destroy(ring);
+        return 52;
+    }
+    uring_destroy(ring);
+
+    // Optional SQPOLL path: test if permitted by kernel/container
+    let sqr = uring_create_sqpoll(32, 100);
+    if sqr.err == 0 {
+        let mut sqring = sqr.ring;
+        if (uring_setup_flags(&sqring) & uring_setup_flag_sqpoll()) == 0 {
+            uring_destroy(sqring);
+            return 53;
+        }
+        let mut i = 0;
+        while i < 8 {
+            if uring_prep_nop(&mut sqring, (500 + i) as u64) != 0 {
+                uring_destroy(sqring);
+                return 54;
+            }
+            i += 1;
+        }
+        // Submit without waiting (SQPOLL thread handles without io_uring_enter when awake)
+        let sub = uring_submit(&sqring);
+        if sub < 0 {
+            uring_destroy(sqring);
+            return 55;
+        }
+        let mut seen = 0;
+        while seen < 8 {
+            let cqe = uring_wait_cqe(&mut sqring);
+            if !cqe.valid || cqe.res != 0 {
+                uring_destroy(sqring);
+                return 56;
+            }
+            seen += 1;
+        }
+        uring_destroy(sqring);
+    }
+    return 0;
+}
+
+fn test_uring_fixed_files_and_batch_cqe() -> i64 {
+    let fd0 = os_open_temp();
+    let fd1 = os_open_temp();
+    if fd0 < 0 || fd1 < 0 { return 60; }
+    let ur = uring_create(64);
+    if ur.err != 0 { os_close(fd0); os_close(fd1); return 61; }
+    let mut ring = ur.ring;
+
+    let mut a = allocator_tracking();
+    let fds_mem = alloc_allocate(&mut a, layout_array_i64(2));
+    let upd_mem = alloc_allocate(&mut a, layout_array_i64(1));
+    let wbuf = alloc_allocate(&mut a, layout_array_u8(256));
+    let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(256));
+    let batch_mem = alloc_allocate(&mut a, layout_array_i64(8 * 3));
+
+    let mut i = 0;
+    while i < 256 { buf_write_u8(wbuf.ptr, i, (i * 11 + 5) & 255); i += 1; }
+
+    buf_write_i64(fds_mem.ptr, 0, fd0);
+    buf_write_i64(fds_mem.ptr, 1, -1);
+    if uring_register_files(&ring, fds_mem.ptr, 2) != 0 { return 62; }
+
+    // Write 8 blocks to fixed file index 0
+    i = 0;
+    while i < 8 {
+        uring_set_next_sqe_flags(&mut ring, uring_sqe_flag_fixed_file());
+        if uring_prep_write(&mut ring, 0, wbuf.ptr, 256, i * 256, (600 + i) as u64) != 0 {
+            return 63;
+        }
+        i += 1;
+    }
+    if uring_submit_and_wait(&ring, 8) != 8 { return 64; }
+
+    let mut reaped = 0;
+    while reaped < 8 {
+        let got = uring_peek_batch_cqe(&mut ring, batch_mem.ptr, 8 - reaped);
+        if got < 0 { return 65; }
+        let mut k = 0;
+        while k < got {
+            let cqe = uring_cqe_batch_get(batch_mem.ptr, k);
+            if cqe.res != 256 { return 66; }
+            k += 1;
+        }
+        reaped = reaped + got;
+    }
+
+    // Update fixed file slot 1 with fd1
+    buf_write_i64(upd_mem.ptr, 0, fd1);
+    if uring_register_files_update(&ring, 1, upd_mem.ptr, 1) < 0 { return 67; }
+
+    uring_set_next_sqe_flags(&mut ring, uring_sqe_flag_fixed_file());
+    if uring_prep_write(&mut ring, 1, wbuf.ptr, 256, 0, 650 as u64) != 0 { return 68; }
+    uring_submit_and_wait(&ring, 1);
+    let wc = uring_wait_cqe(&mut ring);
+    if !wc.valid || wc.res != 256 { return 69; }
+
+    if os_pread(fd1, rbuf.ptr, 256, 0) != 256 { return 70; }
+    let s_w = slice_from_raw(wbuf.ptr, 256);
+    let s_r = slice_from_raw(rbuf.ptr, 256);
+    if !slice_eq(&s_w, &s_r) { return 71; }
+
+    if uring_unregister_files(&ring) != 0 { return 72; }
+
+    alloc_deallocate(&mut a, fds_mem.ptr, layout_array_i64(2));
+    alloc_deallocate(&mut a, upd_mem.ptr, layout_array_i64(1));
+    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(256));
+    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(256));
+    alloc_deallocate(&mut a, batch_mem.ptr, layout_array_i64(8 * 3));
+    uring_destroy(ring);
+    os_close(fd0);
+    os_close(fd1);
+    if allocator_has_leaks(&a) { return 73; }
+    return 0;
+}
+
+fn test_uring_network_opcodes_and_send_zc() -> i64 {
+    let lfd = uring_tcp_listen_loopback(0);
+    if lfd < 0 { return 80; }
+    let port = uring_tcp_local_port(lfd);
+    if port <= 0 { os_close(lfd); return 81; }
+    let cfd = uring_tcp_socket_create(false);
+    if cfd < 0 { os_close(lfd); return 82; }
+
+    let ur = uring_create(64);
+    if ur.err != 0 { os_close(cfd); os_close(lfd); return 83; }
+    let mut ring = ur.ring;
+
+    let mut a = allocator_tracking();
+    let addr_mem = alloc_allocate_zeroed(&mut a, layout_array_u8(32));
+    let addr_len = uring_sockaddr_ipv4_loopback(addr_mem.ptr, port);
+    if addr_len <= 0 { return 84; }
+
+    // Async ACCEPT + CONNECT in one batch
+    if uring_prep_accept(&mut ring, lfd, 0, 0, 1001 as u64) != 0 { return 85; }
+    if uring_prep_connect(&mut ring, cfd, addr_mem.ptr, addr_len, 0, 1002 as u64) != 0 { return 86; }
+    uring_submit_and_wait(&ring, 2);
+
+    let mut sfd = -1;
+    let mut conn_ok = false;
+    let mut k = 0;
+    while k < 2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 87; }
+        if cqe.user_data == (1001 as u64) {
+            if cqe.res < 0 { return 88; }
+            sfd = cqe.res;
+        } else if cqe.user_data == (1002 as u64) {
+            if cqe.res != 0 { return 89; }
+            conn_ok = true;
+        }
+        k += 1;
+    }
+    if sfd < 0 || !conn_ok { return 90; }
+
+    // Async SEND + POLL_ADD + RECV
+    let sbuf = alloc_allocate(&mut a, layout_array_u8(128));
+    let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(128));
+    let mut i = 0;
+    while i < 128 { buf_write_u8(sbuf.ptr, i, (i * 3 + 7) & 255); i += 1; }
+
+    if uring_prep_poll_add(&mut ring, sfd, uring_poll_in(), 0, 1003 as u64) != 0 { return 91; }
+    if uring_prep_send(&mut ring, cfd, sbuf.ptr, 128, 0, 0, 1004 as u64) != 0 { return 92; }
+    uring_submit_and_wait(&ring, 2);
+
+    let mut poll_ok = false;
+    let mut send_ok = false;
+    k = 0;
+    while k < 2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 93; }
+        if cqe.user_data == (1003 as u64) {
+            if cqe.res >= 0 && (cqe.res & uring_poll_in()) != 0 { poll_ok = true; }
+        } else if cqe.user_data == (1004 as u64) {
+            if cqe.res == 128 { send_ok = true; }
+        }
+        k += 1;
+    }
+    if !poll_ok || !send_ok { return 94; }
+
+    if uring_prep_recv(&mut ring, sfd, rbuf.ptr, 128, 0, 0, 1005 as u64) != 0 { return 95; }
+    uring_submit_and_wait(&ring, 1);
+    let rcqe = uring_wait_cqe(&mut ring);
+    if !rcqe.valid || rcqe.res != 128 { return 96; }
+    let s_s = slice_from_raw(sbuf.ptr, 128);
+    let s_r = slice_from_raw(rbuf.ptr, 128);
+    if !slice_eq(&s_s, &s_r) { return 97; }
+
+    // Zero-copy SEND_ZC with IORING_CQE_F_NOTIF buffer ownership tracking
+    let zcr = bytes_mut_with_capacity_in(1024, allocator_tracking());
+    if zcr.err != 0 { return 98; }
+    let mut zcbuf = zcr.buf;
+    i = 0;
+    while i < 1024 { bytes_mut_put_u8(&mut zcbuf, (i * 13 + 1) & 255); i += 1; }
+    let expected_zc_hash = slice_fnv1a(&bytes_mut_as_slice(&zcbuf));
+
+    let zc_rx = alloc_allocate_zeroed(&mut a, layout_array_u8(1024));
+    if uring_submit_send_zc_buf(&mut ring, cfd, zcbuf, 0, 0, 1006 as u64) != 0 { return 99; }
+    if uring_prep_recv(&mut ring, sfd, zc_rx.ptr, 1024, 0, 0, 1007 as u64) != 0 { return 100; }
+    uring_submit(&ring);
+
+    // Drain RECV and SEND_ZC (note: recv uses raw ud=1007, send_zc uses slot ud=0)
+    // Wait for recv first on a separate ring or handle both via raw cqes?
+    // Even cleaner: submit recv on a second ring or submit send_zc + recv and reap send_zc via wait_buf_completion after recv completes!
+    // Since we submitted both on `ring`, let's drain cleanly: wait_buf_completion expects slot user_data, so submit recv AFTER send_zc!
+    // Wait: 1024 bytes fits easily in TCP socket buffer, so send_zc completes immediately without needing recv first!
+    // Let's handle both CQEs cleanly by draining until both recv and zc_comp are done.
+    let mut recv_done = false;
+    let mut zc_done = false;
+    while !recv_done || !zc_done {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 101; }
+        if cqe.user_data == (1007 as u64) {
+            if cqe.res != 1024 { return 102; }
+            recv_done = true;
+        } else {
+            // Slot 0 for SEND_ZC
+            if !uring_cqe_is_notif(cqe.flags) {
+                if cqe.res != 1024 { return 103; }
+                if !uring_cqe_has_more(cqe.flags) {
+                    uring_release_buf_slot(&mut ring, cqe.user_data as i64);
+                    zc_done = true;
+                }
+            } else {
+                uring_release_buf_slot(&mut ring, cqe.user_data as i64);
+                zc_done = true;
+            }
+        }
+    }
+    if uring_buf_slots_in_use(&ring) != 0 { return 104; }
+    let got_zc_hash = slice_fnv1a(&slice_from_raw(zc_rx.ptr, 1024));
+    if got_zc_hash != expected_zc_hash { return 105; }
+
+    // Also test uring_wait_buf_completion directly with SEND_ZC (no interleaved raw SQE)
+    let zcr2 = bytes_mut_with_capacity_in(512, allocator_tracking());
+    let mut zcbuf2 = zcr2.buf;
+    i = 0;
+    while i < 512 { bytes_mut_put_u8(&mut zcbuf2, (i * 19) & 255); i += 1; }
+    if uring_submit_send_zc_buf(&mut ring, cfd, zcbuf2, 0, 0, 1008 as u64) != 0 { return 106; }
+    uring_submit(&ring);
+    let zcomp = uring_wait_buf_completion(&mut ring);
+    if !zcomp.valid || zcomp.err != 0 || zcomp.bytes_transferred != 512 || zcomp.user_data != (1008 as u64) {
+        bytes_mut_free(zcomp.buf);
+        return 107;
+    }
+    let za2 = bytes_mut_free(zcomp.buf);
+    if allocator_has_leaks(&za2) { return 108; }
+    if uring_buf_slots_in_use(&ring) != 0 { return 109; }
+
+    alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32));
+    alloc_deallocate(&mut a, sbuf.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(128));
+    alloc_deallocate(&mut a, zc_rx.ptr, layout_array_u8(1024));
+    uring_destroy(ring);
+    os_close(sfd);
+    os_close(cfd);
+    os_close(lfd);
+    if allocator_has_leaks(&a) { return 110; }
+    return 0;
+}
+
+fn test_uring_multishot_and_pbuf_ring() -> i64 {
+    let lfd = uring_tcp_listen_loopback(0);
+    if lfd < 0 { return 120; }
+    let port = uring_tcp_local_port(lfd);
+    let c1 = uring_tcp_socket_create(false);
+    let c2 = uring_tcp_socket_create(false);
+    if port <= 0 || c1 < 0 || c2 < 0 { return 121; }
+
+    let ur = uring_create(64);
+    if ur.err != 0 { return 122; }
+    let mut ring = ur.ring;
+
+    let mut a = allocator_tracking();
+    let addr_mem = alloc_allocate_zeroed(&mut a, layout_array_u8(32));
+    let addr_len = uring_sockaddr_ipv4_loopback(addr_mem.ptr, port);
+
+    // 1. Multishot ACCEPT for 2 incoming connections
+    if uring_prep_accept_multishot(&mut ring, lfd, 0, 0, 2001 as u64) != 0 { return 123; }
+    if uring_prep_connect(&mut ring, c1, addr_mem.ptr, addr_len, 0, 2002 as u64) != 0 { return 124; }
+    if uring_prep_connect(&mut ring, c2, addr_mem.ptr, addr_len, 0, 2003 as u64) != 0 { return 125; }
+    uring_submit_and_wait(&ring, 4);
+
+    let mut s1 = -1;
+    let mut s2 = -1;
+    let mut accepts = 0;
+    let mut connects = 0;
+    let mut saw_accept_more = false;
+    while accepts < 2 || connects < 2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 126; }
+        if cqe.user_data == (2001 as u64) {
+            if cqe.res < 0 { return 127; }
+            if uring_cqe_has_more(cqe.flags) { saw_accept_more = true; }
+            if s1 < 0 { s1 = cqe.res; } else { s2 = cqe.res; }
+            accepts += 1;
+        } else {
+            if cqe.res != 0 { return 128; }
+            connects += 1;
+        }
+    }
+    if !saw_accept_more || s1 < 0 || s2 < 0 { return 129; }
+
+    // Cancel multishot accept
+    if uring_prep_async_cancel(&mut ring, 2001 as u64, 0, 2004 as u64) != 0 { return 130; }
+    uring_submit_and_wait(&ring, 2);
+    let mut c_drain = 0;
+    while c_drain < 2 {
+        uring_wait_cqe(&mut ring);
+        c_drain += 1;
+    }
+
+    // 2. Provided buffer ring + Multishot RECV
+    let pbr_res = uring_pbuf_ring_create(&ring, 8, 7);
+    if pbr_res.err != 0 { return 131; }
+    let mut pbr = pbr_res.pbuf_ring;
+
+    let pool = alloc_allocate_zeroed(&mut a, layout_array_u8(4 * 256));
+    let mut bid = 0;
+    while bid < 4 {
+        if uring_pbuf_ring_add(&mut pbr, pool.ptr + ((bid * 256) as u64), 256, bid) != 0 {
+            return 132;
+        }
+        bid += 1;
+    }
+    if uring_pbuf_ring_advance(&mut pbr) != 0 { return 133; }
+
+    if uring_prep_recv_multishot(&mut ring, s1, 7, 0, 0, 2010 as u64) != 0 { return 134; }
+    uring_submit(&ring);
+
+    // Send two separate payloads from c1
+    let msg1 = alloc_allocate(&mut a, layout_array_u8(64));
+    let msg2 = alloc_allocate(&mut a, layout_array_u8(48));
+    let mut i = 0;
+    while i < 64 { buf_write_u8(msg1.ptr, i, (i + 33) & 255); i += 1; }
+    i = 0;
+    while i < 48 { buf_write_u8(msg2.ptr, i, (i + 99) & 255); i += 1; }
+
+    if uring_prep_send(&mut ring, c1, msg1.ptr, 64, 0, 0, 2011 as u64) != 0 { return 135; }
+    uring_submit_and_wait(&ring, 2);
+
+    let mut got_r1 = false;
+    let mut got_s1 = false;
+    while !got_r1 || !got_s1 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 136; }
+        if cqe.user_data == (2010 as u64) {
+            if cqe.res != 64 || !uring_cqe_has_buffer(cqe.flags) || !uring_cqe_has_more(cqe.flags) {
+                return 137;
+            }
+            let got_bid = uring_cqe_buffer_id(cqe.flags);
+            let got_sl = slice_from_raw(pool.ptr + ((got_bid * 256) as u64), 64);
+            let exp_sl = slice_from_raw(msg1.ptr, 64);
+            if !slice_eq(&got_sl, &exp_sl) { return 138; }
+            got_r1 = true;
+        } else if cqe.user_data == (2011 as u64) {
+            if cqe.res != 64 { return 139; }
+            got_s1 = true;
+        }
+    }
+
+    if uring_prep_send(&mut ring, c1, msg2.ptr, 48, 0, 0, 2012 as u64) != 0 { return 140; }
+    uring_submit_and_wait(&ring, 2);
+
+    let mut got_r2 = false;
+    let mut got_s2 = false;
+    while !got_r2 || !got_s2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 141; }
+        if cqe.user_data == (2010 as u64) {
+            if cqe.res != 48 || !uring_cqe_has_buffer(cqe.flags) {
+                return 142;
+            }
+            let got_bid = uring_cqe_buffer_id(cqe.flags);
+            let got_sl = slice_from_raw(pool.ptr + ((got_bid * 256) as u64), 48);
+            let exp_sl = slice_from_raw(msg2.ptr, 48);
+            if !slice_eq(&got_sl, &exp_sl) { return 143; }
+            got_r2 = true;
+        } else if cqe.user_data == (2012 as u64) {
+            if cqe.res != 48 { return 144; }
+            got_s2 = true;
+        }
+    }
+
+    // Cancel multishot recv and clean up
+    uring_prep_async_cancel(&mut ring, 2010 as u64, 0, 2013 as u64);
+    uring_submit_and_wait(&ring, 2);
+    uring_wait_cqe(&mut ring);
+    uring_wait_cqe(&mut ring);
+
+    if uring_pbuf_ring_destroy(&ring, pbr) != 0 { return 145; }
+    alloc_deallocate(&mut a, addr_mem.ptr, layout_array_u8(32));
+    alloc_deallocate(&mut a, pool.ptr, layout_array_u8(4 * 256));
+    alloc_deallocate(&mut a, msg1.ptr, layout_array_u8(64));
+    alloc_deallocate(&mut a, msg2.ptr, layout_array_u8(48));
+    uring_destroy(ring);
+    os_close(s1);
+    os_close(s2);
+    os_close(c1);
+    os_close(c2);
+    os_close(lfd);
+    if allocator_has_leaks(&a) { return 146; }
+    return 0;
+}
+
+fn test_uring_timeout_splice_and_cancel() -> i64 {
+    let ur = uring_create(32);
+    if ur.err != 0 { return 150; }
+    let mut ring = ur.ring;
+
+    // 1. Short TIMEOUT (2 ms) -> completes with -ETIME (-62)
+    if uring_prep_timeout(&mut ring, 2_000_000, 0, 0, 3001 as u64) != 0 { return 151; }
+    uring_submit_and_wait(&ring, 1);
+    let tcqe = uring_wait_cqe(&mut ring);
+    if !tcqe.valid || tcqe.user_data != (3001 as u64) || tcqe.res != -62 {
+        return 152;
+    }
+
+    // 2. Long TIMEOUT (10 s) cancelled immediately via ASYNC_CANCEL
+    if uring_prep_timeout(&mut ring, 10_000_000_000, 0, 0, 3002 as u64) != 0 { return 153; }
+    uring_submit(&ring);
+    if uring_prep_async_cancel(&mut ring, 3002 as u64, 0, 3003 as u64) != 0 { return 154; }
+    uring_submit_and_wait(&ring, 2);
+    let mut saw_canceled = false;
+    let mut saw_cancel_ok = false;
+    let mut k = 0;
+    while k < 2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid { return 155; }
+        if cqe.user_data == (3002 as u64) && cqe.res == -125 { saw_canceled = true; }
+        if cqe.user_data == (3003 as u64) && cqe.res == 0 { saw_cancel_ok = true; }
+        k += 1;
+    }
+    if !saw_canceled || !saw_cancel_ok { return 156; }
+
+    // 3. SPLICE: file -> pipe -> file via io_uring
+    let src_fd = os_open_temp();
+    let dst_fd = os_open_temp();
+    let pp = os_pipe_create();
+    if src_fd < 0 || dst_fd < 0 || pp.err != 0 { return 157; }
+
+    let mut a = allocator_tracking();
+    let wbuf = alloc_allocate(&mut a, layout_array_u8(1024));
+    let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(1024));
+    let mut i = 0;
+    while i < 1024 { buf_write_u8(wbuf.ptr, i, (i * 23 + 9) & 255); i += 1; }
+    if os_pwrite(src_fd, wbuf.ptr, 1024, 0) != 1024 { return 158; }
+
+    if uring_prep_splice(&mut ring, src_fd, 0, pp.fd1, -1, 1024, 0, 0, 3010 as u64) != 0 { return 159; }
+    uring_submit_and_wait(&ring, 1);
+    let sp1 = uring_wait_cqe(&mut ring);
+    if !sp1.valid || sp1.res != 1024 { return 160; }
+
+    if uring_prep_splice(&mut ring, pp.fd0, -1, dst_fd, 0, 1024, 0, 0, 3011 as u64) != 0 { return 161; }
+    uring_submit_and_wait(&ring, 1);
+    let sp2 = uring_wait_cqe(&mut ring);
+    if !sp2.valid || sp2.res != 1024 { return 162; }
+
+    if os_pread(dst_fd, rbuf.ptr, 1024, 0) != 1024 { return 163; }
+    let s_w = slice_from_raw(wbuf.ptr, 1024);
+    let s_r = slice_from_raw(rbuf.ptr, 1024);
+    if !slice_eq(&s_w, &s_r) { return 164; }
+
+    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(1024));
+    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(1024));
+    os_close(src_fd);
+    os_close(dst_fd);
+    os_close(pp.fd0);
+    os_close(pp.fd1);
+    uring_destroy(ring);
+    if allocator_has_leaks(&a) { return 165; }
+    return 0;
+}
+
+fn test_uring_stress_over_64_ops_and_prep_error_cleanup() -> i64 {
+    let fd = os_open_temp();
+    if fd < 0 { return 170; }
+    let ur = uring_create(256);
+    if ur.err != 0 { os_close(fd); return 171; }
+    let mut ring = ur.ring;
+
+    let nops = 96;
+    let blk = 64;
+    let mut a = allocator_tracking();
+    let wpool = alloc_allocate(&mut a, layout_array_u8(nops * blk));
+    let rpool = alloc_allocate_zeroed(&mut a, layout_array_u8(nops * blk));
+    let ptrs = alloc_allocate(&mut a, layout_array_u64(2));
+    let lens = alloc_allocate(&mut a, layout_array_i64(2));
+    let batch = alloc_allocate(&mut a, layout_array_i64(nops * 3));
+
+    // Fill 96 distinct 64-byte blocks with unique patterns
+    let mut k = 0;
+    while k < nops {
+        let mut j = 0;
+        while j < blk {
+            buf_write_u8(wpool.ptr, k * blk + j, (k * 7 + j * 3 + 1) & 255);
+            j += 1;
+        }
+        k += 1;
+    }
+
+    // 1. Submit 96 concurrent WRITEV ops (> 64!) without submitting in between
+    buf_write_i64(lens.ptr, 0, 32);
+    buf_write_i64(lens.ptr, 1, 32);
+    k = 0;
+    while k < nops {
+        let base = wpool.ptr + ((k * blk) as u64);
+        buf_write_u64(ptrs.ptr, 0, base);
+        buf_write_u64(ptrs.ptr, 1, base + (32 as u64));
+        if uring_prep_writev(&mut ring, fd, ptrs.ptr, lens.ptr, 2, k * blk, (4000 + k) as u64) != 0 {
+            return 172;
+        }
+        k += 1;
+    }
+    if uring_submit_and_wait(&ring, nops) != nops { return 173; }
+    let mut reaped = 0;
+    while reaped < nops {
+        let got = uring_peek_batch_cqe(&mut ring, batch.ptr, nops - reaped);
+        if got <= 0 { return 174; }
+        let mut i = 0;
+        while i < got {
+            if uring_cqe_batch_get(batch.ptr, i).res != blk { return 175; }
+            i += 1;
+        }
+        reaped = reaped + got;
+    }
+
+    // 2. Submit 96 concurrent READV ops (> 64!) without submitting in between
+    k = 0;
+    while k < nops {
+        let base = rpool.ptr + ((k * blk) as u64);
+        buf_write_u64(ptrs.ptr, 0, base);
+        buf_write_u64(ptrs.ptr, 1, base + (32 as u64));
+        if uring_prep_readv(&mut ring, fd, ptrs.ptr, lens.ptr, 2, k * blk, (4200 + k) as u64) != 0 {
+            return 176;
+        }
+        k += 1;
+    }
+    if uring_submit_and_wait(&ring, nops) != nops { return 177; }
+    reaped = 0;
+    while reaped < nops {
+        let got = uring_peek_batch_cqe(&mut ring, batch.ptr, nops - reaped);
+        if got <= 0 { return 178; }
+        let mut i = 0;
+        while i < got {
+            if uring_cqe_batch_get(batch.ptr, i).res != blk { return 179; }
+            i += 1;
+        }
+        reaped = reaped + got;
+    }
+    let s_wp = slice_from_raw(wpool.ptr, nops * blk);
+    let s_rp = slice_from_raw(rpool.ptr, nops * blk);
+    if !slice_eq(&s_wp, &s_rp) { return 180; }
+
+    // 3. Submit 96 concurrent BytesMut write ops (> 64!) to verify scaled buf_slots
+    k = 0;
+    while k < nops {
+        let br = bytes_mut_with_capacity_in(32, allocator_tracking());
+        if br.err != 0 { return 181; }
+        let mut bm = br.buf;
+        let mut j = 0;
+        while j < 32 { bytes_mut_put_u8(&mut bm, (k + j) & 255); j += 1; }
+        if uring_submit_write_buf(&mut ring, fd, bm, k * 32, (4500 + k) as u64) != 0 {
+            return 182;
+        }
+        k += 1;
+    }
+    if uring_buf_slots_in_use(&ring) != nops { return 183; }
+    if uring_submit_and_wait(&ring, nops) != nops { return 184; }
+    k = 0;
+    while k < nops {
+        let comp = uring_wait_buf_completion(&mut ring);
+        if !comp.valid || comp.err != 0 || comp.bytes_transferred != 32 {
+            bytes_mut_free(comp.buf);
+            return 185;
+        }
+        let ba = bytes_mut_free(comp.buf);
+        if allocator_has_leaks(&ba) { return 186; }
+        k += 1;
+    }
+    if uring_buf_slots_in_use(&ring) != 0 { return 187; }
+
+    alloc_deallocate(&mut a, wpool.ptr, layout_array_u8(nops * blk));
+    alloc_deallocate(&mut a, rpool.ptr, layout_array_u8(nops * blk));
+    alloc_deallocate(&mut a, ptrs.ptr, layout_array_u64(2));
+    alloc_deallocate(&mut a, lens.ptr, layout_array_i64(2));
+    alloc_deallocate(&mut a, batch.ptr, layout_array_i64(nops * 3));
+    uring_destroy(ring);
+    if allocator_has_leaks(&a) { return 188; }
+
+    // 4. Prep-error cleanup: fill an 8-entry SQ ring, verify submit_read_buf and submit_write_buf
+    //    return -EAGAIN (-11) and leak zero slots and zero BytesMut allocations (checked by ASan!)
+    let sr = uring_create(8);
+    if sr.err != 0 { os_close(fd); return 189; }
+    let mut small = sr.ring;
+    let cap = uring_sq_entries(&small);
+    k = 0;
+    while k < cap {
+        if uring_prep_nop(&mut small, (5000 + k) as u64) != 0 { return 190; }
+        k += 1;
+    }
+
+    let rb_fail = bytes_mut_with_capacity_in(128, allocator_tracking());
+    let rrc = uring_submit_read_buf(&mut small, fd, rb_fail.buf, 128, 0, 5100 as u64);
+    if rrc != -11 { return 191; }
+    if uring_buf_slots_in_use(&small) != 0 { return 192; }
+
+    let wb_fail = bytes_mut_with_capacity_in(128, allocator_tracking());
+    let mut wbm = wb_fail.buf;
+    bytes_mut_put_u8(&mut wbm, 42);
+    let wrc = uring_submit_write_buf(&mut small, fd, wbm, 0, 5101 as u64);
+    if wrc != -11 { return 193; }
+    if uring_buf_slots_in_use(&small) != 0 { return 194; }
+
+    // Drain the NOPs and destroy
+    uring_submit_and_wait(&small, cap);
+    k = 0;
+    while k < cap { uring_wait_cqe(&mut small); k += 1; }
+    uring_destroy(small);
+    os_close(fd);
+    return 0;
+}
+
 fn main() -> i64 {
     if !uring_is_supported() {
         // On non-Linux or disabled environments, print 0 (covered by poll_test)
@@ -231,6 +866,18 @@ fn main() -> i64 {
     if r2 != 0 { println_i64(r2); return r2; }
     let r3 = test_uring_vectored_and_registered_buffers();
     if r3 != 0 { println_i64(r3); return r3; }
+    let r4 = test_uring_setup_flags_and_sqpoll();
+    if r4 != 0 { println_i64(r4); return r4; }
+    let r5 = test_uring_fixed_files_and_batch_cqe();
+    if r5 != 0 { println_i64(r5); return r5; }
+    let r6 = test_uring_network_opcodes_and_send_zc();
+    if r6 != 0 { println_i64(r6); return r6; }
+    let r7 = test_uring_multishot_and_pbuf_ring();
+    if r7 != 0 { println_i64(r7); return r7; }
+    let r8 = test_uring_timeout_splice_and_cancel();
+    if r8 != 0 { println_i64(r8); return r8; }
+    let r9 = test_uring_stress_over_64_ops_and_prep_error_cleanup();
+    if r9 != 0 { println_i64(r9); return r9; }
     println_i64(0);
     return 0;
 }

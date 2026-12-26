@@ -7,6 +7,8 @@ import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::cursor;
 import std::bytes::bytes;
+import std::sync;
+import std::tasks;
 
 fn test_zero_copy_slice_and_cursor() -> i64 {
     let res = bytes_mut_with_capacity_in(128, allocator_tracking());
@@ -155,6 +157,92 @@ fn test_zero_copy_bytes_splits_and_refcount() -> i64 {
     return 0;
 }
 
+fn worker_bytes_clone_drop(arg: u64) -> i64 {
+    let shared_ptr = buf_read_u64(arg, 0);
+    let shared_cap = buf_read_i64(arg, 1);
+    let data_ptr = buf_read_u64(arg, 2);
+    let data_len = buf_read_i64(arg, 3);
+    let view = Bytes {
+        shared_ptr: shared_ptr,
+        shared_cap: shared_cap,
+        ptr: data_ptr,
+        len: data_len,
+    };
+    let mut local_alloc = allocator_system();
+    let mut i = 0;
+    while i < 2000 {
+        let c1 = bytes_clone(&view);
+        let s1 = bytes_slice(&c1, 4, 60);
+        let b = bytes_get(&s1, 0);
+        if !b.found || b.value != 14 {
+            bytes_drop(s1, &mut local_alloc);
+            bytes_drop(c1, &mut local_alloc);
+            return 0;
+        }
+        bytes_drop(s1, &mut local_alloc);
+        bytes_drop(c1, &mut local_alloc);
+        i += 1;
+    }
+    return 1;
+}
+
+fn test_multithreaded_bytes_clone_drop_stress() -> i64 {
+    let res = bytes_mut_with_capacity_in(128, allocator_tracking());
+    if res.err != 0 { return 40; }
+    let mut bm = res.buf;
+    let mut i = 0;
+    while i < 64 {
+        bytes_mut_put_u8(&mut bm, (i + 10) & 255);
+        i += 1;
+    }
+    let fr = bytes_mut_freeze(bm);
+    let mut alloc = fr.alloc;
+    let orig = fr.bytes;
+    if bytes_refcount(&orig) != 1 { return 41; }
+
+    let mut arg_alloc = allocator_system();
+    let arg_mem = alloc_allocate(&mut arg_alloc, layout_array_i64(4));
+    if arg_mem.err != 0 {
+        bytes_drop(orig, &mut alloc);
+        return 42;
+    }
+    buf_write_u64(arg_mem.ptr, 0, orig.shared_ptr);
+    buf_write_i64(arg_mem.ptr, 1, orig.shared_cap);
+    buf_write_u64(arg_mem.ptr, 2, orig.ptr);
+    buf_write_i64(arg_mem.ptr, 3, orig.len);
+
+    // 4 worker threads x 2000 iterations x 2 clones/drops = 16000 concurrent atomic refcount ops
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+    let mut t = 0;
+    while t < 4 {
+        scope_spawn(&mut sc, fn_addr(worker_bytes_clone_drop), arg_mem.ptr);
+        t += 1;
+    }
+    let jr = scope_join_all(sc);
+    executor_destroy(exec);
+    alloc_deallocate(&mut arg_alloc, arg_mem.ptr, layout_array_i64(4));
+
+    if !jr.ok {
+        bytes_drop(orig, &mut alloc);
+        return 43;
+    }
+    if bytes_refcount(&orig) != 1 {
+        bytes_drop(orig, &mut alloc);
+        return 44;
+    }
+    let b0 = bytes_get(&orig, 0);
+    if !b0.found || b0.value != 10 {
+        bytes_drop(orig, &mut alloc);
+        return 45;
+    }
+    bytes_drop(orig, &mut alloc);
+    if allocator_has_leaks(&alloc) {
+        return 46;
+    }
+    return 0;
+}
+
 fn main() -> i64 {
     let r1 = test_zero_copy_slice_and_cursor();
     if r1 != 0 {
@@ -165,6 +253,11 @@ fn main() -> i64 {
     if r2 != 0 {
         println_i64(r2);
         return r2;
+    }
+    let r3 = test_multithreaded_bytes_clone_drop_stress();
+    if r3 != 0 {
+        println_i64(r3);
+        return r3;
     }
     println_i64(0);
     return 0;
