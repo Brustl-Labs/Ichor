@@ -14,6 +14,9 @@ use std::time::Instant;
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
 
+pub use cranelift_backend::{
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
@@ -315,6 +318,11 @@ pub fn compile_to_executable(
             Span::dummy(),
         )),
     }
+}
+
+/// Returns `true` if `mir` requires C runtime intrinsics (`extern`, `static`, `RawPtr`, `mem_*`, `sys_*`, etc.).
+pub fn mir_uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    uses_c_runtime_intrinsics(mir)
 }
 
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {

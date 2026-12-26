@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -186,9 +186,25 @@ fn check_cranelift_supported(mir: &MirProgram) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+/// Signature of a user function defined in another compilation unit (module)
+/// that may be called via `Linkage::Import` from the current Cranelift `ObjectModule`.
+#[derive(Debug, Clone)]
+pub struct ExternalFnSig {
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+}
+
+/// Returns `true` if `mir` contains only constructs supported by the Cranelift backend.
+pub fn cranelift_supports_mir(mir: &MirProgram) -> bool {
+    check_cranelift_supported(mir).is_ok()
+}
+
 fn compile_mir_into_module(
     mir: &MirProgram,
     module: &mut ObjectModule,
+    external_fns: &[ExternalFnSig],
+    export_user_fns: bool,
     mut clif_dump: Option<&mut String>,
 ) -> Result<(), Diagnostic> {
     check_cranelift_supported(mir)?;
@@ -202,8 +218,14 @@ fn compile_mir_into_module(
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
 
-    // Forward declare all user functions
+    // Forward declare all user functions defined in this module
     let mut user_funcs: HashMap<String, (FuncId, Type, Vec<Type>)> = HashMap::new();
+    let mut defined_names: HashSet<&str> = HashSet::with_capacity(mir.functions.len());
+    let local_fn_linkage = if export_user_fns {
+        Linkage::Export
+    } else {
+        Linkage::Local
+    };
     for func in &mir.functions {
         let mut sig = module.make_signature();
         sig.call_conv = cc;
@@ -222,9 +244,52 @@ fn compile_mir_into_module(
         }
         let sym = format!("ichor_fn_{}", func.name);
         let fid = module
-            .declare_function(&sym, Linkage::Local, &sig)
+            .declare_function(&sym, local_fn_linkage, &sig)
             .map_err(|e| Diagnostic::error("E0425", format!("cranelift declare `{}`: {}", sym, e), Span::dummy()))?;
+        defined_names.insert(func.name.as_str());
         user_funcs.insert(func.name.clone(), (fid, func.return_type.clone(), ptypes));
+    }
+
+    // Declare cross-module user functions actually referenced by calls in this module as Imports
+    if !external_fns.is_empty() {
+        let mut called_names: HashSet<&str> = HashSet::new();
+        for func in &mir.functions {
+            for bb in &func.blocks {
+                for stmt in &bb.stmts {
+                    if let MirStmt::Call { callee, .. } = stmt {
+                        called_names.insert(callee.as_str());
+                    }
+                }
+            }
+        }
+        for ext in external_fns {
+            if defined_names.contains(ext.name.as_str()) || !called_names.contains(ext.name.as_str())
+            {
+                continue;
+            }
+            let mut sig = module.make_signature();
+            sig.call_conv = cc;
+            if is_aggregate(&ext.return_type) {
+                sig.params.push(AbiParam::new(ptr_ty));
+            }
+            for pty in &ext.params {
+                sig.params.push(AbiParam::new(clif_scalar_type(pty, ptr_ty)));
+            }
+            if ext.return_type != Type::Unit && !is_aggregate(&ext.return_type) {
+                sig.returns
+                    .push(AbiParam::new(clif_scalar_type(&ext.return_type, ptr_ty)));
+            }
+            let sym = format!("ichor_fn_{}", ext.name);
+            let fid = module
+                .declare_function(&sym, Linkage::Import, &sig)
+                .map_err(|e| {
+                    Diagnostic::error("E0425", format!("cranelift declare `{}`: {}", sym, e), Span::dummy())
+                })?;
+            user_funcs.insert(
+                ext.name.clone(),
+                (fid, ext.return_type.clone(), ext.params.clone()),
+            );
+        }
     }
 
     let mut ctx = module.make_context();
@@ -268,48 +333,50 @@ fn compile_mir_into_module(
         module.clear_context(&mut ctx);
     }
 
-    // Emit C `main` entry point calling `ichor_fn_main`
-    if let Some((main_fid, main_ret_ty, _)) = user_funcs.get("main").cloned() {
-        let mut main_sig = module.make_signature();
-        main_sig.call_conv = cc;
-        main_sig.returns.push(AbiParam::new(types::I32));
-        let entry_fid = module
-            .declare_function("main", Linkage::Export, &main_sig)
-            .map_err(|e| Diagnostic::error("E0427", format!("cranelift declare `main`: {}", e), Span::dummy()))?;
+    // Emit C `main` entry point calling `ichor_fn_main` only in the module that defines `main`
+    if defined_names.contains("main") {
+        if let Some((main_fid, main_ret_ty, _)) = user_funcs.get("main").cloned() {
+            let mut main_sig = module.make_signature();
+            main_sig.call_conv = cc;
+            main_sig.returns.push(AbiParam::new(types::I32));
+            let entry_fid = module
+                .declare_function("main", Linkage::Export, &main_sig)
+                .map_err(|e| Diagnostic::error("E0427", format!("cranelift declare `main`: {}", e), Span::dummy()))?;
 
-        ctx.func.signature = main_sig;
-        {
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-            let bb = builder.create_block();
-            builder.switch_to_block(bb);
-            let callee = module.declare_func_in_func(main_fid, builder.func);
-            let call = builder.ins().call(callee, &[]);
-            let ret_i32 = match main_ret_ty {
-                Type::Unit => builder.ins().iconst(types::I32, 0),
-                Type::I32 => builder.inst_results(call)[0],
-                Type::I64 | Type::U64 => {
-                    let v = builder.inst_results(call)[0];
-                    builder.ins().ireduce(types::I32, v)
-                }
-                Type::Bool => {
-                    let v = builder.inst_results(call)[0];
-                    builder.ins().uextend(types::I32, v)
-                }
-                _ => builder.ins().iconst(types::I32, 0),
-            };
-            builder.ins().return_(&[ret_i32]);
-            builder.seal_all_blocks();
-            builder.finalize();
+            ctx.func.signature = main_sig;
+            {
+                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                let bb = builder.create_block();
+                builder.switch_to_block(bb);
+                let callee = module.declare_func_in_func(main_fid, builder.func);
+                let call = builder.ins().call(callee, &[]);
+                let ret_i32 = match main_ret_ty {
+                    Type::Unit => builder.ins().iconst(types::I32, 0),
+                    Type::I32 => builder.inst_results(call)[0],
+                    Type::I64 | Type::U64 => {
+                        let v = builder.inst_results(call)[0];
+                        builder.ins().ireduce(types::I32, v)
+                    }
+                    Type::Bool => {
+                        let v = builder.inst_results(call)[0];
+                        builder.ins().uextend(types::I32, v)
+                    }
+                    _ => builder.ins().iconst(types::I32, 0),
+                };
+                builder.ins().return_(&[ret_i32]);
+                builder.seal_all_blocks();
+                builder.finalize();
+            }
+
+            if let Some(dump) = clif_dump.as_deref_mut() {
+                dump.push_str(&format!("; main wrapper\n{}\n", ctx.func.display()));
+            }
+
+            module
+                .define_function(entry_fid, &mut ctx)
+                .map_err(|e| Diagnostic::error("E0428", format!("cranelift define `main`: {}", e), Span::dummy()))?;
+            module.clear_context(&mut ctx);
         }
-
-        if let Some(dump) = clif_dump.as_deref_mut() {
-            dump.push_str(&format!("; main wrapper\n{}\n", ctx.func.display()));
-        }
-
-        module
-            .define_function(entry_fid, &mut ctx)
-            .map_err(|e| Diagnostic::error("E0428", format!("cranelift define `main`: {}", e), Span::dummy()))?;
-        module.clear_context(&mut ctx);
     }
 
     Ok(())
@@ -1054,7 +1121,23 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
 /// in memory using pure-Rust Cranelift (zero LLVM build dependencies).
 pub fn compile_to_object(mir: &MirProgram, opt_level: u8) -> Result<Vec<u8>, Diagnostic> {
     let mut module = build_object_module(opt_level)?;
-    compile_mir_into_module(mir, &mut module, None)?;
+    compile_mir_into_module(mir, &mut module, &[], false, None)?;
+    let product = module.finish();
+    product
+        .emit()
+        .map_err(|e| Diagnostic::error("E0429", format!("cranelift object emit error: {}", e), Span::dummy()))
+}
+
+/// Compiles a single Ichor module's MIR into a standalone relocatable object file (`.o`),
+/// exporting functions defined in this module (`Linkage::Export`) and importing cross-module
+/// callees (`Linkage::Import`) from `external_fns`.
+pub fn compile_module_to_object(
+    mir: &MirProgram,
+    external_fns: &[ExternalFnSig],
+    opt_level: u8,
+) -> Result<Vec<u8>, Diagnostic> {
+    let mut module = build_object_module(opt_level)?;
+    compile_mir_into_module(mir, &mut module, external_fns, true, None)?;
     let product = module.finish();
     product
         .emit()
@@ -1065,12 +1148,17 @@ pub fn compile_to_object(mir: &MirProgram, opt_level: u8) -> Result<Vec<u8>, Dia
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
     let mut module = build_object_module(opt_level)?;
     let mut dump = String::with_capacity(8192);
-    compile_mir_into_module(mir, &mut module, Some(&mut dump))?;
+    compile_mir_into_module(mir, &mut module, &[], false, Some(&mut dump))?;
     Ok(dump)
 }
 
 fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
-    let rt_obj = std::env::temp_dir().join("ichor_cranelift_rt_v1.o");
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in RUNTIME_SHIM_C.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let rt_obj = std::env::temp_dir().join(format!("ichor_cranelift_rt_{:016x}.o", hash));
     if rt_obj.exists() {
         return Ok(rt_obj);
     }
@@ -1128,6 +1216,50 @@ fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
     }
 }
 
+/// Links one or more Cranelift `.o` object files together with the Cranelift runtime shim
+/// (`rt_obj`) using the resolved native linker (`mold`, `lld`, or system linker).
+/// Returns `link_us`.
+pub fn link_objects_via_cranelift(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<u128, Diagnostic> {
+    let rt_obj = ensure_runtime_shim_object()?;
+
+    let link_start = std::time::Instant::now();
+    let driver = crate::linker::find_link_driver(resolved_linker);
+    let link_args =
+        resolved_linker.build_driver_link_args(driver, crate::linker::default_link_threads());
+    let mut cmd = Command::new(driver);
+    for arg in &link_args {
+        cmd.arg(arg);
+    }
+    for obj in obj_paths {
+        cmd.arg(obj);
+    }
+    let status = cmd.arg(&rt_obj).arg("-o").arg(output_path).output();
+    let link_us = link_start.elapsed().as_micros();
+
+    match status {
+        Ok(out) if out.status.success() => Ok(link_us),
+        Ok(out) => Err(Diagnostic::error(
+            "E0434",
+            format!(
+                "Cranelift link failed ({} with {}): {}",
+                driver,
+                resolved_linker.display_name,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0435",
+            format!("failed to invoke linker driver `{}`: {}", driver, e),
+            Span::dummy(),
+        )),
+    }
+}
+
 /// Compiles Ichor MIR to a runnable `x86_64` ELF executable via Cranelift object emission
 /// and fast native linking. Returns `(codegen_us, link_us)`.
 pub fn compile_via_cranelift(
@@ -1147,43 +1279,11 @@ pub fn compile_via_cranelift(
         )
     })?;
 
-    let rt_obj = ensure_runtime_shim_object()?;
+    let _rt_obj = ensure_runtime_shim_object()?;
     let codegen_us = codegen_start.elapsed().as_micros();
 
-    let link_start = std::time::Instant::now();
-    let driver = crate::linker::find_link_driver(resolved_linker);
-    let link_args =
-        resolved_linker.build_driver_link_args(driver, crate::linker::default_link_threads());
-    let mut cmd = Command::new(driver);
-    for arg in &link_args {
-        cmd.arg(arg);
-    }
-    let status = cmd
-        .arg(&tmp_obj)
-        .arg(&rt_obj)
-        .arg("-o")
-        .arg(output_path)
-        .output();
-    let link_us = link_start.elapsed().as_micros();
-
+    let res = link_objects_via_cranelift(std::slice::from_ref(&tmp_obj), output_path, resolved_linker);
     let _ = std::fs::remove_file(&tmp_obj);
-
-    match status {
-        Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
-        Ok(out) => Err(Diagnostic::error(
-            "E0434",
-            format!(
-                "Cranelift link failed ({} with {}): {}",
-                driver,
-                resolved_linker.display_name,
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            Span::dummy(),
-        )),
-        Err(e) => Err(Diagnostic::error(
-            "E0435",
-            format!("failed to invoke linker driver `{}`: {}", driver, e),
-            Span::dummy(),
-        )),
-    }
+    let link_us = res?;
+    Ok((codegen_us, link_us))
 }

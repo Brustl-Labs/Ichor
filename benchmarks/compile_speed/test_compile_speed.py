@@ -146,6 +146,39 @@ class TestStatsAndParsing(unittest.TestCase):
         assert agg is not None
         self.assertEqual(agg["cache_hits"], 1)
 
+    def test_parse_ichor_timings_with_module_cache_counts(self) -> None:
+        mod_line = (
+            "timings: lex=0.177ms parse=0.220ms typeck=0.017ms "
+            "borrowck=0.036ms mir=0.256ms codegen=3.996ms "
+            "link=26.100ms (linker=mold) total=32.873ms (modules: cached=10 recompiled=1)"
+        )
+        parsed = parse_ichor_timings(mod_line)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertTrue(parsed["cache_hit"])
+        self.assertEqual(parsed["modules_cached"], 10)
+        self.assertEqual(parsed["modules_recompiled"], 1)
+        self.assertAlmostEqual(parsed["codegen_ms"], 3.996)
+
+        miss_line = (
+            "timings: lex=0.761ms parse=1.705ms typeck=2.388ms "
+            "borrowck=0.878ms mir=1.796ms codegen=38.177ms "
+            "link=25.000ms (linker=mold) total=69.494ms (modules: cached=0 recompiled=11)"
+        )
+        parsed_miss = parse_ichor_timings(miss_line)
+        self.assertIsNotNone(parsed_miss)
+        assert parsed_miss is not None
+        self.assertFalse(parsed_miss["cache_hit"])
+        self.assertEqual(parsed_miss["modules_cached"], 0)
+        self.assertEqual(parsed_miss["modules_recompiled"], 11)
+
+        agg = aggregate_phase_timings([parsed, parsed])
+        self.assertIsNotNone(agg)
+        assert agg is not None
+        self.assertEqual(agg["cache_hits"], 2)
+        self.assertEqual(agg["modules_cached"], 10)
+        self.assertEqual(agg["modules_recompiled"], 1)
+
     def test_render_command_template_and_config_override(self) -> None:
         cfg = load_config(
             DEFAULT_CONFIG_PATH,
@@ -233,6 +266,53 @@ class TestRegressionEvaluation(unittest.TestCase):
         self.assertEqual(f_fail[0].status, "FAIL")
         self.assertTrue(f_fail[0].confirmed)
 
+    def test_incremental_profile_fails_on_zero_cache_hits(self) -> None:
+        base = {
+            "results": {
+                "incremental_single_fn": {
+                    "incremental": True,
+                    "ichor": {"median_ms": 80.0},
+                    "ichor_to_rustc_ratio": 0.5,
+                    "ichor_phases_ms": {"cache_hits": 0},
+                }
+            }
+        }
+        cur_zero = {
+            "incremental_single_fn": {
+                "incremental": True,
+                "ichor": {"median_ms": 75.0},  # faster than baseline, yet 0 cache hits!
+                "ichor_to_rustc_ratio": 0.45,
+                "ichor_phases_ms": {"cache_hits": 0, "modules_cached": 0, "modules_recompiled": 11},
+            }
+        }
+        findings_zero = evaluate_regressions(
+            cur_zero,
+            base,
+            warn_threshold_pct=10.0,
+            fail_threshold_pct=25.0,
+        )
+        self.assertEqual(len(findings_zero), 1)
+        self.assertEqual(findings_zero[0].status, "FAIL")
+        self.assertTrue(findings_zero[0].confirmed)
+
+        cur_hit = {
+            "incremental_single_fn": {
+                "incremental": True,
+                "ichor": {"median_ms": 35.0},
+                "ichor_to_rustc_ratio": 0.22,
+                "ichor_phases_ms": {"cache_hits": 5, "modules_cached": 10, "modules_recompiled": 1},
+            }
+        }
+        findings_hit = evaluate_regressions(
+            cur_hit,
+            base,
+            warn_threshold_pct=10.0,
+            fail_threshold_pct=25.0,
+        )
+        self.assertEqual(len(findings_hit), 1)
+        self.assertEqual(findings_hit[0].status, "OK")
+        self.assertFalse(findings_hit[0].confirmed)
+
 
 class TestCsvAndEndToEnd(unittest.TestCase):
     def test_csv_append_time_series(self) -> None:
@@ -278,9 +358,13 @@ class TestCsvAndEndToEnd(unittest.TestCase):
             self.assertEqual(list(rows[0].keys()), CSV_COLUMNS)
             self.assertEqual(rows[0]["profile"], "clean_debug")
             self.assertEqual(rows[0]["ichor_to_rustc_ratio"], "0.5")
+            self.assertIn("cache_hits", CSV_COLUMNS)
+            self.assertIn("modules_cached", CSV_COLUMNS)
+            self.assertIn("modules_recompiled", CSV_COLUMNS)
             md = format_markdown_summary(sample_report)
             self.assertIn("Compile-Speed Benchmark Summary", md)
             self.assertIn("`clean_debug`", md)
+            self.assertIn("Cache Hits", md)
 
     def test_end_to_end_smoke_all_four_profiles(self) -> None:
         ichor_bin = REPO_ROOT / "target" / "release" / "ichor"

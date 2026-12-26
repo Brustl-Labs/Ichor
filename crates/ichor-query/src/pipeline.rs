@@ -62,6 +62,8 @@ pub struct FrontendCheckOutput {
     pub diagnostics: Vec<Diagnostic>,
     pub timings: FrontendTimings,
     pub stats: QueryStats,
+    pub entry_id: ModuleId,
+    pub topo_order: Vec<ModuleId>,
     pub module_files: Vec<PathBuf>,
     pub module_ids: HashMap<PathBuf, ModuleId>,
 }
@@ -801,8 +803,9 @@ pub struct IncrementalFrontend {
     module_signatures: RwLock<HashMap<ModuleId, CachedModuleSignature>>,
     module_fn_names: RwLock<HashMap<ModuleId, Vec<String>>>,
     module_has_statics: RwLock<HashMap<ModuleId, bool>>,
-    // Ephemeral per-session parsed ASTs (only populated for dirty modules!):
+    // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
     parsed_asts: RwLock<HashMap<ModuleId, Arc<Program>>>,
+    fn_expr_types: RwLock<HashMap<(ModuleId, String), HashMap<usize, Type>>>,
 }
 
 impl IncrementalFrontend {
@@ -819,6 +822,7 @@ impl IncrementalFrontend {
             module_fn_names: RwLock::new(HashMap::new()),
             module_has_statics: RwLock::new(HashMap::new()),
             parsed_asts: RwLock::new(HashMap::new()),
+            fn_expr_types: RwLock::new(HashMap::new()),
         }
     }
 
@@ -849,6 +853,7 @@ impl IncrementalFrontend {
                     module_fn_names: RwLock::new(data.module_fn_names),
                     module_has_statics: RwLock::new(data.module_has_statics),
                     parsed_asts: RwLock::new(HashMap::new()),
+                    fn_expr_types: RwLock::new(HashMap::new()),
                 }
             }
             Err(CacheLoadError::NotFound) => Self::new(compiler_version),
@@ -887,6 +892,111 @@ impl IncrementalFrontend {
     pub fn next_revision(&self) {
         self.runtime.bump_revision();
         self.parsed_asts.write().unwrap().clear();
+        self.fn_expr_types.write().unwrap().clear();
+    }
+
+    /// Returns the `FileSource` fingerprint recorded for `mod_id` in the current session.
+    pub fn module_source_fingerprint(&self, mod_id: ModuleId) -> Option<Fingerprint> {
+        self.runtime
+            .get_memo(&QueryKey::FileSource(mod_id))
+            .map(|m| m.value_fingerprint)
+    }
+
+    /// Returns the `ModuleSignature` fingerprint recorded for `mod_id` in the current session.
+    pub fn module_signature_fingerprint(&self, mod_id: ModuleId) -> Option<Fingerprint> {
+        self.runtime
+            .get_memo(&QueryKey::ModuleSignature(mod_id))
+            .map(|m| m.value_fingerprint)
+    }
+
+    /// Returns the `NameResolution` fingerprint recorded for `entry_id` in the current session.
+    pub fn name_resolution_fingerprint(&self, entry_id: ModuleId) -> Option<Fingerprint> {
+        self.runtime
+            .get_memo(&QueryKey::NameResolution(entry_id))
+            .map(|m| m.value_fingerprint)
+    }
+
+    /// Returns the canonical file path string for `mod_id`.
+    pub fn module_path_str(&self, mod_id: ModuleId) -> Option<String> {
+        self.id_to_path.read().unwrap().get(&mod_id).cloned()
+    }
+
+    /// Returns the resolved direct imports of `mod_id`.
+    pub fn module_imports_of(&self, mod_id: ModuleId) -> Vec<ModuleId> {
+        self.module_imports
+            .read()
+            .unwrap()
+            .get(&mod_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the parsed AST for `mod_id`, lazily lexing and parsing it if it was green.
+    pub fn ensure_parsed_ast_for_codegen(&self, mod_id: ModuleId) -> Option<Arc<Program>> {
+        self.ensure_parsed_ast(mod_id)
+    }
+
+    /// Reconstructs the resolved global `TypedProgram` symbol skeleton (structs, function
+    /// signatures, statics, trait impls) from cached module signatures without re-parsing files.
+    pub fn build_resolved_symbols(&self, topo_order: &[ModuleId]) -> TypedProgram {
+        let paths = self.id_to_path.read().unwrap();
+        let sigs = self.module_signatures.read().unwrap();
+        let (typed, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+        typed
+    }
+
+    /// Collects the per-expression type map for all functions in `mod_id`, reusing any
+    /// `expr_types` already computed during `check_project` and lazily typechecking green
+    /// functions only if their `.o` needs to be regenerated.
+    pub fn collect_module_expr_types(
+        &self,
+        mod_id: ModuleId,
+        typed: &TypedProgram,
+    ) -> HashMap<usize, Type> {
+        let mut combined = HashMap::new();
+        let Some(prog) = self.ensure_parsed_ast(mod_id) else {
+            return combined;
+        };
+        let cached_map = self.fn_expr_types.read().unwrap();
+        let mut missing: Vec<&FnDef> = Vec::new();
+        for item in &prog.items {
+            if let Item::Function(f) = item {
+                if let Some(et) = cached_map.get(&(mod_id, f.name.clone())) {
+                    combined.extend(et.iter().map(|(&k, v)| (k, v.clone())));
+                } else {
+                    missing.push(f);
+                }
+            }
+        }
+        drop(cached_map);
+        for f in missing {
+            let (et, _) = ichor_typeck::check_single_fn(
+                f,
+                &typed.structs,
+                &typed.functions,
+                &typed.statics,
+                &typed.trait_impls,
+            );
+            combined.extend(et);
+        }
+        combined
+    }
+
+    /// Returns `true` if any module in `topo_order` declares `extern` functions, `static` items,
+    /// or `async fn` items (which require whole-program C backend or async state-machine lowering).
+    pub fn has_non_cranelift_signatures(&self, topo_order: &[ModuleId]) -> bool {
+        let sigs = self.module_signatures.read().unwrap();
+        for &mid in topo_order {
+            if let Some(sig) = sigs.get(&mid) {
+                if !sig.extern_fns.is_empty() || !sig.statics.is_empty() {
+                    return true;
+                }
+                if sig.fn_sigs.iter().any(|f| f.is_async) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn intern_module(&self, path: &Path) -> (ModuleId, String) {
@@ -1373,6 +1483,11 @@ impl IncrementalFrontend {
             );
             borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
 
+            self.fn_expr_types
+                .write()
+                .unwrap()
+                .insert((mod_id, fn_name.to_string()), expr_types);
+
             let mut all_diags = Vec::with_capacity(tc_errs.len() + bc_errs.len());
             for d in tc_errs {
                 all_diags.push(d.with_file(file_str.clone()));
@@ -1775,6 +1890,8 @@ impl IncrementalFrontend {
             diagnostics,
             timings,
             stats,
+            entry_id,
+            topo_order,
             module_files,
             module_ids,
         }
