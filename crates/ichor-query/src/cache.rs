@@ -1,0 +1,1021 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use ichor_ast::*;
+use ichor_span::{
+    lookup_code, Diagnostic, DiagnosticFix, DiagnosticNote, FixApplicability, LabeledSpan,
+    Severity, Span,
+};
+
+use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
+use crate::fingerprint::Fingerprint;
+
+pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
+pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FILENAME: &str = "query-cache.bin";
+
+/// Exported function signature (without body) cached per module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedFnSig {
+    pub attrs: Vec<Attribute>,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+/// Exported static signature (without initializer expression) cached per module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedStaticSig {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// Semantic signature interface of a single `.ichor` module (excludes function bodies and static inits).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CachedModuleSignature {
+    pub structs: Vec<StructDef>,
+    pub fn_sigs: Vec<CachedFnSig>,
+    pub extern_fns: Vec<ExternFnDecl>,
+    pub statics: Vec<CachedStaticSig>,
+    pub trait_impls: Vec<TraitImplDef>,
+}
+
+/// Complete serialized snapshot of the incremental query database on disk.
+#[derive(Debug, Clone)]
+pub struct DiskCacheData {
+    pub compiler_version: String,
+    pub revision: Revision,
+    pub modules: Vec<(ModuleId, String)>,
+    pub memos: HashMap<QueryKey, MemoMeta>,
+    pub module_imports: HashMap<ModuleId, Vec<ModuleId>>,
+    pub module_signatures: HashMap<ModuleId, CachedModuleSignature>,
+    pub module_fn_names: HashMap<ModuleId, Vec<String>>,
+    pub module_has_statics: HashMap<ModuleId, bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLoadError {
+    NotFound,
+    Io(String),
+    InvalidMagic,
+    FormatVersionMismatch { expected: u32, found: u32 },
+    CompilerVersionMismatch { expected: String, found: String },
+    ChecksumMismatch,
+    CorruptData(String),
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+        }
+    }
+
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.write_u8(if v { 1 } else { 0 });
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.write_u8(1);
+                self.write_str(v);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_span(&mut self, span: Span) {
+        self.write_usize(span.start);
+        self.write_usize(span.end);
+    }
+
+    fn write_opt_span(&mut self, span: Option<Span>) {
+        match span {
+            Some(s) => {
+                self.write_u8(1);
+                self.write_span(s);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_query_key(&mut self, key: &QueryKey) {
+        match key {
+            QueryKey::FileSource(m) => {
+                self.write_u8(0);
+                self.write_u32(m.0);
+            }
+            QueryKey::LexModule(m) => {
+                self.write_u8(1);
+                self.write_u32(m.0);
+            }
+            QueryKey::ParseModule(m) => {
+                self.write_u8(2);
+                self.write_u32(m.0);
+            }
+            QueryKey::ModuleImports(m) => {
+                self.write_u8(3);
+                self.write_u32(m.0);
+            }
+            QueryKey::ModuleSignature(m) => {
+                self.write_u8(4);
+                self.write_u32(m.0);
+            }
+            QueryKey::NameResolution(m) => {
+                self.write_u8(5);
+                self.write_u32(m.0);
+            }
+            QueryKey::FnBodyAst(m, name) => {
+                self.write_u8(6);
+                self.write_u32(m.0);
+                self.write_str(name);
+            }
+            QueryKey::TypecheckFnBody(m, name) => {
+                self.write_u8(7);
+                self.write_u32(m.0);
+                self.write_str(name);
+            }
+            QueryKey::TypecheckModuleStatics(m) => {
+                self.write_u8(8);
+                self.write_u32(m.0);
+            }
+        }
+    }
+
+    fn write_diagnostic(&mut self, d: &Diagnostic) {
+        self.write_str(d.code);
+        self.write_u8(match d.severity {
+            Severity::Error => 0,
+            Severity::Warning => 1,
+            Severity::Note => 2,
+        });
+        self.write_str(&d.message);
+        self.write_span(d.span);
+        self.write_opt_str(&d.file);
+        self.write_opt_str(&d.primary_label);
+
+        self.write_u32(d.secondary_spans.len() as u32);
+        for s in &d.secondary_spans {
+            self.write_span(s.span);
+            self.write_str(&s.label);
+            self.write_opt_str(&s.file);
+        }
+
+        self.write_u32(d.notes.len() as u32);
+        for n in &d.notes {
+            self.write_str(&n.message);
+            self.write_opt_span(n.span);
+            self.write_opt_str(&n.file);
+        }
+
+        self.write_u32(d.fixes.len() as u32);
+        for f in &d.fixes {
+            self.write_str(&f.message);
+            self.write_opt_str(&f.file);
+            self.write_span(f.span);
+            self.write_str(&f.replacement);
+            self.write_u8(match f.applicability {
+                FixApplicability::MachineApplicable => 0,
+                FixApplicability::MaybeIncorrect => 1,
+            });
+        }
+    }
+
+    fn write_type_expr(&mut self, ty: &TypeExpr) {
+        self.write_span(ty.span);
+        match &ty.kind {
+            TypeExprKind::Named(n) => {
+                self.write_u8(0);
+                self.write_str(n);
+            }
+            TypeExprKind::Unit => self.write_u8(1),
+            TypeExprKind::Ref { mutable, inner } => {
+                self.write_u8(2);
+                self.write_bool(*mutable);
+                self.write_type_expr(inner);
+            }
+            TypeExprKind::RawPtr { mutable, inner } => {
+                self.write_u8(3);
+                self.write_bool(*mutable);
+                self.write_type_expr(inner);
+            }
+            TypeExprKind::Box(inner) => {
+                self.write_u8(4);
+                self.write_type_expr(inner);
+            }
+            TypeExprKind::Array { elem, len } => {
+                self.write_u8(5);
+                self.write_usize(*len);
+                self.write_type_expr(elem);
+            }
+            TypeExprKind::Simd { elem, lanes } => {
+                self.write_u8(6);
+                self.write_usize(*lanes);
+                self.write_type_expr(elem);
+            }
+            TypeExprKind::Error => self.write_u8(7),
+        }
+    }
+
+    fn write_opt_type_expr(&mut self, ty: &Option<TypeExpr>) {
+        match ty {
+            Some(t) => {
+                self.write_u8(1);
+                self.write_type_expr(t);
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_param(&mut self, p: &Param) {
+        self.write_str(&p.name);
+        self.write_bool(p.mutable);
+        self.write_type_expr(&p.ty);
+        self.write_span(p.span);
+    }
+
+    fn write_attr(&mut self, a: &Attribute) {
+        self.write_str(&a.name);
+        self.write_u32(a.args.len() as u32);
+        for arg in &a.args {
+            self.write_str(arg);
+        }
+        self.write_span(a.span);
+    }
+
+    fn write_module_signature(&mut self, sig: &CachedModuleSignature) {
+        self.write_u32(sig.structs.len() as u32);
+        for s in &sig.structs {
+            self.write_str(&s.name);
+            self.write_u8(match s.attrs.repr {
+                ReprKind::Ichor => 0,
+                ReprKind::C => 1,
+                ReprKind::Packed => 2,
+            });
+            match s.attrs.align {
+                Some(a) => {
+                    self.write_u8(1);
+                    self.write_usize(a);
+                }
+                None => self.write_u8(0),
+            }
+            self.write_bool(s.attrs.layout_soa);
+            self.write_u32(s.fields.len() as u32);
+            for f in &s.fields {
+                self.write_str(&f.name);
+                self.write_type_expr(&f.ty);
+                self.write_span(f.span);
+            }
+            self.write_span(s.span);
+        }
+
+        self.write_u32(sig.fn_sigs.len() as u32);
+        for f in &sig.fn_sigs {
+            self.write_u32(f.attrs.len() as u32);
+            for a in &f.attrs {
+                self.write_attr(a);
+            }
+            self.write_bool(f.is_unsafe);
+            self.write_bool(f.is_async);
+            self.write_str(&f.name);
+            self.write_u32(f.params.len() as u32);
+            for p in &f.params {
+                self.write_param(p);
+            }
+            self.write_opt_type_expr(&f.return_type);
+            self.write_span(f.span);
+        }
+
+        self.write_u32(sig.extern_fns.len() as u32);
+        for ef in &sig.extern_fns {
+            self.write_str(&ef.abi);
+            self.write_str(&ef.name);
+            self.write_u32(ef.params.len() as u32);
+            for p in &ef.params {
+                self.write_param(p);
+            }
+            self.write_opt_type_expr(&ef.return_type);
+            self.write_span(ef.span);
+        }
+
+        self.write_u32(sig.statics.len() as u32);
+        for st in &sig.statics {
+            self.write_str(&st.name);
+            self.write_bool(st.mutable);
+            self.write_type_expr(&st.ty);
+            self.write_span(st.span);
+        }
+
+        self.write_u32(sig.trait_impls.len() as u32);
+        for ti in &sig.trait_impls {
+            self.write_bool(ti.is_unsafe);
+            self.write_bool(ti.is_negative);
+            self.write_u8(match ti.trait_kind {
+                MarkerTrait::Send => 0,
+                MarkerTrait::Sync => 1,
+            });
+            self.write_str(&ti.target_type);
+            self.write_span(ti.span);
+        }
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], CacheLoadError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| CacheLoadError::CorruptData("length overflow".into()))?;
+        if end > self.data.len() {
+            return Err(CacheLoadError::CorruptData("unexpected EOF".into()));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, CacheLoadError> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, CacheLoadError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid bool tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, CacheLoadError> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, CacheLoadError> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_usize(&mut self) -> Result<usize, CacheLoadError> {
+        Ok(self.read_u64()? as usize)
+    }
+
+    fn read_str(&mut self) -> Result<String, CacheLoadError> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(|s| s.to_string())
+            .map_err(|_| CacheLoadError::CorruptData("invalid UTF-8 string".into()))
+    }
+
+    fn read_opt_str(&mut self) -> Result<Option<String>, CacheLoadError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_str()?)),
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid option tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_span(&mut self) -> Result<Span, CacheLoadError> {
+        let start = self.read_usize()?;
+        let end = self.read_usize()?;
+        Ok(Span::new(start, end))
+    }
+
+    fn read_opt_span(&mut self) -> Result<Option<Span>, CacheLoadError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_span()?)),
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid opt_span tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_query_key(&mut self) -> Result<QueryKey, CacheLoadError> {
+        let tag = self.read_u8()?;
+        let m = ModuleId(self.read_u32()?);
+        match tag {
+            0 => Ok(QueryKey::FileSource(m)),
+            1 => Ok(QueryKey::LexModule(m)),
+            2 => Ok(QueryKey::ParseModule(m)),
+            3 => Ok(QueryKey::ModuleImports(m)),
+            4 => Ok(QueryKey::ModuleSignature(m)),
+            5 => Ok(QueryKey::NameResolution(m)),
+            6 => Ok(QueryKey::FnBodyAst(m, self.read_str()?)),
+            7 => Ok(QueryKey::TypecheckFnBody(m, self.read_str()?)),
+            8 => Ok(QueryKey::TypecheckModuleStatics(m)),
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid QueryKey tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_diagnostic(&mut self) -> Result<Diagnostic, CacheLoadError> {
+        let code_str = self.read_str()?;
+        let code = lookup_code(&code_str)
+            .map(|c| c.code)
+            .ok_or_else(|| CacheLoadError::CorruptData(format!("unknown diag code {}", code_str)))?;
+        let severity = match self.read_u8()? {
+            0 => Severity::Error,
+            1 => Severity::Warning,
+            2 => Severity::Note,
+            other => {
+                return Err(CacheLoadError::CorruptData(format!(
+                    "invalid severity tag {}",
+                    other
+                )))
+            }
+        };
+        let message = self.read_str()?;
+        let span = self.read_span()?;
+        let file = self.read_opt_str()?;
+        let primary_label = self.read_opt_str()?;
+
+        let sec_len = self.read_u32()? as usize;
+        let mut secondary_spans = Vec::with_capacity(sec_len.min(1024));
+        for _ in 0..sec_len {
+            let s = self.read_span()?;
+            let label = self.read_str()?;
+            let f = self.read_opt_str()?;
+            secondary_spans.push(LabeledSpan {
+                span: s,
+                label,
+                file: f,
+            });
+        }
+
+        let notes_len = self.read_u32()? as usize;
+        let mut notes = Vec::with_capacity(notes_len.min(1024));
+        for _ in 0..notes_len {
+            let msg = self.read_str()?;
+            let s = self.read_opt_span()?;
+            let f = self.read_opt_str()?;
+            notes.push(DiagnosticNote {
+                message: msg,
+                span: s,
+                file: f,
+            });
+        }
+
+        let fixes_len = self.read_u32()? as usize;
+        let mut fixes = Vec::with_capacity(fixes_len.min(1024));
+        for _ in 0..fixes_len {
+            let msg = self.read_str()?;
+            let f = self.read_opt_str()?;
+            let s = self.read_span()?;
+            let replacement = self.read_str()?;
+            let applicability = match self.read_u8()? {
+                0 => FixApplicability::MachineApplicable,
+                1 => FixApplicability::MaybeIncorrect,
+                other => {
+                    return Err(CacheLoadError::CorruptData(format!(
+                        "invalid fix applicability tag {}",
+                        other
+                    )))
+                }
+            };
+            fixes.push(DiagnosticFix {
+                message: msg,
+                file: f,
+                span: s,
+                replacement,
+                applicability,
+            });
+        }
+
+        Ok(Diagnostic {
+            code,
+            severity,
+            message,
+            span,
+            file,
+            primary_label,
+            secondary_spans,
+            notes,
+            fixes,
+        })
+    }
+
+    fn read_type_expr(&mut self, depth: usize) -> Result<TypeExpr, CacheLoadError> {
+        if depth > 64 {
+            return Err(CacheLoadError::CorruptData("type nesting too deep".into()));
+        }
+        let span = self.read_span()?;
+        let kind = match self.read_u8()? {
+            0 => TypeExprKind::Named(self.read_str()?),
+            1 => TypeExprKind::Unit,
+            2 => TypeExprKind::Ref {
+                mutable: self.read_bool()?,
+                inner: Box::new(self.read_type_expr(depth + 1)?),
+            },
+            3 => TypeExprKind::RawPtr {
+                mutable: self.read_bool()?,
+                inner: Box::new(self.read_type_expr(depth + 1)?),
+            },
+            4 => TypeExprKind::Box(Box::new(self.read_type_expr(depth + 1)?)),
+            5 => {
+                let len = self.read_usize()?;
+                let elem = Box::new(self.read_type_expr(depth + 1)?);
+                TypeExprKind::Array { elem, len }
+            }
+            6 => {
+                let lanes = self.read_usize()?;
+                let elem = Box::new(self.read_type_expr(depth + 1)?);
+                TypeExprKind::Simd { elem, lanes }
+            }
+            7 => TypeExprKind::Error,
+            other => {
+                return Err(CacheLoadError::CorruptData(format!(
+                    "invalid TypeExprKind tag {}",
+                    other
+                )))
+            }
+        };
+        Ok(TypeExpr { kind, span })
+    }
+
+    fn read_opt_type_expr(&mut self) -> Result<Option<TypeExpr>, CacheLoadError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_type_expr(0)?)),
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid opt_type_expr tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_param(&mut self) -> Result<Param, CacheLoadError> {
+        let name = self.read_str()?;
+        let mutable = self.read_bool()?;
+        let ty = self.read_type_expr(0)?;
+        let span = self.read_span()?;
+        Ok(Param {
+            name,
+            mutable,
+            ty,
+            span,
+        })
+    }
+
+    fn read_attr(&mut self) -> Result<Attribute, CacheLoadError> {
+        let name = self.read_str()?;
+        let argc = self.read_u32()? as usize;
+        let mut args = Vec::with_capacity(argc.min(64));
+        for _ in 0..argc {
+            args.push(self.read_str()?);
+        }
+        let span = self.read_span()?;
+        Ok(Attribute { name, args, span })
+    }
+
+    fn read_module_signature(&mut self) -> Result<CachedModuleSignature, CacheLoadError> {
+        let struct_count = self.read_u32()? as usize;
+        let mut structs = Vec::with_capacity(struct_count.min(4096));
+        for _ in 0..struct_count {
+            let name = self.read_str()?;
+            let repr = match self.read_u8()? {
+                0 => ReprKind::Ichor,
+                1 => ReprKind::C,
+                2 => ReprKind::Packed,
+                other => {
+                    return Err(CacheLoadError::CorruptData(format!(
+                        "invalid repr tag {}",
+                        other
+                    )))
+                }
+            };
+            let align = match self.read_u8()? {
+                0 => None,
+                1 => Some(self.read_usize()?),
+                other => {
+                    return Err(CacheLoadError::CorruptData(format!(
+                        "invalid align tag {}",
+                        other
+                    )))
+                }
+            };
+            let layout_soa = self.read_bool()?;
+            let field_count = self.read_u32()? as usize;
+            let mut fields = Vec::with_capacity(field_count.min(4096));
+            for _ in 0..field_count {
+                let fname = self.read_str()?;
+                let fty = self.read_type_expr(0)?;
+                let fspan = self.read_span()?;
+                fields.push(FieldDef {
+                    name: fname,
+                    ty: fty,
+                    span: fspan,
+                });
+            }
+            let span = self.read_span()?;
+            structs.push(StructDef {
+                name,
+                attrs: StructAttrs {
+                    repr,
+                    align,
+                    layout_soa,
+                },
+                fields,
+                span,
+            });
+        }
+
+        let fn_count = self.read_u32()? as usize;
+        let mut fn_sigs = Vec::with_capacity(fn_count.min(16384));
+        for _ in 0..fn_count {
+            let attr_count = self.read_u32()? as usize;
+            let mut attrs = Vec::with_capacity(attr_count.min(64));
+            for _ in 0..attr_count {
+                attrs.push(self.read_attr()?);
+            }
+            let is_unsafe = self.read_bool()?;
+            let is_async = self.read_bool()?;
+            let name = self.read_str()?;
+            let param_count = self.read_u32()? as usize;
+            let mut params = Vec::with_capacity(param_count.min(256));
+            for _ in 0..param_count {
+                params.push(self.read_param()?);
+            }
+            let return_type = self.read_opt_type_expr()?;
+            let span = self.read_span()?;
+            fn_sigs.push(CachedFnSig {
+                attrs,
+                is_unsafe,
+                is_async,
+                name,
+                params,
+                return_type,
+                span,
+            });
+        }
+
+        let extern_count = self.read_u32()? as usize;
+        let mut extern_fns = Vec::with_capacity(extern_count.min(4096));
+        for _ in 0..extern_count {
+            let abi = self.read_str()?;
+            let name = self.read_str()?;
+            let param_count = self.read_u32()? as usize;
+            let mut params = Vec::with_capacity(param_count.min(256));
+            for _ in 0..param_count {
+                params.push(self.read_param()?);
+            }
+            let return_type = self.read_opt_type_expr()?;
+            let span = self.read_span()?;
+            extern_fns.push(ExternFnDecl {
+                abi,
+                name,
+                params,
+                return_type,
+                span,
+            });
+        }
+
+        let static_count = self.read_u32()? as usize;
+        let mut statics = Vec::with_capacity(static_count.min(4096));
+        for _ in 0..static_count {
+            let name = self.read_str()?;
+            let mutable = self.read_bool()?;
+            let ty = self.read_type_expr(0)?;
+            let span = self.read_span()?;
+            statics.push(CachedStaticSig {
+                name,
+                mutable,
+                ty,
+                span,
+            });
+        }
+
+        let impl_count = self.read_u32()? as usize;
+        let mut trait_impls = Vec::with_capacity(impl_count.min(4096));
+        for _ in 0..impl_count {
+            let is_unsafe = self.read_bool()?;
+            let is_negative = self.read_bool()?;
+            let trait_kind = match self.read_u8()? {
+                0 => MarkerTrait::Send,
+                1 => MarkerTrait::Sync,
+                other => {
+                    return Err(CacheLoadError::CorruptData(format!(
+                        "invalid MarkerTrait tag {}",
+                        other
+                    )))
+                }
+            };
+            let target_type = self.read_str()?;
+            let span = self.read_span()?;
+            trait_impls.push(TraitImplDef {
+                is_unsafe,
+                is_negative,
+                trait_kind,
+                target_type,
+                span,
+            });
+        }
+
+        Ok(CachedModuleSignature {
+            structs,
+            fn_sigs,
+            extern_fns,
+            statics,
+            trait_impls,
+        })
+    }
+}
+
+/// Serializes the query database and writes it atomically to `path`.
+pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache dir `{}`: {}", parent.display(), e))?;
+    }
+
+    let mut w = BinWriter::new();
+    w.buf.extend_from_slice(CACHE_MAGIC);
+    w.write_u32(CACHE_FORMAT_VERSION);
+    w.write_str(&data.compiler_version);
+    w.write_u64(data.revision.0);
+
+    // Modules table (sorted by ModuleId for deterministic cache output)
+    let mut mods = data.modules.clone();
+    mods.sort_by_key(|(id, _)| *id);
+    w.write_u32(mods.len() as u32);
+    for (id, p) in &mods {
+        w.write_u32(id.0);
+        w.write_str(p);
+    }
+
+    // Memos (sorted by QueryKey)
+    let mut memos: Vec<(&QueryKey, &MemoMeta)> = data.memos.iter().collect();
+    memos.sort_by(|(a, _), (b, _)| a.cmp(b));
+    w.write_u32(memos.len() as u32);
+    for (k, m) in memos {
+        w.write_query_key(k);
+        w.buf.extend_from_slice(&m.value_fingerprint.to_le_bytes());
+        w.write_u64(m.verified_at.0);
+        w.write_u64(m.changed_at.0);
+        w.write_u32(m.dependencies.len() as u32);
+        for dep in &m.dependencies {
+            w.write_query_key(dep);
+        }
+        w.write_u32(m.diagnostics.len() as u32);
+        for d in &m.diagnostics {
+            w.write_diagnostic(d);
+        }
+        w.write_usize(m.extra_span_start);
+    }
+
+    // Module imports
+    let mut imports: Vec<(&ModuleId, &Vec<ModuleId>)> = data.module_imports.iter().collect();
+    imports.sort_by_key(|(id, _)| **id);
+    w.write_u32(imports.len() as u32);
+    for (m, deps) in imports {
+        w.write_u32(m.0);
+        w.write_u32(deps.len() as u32);
+        for dep in deps {
+            w.write_u32(dep.0);
+        }
+    }
+
+    // Module signatures
+    let mut sigs: Vec<(&ModuleId, &CachedModuleSignature)> = data.module_signatures.iter().collect();
+    sigs.sort_by_key(|(id, _)| **id);
+    w.write_u32(sigs.len() as u32);
+    for (m, sig) in sigs {
+        w.write_u32(m.0);
+        w.write_module_signature(sig);
+    }
+
+    // Module function names
+    let mut fn_names: Vec<(&ModuleId, &Vec<String>)> = data.module_fn_names.iter().collect();
+    fn_names.sort_by_key(|(id, _)| **id);
+    w.write_u32(fn_names.len() as u32);
+    for (m, names) in fn_names {
+        w.write_u32(m.0);
+        w.write_u32(names.len() as u32);
+        for name in names {
+            w.write_str(name);
+        }
+    }
+
+    // Module has_statics flags
+    let mut has_statics: Vec<(&ModuleId, &bool)> = data.module_has_statics.iter().collect();
+    has_statics.sort_by_key(|(id, _)| **id);
+    w.write_u32(has_statics.len() as u32);
+    for (m, flag) in has_statics {
+        w.write_u32(m.0);
+        w.write_bool(*flag);
+    }
+
+    // Append integrity checksum over all preceding bytes
+    let checksum = fnv1a_64(&w.buf);
+    w.write_u64(checksum);
+
+    // Atomic write via temp file + rename
+    let tmp_path = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, &w.buf)
+        .map_err(|e| format!("failed to write temp cache `{}`: {}", tmp_path.display(), e))?;
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed to commit cache `{}`: {}", path.display(), e))?;
+    Ok(())
+}
+
+/// Loads and validates a disk query cache, returning a typed error (never panicking)
+/// if the cache is missing, corrupt, truncated, or from a different compiler version.
+pub fn load_disk_cache(
+    path: &Path,
+    expected_compiler_version: &str,
+) -> Result<DiskCacheData, CacheLoadError> {
+    if !path.is_file() {
+        return Err(CacheLoadError::NotFound);
+    }
+    let bytes = std::fs::read(path).map_err(|e| CacheLoadError::Io(e.to_string()))?;
+    if bytes.len() < CACHE_MAGIC.len() + 4 + 8 {
+        return Err(CacheLoadError::CorruptData("cache file too short".into()));
+    }
+
+    let payload_len = bytes.len() - 8;
+    let expected_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    let actual_checksum = fnv1a_64(&bytes[..payload_len]);
+    if expected_checksum != actual_checksum {
+        return Err(CacheLoadError::ChecksumMismatch);
+    }
+
+    let mut r = BinReader::new(&bytes[..payload_len]);
+    let magic = r.read_exact(CACHE_MAGIC.len())?;
+    if magic != CACHE_MAGIC {
+        return Err(CacheLoadError::InvalidMagic);
+    }
+
+    let fmt_ver = r.read_u32()?;
+    if fmt_ver != CACHE_FORMAT_VERSION {
+        return Err(CacheLoadError::FormatVersionMismatch {
+            expected: CACHE_FORMAT_VERSION,
+            found: fmt_ver,
+        });
+    }
+
+    let compiler_version = r.read_str()?;
+    if compiler_version != expected_compiler_version {
+        return Err(CacheLoadError::CompilerVersionMismatch {
+            expected: expected_compiler_version.to_string(),
+            found: compiler_version,
+        });
+    }
+
+    let revision = Revision(r.read_u64()?);
+
+    let mod_count = r.read_u32()? as usize;
+    let mut modules = Vec::with_capacity(mod_count.min(4096));
+    for _ in 0..mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let p = r.read_str()?;
+        modules.push((id, p));
+    }
+
+    let memo_count = r.read_u32()? as usize;
+    let mut memos = HashMap::with_capacity(memo_count.min(65536));
+    for _ in 0..memo_count {
+        let key = r.read_query_key()?;
+        let fp_bytes: [u8; 16] = r.read_exact(16)?.try_into().unwrap();
+        let value_fingerprint = Fingerprint::from_le_bytes(fp_bytes);
+        let verified_at = Revision(r.read_u64()?);
+        let changed_at = Revision(r.read_u64()?);
+        let dep_count = r.read_u32()? as usize;
+        let mut dependencies = Vec::with_capacity(dep_count.min(4096));
+        for _ in 0..dep_count {
+            dependencies.push(r.read_query_key()?);
+        }
+        let diag_count = r.read_u32()? as usize;
+        let mut diagnostics = Vec::with_capacity(diag_count.min(4096));
+        for _ in 0..diag_count {
+            diagnostics.push(r.read_diagnostic()?);
+        }
+        let extra_span_start = r.read_usize()?;
+        memos.insert(
+            key,
+            MemoMeta {
+                value_fingerprint,
+                verified_at,
+                changed_at,
+                dependencies,
+                diagnostics,
+                extra_span_start,
+            },
+        );
+    }
+
+    let imp_count = r.read_u32()? as usize;
+    let mut module_imports = HashMap::with_capacity(imp_count.min(4096));
+    for _ in 0..imp_count {
+        let id = ModuleId(r.read_u32()?);
+        let dep_count = r.read_u32()? as usize;
+        let mut deps = Vec::with_capacity(dep_count.min(1024));
+        for _ in 0..dep_count {
+            deps.push(ModuleId(r.read_u32()?));
+        }
+        module_imports.insert(id, deps);
+    }
+
+    let sig_count = r.read_u32()? as usize;
+    let mut module_signatures = HashMap::with_capacity(sig_count.min(4096));
+    for _ in 0..sig_count {
+        let id = ModuleId(r.read_u32()?);
+        let sig = r.read_module_signature()?;
+        module_signatures.insert(id, sig);
+    }
+
+    let fn_mod_count = r.read_u32()? as usize;
+    let mut module_fn_names = HashMap::with_capacity(fn_mod_count.min(4096));
+    for _ in 0..fn_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let name_count = r.read_u32()? as usize;
+        let mut names = Vec::with_capacity(name_count.min(16384));
+        for _ in 0..name_count {
+            names.push(r.read_str()?);
+        }
+        module_fn_names.insert(id, names);
+    }
+
+    let static_mod_count = r.read_u32()? as usize;
+    let mut module_has_statics = HashMap::with_capacity(static_mod_count.min(4096));
+    for _ in 0..static_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let flag = r.read_bool()?;
+        module_has_statics.insert(id, flag);
+    }
+
+    if r.pos != payload_len {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in cache payload".into(),
+        ));
+    }
+
+    Ok(DiskCacheData {
+        compiler_version,
+        revision,
+        modules,
+        memos,
+        module_imports,
+        module_signatures,
+        module_fn_names,
+        module_has_statics,
+    })
+}

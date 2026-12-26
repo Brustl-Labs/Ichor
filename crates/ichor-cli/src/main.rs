@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    audit_package, build_workspace, check_file_with_options, check_package,
+    audit_package, build_workspace, check_file_with_cache, check_package,
     check_package_with_options, collect_and_sort, compile_file, default_output_path,
     discover_manifest, load_source_file, parse_target_feature, pkg_add, pkg_audit, pkg_fetch,
     pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
@@ -1080,6 +1080,16 @@ fn main() -> ExitCode {
             show_timings = true;
         } else if arg == "--cache" {
             options.cache_dir = Some(PathBuf::from(".ichor-cache"));
+        } else if let Some(val) = arg.strip_prefix("--cache-dir=") {
+            options.cache_dir = Some(PathBuf::from(val));
+        } else if arg == "--cache-dir" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--cache-dir` requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            options.cache_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
         } else if arg.starts_with('-') {
             eprintln!("error: unknown option `{}`", arg);
             return ExitCode::FAILURE;
@@ -1190,8 +1200,8 @@ fn main() -> ExitCode {
         let check_opts = CheckOptions {
             max_errors_per_file,
         };
-        return match check_file_with_options(&input, &check_opts) {
-            Ok(timings) => {
+        return match check_file_with_cache(&input, options.cache_dir.as_deref(), &check_opts) {
+            Ok((timings, _stats)) => {
                 if is_machine_format {
                     print!(
                         "{}",

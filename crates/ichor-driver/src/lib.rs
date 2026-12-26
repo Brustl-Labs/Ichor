@@ -13,6 +13,10 @@ pub use ichor_manifest::{
     HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions, ResolveOptions,
     ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
+pub use ichor_query::{
+    check_project_incremental, FrontendCheckOptions, FrontendCheckOutput, IncrementalFrontend,
+    ModuleId, QueryKey, QueryStats,
+};
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
     OutputFormat, RenderOptions, Span, DEFAULT_MAX_ERRORS_PER_FILE,
@@ -921,11 +925,59 @@ pub fn check_file_with_options(
     path: &Path,
     options: &CheckOptions,
 ) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_file_with_cache(path, None, options).map(|(timings, _)| timings)
+}
+
+/// Runs static checking on a `.ichor` file using the red-green parallel query frontend,
+/// optionally loading and persisting the incremental query cache in `cache_dir`.
+pub fn check_file_with_cache(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    options: &CheckOptions,
+) -> Result<(PhaseTimings, QueryStats), Vec<Diagnostic>> {
     let graph = match discover_manifest(path) {
         Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
         None => None,
     };
-    check_file_with_graph_and_options(path, graph.as_ref(), options)
+    if graph.is_some() {
+        let timings = check_file_with_graph_and_options(path, graph.as_ref(), options)?;
+        return Ok((timings, QueryStats::default()));
+    }
+    let out = check_file_incremental(path, cache_dir, options);
+    let timings = PhaseTimings {
+        lex_us: out.timings.lex_us,
+        parse_us: out.timings.parse_us,
+        typeck_us: out.timings.typeck_us,
+        borrowck_us: out.timings.borrowck_us,
+        mir_us: 0,
+        codegen_us: 0,
+        total_us: out.timings.total_us,
+        cache_hit: false,
+    };
+    if out.diagnostics.is_empty() {
+        Ok((timings, out.stats))
+    } else {
+        Err(out.diagnostics)
+    }
+}
+
+/// Runs the query-based red-green parallel frontend directly and returns full telemetry
+/// (`QueryStats`, timings, and deterministic diagnostics).
+pub fn check_file_incremental(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    options: &CheckOptions,
+) -> FrontendCheckOutput {
+    let query_opts = FrontendCheckOptions {
+        cache_dir: cache_dir.map(|p| p.to_path_buf()),
+        compiler_version: active_toolchain_version().to_string(),
+        max_errors_per_file: options.max_errors_per_file,
+        parallel: true,
+    };
+    let resolver = |cur: &Path, mod_path: &[String], span: Span| {
+        resolve_import_path(cur, mod_path, span, None)
+    };
+    check_project_incremental(path, &resolver, &query_opts)
 }
 
 fn check_file_with_graph_and_options(

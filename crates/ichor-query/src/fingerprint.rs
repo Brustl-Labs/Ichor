@@ -1,0 +1,523 @@
+use ichor_ast::*;
+use ichor_span::Diagnostic;
+
+/// Deterministic 128-bit content/semantic fingerprint used by the red-green query engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Fingerprint(pub u64, pub u64);
+
+impl Fingerprint {
+    pub const ZERO: Fingerprint = Fingerprint(0, 0);
+
+    pub fn to_le_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.0.to_le_bytes());
+        out[8..].copy_from_slice(&self.1.to_le_bytes());
+        out
+    }
+
+    pub fn from_le_bytes(bytes: [u8; 16]) -> Self {
+        let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        Fingerprint(lo, hi)
+    }
+}
+
+/// Fast deterministic two-lane 128-bit hasher (zero external dependencies).
+#[derive(Debug, Clone)]
+pub struct Hasher128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl Default for Hasher128 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hasher128 {
+    pub fn new() -> Self {
+        Self {
+            h1: 0xcbf29ce484222325,
+            h2: 0x84222325cbf29ce4,
+        }
+    }
+
+    #[inline]
+    pub fn write_u8(&mut self, b: u8) {
+        self.h1 ^= b as u64;
+        self.h1 = self.h1.wrapping_mul(0x100000001b3);
+        self.h2 ^= (b as u64).wrapping_add(0x9e3779b97f4a7c15);
+        self.h2 = self.h2.rotate_left(13).wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+
+    #[inline]
+    pub fn write_bool(&mut self, b: bool) {
+        self.write_u8(if b { 1 } else { 0 });
+    }
+
+    #[inline]
+    pub fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_i64(&mut self, v: i64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u8(b);
+        }
+    }
+
+    pub fn write_str(&mut self, s: &str) {
+        self.write_usize(s.len());
+        self.write_bytes(s.as_bytes());
+    }
+
+    pub fn write_fingerprint(&mut self, fp: Fingerprint) {
+        self.write_u64(fp.0);
+        self.write_u64(fp.1);
+    }
+
+    pub fn finish(&self) -> Fingerprint {
+        let mut a = self.h1 ^ (self.h2.rotate_left(31));
+        a = (a ^ (a >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        a = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb);
+        a ^= a >> 31;
+
+        let mut b = self.h2 ^ (self.h1.rotate_right(29));
+        b = (b ^ (b >> 30)).wrapping_mul(0x94d049bb133111eb);
+        b = (b ^ (b >> 27)).wrapping_mul(0xbf58476d1ce4e5b9);
+        b ^= b >> 31;
+
+        Fingerprint(a, b)
+    }
+}
+
+pub fn fingerprint_bytes(bytes: &[u8]) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_usize(bytes.len());
+    h.write_bytes(bytes);
+    h.finish()
+}
+
+pub fn fingerprint_str(s: &str) -> Fingerprint {
+    fingerprint_bytes(s.as_bytes())
+}
+
+pub fn hash_type_expr(h: &mut Hasher128, ty: &TypeExpr) {
+    match &ty.kind {
+        TypeExprKind::Named(name) => {
+            h.write_u8(1);
+            h.write_str(name);
+        }
+        TypeExprKind::Unit => h.write_u8(2),
+        TypeExprKind::Ref { mutable, inner } => {
+            h.write_u8(3);
+            h.write_bool(*mutable);
+            hash_type_expr(h, inner);
+        }
+        TypeExprKind::RawPtr { mutable, inner } => {
+            h.write_u8(4);
+            h.write_bool(*mutable);
+            hash_type_expr(h, inner);
+        }
+        TypeExprKind::Box(inner) => {
+            h.write_u8(5);
+            hash_type_expr(h, inner);
+        }
+        TypeExprKind::Array { elem, len } => {
+            h.write_u8(6);
+            h.write_usize(*len);
+            hash_type_expr(h, elem);
+        }
+        TypeExprKind::Simd { elem, lanes } => {
+            h.write_u8(7);
+            h.write_usize(*lanes);
+            hash_type_expr(h, elem);
+        }
+        TypeExprKind::Error => h.write_u8(8),
+    }
+}
+
+pub fn hash_param(h: &mut Hasher128, p: &Param) {
+    h.write_str(&p.name);
+    h.write_bool(p.mutable);
+    hash_type_expr(h, &p.ty);
+}
+
+pub fn hash_attr(h: &mut Hasher128, a: &Attribute) {
+    h.write_str(&a.name);
+    h.write_usize(a.args.len());
+    for arg in &a.args {
+        h.write_str(arg);
+    }
+}
+
+pub fn hash_struct_attrs(h: &mut Hasher128, attrs: &StructAttrs) {
+    let repr_tag = match attrs.repr {
+        ReprKind::Ichor => 0u8,
+        ReprKind::C => 1u8,
+        ReprKind::Packed => 2u8,
+    };
+    h.write_u8(repr_tag);
+    match attrs.align {
+        Some(a) => {
+            h.write_u8(1);
+            h.write_usize(a);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_bool(attrs.layout_soa);
+}
+
+/// Hashes only a function's public signature (ignoring body and byte-offset spans).
+pub fn hash_fn_sig_semantic(h: &mut Hasher128, f: &FnDef) {
+    h.write_u8(0x10);
+    h.write_str(&f.name);
+    h.write_bool(f.is_unsafe);
+    h.write_bool(f.is_async);
+    h.write_usize(f.attrs.len());
+    for a in &f.attrs {
+        hash_attr(h, a);
+    }
+    h.write_usize(f.params.len());
+    for p in &f.params {
+        hash_param(h, p);
+    }
+    match &f.return_type {
+        Some(rt) => {
+            h.write_u8(1);
+            hash_type_expr(h, rt);
+        }
+        None => h.write_u8(0),
+    }
+}
+
+pub fn hash_struct_def_semantic(h: &mut Hasher128, s: &StructDef) {
+    h.write_u8(0x11);
+    h.write_str(&s.name);
+    hash_struct_attrs(h, &s.attrs);
+    h.write_usize(s.fields.len());
+    for f in &s.fields {
+        h.write_str(&f.name);
+        hash_type_expr(h, &f.ty);
+    }
+}
+
+pub fn hash_extern_fn_semantic(h: &mut Hasher128, ef: &ExternFnDecl) {
+    h.write_u8(0x12);
+    h.write_str(&ef.abi);
+    h.write_str(&ef.name);
+    h.write_usize(ef.params.len());
+    for p in &ef.params {
+        hash_param(h, p);
+    }
+    match &ef.return_type {
+        Some(rt) => {
+            h.write_u8(1);
+            hash_type_expr(h, rt);
+        }
+        None => h.write_u8(0),
+    }
+}
+
+pub fn hash_static_sig_semantic(h: &mut Hasher128, st: &StaticDef) {
+    h.write_u8(0x13);
+    h.write_str(&st.name);
+    h.write_bool(st.mutable);
+    hash_type_expr(h, &st.ty);
+}
+
+pub fn hash_trait_impl_semantic(h: &mut Hasher128, ti: &TraitImplDef) {
+    h.write_u8(0x14);
+    h.write_bool(ti.is_unsafe);
+    h.write_bool(ti.is_negative);
+    h.write_u8(match ti.trait_kind {
+        MarkerTrait::Send => 0,
+        MarkerTrait::Sync => 1,
+    });
+    h.write_str(&ti.target_type);
+}
+
+pub fn hash_block_semantic(h: &mut Hasher128, block: &Block) {
+    h.write_usize(block.stmts.len());
+    for stmt in &block.stmts {
+        hash_stmt_semantic(h, stmt);
+    }
+    match &block.tail_expr {
+        Some(e) => {
+            h.write_u8(1);
+            hash_expr_semantic(h, e);
+        }
+        None => h.write_u8(0),
+    }
+}
+
+pub fn hash_stmt_semantic(h: &mut Hasher128, stmt: &Stmt) {
+    match &stmt.kind {
+        StmtKind::Let {
+            name,
+            mutable,
+            ty,
+            init,
+        } => {
+            h.write_u8(1);
+            h.write_str(name);
+            h.write_bool(*mutable);
+            match ty {
+                Some(t) => {
+                    h.write_u8(1);
+                    hash_type_expr(h, t);
+                }
+                None => h.write_u8(0),
+            }
+            hash_expr_semantic(h, init);
+        }
+        StmtKind::Assign { target, value } => {
+            h.write_u8(2);
+            hash_expr_semantic(h, target);
+            hash_expr_semantic(h, value);
+        }
+        StmtKind::Expr(e) => {
+            h.write_u8(3);
+            hash_expr_semantic(h, e);
+        }
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            h.write_u8(4);
+            hash_expr_semantic(h, cond);
+            hash_block_semantic(h, then_block);
+            match else_block {
+                Some(eb) => {
+                    h.write_u8(1);
+                    hash_block_semantic(h, eb);
+                }
+                None => h.write_u8(0),
+            }
+        }
+        StmtKind::While { cond, body } => {
+            h.write_u8(5);
+            hash_expr_semantic(h, cond);
+            hash_block_semantic(h, body);
+        }
+        StmtKind::Scope { body } => {
+            h.write_u8(6);
+            hash_block_semantic(h, body);
+        }
+        StmtKind::Return(expr) => {
+            h.write_u8(7);
+            match expr {
+                Some(e) => {
+                    h.write_u8(1);
+                    hash_expr_semantic(h, e);
+                }
+                None => h.write_u8(0),
+            }
+        }
+        StmtKind::Break => h.write_u8(8),
+        StmtKind::Continue => h.write_u8(9),
+        StmtKind::Error => h.write_u8(10),
+    }
+}
+
+pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
+    // Intentionally excludes `expr.id` and `expr.span` so edits to other functions
+    // in the same file do not shift fingerprints of unchanged functions.
+    match &expr.kind {
+        ExprKind::IntLit(v) => {
+            h.write_u8(1);
+            h.write_i64(*v);
+        }
+        ExprKind::FloatLit(v) => {
+            h.write_u8(2);
+            h.write_u64(v.to_bits());
+        }
+        ExprKind::BoolLit(v) => {
+            h.write_u8(3);
+            h.write_bool(*v);
+        }
+        ExprKind::UnitLit => h.write_u8(4),
+        ExprKind::Ident(s) => {
+            h.write_u8(5);
+            h.write_str(s);
+        }
+        ExprKind::Unary { op, expr } => {
+            h.write_u8(6);
+            h.write_u8(match op {
+                UnaryOp::Neg => 0,
+                UnaryOp::Not => 1,
+            });
+            hash_expr_semantic(h, expr);
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            h.write_u8(7);
+            h.write_u8(match op {
+                BinaryOp::Add => 0,
+                BinaryOp::Sub => 1,
+                BinaryOp::Mul => 2,
+                BinaryOp::Div => 3,
+                BinaryOp::Rem => 4,
+                BinaryOp::Eq => 5,
+                BinaryOp::Ne => 6,
+                BinaryOp::Lt => 7,
+                BinaryOp::Le => 8,
+                BinaryOp::Gt => 9,
+                BinaryOp::Ge => 10,
+                BinaryOp::And => 11,
+                BinaryOp::Or => 12,
+                BinaryOp::BitAnd => 13,
+                BinaryOp::BitOr => 14,
+                BinaryOp::BitXor => 15,
+                BinaryOp::Shl => 16,
+                BinaryOp::Shr => 17,
+            });
+            hash_expr_semantic(h, lhs);
+            hash_expr_semantic(h, rhs);
+        }
+        ExprKind::Borrow { mutable, expr } => {
+            h.write_u8(8);
+            h.write_bool(*mutable);
+            hash_expr_semantic(h, expr);
+        }
+        ExprKind::Deref(inner) => {
+            h.write_u8(9);
+            hash_expr_semantic(h, inner);
+        }
+        ExprKind::Call { callee, args } => {
+            h.write_u8(10);
+            h.write_str(callee);
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::SimdAssociatedCall { ty, method, args } => {
+            h.write_u8(11);
+            hash_type_expr(h, ty);
+            h.write_str(method);
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::StructLit { name, fields } => {
+            h.write_u8(12);
+            h.write_str(name);
+            h.write_usize(fields.len());
+            for (fname, fexpr) in fields {
+                h.write_str(fname);
+                hash_expr_semantic(h, fexpr);
+            }
+        }
+        ExprKind::FieldAccess { base, field } => {
+            h.write_u8(13);
+            hash_expr_semantic(h, base);
+            h.write_str(field);
+        }
+        ExprKind::ArrayLit(elems) => {
+            h.write_u8(14);
+            h.write_usize(elems.len());
+            for e in elems {
+                hash_expr_semantic(h, e);
+            }
+        }
+        ExprKind::ArrayRepeat { value, len } => {
+            h.write_u8(15);
+            h.write_usize(*len);
+            hash_expr_semantic(h, value);
+        }
+        ExprKind::Index { base, index } => {
+            h.write_u8(16);
+            hash_expr_semantic(h, base);
+            hash_expr_semantic(h, index);
+        }
+        ExprKind::Cast { expr, ty } => {
+            h.write_u8(17);
+            hash_expr_semantic(h, expr);
+            hash_type_expr(h, ty);
+        }
+        ExprKind::UnsafeBlock(b) => {
+            h.write_u8(18);
+            hash_block_semantic(h, b);
+        }
+        ExprKind::Await(inner) => {
+            h.write_u8(19);
+            hash_expr_semantic(h, inner);
+        }
+        ExprKind::Error => h.write_u8(20),
+    }
+}
+
+/// Computes the semantic fingerprint of an entire function (signature + body, span-independent).
+pub fn fingerprint_fn_body(f: &FnDef) -> Fingerprint {
+    let mut h = Hasher128::new();
+    hash_fn_sig_semantic(&mut h, f);
+    hash_block_semantic(&mut h, &f.body);
+    h.finish()
+}
+
+/// Computes the semantic fingerprint of a static initializer.
+pub fn fingerprint_static_init(st: &StaticDef) -> Fingerprint {
+    let mut h = Hasher128::new();
+    hash_static_sig_semantic(&mut h, st);
+    hash_expr_semantic(&mut h, &st.init);
+    h.finish()
+}
+
+pub fn hash_diagnostic(h: &mut Hasher128, d: &Diagnostic) {
+    h.write_str(d.code);
+    h.write_str(d.severity.as_str());
+    h.write_str(&d.message);
+    h.write_usize(d.span.start);
+    h.write_usize(d.span.end);
+    match &d.file {
+        Some(f) => {
+            h.write_u8(1);
+            h.write_str(f);
+        }
+        None => h.write_u8(0),
+    }
+    match &d.primary_label {
+        Some(l) => {
+            h.write_u8(1);
+            h.write_str(l);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_usize(d.secondary_spans.len());
+    for s in &d.secondary_spans {
+        h.write_usize(s.span.start);
+        h.write_usize(s.span.end);
+        h.write_str(&s.label);
+    }
+    h.write_usize(d.notes.len());
+    for n in &d.notes {
+        h.write_str(&n.message);
+    }
+}
+
+pub fn fingerprint_diagnostics(diags: &[Diagnostic]) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_usize(diags.len());
+    for d in diags {
+        hash_diagnostic(&mut h, d);
+    }
+    h.finish()
+}

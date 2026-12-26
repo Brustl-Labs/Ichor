@@ -142,6 +142,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0240", 240, "incompatible_soa_repr", "`@layout(SoA)` cannot be combined with explicit `@repr(...)`", DiagnosticCategory::Type),
     err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
     err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),
+    err("E0243", 243, "circular_type_dependency", "Circular by-value struct type dependency has infinite size", DiagnosticCategory::Type),
     err("E0260", 260, "await_outside_async_fn", "`await` is only allowed inside an `async fn`", DiagnosticCategory::Type),
     err("E0261", 261, "await_non_future", "Cannot `await` a value of non-Future type", DiagnosticCategory::Type),
     err("E0262", 262, "block_on_non_future", "`block_on` expects an async Future value", DiagnosticCategory::Type),

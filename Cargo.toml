@@ -10,6 +10,7 @@ members = [
     "crates/ichor-mir",
     "crates/ichor-codegen",
     "crates/ichor-manifest",
+    "crates/ichor-query",
     "crates/ichor-driver",
     "crates/ichor-lsp",
     "crates/ichor-cli",
