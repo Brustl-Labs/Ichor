@@ -1,0 +1,21 @@
+// category: use-after-free
+// description: Returning a view derived from a function-local arena
+// expect-error: E0311
+// expect-substring: arena
+
+struct LocalArena {
+    offset: i64,
+    slot: i64,
+}
+
+fn borrow_slot(a: view LocalArena) -> view i64 {
+    return &a.slot;
+}
+
+fn escape_arena_slot() -> view i64 {
+    let arena = LocalArena { offset: 0, slot: 123 };
+    let v: view i64 = borrow_slot(&arena);
+    return v;
+}
+
+fn main() {}

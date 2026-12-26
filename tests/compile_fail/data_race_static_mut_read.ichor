@@ -1,0 +1,14 @@
+// category: data-race
+// description: Unsynchronized read from global mutable static outside an unsafe block
+// expect-error: E0404
+// expect-substring: SHARED_STATE
+
+static mut SHARED_STATE: i64 = 7;
+
+fn read_state() -> i64 {
+    return SHARED_STATE;
+}
+
+fn main() -> i64 {
+    return read_state();
+}

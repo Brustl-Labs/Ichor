@@ -116,10 +116,72 @@ Every trust-boundary failure produces an actionable diagnostic citing:
 
 ---
 
-## 6. Reporting Security Vulnerabilities
+## 6. Covered Components & Safety Scope
 
-If you discover a soundness bug in `ichor-typeck`, `ichor-borrowck`, `ichor-manifest`, or a bypass of the default-deny capability model:
+Security and soundness guarantees apply across the following components of `Brustl-Labs/Ichor`:
 
-1. **Do not** open a public issue with an active exploit.
-2. Report privately to the maintainers with a minimal `.ichor` (and `ichor.toml`, if applicable) reproducer, expected diagnostic code (`E0401`–`E0405` or `E0501`–`E0503`), and observed compiler behavior.
-3. Soundness and capability-bypass reports are treated as highest-priority bugs.
+| Component | Repository Path(s) | In-Scope Security / Soundness Properties |
+| :--- | :--- | :--- |
+| **Compiler Frontend & Borrow Checker** | `crates/ichor-lexer`, `crates/ichor-parser`, `crates/ichor-typeck`, `crates/ichor-borrowck` | Rejection of use-after-free/use-after-move (`E0301`), mutable aliasing (`E0305`–`E0308`), dangling views (`E0309`–`E0311`), and unguarded `unsafe` operations (`E0401`–`E0405`); parser/lexer crash-freedom on untrusted `.ichor` input. |
+| **MIR, Codegen & Native Backends** | `crates/ichor-mir`, `crates/ichor-codegen`, `crates/ichor-driver` | Memory-safe lowering, deterministic RAII drop elaboration, valid aliasing metadata (`noalias`/`restrict`), and absence of miscompilation that breaks safe `.ichor` invariants. |
+| **Runtime & Async Executor** | `crates/ichor-driver`, runtime / executor & I/O layers | Absence of data races, use-after-free, buffer overflows, or undefined behavior in runtime scheduling, arenas, and host I/O bridges. |
+| **Standard Library** | `crates/ichor-std`, `std/` | Memory safety and bounds-checked abstractions in UTF-8, numeric parsing, formatting, collections, and allocators. |
+| **Package & Capability Verifier** | `crates/ichor-manifest`, `crates/ichor-cli` (`ichor audit`) | Enforcement of default-deny, non-inheriting third-party package capabilities (`E0501`–`E0503`) and lockfile integrity. |
+
+Out of scope for security advisories:
+- Undefined behavior caused inside user-authored `unsafe { ... }` blocks or `extern` FFI code that violates documented safety preconditions.
+- Performance regressions that do not cause memory corruption, soundness bypasses, or denial-of-service crashes in the compiler.
+
+For the detailed per-rule ownership verification matrix, see [`.github/SECURITY.md`](.github/SECURITY.md).
+
+---
+
+## 7. Known Pre-Alpha Soundness Gaps
+
+In keeping with transparent compiler security discipline (modeled on `anomalyco/blood`), the following pre-alpha gaps are explicitly tracked until closed and covered by `.ichor` compile-fail tests:
+
+| Gap ID | Area | Current Status | Risk / Tracking Notes |
+| :--- | :--- | :--- | :--- |
+| `GAP-01` | **Closure captures** | Feature not yet implemented in parser/typeck | Capture-by-view vs capture-by-move and escaping closure origin checks must be enforced in `ichor-borrowck` before stabilization. |
+| `GAP-02` | **Generic instantiation & parametric polymorphism** | Full generics not yet implemented in parser/typeck | `Copy` vs move-only bounds and origin propagation through generic `view T` fields must be verified per parametric signature. |
+| `GAP-03` | **Views stored inside struct fields** | Field-sensitive escape tracking incomplete | Storing a local `view T` in a struct and returning that struct requires field-sensitive origin propagation; tracked for next milestone. |
+| `GAP-04` | **Partial struct field moves** | Whole-struct moves tracked; per-field partial moves pending | Moving a non-`Copy` field out of an owned struct twice is tracked as an `OWN-02` extension (moving out of a borrowed `view` is already rejected with `E0313`). |
+| `GAP-05` | **Stdlib low-level intrinsics (`mem_*` / `sys_*`)** | Enforced via `unsafe` + capability manifests; legacy stdlib audit ongoing | All low-level `std/` intrinsics must remain gated behind `unsafe` blocks and explicit root capability grants (`E0501`–`E0503`). |
+| `GAP-06` | **Concurrency marker traits (`Send` / `Sync`)** | `static mut` requires `unsafe` (`E0404`); full `Send`/`Sync` trait checker planned | Safe cross-thread sharing of non-thread-safe types will require formal `Send`/`Sync` trait enforcement before multi-threaded safe APIs stabilize. |
+| `GAP-07` | **Disjoint struct field borrows** | Conservative over-approximation (`E0305`) | Borrowing `&mut s.a` and `&mut s.b` simultaneously is rejected conservatively; this is a usability limitation, not a soundness hole. |
+
+---
+
+## 8. Reporting Security Vulnerabilities (Private Disclosure)
+
+If you discover a memory-safety soundness bug in safe `.ichor` code, a capability-model bypass (`E0501`–`E0503`), a compiler/runtime memory error, or a crash on untrusted input:
+
+1. **Do not** open a public GitHub issue, discussion, or pull request containing an active exploit or unpatched soundness bypass.
+2. **Submit a private report via GitHub Security Advisories**:
+   - Navigate to **[Brustl-Labs/Ichor Security Advisories](https://github.com/Brustl-Labs/Ichor/security/advisories/new)** and select **"Report a vulnerability"**.
+3. **Include in your report**:
+   - A minimal `.ichor` reproducer (and `ichor.toml`, if capability-related).
+   - The compiler command, target platform, and backend (`--backend=native`, `--backend=cranelift`, `--backend=llvm`, or `--backend=c`).
+   - The expected compile-time diagnostic (`E03XX`, `E04XX`, or `E05XX`) versus the observed compiler or runtime behavior.
+   - Any sanitizer trace (ASan/UBSan/TSan) or minimized fuzzer input, if applicable.
+
+### Triage & Response Timelines
+
+| Milestone | Target SLA | Details |
+| :--- | :--- | :--- |
+| **Initial Acknowledgment** | Within **48 hours** | Maintainers confirm receipt of the private advisory and assign a triage owner. |
+| **Initial Triage & Severity Assessment** | Within **5 business days** | Maintainers reproduce the issue, confirm scope, assign severity (Critical / High / Medium / Low), and share a preliminary remediation plan. |
+| **Critical / High Soundness Fix** | Target **14–30 days** | High-priority fix developed privately with a regression `.ichor` compile-fail test in `tests/compile_fail/` (or minimized fuzz regression). |
+| **Coordinated Public Disclosure** | Up to **90 days** (or upon patch release) | Advisory published with credit to the reporter (unless anonymity is requested) once a fix is merged to `main`. |
+
+---
+
+## 9. Continuous Safety Verification & Branch Protection
+
+`Brustl-Labs/Ichor` protects `main` using a two-tier verification pipeline:
+
+- **Fast PR Safety Gate (`.github/workflows/safety-pr.yml`)**: Runs on every pull request and push to `main` in under 5 minutes. Verifies `SECURITY.md` integrity, executes the `.ichor` compile-fail suite (`tests/compile_fail/` via `scripts/run_compile_fail.py`), and enforces the CI safety ratchet (`scripts/check_safety_ratchet.py`) blocking removed compile-fail fixtures and unannotated safety bypasses.
+- **Nightly Sanitizers & Bounded Fuzzing (`.github/workflows/safety-nightly.yml`)**: Runs daily (and on manual dispatch) with ASan, UBSan, TSan, and time-bounded `.ichor` lexer/parser fuzzing, uploading minimized crash artifacts and filing automated failure reports.
+
+For instructions on configuring GitHub branch protection rules to require the `safety-pr` status check on `main`, see [`docs/branch-protection.md`](docs/branch-protection.md).
+

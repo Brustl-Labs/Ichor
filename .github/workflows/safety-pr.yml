@@ -1,0 +1,53 @@
+name: Safety PR Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  safety-pr:
+    name: safety-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify SECURITY.md exists at repository root
+        run: |
+          test -f SECURITY.md || { echo "ERROR: SECURITY.md is missing at repository root" >&2; exit 1; }
+
+      - name: Build Ichor compiler (fast dev profile)
+        run: cargo build --bin ichor
+
+      - name: Run .ichor compile-fail safety suite
+        run: python3 scripts/run_compile_fail.py --require-compiler
+
+      - name: Run CI safety ratchet check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            python3 scripts/check_safety_ratchet.py --base "$PR_BASE_SHA" --head HEAD
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+            python3 scripts/check_safety_ratchet.py --base "$PUSH_BEFORE_SHA" --head HEAD
+          else
+            python3 scripts/check_safety_ratchet.py
+          fi
+
+      - name: Verify safety gate scripts and ratchet unit tests
+        run: python3 -m unittest -v scripts/test_safety_gates.py

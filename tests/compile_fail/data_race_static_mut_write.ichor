@@ -1,0 +1,11 @@
+// category: data-race
+// description: Unsynchronized write to global mutable static outside an unsafe block
+// expect-error: E0404
+// expect-pattern: mutable global state can cause data races
+
+static mut GLOBAL_COUNTER: i64 = 0;
+
+fn main() -> i64 {
+    GLOBAL_COUNTER = GLOBAL_COUNTER + 1;
+    return GLOBAL_COUNTER;
+}

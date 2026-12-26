@@ -1,0 +1,222 @@
+name: Nightly Safety (ASan, UBSan, TSan, Bounded Fuzzing)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_duration_seconds:
+        description: 'Bounded fuzzing duration per target in seconds (default: 600 = 10 min)'
+        required: false
+        default: '600'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  asan-ubsan:
+    name: ASan + UBSan (Compiler & Runtime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run compiler and runtime tests under Rust ASan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
+        run: |
+          mkdir -p artifacts/asan-ubsan
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address" \
+            cargo test --workspace --exclude ichor-proptest --target "$HOST_TRIPLE" \
+            2>&1 | tee artifacts/asan-ubsan/rust-asan.log
+
+      - name: Build and replay compiler/runtime C-ABI targets under ASan + UBSan
+        env:
+          CC: clang
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          mkdir -p artifacts/asan-ubsan
+          ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=asan+ubsan --target=all \
+            2>&1 | tee artifacts/asan-ubsan/c-abi-build.log
+          for bin in fuzz/out/replay/asan+ubsan/*; do
+            target="$(basename "$bin")"
+            echo "==> ASan+UBSan replay: $target"
+            "$bin" "fuzz/corpus/$target" "fuzz/regressions/$target" \
+              2>&1 | tee "artifacts/asan-ubsan/replay-${target}.log"
+          done
+
+      - name: Upload ASan + UBSan failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-nightly-asan-ubsan-logs
+          path: artifacts/asan-ubsan
+          retention-days: 30
+
+  tsan:
+    name: TSan (Compiler & Runtime Concurrency)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain with rust-src (required for TSan)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Build and test compiler and runtime under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          mkdir -p artifacts/tsan
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          RUSTFLAGS="-Zsanitizer=thread" \
+            cargo test -Zbuild-std \
+            -p ichor-driver \
+            -p ichor-std \
+            -p ichor-borrowck \
+            -p ichor-typeck \
+            --target "$HOST_TRIPLE" \
+            2>&1 | tee artifacts/tsan/rust-tsan.log
+
+      - name: Upload TSan failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-nightly-tsan-logs
+          path: artifacts/tsan
+          retention-days: 30
+
+  bounded-fuzz:
+    name: Bounded Fuzzing (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_lexer
+          - fuzz_parser
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build libFuzzer target (ASan + UBSan)
+        env:
+          CC: clang
+        run: ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=${{ matrix.target }}
+
+      - name: Run time-bounded fuzzing over .ichor seeds and minimize crashes
+        env:
+          DURATION: ${{ inputs.fuzz_duration_seconds || '600' }}
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set +e
+          CRASH_DIR="fuzz/out/crashes/safety-nightly/${{ matrix.target }}"
+          MIN_DIR="fuzz/out/minimized/safety-nightly/${{ matrix.target }}"
+          mkdir -p "$CRASH_DIR" "$MIN_DIR"
+
+          # Cap fuzzing runtime at 600s (10 minutes) per target to bound CI runner cost
+          MAX_TIME="$DURATION"
+          if [[ "$MAX_TIME" -gt 600 ]]; then
+            MAX_TIME=600
+          fi
+
+          "./fuzz/out/libfuzzer/asan+ubsan/${{ matrix.target }}" \
+            -max_total_time="$MAX_TIME" \
+            -max_len=65536 \
+            -artifact_prefix="$CRASH_DIR/" \
+            "fuzz/corpus/${{ matrix.target }}" \
+            "fuzz/regressions/${{ matrix.target }}" \
+            2>&1 | tee "$MIN_DIR/fuzzer.log"
+          STATUS=${PIPESTATUS[0]}
+
+          if [[ "$STATUS" -ne 0 ]]; then
+            for crash in "$CRASH_DIR"/*; do
+              [[ -f "$crash" ]] || continue
+              base="$(basename "$crash")"
+              "./fuzz/out/libfuzzer/asan+ubsan/${{ matrix.target }}" \
+                -minimize_crash=1 \
+                -max_total_time=30 \
+                -exact_artifact_path="$MIN_DIR/min_$base" \
+                "$crash" || cp "$crash" "$MIN_DIR/$base"
+            done
+          fi
+          exit "$STATUS"
+
+      - name: Upload minimized crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: safety-nightly-crash-${{ matrix.target }}
+          path: fuzz/out/minimized/safety-nightly/${{ matrix.target }}
+          retention-days: 30
+
+  report-failure:
+    name: File Automated Nightly Safety Report
+    needs: [asan-ubsan, tsan, bounded-fuzz]
+    if: always() && (needs.asan-ubsan.result == 'failure' || needs.tsan.result == 'failure' || needs.bounded-fuzz.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update failure tracking issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = 'Nightly Safety Failure: Sanitizer / Bounded Fuzzing Regression';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              `The nightly safety workflow (\`safety-nightly.yml\`) failed on commit \`${context.sha}\`.`,
+              '',
+              '| Job | Result |',
+              '| :--- | :--- |',
+              `| \`asan-ubsan\` | \`${{ needs.asan-ubsan.result }}\` |`,
+              `| \`tsan\` | \`${{ needs.tsan.result }}\` |`,
+              `| \`bounded-fuzz\` | \`${{ needs.bounded-fuzz.result }}\` |`,
+              '',
+              `Workflow run & uploaded crash/sanitizer artifacts: ${runUrl}`,
+              '',
+              '### Next Steps',
+              '1. Download the failure artifacts from the workflow run above.',
+              '2. Reproduce locally and add a regression `.ichor` test in `tests/compile_fail/` or `fuzz/regressions/`.',
+              '3. Submit a fix via PR gated by `safety-pr`.'
+            ].join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'safety-nightly',
+              per_page: 10
+            });
+
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.data[0].number,
+                body
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['safety-nightly', 'security']
+              });
+            }

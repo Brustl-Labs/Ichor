@@ -1,0 +1,11 @@
+// category: use-after-free
+// description: Returning a view referencing a stack-local variable that is freed on return
+// expect-error: E0309
+// expect-substring: local_val
+
+fn return_dangling_view() -> view i64 {
+    let local_val: i64 = 99;
+    return &local_val;
+}
+
+fn main() {}

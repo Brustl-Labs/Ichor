@@ -1,0 +1,10 @@
+// category: unsafe-boundary
+// description: Calling an extern C FFI function from safe code without an unsafe block
+// expect-error: E0403
+// expect-substring: unsafe
+
+extern "C" fn labs(x: i64) -> i64;
+
+fn main() -> i64 {
+    return labs(-42);
+}

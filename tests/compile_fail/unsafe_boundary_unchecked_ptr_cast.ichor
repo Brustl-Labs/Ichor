@@ -1,0 +1,11 @@
+// category: unsafe-boundary
+// description: Unchecked reference-to-raw-pointer cast in safe code outside an unsafe block
+// expect-error: E0405
+// expect-substring: unsafe
+
+fn main() -> i64 {
+    let val: i64 = 7;
+    let raw: *const i64 = &val as *const i64;
+    let _ = raw;
+    return 0;
+}
