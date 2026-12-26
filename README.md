@@ -86,6 +86,14 @@ python3 benchmarks/run_benchmarks.py
 python3 benchmarks/run_benchmarks.py --quick
 ```
 
+Run the CI-integrated dual-language compile-speed suite (`.ichor` vs `.rs`, 10 modules / 200 functions, measuring clean debug, frontend check, single-function incremental rebuild, and clean release with median/p95, phase breakdown, JSON/CSV export, and regression checking):
+
+```bash
+python3 benchmarks/compile_speed/runner.py
+```
+
+See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for template configuration, CI regression gating, and adding new `.ichor` workloads.
+
 ### Initial Baseline Results (x86\_64 Linux, 4-core DevBox)
 
 #### Compile-Time Throughput (1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)

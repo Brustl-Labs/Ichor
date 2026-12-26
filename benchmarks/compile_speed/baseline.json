@@ -1,0 +1,387 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-26T07:47:23Z",
+  "git": {
+    "commit_sha": "957d8b8a48e2a49e37e1b8d61601e16d2bc9a475",
+    "branch": "main",
+    "dirty": true
+  },
+  "compilers": {
+    "ichor_version": "ichor 0.1.0",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "hardware": {
+    "os": "Linux",
+    "os_release": "6.18.65",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cpu_count": 4,
+    "memory_mb": 7958
+  },
+  "run_config": {
+    "config_path": "/app/Ichor/benchmarks/compile_speed/config.json",
+    "warmup_runs": 2,
+    "measured_runs": 5,
+    "profiles": [
+      "clean_debug",
+      "frontend_check",
+      "incremental_single_fn",
+      "clean_release"
+    ],
+    "templates": {
+      "clean_debug": {
+        "ichor_cmd": [
+          "{ichor}",
+          "build",
+          "{entry}",
+          "--dev",
+          "-o",
+          "{out}",
+          "--timings"
+        ],
+        "rustc_cmd": [
+          "{rustc}",
+          "-C",
+          "opt-level=0",
+          "{entry}",
+          "-o",
+          "{out}"
+        ]
+      },
+      "frontend_check": {
+        "ichor_cmd": [
+          "{ichor}",
+          "check",
+          "{entry}",
+          "--timings"
+        ],
+        "rustc_cmd": [
+          "{rustc}",
+          "--emit=metadata",
+          "{entry}",
+          "-o",
+          "{meta_out}"
+        ]
+      },
+      "incremental_single_fn": {
+        "ichor_cmd": [
+          "{ichor}",
+          "build",
+          "{entry}",
+          "--dev",
+          "--cache",
+          "-o",
+          "{out}",
+          "--timings"
+        ],
+        "rustc_cmd": [
+          "{rustc}",
+          "-C",
+          "opt-level=0",
+          "-C",
+          "incremental={incremental_dir}",
+          "{entry}",
+          "-o",
+          "{out}"
+        ]
+      },
+      "clean_release": {
+        "ichor_cmd": [
+          "{ichor}",
+          "build",
+          "{entry}",
+          "--release",
+          "-o",
+          "{out}",
+          "--timings"
+        ],
+        "rustc_cmd": [
+          "{rustc}",
+          "-C",
+          "opt-level=3",
+          "{entry}",
+          "-o",
+          "{out}"
+        ]
+      }
+    }
+  },
+  "rustc_reference": {
+    "compiler_version": "rustc 1.100.1",
+    "workload": "synthetic_10m_200f",
+    "median_ms": {
+      "clean_debug": 432.0,
+      "frontend_check": 240.0,
+      "incremental_single_fn": 231.0,
+      "clean_release": 386.0
+    }
+  },
+  "workload": {
+    "name": "synthetic_10m_200f",
+    "num_modules": 10,
+    "num_functions": 200,
+    "ichor_loc": 2605,
+    "rust_loc": 2605
+  },
+  "results": {
+    "clean_debug": {
+      "profile": "clean_debug",
+      "description": "Clean debug compilation from scratch (no incremental cache)",
+      "ichor_cmd": [
+        "/app/Ichor/target/release/ichor",
+        "build",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/ichor/main.ichor",
+        "--dev",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_clean_debug_1798271234329756163/ichor_work/synthetic_10m_200f_clean_debug_ichor",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "/opt/cargo/bin/rustc",
+        "-C",
+        "opt-level=0",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/rust/main.rs",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_clean_debug_1798271234329756163/rustc_work/synthetic_10m_200f_clean_debug_rustc"
+      ],
+      "ichor": {
+        "n": 5,
+        "median_ms": 84.746,
+        "p95_ms": 86.348,
+        "min_ms": 83.368,
+        "max_ms": 86.628,
+        "iqr_ms": 1.703,
+        "samples_ms": [
+          85.224,
+          86.628,
+          83.52,
+          83.368,
+          84.746
+        ]
+      },
+      "rustc": {
+        "n": 5,
+        "median_ms": 243.497,
+        "p95_ms": 244.57,
+        "min_ms": 236.589,
+        "max_ms": 244.662,
+        "iqr_ms": 4.295,
+        "samples_ms": [
+          243.497,
+          239.908,
+          244.662,
+          244.202,
+          236.589
+        ]
+      },
+      "ichor_phases_ms": {
+        "lex_ms": 0.688,
+        "parse_ms": 1.4,
+        "typeck_ms": 2.449,
+        "borrowck_ms": 0.806,
+        "mir_ms": 1.258,
+        "codegen_ms": 72.962,
+        "total_ms": 80.291,
+        "cache_hits": 0
+      },
+      "ichor_to_rustc_ratio": 0.348,
+      "speedup_vs_rustc": 2.873,
+      "rustc_reference_ms": 432.0,
+      "verified_stdout": "34727"
+    },
+    "frontend_check": {
+      "profile": "frontend_check",
+      "description": "Frontend-only lex/parse/type/borrow check without full binary codegen",
+      "ichor_cmd": [
+        "/app/Ichor/target/release/ichor",
+        "check",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/ichor/main.ichor",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "/opt/cargo/bin/rustc",
+        "--emit=metadata",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/rust/main.rs",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_frontend_check_1798271236606451051/rustc_work/synthetic_10m_200f.rmeta"
+      ],
+      "ichor": {
+        "n": 5,
+        "median_ms": 9.556,
+        "p95_ms": 9.79,
+        "min_ms": 9.358,
+        "max_ms": 9.823,
+        "iqr_ms": 0.204,
+        "samples_ms": [
+          9.655,
+          9.823,
+          9.358,
+          9.556,
+          9.451
+        ]
+      },
+      "rustc": {
+        "n": 5,
+        "median_ms": 104.672,
+        "p95_ms": 106.881,
+        "min_ms": 101.163,
+        "max_ms": 107.025,
+        "iqr_ms": 4.375,
+        "samples_ms": [
+          107.025,
+          101.163,
+          101.929,
+          104.672,
+          106.304
+        ]
+      },
+      "ichor_phases_ms": {
+        "lex_ms": 0.68,
+        "parse_ms": 1.362,
+        "typeck_ms": 2.566,
+        "borrowck_ms": 0.647,
+        "mir_ms": 0.0,
+        "codegen_ms": 0.0,
+        "total_ms": 5.926,
+        "cache_hits": 0
+      },
+      "ichor_to_rustc_ratio": 0.0913,
+      "speedup_vs_rustc": 10.954,
+      "rustc_reference_ms": 240.0,
+      "verified_stdout": null
+    },
+    "incremental_single_fn": {
+      "profile": "incremental_single_fn",
+      "description": "Incremental rebuild after modifying a single function body",
+      "ichor_cmd": [
+        "/app/Ichor/target/release/ichor",
+        "build",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/ichor/main.ichor",
+        "--dev",
+        "--cache",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_incremental_single_fn_1798271237411477735/ichor_work/synthetic_10m_200f_incremental_single_fn_ichor",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "/opt/cargo/bin/rustc",
+        "-C",
+        "opt-level=0",
+        "-C",
+        "incremental=/tmp/ichor_compile_speed_mr55lsfq/runs/run_incremental_single_fn_1798271237411477735/rustc_work/rustc_incremental",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/rust/main.rs",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_incremental_single_fn_1798271237411477735/rustc_work/synthetic_10m_200f_incremental_single_fn_rustc"
+      ],
+      "ichor": {
+        "n": 5,
+        "median_ms": 84.806,
+        "p95_ms": 85.105,
+        "min_ms": 82.895,
+        "max_ms": 85.155,
+        "iqr_ms": 1.947,
+        "samples_ms": [
+          82.895,
+          82.957,
+          84.806,
+          85.155,
+          84.904
+        ]
+      },
+      "rustc": {
+        "n": 5,
+        "median_ms": 155.398,
+        "p95_ms": 160.164,
+        "min_ms": 152.711,
+        "max_ms": 160.617,
+        "iqr_ms": 3.882,
+        "samples_ms": [
+          154.468,
+          152.711,
+          155.398,
+          158.35,
+          160.617
+        ]
+      },
+      "ichor_phases_ms": {
+        "lex_ms": 0.69,
+        "parse_ms": 1.38,
+        "typeck_ms": 2.37,
+        "borrowck_ms": 0.811,
+        "mir_ms": 1.275,
+        "codegen_ms": 72.282,
+        "total_ms": 80.405,
+        "cache_hits": 0
+      },
+      "ichor_to_rustc_ratio": 0.5457,
+      "speedup_vs_rustc": 1.832,
+      "rustc_reference_ms": 231.0,
+      "verified_stdout": "34727"
+    },
+    "clean_release": {
+      "profile": "clean_release",
+      "description": "Clean optimized release compilation from scratch",
+      "ichor_cmd": [
+        "/app/Ichor/target/release/ichor",
+        "build",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/ichor/main.ichor",
+        "--release",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_clean_release_1798271239342142131/ichor_work/synthetic_10m_200f_clean_release_ichor",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "/opt/cargo/bin/rustc",
+        "-C",
+        "opt-level=3",
+        "/tmp/ichor_compile_speed_mr55lsfq/workloads/synthetic_10m_200f/rust/main.rs",
+        "-o",
+        "/tmp/ichor_compile_speed_mr55lsfq/runs/run_clean_release_1798271239342142131/rustc_work/synthetic_10m_200f_clean_release_rustc"
+      ],
+      "ichor": {
+        "n": 5,
+        "median_ms": 398.581,
+        "p95_ms": 403.445,
+        "min_ms": 395.848,
+        "max_ms": 404.296,
+        "iqr_ms": 3.009,
+        "samples_ms": [
+          398.581,
+          397.029,
+          400.038,
+          395.848,
+          404.296
+        ]
+      },
+      "rustc": {
+        "n": 5,
+        "median_ms": 209.981,
+        "p95_ms": 216.855,
+        "min_ms": 207.892,
+        "max_ms": 218.335,
+        "iqr_ms": 2.408,
+        "samples_ms": [
+          209.981,
+          208.526,
+          207.892,
+          210.933,
+          218.335
+        ]
+      },
+      "ichor_phases_ms": {
+        "lex_ms": 0.694,
+        "parse_ms": 1.461,
+        "typeck_ms": 2.459,
+        "borrowck_ms": 0.881,
+        "mir_ms": 3.446,
+        "codegen_ms": 384.45,
+        "total_ms": 394.152,
+        "cache_hits": 0
+      },
+      "ichor_to_rustc_ratio": 1.8982,
+      "speedup_vs_rustc": 0.527,
+      "rustc_reference_ms": 386.0,
+      "verified_stdout": "34745"
+    }
+  }
+}

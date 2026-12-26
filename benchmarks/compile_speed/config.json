@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "warmup_runs": 2,
+  "measured_runs": 5,
+  "regression": {
+    "warn_threshold_pct": 10.0,
+    "fail_threshold_pct": 25.0,
+    "confirm_on_regression": true,
+    "compare_metric": "ichor_ms"
+  },
+  "rustc_reference": {
+    "compiler_version": "rustc 1.100.1",
+    "workload": "synthetic_10m_200f",
+    "median_ms": {
+      "clean_debug": 432.0,
+      "frontend_check": 240.0,
+      "incremental_single_fn": 231.0,
+      "clean_release": 386.0
+    }
+  },
+  "profiles": {
+    "clean_debug": {
+      "description": "Clean debug compilation from scratch (no incremental cache)",
+      "ichor_cmd": [
+        "{ichor}",
+        "build",
+        "{entry}",
+        "--dev",
+        "-o",
+        "{out}",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "{rustc}",
+        "-C",
+        "opt-level=0",
+        "{entry}",
+        "-o",
+        "{out}"
+      ],
+      "verify_parity": true,
+      "incremental": false
+    },
+    "frontend_check": {
+      "description": "Frontend-only lex/parse/type/borrow check without full binary codegen",
+      "ichor_cmd": [
+        "{ichor}",
+        "check",
+        "{entry}",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "{rustc}",
+        "--emit=metadata",
+        "{entry}",
+        "-o",
+        "{meta_out}"
+      ],
+      "verify_parity": false,
+      "incremental": false
+    },
+    "incremental_single_fn": {
+      "description": "Incremental rebuild after modifying a single function body",
+      "ichor_cmd": [
+        "{ichor}",
+        "build",
+        "{entry}",
+        "--dev",
+        "--cache",
+        "-o",
+        "{out}",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "{rustc}",
+        "-C",
+        "opt-level=0",
+        "-C",
+        "incremental={incremental_dir}",
+        "{entry}",
+        "-o",
+        "{out}"
+      ],
+      "verify_parity": true,
+      "incremental": true
+    },
+    "clean_release": {
+      "description": "Clean optimized release compilation from scratch",
+      "ichor_cmd": [
+        "{ichor}",
+        "build",
+        "{entry}",
+        "--release",
+        "-o",
+        "{out}",
+        "--timings"
+      ],
+      "rustc_cmd": [
+        "{rustc}",
+        "-C",
+        "opt-level=3",
+        "{entry}",
+        "-o",
+        "{out}"
+      ],
+      "verify_parity": true,
+      "incremental": false
+    }
+  }
+}
