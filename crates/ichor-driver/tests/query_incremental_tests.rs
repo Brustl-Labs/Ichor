@@ -1316,6 +1316,7 @@ fn manifest_and_external_mod_projects_route_through_query_frontend_with_caps_and
     .unwrap();
     std::fs::write(
         dep_src_dir.join("lib.ichor"),
+        // SAFETY-REVIEW: negative Ichor test fixture verifying E0502 rejects ungranted dependency FFI (`extern "C"` + `unsafe` call)
         "extern \"C\" fn labs(x: i64) -> i64;\npub fn get_abs(x: i64) -> i64 { return unsafe { labs(x) }; }\n",
     )
     .unwrap();
