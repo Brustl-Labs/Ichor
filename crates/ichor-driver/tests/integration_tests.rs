@@ -615,12 +615,107 @@ fn test_discover_ichor_source_files() {
     assert_eq!(
         workload_names,
         vec![
+            "alloc_bench.ichor",
+            "branch_heavy.ichor",
             "fib_rec.ichor",
+            "func_calls.ichor",
+            "mem_copy.ichor",
             "sieve.ichor",
+            "string_proc.ichor",
             "sum_loop.ichor",
             "vec_fma.ichor"
         ]
     );
+}
+
+#[test]
+fn test_native_backend_box_alloc_and_drop_loop() {
+    let src = r#"
+        struct Pair {
+            a: i64,
+            b: i64,
+        }
+        fn bump_pair(p: &mut Pair, delta: i64) {
+            p.a = p.a + delta;
+            p.b = p.b ^ delta;
+        }
+        fn main() {
+            let mut sum: i64 = 0;
+            let mut i: i64 = 0;
+            while i < 5000 {
+                let mut bx: Box<Pair> = box_new(Pair { a: i, b: i * 2 });
+                bump_pair(&mut *bx, 7);
+                sum = (sum + bx.a + bx.b) & 2147483647;
+                i += 1;
+            }
+            println_i64(sum);
+        }
+    "#;
+    let (nat_code, nat_out) = compile_and_run(src, Backend::Native, 3);
+    let (c_code, c_out) = compile_and_run(src, Backend::C, 3);
+    assert_eq!(nat_code, 0);
+    assert_eq!(nat_code, c_code);
+    assert_eq!(nat_out, c_out);
+}
+
+#[test]
+fn test_native_backend_high_register_pressure_and_opt3() {
+    let src = r#"
+        fn mix10(
+            a: i64, b: i64, c: i64, d: i64, e: i64,
+            f: i64, g: i64, h: i64, i: i64, j: i64
+        ) -> i64 {
+            let mut s1 = a + b;
+            let mut s2 = c * 3 - d;
+            let mut s3 = (e ^ f) + g;
+            let mut s4 = h + i + j;
+            let mut k = 0;
+            while k < 20 {
+                let sh = k & 3;
+                s1 = (s1 + (s2 >> sh)) & 65535;
+                s2 = (s2 + (s3 << 1)) & 65535;
+                s3 = (s3 ^ (s4 / 3)) & 65535;
+                s4 = (s4 + (s1 % 7) + k) & 65535;
+                k += 1;
+            }
+            return s1 + s2 + s3 + s4;
+        }
+        fn main() {
+            let res = mix10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+            println_i64(res);
+        }
+    "#;
+    for opt in [0, 3] {
+        let (nat_code, nat_out) = compile_and_run(src, Backend::Native, opt);
+        let (c_code, c_out) = compile_and_run(src, Backend::C, 3);
+        assert_eq!(nat_code, 0);
+        assert_eq!(nat_code, c_code);
+        assert_eq!(nat_out, c_out, "mismatch at native --opt={}", opt);
+    }
+}
+
+#[test]
+fn test_native_backend_unsigned_u64_ops() {
+    let src = r#"
+        fn main() {
+            let a: u64 = 1000 as u64;
+            let b: u64 = 16 as u64;
+            let q: i64 = (a / b) as i64;
+            let r: i64 = (a % b) as i64;
+            let s: i64 = (a >> (3 as u64)) as i64;
+            println_i64(q);
+            println_i64(r);
+            println_i64(s);
+            println_bool(a > b);
+            println_bool(b < a);
+        }
+    "#;
+    let (nat_code, nat_out) = compile_and_run(src, Backend::Native, 3);
+    let (c_code, c_out) = compile_and_run(src, Backend::C, 3);
+    assert_eq!(nat_code, 0);
+    assert_eq!(nat_code, c_code);
+    assert_eq!(nat_out, c_out);
+    assert_eq!(nat_out, "62\n8\n125\ntrue\ntrue\n");
 }
 
 #[test]
