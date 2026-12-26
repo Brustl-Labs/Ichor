@@ -251,7 +251,7 @@ pub(crate) fn run_sccp(
                 }
                 LatticeVal::Top | LatticeVal::Const(_) => {}
             },
-            SsaTerminator::Return(_) | SsaTerminator::Unreachable => {}
+            SsaTerminator::Return(_) | SsaTerminator::Unreachable | SsaTerminator::Trap => {}
         }
     };
 

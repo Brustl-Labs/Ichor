@@ -228,6 +228,7 @@ pub(crate) enum SsaTerminator {
     },
     Return(Option<SsaOperand>),
     Unreachable,
+    Trap,
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +279,7 @@ impl SsaFunction {
                         succs[idx].push(else_bb);
                     }
                 }
-                SsaTerminator::Return(_) | SsaTerminator::Unreachable => {}
+                SsaTerminator::Return(_) | SsaTerminator::Unreachable | SsaTerminator::Trap => {}
             }
         }
         DomTree::from_succs(n, succs)
@@ -1396,6 +1397,7 @@ pub(crate) fn construct_ssa(func: &MirFunction, addr_taken: &[bool]) -> (SsaFunc
                     .map(|o| rename_operand(o, promotable, stacks, undef_val, vals, &func.locals)),
             ),
             Terminator::Unreachable => SsaTerminator::Unreachable,
+            Terminator::Trap => SsaTerminator::Trap,
         };
 
         // Populate phi arguments in each unique successor.
@@ -1867,6 +1869,7 @@ pub(crate) fn destroy_ssa(ssa: &SsaFunction, func: &mut MirFunction) {
                 Terminator::Return(opt.as_ref().map(|o| lower_op(o, &val_to_local)))
             }
             SsaTerminator::Unreachable => Terminator::Unreachable,
+            SsaTerminator::Trap => Terminator::Trap,
         };
         func.blocks[b].is_loop_header = ssa_bb.is_loop_header;
         func.blocks[b].loop_latch_target = ssa_bb.loop_latch_target;

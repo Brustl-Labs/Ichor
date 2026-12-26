@@ -867,6 +867,7 @@ fn transform_async_fn(
                 Terminator::Return(Some(Operand::ConstInt(1, Type::I64)))
             }
             Terminator::Unreachable => Terminator::Unreachable,
+            Terminator::Trap => Terminator::Trap,
         };
         poll_blocks[cur_bb_id].stmts.extend(term_stmts);
         poll_blocks[cur_bb_id].terminator = new_term;
