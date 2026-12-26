@@ -129,7 +129,7 @@ impl<'a> Parser<'a> {
             match self.peek().kind {
                 TokenKind::Hash => {
                     if let Ok(attrs) = self.parse_attributes() {
-                        if self.check(&TokenKind::Fn) {
+                        if self.check(&TokenKind::Fn) || self.check(&TokenKind::Async) {
                             if let Ok(mut f) = self.parse_fn() {
                                 f.attrs = attrs;
                                 items.push(Item::Function(f));
@@ -149,7 +149,7 @@ impl<'a> Parser<'a> {
                         self.sync_item();
                     }
                 }
-                TokenKind::Fn => {
+                TokenKind::Fn | TokenKind::Async => {
                     if let Ok(f) = self.parse_fn() {
                         items.push(Item::Function(f));
                     } else {
@@ -187,7 +187,7 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Hash | TokenKind::At | TokenKind::Fn | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
+            TokenKind::Hash | TokenKind::At | TokenKind::Fn | TokenKind::Async | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
         ) {
             self.bump();
         }
@@ -377,7 +377,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self) -> Result<FnDef, ()> {
-        let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let async_start = if self.check(&TokenKind::Async) {
+            Some(self.bump().span)
+        } else {
+            None
+        };
+        let is_async = async_start.is_some();
+        let fn_start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let start = async_start.unwrap_or(fn_start);
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
@@ -408,6 +415,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         Ok(FnDef {
             attrs: Vec::new(),
+            is_async,
             name,
             params,
             return_type,
@@ -722,6 +730,7 @@ impl<'a> Parser<'a> {
                 expr: Box::new(self.clone_expr_fresh_ids(expr)),
                 ty: ty.clone(),
             },
+            ExprKind::Await(inner) => ExprKind::Await(Box::new(self.clone_expr_fresh_ids(inner))),
         };
         Expr {
             id,
@@ -918,6 +927,17 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::Await => {
+                self.bump();
+                let inner = self.parse_prefix(allow_struct_lit)?;
+                let span = tok.span.merge(inner.span);
+                let id = self.alloc_id();
+                Ok(Expr {
+                    id,
+                    kind: ExprKind::Await(Box::new(inner)),
+                    span,
+                })
+            }
             _ => self.parse_postfix(allow_struct_lit),
         }
     }
@@ -928,17 +948,28 @@ impl<'a> Parser<'a> {
             match self.peek().kind {
                 TokenKind::Dot => {
                     self.bump();
-                    let (field, fspan) = self.expect_ident()?;
-                    let span = expr.span.merge(fspan);
-                    let id = self.alloc_id();
-                    expr = Expr {
-                        id,
-                        kind: ExprKind::FieldAccess {
-                            base: Box::new(expr),
-                            field,
-                        },
-                        span,
-                    };
+                    if self.check(&TokenKind::Await) {
+                        let aspan = self.bump().span;
+                        let span = expr.span.merge(aspan);
+                        let id = self.alloc_id();
+                        expr = Expr {
+                            id,
+                            kind: ExprKind::Await(Box::new(expr)),
+                            span,
+                        };
+                    } else {
+                        let (field, fspan) = self.expect_ident()?;
+                        let span = expr.span.merge(fspan);
+                        let id = self.alloc_id();
+                        expr = Expr {
+                            id,
+                            kind: ExprKind::FieldAccess {
+                                base: Box::new(expr),
+                                field,
+                            },
+                            span,
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.bump();

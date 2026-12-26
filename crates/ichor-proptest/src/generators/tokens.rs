@@ -11,6 +11,8 @@ use crate::strategy::{CandidateTree, Strategy, VecStrategy};
 pub fn format_token_kind(kind: &TokenKind) -> String {
     match kind {
         TokenKind::Fn => "fn".into(),
+        TokenKind::Async => "async".into(),
+        TokenKind::Await => "await".into(),
         TokenKind::Struct => "struct".into(),
         TokenKind::Import => "import".into(),
         TokenKind::Let => "let".into(),

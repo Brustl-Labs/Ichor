@@ -1,0 +1,87 @@
+// std/sync/channel.ichor
+// Bounded and unbounded multi-producer multi-consumer (MPMC / MPSC) channels.
+
+struct Channel {
+    handle: u64,
+    bounded: bool,
+    capacity: i64,
+}
+
+struct RecvResult {
+    ok: bool,
+    closed: bool,
+    value: i64,
+}
+
+fn channel_bounded(cap: i64) -> Channel {
+    return Channel {
+        handle: sync_chan_bounded_create(cap),
+        bounded: true,
+        capacity: cap,
+    };
+}
+
+fn channel_unbounded() -> Channel {
+    return Channel {
+        handle: sync_chan_unbounded_create(),
+        bounded: false,
+        capacity: 0,
+    };
+}
+
+fn channel_raw(ch: &Channel) -> u64 {
+    return ch.handle;
+}
+
+// Returns 0 on success, -1 if closed.
+fn channel_send(ch: &Channel, value: i64) -> i64 {
+    return sync_chan_send(ch.handle, value);
+}
+
+// Returns 0 on success, 1 if full, -1 if closed.
+fn channel_try_send(ch: &Channel, value: i64) -> i64 {
+    return sync_chan_try_send(ch.handle, value);
+}
+
+fn channel_recv(ch: &Channel) -> RecvResult {
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, 0);
+    let rc = sync_chan_recv(ch.handle, slot);
+    let val = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    if rc == 0 {
+        return RecvResult { ok: true, closed: false, value: val };
+    }
+    return RecvResult { ok: false, closed: true, value: 0 };
+}
+
+fn channel_try_recv(ch: &Channel) -> RecvResult {
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, 0);
+    let rc = sync_chan_try_recv(ch.handle, slot);
+    let val = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    if rc == 0 {
+        return RecvResult { ok: true, closed: false, value: val };
+    }
+    if rc < 0 {
+        return RecvResult { ok: false, closed: true, value: 0 };
+    }
+    return RecvResult { ok: false, closed: false, value: 0 };
+}
+
+fn channel_close(ch: &Channel) {
+    sync_chan_close(ch.handle);
+}
+
+fn channel_is_closed(ch: &Channel) -> bool {
+    return sync_chan_is_closed(ch.handle);
+}
+
+fn channel_len(ch: &Channel) -> i64 {
+    return sync_chan_len(ch.handle);
+}
+
+fn channel_free(ch: Channel) {
+    sync_chan_destroy(ch.handle);
+}

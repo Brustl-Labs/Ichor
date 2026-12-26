@@ -148,6 +148,7 @@ fn gen_fn(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> FnDef {
     let body = gen_block(rng, cfg, cfg.max_block_depth);
     FnDef {
         attrs: Vec::new(),
+        is_async: false,
         name,
         params,
         return_type,

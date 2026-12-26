@@ -1,0 +1,63 @@
+// std/tasks/future.ichor
+// Stackless Future / Poll interfaces and cooperative yield budget helpers.
+//
+// Compiler-lowered `async fn` state machines compile directly to stackless
+// `__AsyncFrame_<name>` structs with compile-time-known size (`async_frame_size(fn)`),
+// zero per-task OS stack allocation, and poll functions returning `0` (Pending) or `1` (Ready).
+
+struct Poll {
+    ready: bool,
+    value: i64,
+    err: i64,
+}
+
+struct Future {
+    poll_fn: u64,
+    state_ptr: u64,
+    state_size: i64,
+}
+
+fn poll_pending() -> Poll {
+    return Poll { ready: false, value: 0, err: 0 };
+}
+
+fn poll_ready(val: i64) -> Poll {
+    return Poll { ready: true, value: val, err: 0 };
+}
+
+fn poll_err(code: i64) -> Poll {
+    return Poll { ready: true, value: 0, err: code };
+}
+
+fn poll_is_ready(p: &Poll) -> bool {
+    return p.ready;
+}
+
+fn poll_is_pending(p: &Poll) -> bool {
+    return !p.ready;
+}
+
+fn future_from_raw(poll_fn: u64, state_ptr: u64, state_size: i64) -> Future {
+    return Future {
+        poll_fn: poll_fn,
+        state_ptr: state_ptr,
+        state_size: state_size,
+    };
+}
+
+// Cooperative yield budget check: decrements the worker-local tick budget and
+// returns `true` when the task should cooperatively yield (`Pending` / reschedule).
+fn coop_should_yield() -> bool {
+    return task_rt_coop_tick();
+}
+
+// Cooperatively yields the current worker execution slice.
+fn task_yield_now() {
+    task_rt_yield_now();
+}
+
+// Returns `true` if the currently executing task (or its enclosing Scope/Race)
+// has been cancelled.
+fn task_is_current_cancelled() -> bool {
+    return task_rt_current_cancelled();
+}

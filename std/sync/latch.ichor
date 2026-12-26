@@ -1,0 +1,34 @@
+// std/sync/latch.ichor
+// Single-use countdown latch for coordinating completion of N parallel tasks.
+
+struct Latch {
+    handle: u64,
+}
+
+fn latch_new(count: i64) -> Latch {
+    return Latch { handle: sync_latch_create(count) };
+}
+
+fn latch_raw(l: &Latch) -> u64 {
+    return l.handle;
+}
+
+fn latch_count_down(l: &Latch) {
+    sync_latch_count_down(l.handle);
+}
+
+fn latch_wait(l: &Latch) {
+    sync_latch_wait(l.handle);
+}
+
+fn latch_try_wait(l: &Latch) -> bool {
+    return sync_latch_try_wait(l.handle);
+}
+
+fn latch_count(l: &Latch) -> i64 {
+    return sync_latch_count(l.handle);
+}
+
+fn latch_free(l: Latch) {
+    sync_latch_destroy(l.handle);
+}

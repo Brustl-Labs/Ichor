@@ -1,0 +1,38 @@
+// std/sync/mutex.ichor
+// Cache-line-aligned mutual exclusion lock protecting a shared i64 state cell.
+
+struct Mutex {
+    handle: u64,
+}
+
+fn mutex_new(init: i64) -> Mutex {
+    return Mutex { handle: sync_mutex_create(init) };
+}
+
+fn mutex_raw(m: &Mutex) -> u64 {
+    return m.handle;
+}
+
+fn mutex_lock(m: &Mutex) {
+    sync_mutex_lock(m.handle);
+}
+
+fn mutex_try_lock(m: &Mutex) -> bool {
+    return sync_mutex_try_lock(m.handle);
+}
+
+fn mutex_unlock(m: &Mutex) {
+    sync_mutex_unlock(m.handle);
+}
+
+fn mutex_get_locked(m: &Mutex) -> i64 {
+    return sync_mutex_get(m.handle);
+}
+
+fn mutex_set_locked(m: &Mutex, val: i64) {
+    sync_mutex_set(m.handle, val);
+}
+
+fn mutex_free(m: Mutex) {
+    sync_mutex_destroy(m.handle);
+}

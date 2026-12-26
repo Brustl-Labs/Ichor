@@ -1,0 +1,13 @@
+// std/tasks/mod.ichor
+// Ichor standard library stackless async/await task model, M:N work-stealing executor,
+// and structured concurrency primitives (`Scope`, `Race`, `Timeout`, `CancelToken`).
+
+import std::tasks::future;
+import std::tasks::cancel;
+import std::tasks::executor;
+import std::tasks::scope;
+import std::tasks::race;
+
+fn monotonic_ns() -> i64 {
+    return task_rt_monotonic_ns();
+}

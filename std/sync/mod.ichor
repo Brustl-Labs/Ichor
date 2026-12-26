@@ -1,0 +1,29 @@
+// std/sync/mod.ichor
+// Ichor standard library synchronization primitives:
+//   - AtomicI64 with explicit memory orderings
+//   - CachePadded (@align(64)) wrappers eliminating false sharing
+//   - Mutex, Channel (bounded & unbounded MPMC/MPSC), Barrier, Semaphore, Latch
+
+import std::sync::atomic;
+import std::sync::cache_padded;
+import std::sync::mutex;
+import std::sync::channel;
+import std::sync::barrier;
+import std::sync::semaphore;
+import std::sync::latch;
+
+fn hw_concurrency() -> i64 {
+    return sync_hw_concurrency();
+}
+
+fn cpu_relax() {
+    sync_cpu_relax();
+}
+
+fn thread_yield() {
+    sync_thread_yield();
+}
+
+fn sleep_ns(ns: i64) {
+    sync_sleep_ns(ns);
+}

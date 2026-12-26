@@ -72,6 +72,9 @@ fn write_fn(f: &FnDef, out: &mut String) {
         }
         out.push_str("]\n");
     }
+    if f.is_async {
+        out.push_str("async ");
+    }
     out.push_str("fn ");
     out.push_str(&f.name);
     out.push('(');
@@ -357,6 +360,11 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             write_expr(expr, out);
             out.push_str(" as ");
             write_type(ty, out);
+            out.push(')');
+        }
+        ExprKind::Await(inner) => {
+            out.push_str("(await ");
+            write_expr(inner, out);
             out.push(')');
         }
     }

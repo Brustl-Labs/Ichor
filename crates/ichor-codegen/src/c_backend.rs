@@ -25,12 +25,30 @@ fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
+fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("sync_") || callee.starts_with("task_rt_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys { 24576 } else { 8192 });
+    let needs_sync = program_uses_sync_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys || needs_sync { 32768 } else { 8192 });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
+    } else if needs_sync {
+        out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
@@ -176,6 +194,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("}\n\n");
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+        out.push('\n');
+    }
+    if needs_sync {
+        out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
         out.push('\n');
     }
 
@@ -448,6 +470,16 @@ fn emit_stmt(
             emit_drop_code(out, &format!("_l{}", lid), ty, structs);
         }
         MirStmt::Call { dest, callee, args } => {
+            if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
+                if let Some(d) = dest {
+                    let _ = writeln!(
+                        out,
+                        "    _l{} = (uint64_t)(uintptr_t)&ichor_fn_{};",
+                        d, target_fn
+                    );
+                }
+                return;
+            }
             let cname = match callee.as_str() {
                 "print_i64" => "ichor_print_i64".to_string(),
                 "println_i64" => "ichor_println_i64".to_string(),
@@ -468,7 +500,13 @@ fn emit_stmt(
                 "mem_write_u8" => "ichor_mem_write_u8".to_string(),
                 "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
                 "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
-                other if other.starts_with("sys_") => format!("ichor_{}", other),
+                other
+                    if other.starts_with("sys_")
+                        || other.starts_with("sync_")
+                        || other.starts_with("task_rt_") =>
+                {
+                    format!("ichor_{}", other)
+                }
                 other => format!("ichor_fn_{}", other),
             };
             let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
@@ -675,6 +713,9 @@ pub fn compile_via_c(
         cmd.arg("-ffast-math");
     } else {
         cmd.arg("-ffp-contract=off");
+    }
+    if program_uses_sync_intrinsics(mir) {
+        cmd.arg("-pthread");
     }
     let status = cmd.arg("-o").arg(output_path).arg(&tmp_c).output();
 

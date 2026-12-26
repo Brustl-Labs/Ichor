@@ -676,7 +676,9 @@ impl<'a> BorrowChecker<'a> {
                     self.errors.push(e);
                 }
             }
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Await(inner) => {
                 self.check_expr(inner, false);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -702,7 +704,10 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(inner, true);
             }
             ExprKind::Call { callee, args } => {
-                if matches!(callee.as_str(), "size_of" | "align_of" | "offset_of") {
+                if matches!(
+                    callee.as_str(),
+                    "size_of" | "align_of" | "offset_of" | "fn_addr" | "async_frame_size"
+                ) {
                     return;
                 }
                 let reborrow_first =
