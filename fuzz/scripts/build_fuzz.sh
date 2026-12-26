@@ -42,6 +42,7 @@ ALL_TARGETS=(
     fuzz_std_numeric
     fuzz_std_format
     fuzz_std_collections
+    fuzz_std_ichor
     fuzz_typeck_grammar
     fuzz_borrowck_grammar
     fuzz_codegen_grammar
@@ -75,20 +76,66 @@ fi
 
 echo "==> Building libichor_fuzz.a (backend=$BACKEND, sanitizer=$SANITIZER, target=$HOST_TRIPLE)"
 if [[ -n "$RUST_FLAGS" ]]; then
-    RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUST_FLAGS" cargo build \
+    ICHOR_FUZZ_EXTERNAL_C_OBJ=1 RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUST_FLAGS" cargo build \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
         --release \
         --lib \
         --target "$HOST_TRIPLE"
     STATICLIB="$FUZZ_DIR/target/$HOST_TRIPLE/release/libichor_fuzz.a"
 else
-    cargo build \
+    ICHOR_FUZZ_EXTERNAL_C_OBJ=1 cargo build \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
         --release \
         --lib \
         --target "$HOST_TRIPLE"
     STATICLIB="$FUZZ_DIR/target/$HOST_TRIPLE/release/libichor_fuzz.a"
 fi
+
+# Emit and compile the `.ichor` standard library bytecode dispatcher with backend
+# sanitizer + coverage instrumentation so libichor_fuzz.a links cleanly against it.
+GEN_C="$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.c"
+ICHOR_STD_OBJ="$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.o"
+echo "==> Emitting C source for compiled .ichor stdlib fuzz dispatcher -> $GEN_C"
+cargo run \
+    --manifest-path "$FUZZ_DIR/Cargo.toml" \
+    --bin emit-std-ichor-c \
+    -- --output="$GEN_C"
+
+case "$BACKEND" in
+    libfuzzer)
+        CC_BIN="${CC:-clang}"
+        if [[ "$SANITIZER" == "none" ]]; then
+            SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link"
+        elif [[ "$SANITIZER" == "asan" ]]; then
+            SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link,address -fno-omit-frame-pointer"
+        elif [[ "$SANITIZER" == "ubsan" ]]; then
+            SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+        elif [[ "$SANITIZER" == "asan+ubsan" ]]; then
+            SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+        elif [[ "$SANITIZER" == "msan" ]]; then
+            SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link,memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer"
+        fi
+        echo "==> Compiling .ichor stdlib fuzz dispatcher (libFuzzer coverage + $SANITIZER)"
+        # shellcheck disable=SC2086
+        "$CC_BIN" -std=c11 -O1 -g $SAN_NO_LINK_FLAG -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        ;;
+    afl)
+        AFL_CC="${AFL_CC:-afl-clang-fast}"
+        if ! command -v "$AFL_CC" >/dev/null 2>&1; then
+            echo "error: '$AFL_CC' not found in PATH; install AFL++ to build AFL++ binaries" >&2
+            exit 1
+        fi
+        echo "==> Compiling .ichor stdlib fuzz dispatcher (AFL++ coverage + $SANITIZER)"
+        # shellcheck disable=SC2086
+        env $ICHOR_AFL_ENV "$AFL_CC" -std=c11 -O1 -g $ICHOR_C_SAN_FLAGS -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        ;;
+    replay)
+        CC_BIN="${CC:-cc}"
+        echo "==> Compiling .ichor stdlib fuzz dispatcher (replay + $SANITIZER)"
+        # shellcheck disable=SC2086
+        "$CC_BIN" -std=c11 -O1 -g $ICHOR_C_SAN_FLAGS -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        ;;
+esac
 
 for t in "${TARGETS[@]}"; do
     ENTRY="ichor_fuzz_target_${t}"
@@ -116,6 +163,7 @@ for t in "${TARGETS[@]}"; do
             # shellcheck disable=SC2086
             "$CC_BIN" -O1 -g $SAN_FLAG "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/libfuzzer_driver.c" \
+                "$ICHOR_STD_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"
@@ -130,6 +178,7 @@ for t in "${TARGETS[@]}"; do
             # shellcheck disable=SC2086
             env $ICHOR_AFL_ENV "$AFL_CC" -O1 -g $ICHOR_C_SAN_FLAGS "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/afl_driver.c" \
+                "$ICHOR_STD_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"
@@ -140,6 +189,7 @@ for t in "${TARGETS[@]}"; do
             # shellcheck disable=SC2086
             "$CC_BIN" -O1 -g $ICHOR_C_SAN_FLAGS "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/replay_driver.c" \
+                "$ICHOR_STD_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"

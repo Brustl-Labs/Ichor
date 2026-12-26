@@ -8,7 +8,7 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
-use crate::{parse_target_feature, TargetConfig};
+use crate::{parse_target_feature, SanitizerMode, TargetConfig};
 
 fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
@@ -831,12 +831,84 @@ fn emit_operand(op: &Operand) -> String {
     }
 }
 
+fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
+    if crate::linker::find_in_path(driver).is_none() {
+        return false;
+    }
+    let tmp_bin = std::env::temp_dir().join(format!(
+        "ichor_san_probe_{}_{}_{}",
+        std::process::id(),
+        driver,
+        sanitizer.as_str()
+    ));
+    let mut cmd = Command::new(driver);
+    cmd.arg("-std=c11");
+    for flag in sanitizer.compiler_flags() {
+        cmd.arg(flag);
+    }
+    for flag in sanitizer.link_flags() {
+        cmd.arg(flag);
+    }
+    if sanitizer == SanitizerMode::Thread {
+        cmd.arg("-pthread");
+    }
+    cmd.args(["-x", "c", "-", "-o"]).arg(&tmp_bin);
+    let ok = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"int main(void) { return 0; }\n");
+            }
+            child.wait()
+        })
+        .map(|st| st.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp_bin);
+    ok
+}
+
+fn find_sanitizer_c_driver(sanitizer: SanitizerMode) -> &'static str {
+    use std::sync::OnceLock;
+    fn detect(sanitizer: SanitizerMode) -> &'static str {
+        for candidate in ["clang", "gcc", "cc"] {
+            if probe_sanitizer_driver(candidate, sanitizer) {
+                return candidate;
+            }
+        }
+        crate::linker::find_c_driver()
+    }
+    match sanitizer {
+        SanitizerMode::None => crate::linker::find_c_driver(),
+        SanitizerMode::Address => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Address))
+        }
+        SanitizerMode::Undefined => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Undefined))
+        }
+        SanitizerMode::AddressAndUndefined => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::AddressAndUndefined))
+        }
+        SanitizerMode::Thread => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Thread))
+        }
+    }
+}
+
 pub fn compile_via_c(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
+    sanitizer: SanitizerMode,
 ) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
@@ -870,7 +942,11 @@ pub fn compile_via_c(
     };
 
     let uses_sync = program_uses_sync_intrinsics(mir);
-    let compiler = crate::linker::find_c_driver();
+    let compiler = if sanitizer.is_enabled() {
+        find_sanitizer_c_driver(sanitizer)
+    } else {
+        crate::linker::find_c_driver()
+    };
     let mut compile_cmd = Command::new(compiler);
     compile_cmd.arg("-std=c11").arg(opt_flag);
     if let Some(cpu) = &target.target_cpu {
@@ -890,8 +966,11 @@ pub fn compile_via_c(
     } else {
         compile_cmd.arg("-ffp-contract=off");
     }
-    if uses_sync {
+    if uses_sync || sanitizer == SanitizerMode::Thread {
         compile_cmd.arg("-pthread");
+    }
+    for flag in sanitizer.compiler_flags() {
+        compile_cmd.arg(flag);
     }
     let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
     let _ = std::fs::remove_file(&tmp_c);
@@ -922,16 +1001,28 @@ pub fn compile_via_c(
     }
 
     let link_start = std::time::Instant::now();
-    let link_driver = crate::linker::find_link_driver(resolved_linker);
+    // When a sanitizer is enabled, use the same C compiler driver for both
+    // compilation and linking so the sanitizer runtime libraries match.
+    let link_driver = if sanitizer.is_enabled() {
+        compiler
+    } else {
+        crate::linker::find_link_driver(resolved_linker)
+    };
     let link_args =
         resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
     let mut link_cmd = Command::new(link_driver);
     for arg in &link_args {
         link_cmd.arg(arg);
     }
+    for flag in sanitizer.link_flags() {
+        link_cmd.arg(flag);
+    }
     link_cmd.arg(&tmp_o);
-    if uses_sync {
+    if uses_sync || sanitizer == SanitizerMode::Thread {
         link_cmd.arg("-pthread");
+    }
+    if sanitizer.is_enabled() {
+        link_cmd.arg("-lm");
     }
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();

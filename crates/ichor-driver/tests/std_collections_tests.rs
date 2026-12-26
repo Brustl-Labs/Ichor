@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
+    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, SanitizerMode,
 };
 
 static STD_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -29,29 +29,48 @@ fn run_ichor_test_file(rel_path: &str) -> (i32, String) {
 
     let opts = CompileOptions {
         backend: Backend::Auto,
-        opt_level: 2,
+        opt_level: 1,
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: None,
+        sanitizer: SanitizerMode::AddressAndUndefined,
         ..CompileOptions::default()
     };
 
-    if let Err(diags) = compile_file(&path, &opts) {
-        let src = std::fs::read_to_string(&path).unwrap_or_default();
-        panic!(
-            "failed to compile `{}`:\n{}",
-            rel_path,
-            render_diagnostics(rel_path, &src, &diags)
-        );
-    }
+    let compiled = match compile_file(&path, &opts) {
+        Ok(res) => res,
+        Err(diags) => {
+            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            panic!(
+                "failed to compile `{}` under ASan+UBSan:\n{}",
+                rel_path,
+                render_diagnostics(rel_path, &src, &diags)
+            );
+        }
+    };
+    assert_eq!(
+        compiled.backend_used,
+        Some(Backend::C),
+        "sanitizer builds must route `{}` through Backend::C",
+        rel_path
+    );
 
     let output = Command::new(&bin)
+        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         .output()
         .expect("failed to run compiled std test binary");
     let _ = std::fs::remove_file(&bin);
 
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        !stderr.contains("AddressSanitizer") && !stderr.contains("runtime error:"),
+        "sanitizer error in `{}`:\n{}",
+        rel_path,
+        stderr
+    );
     (code, stdout)
 }
 

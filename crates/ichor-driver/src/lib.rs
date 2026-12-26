@@ -25,7 +25,7 @@ use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once,
     parse_target_feature, resolve_linker, Backend, CodegenOptions, CodegenResult, LinkerKind,
-    LtoMode, PgoMode, ResolvedLinker, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
+    LtoMode, PgoMode, ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
@@ -141,6 +141,8 @@ pub struct CompileOptions {
     /// Optional explicit linker override (`--linker=<name|path>`).
     /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
     pub linker: Option<String>,
+    /// Optional C-backend sanitizer instrumentation profile (ASan, UBSan, ASan+UBSan, TSan).
+    pub sanitizer: SanitizerMode,
 }
 
 impl Default for CompileOptions {
@@ -155,6 +157,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            sanitizer: SanitizerMode::None,
         }
     }
 }
@@ -1198,6 +1201,7 @@ fn compile_file_with_graph(
                 options.opt_level,
                 &options.target,
                 effective_linker.as_deref(),
+                options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
@@ -1312,6 +1316,7 @@ fn compile_file_with_graph(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            sanitizer: options.sanitizer,
         },
     )
     .map_err(|d| vec![d])?;
@@ -1327,6 +1332,7 @@ fn compile_file_with_graph(
                 options.opt_level,
                 &options.target,
                 effective_linker.as_deref(),
+                options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
@@ -1430,6 +1436,7 @@ pub fn compile_source(
                 options.opt_level,
                 &options.target,
                 effective_linker.as_deref(),
+                options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
@@ -1560,6 +1567,7 @@ pub fn compile_source(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            sanitizer: options.sanitizer,
         },
     )
     .map_err(|d| vec![d])?;
@@ -1576,6 +1584,7 @@ pub fn compile_source(
                 options.opt_level,
                 &options.target,
                 effective_linker.as_deref(),
+                options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
@@ -1662,6 +1671,7 @@ fn content_hash(
     opt_level: u8,
     target: &TargetConfig,
     linker: Option<&str>,
+    sanitizer: SanitizerMode,
 ) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in source.as_bytes() {
@@ -1699,5 +1709,14 @@ fn content_hash(
             h = h.wrapping_mul(0x100000001b3);
         }
     }
+    let s_tag = match sanitizer {
+        SanitizerMode::None => 0u64,
+        SanitizerMode::Address => 1u64,
+        SanitizerMode::Undefined => 2u64,
+        SanitizerMode::AddressAndUndefined => 3u64,
+        SanitizerMode::Thread => 4u64,
+    };
+    h ^= s_tag;
+    h = h.wrapping_mul(0x100000001b3);
     h
 }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     check_file, check_source, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
+    SanitizerMode,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -60,60 +61,32 @@ fn compile_and_run_under_tsan(rel_path: &str) -> (i32, String, String) {
     let path = workspace_root().join(rel_path);
     assert!(path.is_file(), "missing test file: {}", path.display());
 
-    let opts = CompileOptions {
-        backend: Backend::C,
-        opt_level: 1,
-        emit: EmitKind::C,
-        output_path: None,
-        cache_dir: None,
-        ..CompileOptions::default()
-    };
-
-    let res = compile_file(&path, &opts).unwrap_or_else(|diags| {
-        let src = std::fs::read_to_string(&path).unwrap_or_default();
-        panic!(
-            "failed to emit C for `{}`:\n{}",
-            rel_path,
-            render_diagnostics(rel_path, &src, &diags)
-        );
-    });
-    let c_code = res.emitted_text.expect("expected emitted C code");
-
     let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let c_file = std::env::temp_dir().join(format!(
-        "ichor_tsan_{}_{}.c",
-        std::process::id(),
-        id
-    ));
     let bin = std::env::temp_dir().join(format!(
         "ichor_tsan_{}_{}",
         std::process::id(),
         id
     ));
-    std::fs::write(&c_file, &c_code).expect("write emitted C file");
 
-    let cc_out = Command::new("gcc")
-        .args([
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-fsanitize=thread",
-            "-pthread",
-            "-lm",
-        ])
-        .arg(&c_file)
-        .arg("-o")
-        .arg(&bin)
-        .output()
-        .expect("failed to invoke gcc with -fsanitize=thread");
-    let _ = std::fs::remove_file(&c_file);
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 1,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        sanitizer: SanitizerMode::Thread,
+        ..CompileOptions::default()
+    };
 
-    assert!(
-        cc_out.status.success(),
-        "gcc -fsanitize=thread failed for `{}`:\n{}",
-        rel_path,
-        String::from_utf8_lossy(&cc_out.stderr)
-    );
+    let compiled = compile_file(&path, &opts).unwrap_or_else(|diags| {
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        panic!(
+            "failed to compile `{}` under TSan:\n{}",
+            rel_path,
+            render_diagnostics(rel_path, &src, &diags)
+        );
+    });
+    assert_eq!(compiled.backend_used, Some(Backend::C));
 
     let run_out = Command::new(&bin)
         .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
@@ -272,6 +245,7 @@ fn main() {
 fn test_runtime_stress_under_thread_sanitizer() {
     let tsan_cases = [
         ("std/sync/sync_test.ichor", "0"),
+        ("std/tasks/tasks_test.ichor", "0"),
         ("tests/conformance/concurrency/pass/conc01_scope_shared_readonly.ichor", "400"),
         ("tests/conformance/concurrency/pass/conc02_mutex_rwlock_atomic_scope.ichor", "12000"),
         ("tests/conformance/concurrency/pass/conc04_scope_early_return_joins.ichor", "129"),

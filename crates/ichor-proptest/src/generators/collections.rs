@@ -1,215 +1,21 @@
-//! Composable generators for standard library collection operations and
-//! bounded reference container models (`IchorVec`, `IchorMap`, `IchorSet`).
-
-use std::collections::{BTreeMap, BTreeSet};
+//! Composable operation generators and shrinking strategies for Ichor standard
+//! library containers (`ichor-std` and compiled `std/collections/*.ichor`).
+//!
+//! All tests execute against real `ichor-std` types or compiled `.ichor`
+//! standard library modules — no local wrapper containers are defined here.
 
 use crate::prng::TestRng;
 use crate::strategy::{CandidateTree, Strategy, VecStrategy};
 
-/// Bounded reference `Vec<T>` model representing core Ichor standard-library vector semantics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IchorVec<T> {
-    data: Vec<T>,
-}
-
-impl<T> IchorVec<T> {
-    pub fn new() -> Self {
-        Self { data: Vec::new() }
-    }
-
-    pub fn from_vec(data: Vec<T>) -> Self {
-        Self { data }
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    pub fn push(&mut self, value: T) {
-        self.data.push(value);
-    }
-
-    pub fn pop(&mut self) -> Option<T> {
-        self.data.pop()
-    }
-
-    pub fn get(&self, index: usize) -> Option<&T> {
-        self.data.get(index)
-    }
-
-    pub fn set(&mut self, index: usize, value: T) -> bool {
-        if let Some(slot) = self.data.get_mut(index) {
-            *slot = value;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn reverse(&mut self) {
-        self.data.reverse();
-    }
-
-    pub fn clear(&mut self) {
-        self.data.clear();
-    }
-
-    pub fn append_clone(&self, other: &Self) -> Self
-    where
-        T: Clone,
-    {
-        let mut out = self.data.clone();
-        out.extend_from_slice(&other.data);
-        Self { data: out }
-    }
-
-    pub fn as_slice(&self) -> &[T] {
-        &self.data
-    }
-}
-
-impl<T> Default for IchorVec<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Bounded reference ordered map model (`IchorMap<K, V>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IchorMap<K: Ord, V> {
-    inner: BTreeMap<K, V>,
-}
-
-impl<K: Ord, V> IchorMap<K, V> {
-    pub fn new() -> Self {
-        Self {
-            inner: BTreeMap::new(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
-        self.inner.insert(k, v)
-    }
-
-    pub fn get(&self, k: &K) -> Option<&V> {
-        self.inner.get(k)
-    }
-
-    pub fn remove(&mut self, k: &K) -> Option<V> {
-        self.inner.remove(k)
-    }
-
-    pub fn contains_key(&self, k: &K) -> bool {
-        self.inner.contains_key(k)
-    }
-
-    pub fn clear(&mut self) {
-        self.inner.clear();
-    }
-}
-
-impl<K: Ord, V> Default for IchorMap<K, V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Bounded reference ordered set model (`IchorSet<T>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IchorSet<T: Ord> {
-    inner: BTreeSet<T>,
-}
-
-impl<T: Ord> IchorSet<T> {
-    pub fn new() -> Self {
-        Self {
-            inner: BTreeSet::new(),
-        }
-    }
-
-    pub fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        Self {
-            inner: iter.into_iter().collect(),
-        }
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn insert(&mut self, v: T) -> bool {
-        self.inner.insert(v)
-    }
-
-    pub fn remove(&mut self, v: &T) -> bool {
-        self.inner.remove(v)
-    }
-
-    pub fn contains(&self, v: &T) -> bool {
-        self.inner.contains(v)
-    }
-
-    pub fn union(&self, other: &Self) -> Self
-    where
-        T: Clone,
-    {
-        Self {
-            inner: self.inner.union(&other.inner).cloned().collect(),
-        }
-    }
-
-    pub fn intersection(&self, other: &Self) -> Self
-    where
-        T: Clone,
-    {
-        Self {
-            inner: self.inner.intersection(&other.inner).cloned().collect(),
-        }
-    }
-
-    pub fn difference(&self, other: &Self) -> Self
-    where
-        T: Clone,
-    {
-        Self {
-            inner: self.inner.difference(&other.inner).cloned().collect(),
-        }
-    }
-
-    pub fn is_subset(&self, other: &Self) -> bool {
-        self.inner.is_subset(&other.inner)
-    }
-}
-
-impl<T: Ord> Default for IchorSet<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Operation on an `IchorVec<i64>`.
+/// Operation on a dynamic vector (`ichor_std::collections::IchorVec` or `std/collections/vec.ichor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VecOp {
     Push(i64),
     Pop,
+    Get { index: usize },
     Set { index: usize, value: i64 },
-    Reverse,
+    SwapRemove { index: usize },
+    Truncate { new_len: usize },
     Clear,
 }
 
@@ -217,12 +23,20 @@ fn shrink_vec_op(op: &VecOp) -> Vec<VecOp> {
     match op {
         VecOp::Push(0) => Vec::new(),
         VecOp::Push(v) => vec![VecOp::Push(0), VecOp::Push(*v / 2)],
+        VecOp::Get { index: 0 } => Vec::new(),
+        VecOp::Get { index } => vec![VecOp::Get { index: *index / 2 }],
         VecOp::Set { index: 0, value: 0 } => Vec::new(),
         VecOp::Set { index, value } => vec![VecOp::Set {
             index: *index / 2,
             value: *value / 2,
         }],
-        _ => Vec::new(),
+        VecOp::SwapRemove { index: 0 } => Vec::new(),
+        VecOp::SwapRemove { index } => vec![VecOp::SwapRemove { index: *index / 2 }],
+        VecOp::Truncate { new_len: 0 } => Vec::new(),
+        VecOp::Truncate { new_len } => vec![VecOp::Truncate {
+            new_len: *new_len / 2,
+        }],
+        VecOp::Pop | VecOp::Clear => Vec::new(),
     }
 }
 
@@ -234,14 +48,22 @@ impl Strategy for VecOpStrategy {
     type Tree = CandidateTree<VecOp>;
 
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
-        let op = match rng.gen_inclusive_usize(0, 7) {
+        let op = match rng.gen_inclusive_usize(0, 9) {
             0..=3 => VecOp::Push(rng.gen_inclusive_i64(-100, 100)),
             4 => VecOp::Pop,
-            5 => VecOp::Set {
+            5 => VecOp::Get {
+                index: rng.gen_inclusive_usize(0, 16),
+            },
+            6 => VecOp::Set {
                 index: rng.gen_inclusive_usize(0, 16),
                 value: rng.gen_inclusive_i64(-100, 100),
             },
-            6 => VecOp::Reverse,
+            7 => VecOp::SwapRemove {
+                index: rng.gen_inclusive_usize(0, 16),
+            },
+            8 => VecOp::Truncate {
+                new_len: rng.gen_inclusive_usize(0, 16),
+            },
             _ => VecOp::Clear,
         };
         CandidateTree::new(op, shrink_vec_op)
@@ -253,11 +75,62 @@ pub fn vec_ops_strategy(max_ops: usize) -> VecStrategy<VecOpStrategy> {
     VecStrategy::new(VecOpStrategy, 0, max_ops)
 }
 
-/// Operation on an `IchorMap<i64, i64>`.
+/// Operation on a bounded circular ring buffer (`ichor_std::collections::IchorRingBuf`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RingBufOp {
+    PushBack(i64),
+    PushFront(i64),
+    PopFront,
+    PopBack,
+    Get { index: usize },
+    Clear,
+}
+
+fn shrink_ringbuf_op(op: &RingBufOp) -> Vec<RingBufOp> {
+    match op {
+        RingBufOp::PushBack(0) | RingBufOp::PushFront(0) => Vec::new(),
+        RingBufOp::PushBack(v) => vec![RingBufOp::PushBack(0), RingBufOp::PushBack(*v / 2)],
+        RingBufOp::PushFront(v) => vec![RingBufOp::PushFront(0), RingBufOp::PushFront(*v / 2)],
+        RingBufOp::Get { index: 0 } => Vec::new(),
+        RingBufOp::Get { index } => vec![RingBufOp::Get { index: *index / 2 }],
+        RingBufOp::PopFront | RingBufOp::PopBack | RingBufOp::Clear => Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RingBufOpStrategy;
+
+impl Strategy for RingBufOpStrategy {
+    type Value = RingBufOp;
+    type Tree = CandidateTree<RingBufOp>;
+
+    fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
+        let op = match rng.gen_inclusive_usize(0, 7) {
+            0..=1 => RingBufOp::PushBack(rng.gen_inclusive_i64(-100, 100)),
+            2..=3 => RingBufOp::PushFront(rng.gen_inclusive_i64(-100, 100)),
+            4 => RingBufOp::PopFront,
+            5 => RingBufOp::PopBack,
+            6 => RingBufOp::Get {
+                index: rng.gen_inclusive_usize(0, 16),
+            },
+            _ => RingBufOp::Clear,
+        };
+        CandidateTree::new(op, shrink_ringbuf_op)
+    }
+}
+
+/// Strategy generating bounded sequences of [`RingBufOp`]s.
+pub fn ringbuf_ops_strategy(max_ops: usize) -> VecStrategy<RingBufOpStrategy> {
+    VecStrategy::new(RingBufOpStrategy, 0, max_ops)
+}
+
+/// Operation on a key-value map (`ichor_std::collections::IchorMap`,
+/// `std/collections/hash_map.ichor`, or `std/collections/btree_map.ichor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapOp {
     Insert { key: i64, value: i64 },
     Remove { key: i64 },
+    Get { key: i64 },
     Clear,
 }
 
@@ -270,6 +143,8 @@ fn shrink_map_op(op: &MapOp) -> Vec<MapOp> {
         }],
         MapOp::Remove { key: 0 } => Vec::new(),
         MapOp::Remove { key } => vec![MapOp::Remove { key: *key / 2 }],
+        MapOp::Get { key: 0 } => Vec::new(),
+        MapOp::Get { key } => vec![MapOp::Get { key: *key / 2 }],
         MapOp::Clear => Vec::new(),
     }
 }
@@ -282,14 +157,17 @@ impl Strategy for MapOpStrategy {
     type Tree = CandidateTree<MapOp>;
 
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
-        // Small key domain (0..=15) encourages collisions, overwrites, and removals.
-        let op = match rng.gen_inclusive_usize(0, 6) {
+        // Small key domain (0..=24) encourages collisions, overwrites, splits, merges, and removals.
+        let op = match rng.gen_inclusive_usize(0, 8) {
             0..=3 => MapOp::Insert {
-                key: rng.gen_inclusive_i64(0, 15),
+                key: rng.gen_inclusive_i64(0, 24),
                 value: rng.gen_inclusive_i64(-500, 500),
             },
             4..=5 => MapOp::Remove {
-                key: rng.gen_inclusive_i64(0, 15),
+                key: rng.gen_inclusive_i64(0, 24),
+            },
+            6..=7 => MapOp::Get {
+                key: rng.gen_inclusive_i64(0, 24),
             },
             _ => MapOp::Clear,
         };
@@ -302,39 +180,73 @@ pub fn map_ops_strategy(max_ops: usize) -> VecStrategy<MapOpStrategy> {
     VecStrategy::new(MapOpStrategy, 0, max_ops)
 }
 
-/// Operation on an `IchorSet<i64>`.
+/// Operation on a generational `SlotMap` (`std/collections/slot_map.ichor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SetOp {
-    Insert(i64),
-    Remove(i64),
+pub enum SlotMapOp {
+    Insert { value: i64 },
+    /// Operates on the `handle_idx`-th previously returned `SlotKey` (including stale keys).
+    Get { handle_idx: usize },
+    Set { handle_idx: usize, value: i64 },
+    Remove { handle_idx: usize },
+    Clear,
 }
 
-fn shrink_set_op(op: &SetOp) -> Vec<SetOp> {
+fn shrink_slotmap_op(op: &SlotMapOp) -> Vec<SlotMapOp> {
     match op {
-        SetOp::Insert(0) | SetOp::Remove(0) => Vec::new(),
-        SetOp::Insert(v) => vec![SetOp::Insert(*v / 2)],
-        SetOp::Remove(v) => vec![SetOp::Remove(*v / 2)],
+        SlotMapOp::Insert { value: 0 } => Vec::new(),
+        SlotMapOp::Insert { value } => vec![
+            SlotMapOp::Insert { value: 0 },
+            SlotMapOp::Insert { value: *value / 2 },
+        ],
+        SlotMapOp::Get { handle_idx: 0 } => Vec::new(),
+        SlotMapOp::Get { handle_idx } => vec![SlotMapOp::Get {
+            handle_idx: *handle_idx / 2,
+        }],
+        SlotMapOp::Set {
+            handle_idx: 0,
+            value: 0,
+        } => Vec::new(),
+        SlotMapOp::Set { handle_idx, value } => vec![SlotMapOp::Set {
+            handle_idx: *handle_idx / 2,
+            value: *value / 2,
+        }],
+        SlotMapOp::Remove { handle_idx: 0 } => Vec::new(),
+        SlotMapOp::Remove { handle_idx } => vec![SlotMapOp::Remove {
+            handle_idx: *handle_idx / 2,
+        }],
+        SlotMapOp::Clear => Vec::new(),
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct SetOpStrategy;
+pub struct SlotMapOpStrategy;
 
-impl Strategy for SetOpStrategy {
-    type Value = SetOp;
-    type Tree = CandidateTree<SetOp>;
+impl Strategy for SlotMapOpStrategy {
+    type Value = SlotMapOp;
+    type Tree = CandidateTree<SlotMapOp>;
 
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
-        let op = if rng.next_ratio(2, 3) {
-            SetOp::Insert(rng.gen_inclusive_i64(0, 20))
-        } else {
-            SetOp::Remove(rng.gen_inclusive_i64(0, 20))
+        let op = match rng.gen_inclusive_usize(0, 8) {
+            0..=3 => SlotMapOp::Insert {
+                value: rng.gen_inclusive_i64(-200, 200),
+            },
+            4..=5 => SlotMapOp::Get {
+                handle_idx: rng.gen_inclusive_usize(0, 16),
+            },
+            6 => SlotMapOp::Set {
+                handle_idx: rng.gen_inclusive_usize(0, 16),
+                value: rng.gen_inclusive_i64(-200, 200),
+            },
+            7 => SlotMapOp::Remove {
+                handle_idx: rng.gen_inclusive_usize(0, 16),
+            },
+            _ => SlotMapOp::Clear,
         };
-        CandidateTree::new(op, shrink_set_op)
+        CandidateTree::new(op, shrink_slotmap_op)
     }
 }
 
-/// Strategy generating bounded sequences of [`SetOp`]s.
-pub fn set_ops_strategy(max_ops: usize) -> VecStrategy<SetOpStrategy> {
-    VecStrategy::new(SetOpStrategy, 0, max_ops)
+/// Strategy generating bounded sequences of [`SlotMapOp`]s.
+pub fn slotmap_ops_strategy(max_ops: usize) -> VecStrategy<SlotMapOpStrategy> {
+    VecStrategy::new(SlotMapOpStrategy, 0, max_ops)
 }

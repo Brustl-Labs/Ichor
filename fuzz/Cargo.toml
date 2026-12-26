@@ -13,6 +13,10 @@ crate-type = ["rlib", "staticlib"]
 name = "ichor-fuzz-replay"
 path = "src/bin/replay.rs"
 
+[[bin]]
+name = "emit-std-ichor-c"
+path = "src/bin/emit_std_ichor_c.rs"
+
 [dependencies]
 ichor-ast = { path = "../crates/ichor-ast" }
 ichor-borrowck = { path = "../crates/ichor-borrowck" }
