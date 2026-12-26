@@ -457,19 +457,33 @@ fn main() {
 fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     let ws_dir = make_temp_dir("rename_ws");
     let ext_dir = make_temp_dir("rename_ext");
+    std::fs::create_dir_all(ws_dir.join("src")).unwrap();
+    std::fs::create_dir_all(ext_dir.join("src")).unwrap();
 
-    let ext_path = ext_dir.join("ext_mod.ichor");
-    let ext_src = "fn external_helper() -> i64 { return 7; }\n";
+    // Use a path dependency package outside `ws_dir` so `import ext_mod;` resolves
+    // outside the workspace root without mutating the process-global `ICHOR_STD_PATH` env var.
+    std::fs::write(
+        ext_dir.join("ichor.toml"),
+        "[package]\nname = \"ext_mod\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let ext_path = ext_dir.join("src").join("lib.ichor");
+    let ext_src = "pub fn external_helper() -> i64 { return 7; }\n";
     std::fs::write(&ext_path, ext_src).unwrap();
 
-    let main_path = ws_dir.join("main.ichor");
+    std::fs::write(
+        ws_dir.join("ichor.toml"),
+        format!(
+            "[package]\nname = \"rename_ws\"\nversion = \"0.1.0\"\n\n[dependencies]\next_mod = {{ path = \"{}\" }}\n",
+            ext_dir.display()
+        ),
+    )
+    .unwrap();
+    let main_path = ws_dir.join("src").join("main.ichor");
     let main_src = "import ext_mod;\nfn main() { let v = external_helper(); println_i64(v); }\n";
     std::fs::write(&main_path, main_src).unwrap();
 
     let main_uri = path_to_uri(&main_path);
-
-    // Point ICHOR_STD_PATH to ext_dir so `import ext_mod;` resolves outside workspace root
-    std::env::set_var("ICHOR_STD_PATH", &ext_dir);
 
     let mut server = LspServer::new();
     unwrap_ok(server.handle_message(req(1, "initialize", json!({ "rootUri": path_to_uri(&ws_dir) }))));
@@ -525,7 +539,6 @@ fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     )));
     assert_eq!(kw_err.code, ERR_INVALID_PARAMS);
 
-    std::env::remove_var("ICHOR_STD_PATH");
     let _ = std::fs::remove_dir_all(&ws_dir);
     let _ = std::fs::remove_dir_all(&ext_dir);
 }
