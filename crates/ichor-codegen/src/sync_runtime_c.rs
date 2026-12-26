@@ -722,16 +722,14 @@ static inline bool ichor_deque_push(ichor_ws_deque_t* d, ichor_task_t* task) {
         return false; /* full -> spill to global queue */
     }
     atomic_store_explicit(&d->buffer[b & ICHOR_DEQUE_MASK], task, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+    atomic_store_explicit(&d->bottom, b + 1, memory_order_release);
     return true;
 }
 
 static inline ichor_task_t* ichor_deque_pop(ichor_ws_deque_t* d) {
     int64_t b = atomic_load_explicit(&d->bottom, memory_order_relaxed) - 1;
-    atomic_store_explicit(&d->bottom, b, memory_order_relaxed);
-    atomic_thread_fence(memory_order_seq_cst);
-    int64_t t = atomic_load_explicit(&d->top, memory_order_relaxed);
+    atomic_store_explicit(&d->bottom, b, memory_order_seq_cst);
+    int64_t t = atomic_load_explicit(&d->top, memory_order_seq_cst);
     ichor_task_t* task = NULL;
     if (t <= b) {
         task = atomic_load_explicit(&d->buffer[b & ICHOR_DEQUE_MASK], memory_order_relaxed);
@@ -741,18 +739,17 @@ static inline ichor_task_t* ichor_deque_pop(ichor_ws_deque_t* d) {
                     &d->top, &exp, t + 1, memory_order_seq_cst, memory_order_relaxed)) {
                 task = NULL;
             }
-            atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+            atomic_store_explicit(&d->bottom, b + 1, memory_order_release);
         }
     } else {
-        atomic_store_explicit(&d->bottom, b + 1, memory_order_relaxed);
+        atomic_store_explicit(&d->bottom, b + 1, memory_order_release);
     }
     return task;
 }
 
 static inline ichor_task_t* ichor_deque_steal(ichor_ws_deque_t* d) {
-    int64_t t = atomic_load_explicit(&d->top, memory_order_acquire);
-    atomic_thread_fence(memory_order_seq_cst);
-    int64_t b = atomic_load_explicit(&d->bottom, memory_order_acquire);
+    int64_t t = atomic_load_explicit(&d->top, memory_order_seq_cst);
+    int64_t b = atomic_load_explicit(&d->bottom, memory_order_seq_cst);
     if (t < b) {
         ichor_task_t* task = atomic_load_explicit(&d->buffer[t & ICHOR_DEQUE_MASK], memory_order_relaxed);
         int64_t exp = t;
@@ -765,8 +762,8 @@ static inline ichor_task_t* ichor_deque_steal(ichor_ws_deque_t* d) {
 }
 
 static inline void ichor_rt_push_global(ichor_rt_t* rt, ichor_task_t* task) {
-    task->next = NULL;
     pthread_mutex_lock(&rt->global_mu);
+    task->next = NULL;
     if (rt->global_tail) {
         rt->global_tail->next = task;
         rt->global_tail = task;
@@ -981,6 +978,8 @@ static inline uint64_t ichor_task_rt_create(int64_t num_workers) {
         rt->workers[i].rng_state = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)(i + 1) * 0xbf58476d1ce4e5b9ULL);
         atomic_init(&rt->workers[i].deque.top, 0);
         atomic_init(&rt->workers[i].deque.bottom, 0);
+    }
+    for (int64_t i = 0; i < num_workers; ++i) {
         pthread_create(&rt->workers[i].thread, NULL, ichor_worker_main, &rt->workers[i]);
     }
     return (uint64_t)(uintptr_t)rt;
