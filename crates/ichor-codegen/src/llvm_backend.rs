@@ -818,12 +818,6 @@ fn generate_llvm_ir_for_cgu(
     }
     out.push('\n');
 
-    // Explicit LLVM loop vectorization metadata referenced by loop back-edges
-    out.push_str("!0 = distinct !{!0, !1, !2, !3}\n");
-    out.push_str("!1 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n");
-    out.push_str("!2 = !{!\"llvm.loop.interleave.count\", i32 4}\n");
-    out.push_str("!3 = !{!\"llvm.loop.vectorize.width\", i32 4}\n");
-
     out
 }
 
@@ -1607,11 +1601,7 @@ impl<'a> FnEmitter<'a> {
     fn emit_terminator(&mut self, bb: &BasicBlock) {
         match &bb.terminator {
             Terminator::Goto(target) => {
-                if bb.loop_latch_target == Some(*target) {
-                    let _ = writeln!(self.out, "  br label %bb{}, !llvm.loop !0", target);
-                } else {
-                    let _ = writeln!(self.out, "  br label %bb{}", target);
-                }
+                let _ = writeln!(self.out, "  br label %bb{}", target);
             }
             Terminator::Branch {
                 cond,
@@ -3507,7 +3497,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = icmp ult i64 {}, {}", cmp, next_i, len);
                 let _ = writeln!(
                     self.out,
-                    "  br i1 {}, label %{}, label %{}, !llvm.loop !0",
+                    "  br i1 {}, label %{}, label %{}",
                     cmp, loop_hdr, loop_exit
                 );
                 let _ = writeln!(self.out, "{}:", loop_exit);
@@ -4457,8 +4447,8 @@ mod tests {
                 idx
             );
             assert!(
-                ir.contains("llvm.loop.vectorize.enable"),
-                "CGU {} must preserve loop vectorize metadata",
+                !ir.contains("!llvm.loop") && !ir.contains("llvm.loop.vectorize.enable"),
+                "CGU {} must not emit hardcoded loop vectorize metadata",
                 idx
             );
         }

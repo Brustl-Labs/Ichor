@@ -1,0 +1,37 @@
+// Positive fixture: Chapter 6 — `self` receiver shorthands (`self`, `mut self`, `move self`, `&self`, `&mut self`).
+
+struct Counter {
+    value: i64,
+}
+
+impl Counter {
+    fn read_val(self) -> i64 {
+        self.value
+    }
+
+    fn read_ref(&self) -> i64 {
+        self.value
+    }
+
+    fn bump_mut(mut self, delta: i64) {
+        self.value = self.value + delta
+    }
+
+    fn bump_ref_mut(&mut self, delta: i64) {
+        self.value = self.value + delta
+    }
+
+    fn into_inner(move self) -> i64 {
+        self.value
+    }
+}
+
+fn exercise_receivers() -> i64 {
+    let mut c = Counter { value: 10 }
+    let a = c.read_val()
+    let b = c.read_ref()
+    c.bump_mut(2)
+    c.bump_ref_mut(3)
+    let d = c.into_inner()
+    a + b + d
+}
