@@ -674,7 +674,42 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 self.check_expr(inner, true);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { callee, args } => {
+                let reborrow_first =
+                    matches!(callee.as_str(), "simd_store" | "simd_store_masked");
+                let mut temp_holders = Vec::new();
+                for (idx, arg) in args.iter().enumerate() {
+                    if let ExprKind::Borrow { mutable, expr: inner } = &arg.kind {
+                        if let Some(name) = root_place_name(inner) {
+                            let h = format!("__call_borrow_{}", arg.id);
+                            self.record_borrow(
+                                &name,
+                                if *mutable {
+                                    BorrowKind::Mut
+                                } else {
+                                    BorrowKind::Shared
+                                },
+                                Some(h.clone()),
+                                arg.span,
+                            );
+                            temp_holders.push(h);
+                        }
+                    } else if reborrow_first && idx == 0 {
+                        self.check_expr(arg, true);
+                        if let Some(name) = root_place_name(arg) {
+                            let h = format!("__call_borrow_{}", arg.id);
+                            self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
+                            temp_holders.push(h);
+                        }
+                    } else {
+                        self.check_expr(arg, false);
+                    }
+                }
+                for h in temp_holders {
+                    self.release_borrows_held_by(&h);
+                }
+            }
+            ExprKind::SimdAssociatedCall { args, .. } => {
                 let mut temp_holders = Vec::new();
                 for arg in args {
                     if let ExprKind::Borrow { mutable, expr: inner } = &arg.kind {
@@ -831,7 +866,9 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
             collect_expr_uses(lhs, out);
             collect_expr_uses(rhs, out);
         }
-        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => {
+        ExprKind::Call { args, .. }
+        | ExprKind::SimdAssociatedCall { args, .. }
+        | ExprKind::ArrayLit(args) => {
             for a in args {
                 collect_expr_uses(a, out);
             }

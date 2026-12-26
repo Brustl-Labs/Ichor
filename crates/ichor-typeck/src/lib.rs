@@ -6,9 +6,15 @@ use ichor_span::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
-    I64,
+    I8,
+    U8,
+    I16,
+    U16,
     I32,
+    U32,
+    I64,
     U64,
+    F32,
     F64,
     Bool,
     Unit,
@@ -16,12 +22,25 @@ pub enum Type {
     Ref { mutable: bool, inner: Box<Type> },
     Box(Box<Type>),
     Array { elem: Box<Type>, len: usize },
+    Simd { elem: Box<Type>, lanes: usize },
 }
 
 impl Type {
     pub fn is_copy(&self) -> bool {
         match self {
-            Type::I64 | Type::I32 | Type::U64 | Type::F64 | Type::Bool | Type::Unit => true,
+            Type::I8
+            | Type::U8
+            | Type::I16
+            | Type::U16
+            | Type::I32
+            | Type::U32
+            | Type::I64
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Unit
+            | Type::Simd { .. } => true,
             Type::Ref { mutable: false, .. } => true,
             Type::Array { elem, .. } => elem.is_copy(),
             Type::Box(_) | Type::Struct(_) | Type::Ref { mutable: true, .. } => false,
@@ -29,11 +48,44 @@ impl Type {
     }
 
     pub fn is_integer(&self) -> bool {
-        matches!(self, Type::I64 | Type::I32 | Type::U64)
+        matches!(
+            self,
+            Type::I8
+                | Type::U8
+                | Type::I16
+                | Type::U16
+                | Type::I32
+                | Type::U32
+                | Type::I64
+                | Type::U64
+        )
+    }
+
+    pub fn is_unsigned(&self) -> bool {
+        matches!(self, Type::U8 | Type::U16 | Type::U32 | Type::U64)
+    }
+
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
     }
 
     pub fn is_numeric(&self) -> bool {
-        matches!(self, Type::I64 | Type::I32 | Type::U64 | Type::F64)
+        self.is_integer() || self.is_float()
+    }
+
+    pub fn is_simd_lane(&self) -> bool {
+        self.is_numeric() || *self == Type::Bool
+    }
+
+    pub fn simd_parts(&self) -> Option<(&Type, usize)> {
+        match self {
+            Type::Simd { elem, lanes } => Some((elem.as_ref(), *lanes)),
+            _ => None,
+        }
     }
 
     pub fn needs_drop(&self, structs: &HashMap<String, StructInfo>) -> bool {
@@ -52,9 +104,15 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Type::I64 => write!(f, "i64"),
+            Type::I8 => write!(f, "i8"),
+            Type::U8 => write!(f, "u8"),
+            Type::I16 => write!(f, "i16"),
+            Type::U16 => write!(f, "u16"),
             Type::I32 => write!(f, "i32"),
+            Type::U32 => write!(f, "u32"),
+            Type::I64 => write!(f, "i64"),
             Type::U64 => write!(f, "u64"),
+            Type::F32 => write!(f, "f32"),
             Type::F64 => write!(f, "f64"),
             Type::Bool => write!(f, "bool"),
             Type::Unit => write!(f, "()"),
@@ -63,6 +121,7 @@ impl fmt::Display for Type {
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
             Type::Box(inner) => write!(f, "Box<{}>", inner),
             Type::Array { elem, len } => write!(f, "[{}; {}]", elem, len),
+            Type::Simd { elem, lanes } => write!(f, "Simd<{}, {}>", elem, lanes),
         }
     }
 }
@@ -79,6 +138,8 @@ pub struct FnSig {
     pub name: String,
     pub params: Vec<(String, bool, Type)>,
     pub return_type: Type,
+    pub multiversion: Option<Vec<String>>,
+    pub fast_math: bool,
     pub span: Span,
 }
 
@@ -87,6 +148,42 @@ pub struct TypedProgram {
     pub structs: HashMap<String, StructInfo>,
     pub functions: HashMap<String, FnSig>,
     pub expr_types: HashMap<usize, Type>,
+}
+
+/// Returns `true` if `name` is one of the built-in portable SIMD intrinsics.
+pub fn is_simd_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "simd_splat"
+            | "simd_from_array"
+            | "simd_to_array"
+            | "simd_extract"
+            | "simd_insert"
+            | "simd_fma"
+            | "simd_eq"
+            | "simd_ne"
+            | "simd_lt"
+            | "simd_le"
+            | "simd_gt"
+            | "simd_ge"
+            | "simd_select"
+            | "simd_any"
+            | "simd_all"
+            | "simd_bitmask"
+            | "simd_reduce_add"
+            | "simd_reduce_mul"
+            | "simd_reduce_min"
+            | "simd_reduce_max"
+            | "simd_reduce_and"
+            | "simd_reduce_or"
+            | "simd_reduce_xor"
+            | "simd_shuffle"
+            | "simd_swizzle"
+            | "simd_load"
+            | "simd_store"
+            | "simd_load_masked"
+            | "simd_store_masked"
+    )
 }
 
 pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
@@ -160,12 +257,59 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
                 },
                 None => Type::Unit,
             };
+            let mut multiversion: Option<Vec<String>> = None;
+            let mut fast_math = false;
+            for attr in &f.attrs {
+                match attr.name.as_str() {
+                    "multiversion" => {
+                        if attr.args.is_empty() {
+                            multiversion = Some(vec![
+                                "avx2".to_string(),
+                                "sse4_2".to_string(),
+                                "baseline".to_string(),
+                            ]);
+                        } else {
+                            let mut targets = Vec::new();
+                            for arg in &attr.args {
+                                match arg.as_str() {
+                                    "avx2" | "avx" | "sse4_2" | "fma" | "bmi1" | "bmi2"
+                                    | "baseline" => targets.push(arg.clone()),
+                                    other => errors.push(Diagnostic::error(
+                                        "E0234",
+                                        format!(
+                                            "unsupported multiversion target `{}` (expected avx2, avx, sse4_2, fma, bmi1, bmi2, or baseline)",
+                                            other
+                                        ),
+                                        attr.span,
+                                    )),
+                                }
+                            }
+                            if !targets.iter().any(|t| t == "baseline") {
+                                targets.push("baseline".to_string());
+                            }
+                            multiversion = Some(targets);
+                        }
+                    }
+                    "fast_math" => {
+                        fast_math = true;
+                    }
+                    other => {
+                        errors.push(Diagnostic::error(
+                            "E0235",
+                            format!("unknown function attribute `#[{}]`", other),
+                            attr.span,
+                        ));
+                    }
+                }
+            }
             functions.insert(
                 f.name.clone(),
                 FnSig {
                     name: f.name.clone(),
                     params,
                     return_type,
+                    multiversion,
+                    fast_math,
                     span: f.span,
                 },
             );
@@ -241,9 +385,15 @@ fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<
     match &ty.kind {
         TypeExprKind::Unit => Ok(Type::Unit),
         TypeExprKind::Named(name) => match name.as_str() {
-            "i64" => Ok(Type::I64),
+            "i8" => Ok(Type::I8),
+            "u8" => Ok(Type::U8),
+            "i16" => Ok(Type::I16),
+            "u16" => Ok(Type::U16),
             "i32" => Ok(Type::I32),
+            "u32" => Ok(Type::U32),
+            "i64" => Ok(Type::I64),
             "u64" => Ok(Type::U64),
+            "f32" => Ok(Type::F32),
             "f64" => Ok(Type::F64),
             "bool" => Ok(Type::Bool),
             other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
@@ -262,6 +412,33 @@ fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<
             elem: Box::new(resolve_type(elem, structs)?),
             len: *len,
         }),
+        TypeExprKind::Simd { elem, lanes } => {
+            let elem_ty = resolve_type(elem, structs)?;
+            if !elem_ty.is_simd_lane() {
+                return Err(Diagnostic::error(
+                    "E0230",
+                    format!(
+                        "unsupported SIMD lane type `{}` (expected integer, floating-point, or `bool`)",
+                        elem_ty
+                    ),
+                    elem.span,
+                ));
+            }
+            if !lanes.is_power_of_two() || *lanes < 2 || *lanes > 64 {
+                return Err(Diagnostic::error(
+                    "E0231",
+                    format!(
+                        "unsupported SIMD lane count `{}` (must be a power of two between 2 and 64)",
+                        lanes
+                    ),
+                    ty.span,
+                ));
+            }
+            Ok(Type::Simd {
+                elem: Box::new(elem_ty),
+                lanes: *lanes,
+            })
+        }
     }
 }
 
@@ -474,11 +651,13 @@ impl<'a> FnChecker<'a> {
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
         let ty = match &expr.kind {
             ExprKind::IntLit(_) => match expected {
-                Some(Type::I32) => Type::I32,
-                Some(Type::U64) => Type::U64,
+                Some(t) if t.is_integer() => t.clone(),
                 _ => Type::I64,
             },
-            ExprKind::FloatLit(_) => Type::F64,
+            ExprKind::FloatLit(_) => match expected {
+                Some(Type::F32) => Type::F32,
+                _ => Type::F64,
+            },
             ExprKind::BoolLit(_) => Type::Bool,
             ExprKind::UnitLit => Type::Unit,
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -496,7 +675,14 @@ impl<'a> FnChecker<'a> {
                 let inner_ty = self.check_expr(inner, expected);
                 match op {
                     UnaryOp::Neg => {
-                        if !matches!(inner_ty, Type::I64 | Type::I32 | Type::F64) {
+                        let valid = inner_ty.is_signed_int()
+                            || inner_ty.is_float()
+                            || matches!(
+                                &inner_ty,
+                                Type::Simd { elem, .. }
+                                    if elem.is_signed_int() || elem.is_float()
+                            );
+                        if !valid {
                             self.errors.push(Diagnostic::error(
                                 "E0212",
                                 format!("cannot apply unary `-` to type `{}`", inner_ty),
@@ -506,19 +692,28 @@ impl<'a> FnChecker<'a> {
                         inner_ty
                     }
                     UnaryOp::Not => {
-                        if inner_ty != Type::Bool {
+                        if inner_ty == Type::Bool {
+                            Type::Bool
+                        } else if inner_ty.is_integer() {
+                            inner_ty
+                        } else if matches!(
+                            &inner_ty,
+                            Type::Simd { elem, .. } if elem.is_integer() || **elem == Type::Bool
+                        ) {
+                            inner_ty
+                        } else {
                             self.errors.push(Diagnostic::error(
                                 "E0212",
                                 format!("cannot apply `!` to type `{}`", inner_ty),
                                 expr.span,
                             ));
+                            Type::Bool
                         }
-                        Type::Bool
                     }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let lhs_ty = self.check_expr(lhs, None);
+                let lhs_ty = self.check_expr(lhs, expected);
                 let rhs_ty = self.check_expr(rhs, Some(&lhs_ty));
                 if lhs_ty != rhs_ty {
                     self.errors.push(Diagnostic::error(
@@ -532,7 +727,9 @@ impl<'a> FnChecker<'a> {
                 }
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
-                        if !lhs_ty.is_numeric() {
+                        let valid = lhs_ty.is_numeric()
+                            || matches!(&lhs_ty, Type::Simd { elem, .. } if elem.is_numeric());
+                        if !valid {
                             self.errors.push(Diagnostic::error(
                                 "E0214",
                                 format!("arithmetic operator requires numeric type, found `{}`", lhs_ty),
@@ -541,12 +738,25 @@ impl<'a> FnChecker<'a> {
                         }
                         lhs_ty
                     }
-                    BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::BitXor
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr => {
-                        if !lhs_ty.is_integer() {
+                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                        let valid = lhs_ty.is_integer()
+                            || matches!(
+                                &lhs_ty,
+                                Type::Simd { elem, .. } if elem.is_integer() || **elem == Type::Bool
+                            );
+                        if !valid {
+                            self.errors.push(Diagnostic::error(
+                                "E0214",
+                                format!("bitwise operator requires integer type, found `{}`", lhs_ty),
+                                expr.span,
+                            ));
+                        }
+                        lhs_ty
+                    }
+                    BinaryOp::Shl | BinaryOp::Shr => {
+                        let valid = lhs_ty.is_integer()
+                            || matches!(&lhs_ty, Type::Simd { elem, .. } if elem.is_integer());
+                        if !valid {
                             self.errors.push(Diagnostic::error(
                                 "E0214",
                                 format!("bitwise operator requires integer type, found `{}`", lhs_ty),
@@ -600,7 +810,10 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
+            ExprKind::Call { callee, args } => self.check_call(callee, args, expected, expr.span),
+            ExprKind::SimdAssociatedCall { ty, method, args } => {
+                self.check_simd_associated_call(ty, method, args, expr.span)
+            }
             ExprKind::StructLit { name, fields } => {
                 let Some(info) = self.structs.get(name) else {
                     self.errors.push(Diagnostic::error(
@@ -785,9 +998,827 @@ impl<'a> FnChecker<'a> {
         ty
     }
 
-    fn check_call(&mut self, callee: &str, args: &[Expr], span: Span) -> Type {
-        // Built-in intrinsics
+    fn check_simd_associated_call(
+        &mut self,
+        ty_expr: &TypeExpr,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Type {
+        let resolved = match resolve_type(ty_expr, self.structs) {
+            Ok(t) => t,
+            Err(e) => {
+                self.errors.push(e);
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                return Type::Unit;
+            }
+        };
+        match method {
+            "splat" => self.check_simd_call("simd_splat", args, Some(&resolved), span),
+            "from_array" => self.check_simd_call("simd_from_array", args, Some(&resolved), span),
+            "load" => self.check_simd_call("simd_load", args, Some(&resolved), span),
+            "load_masked" => self.check_simd_call("simd_load_masked", args, Some(&resolved), span),
+            other => {
+                self.errors.push(Diagnostic::error(
+                    "E0227",
+                    format!("unknown SIMD associated function `{}::{}`", resolved, other),
+                    span,
+                ));
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                resolved
+            }
+        }
+    }
+
+    fn check_simd_call(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
         match callee {
+            "simd_splat" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_splat` expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return expected.cloned().unwrap_or(Type::Unit);
+                }
+                if let Some(Type::Simd { elem, lanes }) = expected {
+                    let actual = self.check_expr(&args[0], Some(elem));
+                    if actual != **elem {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_splat` expects `{}`, found `{}`", elem, actual),
+                            args[0].span,
+                        ));
+                    }
+                    Type::Simd {
+                        elem: elem.clone(),
+                        lanes: *lanes,
+                    }
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E0232",
+                        "`simd_splat` requires a known `Simd<T, N>` target type (use `Simd<T, N>::splat(v)` or a type annotation)",
+                        span,
+                    ));
+                    self.check_expr(&args[0], None);
+                    Type::Unit
+                }
+            }
+            "simd_from_array" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_from_array` expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return expected.cloned().unwrap_or(Type::Unit);
+                }
+                let expected_arr = match expected {
+                    Some(Type::Simd { elem, lanes }) => Some(Type::Array {
+                        elem: elem.clone(),
+                        len: *lanes,
+                    }),
+                    _ => None,
+                };
+                let arg_ty = self.check_expr(&args[0], expected_arr.as_ref());
+                match arg_ty {
+                    Type::Array { elem, len } => {
+                        if !elem.is_simd_lane() {
+                            self.errors.push(Diagnostic::error(
+                                "E0230",
+                                format!("unsupported SIMD lane type `{}`", elem),
+                                args[0].span,
+                            ));
+                        }
+                        if !len.is_power_of_two() || len < 2 || len > 64 {
+                            self.errors.push(Diagnostic::error(
+                                "E0231",
+                                format!("unsupported SIMD lane count `{}` (must be a power of two between 2 and 64)", len),
+                                args[0].span,
+                            ));
+                        }
+                        Type::Simd { elem, lanes: len }
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_from_array` expects an array `[T; N]`, found `{}`", other),
+                            args[0].span,
+                        ));
+                        expected.cloned().unwrap_or(Type::Unit)
+                    }
+                }
+            }
+            "simd_to_array" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_to_array` expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let vty = self.check_expr(&args[0], None);
+                match vty {
+                    Type::Simd { elem, lanes } => Type::Array { elem, len: lanes },
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_to_array` expects `Simd<T, N>`, found `{}`", other),
+                            args[0].span,
+                        ));
+                        Type::Unit
+                    }
+                }
+            }
+            "simd_extract" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_extract` expects 2 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                let vty = self.check_expr(&args[0], None);
+                let idx_ty = self.check_expr(&args[1], Some(&Type::I64));
+                if !idx_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_extract` lane index must be an integer, found `{}`", idx_ty),
+                        args[1].span,
+                    ));
+                }
+                match vty {
+                    Type::Simd { elem, lanes } => {
+                        if let ExprKind::IntLit(k) = args[1].kind {
+                            if k < 0 || (k as usize) >= lanes {
+                                self.errors.push(Diagnostic::error(
+                                    "E0233",
+                                    format!(
+                                        "SIMD lane index {} out of bounds for `Simd<{}, {}>`",
+                                        k, elem, lanes
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                        }
+                        *elem
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_extract` expects `Simd<T, N>`, found `{}`", other),
+                            args[0].span,
+                        ));
+                        Type::I64
+                    }
+                }
+            }
+            "simd_insert" => {
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_insert` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let vty = self.check_expr(&args[0], expected);
+                let idx_ty = self.check_expr(&args[1], Some(&Type::I64));
+                if !idx_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_insert` lane index must be an integer, found `{}`", idx_ty),
+                        args[1].span,
+                    ));
+                }
+                match &vty {
+                    Type::Simd { elem, lanes } => {
+                        if let ExprKind::IntLit(k) = args[1].kind {
+                            if k < 0 || (k as usize) >= *lanes {
+                                self.errors.push(Diagnostic::error(
+                                    "E0233",
+                                    format!(
+                                        "SIMD lane index {} out of bounds for `Simd<{}, {}>`",
+                                        k, elem, lanes
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                        }
+                        let val_ty = self.check_expr(&args[2], Some(elem));
+                        if val_ty != **elem {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!("`simd_insert` value expects `{}`, found `{}`", elem, val_ty),
+                                args[2].span,
+                            ));
+                        }
+                        vty
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_insert` expects `Simd<T, N>`, found `{}`", other),
+                            args[0].span,
+                        ));
+                        self.check_expr(&args[2], None);
+                        Type::Unit
+                    }
+                }
+            }
+            "simd_fma" => {
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_fma` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let a_ty = self.check_expr(&args[0], expected);
+                let b_ty = self.check_expr(&args[1], Some(&a_ty));
+                let c_ty = self.check_expr(&args[2], Some(&a_ty));
+                match &a_ty {
+                    Type::Simd { elem, .. } if elem.is_float() => {
+                        if b_ty != a_ty || c_ty != a_ty {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "`simd_fma` operands must all have type `{}`, found `{}`, `{}`",
+                                    a_ty, b_ty, c_ty
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_fma` requires floating-point `Simd<f32|f64, N>`, found `{}`", other),
+                            args[0].span,
+                        ));
+                    }
+                }
+                a_ty
+            }
+            "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 2 arguments, found {}", callee, args.len()),
+                        span,
+                    ));
+                    return Type::Bool;
+                }
+                let a_ty = self.check_expr(&args[0], None);
+                let b_ty = self.check_expr(&args[1], Some(&a_ty));
+                if a_ty != b_ty {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`{}` operand mismatch: `{}` and `{}`", callee, a_ty, b_ty),
+                        span,
+                    ));
+                }
+                match a_ty {
+                    Type::Simd { elem, lanes } => {
+                        if !elem.is_numeric() && !matches!(callee, "simd_eq" | "simd_ne") {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!("`{}` requires numeric SIMD lanes, found `{}`", callee, elem),
+                                args[0].span,
+                            ));
+                        }
+                        Type::Simd {
+                            elem: Box::new(Type::Bool),
+                            lanes,
+                        }
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects `Simd<T, N>`, found `{}`", callee, other),
+                            args[0].span,
+                        ));
+                        Type::Bool
+                    }
+                }
+            }
+            "simd_select" => {
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_select` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let m_ty = self.check_expr(&args[0], None);
+                let a_ty = self.check_expr(&args[1], expected);
+                let b_ty = self.check_expr(&args[2], Some(&a_ty));
+                match (&m_ty, &a_ty) {
+                    (
+                        Type::Simd {
+                            elem: me,
+                            lanes: ml,
+                        },
+                        Type::Simd { lanes: al, .. },
+                    ) if **me == Type::Bool && ml == al => {
+                        if b_ty != a_ty {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "`simd_select` branches must match: expected `{}`, found `{}`",
+                                    a_ty, b_ty
+                                ),
+                                args[2].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!(
+                                "`simd_select` expects `(Simd<bool, N>, Simd<T, N>, Simd<T, N>)`, found `({}, {}, {})`",
+                                m_ty, a_ty, b_ty
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                a_ty
+            }
+            "simd_any" | "simd_all" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                    return Type::Bool;
+                }
+                let m_ty = self.check_expr(&args[0], None);
+                if !matches!(&m_ty, Type::Simd { elem, .. } if **elem == Type::Bool) {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`{}` expects `Simd<bool, N>`, found `{}`", callee, m_ty),
+                        args[0].span,
+                    ));
+                }
+                Type::Bool
+            }
+            "simd_bitmask" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_bitmask` expects 1 argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::U64;
+                }
+                let m_ty = self.check_expr(&args[0], None);
+                if !matches!(&m_ty, Type::Simd { elem, .. } if **elem == Type::Bool) {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_bitmask` expects `Simd<bool, N>`, found `{}`", m_ty),
+                        args[0].span,
+                    ));
+                }
+                Type::U64
+            }
+            "simd_reduce_add"
+            | "simd_reduce_mul"
+            | "simd_reduce_min"
+            | "simd_reduce_max"
+            | "simd_reduce_and"
+            | "simd_reduce_or"
+            | "simd_reduce_xor" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                let vty = self.check_expr(&args[0], None);
+                match vty {
+                    Type::Simd { elem, .. } => {
+                        let is_bit = matches!(
+                            callee,
+                            "simd_reduce_and" | "simd_reduce_or" | "simd_reduce_xor"
+                        );
+                        if is_bit && !elem.is_integer() {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!("`{}` requires integer SIMD lanes, found `{}`", callee, elem),
+                                args[0].span,
+                            ));
+                        } else if !is_bit && !elem.is_numeric() {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!("`{}` requires numeric SIMD lanes, found `{}`", callee, elem),
+                                args[0].span,
+                            ));
+                        }
+                        *elem
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects `Simd<T, N>`, found `{}`", callee, other),
+                            args[0].span,
+                        ));
+                        Type::I64
+                    }
+                }
+            }
+            "simd_shuffle" => {
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_shuffle` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let a_ty = self.check_expr(&args[0], expected);
+                let b_ty = self.check_expr(&args[1], Some(&a_ty));
+                self.check_expr(&args[2], None);
+                if a_ty != b_ty {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_shuffle` vector operands must match: `{}` and `{}`", a_ty, b_ty),
+                        span,
+                    ));
+                }
+                if let Type::Simd { lanes, .. } = &a_ty {
+                    self.check_shuffle_indices(&args[2], *lanes, (*lanes) * 2);
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_shuffle` expects `Simd<T, N>`, found `{}`", a_ty),
+                        args[0].span,
+                    ));
+                }
+                a_ty
+            }
+            "simd_swizzle" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_swizzle` expects 2 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let a_ty = self.check_expr(&args[0], expected);
+                self.check_expr(&args[1], None);
+                if let Type::Simd { lanes, .. } = &a_ty {
+                    self.check_shuffle_indices(&args[1], *lanes, *lanes);
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_swizzle` expects `Simd<T, N>`, found `{}`", a_ty),
+                        args[0].span,
+                    ));
+                }
+                a_ty
+            }
+            "simd_load" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_load` expects 2 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return expected.cloned().unwrap_or(Type::Unit);
+                }
+                let arr_ref_ty = self.check_expr(&args[0], None);
+                let off_ty = self.check_expr(&args[1], Some(&Type::I64));
+                if !off_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_load` offset must be an integer, found `{}`", off_ty),
+                        args[1].span,
+                    ));
+                }
+                let Some(Type::Simd { elem, lanes }) = expected else {
+                    self.errors.push(Diagnostic::error(
+                        "E0232",
+                        "`simd_load` requires a known `Simd<T, N>` target type (use `Simd<T, N>::load(&arr, offset)` or a type annotation)",
+                        span,
+                    ));
+                    return Type::Unit;
+                };
+                self.check_simd_mem_ref(&arr_ref_ty, false, elem, *lanes, &args[0], &args[1], span);
+                Type::Simd {
+                    elem: elem.clone(),
+                    lanes: *lanes,
+                }
+            }
+            "simd_store" => {
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_store` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let arr_ref_ty = self.check_expr(&args[0], None);
+                let off_ty = self.check_expr(&args[1], Some(&Type::I64));
+                let vec_ty = self.check_expr(&args[2], None);
+                if !off_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_store` offset must be an integer, found `{}`", off_ty),
+                        args[1].span,
+                    ));
+                }
+                match &vec_ty {
+                    Type::Simd { elem, lanes } => {
+                        self.check_simd_mem_ref(
+                            &arr_ref_ty,
+                            true,
+                            elem,
+                            *lanes,
+                            &args[0],
+                            &args[1],
+                            span,
+                        );
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_store` value must be `Simd<T, N>`, found `{}`", other),
+                            args[2].span,
+                        ));
+                    }
+                }
+                Type::Unit
+            }
+            "simd_load_masked" => {
+                if args.len() != 4 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_load_masked` expects 4 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return expected.cloned().unwrap_or(Type::Unit);
+                }
+                let arr_ref_ty = self.check_expr(&args[0], None);
+                let off_ty = self.check_expr(&args[1], Some(&Type::I64));
+                let mask_ty = self.check_expr(&args[2], None);
+                let def_ty = self.check_expr(&args[3], expected);
+                if !off_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_load_masked` offset must be an integer, found `{}`", off_ty),
+                        args[1].span,
+                    ));
+                }
+                match &def_ty {
+                    Type::Simd { elem, lanes } => {
+                        let expected_mask = Type::Simd {
+                            elem: Box::new(Type::Bool),
+                            lanes: *lanes,
+                        };
+                        if mask_ty != expected_mask {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "`simd_load_masked` mask expects `{}`, found `{}`",
+                                    expected_mask, mask_ty
+                                ),
+                                args[2].span,
+                            ));
+                        }
+                        self.check_simd_mem_ref(
+                            &arr_ref_ty,
+                            false,
+                            elem,
+                            *lanes,
+                            &args[0],
+                            &args[1],
+                            span,
+                        );
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_load_masked` default value must be `Simd<T, N>`, found `{}`", other),
+                            args[3].span,
+                        ));
+                    }
+                }
+                def_ty
+            }
+            "simd_store_masked" => {
+                if args.len() != 4 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`simd_store_masked` expects 4 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let arr_ref_ty = self.check_expr(&args[0], None);
+                let off_ty = self.check_expr(&args[1], Some(&Type::I64));
+                let mask_ty = self.check_expr(&args[2], None);
+                let vec_ty = self.check_expr(&args[3], None);
+                if !off_ty.is_integer() {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`simd_store_masked` offset must be an integer, found `{}`", off_ty),
+                        args[1].span,
+                    ));
+                }
+                match &vec_ty {
+                    Type::Simd { elem, lanes } => {
+                        let expected_mask = Type::Simd {
+                            elem: Box::new(Type::Bool),
+                            lanes: *lanes,
+                        };
+                        if mask_ty != expected_mask {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "`simd_store_masked` mask expects `{}`, found `{}`",
+                                    expected_mask, mask_ty
+                                ),
+                                args[2].span,
+                            ));
+                        }
+                        self.check_simd_mem_ref(
+                            &arr_ref_ty,
+                            true,
+                            elem,
+                            *lanes,
+                            &args[0],
+                            &args[1],
+                            span,
+                        );
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`simd_store_masked` value must be `Simd<T, N>`, found `{}`", other),
+                            args[3].span,
+                        ));
+                    }
+                }
+                Type::Unit
+            }
+            _ => Type::Unit,
+        }
+    }
+
+    fn check_shuffle_indices(&mut self, idx_expr: &Expr, expected_lanes: usize, max_idx: usize) {
+        match &idx_expr.kind {
+            ExprKind::ArrayLit(items) => {
+                if items.len() != expected_lanes {
+                    self.errors.push(Diagnostic::error(
+                        "E0232",
+                        format!(
+                            "SIMD shuffle mask must have {} lane indices, found {}",
+                            expected_lanes,
+                            items.len()
+                        ),
+                        idx_expr.span,
+                    ));
+                    return;
+                }
+                for item in items {
+                    match item.kind {
+                        ExprKind::IntLit(v) if v >= 0 && (v as usize) < max_idx => {}
+                        ExprKind::IntLit(v) => {
+                            self.errors.push(Diagnostic::error(
+                                "E0233",
+                                format!(
+                                    "SIMD shuffle lane index {} out of bounds (expected 0..{})",
+                                    v, max_idx
+                                ),
+                                item.span,
+                            ));
+                        }
+                        _ => {
+                            self.errors.push(Diagnostic::error(
+                                "E0232",
+                                "SIMD shuffle lane indices must be compile-time integer literals",
+                                item.span,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "E0232",
+                    "SIMD shuffle mask must be a constant integer array literal",
+                    idx_expr.span,
+                ));
+            }
+        }
+    }
+
+    fn check_simd_mem_ref(
+        &mut self,
+        arr_ref_ty: &Type,
+        require_mut: bool,
+        elem: &Type,
+        lanes: usize,
+        arr_expr: &Expr,
+        offset_expr: &Expr,
+        span: Span,
+    ) {
+        match arr_ref_ty {
+            Type::Ref { mutable, inner } => {
+                if require_mut && !*mutable {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("SIMD store requires a mutable reference `&mut [{}; N]`, found `{}`", elem, arr_ref_ty),
+                        arr_expr.span,
+                    ));
+                }
+                match inner.as_ref() {
+                    Type::Array { elem: a_elem, len } => {
+                        if a_elem.as_ref() != elem {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "SIMD memory element type mismatch: vector has `{}`, array has `{}`",
+                                    elem, a_elem
+                                ),
+                                arr_expr.span,
+                            ));
+                        }
+                        if lanes > *len {
+                            self.errors.push(Diagnostic::error(
+                                "E0233",
+                                format!(
+                                    "out-of-bounds SIMD access: vector width {} exceeds array length {}",
+                                    lanes, len
+                                ),
+                                span,
+                            ));
+                        } else if let ExprKind::IntLit(off) = offset_expr.kind {
+                            if off < 0 || (off as usize) + lanes > *len {
+                                self.errors.push(Diagnostic::error(
+                                    "E0233",
+                                    format!(
+                                        "out-of-bounds SIMD access: offset {} with width {} exceeds array length {}",
+                                        off, lanes, len
+                                    ),
+                                    offset_expr.span,
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("SIMD load/store expects reference to array, found `&{}`", other),
+                            arr_expr.span,
+                        ));
+                    }
+                }
+            }
+            other => {
+                self.errors.push(Diagnostic::error(
+                    "E0226",
+                    format!("SIMD load/store expects reference to array, found `{}`", other),
+                    arr_expr.span,
+                ));
+            }
+        }
+    }
+
+    fn check_call(&mut self, callee: &str, args: &[Expr], expected: Option<&Type>, span: Span) -> Type {
+        // Built-in intrinsics
+        if is_simd_builtin(callee) {
+            return self.check_simd_call(callee, args, expected, span);
+        }
+        match callee {
+            "cpu_has_avx2" | "cpu_has_fma" | "cpu_has_sse4_2" | "cpu_has_bmi1" | "cpu_has_bmi2" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "print_f32" | "println_f32" => {
+                self.check_builtin_args(callee, args, &[Type::F32], span);
+                return Type::Unit;
+            }
             "print_i64" | "println_i64" => {
                 if args.len() != 1 {
                     self.errors.push(Diagnostic::error(

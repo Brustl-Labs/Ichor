@@ -24,6 +24,9 @@ pub fn supports_program(mir: &MirProgram) -> bool {
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
     for func in &mir.functions {
+        if func.multiversion.is_some() {
+            return false;
+        }
         if !supports_type(&func.return_type) {
             return false;
         }
@@ -42,25 +45,35 @@ pub fn supports_program(mir: &MirProgram) -> bool {
         }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
-                if let MirStmt::Call { callee, .. } = stmt {
-                    if matches!(
-                        callee.as_str(),
-                        "print_f64"
-                            | "println_f64"
-                            | "mem_alloc"
-                            | "mem_realloc"
-                            | "mem_dealloc"
-                            | "mem_read_i64"
-                            | "mem_write_i64"
-                            | "mem_read_u64"
-                            | "mem_write_u64"
-                            | "mem_read_u8"
-                            | "mem_write_u8"
-                            | "mem_copy_bytes"
-                            | "mem_zero_bytes"
-                    ) {
-                        return false;
+                match stmt {
+                    MirStmt::SimdStore { .. } => return false,
+                    MirStmt::Assign(_, Rvalue::SimdOp { .. }) => return false,
+                    MirStmt::Call { callee, .. } => {
+                        if matches!(
+                            callee.as_str(),
+                            "print_f64"
+                                | "println_f64"
+                                | "print_f32"
+                                | "println_f32"
+                                | "cpu_has_avx2"
+                                | "cpu_has_fma"
+                                | "cpu_has_sse4_2"
+                                | "mem_alloc"
+                                | "mem_realloc"
+                                | "mem_dealloc"
+                                | "mem_read_i64"
+                                | "mem_write_i64"
+                                | "mem_read_u64"
+                                | "mem_write_u64"
+                                | "mem_read_u8"
+                                | "mem_write_u8"
+                                | "mem_copy_bytes"
+                                | "mem_zero_bytes"
+                        ) {
+                            return false;
+                        }
                     }
+                    _ => {}
                 }
             }
         }
@@ -78,7 +91,14 @@ fn supports_type(ty: &Type) -> bool {
             Type::I64 | Type::I32 | Type::U64 | Type::Bool
         ),
         Type::Struct(_) => true,
-        Type::F64 => false,
+        Type::I8
+        | Type::U8
+        | Type::I16
+        | Type::U16
+        | Type::U32
+        | Type::F32
+        | Type::F64
+        | Type::Simd { .. } => false,
     }
 }
 
@@ -578,8 +598,10 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                                 );
                             }
                         }
+                        Rvalue::SimdOp { .. } => {}
                     }
                 }
+                MirStmt::SimdStore { .. } => {}
             }
         }
         match &bb.terminator {
@@ -835,8 +857,10 @@ fn stmt_mentions_local(stmt: &MirStmt, lid: LocalId) -> bool {
                 Rvalue::ArrayInit { elems, .. } => {
                     elems.iter().any(|e| operand_mentions_local(e, lid))
                 }
+                Rvalue::SimdOp { .. } => false,
             }
         }
+        MirStmt::SimdStore { .. } => false,
     }
 }
 
@@ -1265,6 +1289,7 @@ fn emit_stmt(
             let ty = &func.locals[*lid].ty;
             emit_drop_local(asm, *lid, ty, layout, structs, call_fixups);
         }
+        MirStmt::SimdStore { .. } => {}
         MirStmt::Call { dest, callee, args } => {
             let extra_stack = args.len().saturating_sub(6);
             // If extra_stack is odd, push 8-byte alignment pad so rsp stays 16-byte aligned!
@@ -1925,7 +1950,7 @@ fn emit_load_operand_into(
     match op {
         Operand::ConstInt(v, _) => asm.emit_mov_r_imm64(dst, *v as u64),
         Operand::ConstBool(b) => asm.emit_mov_r_imm64(dst, if *b { 1 } else { 0 }),
-        Operand::Unit | Operand::ConstFloat(_) => asm.emit_xor_r32_r32(dst, dst),
+        Operand::Unit | Operand::ConstFloat(_, _) => asm.emit_xor_r32_r32(dst, dst),
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),
             Loc::Stack(off) => asm.emit_mov_r_mem(dst, Reg::Rbp, off),

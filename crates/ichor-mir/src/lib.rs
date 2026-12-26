@@ -54,6 +54,8 @@ pub struct MirFunction {
     pub name: String,
     pub params: Vec<LocalId>,
     pub return_type: Type,
+    pub multiversion: Option<Vec<String>>,
+    pub fast_math: bool,
     pub locals: Vec<LocalDecl>,
     pub blocks: Vec<BasicBlock>,
 }
@@ -83,6 +85,14 @@ pub enum MirStmt {
         callee: String,
         args: Vec<Operand>,
     },
+    SimdStore {
+        base_ptr: Operand,
+        offset: Operand,
+        mask: Option<Operand>,
+        value: Operand,
+        arr_len: usize,
+        vec_ty: Type,
+    },
     Drop(LocalId),
 }
 
@@ -107,11 +117,105 @@ pub enum Place {
 #[derive(Debug, Clone)]
 pub enum Operand {
     ConstInt(i64, Type),
-    ConstFloat(f64),
+    ConstFloat(f64, Type),
     ConstBool(bool),
     Unit,
     Copy(Place),
     Move(LocalId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimdReduceOp {
+    Add,
+    Mul,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Debug, Clone)]
+pub enum SimdOp {
+    Splat {
+        value: Operand,
+        vec_ty: Type,
+    },
+    FromArray {
+        array: Operand,
+        vec_ty: Type,
+    },
+    ToArray {
+        vector: Operand,
+        vec_ty: Type,
+    },
+    Extract {
+        vector: Operand,
+        lane: Operand,
+        vec_ty: Type,
+    },
+    Insert {
+        vector: Operand,
+        lane: Operand,
+        value: Operand,
+        vec_ty: Type,
+    },
+    Fma {
+        a: Operand,
+        b: Operand,
+        c: Operand,
+        vec_ty: Type,
+    },
+    Cmp {
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        vec_ty: Type,
+    },
+    Select {
+        mask: Operand,
+        on_true: Operand,
+        on_false: Operand,
+        vec_ty: Type,
+    },
+    MaskAny {
+        mask: Operand,
+        lanes: usize,
+    },
+    MaskAll {
+        mask: Operand,
+        lanes: usize,
+    },
+    MaskBitmask {
+        mask: Operand,
+        lanes: usize,
+    },
+    Reduce {
+        op: SimdReduceOp,
+        vector: Operand,
+        vec_ty: Type,
+    },
+    Shuffle {
+        a: Operand,
+        b: Operand,
+        indices: Vec<i32>,
+        vec_ty: Type,
+    },
+    Load {
+        base_ptr: Operand,
+        offset: Operand,
+        arr_len: usize,
+        vec_ty: Type,
+    },
+    MaskedLoad {
+        base_ptr: Operand,
+        offset: Operand,
+        mask: Operand,
+        default: Operand,
+        arr_len: usize,
+        vec_ty: Type,
+    },
+    CpuFeature(String),
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +245,7 @@ pub enum Rvalue {
         len: usize,
         elem_ty: Type,
     },
+    SimdOp(SimdOp),
 }
 
 #[derive(Debug, Clone)]
@@ -167,8 +272,15 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         Type::I64 | Type::U64 | Type::F64 | Type::Ref { .. } | Type::Box(_) => {
             TypeLayout { size: 8, align: 8 }
         }
-        Type::I32 => TypeLayout { size: 4, align: 4 },
-        Type::Bool | Type::Unit => TypeLayout { size: 1, align: 1 },
+        Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
+        Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit => TypeLayout { size: 1, align: 1 },
+        Type::Simd { elem, lanes } => {
+            let elem_l = layout_of(elem, structs);
+            let total = (elem_l.size * (*lanes)).max(1);
+            let align = total.next_power_of_two().min(32);
+            TypeLayout { size: total, align }
+        }
         Type::Struct(name) => structs
             .get(name)
             .map(|s| TypeLayout {
@@ -386,6 +498,8 @@ fn lower_fn(
         name: f.name.clone(),
         params,
         return_type: sig.return_type.clone(),
+        multiversion: sig.multiversion.clone(),
+        fast_math: sig.fast_math,
         locals: b.locals,
         blocks: b.blocks,
     }
@@ -744,7 +858,7 @@ impl<'a> MirBuilder<'a> {
 
         match &expr.kind {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
-            ExprKind::FloatLit(v) => Operand::ConstFloat(*v),
+            ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
             ExprKind::UnitLit => Operand::Unit,
             ExprKind::Ident(name) => {
@@ -815,6 +929,18 @@ impl<'a> MirBuilder<'a> {
                     ));
                     return Operand::Move(tmp);
                 }
+                if ichor_typeck::is_simd_builtin(callee)
+                    || matches!(
+                        callee.as_str(),
+                        "cpu_has_avx2"
+                            | "cpu_has_fma"
+                            | "cpu_has_sse4_2"
+                            | "cpu_has_bmi1"
+                            | "cpu_has_bmi2"
+                    )
+                {
+                    return self.lower_simd_call(callee, args, ty);
+                }
                 let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
                 if ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
@@ -837,6 +963,16 @@ impl<'a> MirBuilder<'a> {
                         Operand::Move(tmp)
                     }
                 }
+            }
+            ExprKind::SimdAssociatedCall { method, args, .. } => {
+                let callee = match method.as_str() {
+                    "splat" => "simd_splat",
+                    "from_array" => "simd_from_array",
+                    "load" => "simd_load",
+                    "load_masked" => "simd_load_masked",
+                    other => other,
+                };
+                self.lower_simd_call(callee, args, ty)
             }
             ExprKind::StructLit { name, fields } => {
                 let lowered_fields: Vec<(String, Operand)> = fields
@@ -902,6 +1038,245 @@ impl<'a> MirBuilder<'a> {
                 Operand::Copy(Place::Local(tmp))
             }
         }
+    }
+
+    fn lower_simd_call(&mut self, callee: &str, args: &[Expr], ty: Type) -> Operand {
+        if let Some(feat) = callee.strip_prefix("cpu_has_") {
+            let tmp = self.alloc_temp(Type::Bool);
+            self.push_stmt(MirStmt::Assign(
+                Place::Local(tmp),
+                Rvalue::SimdOp(SimdOp::CpuFeature(feat.to_string())),
+            ));
+            return Operand::Copy(Place::Local(tmp));
+        }
+
+        let arr_len_from_ref = |expr: &Expr| -> usize {
+            match self.typed.expr_types.get(&expr.id) {
+                Some(Type::Ref { inner, .. }) => match inner.as_ref() {
+                    Type::Array { len, .. } => *len,
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        };
+
+        let extract_indices = |expr: &Expr| -> Vec<i32> {
+            match &expr.kind {
+                ExprKind::ArrayLit(items) => items
+                    .iter()
+                    .map(|it| match it.kind {
+                        ExprKind::IntLit(v) => v as i32,
+                        _ => 0,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+
+        match callee {
+            "simd_store" => {
+                let arr_len = arr_len_from_ref(&args[0]);
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[2].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let base_ptr = self.lower_expr(&args[0]);
+                let offset = self.lower_expr(&args[1]);
+                let value = self.lower_expr(&args[2]);
+                self.push_stmt(MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask: None,
+                    value,
+                    arr_len,
+                    vec_ty,
+                });
+                return Operand::Unit;
+            }
+            "simd_store_masked" => {
+                let arr_len = arr_len_from_ref(&args[0]);
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[3].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let base_ptr = self.lower_expr(&args[0]);
+                let offset = self.lower_expr(&args[1]);
+                let mask = self.lower_expr(&args[2]);
+                let value = self.lower_expr(&args[3]);
+                self.push_stmt(MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask: Some(mask),
+                    value,
+                    arr_len,
+                    vec_ty,
+                });
+                return Operand::Unit;
+            }
+            _ => {}
+        }
+
+        let op = match callee {
+            "simd_splat" => SimdOp::Splat {
+                value: self.lower_expr(&args[0]),
+                vec_ty: ty.clone(),
+            },
+            "simd_from_array" => SimdOp::FromArray {
+                array: self.lower_expr(&args[0]),
+                vec_ty: ty.clone(),
+            },
+            "simd_to_array" => {
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[0].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                SimdOp::ToArray {
+                    vector: self.lower_expr(&args[0]),
+                    vec_ty,
+                }
+            }
+            "simd_extract" => {
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[0].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                SimdOp::Extract {
+                    vector: self.lower_expr(&args[0]),
+                    lane: self.lower_expr(&args[1]),
+                    vec_ty,
+                }
+            }
+            "simd_insert" => SimdOp::Insert {
+                vector: self.lower_expr(&args[0]),
+                lane: self.lower_expr(&args[1]),
+                value: self.lower_expr(&args[2]),
+                vec_ty: ty.clone(),
+            },
+            "simd_fma" => SimdOp::Fma {
+                a: self.lower_expr(&args[0]),
+                b: self.lower_expr(&args[1]),
+                c: self.lower_expr(&args[2]),
+                vec_ty: ty.clone(),
+            },
+            "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+                let cmp_op = match callee {
+                    "simd_eq" => BinaryOp::Eq,
+                    "simd_ne" => BinaryOp::Ne,
+                    "simd_lt" => BinaryOp::Lt,
+                    "simd_le" => BinaryOp::Le,
+                    "simd_gt" => BinaryOp::Gt,
+                    "simd_ge" => BinaryOp::Ge,
+                    _ => unreachable!(),
+                };
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[0].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                SimdOp::Cmp {
+                    op: cmp_op,
+                    lhs: self.lower_expr(&args[0]),
+                    rhs: self.lower_expr(&args[1]),
+                    vec_ty,
+                }
+            }
+            "simd_select" => SimdOp::Select {
+                mask: self.lower_expr(&args[0]),
+                on_true: self.lower_expr(&args[1]),
+                on_false: self.lower_expr(&args[2]),
+                vec_ty: ty.clone(),
+            },
+            "simd_any" | "simd_all" | "simd_bitmask" => {
+                let lanes = match self.typed.expr_types.get(&args[0].id) {
+                    Some(Type::Simd { lanes, .. }) => *lanes,
+                    _ => 4,
+                };
+                let mask = self.lower_expr(&args[0]);
+                match callee {
+                    "simd_any" => SimdOp::MaskAny { mask, lanes },
+                    "simd_all" => SimdOp::MaskAll { mask, lanes },
+                    _ => SimdOp::MaskBitmask { mask, lanes },
+                }
+            }
+            "simd_reduce_add"
+            | "simd_reduce_mul"
+            | "simd_reduce_min"
+            | "simd_reduce_max"
+            | "simd_reduce_and"
+            | "simd_reduce_or"
+            | "simd_reduce_xor" => {
+                let rop = match callee {
+                    "simd_reduce_add" => SimdReduceOp::Add,
+                    "simd_reduce_mul" => SimdReduceOp::Mul,
+                    "simd_reduce_min" => SimdReduceOp::Min,
+                    "simd_reduce_max" => SimdReduceOp::Max,
+                    "simd_reduce_and" => SimdReduceOp::And,
+                    "simd_reduce_or" => SimdReduceOp::Or,
+                    _ => SimdReduceOp::Xor,
+                };
+                let vec_ty = self
+                    .typed
+                    .expr_types
+                    .get(&args[0].id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                SimdOp::Reduce {
+                    op: rop,
+                    vector: self.lower_expr(&args[0]),
+                    vec_ty,
+                }
+            }
+            "simd_shuffle" => SimdOp::Shuffle {
+                a: self.lower_expr(&args[0]),
+                b: self.lower_expr(&args[1]),
+                indices: extract_indices(&args[2]),
+                vec_ty: ty.clone(),
+            },
+            "simd_swizzle" => {
+                let a = self.lower_expr(&args[0]);
+                let b = a.clone();
+                SimdOp::Shuffle {
+                    a,
+                    b,
+                    indices: extract_indices(&args[1]),
+                    vec_ty: ty.clone(),
+                }
+            }
+            "simd_load" => {
+                let arr_len = arr_len_from_ref(&args[0]);
+                SimdOp::Load {
+                    base_ptr: self.lower_expr(&args[0]),
+                    offset: self.lower_expr(&args[1]),
+                    arr_len,
+                    vec_ty: ty.clone(),
+                }
+            }
+            "simd_load_masked" => {
+                let arr_len = arr_len_from_ref(&args[0]);
+                SimdOp::MaskedLoad {
+                    base_ptr: self.lower_expr(&args[0]),
+                    offset: self.lower_expr(&args[1]),
+                    mask: self.lower_expr(&args[2]),
+                    default: self.lower_expr(&args[3]),
+                    arr_len,
+                    vec_ty: ty.clone(),
+                }
+            }
+            _ => unreachable!("unhandled simd intrinsic `{}`", callee),
+        };
+
+        let tmp = self.alloc_temp(ty);
+        self.push_stmt(MirStmt::Assign(Place::Local(tmp), Rvalue::SimdOp(op)));
+        Operand::Copy(Place::Local(tmp))
     }
 }
 

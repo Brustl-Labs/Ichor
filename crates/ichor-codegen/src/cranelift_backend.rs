@@ -23,6 +23,8 @@ void ichor_print_i64(int64_t v) { printf("%lld", (long long)v); }
 void ichor_println_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void ichor_print_f64(double v) { printf("%.6f", v); }
 void ichor_println_f64(double v) { printf("%.6f\n", v); }
+void ichor_print_f32(float v) { printf("%.6f", (double)v); }
+void ichor_println_f32(float v) { printf("%.6f\n", (double)v); }
 void ichor_print_bool(uint8_t v) { printf("%s", v ? "true" : "false"); }
 void ichor_println_bool(uint8_t v) { printf("%s\n", v ? "true" : "false"); }
 "#;
@@ -34,11 +36,14 @@ fn align_shift(align: usize) -> u8 {
 fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
     match ty {
         Type::I64 | Type::U64 => types::I64,
-        Type::I32 => types::I32,
+        Type::I32 | Type::U32 => types::I32,
+        Type::I16 | Type::U16 => types::I16,
+        Type::I8 | Type::U8 => types::I8,
+        Type::F32 => types::F32,
         Type::F64 => types::F64,
         Type::Bool | Type::Unit => types::I8,
         Type::Ref { .. } | Type::Box(_) => ptr_ty,
-        Type::Struct(_) | Type::Array { .. } => ptr_ty,
+        Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
     }
 }
 
@@ -84,6 +89,8 @@ struct ExternDecls {
     println_i64: FuncId,
     print_f64: FuncId,
     println_f64: FuncId,
+    print_f32: FuncId,
+    println_f32: FuncId,
     print_bool: FuncId,
     println_bool: FuncId,
 }
@@ -113,9 +120,60 @@ fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic>
         println_i64: decl("ichor_println_i64", &[types::I64], None)?,
         print_f64: decl("ichor_print_f64", &[types::F64], None)?,
         println_f64: decl("ichor_println_f64", &[types::F64], None)?,
+        print_f32: decl("ichor_print_f32", &[types::F32], None)?,
+        println_f32: decl("ichor_println_f32", &[types::F32], None)?,
         print_bool: decl("ichor_print_bool", &[types::I8], None)?,
         println_bool: decl("ichor_println_bool", &[types::I8], None)?,
     })
+}
+
+fn check_cranelift_supported(mir: &MirProgram) -> Result<(), Diagnostic> {
+    for func in &mir.functions {
+        if func.multiversion.is_some() {
+            return Err(Diagnostic::error(
+                "E0429",
+                "Cranelift backend does not support `#[multiversion]`; use `--backend=llvm` or `--backend=auto`",
+                Span::dummy(),
+            ));
+        }
+        if matches!(func.return_type, Type::Simd { .. })
+            || func.locals.iter().any(|l| matches!(l.ty, Type::Simd { .. }))
+        {
+            return Err(Diagnostic::error(
+                "E0429",
+                "Cranelift backend does not support portable `Simd<T, N>` vectors; use `--backend=llvm` or `--backend=auto`",
+                Span::dummy(),
+            ));
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                match stmt {
+                    MirStmt::SimdStore { .. }
+                    | MirStmt::Assign(_, Rvalue::SimdOp { .. }) => {
+                        return Err(Diagnostic::error(
+                            "E0429",
+                            "Cranelift backend does not support portable `Simd<T, N>` operations; use `--backend=llvm` or `--backend=auto`",
+                            Span::dummy(),
+                        ));
+                    }
+                    MirStmt::Call { callee, .. }
+                        if matches!(
+                            callee.as_str(),
+                            "cpu_has_avx2" | "cpu_has_fma" | "cpu_has_sse4_2"
+                        ) =>
+                    {
+                        return Err(Diagnostic::error(
+                            "E0429",
+                            "Cranelift backend does not support CPU feature intrinsics; use `--backend=llvm` or `--backend=auto`",
+                            Span::dummy(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compile_mir_into_module(
@@ -123,6 +181,7 @@ fn compile_mir_into_module(
     module: &mut ObjectModule,
     mut clif_dump: Option<&mut String>,
 ) -> Result<(), Diagnostic> {
+    check_cranelift_supported(mir)?;
     let ptr_ty = module.target_config().pointer_type();
     let cc = CallConv::SystemV;
     let externs = declare_externs(module)?;
@@ -397,6 +456,9 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 let (dst_addr, dst_ty) = self.lower_place_addr(place);
                 self.lower_rvalue_into(dst_addr, &dst_ty, rval);
             }
+            MirStmt::SimdStore { .. } => {
+                unreachable!("SIMD rejected by check_cranelift_supported");
+            }
         }
     }
 
@@ -439,6 +501,8 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
             "println_i64" => Some(self.externs.println_i64),
             "print_f64" => Some(self.externs.print_f64),
             "println_f64" => Some(self.externs.println_f64),
+            "print_f32" => Some(self.externs.print_f32),
+            "println_f32" => Some(self.externs.println_f32),
             "print_bool" => Some(self.externs.print_bool),
             "println_bool" => Some(self.externs.println_bool),
             _ => None,
@@ -518,7 +582,7 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 let (v, ty) = self.lower_scalar_operand(inner);
                 let res = match op {
                     UnaryOp::Neg => {
-                        if ty == Type::F64 {
+                        if matches!(ty, Type::F32 | Type::F64) {
                             self.builder.ins().fneg(v)
                         } else {
                             self.builder.ins().ineg(v)
@@ -644,11 +708,14 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
 
                 self.builder.switch_to_block(loop_exit);
             }
+            Rvalue::SimdOp { .. } => {
+                unreachable!("SIMD rejected by check_cranelift_supported");
+            }
         }
     }
 
     fn lower_binary_op(&mut self, op: BinaryOp, ty: &Type, lv: Value, rv: Value) -> Value {
-        if *ty == Type::F64 {
+        if matches!(ty, Type::F32 | Type::F64) {
             return match op {
                 BinaryOp::Add => self.builder.ins().fadd(lv, rv),
                 BinaryOp::Sub => self.builder.ins().fsub(lv, rv),
@@ -664,7 +731,7 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
             };
         }
 
-        let is_unsigned = *ty == Type::U64;
+        let is_unsigned = ty.is_unsigned();
         match op {
             BinaryOp::Add => self.builder.ins().iadd(lv, rv),
             BinaryOp::Sub => self.builder.ins().isub(lv, rv),
@@ -739,18 +806,57 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
         if src == dst {
             return val;
         }
+        let int_bits = |t: &Type| -> u32 {
+            match t {
+                Type::I8 | Type::U8 => 8,
+                Type::I16 | Type::U16 => 16,
+                Type::I32 | Type::U32 => 32,
+                Type::I64 | Type::U64 => 64,
+                _ => 64,
+            }
+        };
         match (src, dst) {
-            (Type::I64, Type::U64) | (Type::U64, Type::I64) => val,
-            (Type::I64 | Type::U64, Type::I32) => self.builder.ins().ireduce(types::I32, val),
-            (Type::I32, Type::I64 | Type::U64) => self.builder.ins().sextend(types::I64, val),
-            (Type::I64 | Type::I32, Type::F64) => self.builder.ins().fcvt_from_sint(types::F64, val),
-            (Type::U64, Type::F64) => self.builder.ins().fcvt_from_uint(types::F64, val),
-            (Type::F64, Type::I64) => self.builder.ins().fcvt_to_sint_sat(types::I64, val),
-            (Type::F64, Type::I32) => self.builder.ins().fcvt_to_sint_sat(types::I32, val),
-            (Type::F64, Type::U64) => self.builder.ins().fcvt_to_uint_sat(types::I64, val),
-            (Type::Bool, Type::I64 | Type::U64) => self.builder.ins().uextend(types::I64, val),
-            (Type::Bool, Type::I32) => self.builder.ins().uextend(types::I32, val),
-            (Type::I64 | Type::U64 | Type::I32, Type::Bool) => {
+            (a, b) if a.is_integer() && b.is_integer() => {
+                let sw = int_bits(a);
+                let dw = int_bits(b);
+                let dst_clif = clif_scalar_type(dst, self.ptr_ty);
+                if sw == dw {
+                    val
+                } else if sw > dw {
+                    self.builder.ins().ireduce(dst_clif, val)
+                } else if a.is_unsigned() {
+                    self.builder.ins().uextend(dst_clif, val)
+                } else {
+                    self.builder.ins().sextend(dst_clif, val)
+                }
+            }
+            (Type::F32, Type::F64) => self.builder.ins().fpromote(types::F64, val),
+            (Type::F64, Type::F32) => self.builder.ins().fdemote(types::F32, val),
+            (a, b) if a.is_integer() && b.is_float() => {
+                let dst_clif = clif_scalar_type(dst, self.ptr_ty);
+                if a.is_unsigned() {
+                    self.builder.ins().fcvt_from_uint(dst_clif, val)
+                } else {
+                    self.builder.ins().fcvt_from_sint(dst_clif, val)
+                }
+            }
+            (a, b) if a.is_float() && b.is_integer() => {
+                let dst_clif = clif_scalar_type(dst, self.ptr_ty);
+                if b.is_unsigned() {
+                    self.builder.ins().fcvt_to_uint_sat(dst_clif, val)
+                } else {
+                    self.builder.ins().fcvt_to_sint_sat(dst_clif, val)
+                }
+            }
+            (Type::Bool, b) if b.is_integer() => {
+                let dst_clif = clif_scalar_type(dst, self.ptr_ty);
+                if int_bits(b) == 8 {
+                    val
+                } else {
+                    self.builder.ins().uextend(dst_clif, val)
+                }
+            }
+            (a, Type::Bool) if a.is_integer() => {
                 self.builder.ins().icmp_imm(IntCC::NotEqual, val, 0)
             }
             _ => val,
@@ -861,7 +967,10 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 let cty = clif_scalar_type(ty, self.ptr_ty);
                 (self.builder.ins().iconst(cty, *v), ty.clone())
             }
-            Operand::ConstFloat(f) => (self.builder.ins().f64const(*f), Type::F64),
+            Operand::ConstFloat(f, Type::F32) => {
+                (self.builder.ins().f32const(*f as f32), Type::F32)
+            }
+            Operand::ConstFloat(f, _) => (self.builder.ins().f64const(*f), Type::F64),
             Operand::ConstBool(b) => (
                 self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
                 Type::Bool,
