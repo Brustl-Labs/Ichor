@@ -1,0 +1,106 @@
+==================
+Control flow, arrays, casts, and hex literals
+==================
+
+// Sieve snippet
+/* multi-line
+   block comment */
+fn demo() -> i64 {
+    let mut arr: [i64; 4] = [0; 4];
+    let mut i = 0;
+    while i < 4 {
+        if i == 2 {
+            arr[i] = 0x10 as i64;
+        } else {
+            arr[i] += 1;
+        }
+        i += 1;
+    }
+    return arr[2];
+}
+
+---
+
+(source_file
+  (line_comment)
+  (block_comment)
+  (function_definition
+    name: (identifier)
+    parameters: (parameter_list)
+    return_type: (primitive_type)
+    body: (block
+      (let_statement
+        name: (identifier)
+        type: (array_type
+          element: (primitive_type)
+          length: (integer_literal))
+        value: (array_repeat
+          value: (integer_literal)
+          length: (integer_literal)))
+      (let_statement
+        name: (identifier)
+        value: (integer_literal))
+      (while_statement
+        condition: (binary_expression
+          left: (identifier)
+          right: (integer_literal))
+        body: (block
+          (if_statement
+            condition: (binary_expression
+              left: (identifier)
+              right: (integer_literal))
+            consequence: (block
+              (assignment_statement
+                left: (index_expression
+                  value: (identifier)
+                  index: (identifier))
+                right: (cast_expression
+                  value: (integer_literal)
+                  type: (primitive_type))))
+            alternative: (block
+              (assignment_statement
+                left: (index_expression
+                  value: (identifier)
+                  index: (identifier))
+                right: (integer_literal))))
+          (assignment_statement
+            left: (identifier)
+            right: (integer_literal))))
+      (return_statement
+        (index_expression
+          value: (identifier)
+          index: (integer_literal))))))
+
+==================
+Struct literal and calls
+==================
+
+fn main() {
+    let pt = Point { x: 1, y: 2.5 };
+    println_i64(pt.x);
+}
+
+---
+
+(source_file
+  (function_definition
+    name: (identifier)
+    parameters: (parameter_list)
+    body: (block
+      (let_statement
+        name: (identifier)
+        value: (struct_literal
+          name: (identifier)
+          (field_initializer
+            name: (identifier)
+            value: (integer_literal))
+          (field_initializer
+            name: (identifier)
+            value: (float_literal))))
+      (expression_statement
+        (call_expression
+          function: (identifier)
+          arguments: (argument_list
+            (field_expression
+              value: (identifier)
+              field: (identifier))))))))

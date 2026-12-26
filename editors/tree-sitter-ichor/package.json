@@ -1,0 +1,29 @@
+{
+  "name": "tree-sitter-ichor",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Ichor systems programming language",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "ichor"
+  ],
+  "license": "MIT",
+  "main": "bindings/node",
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.ichor",
+      "file-types": [
+        "ichor"
+      ],
+      "highlights": "queries/highlights.scm",
+      "locals": "queries/locals.scm",
+      "folds": "queries/folds.scm",
+      "indents": "queries/indents.scm"
+    }
+  ]
+}

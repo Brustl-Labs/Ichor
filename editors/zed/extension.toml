@@ -1,0 +1,16 @@
+id = "ichor"
+name = "Ichor"
+description = "Syntax highlighting and zero-config incremental LSP 3.17 language support for Ichor (.ichor)"
+version = "0.1.0"
+schema_version = 1
+authors = ["Brustl Labs"]
+repository = "https://github.com/Brustl-Labs/Ichor"
+
+[grammars.ichor]
+repository = "https://github.com/Brustl-Labs/Ichor"
+rev = "main"
+path = "editors/tree-sitter-ichor"
+
+[language_servers.ichor-lsp]
+name = "Ichor Language Server"
+languages = ["Ichor"]

@@ -8,3 +8,10 @@ Cargo.lock
 benchmarks/bin/
 fuzz/target/
 fuzz/out/
+editors/tree-sitter-ichor/src/
+editors/tree-sitter-ichor/binding.gyp
+editors/tree-sitter-ichor/bindings/
+editors/tree-sitter-ichor/node_modules/
+editors/vscode/node_modules/
+editors/vscode/dist/
+editors/zed/target/
