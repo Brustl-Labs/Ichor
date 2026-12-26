@@ -836,7 +836,8 @@ pub fn compile_via_c(
     output_path: &Path,
     opt_level: u8,
     target: &TargetConfig,
-) -> Result<(), Diagnostic> {
+    resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
             || matches!(func.return_type, Type::Simd { .. })
@@ -849,8 +850,10 @@ pub fn compile_via_c(
             ));
         }
     }
+    let codegen_start = std::time::Instant::now();
     let c_src = generate_c(mir);
     let tmp_c = output_path.with_extension("ichor.c");
+    let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_c, &c_src).map_err(|e| {
         Diagnostic::error(
             "E0401",
@@ -866,57 +869,89 @@ pub fn compile_via_c(
         _ => "-O3",
     };
 
-    let compiler = find_c_compiler();
-    let mut cmd = Command::new(compiler);
-    cmd.arg("-std=c11").arg(opt_flag);
+    let uses_sync = program_uses_sync_intrinsics(mir);
+    let compiler = crate::linker::find_c_driver();
+    let mut compile_cmd = Command::new(compiler);
+    compile_cmd.arg("-std=c11").arg(opt_flag);
     if let Some(cpu) = &target.target_cpu {
-        cmd.arg(format!("-march={}", cpu));
+        compile_cmd.arg(format!("-march={}", cpu));
     }
     for feat in &target.target_features {
         if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
             if enabled {
-                cmd.arg(format!("-m{}", clang_name));
+                compile_cmd.arg(format!("-m{}", clang_name));
             } else {
-                cmd.arg(format!("-mno-{}", clang_name));
+                compile_cmd.arg(format!("-mno-{}", clang_name));
             }
         }
     }
     if target.fast_math {
-        cmd.arg("-ffast-math");
+        compile_cmd.arg("-ffast-math");
     } else {
-        cmd.arg("-ffp-contract=off");
+        compile_cmd.arg("-ffp-contract=off");
     }
-    if program_uses_sync_intrinsics(mir) {
-        cmd.arg("-pthread");
+    if uses_sync {
+        compile_cmd.arg("-pthread");
     }
-    let status = cmd.arg("-o").arg(output_path).arg(&tmp_c).output();
-
+    let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
     let _ = std::fs::remove_file(&tmp_c);
+    let codegen_us = codegen_start.elapsed().as_micros();
 
-    match status {
-        Ok(out) if out.status.success() => Ok(()),
+    match compile_status {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let _ = std::fs::remove_file(&tmp_o);
+            return Err(Diagnostic::error(
+                "E0402",
+                format!(
+                    "C backend compilation failed ({}): {}",
+                    compiler,
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Span::dummy(),
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_o);
+            return Err(Diagnostic::error(
+                "E0403",
+                format!("failed to invoke C compiler `{}`: {}", compiler, e),
+                Span::dummy(),
+            ));
+        }
+    }
+
+    let link_start = std::time::Instant::now();
+    let link_args =
+        resolved_linker.build_driver_link_args(compiler, crate::linker::default_link_threads());
+    let mut link_cmd = Command::new(compiler);
+    for arg in &link_args {
+        link_cmd.arg(arg);
+    }
+    link_cmd.arg(&tmp_o);
+    if uses_sync {
+        link_cmd.arg("-pthread");
+    }
+    let link_status = link_cmd.arg("-o").arg(output_path).output();
+    let link_us = link_start.elapsed().as_micros();
+    let _ = std::fs::remove_file(&tmp_o);
+
+    match link_status {
+        Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
         Ok(out) => Err(Diagnostic::error(
             "E0402",
             format!(
-                "C backend compilation failed ({}): {}",
+                "C backend linking failed ({} with {}): {}",
                 compiler,
+                resolved_linker.display_name,
                 String::from_utf8_lossy(&out.stderr)
             ),
             Span::dummy(),
         )),
         Err(e) => Err(Diagnostic::error(
             "E0403",
-            format!("failed to invoke C compiler `{}`: {}", compiler, e),
+            format!("failed to invoke C linker driver `{}`: {}", compiler, e),
             Span::dummy(),
         )),
     }
-}
-
-fn find_c_compiler() -> &'static str {
-    for cc in ["clang", "cc", "gcc"] {
-        if Command::new(cc).arg("--version").output().is_ok() {
-            return cc;
-        }
-    }
-    "cc"
 }

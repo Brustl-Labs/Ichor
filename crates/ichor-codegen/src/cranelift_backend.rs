@@ -1050,7 +1050,7 @@ fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
         )
     })?;
 
-    let cc = find_linker_driver();
+    let cc = crate::linker::find_c_driver();
     let res = Command::new(cc)
         .arg("-O2")
         .arg("-fPIC")
@@ -1086,22 +1086,15 @@ fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
     }
 }
 
-fn find_linker_driver() -> &'static str {
-    for cc in ["cc", "clang", "gcc"] {
-        if Command::new(cc).arg("--version").output().is_ok() {
-            return cc;
-        }
-    }
-    "cc"
-}
-
 /// Compiles Ichor MIR to a runnable `x86_64` ELF executable via Cranelift object emission
-/// and fast native linking.
+/// and fast native linking. Returns `(codegen_us, link_us)`.
 pub fn compile_via_cranelift(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
-) -> Result<(), Diagnostic> {
+    resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<(u128, u128), Diagnostic> {
+    let codegen_start = std::time::Instant::now();
     let obj_bytes = compile_to_object(mir, opt_level)?;
     let tmp_obj = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_obj, &obj_bytes).map_err(|e| {
@@ -1113,30 +1106,41 @@ pub fn compile_via_cranelift(
     })?;
 
     let rt_obj = ensure_runtime_shim_object()?;
-    let linker = find_linker_driver();
-    let status = Command::new(linker)
+    let codegen_us = codegen_start.elapsed().as_micros();
+
+    let link_start = std::time::Instant::now();
+    let driver = crate::linker::find_c_driver();
+    let link_args =
+        resolved_linker.build_driver_link_args(driver, crate::linker::default_link_threads());
+    let mut cmd = Command::new(driver);
+    for arg in &link_args {
+        cmd.arg(arg);
+    }
+    let status = cmd
         .arg(&tmp_obj)
         .arg(&rt_obj)
         .arg("-o")
         .arg(output_path)
         .output();
+    let link_us = link_start.elapsed().as_micros();
 
     let _ = std::fs::remove_file(&tmp_obj);
 
     match status {
-        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
         Ok(out) => Err(Diagnostic::error(
             "E0434",
             format!(
-                "Cranelift link failed ({}): {}",
-                linker,
+                "Cranelift link failed ({} with {}): {}",
+                driver,
+                resolved_linker.display_name,
                 String::from_utf8_lossy(&out.stderr)
             ),
             Span::dummy(),
         )),
         Err(e) => Err(Diagnostic::error(
             "E0435",
-            format!("failed to invoke linker `{}`: {}", linker, e),
+            format!("failed to invoke linker driver `{}`: {}", driver, e),
             Span::dummy(),
         )),
     }

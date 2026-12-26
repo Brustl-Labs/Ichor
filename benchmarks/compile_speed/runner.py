@@ -64,6 +64,7 @@ TIMINGS_FULL_RE = re.compile(
     r"borrowck=(?P<borrowck>[0-9.]+)ms\s+"
     r"mir=(?P<mir>[0-9.]+)ms\s+"
     r"codegen=(?P<codegen>[0-9.]+)ms\s+"
+    r"(?:link=(?P<link>[0-9.]+)ms(?:\s+\(linker=(?P<linker>[^)]+)\))?\s+)?"
     r"total=(?P<total>[0-9.]+)ms"
 )
 TIMINGS_CACHE_HIT_RE = re.compile(
@@ -208,7 +209,7 @@ def parse_ichor_timings(stderr_text: str) -> Optional[Dict[str, Any]]:
     """Parses Ichor `--timings` stderr output into a dictionary of phase ms."""
     m = TIMINGS_FULL_RE.search(stderr_text)
     if m:
-        return {
+        out: Dict[str, Any] = {
             "lex_ms": float(m.group("lex")),
             "parse_ms": float(m.group("parse")),
             "typeck_ms": float(m.group("typeck")),
@@ -218,6 +219,11 @@ def parse_ichor_timings(stderr_text: str) -> Optional[Dict[str, Any]]:
             "total_ms": float(m.group("total")),
             "cache_hit": False,
         }
+        if m.group("link") is not None:
+            out["link_ms"] = float(m.group("link"))
+        if m.group("linker") is not None:
+            out["linker"] = m.group("linker")
+        return out
     m_hit = TIMINGS_CACHE_HIT_RE.search(stderr_text)
     if m_hit:
         return {
@@ -237,7 +243,16 @@ def aggregate_phase_timings(records: Sequence[Dict[str, Any]]) -> Optional[Dict[
     """Computes per-phase medians across measured runs."""
     if not records:
         return None
-    keys = ["lex_ms", "parse_ms", "typeck_ms", "borrowck_ms", "mir_ms", "codegen_ms", "total_ms"]
+    keys = [
+        "lex_ms",
+        "parse_ms",
+        "typeck_ms",
+        "borrowck_ms",
+        "mir_ms",
+        "codegen_ms",
+        "link_ms",
+        "total_ms",
+    ]
     out: Dict[str, Any] = {}
     for k in keys:
         vals = [float(r[k]) for r in records if k in r]
