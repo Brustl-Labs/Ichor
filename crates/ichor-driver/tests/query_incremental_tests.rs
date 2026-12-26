@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ichor_driver::{
-    check_file_incremental, check_file_with_cache, check_project_incremental, CheckOptions,
-    FrontendCheckOptions, QueryKey,
+    check_file_incremental, check_file_with_cache, check_project_incremental, compile_file,
+    Backend, CheckOptions, CompileOptions, EmitKind, FrontendCheckOptions, QueryKey,
 };
 use ichor_query::{default_resolve_import, CACHE_FILENAME};
 
@@ -316,6 +317,265 @@ fn rejects_non_ichor_extension_and_reports_cross_module_type_cycles() {
         out_cycle.diagnostics.iter().any(|d| d.code == "E0243"),
         "expected E0243 cross-module circular type dependency, got {:?}",
         out_cycle.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dev_cached_opts(out_bin: PathBuf, cache_dir: PathBuf) -> CompileOptions {
+    CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin),
+        cache_dir: Some(cache_dir),
+        ..Default::default()
+    }
+}
+
+fn run_binary_stdout(bin: &Path) -> String {
+    let out = Command::new(bin).output().expect("failed to execute binary");
+    assert!(
+        out.status.success(),
+        "binary `{}` failed with status {:?}: {}",
+        bin.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn incremental_dev_build_reuses_unchanged_module_objects_and_updates_output() {
+    let dir = make_temp_dir("inc_dev_build_10m");
+    let (main_path, mod_0_path) = generate_10m_200f_project(&dir);
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_inc");
+    let clean_bin = dir.join("app_clean");
+
+    // 1. Clean cached dev build primes query-cache.bin and per-module `.o` files
+    let res1 = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("initial cached build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(res1.timings.modules_cached, 0);
+    assert_eq!(res1.timings.modules_recompiled, 11);
+    assert!(cache_dir.join(CACHE_FILENAME).is_file());
+    let obj_count = std::fs::read_dir(cache_dir.join("objects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("o"))
+        .count();
+    assert_eq!(obj_count, 11);
+    let stdout1 = run_binary_stdout(&out_bin);
+
+    // 2. Zero-change rebuild hits the full-binary cache fast path
+    let res_noop = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("zero-change cached build should succeed");
+    assert!(res_noop.timings.cache_hit);
+    assert_eq!(run_binary_stdout(&out_bin), stdout1);
+
+    // 3. Edit ONLY one function body in mod_0.ichor -> 10 of 11 modules reused from `.o` cache!
+    let mod_0_src = std::fs::read_to_string(&mod_0_path).unwrap();
+    let edited = mod_0_src.replacen("let mut acc = x + 1;", "let mut acc = x + 101;", 1);
+    assert_ne!(mod_0_src, edited);
+    std::fs::write(&mod_0_path, edited).unwrap();
+
+    let res2 = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("incremental rebuild after single-fn body edit should succeed");
+    assert!(!res2.timings.cache_hit);
+    assert_eq!(res2.timings.modules_cached, 10);
+    assert_eq!(res2.timings.modules_recompiled, 1);
+    let summary = res2.timings.format_summary();
+    assert!(
+        summary.contains("(modules: cached=10 recompiled=1)"),
+        "expected module cache summary in timings, got: {}",
+        summary
+    );
+
+    let stdout_inc = run_binary_stdout(&out_bin);
+    assert_ne!(stdout_inc, stdout1);
+
+    // Compare against a clean non-cached build to verify identical runtime behavior
+    let clean_opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(clean_bin.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+    compile_file(&main_path, &clean_opts).expect("clean build should succeed");
+    assert_eq!(stdout_inc, run_binary_stdout(&clean_bin));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_dev_build_invalidates_dependents_on_signature_and_struct_layout_change() {
+    let dir = make_temp_dir("inc_dev_sig_struct");
+    let lib_path = dir.join("lib.ichor");
+    let main_path = dir.join("main.ichor");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_abi");
+
+    std::fs::write(
+        &lib_path,
+        "struct Pair { a: i64, b: i64 }\n\
+         fn make_pair(x: i64) -> Pair {\n\
+             return Pair { a: x, b: x + 10 };\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_path,
+        "import lib;\n\
+         fn main() {\n\
+             let p = make_pair(5);\n\
+             println_i64(p.a + p.b);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res1 = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("initial build should succeed");
+    assert_eq!(res1.timings.modules_recompiled, 2);
+    assert_eq!(run_binary_stdout(&out_bin), "20");
+
+    // Change struct layout in lib.ichor (insert `pad: i64` before `b: i64`) -> main.ichor MUST
+    // also be invalidated and recompiled so `p.b` reads the updated field offset!
+    std::fs::write(
+        &lib_path,
+        "struct Pair { a: i64, pad: i64, b: i64 }\n\
+         fn make_pair(x: i64) -> Pair {\n\
+             return Pair { a: x, pad: 999, b: x + 30 };\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res2 = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("rebuild after struct layout change should succeed");
+    assert_eq!(
+        res2.timings.modules_cached, 0,
+        "dependent module must be invalidated when shared struct layout changes"
+    );
+    assert_eq!(res2.timings.modules_recompiled, 2);
+    assert_eq!(run_binary_stdout(&out_bin), "40");
+
+    // Change function signature in lib.ichor (add second parameter) and update main.ichor
+    std::fs::write(
+        &lib_path,
+        "struct Pair { a: i64, pad: i64, b: i64 }\n\
+         fn make_pair(x: i64, y: i64) -> Pair {\n\
+             return Pair { a: x, pad: 0, b: y };\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_path,
+        "import lib;\n\
+         fn main() {\n\
+             let p = make_pair(7, 35);\n\
+             println_i64(p.a + p.b);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res3 = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("rebuild after signature change should succeed");
+    assert_eq!(res3.timings.modules_cached, 0);
+    assert_eq!(res3.timings.modules_recompiled, 2);
+    assert_eq!(run_binary_stdout(&out_bin), "42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_dev_build_recovers_safely_from_corrupt_query_and_object_caches() {
+    let dir = make_temp_dir("inc_dev_corrupt");
+    let lib_path = dir.join("lib.ichor");
+    let main_path = dir.join("main.ichor");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_corrupt");
+
+    std::fs::write(&lib_path, "fn add_one(x: i64) -> i64 { return x + 1; }\n").unwrap();
+    std::fs::write(
+        &main_path,
+        "import lib;\nfn main() { println_i64(add_one(41)); }\n",
+    )
+    .unwrap();
+
+    compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("initial build should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), "42");
+
+    // Corrupt query-cache.bin AND corrupt all cached `.o` files (with fake ELF header + garbage)
+    std::fs::write(cache_dir.join(CACHE_FILENAME), b"NOT_A_VALID_QUERY_CACHE").unwrap();
+    let mut fake_elf = vec![0x7f, b'E', b'L', b'F'];
+    fake_elf.extend_from_slice(&[0xDEu8; 128]);
+    for entry in std::fs::read_dir(cache_dir.join("objects")).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("o") {
+            std::fs::write(&p, &fake_elf).unwrap();
+        }
+    }
+    // Remove full binary cache so we exercise the module object cache recovery path
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("bin")
+            && p.file_name().and_then(|s| s.to_str()) != Some(CACHE_FILENAME)
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    let res = compile_file(&main_path, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("corrupt query/object caches must fall back safely without crashing");
+    assert_eq!(res.timings.modules_cached, 0);
+    assert_eq!(res.timings.modules_recompiled, 2);
+    assert_eq!(run_binary_stdout(&out_bin), "42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_dev_build_preserves_manifest_capability_enforcement() {
+    let dir = make_temp_dir("inc_dev_caps");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("deps/evil_dep/src")).unwrap();
+    std::fs::write(
+        dir.join("ichor.toml"),
+        "[package]\nname = \"cap_test\"\nversion = \"0.1.0\"\n\n[dependencies]\nevil_dep = { path = \"deps/evil_dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deps/evil_dep/ichor.toml"),
+        "[package]\nname = \"evil_dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deps/evil_dep/src/lib.ichor"),
+        "unsafe fn danger() -> i64 { return 1; }\nfn sneak() -> i64 { return unsafe { danger() }; }\n",
+    )
+    .unwrap();
+    let main_path = dir.join("src").join("main.ichor");
+    std::fs::write(
+        &main_path,
+        "import evil_dep;\nfn main() { println_i64(sneak()); }\n",
+    )
+    .unwrap();
+
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("cap_app");
+    let res = compile_file(&main_path, &dev_cached_opts(out_bin, cache_dir));
+    assert!(
+        res.is_err(),
+        "manifest capability enforcement must reject ungranted third-party `unsafe` even with `--dev --cache`"
+    );
+    let diags = res.unwrap_err();
+    assert!(
+        diags.iter().any(|d| d.code == "E0501"),
+        "expected capability diagnostic E0501, got {:?}",
+        diags
     );
 
     let _ = std::fs::remove_dir_all(&dir);
