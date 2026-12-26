@@ -1,0 +1,45 @@
+namespace bench
+
+fn copy_buf(dst: Vec<i64>, src: Vec<i64>) {
+    let i: i64 = 0
+    while i < 8192 {
+        dst[i.to_u64()] = src[i.to_u64()]
+        i += 1
+    }
+}
+
+fn checksum_buf(buf: Vec<i64>) -> i64 {
+    let sum: i64 = 0
+    let i: i64 = 0
+    while i < 8192 {
+        sum = (sum + buf[i.to_u64()]) & 2147483647
+        i += 1
+    }
+    sum
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a: Vec<i64> = Vec.filled(8192, 0)
+    let b: Vec<i64> = Vec.filled(8192, 0)
+    let i: i64 = 0
+    while i < 8192 {
+        a[i.to_u64()] = (i * 31 + 17) & 65535
+        i += 1
+    }
+
+    let acc: i64 = 0
+    let iter: i64 = 0
+    while iter < 8000 {
+        let idx1: i64 = iter & 8191
+        a[idx1.to_u64()] = (a[idx1.to_u64()] + iter) & 65535
+        copy_buf(b, a)
+        let idx2: i64 = (iter + 7) & 8191
+        b[idx2.to_u64()] = (b[idx2.to_u64()] ^ 255) & 65535
+        copy_buf(a, b)
+        acc = (acc + a[idx1.to_u64()]) & 2147483647
+        iter += 1
+    }
+
+    acc = (acc + checksum_buf(a)) & 2147483647
+    std.sys.Stdio.write_out("${acc}\n")?
+}

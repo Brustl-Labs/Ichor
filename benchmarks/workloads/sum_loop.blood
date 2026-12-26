@@ -1,0 +1,18 @@
+namespace bench
+
+fn lcg_checksum(iters: i64) -> i64 {
+    let state: i64 = 1234567
+    let acc: i64 = 0
+    let i: i64 = 0
+    while i < iters {
+        state = (state * 1103515245 + 12345) & 2147483647
+        acc = (acc + (state & 1023)) & 2147483647
+        i += 1
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let result = lcg_checksum(50000000)
+    std.sys.Stdio.write_out("${result}\n")?
+}
