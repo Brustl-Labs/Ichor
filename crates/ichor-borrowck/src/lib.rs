@@ -27,7 +27,7 @@ pub fn check_single_fn_borrows(fn_def: &FnDef, typed: &TypedProgram) -> Vec<Diag
 pub fn check_single_fn_borrows_with_expr_types(
     fn_def: &FnDef,
     typed: &TypedProgram,
-    expr_types: &HashMap<usize, Type>,
+    expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
@@ -318,7 +318,7 @@ struct VarInfo {
 
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
-    expr_types: &'a HashMap<usize, Type>,
+    expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -334,7 +334,7 @@ impl<'a> BorrowChecker<'a> {
 
     fn with_modes(
         typed: &'a TypedProgram,
-        expr_types: &'a HashMap<usize, Type>,
+        expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
         param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
         uses_normative_modes: bool,
     ) -> Self {
@@ -358,8 +358,14 @@ impl<'a> BorrowChecker<'a> {
     fn type_contains_ref_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
             Type::Ref { .. } => true,
-            Type::Box(inner) => self.type_contains_ref_inner(inner, visited),
+            Type::Box(inner) | Type::Slice(inner) => self.type_contains_ref_inner(inner, visited),
             Type::Array { elem, .. } => self.type_contains_ref_inner(elem, visited),
+            Type::Tuple(elems) => elems
+                .iter()
+                .any(|e| self.type_contains_ref_inner(e, visited)),
+            Type::Generic { args, .. } => args
+                .iter()
+                .any(|a| self.type_contains_ref_inner(a, visited)),
             Type::Struct(name) => {
                 if !visited.insert(name.clone()) {
                     return false;
@@ -368,6 +374,26 @@ impl<'a> BorrowChecker<'a> {
                     for (_, fty) in &sinfo.fields {
                         if self.type_contains_ref_inner(fty, visited) {
                             return true;
+                        }
+                    }
+                }
+                false
+            }
+            Type::Enum(name) => {
+                if !visited.insert(format!("enum::{}", name)) {
+                    return false;
+                }
+                if let Some(einfo) = self.typed.enums.get(name) {
+                    for v in &einfo.variants {
+                        for fty in &v.tuple_fields {
+                            if self.type_contains_ref_inner(fty, visited) {
+                                return true;
+                            }
+                        }
+                        for (_, fty) in &v.struct_fields {
+                            if self.type_contains_ref_inner(fty, visited) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -382,7 +408,7 @@ impl<'a> BorrowChecker<'a> {
             for (idx, (name, mutable, ty)) in sig.params.iter().enumerate() {
                 let is_arena = is_arena_type(ty);
                 let mut origins = BTreeSet::new();
-                if matches!(ty, Type::Ref { .. }) {
+                if self.type_contains_ref(ty) {
                     origins.insert(Origin::Param {
                         name: name.clone(),
                         is_arena,
@@ -751,7 +777,7 @@ impl<'a> BorrowChecker<'a> {
                 ..
             } => {
                 let ty = self.expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
 
@@ -781,7 +807,7 @@ impl<'a> BorrowChecker<'a> {
             StmtKind::LetPat { pat, init, .. } => {
                 let ty = self
                     .expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 self.check_expr(init, false);
@@ -797,7 +823,7 @@ impl<'a> BorrowChecker<'a> {
 
                     let is_ref_target = target_meta
                         .as_ref()
-                        .map(|(ty, _, _)| matches!(ty, Type::Ref { .. }))
+                        .map(|(ty, _, _)| self.type_contains_ref(ty))
                         .unwrap_or(false);
 
                     if is_ref_target {
@@ -829,11 +855,11 @@ impl<'a> BorrowChecker<'a> {
                 if let ExprKind::Ident(target_name) = &target.kind {
                     if self.typed.statics.contains_key(target_name) {
                         let val_ty = self.expr_types
-                            .get(&value.id)
+                            .get(&value.key())
                             .cloned()
                             .unwrap_or(Type::Unit);
                         let val_origins = self.infer_expr_origins(value);
-                        if matches!(val_ty, Type::Ref { .. }) || !val_origins.is_empty() {
+                        if self.type_contains_ref(&val_ty) || !val_origins.is_empty() {
                             let mut diag = Diagnostic::error(
                                 "E0604",
                                 format!(
@@ -857,6 +883,45 @@ impl<'a> BorrowChecker<'a> {
                             }
                             self.errors.push(diag);
                         }
+                    }
+                }
+
+                // Indirect assignments (`*out = ...`, `s.r = ...`, `arr[i] = ...`):
+                // enforce scope escape checks and propagate origins to the destination place.
+                if matches!(
+                    target.kind,
+                    ExprKind::Deref(_)
+                        | ExprKind::FieldAccess { .. }
+                        | ExprKind::TupleIndex { .. }
+                        | ExprKind::Index { .. }
+                ) {
+                    let target_ty = self
+                        .expr_types
+                        .get(&target.key())
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    let val_ty = self
+                        .expr_types
+                        .get(&value.key())
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    if self.type_contains_ref(&target_ty) || self.type_contains_ref(&val_ty) {
+                        let (target_label, target_depth, local_targets, holder) =
+                            self.resolve_indirect_assign_target(target);
+                        let new_origins = self.check_expr_for_binding(value, holder.as_deref());
+                        self.check_assign_target(target, stmt.span);
+                        self.check_scope_escape(
+                            &target_label,
+                            target_depth,
+                            &new_origins,
+                            value.span,
+                        );
+                        for lname in local_targets {
+                            if let Some(info) = self.find_var_mut(&lname) {
+                                info.origins.extend(new_origins.iter().cloned());
+                            }
+                        }
+                        return;
                     }
                 }
 
@@ -898,18 +963,17 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             StmtKind::While { cond, body } => {
+                const MAX_WHILE_FIXPOINT_ITERS: usize = 8;
                 self.check_expr(cond, false);
                 let before_loop = self.scopes.clone();
                 let err_count_before = self.errors.len();
+                let mut current_state = before_loop;
+                let mut converged = false;
 
-                self.check_block(body, false);
-                let after_iter1 = self.scopes.clone();
-
-                // Check if any outer variable was moved or had origins updated during iteration 1.
-                // If so, run a second bounded iteration pass (O(1) passes total -> linear time)
-                // to catch cross-iteration use-after-move and loop-carried aliasing bugs.
-                let outer_moved = has_outer_move(&before_loop, &after_iter1);
-                if outer_moved {
+                // Run a bounded monotonic fixed-point analysis over VarState, moved_paths,
+                // origins, and active borrows to catch cross-iteration use-after-move and
+                // loop-carried mutable aliasing while remaining O(1) bounded per loop.
+                for iter in 0..MAX_WHILE_FIXPOINT_ITERS {
                     let existing_err_keys: HashSet<(&'static str, Span)> = self.errors
                         [err_count_before..]
                         .iter()
@@ -917,24 +981,48 @@ impl<'a> BorrowChecker<'a> {
                         .collect();
                     let err_mark = self.errors.len();
 
-                    // Simulate entering iteration 2 with post-iteration-1 state
-                    self.scopes = after_iter1.clone();
-                    self.check_expr(cond, false);
+                    self.scopes = current_state.clone();
+                    if iter > 0 {
+                        self.check_expr(cond, false);
+                    }
                     self.check_block(body, false);
 
-                    // Deduplicate any errors already reported in iteration 1 at the exact same span
-                    let mut deduped = Vec::new();
-                    for diag in self.errors.drain(err_mark..) {
-                        if !existing_err_keys.contains(&(diag.code, diag.span)) {
-                            deduped.push(diag);
+                    if iter > 0 {
+                        let mut deduped = Vec::new();
+                        for diag in self.errors.drain(err_mark..) {
+                            if !existing_err_keys.contains(&(diag.code, diag.span)) {
+                                deduped.push(diag);
+                            }
                         }
+                        self.errors.extend(deduped);
                     }
-                    self.errors.extend(deduped);
+
+                    let after_iter = self.scopes.clone();
+                    let next_state = merge_branch_states(current_state.clone(), after_iter);
+                    if loop_states_equal(&current_state, &next_state) {
+                        current_state = next_state;
+                        converged = true;
+                        break;
+                    }
+                    current_state = next_state;
                 }
 
-                // After the loop, a `while` body may have executed 0 or more times,
-                // so merge `after_iter1` with `before_loop`.
-                self.scopes = merge_branch_states(after_iter1, before_loop);
+                if !converged {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0305",
+                            "borrow or origin state in `while` loop did not converge within iteration bound",
+                            stmt.span,
+                        )
+                        .with_note(
+                            "simplify loop-carried reference reassignments so borrow origins stabilize",
+                            None,
+                        ),
+                    );
+                }
+
+                // After the loop, `current_state` is the conservative join of 0 or more iterations.
+                self.scopes = current_state;
             }
             StmtKind::For { pat, iter, body } => {
                 self.check_expr(iter, false);
@@ -1030,13 +1118,13 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_escaping_return(&mut self, expr: &Expr) {
         let ty = self.expr_types
-            .get(&expr.id)
+            .get(&expr.key())
             .cloned()
             .unwrap_or(Type::Unit);
-        if !matches!(ty, Type::Ref { .. }) {
+        let origins = self.infer_expr_origins(expr);
+        if !self.type_contains_ref(&ty) && origins.is_empty() {
             return;
         }
-        let origins = self.infer_expr_origins(expr);
         for origin in origins {
             match origin {
                 Origin::Arena {
@@ -1086,27 +1174,220 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn temporary_origin(&self, span: Span) -> BTreeSet<Origin> {
+        let mut out = BTreeSet::new();
+        out.insert(Origin::Local {
+            name: "<temporary>".to_string(),
+            scope_depth: self.scopes.len().saturating_sub(1),
+            decl_span: span,
+        });
+        out
+    }
+
+    fn resolve_indirect_assign_target(
+        &self,
+        target: &Expr,
+    ) -> (String, usize, Vec<String>, Option<String>) {
+        match &target.kind {
+            ExprKind::Deref(inner) => {
+                let inner_ty = self
+                    .expr_types
+                    .get(&inner.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                match inner_ty {
+                    Type::Ref { .. } => {
+                        let ptr_origins = self.infer_expr_origins(inner);
+                        let label = format!(
+                            "*{}",
+                            root_place_name(inner).unwrap_or_else(|| "ref".to_string())
+                        );
+                        if !ptr_origins.is_empty() {
+                            let target_depth = ptr_origins
+                                .iter()
+                                .map(|o| o.scope_depth())
+                                .min()
+                                .unwrap_or(0);
+                            let local_targets: Vec<String> = ptr_origins
+                                .iter()
+                                .filter_map(|o| match o {
+                                    Origin::Local { name, .. } | Origin::Arena { name, .. } => {
+                                        Some(name.clone())
+                                    }
+                                    Origin::Param { .. } => None,
+                                })
+                                .collect();
+                            let holder = local_targets
+                                .first()
+                                .cloned()
+                                .or_else(|| root_place_name(inner));
+                            (label, target_depth, local_targets, holder)
+                        } else {
+                            let holder = root_place_name(inner);
+                            (label, 0, Vec::new(), holder)
+                        }
+                    }
+                    Type::RawPtr { .. } => {
+                        let label = format!(
+                            "*{}",
+                            root_place_name(inner).unwrap_or_else(|| "ptr".to_string())
+                        );
+                        (label, 0, Vec::new(), root_place_name(inner))
+                    }
+                    _ => self.resolve_indirect_assign_target(inner),
+                }
+            }
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => {
+                let base_ty = self
+                    .expr_types
+                    .get(&base.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                if matches!(base_ty, Type::Ref { .. }) {
+                    let ptr_origins = self.infer_expr_origins(base);
+                    let label = root_place_name(base).unwrap_or_else(|| "ref".to_string());
+                    if !ptr_origins.is_empty() {
+                        let target_depth = ptr_origins
+                            .iter()
+                            .map(|o| o.scope_depth())
+                            .min()
+                            .unwrap_or(0);
+                        let local_targets: Vec<String> = ptr_origins
+                            .iter()
+                            .filter_map(|o| match o {
+                                Origin::Local { name, .. } | Origin::Arena { name, .. } => {
+                                    Some(name.clone())
+                                }
+                                Origin::Param { .. } => None,
+                            })
+                            .collect();
+                        let holder = local_targets
+                            .first()
+                            .cloned()
+                            .or_else(|| root_place_name(base));
+                        (label, target_depth, local_targets, holder)
+                    } else {
+                        (label, 0, Vec::new(), root_place_name(base))
+                    }
+                } else {
+                    self.resolve_indirect_assign_target(base)
+                }
+            }
+            ExprKind::Ident(name) => {
+                if let Some((_, info)) = self.find_var(name) {
+                    let depth = if !info.is_local { 0 } else { info.scope_depth };
+                    let local_targets = if info.is_local {
+                        vec![name.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    (name.clone(), depth, local_targets, Some(name.clone()))
+                } else {
+                    (name.clone(), 0, Vec::new(), Some(name.clone()))
+                }
+            }
+            _ => ("<target>".to_string(), 0, Vec::new(), None),
+        }
+    }
+
+    fn register_shared_borrows_for_origins(
+        &mut self,
+        origins: &BTreeSet<Origin>,
+        holder_name: &str,
+        span: Span,
+    ) {
+        for origin in origins {
+            if let Some(info) = self.find_var_mut(origin.name()) {
+                if !info.borrows.iter().any(|b| b.kind == BorrowKind::Mut) {
+                    info.borrows.push(ActiveBorrow {
+                        kind: BorrowKind::Shared,
+                        holder: Some(holder_name.to_string()),
+                        span,
+                    });
+                }
+            }
+        }
+    }
+
     /// Deterministic local origin inference for any expression without mutating checker state.
     fn infer_expr_origins(&self, expr: &Expr) -> BTreeSet<Origin> {
         match &expr.kind {
-            ExprKind::Borrow { expr: inner, .. } => {
+            ExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } => {
                 if let Some(name) = root_place_name(inner) {
                     self.origins_for_place_borrow(&name)
-                } else {
+                } else if !*mutable && is_const_literal(inner) {
                     BTreeSet::new()
+                } else {
+                    self.temporary_origin(expr.span)
                 }
             }
             ExprKind::Ident(name) => self
                 .find_var(name)
                 .map(|(_, info)| info.origins.clone())
                 .unwrap_or_default(),
-            ExprKind::Cast { expr: inner, .. } => self.infer_expr_origins(inner),
+            ExprKind::Cast { expr: inner, .. } | ExprKind::Move(inner) => {
+                self.infer_expr_origins(inner)
+            }
+            ExprKind::StructLit { fields, .. } => {
+                let mut out = BTreeSet::new();
+                for (_, fe) in fields {
+                    out.extend(self.infer_expr_origins(fe));
+                }
+                out
+            }
+            ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) => {
+                let mut out = BTreeSet::new();
+                for e in elems {
+                    out.extend(self.infer_expr_origins(e));
+                }
+                out
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.infer_expr_origins(value),
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => {
+                let expr_ty = self
+                    .expr_types
+                    .get(&expr.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                if self.type_contains_ref(&expr_ty) {
+                    self.infer_expr_origins(base)
+                } else {
+                    BTreeSet::new()
+                }
+            }
+            ExprKind::BlockExpr(block) | ExprKind::UnsafeBlock(block) => block
+                .tail_expr
+                .as_ref()
+                .map(|tail| self.infer_expr_origins(tail))
+                .unwrap_or_default(),
+            ExprKind::IfExpr {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                let mut out = then_block
+                    .tail_expr
+                    .as_ref()
+                    .map(|tail| self.infer_expr_origins(tail))
+                    .unwrap_or_default();
+                if let Some(eb) = else_branch {
+                    out.extend(self.infer_expr_origins(eb));
+                }
+                out
+            }
             ExprKind::Call { callee, args, .. } => {
                 let mut out = BTreeSet::new();
                 if let Some(sig) = self.typed.functions.get(callee) {
-                    if matches!(sig.return_type, Type::Ref { .. }) {
+                    if self.type_contains_ref(&sig.return_type) {
                         for (idx, (_, _, param_ty)) in sig.params.iter().enumerate() {
-                            if matches!(param_ty, Type::Ref { .. }) {
+                            if self.type_contains_ref(param_ty) {
                                 if let Some(arg) = args.get(idx) {
                                     out.extend(self.infer_expr_origins(arg));
                                 }
@@ -1152,7 +1433,7 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Deref(inner) => {
                 let inner_ty = self.expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -1202,7 +1483,7 @@ impl<'a> BorrowChecker<'a> {
                     self.check_expr(index, false);
                 }
                 let base_ty = self.expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if matches!(base_ty, Type::Ref { mutable: false, .. }) {
@@ -1266,6 +1547,7 @@ impl<'a> BorrowChecker<'a> {
                     self.record_borrow(
                         name,
                         &path,
+                        Some(inner),
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -1276,7 +1558,12 @@ impl<'a> BorrowChecker<'a> {
                     );
                     origins
                 } else {
-                    BTreeSet::new()
+                    self.check_expr(inner, false);
+                    if !*mutable && is_const_literal(inner) {
+                        BTreeSet::new()
+                    } else {
+                        self.temporary_origin(expr.span)
+                    }
                 }
             }
             ExprKind::Ident(name) => {
@@ -1298,20 +1585,21 @@ impl<'a> BorrowChecker<'a> {
                                 // Shared `view T` was copied: register shared borrows held by
                                 // `holder_name` on each underlying origin so they remain protected
                                 // even after `name` expires.
-                                for origin in &origins {
-                                    if let Some(info) = self.find_var_mut(origin.name()) {
-                                        if !info
-                                            .borrows
-                                            .iter()
-                                            .any(|b| b.kind == BorrowKind::Mut)
-                                        {
-                                            info.borrows.push(ActiveBorrow {
-                                                kind: BorrowKind::Shared,
-                                                holder: Some(holder_name.to_string()),
-                                                span: expr.span,
-                                            });
-                                        }
-                                    }
+                                self.register_shared_borrows_for_origins(
+                                    &origins,
+                                    holder_name,
+                                    expr.span,
+                                );
+                            }
+                            other if self.type_contains_ref(&other) || !origins.is_empty() => {
+                                if !other.is_copy() {
+                                    self.transfer_borrows_holder(name, holder_name);
+                                } else {
+                                    self.register_shared_borrows_for_origins(
+                                        &origins,
+                                        holder_name,
+                                        expr.span,
+                                    );
                                 }
                             }
                             _ => {}
@@ -1332,6 +1620,42 @@ impl<'a> BorrowChecker<'a> {
                     all_origins.extend(origins);
                 }
                 all_origins
+            }
+            ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) => {
+                let mut all_origins = BTreeSet::new();
+                for e in elems {
+                    let origins = self.check_expr_for_binding(e, holder);
+                    all_origins.extend(origins);
+                }
+                all_origins
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.check_expr_for_binding(value, holder),
+            ExprKind::FieldAccess { .. }
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::Index { .. } => {
+                let expr_ty = self
+                    .expr_types
+                    .get(&expr.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let origins = self.infer_expr_origins(expr);
+                self.check_expr(expr, false);
+                if let Some(holder_name) = holder {
+                    if self.type_contains_ref(&expr_ty) || !origins.is_empty() {
+                        if !expr_ty.is_copy() {
+                            if let Some(root) = root_place_name(expr) {
+                                self.transfer_borrows_holder(&root, holder_name);
+                            }
+                        } else {
+                            self.register_shared_borrows_for_origins(
+                                &origins,
+                                holder_name,
+                                expr.span,
+                            );
+                        }
+                    }
+                }
+                origins
             }
             _ => {
                 self.check_expr(expr, false);
@@ -1356,7 +1680,7 @@ impl<'a> BorrowChecker<'a> {
             if let Some(arg) = args.get(1) {
                 let scope_holder = self.concurrency_scopes.last().cloned();
                 let arg_ty = self.expr_types
-                    .get(&arg.id)
+                    .get(&arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if let ExprKind::Borrow {
@@ -1398,6 +1722,7 @@ impl<'a> BorrowChecker<'a> {
                         self.record_borrow(
                             &name,
                             &path,
+                            Some(inner),
                             if *mutable {
                                 BorrowKind::Mut
                             } else {
@@ -1459,7 +1784,7 @@ impl<'a> BorrowChecker<'a> {
         if callee == "spawn_detached" {
             if let Some(arg) = args.get(1) {
                 let arg_ty = self.expr_types
-                    .get(&arg.id)
+                    .get(&arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(arg);
@@ -1501,6 +1826,7 @@ impl<'a> BorrowChecker<'a> {
                         self.record_borrow(
                             &name,
                             &path,
+                            Some(inner),
                             if *mutable {
                                 BorrowKind::Mut
                             } else {
@@ -1517,7 +1843,7 @@ impl<'a> BorrowChecker<'a> {
             }
             if let Some(val_arg) = args.get(1) {
                 let val_ty = self.expr_types
-                    .get(&val_arg.id)
+                    .get(&val_arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(val_arg);
@@ -1549,7 +1875,7 @@ impl<'a> BorrowChecker<'a> {
         let sig = self.typed.functions.get(callee).cloned();
         let returns_ref = sig
             .as_ref()
-            .map(|s| matches!(s.return_type, Type::Ref { .. }))
+            .map(|s| self.type_contains_ref(&s.return_type))
             .unwrap_or(false);
         let reborrow_first = matches!(callee, "simd_store" | "simd_store_masked");
 
@@ -1560,7 +1886,7 @@ impl<'a> BorrowChecker<'a> {
             let param_is_ref = sig
                 .as_ref()
                 .and_then(|s| s.params.get(idx))
-                .map(|(_, _, t)| matches!(t, Type::Ref { .. }))
+                .map(|(_, _, t)| self.type_contains_ref(t))
                 .unwrap_or(false);
             let contributes_to_return = returns_ref && param_is_ref;
 
@@ -1584,6 +1910,7 @@ impl<'a> BorrowChecker<'a> {
                     self.record_borrow(
                         &name,
                         &path,
+                        Some(inner),
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -1593,12 +1920,24 @@ impl<'a> BorrowChecker<'a> {
                         arg.span,
                     );
                     temp_holders.push((h, contributes_to_return));
+                } else {
+                    self.check_expr(inner, false);
+                    if contributes_to_return && (*mutable || !is_const_literal(inner)) {
+                        returned_origins.extend(self.temporary_origin(arg.span));
+                    }
                 }
             } else if let ExprKind::MutArg(inner) = &arg.kind {
                 if let Some(name) = root_place_name(inner) {
                     let h = format!("__call_borrow_{}", arg.id);
                     let path = self.owned_place_path(inner);
-                    self.record_borrow(&name, &path, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    self.record_borrow(
+                        &name,
+                        &path,
+                        Some(inner),
+                        BorrowKind::Mut,
+                        Some(h.clone()),
+                        arg.span,
+                    );
                     temp_holders.push((h, contributes_to_return));
                 } else {
                     self.check_expr(inner, true);
@@ -1613,7 +1952,14 @@ impl<'a> BorrowChecker<'a> {
                 if let Some(name) = root_place_name(arg) {
                     let h = format!("__call_borrow_{}", arg.id);
                     let path = self.owned_place_path(arg);
-                    self.record_borrow(&name, &path, BorrowKind::Shared, Some(h.clone()), arg.span);
+                    self.record_borrow(
+                        &name,
+                        &path,
+                        None,
+                        BorrowKind::Shared,
+                        Some(h.clone()),
+                        arg.span,
+                    );
                     temp_holders.push((h, contributes_to_return));
                 }
             } else if reborrow_first && idx == 0 {
@@ -1621,7 +1967,14 @@ impl<'a> BorrowChecker<'a> {
                 if let Some(name) = root_place_name(arg) {
                     let h = format!("__call_borrow_{}", arg.id);
                     let path = self.owned_place_path(arg);
-                    self.record_borrow(&name, &path, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    self.record_borrow(
+                        &name,
+                        &path,
+                        None,
+                        BorrowKind::Mut,
+                        Some(h.clone()),
+                        arg.span,
+                    );
                     temp_holders.push((h, false));
                 }
             } else {
@@ -1640,20 +1993,21 @@ impl<'a> BorrowChecker<'a> {
                                 self.transfer_borrows_holder(arg_name, holder_name);
                             }
                             Some(Type::Ref { mutable: false, .. }) => {
-                                for origin in &arg_origins {
-                                    if let Some(info) = self.find_var_mut(origin.name()) {
-                                        if !info
-                                            .borrows
-                                            .iter()
-                                            .any(|b| b.kind == BorrowKind::Mut)
-                                        {
-                                            info.borrows.push(ActiveBorrow {
-                                                kind: BorrowKind::Shared,
-                                                holder: Some(holder_name.to_string()),
-                                                span: arg.span,
-                                            });
-                                        }
-                                    }
+                                self.register_shared_borrows_for_origins(
+                                    &arg_origins,
+                                    holder_name,
+                                    arg.span,
+                                );
+                            }
+                            Some(other) if self.type_contains_ref(&other) || !arg_origins.is_empty() => {
+                                if !other.is_copy() {
+                                    self.transfer_borrows_holder(arg_name, holder_name);
+                                } else {
+                                    self.register_shared_borrows_for_origins(
+                                        &arg_origins,
+                                        holder_name,
+                                        arg.span,
+                                    );
                                 }
                             }
                             _ => {}
@@ -1690,7 +2044,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 let inner_ty = self
                     .expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -1709,7 +2063,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::FieldAccess { base, field } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match base_ty {
@@ -1736,7 +2090,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Index { base, .. } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let through_ref = matches!(base_ty, Type::Ref { .. })
@@ -1906,14 +2260,82 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn check_mut_borrow_pointee(&self, place: &Expr) -> Result<(), (&'static str, String)> {
+        match &place.kind {
+            ExprKind::Deref(inner) => match self.expr_types.get(&inner.key()) {
+                Some(Type::Ref { mutable: false, .. }) => Err((
+                    "E0304",
+                    "cannot borrow as mutable through immutable reference `view T` (`&T`)"
+                        .to_string(),
+                )),
+                Some(Type::RawPtr { mutable: false, .. }) => Err((
+                    "E0304",
+                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
+                )),
+                Some(Type::Ref { mutable: true, .. }) => {
+                    if matches!(inner.kind, ExprKind::Ident(_)) {
+                        Ok(())
+                    } else {
+                        self.check_mut_borrow_pointee(inner)
+                    }
+                }
+                Some(Type::RawPtr { mutable: true, .. }) => Ok(()),
+                Some(Type::Box(_)) => self.check_mut_borrow_pointee(inner),
+                _ => Ok(()),
+            },
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.key()) {
+                Some(Type::Ref { mutable: false, .. }) => Err((
+                    "E0304",
+                    "cannot borrow as mutable through immutable reference `view T` (`&T`)"
+                        .to_string(),
+                )),
+                Some(Type::RawPtr { mutable: false, .. }) => Err((
+                    "E0304",
+                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
+                )),
+                Some(Type::Ref { mutable: true, .. }) => {
+                    if matches!(base.kind, ExprKind::Ident(_)) {
+                        Ok(())
+                    } else {
+                        self.check_mut_borrow_pointee(base)
+                    }
+                }
+                _ => self.check_mut_borrow_pointee(base),
+            },
+            ExprKind::Ident(name) => {
+                if let Some((_, info)) = self.find_var(name) {
+                    if !info.mutable {
+                        return Err((
+                            "E0303",
+                            format!(
+                                "cannot borrow `{}` as mutable, as it is not declared as mutable",
+                                name
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn record_borrow(
         &mut self,
         target: &str,
         path: &[PlaceProj],
+        place: Option<&Expr>,
         kind: BorrowKind,
         holder: Option<String>,
         span: Span,
     ) {
+        let mut_pointee_err = if kind == BorrowKind::Mut {
+            place.and_then(|p| self.check_mut_borrow_pointee(p).err())
+        } else {
+            None
+        };
         let mut err = None;
         if let Some(info) = self.find_var_mut(target) {
             match info.state {
@@ -1947,9 +2369,12 @@ impl<'a> BorrowChecker<'a> {
                             Diagnostic::error("E0301", msg, span)
                                 .with_note("value moved here", Some(mspan)),
                         );
+                    } else if let Some((code, msg)) = mut_pointee_err {
+                        err = Some(Diagnostic::error(code, msg, span));
                     } else {
-                        let can_mut =
-                            info.mutable || matches!(info.ty, Type::Ref { mutable: true, .. });
+                        let can_mut = place.is_some()
+                            || info.mutable
+                            || matches!(info.ty, Type::Ref { mutable: true, .. });
                         if kind == BorrowKind::Mut && !can_mut {
                             err = Some(Diagnostic::error(
                                 "E0303",
@@ -2006,7 +2431,7 @@ impl<'a> BorrowChecker<'a> {
     /// `in_place_ctx`: true when reading through a deref/field/index without moving the base.
     fn check_expr(&mut self, expr: &Expr, in_place_ctx: bool) {
         if self.expr_types
-            .get(&expr.id)
+            .get(&expr.key())
             .map(|t| t.is_error())
             .unwrap_or(false)
         {
@@ -2158,6 +2583,7 @@ impl<'a> BorrowChecker<'a> {
                     self.record_borrow(
                         &name,
                         &path,
+                        Some(inner),
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -2166,12 +2592,14 @@ impl<'a> BorrowChecker<'a> {
                         Some(temp_holder),
                         expr.span,
                     );
+                } else {
+                    self.check_expr(inner, false);
                 }
             }
             ExprKind::Deref(inner) => {
                 if !in_place_ctx {
                     let res_ty = self.expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let is_move = !res_ty.is_copy();
@@ -2269,6 +2697,7 @@ impl<'a> BorrowChecker<'a> {
                             self.record_borrow(
                                 &name,
                                 &path,
+                                Some(inner),
                                 if *mutable {
                                     BorrowKind::Mut
                                 } else {
@@ -2295,7 +2724,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::FieldAccess { base, field } => {
                 if !in_place_ctx {
                     let field_ty = self.expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let is_move = !field_ty.is_copy();
@@ -2364,7 +2793,7 @@ impl<'a> BorrowChecker<'a> {
                 if !in_place_ctx {
                     let elem_ty = self
                         .expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     if !elem_ty.is_copy() {
@@ -2459,7 +2888,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 let scrut_ty = self
                     .expr_types
-                    .get(&scrutinee.id)
+                    .get(&scrutinee.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 self.check_expr(scrutinee, true);
@@ -2545,33 +2974,44 @@ impl<'a> BorrowChecker<'a> {
     }
 }
 
-fn has_outer_move(
-    before: &[HashMap<String, VarInfo>],
-    after: &[HashMap<String, VarInfo>],
+fn loop_states_equal(
+    a: &[HashMap<String, VarInfo>],
+    b: &[HashMap<String, VarInfo>],
 ) -> bool {
-    for (scope_before, scope_after) in before.iter().zip(after.iter()) {
-        for (name, info_before) in scope_before {
-            if let Some(info_after) = scope_after.get(name) {
-                if info_before.state == VarState::Initialized
-                    && info_after.state != VarState::Initialized
-                {
-                    return true;
-                }
-                for (path, state_after) in &info_after.moved_paths {
-                    let state_before = info_before
-                        .moved_paths
-                        .get(path)
-                        .unwrap_or(&VarState::Initialized);
-                    if *state_before == VarState::Initialized
-                        && *state_after != VarState::Initialized
-                    {
-                        return true;
-                    }
-                }
+    if a.len() != b.len() {
+        return false;
+    }
+    for (scope_a, scope_b) in a.iter().zip(b.iter()) {
+        if scope_a.len() != scope_b.len() {
+            return false;
+        }
+        for (name, info_a) in scope_a {
+            let Some(info_b) = scope_b.get(name) else {
+                return false;
+            };
+            if info_a.state != info_b.state
+                || info_a.moved_paths != info_b.moved_paths
+                || info_a.origins != info_b.origins
+                || info_a.borrows.len() != info_b.borrows.len()
+                || info_a.borrows.iter().any(|br| !info_b.borrows.contains(br))
+            {
+                return false;
             }
         }
     }
-    false
+    true
+}
+
+fn is_const_literal(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::StringLit(_)
+            | ExprKind::UnitLit
+    )
 }
 
 fn root_place_name(expr: &Expr) -> Option<String> {
@@ -2886,13 +3326,13 @@ mod tests {
 
         let pat_span = Span::new(10, 11);
         let mut expr_types = HashMap::new();
-        expr_types.insert(1, Type::Enum("Wrap".to_string()));
-        expr_types.insert(2, Type::Struct("Payload".to_string()));
-        expr_types.insert(3, Type::Unit);
-        expr_types.insert(4, Type::Struct("Payload".to_string()));
-        expr_types.insert(5, Type::Unit);
-        expr_types.insert(6, Type::Unit);
-        expr_types.insert(7, Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(1)), Type::Enum("Wrap".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::Struct("Payload".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(3)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(4)), Type::Struct("Payload".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(7)), Type::Unit);
 
         let mut pattern_binding_types = HashMap::new();
         pattern_binding_types.insert((pat_span, "p".to_string()), Type::Struct("Payload".to_string()));
@@ -2939,10 +3379,12 @@ mod tests {
                 body: Block {
                     stmts: vec![Stmt {
                         kind: StmtKind::Expr(Expr {
-                            id: 7,
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(7),
                             kind: ExprKind::Match {
                                 scrutinee: Box::new(Expr {
-                                    id: 1,
+                                    module_id: ModuleId::ROOT,
+                                    id: LocalExprId(1),
                                     kind: ExprKind::Ident("w".to_string()),
                                     span: Span::new(1, 2),
                                 }),
@@ -2962,17 +3404,20 @@ mod tests {
                                     },
                                     guard: None,
                                     body: Expr {
-                                        id: 6,
+                                        module_id: ModuleId::ROOT,
+                                        id: LocalExprId(6),
                                         kind: ExprKind::BlockExpr(Block {
                                             stmts: vec![
                                                 Stmt {
                                                     kind: StmtKind::Expr(Expr {
-                                                        id: 3,
+                                                        module_id: ModuleId::ROOT,
+                                                        id: LocalExprId(3),
                                                         kind: ExprKind::Call {
                                                             callee: "consume".to_string(),
                                                             type_args: Vec::new(),
                                                             args: vec![Expr {
-                                                                id: 2,
+                                                                module_id: ModuleId::ROOT,
+                                                                id: LocalExprId(2),
                                                                 kind: ExprKind::Ident("p".to_string()),
                                                                 span: Span::new(20, 21),
                                                             }],
@@ -2983,12 +3428,14 @@ mod tests {
                                                 },
                                                 Stmt {
                                                     kind: StmtKind::Expr(Expr {
-                                                        id: 5,
+                                                        module_id: ModuleId::ROOT,
+                                                        id: LocalExprId(5),
                                                         kind: ExprKind::Call {
                                                             callee: "consume".to_string(),
                                                             type_args: Vec::new(),
                                                             args: vec![Expr {
-                                                                id: 4,
+                                                                module_id: ModuleId::ROOT,
+                                                                id: LocalExprId(4),
                                                                 kind: ExprKind::Ident("p".to_string()),
                                                                 span: Span::new(30, 31),
                                                             }],

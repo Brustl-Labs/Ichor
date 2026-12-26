@@ -1,5 +1,39 @@
 use ichor_span::Span;
 
+/// Stable identifier for a `.ichor` module within a compilation or query session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ModuleId(pub u32);
+
+impl ModuleId {
+    /// Default module ID used for single-file parses and tests.
+    pub const ROOT: ModuleId = ModuleId(0);
+    /// Reserved module ID for compiler-synthesized expressions (e.g. AST lowering).
+    pub const SYNTHETIC: ModuleId = ModuleId(u32::MAX);
+    /// Reserved module ID for built-in prelude expressions.
+    pub const PRELUDE: ModuleId = ModuleId(u32::MAX - 1);
+    /// Reserved module ID for generated test harness expressions.
+    pub const TEST_HARNESS: ModuleId = ModuleId(u32::MAX - 2);
+}
+
+/// Module-local expression identifier allocated starting from 0 within each parsed module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct LocalExprId(pub u32);
+
+impl std::fmt::Display for ModuleId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Display for LocalExprId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Globally unique composite expression key across all modules in a program.
+pub type ExprKey = (ModuleId, LocalExprId);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -530,9 +564,17 @@ pub enum StmtKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
-    pub id: usize,
+    pub module_id: ModuleId,
+    pub id: LocalExprId,
     pub kind: ExprKind,
     pub span: Span,
+}
+
+impl Expr {
+    #[inline]
+    pub fn key(&self) -> ExprKey {
+        (self.module_id, self.id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

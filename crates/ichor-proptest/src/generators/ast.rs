@@ -260,14 +260,16 @@ fn gen_stmt(rng: &mut TestRng, cfg: &AstGenConfig, depth: usize) -> Stmt {
 
 fn gen_lvalue(rng: &mut TestRng, max_array_len: usize) -> Expr {
     let base = Expr {
-        id: 0,
+        module_id: ModuleId::ROOT,
+        id: LocalExprId(0),
         kind: ExprKind::Ident(gen_ident(rng)),
         span: DUMMY_SPAN,
     };
     match rng.gen_inclusive_usize(0, 3) {
         0 => base,
         1 => Expr {
-            id: 0,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(0),
             kind: ExprKind::FieldAccess {
                 base: Box::new(base),
                 field: gen_ident(rng),
@@ -275,7 +277,8 @@ fn gen_lvalue(rng: &mut TestRng, max_array_len: usize) -> Expr {
             span: DUMMY_SPAN,
         },
         2 => Expr {
-            id: 0,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(0),
             kind: ExprKind::Index {
                 base: Box::new(base),
                 index: Box::new(gen_expr(rng, 1, max_array_len)),
@@ -283,7 +286,8 @@ fn gen_lvalue(rng: &mut TestRng, max_array_len: usize) -> Expr {
             span: DUMMY_SPAN,
         },
         _ => Expr {
-            id: 0,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(0),
             kind: ExprKind::Deref(Box::new(base)),
             span: DUMMY_SPAN,
         },
@@ -400,7 +404,8 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
         }
     };
     Expr {
-        id: 0,
+        module_id: ModuleId::ROOT,
+        id: LocalExprId(0),
         kind,
         span: DUMMY_SPAN,
     }

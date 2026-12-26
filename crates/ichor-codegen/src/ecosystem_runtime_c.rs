@@ -1,5 +1,5 @@
 /// Isolated C11 runtime bridge for Ichor's built-in ecosystem modules:
-/// - `std/net/tcp`   (`eco_tcp_*`: POSIX IPv4 loopback sockets)
+/// - `std/net/tcp`   (`eco_tcp_*`: dual-stack IPv4/IPv6 + DNS sockets on POSIX & Win32)
 /// - `std/db/sqlite` (`eco_sqlite_*`: dynamic `dlopen` SQLite3 C ABI bridge)
 /// - `std/ui/gpu`    (`eco_gpu_*`: headless RGBA8 software GPU surface & rasterizer)
 /// - `eco_io_*`      (byte-slice stdout helper)
@@ -15,15 +15,32 @@ pub const ECO_RUNTIME_BODY: &str = r#"
 #define ICHOR_RT_API static inline
 #endif
 
-#include <arpa/inet.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 
 /* ============================================================================
  * 1. Byte/Text Output Helper (eco_io_*)
@@ -37,106 +54,386 @@ ICHOR_RT_API int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len) {
 }
 
 /* ============================================================================
- * 2. POSIX TCP / Loopback Socket Bridge (eco_tcp_*)
+ * 2. Hardened Dual-Stack IPv4/IPv6 + DNS TCP Socket Bridge (eco_tcp_*)
+ *    POSIX: getaddrinfo, AF_INET/AF_INET6, SOCK_CLOEXEC/FD_CLOEXEC,
+ *           EINTR retry loops, SO_NOSIGPIPE (macOS/BSD) & MSG_NOSIGNAL (Linux)
+ *    Win32: Winsock2 (WSAStartup, closesocket, SO_RCVTIMEO/SO_SNDTIMEO)
  * ============================================================================ */
 
+#ifdef _WIN32
+static int ichor_eco_wsa_started = 0;
+
+static int ichor_eco_tcp_init(void) {
+    if (ichor_eco_wsa_started) return 0;
+    WSADATA wsa;
+    int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (rc != 0) return -rc;
+    ichor_eco_wsa_started = 1;
+    return 0;
+}
+
+static int64_t ichor_eco_tcp_last_err(void) {
+    int e = WSAGetLastError();
+    return e > 0 ? -(int64_t)e : -1;
+}
+
+static void ichor_eco_tcp_close_raw(int64_t fd) {
+    if (fd >= 0) closesocket((SOCKET)fd);
+}
+
+static void ichor_eco_tcp_configure_fd(int64_t fd, int nodelay) {
+    if (nodelay) {
+        int one = 1;
+        setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+    }
+}
+#else
+static int ichor_eco_tcp_init(void) {
+    return 0;
+}
+
+static int64_t ichor_eco_tcp_last_err(void) {
+    int e = errno;
+    return e > 0 ? -(int64_t)e : -1;
+}
+
+static void ichor_eco_tcp_close_raw(int64_t fd) {
+    if (fd >= 0) close((int)fd);
+}
+
+static void ichor_eco_tcp_set_cloexec(int fd) {
+#ifndef SOCK_CLOEXEC
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+#else
+    (void)fd;
+#endif
+}
+
+static void ichor_eco_tcp_configure_fd(int64_t fd, int nodelay) {
+    int sfd = (int)fd;
+    if (nodelay) {
+        int one = 1;
+        setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        setsockopt(sfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+}
+#endif
+
+static int ichor_eco_tcp_copy_host(uint64_t host_ptr, int64_t host_len, char* out, size_t out_cap) {
+    if (host_ptr == 0 || host_len <= 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if ((size_t)host_len >= out_cap) return -1;
+    const char* src = (const char*)(uintptr_t)host_ptr;
+    for (int64_t i = 0; i < host_len; i++) {
+        if (src[i] == '\0') return -1;
+        out[i] = src[i];
+    }
+    out[host_len] = '\0';
+    return 1;
+}
+
+ICHOR_RT_API int64_t ichor_eco_tcp_listen(uint64_t host_ptr, int64_t host_len, int64_t port) {
+    if (port < 0 || port > 65535) return -EINVAL;
+    int init_rc = ichor_eco_tcp_init();
+    if (init_rc < 0) return init_rc;
+
+    char host_buf[256];
+    int has_host = ichor_eco_tcp_copy_host(host_ptr, host_len, host_buf, sizeof(host_buf));
+    if (has_host < 0) return -EINVAL;
+
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    struct addrinfo* res = NULL;
+    int gai_rc = getaddrinfo(has_host ? host_buf : NULL, port_buf, &hints, &res);
+    if (gai_rc != 0 || res == NULL) {
+        return -EINVAL;
+    }
+
+    int64_t last_err = -EINVAL;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+#ifdef _WIN32
+        SOCKET s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        int64_t fd = (int64_t)s;
+        int opt = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+        if (rp->ai_family == AF_INET6 && (!has_host || strcmp(host_buf, "::") == 0)) {
+            int v6only = 0;
+            setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+        }
+        if (bind(s, rp->ai_addr, (int)rp->ai_addrlen) == SOCKET_ERROR) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw(fd);
+            continue;
+        }
+        if (listen(s, 128) == SOCKET_ERROR) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw(fd);
+            continue;
+        }
+        freeaddrinfo(res);
+        return fd;
+#else
+        int stype = rp->ai_socktype;
+#ifdef SOCK_CLOEXEC
+        stype |= SOCK_CLOEXEC;
+#endif
+        int fd = socket(rp->ai_family, stype, rp->ai_protocol);
+        if (fd < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        ichor_eco_tcp_set_cloexec(fd);
+        int opt = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        if (rp->ai_family == AF_INET6 && (!has_host || strcmp(host_buf, "::") == 0)) {
+            int v6only = 0;
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
+        ichor_eco_tcp_configure_fd((int64_t)fd, 0);
+        if (bind(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw((int64_t)fd);
+            continue;
+        }
+        if (listen(fd, 128) < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw((int64_t)fd);
+            continue;
+        }
+        freeaddrinfo(res);
+        return (int64_t)fd;
+#endif
+    }
+
+    freeaddrinfo(res);
+    return last_err;
+}
+
+ICHOR_RT_API int64_t ichor_eco_tcp_connect(uint64_t host_ptr, int64_t host_len, int64_t port) {
+    if (port <= 0 || port > 65535) return -EINVAL;
+    int init_rc = ichor_eco_tcp_init();
+    if (init_rc < 0) return init_rc;
+
+    char host_buf[256];
+    int has_host = ichor_eco_tcp_copy_host(host_ptr, host_len, host_buf, sizeof(host_buf));
+    if (has_host <= 0) return -EINVAL;
+
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo* res = NULL;
+    int gai_rc = getaddrinfo(host_buf, port_buf, &hints, &res);
+    if (gai_rc != 0 || res == NULL) {
+        return -EINVAL;
+    }
+
+    int64_t last_err = -EINVAL;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+#ifdef _WIN32
+        SOCKET s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        int64_t fd = (int64_t)s;
+        ichor_eco_tcp_configure_fd(fd, 1);
+        if (connect(s, rp->ai_addr, (int)rp->ai_addrlen) == SOCKET_ERROR) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw(fd);
+            continue;
+        }
+        freeaddrinfo(res);
+        return fd;
+#else
+        int stype = rp->ai_socktype;
+#ifdef SOCK_CLOEXEC
+        stype |= SOCK_CLOEXEC;
+#endif
+        int fd = socket(rp->ai_family, stype, rp->ai_protocol);
+        if (fd < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        ichor_eco_tcp_set_cloexec(fd);
+        ichor_eco_tcp_configure_fd((int64_t)fd, 1);
+        int rc;
+        do {
+            rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0 && errno != EISCONN) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw((int64_t)fd);
+            continue;
+        }
+        freeaddrinfo(res);
+        return (int64_t)fd;
+#endif
+    }
+
+    freeaddrinfo(res);
+    return last_err;
+}
+
 ICHOR_RT_API int64_t ichor_eco_tcp_listen_loopback(int64_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -errno;
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)(port > 0 ? port : 0));
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    if (listen(fd, 64) < 0) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    return (int64_t)fd;
+    static const char lo[] = "127.0.0.1";
+    return ichor_eco_tcp_listen((uint64_t)(uintptr_t)lo, 9, port > 0 ? port : 0);
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_local_port(int64_t fd) {
     if (fd < 0) return -EBADF;
-    struct sockaddr_in addr;
-    socklen_t len = sizeof(addr);
-    if (getsockname((int)fd, (struct sockaddr*)&addr, &len) < 0) {
-        return -errno;
+    struct sockaddr_storage addr;
+    memset(&addr, 0, sizeof(addr));
+    socklen_t len = (socklen_t)sizeof(addr);
+#ifdef _WIN32
+    if (getsockname((SOCKET)fd, (struct sockaddr*)&addr, &len) == SOCKET_ERROR) {
+        return ichor_eco_tcp_last_err();
     }
-    return (int64_t)ntohs(addr.sin_port);
+#else
+    if (getsockname((int)fd, (struct sockaddr*)&addr, &len) < 0) {
+        return ichor_eco_tcp_last_err();
+    }
+#endif
+    if (addr.ss_family == AF_INET) {
+        return (int64_t)ntohs(((const struct sockaddr_in*)&addr)->sin_port);
+    }
+    if (addr.ss_family == AF_INET6) {
+        return (int64_t)ntohs(((const struct sockaddr_in6*)&addr)->sin6_port);
+    }
+    return -EINVAL;
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_accept(int64_t listen_fd) {
     if (listen_fd < 0) return -EBADF;
-    struct sockaddr_in peer;
-    socklen_t len = sizeof(peer);
-    int cfd = accept((int)listen_fd, (struct sockaddr*)&peer, &len);
-    if (cfd < 0) return -errno;
-    int one = 1;
-    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_storage peer;
+    socklen_t len = (socklen_t)sizeof(peer);
+#ifdef _WIN32
+    SOCKET cfd = accept((SOCKET)listen_fd, (struct sockaddr*)&peer, &len);
+    if (cfd == INVALID_SOCKET) return ichor_eco_tcp_last_err();
+    ichor_eco_tcp_configure_fd((int64_t)cfd, 1);
     return (int64_t)cfd;
+#else
+    int cfd;
+    do {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        cfd = accept4((int)listen_fd, (struct sockaddr*)&peer, &len, SOCK_CLOEXEC);
+#else
+        cfd = accept((int)listen_fd, (struct sockaddr*)&peer, &len);
+#endif
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) return ichor_eco_tcp_last_err();
+#if !(defined(__linux__) && defined(SOCK_CLOEXEC))
+    {
+        int flags = fcntl(cfd, F_GETFD);
+        if (flags >= 0) {
+            (void)fcntl(cfd, F_SETFD, flags | FD_CLOEXEC);
+        }
+    }
+#endif
+    ichor_eco_tcp_configure_fd((int64_t)cfd, 1);
+    return (int64_t)cfd;
+#endif
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_connect_loopback(int64_t port) {
-    if (port <= 0 || port > 65535) return -EINVAL;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return -errno;
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    return (int64_t)fd;
+    static const char lo[] = "127.0.0.1";
+    return ichor_eco_tcp_connect((uint64_t)(uintptr_t)lo, 9, port);
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_send(int64_t fd, uint64_t ptr, int64_t len) {
     if (fd < 0) return -EBADF;
     if (ptr == 0 || len <= 0) return 0;
-#ifdef MSG_NOSIGNAL
-    ssize_t n = send((int)fd, (const void*)(uintptr_t)ptr, (size_t)len, MSG_NOSIGNAL);
-#else
-    ssize_t n = send((int)fd, (const void*)(uintptr_t)ptr, (size_t)len, 0);
-#endif
-    if (n < 0) return -errno;
+#ifdef _WIN32
+    int n = send((SOCKET)fd, (const char*)(uintptr_t)ptr, (int)len, 0);
+    if (n == SOCKET_ERROR) return ichor_eco_tcp_last_err();
     return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+#ifdef MSG_NOSIGNAL
+        n = send((int)fd, (const void*)(uintptr_t)ptr, (size_t)len, MSG_NOSIGNAL);
+#else
+        n = send((int)fd, (const void*)(uintptr_t)ptr, (size_t)len, 0);
+#endif
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return ichor_eco_tcp_last_err();
+    return (int64_t)n;
+#endif
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_recv(int64_t fd, uint64_t ptr, int64_t len) {
     if (fd < 0) return -EBADF;
     if (ptr == 0 || len <= 0) return 0;
-    ssize_t n = recv((int)fd, (void*)(uintptr_t)ptr, (size_t)len, 0);
-    if (n < 0) return -errno;
+#ifdef _WIN32
+    int n = recv((SOCKET)fd, (char*)(uintptr_t)ptr, (int)len, 0);
+    if (n == SOCKET_ERROR) return ichor_eco_tcp_last_err();
     return (int64_t)n;
+#else
+    ssize_t n;
+    do {
+        n = recv((int)fd, (void*)(uintptr_t)ptr, (size_t)len, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return ichor_eco_tcp_last_err();
+    return (int64_t)n;
+#endif
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_set_timeout_ms(int64_t fd, int64_t ms) {
     if (fd < 0) return -EBADF;
+    if (ms < 0) return -EINVAL;
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    if (setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv)) == SOCKET_ERROR) {
+        return ichor_eco_tcp_last_err();
+    }
+    if (setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv)) == SOCKET_ERROR) {
+        return ichor_eco_tcp_last_err();
+    }
+    return 0;
+#else
     struct timeval tv;
     tv.tv_sec = ms / 1000;
     tv.tv_usec = (ms % 1000) * 1000;
-    if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) return -errno;
-    if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) return -errno;
+    if (setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) return ichor_eco_tcp_last_err();
+    if (setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) return ichor_eco_tcp_last_err();
     return 0;
+#endif
 }
 
 ICHOR_RT_API int64_t ichor_eco_tcp_close(int64_t fd) {
     if (fd < 0) return -EBADF;
-    if (close((int)fd) < 0) return -errno;
+#ifdef _WIN32
+    if (closesocket((SOCKET)fd) == SOCKET_ERROR) return ichor_eco_tcp_last_err();
     return 0;
+#else
+    if (close((int)fd) < 0) return ichor_eco_tcp_last_err();
+    return 0;
+#endif
 }
 
 /* ============================================================================

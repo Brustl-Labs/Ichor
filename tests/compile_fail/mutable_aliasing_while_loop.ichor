@@ -1,0 +1,18 @@
+// category: mutable-aliasing
+// description: Loop-carried mutable borrow reassignment creating simultaneous mutable aliases on iteration 2
+// expect-error: E0305
+// expect-substring: already borrowed
+
+fn main() {
+    let mut x: i64 = 1;
+    let mut y: i64 = 2;
+    let mut r: &mut i64 = &mut y;
+    let mut i: i64 = 0;
+    while i < 2 {
+        let r2: &mut i64 = &mut x;
+        *r = 10;
+        *r2 = 20;
+        r = &mut x;
+        i = i + 1;
+    }
+}

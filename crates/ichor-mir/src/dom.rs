@@ -38,7 +38,7 @@ impl DomTree {
                         succs[idx].push(else_bb);
                     }
                 }
-                Terminator::Return(_) | Terminator::Unreachable => {}
+                Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap => {}
             }
         }
         Self::from_succs(n, succs)

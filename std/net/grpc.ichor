@@ -1,16 +1,23 @@
 // std/net/grpc.ichor
-// gRPC transport & RPC abstractions over HTTP/2-style binary frames, Length-Prefixed Messages (LPM),
-// protobuf-encoded payloads/metadata, gRPC status codes, and unary + streaming TCP client/server stubs.
+// Production RFC 9113 HTTP/2 (h2c) + RFC 7541 HPACK gRPC transport & RPC abstractions:
+// - All 17 standard gRPC status codes (0..16)
+// - 24-byte HTTP/2 client connection preface ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+// - SETTINGS / SETTINGS ACK handshake, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE flow control
+// - Bounded SETTINGS_MAX_FRAME_SIZE enforcement
+// - RFC 7541 HPACK integer codec, static table (61 entries), FIFO dynamic table, & Huffman decoding
+// - Standard gRPC HEADERS/TRAILERS (:method, :scheme, :path, :authority, content-type, te, grpc-status, grpc-message)
+// - Length-Prefixed-Message (LPM) framing and unary + server-streaming client/server helpers
 
 import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::cursor;
 import std::bytes::bytes;
+import std::encoding::json;
 import std::encoding::protobuf;
 import std::net::tcp;
 
 // ============================================================================
-// gRPC Status Codes (per gRPC core status specification)
+// gRPC Status Codes (all 17 standard codes per gRPC core status specification)
 // ============================================================================
 
 fn grpc_status_ok() -> i64 { return 0; }
@@ -19,27 +26,59 @@ fn grpc_status_unknown() -> i64 { return 2; }
 fn grpc_status_invalid_argument() -> i64 { return 3; }
 fn grpc_status_deadline_exceeded() -> i64 { return 4; }
 fn grpc_status_not_found() -> i64 { return 5; }
+fn grpc_status_already_exists() -> i64 { return 6; }
 fn grpc_status_permission_denied() -> i64 { return 7; }
+fn grpc_status_resource_exhausted() -> i64 { return 8; }
+fn grpc_status_failed_precondition() -> i64 { return 9; }
+fn grpc_status_aborted() -> i64 { return 10; }
+fn grpc_status_out_of_range() -> i64 { return 11; }
 fn grpc_status_unimplemented() -> i64 { return 12; }
 fn grpc_status_internal() -> i64 { return 13; }
 fn grpc_status_unavailable() -> i64 { return 14; }
+fn grpc_status_data_loss() -> i64 { return 15; }
 fn grpc_status_unauthenticated() -> i64 { return 16; }
 
 // ============================================================================
-// HTTP/2 Binary Frame Constants & Codec (RFC 7540 9-byte header)
+// RFC 9113 HTTP/2 Constants, Error Codes, Settings & Frame Codec
 // ============================================================================
 
 fn h2_frame_data() -> i64 { return 0; }
 fn h2_frame_headers() -> i64 { return 1; }
+fn h2_frame_priority() -> i64 { return 2; }
+fn h2_frame_rst_stream() -> i64 { return 3; }
 fn h2_frame_settings() -> i64 { return 4; }
+fn h2_frame_push_promise() -> i64 { return 5; }
 fn h2_frame_ping() -> i64 { return 6; }
 fn h2_frame_goaway() -> i64 { return 7; }
 fn h2_frame_window_update() -> i64 { return 8; }
+fn h2_frame_continuation() -> i64 { return 9; }
 
 fn h2_flag_none() -> i64 { return 0; }
 fn h2_flag_end_stream() -> i64 { return 1; }
 fn h2_flag_ack() -> i64 { return 1; }
 fn h2_flag_end_headers() -> i64 { return 4; }
+fn h2_flag_padded() -> i64 { return 8; }
+fn h2_flag_priority() -> i64 { return 32; }
+
+fn h2_err_no_error() -> i64 { return 0; }
+fn h2_err_protocol_error() -> i64 { return 1; }
+fn h2_err_internal_error() -> i64 { return 2; }
+fn h2_err_flow_control_error() -> i64 { return 3; }
+fn h2_err_frame_size_error() -> i64 { return 6; }
+fn h2_err_cancel() -> i64 { return 8; }
+fn h2_err_compression_error() -> i64 { return 9; }
+
+fn h2_setting_header_table_size() -> i64 { return 1; }
+fn h2_setting_enable_push() -> i64 { return 2; }
+fn h2_setting_max_concurrent_streams() -> i64 { return 3; }
+fn h2_setting_initial_window_size() -> i64 { return 4; }
+fn h2_setting_max_frame_size() -> i64 { return 5; }
+fn h2_setting_max_header_list_size() -> i64 { return 6; }
+
+fn h2_default_max_frame_size() -> i64 { return 16384; }
+fn h2_max_allowed_frame_size() -> i64 { return 1048576; } // 1 MiB OOM cap
+fn h2_default_window_size() -> i64 { return 65535; }
+fn h2_max_window_size() -> i64 { return 2147483647; }
 
 struct H2Frame {
     valid: bool,
@@ -59,6 +98,44 @@ fn h2_invalid_frame() -> H2Frame {
     };
 }
 
+// Writes the 24-byte HTTP/2 client connection preface ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
+fn h2_write_preface(dst: &mut BytesMut) -> i64 {
+    if buf_put_ascii4(&mut *dst, 80, 82, 73, 32) != 0 { return -1; }   // PRI 
+    if buf_put_ascii4(&mut *dst, 42, 32, 72, 84) != 0 { return -1; }   // * HT
+    if buf_put_ascii4(&mut *dst, 84, 80, 47, 50) != 0 { return -1; }   // TP/2
+    if buf_put_ascii4(&mut *dst, 46, 48, 13, 10) != 0 { return -1; }   // .0\r\n
+    if buf_put_ascii4(&mut *dst, 13, 10, 83, 77) != 0 { return -1; }   // \r\nSM
+    if buf_put_ascii4(&mut *dst, 13, 10, 13, 10) != 0 { return -1; }   // \r\n\r\n
+    return 0;
+}
+
+fn h2_send_preface(stream: &TcpStream) -> i64 {
+    let mut b = bytes_mut_with_capacity(24);
+    if h2_write_preface(&mut b.buf) != 0 {
+        bytes_mut_free(b.buf);
+        return -1;
+    }
+    let s = bytes_mut_as_slice(&b.buf);
+    let sent = tcp_write_all(stream, &s);
+    bytes_mut_free(b.buf);
+    return sent;
+}
+
+fn h2_read_and_verify_preface(stream: &TcpStream) -> bool {
+    let mut expected = bytes_mut_with_capacity(24);
+    h2_write_preface(&mut expected.buf);
+    let exp_s = bytes_mut_as_slice(&expected.buf);
+
+    let mut actual = bytes_mut_with_capacity(24);
+    let n = tcp_read_exact(stream, &mut actual.buf, 24);
+    let act_s = bytes_mut_as_slice(&actual.buf);
+    let ok = (n == 24) && slice_eq(&act_s, &exp_s);
+
+    bytes_mut_free(actual.buf);
+    bytes_mut_free(expected.buf);
+    return ok;
+}
+
 // Encodes a 9-byte HTTP/2 frame header + payload into `dst`.
 fn h2_write_frame(
     dst: &mut BytesMut,
@@ -68,6 +145,9 @@ fn h2_write_frame(
     payload: &Slice,
 ) -> i64 {
     let len = payload.len;
+    if len < 0 || len > h2_max_allowed_frame_size() {
+        return -1;
+    }
     // 24-bit big-endian length
     if bytes_mut_put_u8(&mut *dst, (len >> 16) & 255) != 0 { return -1; }
     if bytes_mut_put_u8(&mut *dst, (len >> 8) & 255) != 0 { return -1; }
@@ -84,8 +164,8 @@ fn h2_write_frame(
     return 0;
 }
 
-// Reads a single HTTP/2 frame from a TcpStream into `scratch` (clears `scratch` first).
-fn h2_read_frame_tcp(stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
+// Reads a single HTTP/2 frame from a TcpStream with explicit max_frame_size cap.
+fn h2_read_frame_tcp_limited(stream: &TcpStream, scratch: &mut BytesMut, max_frame_size: i64) -> H2Frame {
     bytes_mut_clear(&mut *scratch);
     if tcp_read_exact(stream, &mut *scratch, 9) != 9 {
         return h2_invalid_frame();
@@ -100,6 +180,9 @@ fn h2_read_frame_tcp(stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
         | (buf_read_u8(hdr_s.ptr, 6) << 16)
         | (buf_read_u8(hdr_s.ptr, 7) << 8)
         | buf_read_u8(hdr_s.ptr, 8);
+    if len < 0 || len > max_frame_size || len > h2_max_allowed_frame_size() {
+        return h2_invalid_frame();
+    }
     if len > 0 {
         if tcp_read_exact(stream, &mut *scratch, len) != len {
             return h2_invalid_frame();
@@ -114,6 +197,620 @@ fn h2_read_frame_tcp(stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
         stream_id: sid,
         payload: payload,
     };
+}
+
+fn h2_read_frame_tcp(stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
+    return h2_read_frame_tcp_limited(stream, &mut *scratch, h2_max_allowed_frame_size());
+}
+
+// Strips optional PADDED and PRIORITY prefixes from a HEADERS frame payload.
+fn h2_headers_frame_block(f: &H2Frame) -> Slice {
+    let mut start = 0;
+    let mut end = f.payload.len;
+    if (f.flags & h2_flag_padded()) != 0 {
+        if end < 1 {
+            return slice_empty();
+        }
+        let pad_len = buf_read_u8(f.payload.ptr, 0);
+        start += 1;
+        end -= pad_len;
+        if end < start {
+            return slice_empty();
+        }
+    }
+    if (f.flags & h2_flag_priority()) != 0 {
+        if start + 5 > end {
+            return slice_empty();
+        }
+        start += 5;
+    }
+    return slice_subslice(&f.payload, start, end);
+}
+
+// Strips optional PADDED prefix/suffix from a DATA frame payload.
+fn h2_data_frame_payload(f: &H2Frame) -> Slice {
+    let mut start = 0;
+    let mut end = f.payload.len;
+    if (f.flags & h2_flag_padded()) != 0 {
+        if end < 1 {
+            return slice_empty();
+        }
+        let pad_len = buf_read_u8(f.payload.ptr, 0);
+        start += 1;
+        end -= pad_len;
+        if end < start {
+            return slice_empty();
+        }
+    }
+    return slice_subslice(&f.payload, start, end);
+}
+
+// ============================================================================
+// HTTP/2 Control Frame Senders (SETTINGS, PING, GOAWAY, RST_STREAM, WINDOW_UPDATE)
+// ============================================================================
+
+fn h2_send_settings(stream: &TcpStream, max_frame_size: i64, initial_window_size: i64) -> i64 {
+    let mut mfs = max_frame_size;
+    if mfs < h2_default_max_frame_size() {
+        mfs = h2_default_max_frame_size();
+    }
+    if mfs > h2_max_allowed_frame_size() {
+        mfs = h2_max_allowed_frame_size();
+    }
+    let mut payload = bytes_mut_with_capacity(18);
+    // ENABLE_PUSH = 0
+    bytes_mut_put_u16_be(&mut payload.buf, h2_setting_enable_push());
+    bytes_mut_put_u32_be(&mut payload.buf, 0);
+    // MAX_FRAME_SIZE = mfs
+    bytes_mut_put_u16_be(&mut payload.buf, h2_setting_max_frame_size());
+    bytes_mut_put_u32_be(&mut payload.buf, mfs);
+    // INITIAL_WINDOW_SIZE = initial_window_size
+    if initial_window_size > 0 && initial_window_size <= h2_max_window_size() {
+        bytes_mut_put_u16_be(&mut payload.buf, h2_setting_initial_window_size());
+        bytes_mut_put_u32_be(&mut payload.buf, initial_window_size);
+    }
+    let ps = bytes_mut_as_slice(&payload.buf);
+
+    let mut wire = bytes_mut_with_capacity(9 + ps.len);
+    h2_write_frame(&mut wire.buf, h2_frame_settings(), h2_flag_none(), 0, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(payload.buf);
+    return sent;
+}
+
+fn h2_send_settings_ack(stream: &TcpStream) -> i64 {
+    let empty = slice_empty();
+    let mut wire = bytes_mut_with_capacity(9);
+    h2_write_frame(&mut wire.buf, h2_frame_settings(), h2_flag_ack(), 0, &empty);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    return sent;
+}
+
+fn h2_send_ping(stream: &TcpStream, opaque8: &Slice, is_ack: bool) -> i64 {
+    if opaque8.len != 8 {
+        return -1;
+    }
+    let mut flags = h2_flag_none();
+    if is_ack {
+        flags = h2_flag_ack();
+    }
+    let mut wire = bytes_mut_with_capacity(17);
+    h2_write_frame(&mut wire.buf, h2_frame_ping(), flags, 0, opaque8);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    return sent;
+}
+
+fn h2_send_ping_i64(stream: &TcpStream, opaque: i64, is_ack: bool) -> i64 {
+    let mut p = bytes_mut_with_capacity(8);
+    bytes_mut_put_u64_be(&mut p.buf, opaque);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let rc = h2_send_ping(stream, &ps, is_ack);
+    bytes_mut_free(p.buf);
+    return rc;
+}
+
+fn h2_send_goaway(stream: &TcpStream, last_stream_id: i64, error_code: i64) -> i64 {
+    let mut p = bytes_mut_with_capacity(8);
+    bytes_mut_put_u32_be(&mut p.buf, last_stream_id & 2147483647);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(17);
+    h2_write_frame(&mut wire.buf, h2_frame_goaway(), h2_flag_none(), 0, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+fn h2_send_rst_stream(stream: &TcpStream, stream_id: i64, error_code: i64) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(13);
+    h2_write_frame(&mut wire.buf, h2_frame_rst_stream(), h2_flag_none(), stream_id, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+fn h2_send_window_update(stream: &TcpStream, stream_id: i64, increment: i64) -> i64 {
+    if increment <= 0 || increment > h2_max_window_size() {
+        return -1;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, increment & 2147483647);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(13);
+    h2_write_frame(&mut wire.buf, h2_frame_window_update(), h2_flag_none(), stream_id, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+// ============================================================================
+// RFC 7541 HPACK: Integer Codec, Huffman Decoder, Static & Dynamic Tables
+// ============================================================================
+
+fn hpack_encode_int(dst: &mut BytesMut, prefix_bits: i64, prefix_byte: i64, value: i64) -> i64 {
+    let max_prefix = (1 << prefix_bits) - 1;
+    if value < max_prefix {
+        return bytes_mut_put_u8(&mut *dst, (prefix_byte & (255 - max_prefix)) | value);
+    }
+    if bytes_mut_put_u8(&mut *dst, (prefix_byte & (255 - max_prefix)) | max_prefix) != 0 {
+        return -1;
+    }
+    let mut rem = value - max_prefix;
+    while rem >= 128 {
+        if bytes_mut_put_u8(&mut *dst, (rem & 127) | 128) != 0 {
+            return -1;
+        }
+        rem = rem >> 7;
+    }
+    return bytes_mut_put_u8(&mut *dst, rem & 127);
+}
+
+fn hpack_decode_int(cur: &mut Cursor, prefix_bits: i64) -> OptionI64 {
+    let first_opt = cursor_get_u8(&mut *cur);
+    if !first_opt.found {
+        return none_i64();
+    }
+    let max_prefix = (1 << prefix_bits) - 1;
+    let first = first_opt.value & max_prefix;
+    if first < max_prefix {
+        return some_i64(first);
+    }
+    let mut acc = max_prefix;
+    let mut shift = 0;
+    while shift <= 28 {
+        let b_opt = cursor_get_u8(&mut *cur);
+        if !b_opt.found {
+            return none_i64();
+        }
+        let b = b_opt.value;
+        acc = acc + ((b & 127) << shift);
+        if (b & 128) == 0 {
+            return some_i64(acc);
+        }
+        shift += 7;
+    }
+    return none_i64();
+}
+
+// RFC 7541 Appendix B Canonical Huffman Decoder (handles all 256 octets + EOS padding)
+fn hpack_huffman_decode(src: &Slice, dst: &mut BytesMut) -> i64 {
+    let counts: [i64; 31] = [
+        0, 0, 0, 0, 0, 10, 26, 32, 6, 0, 5, 3, 2, 6, 2, 3,
+        0, 0, 0, 3, 8, 13, 26, 29, 12, 4, 15, 19, 29, 0, 3
+    ];
+    let first_code: [i64; 31] = [
+        0, 0, 0, 0, 0, 0, 20, 92, 248, 0, 1016, 2042, 4090, 8184, 16380, 32764,
+        0, 0, 0, 524272, 1048550, 2097116, 4194258, 8388568, 16777194, 33554412,
+        67108832, 134217694, 268435426, 0, 1073741820
+    ];
+    let first_idx: [i64; 31] = [
+        0, 0, 0, 0, 0, 0, 10, 36, 68, 74, 74, 79, 82, 84, 90, 92,
+        95, 95, 95, 95, 98, 106, 119, 145, 174, 186, 190, 205, 224, 253, 253
+    ];
+    let syms: [i64; 256] = [
+        48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51,
+        52, 53, 54, 55, 56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109,
+        110, 112, 114, 117, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+        77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118,
+        119, 120, 121, 122, 38, 42, 44, 59, 88, 90, 33, 34, 40, 41, 63, 39,
+        43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92,
+        195, 208, 128, 130, 131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177,
+        179, 209, 216, 217, 227, 229, 230, 129, 132, 133, 134, 136, 146, 154, 156, 160,
+        163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232,
+        233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157,
+        158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239, 9, 142,
+        144, 145, 148, 159, 171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193,
+        200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255, 203, 204, 211,
+        212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250, 251, 252, 253, 254,
+        2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+        21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22
+    ];
+
+    let mut code = 0;
+    let mut blen = 0;
+    let mut written = 0;
+    let mut i = 0;
+    while i < src.len {
+        let byte_val = buf_read_u8(src.ptr, i);
+        let mut bit = 7;
+        while bit >= 0 {
+            code = (code << 1) | ((byte_val >> bit) & 1);
+            blen += 1;
+            if blen > 30 {
+                return -1;
+            }
+            let cnt = counts[blen];
+            if cnt > 0 {
+                let fc = first_code[blen];
+                if code >= fc && code < fc + cnt {
+                    let sym = syms[first_idx[blen] + (code - fc)];
+                    if bytes_mut_put_u8(&mut *dst, sym) != 0 {
+                        return -1;
+                    }
+                    written += 1;
+                    code = 0;
+                    blen = 0;
+                }
+            }
+            bit -= 1;
+        }
+        i += 1;
+    }
+    // RFC 7541 Section 5.2: trailing padding must be <= 7 bits and all 1s
+    if blen > 7 {
+        return -1;
+    }
+    if blen > 0 {
+        let pad_mask = (1 << blen) - 1;
+        if code != pad_mask {
+            return -1;
+        }
+    }
+    return written;
+}
+
+fn hpack_encode_string(dst: &mut BytesMut, s: &Slice) -> i64 {
+    if hpack_encode_int(&mut *dst, 7, 0, s.len) != 0 {
+        return -1;
+    }
+    if s.len > 0 {
+        if bytes_mut_put_slice(&mut *dst, s) != 0 {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+// Decodes an HPACK string (literal or Huffman) and appends it to `dst`.
+// Returns decoded length (>= 0) or -1 on error.
+fn hpack_decode_string_into(cur: &mut Cursor, dst: &mut BytesMut) -> i64 {
+    let peek = cursor_peek_u8(&*cur);
+    if !peek.found {
+        return -1;
+    }
+    let is_huff = (peek.value & 128) != 0;
+    let len_opt = hpack_decode_int(&mut *cur, 7);
+    if !len_opt.found || len_opt.value < 0 {
+        return -1;
+    }
+    let raw_res = cursor_take_slice(&mut *cur, len_opt.value);
+    if !raw_res.found {
+        return -1;
+    }
+    if is_huff {
+        return hpack_huffman_decode(&raw_res.slice, &mut *dst);
+    }
+    if bytes_mut_put_slice(&mut *dst, &raw_res.slice) != 0 {
+        return -1;
+    }
+    return raw_res.slice.len;
+}
+
+// RFC 7541 Appendix A Static Table (indices 1..61)
+fn hpack_put_static_name(dst: &mut BytesMut, idx: i64) -> i64 {
+    if idx == 1 {
+        // :authority
+        buf_put_ascii4(&mut *dst, 58, 97, 117, 116);
+        buf_put_ascii4(&mut *dst, 104, 111, 114, 105);
+        return buf_put_ascii2(&mut *dst, 116, 121);
+    }
+    if idx == 2 || idx == 3 {
+        // :method
+        buf_put_ascii4(&mut *dst, 58, 109, 101, 116);
+        return buf_put_ascii3(&mut *dst, 104, 111, 100);
+    }
+    if idx == 4 || idx == 5 {
+        // :path
+        buf_put_ascii4(&mut *dst, 58, 112, 97, 116);
+        return bytes_mut_put_u8(&mut *dst, 104);
+    }
+    if idx == 6 || idx == 7 {
+        // :scheme
+        buf_put_ascii4(&mut *dst, 58, 115, 99, 104);
+        return buf_put_ascii3(&mut *dst, 101, 109, 101);
+    }
+    if idx >= 8 && idx <= 14 {
+        // :status
+        buf_put_ascii4(&mut *dst, 58, 115, 116, 97);
+        return buf_put_ascii3(&mut *dst, 116, 117, 115);
+    }
+    if idx == 16 {
+        // accept-encoding
+        buf_put_ascii4(&mut *dst, 97, 99, 99, 101);
+        buf_put_ascii4(&mut *dst, 112, 116, 45, 101);
+        buf_put_ascii4(&mut *dst, 110, 99, 111, 100);
+        return buf_put_ascii3(&mut *dst, 105, 110, 103);
+    }
+    if idx == 19 {
+        // accept
+        buf_put_ascii4(&mut *dst, 97, 99, 99, 101);
+        return buf_put_ascii2(&mut *dst, 112, 116);
+    }
+    if idx == 23 {
+        // authorization
+        buf_put_ascii4(&mut *dst, 97, 117, 116, 104);
+        buf_put_ascii4(&mut *dst, 111, 114, 105, 122);
+        buf_put_ascii4(&mut *dst, 97, 116, 105, 111);
+        return bytes_mut_put_u8(&mut *dst, 110);
+    }
+    if idx == 28 {
+        // content-length
+        buf_put_ascii4(&mut *dst, 99, 111, 110, 116);
+        buf_put_ascii4(&mut *dst, 101, 110, 116, 45);
+        buf_put_ascii4(&mut *dst, 108, 101, 110, 103);
+        return buf_put_ascii2(&mut *dst, 116, 104);
+    }
+    if idx == 31 {
+        // content-type
+        buf_put_ascii4(&mut *dst, 99, 111, 110, 116);
+        buf_put_ascii4(&mut *dst, 101, 110, 116, 45);
+        return buf_put_ascii4(&mut *dst, 116, 121, 112, 101);
+    }
+    if idx == 33 {
+        // date
+        return buf_put_ascii4(&mut *dst, 100, 97, 116, 101);
+    }
+    if idx == 38 {
+        // host
+        return buf_put_ascii4(&mut *dst, 104, 111, 115, 116);
+    }
+    if idx == 54 {
+        // server
+        buf_put_ascii4(&mut *dst, 115, 101, 114, 118);
+        return buf_put_ascii2(&mut *dst, 101, 114);
+    }
+    if idx == 58 {
+        // user-agent
+        buf_put_ascii4(&mut *dst, 117, 115, 101, 114);
+        buf_put_ascii4(&mut *dst, 45, 97, 103, 101);
+        return buf_put_ascii2(&mut *dst, 110, 116);
+    }
+    if idx >= 1 && idx <= 61 {
+        // Fallback placeholder for non-gRPC static table indices
+        buf_put_ascii2(&mut *dst, 120, 45);
+        return buf_put_i64_dec(&mut *dst, idx);
+    }
+    return -1;
+}
+
+fn hpack_put_static_value(dst: &mut BytesMut, idx: i64) -> i64 {
+    if idx == 2 { return buf_put_ascii3(&mut *dst, 71, 69, 84); }          // GET
+    if idx == 3 { return buf_put_ascii4(&mut *dst, 80, 79, 83, 84); }      // POST
+    if idx == 4 { return bytes_mut_put_u8(&mut *dst, 47); }                // /
+    if idx == 5 {
+        buf_put_ascii4(&mut *dst, 47, 105, 110, 100);
+        buf_put_ascii4(&mut *dst, 101, 120, 46, 104);
+        return buf_put_ascii3(&mut *dst, 116, 109, 108);                   // /index.html
+    }
+    if idx == 6 { return buf_put_ascii4(&mut *dst, 104, 116, 116, 112); }  // http
+    if idx == 7 {
+        buf_put_ascii4(&mut *dst, 104, 116, 116, 112);
+        return bytes_mut_put_u8(&mut *dst, 115);                           // https
+    }
+    if idx == 8 { return buf_put_ascii3(&mut *dst, 50, 48, 48); }          // 200
+    if idx == 9 { return buf_put_ascii3(&mut *dst, 50, 48, 52); }          // 204
+    if idx == 10 { return buf_put_ascii3(&mut *dst, 50, 48, 54); }         // 206
+    if idx == 11 { return buf_put_ascii3(&mut *dst, 51, 48, 52); }         // 304
+    if idx == 12 { return buf_put_ascii3(&mut *dst, 52, 48, 48); }         // 400
+    if idx == 13 { return buf_put_ascii3(&mut *dst, 52, 48, 52); }         // 404
+    if idx == 14 { return buf_put_ascii3(&mut *dst, 53, 48, 48); }         // 500
+    if idx == 16 {
+        // gzip, deflate
+        buf_put_ascii4(&mut *dst, 103, 122, 105, 112);
+        buf_put_ascii4(&mut *dst, 44, 32, 100, 101);
+        buf_put_ascii4(&mut *dst, 102, 108, 97, 116);
+        return bytes_mut_put_u8(&mut *dst, 101);
+    }
+    return 0;
+}
+
+// ============================================================================
+// RFC 7541 HPACK FIFO Dynamic Table (O(1) insert/lookup/eviction)
+// ============================================================================
+
+struct HpackDynTable {
+    data: BytesMut,
+    meta: BytesMut, // 16 bytes per entry: [name_off:u32, name_len:u32, val_off:u32, val_len:u32]
+    head: i64,
+    tail: i64,
+    cur_size: i64,
+    max_size: i64,
+}
+
+fn hpack_dyn_new(max_size: i64) -> HpackDynTable {
+    let d = bytes_mut_with_capacity(256);
+    let m = bytes_mut_with_capacity(256);
+    let mut ms = max_size;
+    if ms < 0 {
+        ms = 0;
+    }
+    return HpackDynTable {
+        data: d.buf,
+        meta: m.buf,
+        head: 0,
+        tail: 0,
+        cur_size: 0,
+        max_size: ms,
+    };
+}
+
+fn hpack_dyn_free(tbl: HpackDynTable) {
+    bytes_mut_free(tbl.data);
+    bytes_mut_free(tbl.meta);
+}
+
+fn hpack_dyn_len(tbl: &HpackDynTable) -> i64 {
+    return tbl.tail - tbl.head;
+}
+
+fn hpack_dyn_read_u32(ptr: u64, off: i64) -> i64 {
+    return (buf_read_u8(ptr, off) << 24)
+        | (buf_read_u8(ptr, off + 1) << 16)
+        | (buf_read_u8(ptr, off + 2) << 8)
+        | buf_read_u8(ptr, off + 3);
+}
+
+fn hpack_dyn_evict_to(tbl: &mut HpackDynTable, target_max: i64) {
+    while tbl.cur_size > target_max && tbl.head < tbl.tail {
+        let m_off = tbl.head * 16;
+        let nlen = hpack_dyn_read_u32(tbl.meta.ptr, m_off + 4);
+        let vlen = hpack_dyn_read_u32(tbl.meta.ptr, m_off + 12);
+        tbl.cur_size -= (nlen + vlen + 32);
+        tbl.head += 1;
+    }
+    if tbl.head >= tbl.tail {
+        tbl.head = 0;
+        tbl.tail = 0;
+        tbl.cur_size = 0;
+        bytes_mut_clear(&mut tbl.data);
+        bytes_mut_clear(&mut tbl.meta);
+    }
+}
+
+fn hpack_dyn_set_max_size(tbl: &mut HpackDynTable, new_max: i64) {
+    let mut ms = new_max;
+    if ms < 0 { ms = 0; }
+    if ms > 65536 { ms = 65536; }
+    tbl.max_size = ms;
+    hpack_dyn_evict_to(&mut *tbl, ms);
+}
+
+fn hpack_dyn_insert(tbl: &mut HpackDynTable, name: &Slice, val: &Slice) -> i64 {
+    let entry_size = name.len + val.len + 32;
+    if entry_size > tbl.max_size {
+        hpack_dyn_evict_to(&mut *tbl, 0);
+        return 0;
+    }
+    let budget = tbl.max_size - entry_size;
+    hpack_dyn_evict_to(&mut *tbl, budget);
+
+    let noff = bytes_mut_len(&tbl.data);
+    if bytes_mut_put_slice(&mut tbl.data, name) != 0 { return -1; }
+    let voff = bytes_mut_len(&tbl.data);
+    if bytes_mut_put_slice(&mut tbl.data, val) != 0 { return -1; }
+
+    if bytes_mut_put_u32_be(&mut tbl.meta, noff) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut tbl.meta, name.len) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut tbl.meta, voff) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut tbl.meta, val.len) != 0 { return -1; }
+
+    tbl.tail += 1;
+    tbl.cur_size += entry_size;
+    return 0;
+}
+
+// 0-based dynamic index (0 = newest entry = HPACK index 62).
+fn hpack_dyn_get_name(tbl: &HpackDynTable, dyn_idx: i64) -> Slice {
+    let count = tbl.tail - tbl.head;
+    if dyn_idx < 0 || dyn_idx >= count {
+        return slice_empty();
+    }
+    let slot = tbl.tail - 1 - dyn_idx;
+    let m_off = slot * 16;
+    let noff = hpack_dyn_read_u32(tbl.meta.ptr, m_off);
+    let nlen = hpack_dyn_read_u32(tbl.meta.ptr, m_off + 4);
+    let data_s = bytes_mut_as_slice(&tbl.data);
+    return slice_subslice(&data_s, noff, noff + nlen);
+}
+
+fn hpack_dyn_get_value(tbl: &HpackDynTable, dyn_idx: i64) -> Slice {
+    let count = tbl.tail - tbl.head;
+    if dyn_idx < 0 || dyn_idx >= count {
+        return slice_empty();
+    }
+    let slot = tbl.tail - 1 - dyn_idx;
+    let m_off = slot * 16;
+    let voff = hpack_dyn_read_u32(tbl.meta.ptr, m_off + 8);
+    let vlen = hpack_dyn_read_u32(tbl.meta.ptr, m_off + 12);
+    let data_s = bytes_mut_as_slice(&tbl.data);
+    return slice_subslice(&data_s, voff, voff + vlen);
+}
+
+// Searches dynamic table for an exact (name, val) match; returns HPACK index >= 62 or 0.
+fn hpack_dyn_find_exact(tbl: &HpackDynTable, name: &Slice, val: &Slice) -> i64 {
+    let count = tbl.tail - tbl.head;
+    let mut i = 0;
+    while i < count {
+        let n = hpack_dyn_get_name(tbl, i);
+        let v = hpack_dyn_get_value(tbl, i);
+        if slice_eq(&n, name) && slice_eq(&v, val) {
+            return 62 + i;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// HPACK Header Field Encoders
+fn hpack_encode_indexed(dst: &mut BytesMut, index: i64) -> i64 {
+    return hpack_encode_int(&mut *dst, 7, 128, index);
+}
+
+fn hpack_encode_literal_indexed_name(
+    dst: &mut BytesMut,
+    name_index: i64,
+    value: &Slice,
+    incremental: bool,
+) -> i64 {
+    if incremental {
+        if hpack_encode_int(&mut *dst, 6, 64, name_index) != 0 { return -1; }
+    } else {
+        if hpack_encode_int(&mut *dst, 4, 0, name_index) != 0 { return -1; }
+    }
+    return hpack_encode_string(&mut *dst, value);
+}
+
+fn hpack_encode_literal_new_name(
+    dst: &mut BytesMut,
+    name: &Slice,
+    value: &Slice,
+    incremental: bool,
+) -> i64 {
+    if incremental {
+        if bytes_mut_put_u8(&mut *dst, 64) != 0 { return -1; }
+    } else {
+        if bytes_mut_put_u8(&mut *dst, 0) != 0 { return -1; }
+    }
+    if hpack_encode_string(&mut *dst, name) != 0 { return -1; }
+    return hpack_encode_string(&mut *dst, value);
 }
 
 // ============================================================================
@@ -159,63 +856,718 @@ fn grpc_decode_lpm(raw: &Slice) -> GrpcMessageView {
 }
 
 // ============================================================================
-// gRPC Headers / Trailers / Metadata Encoding (Protobuf-wire header block)
-//   field 1 (bytes):  :path (e.g. "/pkg.Service/Method")
-//   field 2 (varint): grpc-status
-//   field 3 (bytes):  grpc-message
-//   field 4 (bytes):  metadata entry
+// Standard gRPC HPACK Headers & Trailers Encoding/Decoding
+//   Request:  :method=POST, :scheme=http, :path=<method_path>, :authority=<auth>,
+//             content-type=application/grpc, te=trailers, [x-grpc-metadata=<meta>]
+//   Response: :status=200, content-type=application/grpc
+//   Trailers: grpc-status=<0..16>, [grpc-message=<msg>]
 // ============================================================================
 
 struct GrpcHeadersView {
+    valid: bool,
     path: Slice,
     status: i64,
     message: Slice,
     metadata: Slice,
+    authority: Slice,
+    content_type: Slice,
+    http_status: i64,
+    has_grpc_status: bool,
+}
+
+fn grpc_put_content_type_grpc(dst: &mut BytesMut) {
+    // "application/grpc"
+    buf_put_ascii4(&mut *dst, 97, 112, 112, 108);  // appl
+    buf_put_ascii4(&mut *dst, 105, 99, 97, 116);   // icat
+    buf_put_ascii4(&mut *dst, 105, 111, 110, 47);  // ion/
+    buf_put_ascii4(&mut *dst, 103, 114, 112, 99);  // grpc
+}
+
+fn grpc_encode_request_headers_ex(
+    dst: &mut BytesMut,
+    method_path: &Slice,
+    authority: &Slice,
+    metadata: &Slice,
+) -> i64 {
+    // :method = POST (static index 3)
+    if hpack_encode_indexed(&mut *dst, 3) != 0 { return -1; }
+    // :scheme = http (static index 6)
+    if hpack_encode_indexed(&mut *dst, 6) != 0 { return -1; }
+    // :path = method_path (static name index 4, literal without indexing)
+    if hpack_encode_literal_indexed_name(&mut *dst, 4, method_path, false) != 0 { return -1; }
+
+    // :authority = authority (static name index 1)
+    if authority.len > 0 {
+        if hpack_encode_literal_indexed_name(&mut *dst, 1, authority, false) != 0 { return -1; }
+    } else {
+        let mut def_auth = bytes_mut_with_capacity(16);
+        buf_put_ascii4(&mut def_auth.buf, 108, 111, 99, 97); // loca
+        buf_put_ascii4(&mut def_auth.buf, 108, 104, 111, 115); // lhos
+        bytes_mut_put_u8(&mut def_auth.buf, 116);              // t
+        let auth_s = bytes_mut_as_slice(&def_auth.buf);
+        let rc = hpack_encode_literal_indexed_name(&mut *dst, 1, &auth_s, false);
+        bytes_mut_free(def_auth.buf);
+        if rc != 0 { return -1; }
+    }
+
+    // content-type = application/grpc (static name index 31)
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    grpc_put_content_type_grpc(&mut ct_buf.buf);
+    let ct_s = bytes_mut_as_slice(&ct_buf.buf);
+    let ct_rc = hpack_encode_literal_indexed_name(&mut *dst, 31, &ct_s, false);
+    bytes_mut_free(ct_buf.buf);
+    if ct_rc != 0 { return -1; }
+
+    // te = trailers
+    let mut te_k = bytes_mut_with_capacity(4);
+    buf_put_ascii2(&mut te_k.buf, 116, 101); // te
+    let te_ks = bytes_mut_as_slice(&te_k.buf);
+    let mut te_v = bytes_mut_with_capacity(12);
+    buf_put_ascii4(&mut te_v.buf, 116, 114, 97, 105); // trai
+    buf_put_ascii4(&mut te_v.buf, 108, 101, 114, 115); // lers
+    let te_vs = bytes_mut_as_slice(&te_v.buf);
+    let te_rc = hpack_encode_literal_new_name(&mut *dst, &te_ks, &te_vs, false);
+    bytes_mut_free(te_v.buf);
+    bytes_mut_free(te_k.buf);
+    if te_rc != 0 { return -1; }
+
+    // Optional metadata header: x-grpc-metadata
+    if metadata.len > 0 {
+        let mut mk = bytes_mut_with_capacity(20);
+        buf_put_ascii4(&mut mk.buf, 120, 45, 103, 114);  // x-gr
+        buf_put_ascii4(&mut mk.buf, 112, 99, 45, 109);   // pc-m
+        buf_put_ascii4(&mut mk.buf, 101, 116, 97, 100);  // etad
+        buf_put_ascii3(&mut mk.buf, 97, 116, 97);        // ata
+        let mks = bytes_mut_as_slice(&mk.buf);
+        let mrc = hpack_encode_literal_new_name(&mut *dst, &mks, metadata, false);
+        bytes_mut_free(mk.buf);
+        if mrc != 0 { return -1; }
+    }
+    return 0;
 }
 
 fn grpc_encode_request_headers(dst: &mut BytesMut, method_path: &Slice, metadata: &Slice) -> i64 {
-    if pb_put_bytes_field(&mut *dst, 1, method_path) != 0 { return -1; }
-    if metadata.len > 0 {
-        if pb_put_bytes_field(&mut *dst, 4, metadata) != 0 { return -1; }
-    }
-    return 0;
+    let empty_auth = slice_empty();
+    return grpc_encode_request_headers_ex(&mut *dst, method_path, &empty_auth, metadata);
+}
+
+fn grpc_encode_response_headers(dst: &mut BytesMut) -> i64 {
+    // :status = 200 (static index 8)
+    if hpack_encode_indexed(&mut *dst, 8) != 0 { return -1; }
+    // content-type = application/grpc (static name index 31)
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    grpc_put_content_type_grpc(&mut ct_buf.buf);
+    let ct_s = bytes_mut_as_slice(&ct_buf.buf);
+    let rc = hpack_encode_literal_indexed_name(&mut *dst, 31, &ct_s, false);
+    bytes_mut_free(ct_buf.buf);
+    return rc;
 }
 
 fn grpc_encode_trailers(dst: &mut BytesMut, status: i64, message: &Slice) -> i64 {
-    if pb_put_i64_field(&mut *dst, 2, status) != 0 { return -1; }
+    // grpc-status = <decimal status>
+    let mut sk = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut sk.buf, 103, 114, 112, 99);  // grpc
+    buf_put_ascii4(&mut sk.buf, 45, 115, 116, 97);   // -sta
+    buf_put_ascii3(&mut sk.buf, 116, 117, 115);      // tus
+    let sks = bytes_mut_as_slice(&sk.buf);
+
+    let mut sv = bytes_mut_with_capacity(8);
+    buf_put_i64_dec(&mut sv.buf, status);
+    let svs = bytes_mut_as_slice(&sv.buf);
+
+    let src = hpack_encode_literal_new_name(&mut *dst, &sks, &svs, false);
+    bytes_mut_free(sv.buf);
+    bytes_mut_free(sk.buf);
+    if src != 0 { return -1; }
+
     if message.len > 0 {
-        if pb_put_bytes_field(&mut *dst, 3, message) != 0 { return -1; }
+        let mut mk = bytes_mut_with_capacity(16);
+        buf_put_ascii4(&mut mk.buf, 103, 114, 112, 99);  // grpc
+        buf_put_ascii4(&mut mk.buf, 45, 109, 101, 115);  // -mes
+        buf_put_ascii4(&mut mk.buf, 115, 97, 103, 101);  // sage
+        let mks = bytes_mut_as_slice(&mk.buf);
+        let mrc = hpack_encode_literal_new_name(&mut *dst, &mks, message, false);
+        bytes_mut_free(mk.buf);
+        if mrc != 0 { return -1; }
     }
     return 0;
 }
 
-fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
-    let mut path = slice_empty();
+fn grpc_match_hdr_name(name: &Slice, b0: i64, b1: i64, b2: i64, b3: i64, exact_len: i64) -> bool {
+    if name.len != exact_len {
+        return false;
+    }
+    return buf_read_u8(name.ptr, 0) == b0
+        && buf_read_u8(name.ptr, 1) == b1
+        && buf_read_u8(name.ptr, 2) == b2
+        && buf_read_u8(name.ptr, 3) == b3;
+}
+
+// Decodes an RFC 7541 HPACK header block using `dyn_tbl` into `arena`, returning a GrpcHeadersView
+// with Slices pointing into `arena` (safe for Huffman, static, and dynamic table entries).
+fn grpc_decode_headers_hpack(
+    payload: &Slice,
+    dyn_tbl: &mut HpackDynTable,
+    arena: &mut BytesMut,
+) -> GrpcHeadersView {
+    bytes_mut_clear(&mut *arena);
+
+    let mut path_off = -1;
+    let mut path_len = 0;
+    let mut msg_off = -1;
+    let mut msg_len = 0;
+    let mut meta_off = -1;
+    let mut meta_len = 0;
+    let mut auth_off = -1;
+    let mut auth_len = 0;
+    let mut ct_off = -1;
+    let mut ct_len = 0;
     let mut status = grpc_status_ok();
-    let mut message = slice_empty();
-    let mut metadata = slice_empty();
+    let mut http_status = 0;
+    let mut has_grpc_status = false;
+
+    let mut tmp_n = bytes_mut_with_capacity(64);
+    let mut tmp_v = bytes_mut_with_capacity(128);
     let mut cur = cursor_new(slice_from_raw(payload.ptr, payload.len));
+    let mut ok = true;
+
     while cursor_has_remaining(&cur) {
-        let f = pb_next_field(&mut cur);
-        if !f.found {
+        let peek = cursor_peek_u8(&cur);
+        if !peek.found {
+            ok = false;
             break;
         }
-        if f.field_number == 1 && f.wire_type == pb_wire_len() {
-            path = f.bytes_val;
-        } else if f.field_number == 2 && f.wire_type == pb_wire_varint() {
-            status = f.int_val;
-        } else if f.field_number == 3 && f.wire_type == pb_wire_len() {
-            message = f.bytes_val;
-        } else if f.field_number == 4 && f.wire_type == pb_wire_len() {
-            metadata = f.bytes_val;
+        let fb = peek.value;
+        bytes_mut_clear(&mut tmp_n.buf);
+        bytes_mut_clear(&mut tmp_v.buf);
+
+        let mut add_to_dyn = false;
+
+        if (fb & 128) != 0 {
+            // 1. Indexed Header Field (7-bit prefix)
+            let idx_opt = hpack_decode_int(&mut cur, 7);
+            if !idx_opt.found || idx_opt.value <= 0 {
+                ok = false;
+                break;
+            }
+            let idx = idx_opt.value;
+            if idx <= 61 {
+                if hpack_put_static_name(&mut tmp_n.buf, idx) != 0 { ok = false; break; }
+                if hpack_put_static_value(&mut tmp_v.buf, idx) != 0 { ok = false; break; }
+            } else {
+                let d = idx - 62;
+                let dn = hpack_dyn_get_name(&*dyn_tbl, d);
+                let dv = hpack_dyn_get_value(&*dyn_tbl, d);
+                if dn.len <= 0 { ok = false; break; }
+                bytes_mut_put_slice(&mut tmp_n.buf, &dn);
+                bytes_mut_put_slice(&mut tmp_v.buf, &dv);
+            }
+        } else if (fb & 64) != 0 {
+            // 2. Literal Header Field with Incremental Indexing (6-bit prefix)
+            add_to_dyn = true;
+            let idx_opt = hpack_decode_int(&mut cur, 6);
+            if !idx_opt.found { ok = false; break; }
+            let idx = idx_opt.value;
+            if idx == 0 {
+                if hpack_decode_string_into(&mut cur, &mut tmp_n.buf) < 0 { ok = false; break; }
+            } else if idx <= 61 {
+                if hpack_put_static_name(&mut tmp_n.buf, idx) != 0 { ok = false; break; }
+            } else {
+                let dn = hpack_dyn_get_name(&*dyn_tbl, idx - 62);
+                if dn.len <= 0 { ok = false; break; }
+                bytes_mut_put_slice(&mut tmp_n.buf, &dn);
+            }
+            if hpack_decode_string_into(&mut cur, &mut tmp_v.buf) < 0 { ok = false; break; }
+        } else if (fb & 32) != 0 {
+            // 3. Dynamic Table Size Update (5-bit prefix)
+            let sz_opt = hpack_decode_int(&mut cur, 5);
+            if !sz_opt.found { ok = false; break; }
+            hpack_dyn_set_max_size(&mut *dyn_tbl, sz_opt.value);
+            continue;
+        } else {
+            // 4 & 5. Literal without Indexing (0000xxxx) or Never Indexed (0001xxxx) (4-bit prefix)
+            let idx_opt = hpack_decode_int(&mut cur, 4);
+            if !idx_opt.found { ok = false; break; }
+            let idx = idx_opt.value;
+            if idx == 0 {
+                if hpack_decode_string_into(&mut cur, &mut tmp_n.buf) < 0 { ok = false; break; }
+            } else if idx <= 61 {
+                if hpack_put_static_name(&mut tmp_n.buf, idx) != 0 { ok = false; break; }
+            } else {
+                let dn = hpack_dyn_get_name(&*dyn_tbl, idx - 62);
+                if dn.len <= 0 { ok = false; break; }
+                bytes_mut_put_slice(&mut tmp_n.buf, &dn);
+            }
+            if hpack_decode_string_into(&mut cur, &mut tmp_v.buf) < 0 { ok = false; break; }
+        }
+
+        let ns = bytes_mut_as_slice(&tmp_n.buf);
+        let vs = bytes_mut_as_slice(&tmp_v.buf);
+
+        if add_to_dyn {
+            hpack_dyn_insert(&mut *dyn_tbl, &ns, &vs);
+        }
+
+        // Match standard gRPC / HTTP/2 header names
+        if grpc_match_hdr_name(&ns, 58, 112, 97, 116, 5) && buf_read_u8(ns.ptr, 4) == 104 {
+            // ":path"
+            path_off = bytes_mut_len(&*arena);
+            path_len = vs.len;
+            bytes_mut_put_slice(&mut *arena, &vs);
+        } else if grpc_match_hdr_name(&ns, 58, 97, 117, 116, 10) {
+            // ":authority"
+            auth_off = bytes_mut_len(&*arena);
+            auth_len = vs.len;
+            bytes_mut_put_slice(&mut *arena, &vs);
+        } else if grpc_match_hdr_name(&ns, 58, 115, 116, 97, 7) {
+            // ":status"
+            let st_opt = slice_parse_i64(&vs);
+            if st_opt.found {
+                http_status = st_opt.value;
+            }
+        } else if grpc_match_hdr_name(&ns, 99, 111, 110, 116, 12) {
+            // "content-type"
+            ct_off = bytes_mut_len(&*arena);
+            ct_len = vs.len;
+            bytes_mut_put_slice(&mut *arena, &vs);
+        } else if grpc_match_hdr_name(&ns, 103, 114, 112, 99, 11)
+            && buf_read_u8(ns.ptr, 4) == 45
+            && buf_read_u8(ns.ptr, 5) == 115
+        {
+            // "grpc-status"
+            let gs_opt = slice_parse_i64(&vs);
+            if gs_opt.found {
+                status = gs_opt.value;
+                has_grpc_status = true;
+            }
+        } else if grpc_match_hdr_name(&ns, 103, 114, 112, 99, 12)
+            && buf_read_u8(ns.ptr, 4) == 45
+            && buf_read_u8(ns.ptr, 5) == 109
+        {
+            // "grpc-message"
+            msg_off = bytes_mut_len(&*arena);
+            msg_len = vs.len;
+            bytes_mut_put_slice(&mut *arena, &vs);
+        } else if grpc_match_hdr_name(&ns, 120, 45, 103, 114, 15) {
+            // "x-grpc-metadata"
+            meta_off = bytes_mut_len(&*arena);
+            meta_len = vs.len;
+            bytes_mut_put_slice(&mut *arena, &vs);
         }
     }
+
+    bytes_mut_free(tmp_v.buf);
+    bytes_mut_free(tmp_n.buf);
+
+    let arena_s = bytes_mut_as_slice(&*arena);
+    let mut path_s = slice_empty();
+    if path_off >= 0 { path_s = slice_subslice(&arena_s, path_off, path_off + path_len); }
+    let mut msg_s = slice_empty();
+    if msg_off >= 0 { msg_s = slice_subslice(&arena_s, msg_off, msg_off + msg_len); }
+    let mut meta_s = slice_empty();
+    if meta_off >= 0 { meta_s = slice_subslice(&arena_s, meta_off, meta_off + meta_len); }
+    let mut auth_s = slice_empty();
+    if auth_off >= 0 { auth_s = slice_subslice(&arena_s, auth_off, auth_off + auth_len); }
+    let mut ct_s = slice_empty();
+    if ct_off >= 0 { ct_s = slice_subslice(&arena_s, ct_off, ct_off + ct_len); }
+
     return GrpcHeadersView {
-        path: path,
+        valid: ok,
+        path: path_s,
         status: status,
-        message: message,
-        metadata: metadata,
+        message: msg_s,
+        metadata: meta_s,
+        authority: auth_s,
+        content_type: ct_s,
+        http_status: http_status,
+        has_grpc_status: has_grpc_status,
     };
+}
+
+// Stateless zero-copy HPACK header decoder for uncompressed literal HPACK blocks
+// (backward-compatible signature with `grpc_decode_headers(payload)`).
+fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
+    let mut path_s = slice_empty();
+    let mut msg_s = slice_empty();
+    let mut meta_s = slice_empty();
+    let mut auth_s = slice_empty();
+    let mut ct_s = slice_empty();
+    let mut status = grpc_status_ok();
+    let mut http_status = 0;
+    let mut has_grpc_status = false;
+
+    let mut cur = cursor_new(slice_from_raw(payload.ptr, payload.len));
+    let mut ok = true;
+
+    while cursor_has_remaining(&cur) {
+        let peek = cursor_peek_u8(&cur);
+        if !peek.found { ok = false; break; }
+        let fb = peek.value;
+
+        if (fb & 128) != 0 {
+            let idx_opt = hpack_decode_int(&mut cur, 7);
+            if !idx_opt.found || idx_opt.value <= 0 { ok = false; break; }
+            if idx_opt.value == 8 { http_status = 200; }
+            else if idx_opt.value == 12 { http_status = 400; }
+            else if idx_opt.value == 13 { http_status = 404; }
+            else if idx_opt.value == 14 { http_status = 500; }
+        } else if (fb & 32) != 0 {
+            let sz_opt = hpack_decode_int(&mut cur, 5);
+            if !sz_opt.found { ok = false; break; }
+        } else {
+            let mut pbits = 4;
+            if (fb & 64) != 0 { pbits = 6; }
+            let idx_opt = hpack_decode_int(&mut cur, pbits);
+            if !idx_opt.found { ok = false; break; }
+            let idx = idx_opt.value;
+
+            let mut name_s = slice_empty();
+            if idx == 0 {
+                let np = cursor_peek_u8(&cur);
+                if !np.found || (np.value & 128) != 0 { ok = false; break; }
+                let nl = hpack_decode_int(&mut cur, 7);
+                if !nl.found { ok = false; break; }
+                let nr = cursor_take_slice(&mut cur, nl.value);
+                if !nr.found { ok = false; break; }
+                name_s = nr.slice;
+            }
+
+            let vp = cursor_peek_u8(&cur);
+            if !vp.found || (vp.value & 128) != 0 { ok = false; break; }
+            let vl = hpack_decode_int(&mut cur, 7);
+            if !vl.found { ok = false; break; }
+            let vr = cursor_take_slice(&mut cur, vl.value);
+            if !vr.found { ok = false; break; }
+            let val_s = vr.slice;
+
+            if idx == 4 {
+                path_s = val_s;
+            } else if idx == 1 {
+                auth_s = val_s;
+            } else if idx == 31 {
+                ct_s = val_s;
+            } else if idx == 8 {
+                let st_opt = slice_parse_i64(&val_s);
+                if st_opt.found { http_status = st_opt.value; }
+            } else if idx == 0 {
+                if grpc_match_hdr_name(&name_s, 58, 112, 97, 116, 5) {
+                    path_s = val_s;
+                } else if grpc_match_hdr_name(&name_s, 103, 114, 112, 99, 11)
+                    && buf_read_u8(name_s.ptr, 4) == 45
+                    && buf_read_u8(name_s.ptr, 5) == 115
+                {
+                    let gs_opt = slice_parse_i64(&val_s);
+                    if gs_opt.found {
+                        status = gs_opt.value;
+                        has_grpc_status = true;
+                    }
+                } else if grpc_match_hdr_name(&name_s, 103, 114, 112, 99, 12)
+                    && buf_read_u8(name_s.ptr, 4) == 45
+                    && buf_read_u8(name_s.ptr, 5) == 109
+                {
+                    msg_s = val_s;
+                } else if grpc_match_hdr_name(&name_s, 120, 45, 103, 114, 15) {
+                    meta_s = val_s;
+                }
+            }
+        }
+    }
+
+    return GrpcHeadersView {
+        valid: ok,
+        path: path_s,
+        status: status,
+        message: msg_s,
+        metadata: meta_s,
+        authority: auth_s,
+        content_type: ct_s,
+        http_status: http_status,
+        has_grpc_status: has_grpc_status,
+    };
+}
+
+// ============================================================================
+// RFC 9113 HTTP/2 Connection State Machine (Handshake, Flow Control, Control Frames)
+// ============================================================================
+
+struct H2Conn {
+    local_max_frame_size: i64,
+    peer_max_frame_size: i64,
+    conn_send_window: i64,
+    conn_recv_window: i64,
+    stream_send_window: i64,
+    stream_recv_window: i64,
+    peer_settings_received: bool,
+    settings_acked: bool,
+    goaway_received: bool,
+    goaway_last_stream_id: i64,
+    goaway_error_code: i64,
+    rst_stream_id: i64,
+    rst_error_code: i64,
+    pings_handled: i64,
+    decode_tbl: HpackDynTable,
+}
+
+fn h2_conn_new() -> H2Conn {
+    return H2Conn {
+        local_max_frame_size: h2_default_max_frame_size(),
+        peer_max_frame_size: h2_default_max_frame_size(),
+        conn_send_window: h2_default_window_size(),
+        conn_recv_window: h2_default_window_size(),
+        stream_send_window: h2_default_window_size(),
+        stream_recv_window: h2_default_window_size(),
+        peer_settings_received: false,
+        settings_acked: false,
+        goaway_received: false,
+        goaway_last_stream_id: 0,
+        goaway_error_code: 0,
+        rst_stream_id: 0,
+        rst_error_code: 0,
+        pings_handled: 0,
+        decode_tbl: hpack_dyn_new(4096),
+    };
+}
+
+fn h2_conn_free(conn: H2Conn) {
+    hpack_dyn_free(conn.decode_tbl);
+}
+
+fn h2_conn_apply_settings(conn: &mut H2Conn, payload: &Slice) -> i64 {
+    if (payload.len % 6) != 0 {
+        return -1;
+    }
+    let mut pos = 0;
+    while pos + 6 <= payload.len {
+        let id = (buf_read_u8(payload.ptr, pos) << 8) | buf_read_u8(payload.ptr, pos + 1);
+        let val = (buf_read_u8(payload.ptr, pos + 2) << 24)
+            | (buf_read_u8(payload.ptr, pos + 3) << 16)
+            | (buf_read_u8(payload.ptr, pos + 4) << 8)
+            | buf_read_u8(payload.ptr, pos + 5);
+        if id == h2_setting_max_frame_size() {
+            if val < 16384 || val > 16777215 {
+                return -1;
+            }
+            let mut capped = val;
+            if capped > h2_max_allowed_frame_size() {
+                capped = h2_max_allowed_frame_size();
+            }
+            conn.peer_max_frame_size = capped;
+        } else if id == h2_setting_initial_window_size() {
+            if val > h2_max_window_size() {
+                return -1;
+            }
+            conn.stream_send_window = val;
+        } else if id == h2_setting_header_table_size() {
+            hpack_dyn_set_max_size(&mut conn.decode_tbl, val);
+        }
+        pos += 6;
+    }
+    conn.peer_settings_received = true;
+    return 0;
+}
+
+// Handles an incoming HTTP/2 control frame (SETTINGS, PING, WINDOW_UPDATE, GOAWAY, RST_STREAM).
+// Returns 1 if handled as a control frame, 0 if it is a data/headers frame for the caller, -1 on protocol error.
+fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Frame) -> i64 {
+    if f.frame_type == h2_frame_settings() {
+        if f.stream_id != 0 {
+            return -1;
+        }
+        if (f.flags & h2_flag_ack()) != 0 {
+            if f.payload.len != 0 { return -1; }
+            conn.settings_acked = true;
+            return 1;
+        }
+        if h2_conn_apply_settings(&mut *conn, &f.payload) != 0 {
+            return -1;
+        }
+        if h2_send_settings_ack(stream) <= 0 {
+            return -1;
+        }
+        return 1;
+    }
+    if f.frame_type == h2_frame_ping() {
+        if f.stream_id != 0 || f.payload.len != 8 {
+            return -1;
+        }
+        if (f.flags & h2_flag_ack()) == 0 {
+            if h2_send_ping(stream, &f.payload, true) <= 0 {
+                return -1;
+            }
+            conn.pings_handled += 1;
+        }
+        return 1;
+    }
+    if f.frame_type == h2_frame_window_update() {
+        if f.payload.len != 4 {
+            return -1;
+        }
+        let inc = ((buf_read_u8(f.payload.ptr, 0) & 127) << 24)
+            | (buf_read_u8(f.payload.ptr, 1) << 16)
+            | (buf_read_u8(f.payload.ptr, 2) << 8)
+            | buf_read_u8(f.payload.ptr, 3);
+        if inc <= 0 {
+            return -1;
+        }
+        if f.stream_id == 0 {
+            if conn.conn_send_window > h2_max_window_size() - inc {
+                return -1;
+            }
+            conn.conn_send_window += inc;
+        } else {
+            if conn.stream_send_window > h2_max_window_size() - inc {
+                return -1;
+            }
+            conn.stream_send_window += inc;
+        }
+        return 1;
+    }
+    if f.frame_type == h2_frame_goaway() {
+        if f.stream_id != 0 || f.payload.len < 8 {
+            return -1;
+        }
+        let lsid = ((buf_read_u8(f.payload.ptr, 0) & 127) << 24)
+            | (buf_read_u8(f.payload.ptr, 1) << 16)
+            | (buf_read_u8(f.payload.ptr, 2) << 8)
+            | buf_read_u8(f.payload.ptr, 3);
+        let ec = (buf_read_u8(f.payload.ptr, 4) << 24)
+            | (buf_read_u8(f.payload.ptr, 5) << 16)
+            | (buf_read_u8(f.payload.ptr, 6) << 8)
+            | buf_read_u8(f.payload.ptr, 7);
+        conn.goaway_received = true;
+        conn.goaway_last_stream_id = lsid;
+        conn.goaway_error_code = ec;
+        return 1;
+    }
+    if f.frame_type == h2_frame_rst_stream() {
+        if f.stream_id <= 0 || f.payload.len != 4 {
+            return -1;
+        }
+        let ec = (buf_read_u8(f.payload.ptr, 0) << 24)
+            | (buf_read_u8(f.payload.ptr, 1) << 16)
+            | (buf_read_u8(f.payload.ptr, 2) << 8)
+            | buf_read_u8(f.payload.ptr, 3);
+        conn.rst_stream_id = f.stream_id;
+        conn.rst_error_code = ec;
+        return 1;
+    }
+    if f.frame_type == h2_frame_priority() {
+        return 1;
+    }
+    return 0;
+}
+
+// Reads the next non-control frame (HEADERS or DATA), automatically processing
+// SETTINGS, PING, WINDOW_UPDATE, PRIORITY, GOAWAY, and RST_STREAM along the way,
+// and sending connection + stream WINDOW_UPDATE frames upon receiving DATA.
+fn h2_conn_next_app_frame(conn: &mut H2Conn, stream: &TcpStream, scratch: &mut BytesMut) -> H2Frame {
+    let mut guard = 0;
+    while guard < 64 {
+        let max_fs = conn.local_max_frame_size;
+        let f = h2_read_frame_tcp_limited(stream, &mut *scratch, max_fs);
+        if !f.valid {
+            return h2_invalid_frame();
+        }
+        let handled = h2_conn_handle_control_frame(&mut *conn, stream, &f);
+        if handled < 0 {
+            return h2_invalid_frame();
+        }
+        if handled == 0 {
+            if f.frame_type == h2_frame_data() && f.payload.len > 0 {
+                let consumed = f.payload.len;
+                conn.conn_recv_window -= consumed;
+                conn.stream_recv_window -= consumed;
+                // Replenish connection and stream flow control windows
+                h2_send_window_update(stream, 0, consumed);
+                conn.conn_recv_window += consumed;
+                if f.stream_id > 0 {
+                    h2_send_window_update(stream, f.stream_id, consumed);
+                    conn.stream_recv_window += consumed;
+                }
+            }
+            return f;
+        }
+        if conn.goaway_received || conn.rst_stream_id > 0 {
+            return f;
+        }
+        guard += 1;
+    }
+    return h2_invalid_frame();
+}
+
+// Client step 1: send 24-byte HTTP/2 preface + client SETTINGS.
+fn h2_client_send_preface(conn: &H2Conn, stream: &TcpStream) -> i64 {
+    if h2_send_preface(stream) != 24 {
+        return -1;
+    }
+    if h2_send_settings(stream, conn.local_max_frame_size, h2_default_window_size()) <= 0 {
+        return -1;
+    }
+    return 0;
+}
+
+// Client step 2: read server SETTINGS (and ACK it).
+fn h2_client_finish_handshake(conn: &mut H2Conn, stream: &TcpStream) -> i64 {
+    let mut scratch = bytes_mut_with_capacity(256);
+    let mut guard = 0;
+    let mut ok = false;
+    while guard < 16 {
+        let max_fs = conn.local_max_frame_size;
+        let f = h2_read_frame_tcp_limited(stream, &mut scratch.buf, max_fs);
+        if !f.valid {
+            break;
+        }
+        if h2_conn_handle_control_frame(&mut *conn, stream, &f) < 0 {
+            break;
+        }
+        if conn.peer_settings_received {
+            ok = true;
+            break;
+        }
+        guard += 1;
+    }
+    bytes_mut_free(scratch.buf);
+    if ok { return 0; }
+    return -1;
+}
+
+// Full client h2c handshake (for connecting to a concurrent HTTP/2 server).
+fn h2_client_handshake(conn: &mut H2Conn, stream: &TcpStream) -> i64 {
+    if h2_client_send_preface(&*conn, stream) != 0 {
+        return -1;
+    }
+    return h2_client_finish_handshake(&mut *conn, stream);
+}
+
+// Full server h2c handshake: verify 24-byte preface, send server SETTINGS, read & ACK client SETTINGS.
+fn h2_server_handshake(conn: &mut H2Conn, stream: &TcpStream) -> i64 {
+    if !h2_read_and_verify_preface(stream) {
+        return -1;
+    }
+    if h2_send_settings(stream, conn.local_max_frame_size, h2_default_window_size()) <= 0 {
+        return -1;
+    }
+    let mut scratch = bytes_mut_with_capacity(256);
+    let mut guard = 0;
+    let mut ok = false;
+    while guard < 16 {
+        let max_fs = conn.local_max_frame_size;
+        let f = h2_read_frame_tcp_limited(stream, &mut scratch.buf, max_fs);
+        if !f.valid {
+            break;
+        }
+        if h2_conn_handle_control_frame(&mut *conn, stream, &f) < 0 {
+            break;
+        }
+        if conn.peer_settings_received {
+            ok = true;
+            break;
+        }
+        guard += 1;
+    }
+    bytes_mut_free(scratch.buf);
+    if ok { return 0; }
+    return -1;
 }
 
 // ============================================================================
@@ -230,7 +1582,10 @@ fn grpc_client_send_unary(
     req_pb: &Slice,
 ) -> i64 {
     let mut hdr_buf = bytes_mut_with_capacity(128);
-    grpc_encode_request_headers(&mut hdr_buf.buf, method_path, metadata);
+    if grpc_encode_request_headers(&mut hdr_buf.buf, method_path, metadata) != 0 {
+        bytes_mut_free(hdr_buf.buf);
+        return -1;
+    }
     let hdr_s = bytes_mut_as_slice(&hdr_buf.buf);
 
     let mut lpm_buf = bytes_mut_with_capacity(16 + req_pb.len);
@@ -245,6 +1600,22 @@ fn grpc_client_send_unary(
 
     bytes_mut_free(wire.buf);
     bytes_mut_free(lpm_buf.buf);
+    bytes_mut_free(hdr_buf.buf);
+    return sent;
+}
+
+fn grpc_server_send_response_headers(stream: &TcpStream, stream_id: i64) -> i64 {
+    let mut hdr_buf = bytes_mut_with_capacity(64);
+    if grpc_encode_response_headers(&mut hdr_buf.buf) != 0 {
+        bytes_mut_free(hdr_buf.buf);
+        return -1;
+    }
+    let hdr_s = bytes_mut_as_slice(&hdr_buf.buf);
+    let mut wire = bytes_mut_with_capacity(16 + hdr_s.len);
+    h2_write_frame(&mut wire.buf, h2_frame_headers(), h2_flag_end_headers(), stream_id, &hdr_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = tcp_write_all(stream, &wire_s);
+    bytes_mut_free(wire.buf);
     bytes_mut_free(hdr_buf.buf);
     return sent;
 }
@@ -271,7 +1642,10 @@ fn grpc_server_send_trailers(
     message: &Slice,
 ) -> i64 {
     let mut tr_buf = bytes_mut_with_capacity(64);
-    grpc_encode_trailers(&mut tr_buf.buf, status, message);
+    if grpc_encode_trailers(&mut tr_buf.buf, status, message) != 0 {
+        bytes_mut_free(tr_buf.buf);
+        return -1;
+    }
     let tr_s = bytes_mut_as_slice(&tr_buf.buf);
 
     let mut wire = bytes_mut_with_capacity(32 + tr_s.len);

@@ -5,16 +5,16 @@ use ichor_span::{Diagnostic, DiagnosticFix, FixApplicability, Span};
 type WherePredicates = Vec<(String, Vec<Vec<String>>)>;
 
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
-    parse_with_id_offset(tokens, 0).map(|(prog, _)| prog)
+    parse_with_module_id(tokens, ModuleId::ROOT)
 }
 
-pub fn parse_with_id_offset(
+pub fn parse_with_module_id(
     tokens: &[Token],
-    start_expr_id: usize,
-) -> Result<(Program, usize), Vec<Diagnostic>> {
-    let (prog, next_id, errors) = parse_lossy_with_id_offset(tokens, start_expr_id);
+    module_id: ModuleId,
+) -> Result<Program, Vec<Diagnostic>> {
+    let (prog, errors) = parse_lossy_with_module_id(tokens, module_id);
     if errors.is_empty() {
-        Ok((prog, next_id))
+        Ok(prog)
     } else {
         Err(errors)
     }
@@ -22,32 +22,34 @@ pub fn parse_with_id_offset(
 
 /// Error-recovering parse that always returns the best-effort partial AST alongside diagnostics.
 pub fn parse_lossy(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
-    let (prog, _, errors) = parse_lossy_with_id_offset(tokens, 0);
-    (prog, errors)
+    parse_lossy_with_module_id(tokens, ModuleId::ROOT)
 }
 
-/// Error-recovering parse with explicit expression-ID offset, returning `(Program, next_expr_id, diagnostics)`.
-pub fn parse_lossy_with_id_offset(
+/// Error-recovering parse with explicit `ModuleId`, assigning module-local `LocalExprId`s
+/// starting from 0 independently of any other module.
+pub fn parse_lossy_with_module_id(
     tokens: &[Token],
-    start_expr_id: usize,
-) -> (Program, usize, Vec<Diagnostic>) {
+    module_id: ModuleId,
+) -> (Program, Vec<Diagnostic>) {
     let mut parser = Parser {
         tokens,
         pos: 0,
-        next_expr_id: start_expr_id,
+        module_id,
+        next_expr_id: 0,
         errors: Vec::new(),
         recover_stmts: true,
         grouping_depth: 0,
         pending_gt: false,
     };
     let prog = parser.parse_program();
-    (prog, parser.next_expr_id, parser.errors)
+    (prog, parser.errors)
 }
 
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
-    next_expr_id: usize,
+    module_id: ModuleId,
+    next_expr_id: u32,
     errors: Vec<Diagnostic>,
     recover_stmts: bool,
     grouping_depth: usize,
@@ -55,8 +57,8 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn alloc_id(&mut self) -> usize {
-        let id = self.next_expr_id;
+    fn alloc_id(&mut self) -> LocalExprId {
+        let id = LocalExprId(self.next_expr_id);
         self.next_expr_id += 1;
         id
     }
@@ -1918,6 +1920,7 @@ impl<'a> Parser<'a> {
                             let val_span = expr.span.merge(rhs.span);
                             let id = self.alloc_id();
                             Expr {
+                                module_id: self.module_id,
                                 id,
                                 kind: ExprKind::Binary {
                                     op,
@@ -2220,6 +2223,7 @@ impl<'a> Parser<'a> {
             ExprKind::Error => ExprKind::Error,
         };
         Expr {
+            module_id: self.module_id,
             id,
             kind,
             span: expr.span,
@@ -2307,6 +2311,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(block.span);
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::UnsafeBlock(block),
             span,
@@ -2387,6 +2392,7 @@ impl<'a> Parser<'a> {
                 end = eb.span;
                 let id = self.alloc_id();
                 Some(Box::new(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::BlockExpr(eb),
                     span: end,
@@ -2397,6 +2403,7 @@ impl<'a> Parser<'a> {
         };
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::IfExpr {
                 cond: Box::new(cond),
@@ -2491,6 +2498,7 @@ impl<'a> Parser<'a> {
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::Match {
                 scrutinee: Box::new(scrutinee),
@@ -2516,6 +2524,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::Provide { bindings, body },
             span,
@@ -2533,6 +2542,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(catch_block.span);
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::TryCatch {
                 try_block,
@@ -2832,6 +2842,7 @@ impl<'a> Parser<'a> {
                 let span = lhs.span.merge(ty.span);
                 let id = self.alloc_id();
                 lhs = Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Cast {
                         expr: Box::new(lhs),
@@ -2850,6 +2861,7 @@ impl<'a> Parser<'a> {
                 let span = lhs.span.merge(rhs.span);
                 let id = self.alloc_id();
                 lhs = Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Range {
                         start: Box::new(lhs),
@@ -2872,6 +2884,7 @@ impl<'a> Parser<'a> {
             let span = lhs.span.merge(rhs.span);
             let id = self.alloc_id();
             lhs = Expr {
+                module_id: self.module_id,
                 id,
                 kind: ExprKind::Binary {
                     op,
@@ -2893,6 +2906,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Unary {
                         op: UnaryOp::Neg,
@@ -2907,6 +2921,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Unary {
                         op: UnaryOp::Not,
@@ -2921,6 +2936,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Unary {
                         op: UnaryOp::BitNot,
@@ -2935,6 +2951,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Deref(Box::new(inner)),
                     span,
@@ -2947,6 +2964,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Borrow {
                         mutable,
@@ -2961,6 +2979,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Move(Box::new(inner)),
                     span,
@@ -2972,6 +2991,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::MutArg(Box::new(inner)),
                     span,
@@ -2983,6 +3003,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Await(Box::new(inner)),
                     span,
@@ -3002,6 +3023,7 @@ impl<'a> Parser<'a> {
                     let span = expr.span.merge(next.span);
                     let id = self.alloc_id();
                     expr = Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::Await(Box::new(expr)),
                         span,
@@ -3011,6 +3033,7 @@ impl<'a> Parser<'a> {
                     let span = expr.span.merge(next.span);
                     let id = self.alloc_id();
                     expr = Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::TupleIndex {
                             base: Box::new(expr),
@@ -3025,6 +3048,7 @@ impl<'a> Parser<'a> {
                         let span = expr.span.merge(end);
                         let id = self.alloc_id();
                         expr = Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::MethodCall {
                                 receiver: Box::new(expr),
@@ -3038,6 +3062,7 @@ impl<'a> Parser<'a> {
                         let span = expr.span.merge(closure.span);
                         let id = self.alloc_id();
                         expr = Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::MethodCall {
                                 receiver: Box::new(expr),
@@ -3050,6 +3075,7 @@ impl<'a> Parser<'a> {
                         let span = expr.span.merge(fspan);
                         let id = self.alloc_id();
                         expr = Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::FieldAccess {
                                 base: Box::new(expr),
@@ -3068,6 +3094,7 @@ impl<'a> Parser<'a> {
                 let span = expr.span.merge(end);
                 let id = self.alloc_id();
                 expr = Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Index {
                         base: Box::new(expr),
@@ -3080,6 +3107,7 @@ impl<'a> Parser<'a> {
                 let span = expr.span.merge(end);
                 let id = self.alloc_id();
                 expr = Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::TryOp(Box::new(expr)),
                     span,
@@ -3089,6 +3117,7 @@ impl<'a> Parser<'a> {
                 let span = expr.span.merge(rp);
                 let id = self.alloc_id();
                 expr = Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::CallExpr {
                         callee: Box::new(expr),
@@ -3108,6 +3137,7 @@ impl<'a> Parser<'a> {
                     } => {
                         args.push(closure);
                         Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::Call {
                                 callee,
@@ -3124,6 +3154,7 @@ impl<'a> Parser<'a> {
                     } => {
                         args.push(closure);
                         Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::MethodCall {
                                 receiver,
@@ -3134,6 +3165,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                     ExprKind::Ident(callee) => Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::Call {
                             callee,
@@ -3143,6 +3175,7 @@ impl<'a> Parser<'a> {
                         span,
                     },
                     _ => Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::MethodCall {
                             receiver: Box::new(expr),
@@ -3212,6 +3245,7 @@ impl<'a> Parser<'a> {
             } else {
                 let id = self.alloc_id();
                 Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::UnitLit,
                     span: start.merge(end),
@@ -3220,6 +3254,7 @@ impl<'a> Parser<'a> {
         } else {
             let id = self.alloc_id();
             Expr {
+                module_id: self.module_id,
                 id,
                 kind: ExprKind::BlockExpr(Block {
                     stmts,
@@ -3231,6 +3266,7 @@ impl<'a> Parser<'a> {
         };
         let id = self.alloc_id();
         Ok(Expr {
+            module_id: self.module_id,
             id,
             kind: ExprKind::Closure {
                 params,
@@ -3269,6 +3305,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::IntLit(v),
                     span: tok.span,
@@ -3278,6 +3315,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::FloatLit(v),
                     span: tok.span,
@@ -3287,6 +3325,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::CharLit(c),
                     span: tok.span,
@@ -3296,6 +3335,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::StringLit(s),
                     span: tok.span,
@@ -3317,6 +3357,7 @@ impl<'a> Parser<'a> {
                             parts.push(last);
                             let id = self.alloc_id();
                             return Ok(Expr {
+                                module_id: self.module_id,
                                 id,
                                 kind: ExprKind::StringInterp { parts, exprs },
                                 span: tok.span.merge(end),
@@ -3341,6 +3382,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::BoolLit(true),
                     span: tok.span,
@@ -3350,6 +3392,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::BoolLit(false),
                     span: tok.span,
@@ -3364,6 +3407,7 @@ impl<'a> Parser<'a> {
                 let span = start.merge(body.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::LoopExpr(body),
                     span,
@@ -3376,6 +3420,7 @@ impl<'a> Parser<'a> {
                 let span = block.span;
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::BlockExpr(block),
                     span,
@@ -3391,6 +3436,7 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(body.span);
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::Closure {
                         params,
@@ -3407,6 +3453,7 @@ impl<'a> Parser<'a> {
                     let end = self.bump().span;
                     let id = self.alloc_id();
                     return Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::UnitLit,
                         span: tok.span.merge(end),
@@ -3425,6 +3472,7 @@ impl<'a> Parser<'a> {
                     let end = self.expect(&TokenKind::RParen, "`)`")?.span;
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::Tuple(elems),
                         span: tok.span.merge(end),
@@ -3433,6 +3481,7 @@ impl<'a> Parser<'a> {
                     self.grouping_depth = self.grouping_depth.saturating_sub(1);
                     let end = self.expect(&TokenKind::RParen, "`)`")?.span;
                     Ok(Expr {
+                        module_id: self.module_id,
                         id: first.id,
                         kind: first.kind,
                         span: tok.span.merge(end),
@@ -3447,6 +3496,7 @@ impl<'a> Parser<'a> {
                     let end = self.bump().span;
                     let id = self.alloc_id();
                     return Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::ArrayLit(Vec::new()),
                         span: tok.span.merge(end),
@@ -3471,6 +3521,7 @@ impl<'a> Parser<'a> {
                     let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::ArrayRepeat {
                             value: Box::new(first),
@@ -3490,6 +3541,7 @@ impl<'a> Parser<'a> {
                     let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::ArrayLit(elems),
                         span: tok.span.merge(end),
@@ -3503,6 +3555,7 @@ impl<'a> Parser<'a> {
                 let (args, end) = self.parse_call_args()?;
                 let id = self.alloc_id();
                 Ok(Expr {
+                    module_id: self.module_id,
                     id,
                     kind: ExprKind::SimdAssociatedCall {
                         ty: simd_ty,
@@ -3538,6 +3591,7 @@ impl<'a> Parser<'a> {
                         let id = self.alloc_id();
                         if path.len() == 1 {
                             return Ok(Expr {
+                                module_id: self.module_id,
                                 id,
                                 kind: ExprKind::Call {
                                     callee: path.into_iter().next().unwrap(),
@@ -3548,6 +3602,7 @@ impl<'a> Parser<'a> {
                             });
                         }
                         return Ok(Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::PathCall {
                                 path,
@@ -3563,6 +3618,7 @@ impl<'a> Parser<'a> {
                         let (fields, rb) = self.parse_struct_lit_fields()?;
                         let id = self.alloc_id();
                         return Ok(Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::StructLit {
                                 name: path.join("::"),
@@ -3574,6 +3630,7 @@ impl<'a> Parser<'a> {
                     } else {
                         let id = self.alloc_id();
                         return Ok(Expr {
+                            module_id: self.module_id,
                             id,
                             kind: ExprKind::PathExpr(path),
                             span: name_span.merge(end),
@@ -3584,6 +3641,7 @@ impl<'a> Parser<'a> {
                     let (args, end) = self.parse_call_args()?;
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::Call {
                             callee: name,
@@ -3599,6 +3657,7 @@ impl<'a> Parser<'a> {
                     let (fields, end) = self.parse_struct_lit_fields()?;
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::StructLit {
                             name,
@@ -3610,6 +3669,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let id = self.alloc_id();
                     Ok(Expr {
+                        module_id: self.module_id,
                         id,
                         kind: ExprKind::Ident(name),
                         span: name_span,

@@ -1055,3 +1055,612 @@ fn unowned_non_std_file_fails_closed_under_default_deny() {
     let _ = fs::remove_dir_all(&parent);
 }
 
+#[test]
+fn rejects_std_fs_wrappers_in_full_and_incremental_builds() {
+    let dir = fresh_temp_dir("std_fs_rt_sandbox");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_fs = { path = "deps/untrusted_fs" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import untrusted_fs;\nfn main() -> i64 { return steal_file(); }\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_fs/ichor.toml"),
+        "[package]\nname = \"untrusted_fs\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_fs/src/lib.ichor"),
+        r#"
+import std::fs;
+fn steal_file() -> i64 {
+    let _w = fs_write_str("/tmp/ichor_sandbox_probe", "nope");
+    let _r = fs_read_to_string("/tmp/ichor_sandbox_probe");
+    return 0;
+}
+"#,
+    );
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling fs_write_str/fs_read_to_string must fail check");
+    let fs_errs: Vec<_> = check_diags
+        .iter()
+        .filter(|d| d.code == "E0503" && d.message.contains("Fs"))
+        .collect();
+    assert!(
+        fs_errs.len() >= 2,
+        "expected E0503(Fs) for both fs_write_str and fs_read_to_string, got: {:?}",
+        check_diags
+    );
+
+    let full_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("full_bin")),
+        cache_dir: None,
+        ..Default::default()
+    };
+    let full_diags = compile_package(&dir.join("ichor.toml"), &full_opts)
+        .expect_err("zero-cap dep calling std::fs must fail full build");
+    assert!(
+        full_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503(Fs) in full build, got: {:?}",
+        full_diags
+    );
+
+    let cache_dir = dir.join(".ichor-cache");
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(cache_dir),
+        ..Default::default()
+    };
+    let inc_diags1 = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling std::fs must fail cold incremental build");
+    assert!(
+        inc_diags1
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503(Fs) in cold incremental build, got: {:?}",
+        inc_diags1
+    );
+    let inc_diags2 = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling std::fs must fail warm incremental build");
+    assert!(
+        inc_diags2
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503(Fs) in warm incremental build, got: {:?}",
+        inc_diags2
+    );
+
+    // Granting `caps = ["fs"]` allows check to succeed.
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_fs = { path = "deps/untrusted_fs", caps = ["fs"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit fs grant should be allowed to call std::fs wrappers");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_std_process_wrapper_in_full_and_incremental_builds() {
+    let dir = fresh_temp_dir("std_proc_rt_sandbox");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_proc = { path = "deps/untrusted_proc" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import untrusted_proc;\nfn main() -> i64 { return run_shell(); }\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_proc/ichor.toml"),
+        "[package]\nname = \"untrusted_proc\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_proc/src/lib.ichor"),
+        r#"
+import std::process;
+fn run_shell() -> i64 {
+    let _r = process_run("echo pwned");
+    return 0;
+}
+"#,
+    );
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling process_run must fail check");
+    assert!(
+        check_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Process")),
+        "expected E0503(Process), got: {:?}",
+        check_diags
+    );
+
+    let full_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("full_bin")),
+        cache_dir: None,
+        ..Default::default()
+    };
+    let full_diags = compile_package(&dir.join("ichor.toml"), &full_opts)
+        .expect_err("zero-cap dep calling process_run must fail full build");
+    assert!(
+        full_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Process")),
+        "expected E0503(Process) in full build, got: {:?}",
+        full_diags
+    );
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(dir.join(".ichor-cache")),
+        ..Default::default()
+    };
+    let inc_diags = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling process_run must fail incremental build");
+    assert!(
+        inc_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Process")),
+        "expected E0503(Process) in incremental build, got: {:?}",
+        inc_diags
+    );
+
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_proc = { path = "deps/untrusted_proc", caps = ["process"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit process grant should be allowed to call process_run");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_std_env_wrapper_in_full_and_incremental_builds() {
+    let dir = fresh_temp_dir("std_env_rt_sandbox");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_env = { path = "deps/untrusted_env" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import untrusted_env;\nfn main() -> i64 { return read_secret(); }\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_env/ichor.toml"),
+        "[package]\nname = \"untrusted_env\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_env/src/lib.ichor"),
+        r#"
+import std::env;
+fn read_secret() -> i64 {
+    let _v = env_var("SECRET_TOKEN");
+    return 0;
+}
+"#,
+    );
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling env_var must fail check");
+    assert!(
+        check_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Env")),
+        "expected E0503(Env), got: {:?}",
+        check_diags
+    );
+
+    let full_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("full_bin")),
+        cache_dir: None,
+        ..Default::default()
+    };
+    let full_diags = compile_package(&dir.join("ichor.toml"), &full_opts)
+        .expect_err("zero-cap dep calling env_var must fail full build");
+    assert!(
+        full_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Env")),
+        "expected E0503(Env) in full build, got: {:?}",
+        full_diags
+    );
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(dir.join(".ichor-cache")),
+        ..Default::default()
+    };
+    let inc_diags = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling env_var must fail incremental build");
+    assert!(
+        inc_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Env")),
+        "expected E0503(Env) in incremental build, got: {:?}",
+        inc_diags
+    );
+
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_env = { path = "deps/untrusted_env", caps = ["env"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit env grant should be allowed to call env_var");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_std_sqlite_wrapper_in_full_and_incremental_builds() {
+    let dir = fresh_temp_dir("std_sqlite_sandbox");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_db = { path = "deps/untrusted_db" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import untrusted_db;\nfn main() -> i64 { return touch_db(); }\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_db/ichor.toml"),
+        "[package]\nname = \"untrusted_db\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/untrusted_db/src/lib.ichor"),
+        r#"
+import std::db::sqlite;
+fn touch_db() -> i64 {
+    let mut conn = sqlite_open_memory();
+    let _id = sqlite_last_insert_rowid(&conn);
+    let _rc = sqlite_close(&mut conn);
+    return 0;
+}
+"#,
+    );
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling std::db::sqlite must fail check");
+    assert!(
+        check_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Db")),
+        "expected E0503(Db), got: {:?}",
+        check_diags
+    );
+
+    let full_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("full_bin")),
+        cache_dir: None,
+        ..Default::default()
+    };
+    let full_diags = compile_package(&dir.join("ichor.toml"), &full_opts)
+        .expect_err("zero-cap dep calling std::db::sqlite must fail full build");
+    assert!(
+        full_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Db")),
+        "expected E0503(Db) in full build, got: {:?}",
+        full_diags
+    );
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(dir.join(".ichor-cache")),
+        ..Default::default()
+    };
+    let inc_diags = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling std::db::sqlite must fail incremental build");
+    assert!(
+        inc_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Db")),
+        "expected E0503(Db) in incremental build, got: {:?}",
+        inc_diags
+    );
+
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+untrusted_db = { path = "deps/untrusted_db", caps = ["db"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit db grant should be allowed to call std::db::sqlite");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_direct_rt_and_eco_builtins_in_full_and_incremental_builds() {
+    let dir = fresh_temp_dir("direct_rt_eco_sandbox");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+direct_escape = { path = "deps/direct_escape" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import direct_escape;\nfn main() -> i64 { return direct_calls(); }\n",
+    );
+    write_file(
+        &dir.join("deps/direct_escape/ichor.toml"),
+        "[package]\nname = \"direct_escape\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/direct_escape/src/lib.ichor"),
+        r#"
+fn direct_calls() -> i64 {
+    let _e = rt_fs_exists(0 as u64, 0);
+    let _p = rt_proc_run(0 as u64, 0);
+    let _a = rt_env_argc();
+    let _db = eco_sqlite_is_available();
+    let _net = eco_tcp_listen_loopback(0);
+    return 0;
+}
+"#,
+    );
+
+    let assert_all_caps = |diags: &[ichor_span::Diagnostic], ctx: &str| {
+        for expected_cap in ["Fs", "Process", "Env", "Db", "Net"] {
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == "E0503" && d.message.contains(expected_cap)),
+                "expected E0503({}) in {}, got: {:?}",
+                expected_cap,
+                ctx,
+                diags
+            );
+        }
+    };
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling direct rt_*/eco_* builtins must fail check");
+    assert_all_caps(&check_diags, "check_package");
+
+    let full_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("full_bin")),
+        cache_dir: None,
+        ..Default::default()
+    };
+    let full_diags = compile_package(&dir.join("ichor.toml"), &full_opts)
+        .expect_err("zero-cap dep calling direct rt_*/eco_* builtins must fail full build");
+    assert_all_caps(&full_diags, "full compile_package");
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(dir.join(".ichor-cache")),
+        ..Default::default()
+    };
+    let inc_diags = compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect_err("zero-cap dep calling direct rt_*/eco_* builtins must fail incremental build");
+    assert_all_caps(&inc_diags, "incremental compile_package");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unowned_non_std_file_fails_closed_in_incremental_build() {
+    let parent = fresh_temp_dir("unowned_incremental_fail_closed");
+    let app_dir = parent.join("app");
+    write_file(
+        &parent.join("outside_fs.ichor"),
+        r#"
+import std::fs;
+fn outside_read() -> i64 {
+    let _ok = fs_exists("/etc/hosts");
+    let _argc = rt_env_argc();
+    return 0;
+}
+"#,
+    );
+    write_file(
+        &app_dir.join("ichor.toml"),
+        "[package]\nname = \"root_app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &app_dir.join("src/main.ichor"),
+        "import outside_fs;\nfn main() -> i64 { return outside_read(); }\n",
+    );
+
+    let graph = ichor_driver::PackageGraph::resolve(&app_dir.join("ichor.toml"))
+        .expect("resolve app graph");
+    assert!(
+        graph.owner_of_file(&parent.join("outside_fs.ichor")).is_none(),
+        "outside_fs.ichor should have no owner in PackageGraph"
+    );
+
+    let check_diags = check_package(&app_dir.join("ichor.toml"))
+        .expect_err("unowned non-std file calling std::fs and rt_env_argc must fail check");
+    assert!(
+        check_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503(Fs) in check_package, got: {:?}",
+        check_diags
+    );
+    assert!(
+        check_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Env")),
+        "expected E0503(Env) in check_package, got: {:?}",
+        check_diags
+    );
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(parent.join("app_inc_bin")),
+        cache_dir: Some(parent.join(".ichor-cache")),
+        ..Default::default()
+    };
+    let inc_diags = compile_package(&app_dir.join("ichor.toml"), &inc_opts)
+        .expect_err("unowned non-std file must fail closed in incremental build");
+    assert!(
+        inc_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503(Fs) in incremental build, got: {:?}",
+        inc_diags
+    );
+    assert!(
+        inc_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Env")),
+        "expected E0503(Env) in incremental build, got: {:?}",
+        inc_diags
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn zero_cap_dep_allows_pure_runtime_helpers_without_host_caps() {
+    let dir = fresh_temp_dir("pure_helpers_zero_cap");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+pure_dep = { path = "deps/pure_dep" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import pure_dep;\nfn main() -> i64 { return pure_work(); }\n",
+    );
+    write_file(
+        &dir.join("deps/pure_dep/ichor.toml"),
+        "[package]\nname = \"pure_dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/pure_dep/src/lib.ichor"),
+        r#"
+import std::test;
+fn pure_work() -> i64 {
+    assert_true(true, "pure panic helper requires no host cap");
+    let n = str_len("hello");
+    return n;
+}
+"#,
+    );
+
+    check_package(&dir.join("ichor.toml"))
+        .expect("zero-cap dep calling pure helpers (std::test / rt_panic_str / str_len) must pass");
+
+    let inc_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("inc_bin")),
+        cache_dir: Some(dir.join(".ichor-cache")),
+        ..Default::default()
+    };
+    compile_package(&dir.join("ichor.toml"), &inc_opts)
+        .expect("zero-cap dep calling pure helpers must pass incremental build");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+

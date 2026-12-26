@@ -1180,11 +1180,12 @@ pub fn check_match_exhaustiveness(
 mod tests {
     use super::*;
     use crate::{EnumVariantInfo, StructInfo};
-    use ichor_ast::{Expr, ExprKind, StructAttrs};
+    use ichor_ast::{Expr, ExprKind, LocalExprId, ModuleId, StructAttrs};
 
     fn dummy_expr() -> Expr {
         Expr {
-            id: 0,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(0),
             kind: ExprKind::IntLit(0),
             span: Span::dummy(),
         }

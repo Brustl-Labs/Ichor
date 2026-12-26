@@ -452,3 +452,253 @@ fn mir_drop_flags_partial_conditional_and_shallow_box_all_backends() {
         );
     }
 }
+
+#[test]
+fn ast_borrow_origin_type_hardening_rejects_bypasses_and_accepts_valid_code() {
+    let reject_cases: &[(&str, &str, &str)] = &[
+        (
+            "shared_to_mut_deref_reborrow",
+            "E0304",
+            r#"
+            fn main() {
+                let x: i64 = 10;
+                let mut r: &i64 = &x;
+                let mr: &mut i64 = &mut *r;
+                *mr = 20;
+            }
+            "#,
+        ),
+        (
+            "shared_to_mut_field_reborrow",
+            "E0304",
+            r#"
+            struct S { v: i64 }
+            fn main() {
+                let s = S { v: 10 };
+                let mut r: &S = &s;
+                let mv: &mut i64 = &mut r.v;
+                *mv = 20;
+            }
+            "#,
+        ),
+        (
+            "while_loop_carried_mut_aliasing",
+            "E0305",
+            r#"
+            fn main() {
+                let mut x: i64 = 1;
+                let mut y: i64 = 2;
+                let mut r: &mut i64 = &mut y;
+                let mut i: i64 = 0;
+                while i < 2 {
+                    let r2: &mut i64 = &mut x;
+                    *r = 10;
+                    *r2 = 20;
+                    r = &mut x;
+                    i = i + 1;
+                }
+            }
+            "#,
+        ),
+        (
+            "array_repeat_mut_ref",
+            "E0228",
+            r#"
+            fn main() {
+                let mut x: i64 = 10;
+                let arr: [&mut i64; 2] = [&mut x; 2];
+                *arr[0] = 20;
+            }
+            "#,
+        ),
+        (
+            "struct_view_return_escape",
+            "E0309",
+            r#"
+            struct Wrap { r: &i64 }
+            fn bad() -> Wrap {
+                let local: i64 = 42;
+                return Wrap { r: &local };
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "array_view_return_escape",
+            "E0309",
+            r#"
+            fn bad() -> [&i64; 1] {
+                let local: i64 = 42;
+                let arr: [&i64; 1] = [&local];
+                return arr;
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "array_repeat_view_return_escape",
+            "E0309",
+            r#"
+            fn bad() -> [&i64; 2] {
+                let local: i64 = 42;
+                let arr: [&i64; 2] = [&local; 2];
+                return arr;
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "out_param_deref_escape",
+            "E0310",
+            r#"
+            fn bad(out: &mut &i64) {
+                let local: i64 = 42;
+                *out = &local;
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "struct_field_assign_scope_escape",
+            "E0310",
+            r#"
+            struct Wrap { r: &i64 }
+            fn main() {
+                let outer: i64 = 1;
+                let mut w = Wrap { r: &outer };
+                {
+                    let inner: i64 = 2;
+                    w.r = &inner;
+                }
+                println_i64(*w.r);
+            }
+            "#,
+        ),
+        (
+            "array_index_assign_scope_escape",
+            "E0310",
+            r#"
+            fn main() {
+                let outer: i64 = 1;
+                let mut arr: [&i64; 1] = [&outer];
+                {
+                    let inner: i64 = 2;
+                    arr[0] = &inner;
+                }
+                println_i64(*arr[0]);
+            }
+            "#,
+        ),
+        (
+            "rvalue_borrow_return_escape",
+            "E0309",
+            r#"
+            fn bad(x: i64) -> &i64 {
+                return &(x + 1);
+            }
+            fn main() {}
+            "#,
+        ),
+        (
+            "struct_nll_mut_aliasing",
+            "E0305",
+            r#"
+            struct MutHolder { r: &mut i64 }
+            fn main() {
+                let mut x: i64 = 1;
+                let h1 = MutHolder { r: &mut x };
+                let h2 = h1;
+                let r2: &mut i64 = &mut x;
+                *h2.r = 10;
+                *r2 = 20;
+            }
+            "#,
+        ),
+        (
+            "chan_send_struct_ref_escape",
+            "E0604",
+            r#"
+            struct Wrap { r: &i64 }
+            fn main() {
+                let ch = chan_new();
+                let local: i64 = 5;
+                let w = Wrap { r: &local };
+                chan_send(&ch, w);
+            }
+            "#,
+        ),
+    ];
+
+    for (name, expected_code, src) in reject_cases {
+        let errs = check_source(src)
+            .expect_err(&format!("expected compile-time error {expected_code} for {name}"));
+        assert!(
+            errs.iter().any(|d| d.code == *expected_code),
+            "expected {expected_code} for {name}, got: {errs:?}"
+        );
+    }
+
+    let accept_cases: &[(&str, &str)] = &[
+        (
+            "valid_mut_reborrow_from_immutable_mut_ref_binding",
+            r#"
+            fn inc(r: &mut i64) {
+                let mr: &mut i64 = &mut *r;
+                *mr = *mr + 1;
+            }
+            fn main() {
+                let mut x: i64 = 10;
+                inc(&mut x);
+                println_i64(x);
+            }
+            "#,
+        ),
+        (
+            "valid_while_loop_reassignment_without_aliasing",
+            r#"
+            fn main() {
+                let mut x: i64 = 1;
+                let mut y: i64 = 2;
+                let mut r: &mut i64 = &mut y;
+                let mut i: i64 = 0;
+                while i < 2 {
+                    r = &mut x;
+                    *r = *r + 1;
+                    i = i + 1;
+                }
+                println_i64(*r);
+            }
+            "#,
+        ),
+        (
+            "valid_non_escaping_temporary_borrow",
+            r#"
+            fn main() {
+                let x: i64 = 41;
+                let r: &i64 = &(x + 1);
+                println_i64(*r);
+            }
+            "#,
+        ),
+        (
+            "valid_struct_mut_holder_move_without_aliasing",
+            r#"
+            struct MutHolder { r: &mut i64 }
+            fn main() {
+                let mut x: i64 = 1;
+                let h1 = MutHolder { r: &mut x };
+                let h2 = h1;
+                *h2.r = 10;
+                println_i64(x);
+            }
+            "#,
+        ),
+    ];
+
+    for (name, src) in accept_cases {
+        if let Err(errs) = check_source(src) {
+            panic!("expected valid program `{name}` to pass check_source, got: {errs:?}");
+        }
+    }
+}
+
