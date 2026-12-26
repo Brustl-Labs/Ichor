@@ -1954,34 +1954,26 @@ impl<'a> MirBuilder<'a> {
                                     place: Place::Local(frame_local),
                                 },
                             ));
-
-                            let loop_bb = self.new_block();
-                            let done_bb = self.new_block();
-                            self.terminate(Terminator::Goto(loop_bb));
-
-                            self.current_bb = loop_bb;
-                            let poll_res = self.alloc_temp(Type::I64);
-                            self.push_stmt(MirStmt::Call {
-                                dest: Some(poll_res),
-                                callee: format!("__poll_{}", sub_fn),
-                                args: vec![Operand::Copy(Place::Local(frame_ref))],
-                            });
-                            let is_ready = self.alloc_temp(Type::Bool);
+                            let frame_ptr = self.alloc_temp(Type::U64);
                             self.push_stmt(MirStmt::Assign(
-                                Place::Local(is_ready),
-                                Rvalue::Binary(
-                                    BinaryOp::Ne,
-                                    Operand::Copy(Place::Local(poll_res)),
-                                    Operand::ConstInt(0, Type::I64),
-                                ),
+                                Place::Local(frame_ptr),
+                                Rvalue::Cast(Operand::Copy(Place::Local(frame_ref)), Type::U64),
                             ));
-                            self.terminate(Terminator::Branch {
-                                cond: Operand::Copy(Place::Local(is_ready)),
-                                then_bb: done_bb,
-                                else_bb: loop_bb,
+                            let poll_addr = self.alloc_temp(Type::U64);
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(poll_addr),
+                                callee: format!("__ichor_fn_addr___poll_{}", sub_fn),
+                                args: Vec::new(),
                             });
-
-                            self.current_bb = done_bb;
+                            let status_tmp = self.alloc_temp(Type::I64);
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(status_tmp),
+                                callee: "task_rt_block_on_poll".to_string(),
+                                args: vec![
+                                    Operand::Copy(Place::Local(poll_addr)),
+                                    Operand::Copy(Place::Local(frame_ptr)),
+                                ],
+                            });
                             if ty == Type::Unit {
                                 return Operand::Unit;
                             }
@@ -2005,11 +1997,38 @@ impl<'a> MirBuilder<'a> {
                         if let ExprKind::Ident(worker_name) = &fn_arg.kind {
                             let arg_op = self.lower_expr(val_arg);
                             if let Some(&(_, scope_local)) = self.scope_joins.last() {
-                                self.push_stmt(MirStmt::Call {
-                                    dest: None,
-                                    callee: format!("sync_scope_spawn_typed::{}", worker_name),
-                                    args: vec![Operand::Copy(Place::Local(scope_local)), arg_op],
-                                });
+                                let is_async_worker = self
+                                    .typed
+                                    .functions
+                                    .get(worker_name)
+                                    .is_some_and(|s| s.is_async);
+                                if is_async_worker {
+                                    let frame_ty =
+                                        Type::Struct(format!("__AsyncFrame_{}", worker_name));
+                                    let frame_tmp = self.alloc_temp(frame_ty);
+                                    self.push_stmt(MirStmt::Call {
+                                        dest: Some(frame_tmp),
+                                        callee: worker_name.clone(),
+                                        args: vec![arg_op],
+                                    });
+                                    self.push_stmt(MirStmt::Call {
+                                        dest: None,
+                                        callee: format!("sync_scope_spawn_async::{}", worker_name),
+                                        args: vec![
+                                            Operand::Copy(Place::Local(scope_local)),
+                                            Operand::Move(frame_tmp),
+                                        ],
+                                    });
+                                } else {
+                                    self.push_stmt(MirStmt::Call {
+                                        dest: None,
+                                        callee: format!("sync_scope_spawn_typed::{}", worker_name),
+                                        args: vec![
+                                            Operand::Copy(Place::Local(scope_local)),
+                                            arg_op,
+                                        ],
+                                    });
+                                }
                             }
                         }
                     }
@@ -2019,11 +2038,32 @@ impl<'a> MirBuilder<'a> {
                     if let (Some(fn_arg), Some(val_arg)) = (args.first(), args.get(1)) {
                         if let ExprKind::Ident(worker_name) = &fn_arg.kind {
                             let arg_op = self.lower_expr(val_arg);
-                            self.push_stmt(MirStmt::Call {
-                                dest: None,
-                                callee: format!("sync_detached_spawn_typed::{}", worker_name),
-                                args: vec![arg_op],
-                            });
+                            let is_async_worker = self
+                                .typed
+                                .functions
+                                .get(worker_name)
+                                .is_some_and(|s| s.is_async);
+                            if is_async_worker {
+                                let frame_ty =
+                                    Type::Struct(format!("__AsyncFrame_{}", worker_name));
+                                let frame_tmp = self.alloc_temp(frame_ty);
+                                self.push_stmt(MirStmt::Call {
+                                    dest: Some(frame_tmp),
+                                    callee: worker_name.clone(),
+                                    args: vec![arg_op],
+                                });
+                                self.push_stmt(MirStmt::Call {
+                                    dest: None,
+                                    callee: format!("sync_detached_spawn_async::{}", worker_name),
+                                    args: vec![Operand::Move(frame_tmp)],
+                                });
+                            } else {
+                                self.push_stmt(MirStmt::Call {
+                                    dest: None,
+                                    callee: format!("sync_detached_spawn_typed::{}", worker_name),
+                                    args: vec![arg_op],
+                                });
+                            }
                         }
                     }
                     return Operand::Unit;

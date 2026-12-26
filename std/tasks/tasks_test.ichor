@@ -42,17 +42,19 @@ fn test_stackless_async_await() -> i64 {
     return 0;
 }
 
-// 2. Stackless pollable Future on M:N work-stealing executor
-fn poll_counter_future(state_ptr: u64) -> i64 {
+// 2. Stackless pollable Future on M:N work-stealing executor (canonical waker poll ABI)
+// State layout: [0]: step (__state), [1]: acc (__result), [2]: target
+fn poll_counter_future(state_ptr: u64, waker: u64) -> i64 {
     let step = mem_read_i64(state_ptr, 0);
-    let target = mem_read_i64(state_ptr, 1);
-    let acc = mem_read_i64(state_ptr, 2);
+    let acc = mem_read_i64(state_ptr, 1);
+    let target = mem_read_i64(state_ptr, 2);
     if step < target {
         mem_write_i64(state_ptr, 0, step + 1);
-        mem_write_i64(state_ptr, 2, acc + step + 1);
-        return 0; // Pending -> re-queued cooperatively without OS stack
+        mem_write_i64(state_ptr, 1, acc + step + 1);
+        task_rt_waker_wake(waker);
+        return 0; // Pending -> re-queued via waker without OS stack
     }
-    return acc; // Ready(acc)
+    return 1; // Ready (output stored in slot 1 = __result)
 }
 
 fn test_executor_stackless_futures() -> i64 {
@@ -64,8 +66,8 @@ fn test_executor_stackless_futures() -> i64 {
     while i < 32 {
         let sptr = states + ((i * 24) as u64);
         mem_write_i64(sptr, 0, 0);  // step = 0
-        mem_write_i64(sptr, 1, 10); // target = 10 -> sum(1..=10) = 55
-        mem_write_i64(sptr, 2, 0);  // acc = 0
+        mem_write_i64(sptr, 1, 0);  // acc (__result) = 0
+        mem_write_i64(sptr, 2, 10); // target = 10 -> sum(1..=10) = 55
         let fut = future_from_raw(fn_addr(poll_counter_future), sptr, 24);
         scope_spawn_future(&mut sc, fut);
         i += 1;

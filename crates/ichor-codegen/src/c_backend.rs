@@ -1428,6 +1428,37 @@ fn emit_stmt(
                 }
                 return;
             }
+            if let Some(wname) = callee.strip_prefix("sync_scope_spawn_async::") {
+                if args.len() == 2 {
+                    let frame_cty = format!("ichor_struct___AsyncFrame_{}", wname);
+                    let _ = writeln!(
+                        out,
+                        "    {{ {}* __fbox = ({}*)malloc(sizeof({})); *__fbox = {}; ichor_sync_scope_spawn_poll({}, (uint64_t)(uintptr_t)&ichor_fn___poll_{}, (void*)__fbox); }}",
+                        frame_cty,
+                        frame_cty,
+                        frame_cty,
+                        emit_operand(&args[1]),
+                        emit_operand(&args[0]),
+                        wname
+                    );
+                }
+                return;
+            }
+            if let Some(wname) = callee.strip_prefix("sync_detached_spawn_async::") {
+                if args.len() == 1 {
+                    let frame_cty = format!("ichor_struct___AsyncFrame_{}", wname);
+                    let _ = writeln!(
+                        out,
+                        "    {{ {}* __fbox = ({}*)malloc(sizeof({})); *__fbox = {}; ichor_sync_detached_spawn_poll((uint64_t)(uintptr_t)&ichor_fn___poll_{}, (void*)__fbox); }}",
+                        frame_cty,
+                        frame_cty,
+                        frame_cty,
+                        emit_operand(&args[0]),
+                        wname
+                    );
+                }
+                return;
+            }
             if let Some(wname) = callee.strip_prefix("sync_scope_spawn_typed::") {
                 if args.len() == 2 {
                     if let Some(pty) = fn_param_tys.get(wname) {
