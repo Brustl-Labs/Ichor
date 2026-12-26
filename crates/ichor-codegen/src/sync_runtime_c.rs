@@ -1560,6 +1560,9 @@ static inline void ichor_scope_group_wait_and_free(ichor_scope_group_t* g, int64
                 sched_yield();
             }
         }
+        /* Ensure the last completing worker has finished cond_broadcast + unlock before destroying g->mu. */
+        pthread_mutex_lock(&g->mu);
+        pthread_mutex_unlock(&g->mu);
     } else {
         pthread_mutex_lock(&g->mu);
         while (atomic_load_explicit(&g->remaining, memory_order_acquire) > 0) {
