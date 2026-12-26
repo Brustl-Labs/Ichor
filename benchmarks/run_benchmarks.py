@@ -61,7 +61,6 @@ def generate_throughput_sources(num_fns: int, tmpdir: Path):
             f"}}\n"
         )
         rs_lines.append(
-            f"#[inline(never)]\n"
             f"fn calc_{i}(x: i64) -> i64 {{\n"
             f"    let mut acc = x + {a};\n"
             f"    let y = acc * {b};\n"
@@ -70,7 +69,7 @@ def generate_throughput_sources(num_fns: int, tmpdir: Path):
             f"    }} else {{\n"
             f"        acc = y + {b};\n"
             f"    }}\n"
-            f"    acc\n"
+            f"    return acc;\n"
             f"}}\n"
         )
         c_lines.append(
@@ -100,11 +99,20 @@ def generate_throughput_sources(num_fns: int, tmpdir: Path):
     c_path = tmpdir / "throughput.c"
 
     ich_text = "\n".join(ich_lines)
+    rs_text = "\n".join(rs_lines)
+    c_text = "\n".join(c_lines)
     ich_path.write_text(ich_text)
-    rs_path.write_text("\n".join(rs_lines))
-    c_path.write_text("\n".join(c_lines))
-    loc = ich_text.count("\n") + 1
-    return ich_path, rs_path, c_path, loc
+    rs_path.write_text(rs_text)
+    c_path.write_text(c_text)
+    locs = {
+        "ichor": ich_text.count("\n") + 1,
+        "rust": rs_text.count("\n") + 1,
+        "c": c_text.count("\n") + 1,
+    }
+    assert locs["ichor"] == locs["rust"], (
+        f"Throughput LOC mismatch between Ichor ({locs['ichor']}) and Rust ({locs['rust']})"
+    )
+    return ich_path, rs_path, c_path, locs
 
 
 def main():
@@ -128,29 +136,32 @@ def main():
         # 1. Compile-Time Throughput Benchmark
         # ------------------------------------------------------------------
         print(f"\n=== Compile-Time Throughput ({throughput_fns} functions) ===")
-        ich_p, rs_p, c_p, loc = generate_throughput_sources(throughput_fns, tmpdir)
-        print(f"Generated program size: {loc:,} LOC\n")
+        ich_p, rs_p, c_p, locs = generate_throughput_sources(throughput_fns, tmpdir)
+        print(
+            f"Generated program size: "
+            f"Ichor {locs['ichor']:,} LOC | Rust {locs['rust']:,} LOC | C {locs['c']:,} LOC\n"
+        )
 
         compilers = [
-            ("ichor (native x86_64)", [ichor_bin, "build", ich_p, "--backend=native", "--opt=0", "-o", tmpdir / "tp_ich_nat"], tmpdir / "tp_ich_nat"),
-            ("ichor (c -O3)", [ichor_bin, "build", ich_p, "--backend=c", "--opt=3", "-o", tmpdir / "tp_ich_c"], tmpdir / "tp_ich_c"),
+            ("ichor (native x86_64)", [ichor_bin, "build", ich_p, "--backend=native", "--opt=0", "-o", tmpdir / "tp_ich_nat"], tmpdir / "tp_ich_nat", locs["ichor"]),
+            ("ichor (c -O3)", [ichor_bin, "build", ich_p, "--backend=c", "--opt=3", "-o", tmpdir / "tp_ich_c"], tmpdir / "tp_ich_c", locs["ichor"]),
         ]
         if has_rustc:
-            compilers.append(("rustc -O", ["rustc", "-O", rs_p, "-o", tmpdir / "tp_rs"], tmpdir / "tp_rs"))
+            compilers.append(("rustc -O", ["rustc", "-O", rs_p, "-o", tmpdir / "tp_rs"], tmpdir / "tp_rs", locs["rust"]))
         if c_compiler:
-            compilers.append((f"{Path(c_compiler).name} -O3", [c_compiler, "-O3", c_p, "-o", tmpdir / "tp_c"], tmpdir / "tp_c"))
+            compilers.append((f"{Path(c_compiler).name} -O3", [c_compiler, "-O3", c_p, "-o", tmpdir / "tp_c"], tmpdir / "tp_c", locs["c"]))
 
         expected_tp_out = None
         print(f"| {'Compiler':<22} | {'Compile (ms)':>12} | {'Throughput (LOC/s)':>18} |")
         print(f"|{'-'*24}|{'-'*14}|{'-'*20}|")
-        for label, cmd, out_bin in compilers:
+        for label, cmd, out_bin, src_loc in compilers:
             dt_ms, _ = measure_median(lambda c=cmd: run_cmd(c), repeats)
             _, run_out = run_cmd([out_bin])
             if expected_tp_out is None:
                 expected_tp_out = run_out
             else:
                 assert run_out == expected_tp_out, f"Throughput output mismatch for {label}: {run_out} != {expected_tp_out}"
-            loc_per_sec = loc / (dt_ms / 1000.0)
+            loc_per_sec = src_loc / (dt_ms / 1000.0)
             print(f"| {label:<22} | {dt_ms:12.2f} | {loc_per_sec:18,.0f} |")
 
         # ------------------------------------------------------------------

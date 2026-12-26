@@ -6,7 +6,7 @@
 
 - **Compile-Time Memory Safety (Zero GC)**: Enforces ownership, move semantics, mutability, aliasing XOR mutability (`&T` vs `&mut T`), NLL-style borrow release, dangling-reference rejection, and deterministic RAII `Drop` elaboration at compile time.
 - **Dual Native Backend Architecture**:
-  - **`--backend=native` (Direct x86\_64 Linux ELF64)**: Lowers MIR directly to x86\_64 machine code and emits standalone static ELF64 executables with zero external assembler or linker invocations — achieving **sub-millisecond** compile latency and **>340K LOC/s** throughput.
+  - **`--backend=native` (Direct x86\_64 Linux ELF64)**: Lowers MIR directly to x86\_64 machine code and emits standalone static ELF64 executables with zero external assembler or linker invocations — achieving **sub-millisecond** compile latency and **>320K LOC/s** throughput.
   - **`--backend=c` (Optimizing C11 Native Backend)**: Lowers MIR to strict, zero-cost C11 (`restrict` hints on `&mut` parameters, unboxed structs/arrays, deterministic `free()` drops) and compiles with `clang`/`cc -O3` for peak runtime performance.
 - **Parallel & Incremental by Design**: Modular 10-crate compiler architecture with zero external dependencies, parallel per-function type/borrow checking and MIR lowering (`std::thread::scope`), and content-addressed incremental binary caching (`--cache`).
 
@@ -65,29 +65,29 @@ python3 benchmarks/run_benchmarks.py --quick
 
 ### Initial Baseline Results (x86\_64 Linux, 4-core DevBox)
 
-#### Compile-Time Throughput (12,005 LOC, 1,000 functions)
+#### Compile-Time Throughput (1,000 functions: Ichor 12,005 LOC | Rust 12,005 LOC | C 12,009 LOC)
 | Compiler | Compile Time (ms) | Throughput (LOC/s) |
 | --- | ---: | ---: |
-| **ichor (`native` x86\_64)** | **34.48** | **348,182** |
-| `clang -O3` | 473.19 | 25,370 |
-| `rustc -O` | 531.16 | 22,601 |
-| `ichor (c -O3)` | 1,801.94 | 6,662 |
+| **ichor (`native` x86\_64)** | **37.03** | **324,205** |
+| `clang -O3` | 519.73 | 23,106 |
+| `rustc -O` | 569.55 | 21,078 |
+| `ichor (c -O3)` | 1,840.44 | 6,523 |
 
 #### Workload Compile Latency & Runtime (median of 3 runs)
 | Workload | Compiler | Compile (ms) | Runtime (ms) |
 | --- | --- | ---: | ---: |
-| `fib_rec` (`fib(38)`) | **ichor (`native` x86\_64)** | **2.84** | 926.26 |
-| `fib_rec` (`fib(38)`) | **ichor (`c -O3`)** | 173.34 | **149.77** |
-| `fib_rec` (`fib(38)`) | `rustc -O` | 136.00 | 160.67 |
-| `fib_rec` (`fib(38)`) | `clang -O3` | 131.80 | 178.09 |
-| `sieve` (10k × 1,500) | **ichor (`native` x86\_64)** | **3.01** | 280.57 |
-| `sieve` (10k × 1,500) | **ichor (`c -O3`)** | 205.06 | **31.86** |
-| `sieve` (10k × 1,500) | `rustc -O` | 149.41 | 31.86 |
-| `sieve` (10k × 1,500) | `clang -O3` | 144.94 | 31.75 |
-| `sum_loop` (50M LCG) | **ichor (`native` x86\_64)** | **2.81** | 713.37 |
-| `sum_loop` (50M LCG) | **ichor (`c -O3`)** | 184.23 | 101.64 |
-| `sum_loop` (50M LCG) | `rustc -O` | 143.45 | 81.19 |
-| `sum_loop` (50M LCG) | `clang -O3` | 131.96 | 102.28 |
+| `fib_rec` (`fib(38)`) | **ichor (`native` x86\_64)** | **3.26** | 938.74 |
+| `fib_rec` (`fib(38)`) | **ichor (`c -O3`)** | 186.61 | **153.93** |
+| `fib_rec` (`fib(38)`) | `rustc -O` | 146.19 | 163.52 |
+| `fib_rec` (`fib(38)`) | `clang -O3` | 136.46 | 181.98 |
+| `sieve` (10k × 1,500) | **ichor (`native` x86\_64)** | **3.31** | 283.88 |
+| `sieve` (10k × 1,500) | **ichor (`c -O3`)** | 212.74 | 32.09 |
+| `sieve` (10k × 1,500) | `rustc -O` | 160.08 | 32.63 |
+| `sieve` (10k × 1,500) | `clang -O3` | 158.41 | **31.91** |
+| `sum_loop` (50M LCG) | **ichor (`native` x86\_64)** | **2.94** | 720.14 |
+| `sum_loop` (50M LCG) | **ichor (`c -O3`)** | 195.85 | 103.70 |
+| `sum_loop` (50M LCG) | `rustc -O` | 148.64 | **81.90** |
+| `sum_loop` (50M LCG) | `clang -O3` | 136.46 | 102.94 |
 
 ## Architecture
 

@@ -19,12 +19,12 @@ fn sieve_once() -> i64 {
         count += is_prime[i];
         i += 1;
     }
-    count
+    return count;
 }
 
 fn main() {
     let mut total = 0i64;
-    let mut iter = 0;
+    let mut iter: i64 = 0;
     while iter < 1500 {
         total += sieve_once();
         iter += 1;
