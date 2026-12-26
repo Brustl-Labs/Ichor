@@ -5,14 +5,27 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-and-test:
+    name: build-and-test
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Install fast linkers (mold / lld)
         run: |
@@ -23,17 +36,14 @@ jobs:
           command -v mold && mold --version || true
           command -v ld.lld && ld.lld --version || true
 
-      - name: Build workspace (release)
-        run: cargo build --workspace --release
+      - name: Build workspace
+        run: ./scripts/verify.sh build
 
-      - name: Run unit and integration tests
-        run: cargo test --workspace
+      - name: Run unit, integration, regression, conformance, and property tests
+        run: ./scripts/verify.sh test
 
-      - name: Run property-based test suite (CI depth + regression seed replay)
-        env:
-          ICHOR_PROPTEST_CASES: "256"
-          ICHOR_PROPTEST_PERSIST: "0"
-        run: cargo test -p ichor-proptest
+      - name: Run CI pipeline & verification harness tests
+        run: python3 -m unittest -v scripts/test_verify.py
 
       - name: Run example programs
         run: |
@@ -60,11 +70,6 @@ jobs:
       - name: Run benchmark smoke test
         run: python3 benchmarks/run_benchmarks.py --quick
 
-      - name: Run normative .ichor grammar ambiguity check & conformance suite
-        run: |
-          python3 tools/spec_check.py
-          python3 -m unittest -v tools/test_spec_check.py
-
       - name: Run Blood benchmark harness tests
         run: python3 -m unittest -v benchmarks/test_compare_blood.py
 
@@ -76,3 +81,22 @@ jobs:
 
       - name: Run zero-copy io_uring vs poll benchmark
         run: ./target/release/ichor run benchmarks/io_uring_bench.ichor --release --timings
+
+  fuzz-smoke:
+    name: fuzz-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache fuzz Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+
+      - name: Run deterministic fuzz corpus & regression smoke replay
+        run: ./scripts/verify.sh fuzz-smoke
