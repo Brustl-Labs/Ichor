@@ -1,0 +1,18 @@
+// Conformance FAIL (E0601): Struct containing raw pointer `*mut i64` does not auto-derive `Send`.
+struct UnsafePacket {
+    id: i64,
+    raw_ptr: *mut i64,
+}
+
+fn worker(p: UnsafePacket) -> i64 {
+    return p.id;
+}
+
+fn main() {
+    let mut x: i64 = 10;
+    let pkt = UnsafePacket {
+        id: 1,
+        raw_ptr: unsafe { &mut x as *mut i64 },
+    };
+    spawn_detached(worker, pkt);
+}

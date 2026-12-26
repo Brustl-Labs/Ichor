@@ -1,0 +1,18 @@
+// Conformance FAIL (E0606): Passing plain `&mut Counter` to two concurrent `spawn_scoped`
+// tasks is rejected; developer is directed to wrap in Mutex, RwLock, or AtomicI64.
+struct Counter {
+    val: i64,
+}
+
+fn bump(c: &mut Counter) -> i64 {
+    c.val = c.val + 1;
+    return c.val;
+}
+
+fn main() {
+    let mut c = Counter { val: 0 };
+    scope {
+        spawn_scoped(bump, &mut c);
+        spawn_scoped(bump, &mut c);
+    }
+}

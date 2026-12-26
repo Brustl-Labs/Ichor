@@ -1,0 +1,11 @@
+// Conformance FAIL (E0605): Safe `.ichor` code must never implement `Send` or `Sync`
+// manually without `unsafe impl`.
+struct BadWrapper {
+    raw: *mut i64,
+}
+
+impl Send for BadWrapper {}
+
+fn main() {
+    let _ = 0;
+}

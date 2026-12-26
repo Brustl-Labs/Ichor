@@ -1,0 +1,36 @@
+// Conformance PASS: Audited `unsafe impl Send` / `unsafe impl Sync` for a custom wrapper
+// encapsulating a raw pointer with synchronized access.
+
+import std::sync;
+
+struct AuditedSharedHandle {
+    raw: *const i64,
+    done: AtomicI64,
+}
+
+// SAFETY: `raw` points to an immutable i64 that outlives the structured `scope`,
+// and `done` is synchronized atomically.
+unsafe impl Send for AuditedSharedHandle {}
+unsafe impl Sync for AuditedSharedHandle {}
+
+fn reader_worker(h: &AuditedSharedHandle) -> i64 {
+    let v = unsafe { *h.raw };
+    atomic_fetch_add(&h.done, v, ordering_acq_rel());
+    return v;
+}
+
+fn main() {
+    let x: i64 = 21;
+    let p: *const i64 = unsafe { &x as *const i64 };
+    let h = AuditedSharedHandle {
+        raw: p,
+        done: atomic_new(0),
+    };
+    scope {
+        spawn_scoped(reader_worker, &h);
+        spawn_scoped(reader_worker, &h);
+    }
+    let total = atomic_load(&h.done, ordering_seq_cst());
+    atomic_free(h.done);
+    println_i64(total);
+}

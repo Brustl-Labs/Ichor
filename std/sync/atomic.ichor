@@ -11,6 +11,11 @@ struct AtomicI64 {
     handle: u64,
 }
 
+// SAFETY: `AtomicI64` performs all reads and writes via C11 `_Atomic int64_t`
+// operations with explicit memory orderings in the isolated C11 runtime.
+unsafe impl Send for AtomicI64 {}
+unsafe impl Sync for AtomicI64 {}
+
 fn atomic_new(init: i64) -> AtomicI64 {
     return AtomicI64 { handle: sync_atomic_create(init) };
 }

@@ -1,0 +1,55 @@
+// std/sync/cell.ichor
+// Single-threaded interior-mutability cells (`Cell`, `RefCell`) and non-atomic
+// reference counter (`Rc`). These types explicitly opt out of `Sync` (and `Send`
+// for `Rc`) so the compiler statically rejects sharing or transferring them
+// across thread boundaries.
+
+struct Cell {
+    value: i64,
+}
+
+// `Cell` permits unsynchronized interior mutation and is therefore NOT `Sync`.
+impl !Sync for Cell {}
+
+fn cell_new(val: i64) -> Cell {
+    return Cell { value: val };
+}
+
+fn cell_get(c: &Cell) -> i64 {
+    return c.value;
+}
+
+struct RefCell {
+    value: i64,
+    borrow_state: i64,
+}
+
+// `RefCell` tracks dynamic borrows without atomic synchronization and is NOT `Sync`.
+impl !Sync for RefCell {}
+
+fn refcell_new(val: i64) -> RefCell {
+    return RefCell { value: val, borrow_state: 0 };
+}
+
+struct Rc {
+    ptr: u64,
+    strong_count: i64,
+}
+
+// `Rc` uses a non-atomic reference count and is neither `Send` nor `Sync`.
+impl !Send for Rc {}
+impl !Sync for Rc {}
+
+fn rc_new(val: i64) -> Rc {
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, val);
+    return Rc { ptr: slot, strong_count: 1 };
+}
+
+fn rc_get(r: &Rc) -> i64 {
+    return mem_read_i64(r.ptr, 0);
+}
+
+fn rc_free(r: Rc) {
+    mem_dealloc(r.ptr, 8, 8);
+}

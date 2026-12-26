@@ -1,0 +1,21 @@
+// Conformance FAIL (E0602): Struct containing unsynchronized `Cell` is not `Sync` and
+// cannot be shared by `&` reference across `spawn_scoped`.
+import std::sync;
+
+struct BadState {
+    counter: Cell,
+}
+
+fn reader(s: &BadState) -> i64 {
+    return cell_get(&s.counter);
+}
+
+fn main() {
+    let st = BadState {
+        counter: cell_new(5),
+    };
+    scope {
+        spawn_scoped(reader, &st);
+        spawn_scoped(reader, &st);
+    }
+}

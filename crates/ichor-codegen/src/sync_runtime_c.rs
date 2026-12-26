@@ -656,7 +656,7 @@ typedef struct ichor_rt_s {
     pthread_cond_t global_cv;
     ichor_task_t* global_head;
     ichor_task_t* global_tail;
-    int64_t global_len;
+    _Atomic int64_t global_len;
     _Atomic int64_t shutdown;
     _Atomic int64_t steal_count;
     _Atomic int64_t active_tasks;
@@ -774,7 +774,7 @@ static inline void ichor_rt_push_global(ichor_rt_t* rt, ichor_task_t* task) {
         rt->global_head = task;
         rt->global_tail = task;
     }
-    rt->global_len += 1;
+    atomic_fetch_add_explicit(&rt->global_len, 1, memory_order_release);
     pthread_cond_signal(&rt->global_cv);
     pthread_mutex_unlock(&rt->global_mu);
 }
@@ -785,7 +785,7 @@ static inline ichor_task_t* ichor_rt_pop_global_locked(ichor_rt_t* rt) {
         rt->global_head = t->next;
         if (!rt->global_head) rt->global_tail = NULL;
         t->next = NULL;
-        rt->global_len -= 1;
+        atomic_fetch_sub_explicit(&rt->global_len, 1, memory_order_release);
     }
     return t;
 }
@@ -843,7 +843,7 @@ static inline ichor_task_t* ichor_worker_find_task(ichor_worker_t* w) {
     if (t) return t;
 
     /* 2. Try global overflow queue */
-    if (rt->global_len > 0) {
+    if (atomic_load_explicit(&rt->global_len, memory_order_acquire) > 0) {
         pthread_mutex_lock(&rt->global_mu);
         t = ichor_rt_pop_global_locked(rt);
         pthread_mutex_unlock(&rt->global_mu);
@@ -1147,5 +1147,120 @@ static inline bool ichor_task_rt_is_cancelled(uint64_t handle_h) {
 static inline void ichor_task_rt_handle_destroy(uint64_t handle_h) {
     if (!handle_h) return;
     ichor_task_release((ichor_task_t*)(uintptr_t)handle_h);
+}
+
+/* ======================== RwLock ======================== */
+
+typedef struct {
+    _Alignas(64) pthread_rwlock_t rw;
+    int64_t value;
+} ichor_rwlock_t;
+
+static inline uint64_t ichor_sync_rwlock_create(int64_t init) {
+    ichor_rwlock_t* r = NULL;
+    if (posix_memalign((void**)&r, 64, sizeof(ichor_rwlock_t)) != 0 || !r) return 0;
+    pthread_rwlock_init(&r->rw, NULL);
+    r->value = init;
+    return (uint64_t)(uintptr_t)r;
+}
+
+static inline void ichor_sync_rwlock_destroy(uint64_t h) {
+    if (!h) return;
+    ichor_rwlock_t* r = (ichor_rwlock_t*)(uintptr_t)h;
+    pthread_rwlock_destroy(&r->rw);
+    free(r);
+}
+
+static inline void ichor_sync_rwlock_read_lock(uint64_t h) {
+    if (!h) return;
+    pthread_rwlock_rdlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
+}
+
+static inline bool ichor_sync_rwlock_try_read_lock(uint64_t h) {
+    if (!h) return false;
+    return pthread_rwlock_tryrdlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw) == 0;
+}
+
+static inline void ichor_sync_rwlock_write_lock(uint64_t h) {
+    if (!h) return;
+    pthread_rwlock_wrlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
+}
+
+static inline bool ichor_sync_rwlock_try_write_lock(uint64_t h) {
+    if (!h) return false;
+    return pthread_rwlock_trywrlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw) == 0;
+}
+
+static inline void ichor_sync_rwlock_unlock(uint64_t h) {
+    if (!h) return;
+    pthread_rwlock_unlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
+}
+
+static inline int64_t ichor_sync_rwlock_get(uint64_t h) {
+    if (!h) return 0;
+    return ((ichor_rwlock_t*)(uintptr_t)h)->value;
+}
+
+static inline void ichor_sync_rwlock_set(uint64_t h, int64_t v) {
+    if (!h) return;
+    ((ichor_rwlock_t*)(uintptr_t)h)->value = v;
+}
+
+/* ======================== Structured Scope & Detached Pthread Spawning ======================== */
+
+typedef struct {
+    pthread_t* threads;
+    size_t len;
+    size_t cap;
+} ichor_sync_scope_t;
+
+static inline uint64_t ichor_sync_scope_enter(void) {
+    ichor_sync_scope_t* sc = (ichor_sync_scope_t*)calloc(1, sizeof(ichor_sync_scope_t));
+    return (uint64_t)(uintptr_t)sc;
+}
+
+static inline void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), void* arg) {
+    if (!scope_h) {
+        fn(arg);
+        return;
+    }
+    ichor_sync_scope_t* sc = (ichor_sync_scope_t*)(uintptr_t)scope_h;
+    if (sc->len >= sc->cap) {
+        size_t new_cap = sc->cap ? sc->cap * 2 : 8;
+        pthread_t* next = (pthread_t*)realloc(sc->threads, new_cap * sizeof(pthread_t));
+        if (!next) {
+            fn(arg);
+            return;
+        }
+        sc->threads = next;
+        sc->cap = new_cap;
+    }
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, fn, arg) == 0) {
+        sc->threads[sc->len++] = tid;
+    } else {
+        fn(arg);
+    }
+}
+
+static inline void ichor_sync_scope_join(uint64_t scope_h) {
+    if (!scope_h) return;
+    ichor_sync_scope_t* sc = (ichor_sync_scope_t*)(uintptr_t)scope_h;
+    for (size_t i = 0; i < sc->len; i++) {
+        pthread_join(sc->threads[i], NULL);
+    }
+    free(sc->threads);
+    free(sc);
+}
+
+static inline void ichor_sync_thread_spawn_detached(void* (*fn)(void*), void* arg) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    if (pthread_create(&tid, &attr, fn, arg) != 0) {
+        fn(arg);
+    }
+    pthread_attr_destroy(&attr);
 }
 "#;

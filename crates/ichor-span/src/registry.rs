@@ -196,6 +196,14 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0502", 502, "unknown_effect", "Reference to an undeclared effect", DiagnosticCategory::Effect),
     err("E0503", 503, "missing_host_capability", "Package uses a host capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
     err("E0504", 504, "invalid_capability_manifest", "Invalid or malformed `ichor.toml` capability manifest", DiagnosticCategory::Io),
+
+    // --- Concurrency & Thread Safety (E0601..E0606) ---
+    err("E0601", 601, "non_send_across_thread_boundary", "Value does not implement `Send` and cannot be transferred across a thread boundary", DiagnosticCategory::Type),
+    err("E0602", 602, "non_sync_across_thread_boundary", "Type does not implement `Sync` and cannot be shared by reference across a thread boundary", DiagnosticCategory::Type),
+    err("E0603", 603, "spawn_scoped_outside_scope", "`spawn_scoped` can only be called inside a structured `scope { ... }` block", DiagnosticCategory::Type),
+    err("E0604", 604, "reference_escapes_concurrency_scope", "Borrowed reference cannot escape its concurrency scope into a detached task, channel, or global static", DiagnosticCategory::Ownership),
+    err("E0605", 605, "safe_manual_send_sync_impl", "Manual implementation of `Send` or `Sync` requires `unsafe impl`", DiagnosticCategory::Type),
+    err("E0606", 606, "concurrent_mutable_reference_aliasing", "Cannot share a plain `&mut` reference across multiple concurrent tasks", DiagnosticCategory::Ownership),
 ];
 
 /// Looks up a diagnostic code in the central registry by its canonical string code (e.g. `"E0211"`).

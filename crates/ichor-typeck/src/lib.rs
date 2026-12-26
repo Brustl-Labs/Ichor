@@ -6,6 +6,12 @@ use ichor_span::{
     format_suggestion_note, suggest_near_names, Diagnostic, DiagnosticFix, FixApplicability, Span,
 };
 
+pub mod concurrency;
+pub use concurrency::{
+    build_trait_violation_diagnostic, check_type_send, check_type_sync, TraitImplInfo,
+    TraitViolation,
+};
+
 const PRIMITIVE_TYPE_NAMES: &[&str] = &[
     "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool",
 ];
@@ -178,6 +184,7 @@ pub struct StructInfo {
     pub name: String,
     pub attrs: StructAttrs,
     pub fields: Vec<(String, Type)>,
+    pub field_spans: HashMap<String, Span>,
     pub span: Span,
 }
 
@@ -208,6 +215,7 @@ pub struct TypedProgram {
     pub structs: HashMap<String, StructInfo>,
     pub functions: HashMap<String, FnSig>,
     pub statics: HashMap<String, StaticInfo>,
+    pub trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo>,
     pub expr_types: HashMap<usize, Type>,
 }
 
@@ -278,6 +286,7 @@ fn check_program_impl(
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
     let mut statics = HashMap::new();
+    let mut trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo> = HashMap::new();
     let mut errors = Vec::new();
 
     let should_report = |idx: usize| -> bool {
@@ -304,6 +313,7 @@ fn check_program_impl(
                         name: s.name.clone(),
                         attrs: s.attrs.clone(),
                         fields: Vec::new(),
+                        field_spans: HashMap::new(),
                         span: s.span,
                     },
                 );
@@ -315,7 +325,9 @@ fn check_program_impl(
     for (idx, item) in program.items.iter().enumerate() {
         if let Item::Struct(s) = item {
             let mut resolved_fields = Vec::new();
+            let mut field_spans = HashMap::new();
             for field in &s.fields {
+                field_spans.insert(field.name.clone(), field.span);
                 match resolve_type(&field.ty, &structs) {
                     Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
                     Err(e) => {
@@ -327,6 +339,7 @@ fn check_program_impl(
             }
             if let Some(info) = structs.get_mut(&s.name) {
                 info.fields = resolved_fields;
+                info.field_spans = field_spans;
             }
         }
     }
@@ -550,6 +563,65 @@ fn check_program_impl(
                     span: st.span,
                 },
             );
+        } else if let Item::TraitImpl(ti) = item {
+            if !structs.contains_key(&ti.target_type) {
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0202",
+                        format!(
+                            "cannot implement `{}` for unknown struct `{}`",
+                            ti.trait_kind, ti.target_type
+                        ),
+                        ti.span,
+                    ));
+                }
+                continue;
+            }
+            if !ti.is_negative && !ti.is_unsafe {
+                if should_report(idx) {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0605",
+                            format!(
+                                "manual implementation of `{}` for `{}` is forbidden in safe code; requires `unsafe impl {} for {} {{}}`",
+                                ti.trait_kind, ti.target_type, ti.trait_kind, ti.target_type
+                            ),
+                            ti.span,
+                        )
+                        .with_primary_label(format!(
+                            "safe `impl {}` is not allowed",
+                            ti.trait_kind
+                        ))
+                        .with_note(
+                            "Send and Sync are auto-derived; manual positive overrides require `unsafe impl` and an audited safety invariant",
+                            None,
+                        ),
+                    );
+                }
+                continue;
+            }
+            let key = (ti.target_type.clone(), ti.trait_kind);
+            if trait_impls.contains_key(&key) {
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0201",
+                        format!(
+                            "duplicate `{}` implementation for `{}`",
+                            ti.trait_kind, ti.target_type
+                        ),
+                        ti.span,
+                    ));
+                }
+            } else {
+                trait_impls.insert(
+                    key,
+                    TraitImplInfo {
+                        is_unsafe: ti.is_unsafe,
+                        is_negative: ti.is_negative,
+                        span: ti.span,
+                    },
+                );
+            }
         }
     }
 
@@ -559,6 +631,7 @@ fn check_program_impl(
                 structs,
                 functions,
                 statics,
+                trait_impls,
                 expr_types: HashMap::new(),
             },
             errors,
@@ -571,7 +644,14 @@ fn check_program_impl(
         if let Item::Static(st) = item {
             if should_report(idx) {
                 if let Some(info) = statics.get(&st.name) {
-                    let mut checker = FnChecker::new(&structs, &functions, &statics, "", false);
+                    let mut checker = FnChecker::new(
+                        &structs,
+                        &functions,
+                        &statics,
+                        &trait_impls,
+                        "",
+                        false,
+                    );
                     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
                     if init_ty != info.ty {
                         checker.errors.push(Diagnostic::error(
@@ -612,12 +692,19 @@ fn check_program_impl(
                 let structs_ref = &structs;
                 let funcs_ref = &functions;
                 let statics_ref = &statics;
+                let impls_ref = &trait_impls;
                 handles.push(scope.spawn(move || {
                     let mut local_types = HashMap::new();
                     let mut local_errs = Vec::new();
                     for f in chunk {
-                        let mut checker =
-                            FnChecker::new(structs_ref, funcs_ref, statics_ref, &f.name, f.is_unsafe);
+                        let mut checker = FnChecker::new(
+                            structs_ref,
+                            funcs_ref,
+                            statics_ref,
+                            impls_ref,
+                            &f.name,
+                            f.is_unsafe,
+                        );
                         checker.check_fn(f);
                         local_types.extend(checker.expr_types);
                         local_errs.extend(checker.errors);
@@ -633,7 +720,14 @@ fn check_program_impl(
         }
     } else {
         for f in fns {
-            let mut checker = FnChecker::new(&structs, &functions, &statics, &f.name, f.is_unsafe);
+            let mut checker = FnChecker::new(
+                &structs,
+                &functions,
+                &statics,
+                &trait_impls,
+                &f.name,
+                f.is_unsafe,
+            );
             checker.check_fn(f);
             expr_types.extend(checker.expr_types);
             errors.extend(checker.errors);
@@ -645,6 +739,7 @@ fn check_program_impl(
             structs,
             functions,
             statics,
+            trait_impls,
             expr_types,
         },
         errors,
@@ -782,6 +877,7 @@ struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
     functions: &'a HashMap<String, FnSig>,
     statics: &'a HashMap<String, StaticInfo>,
+    trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
     expected_return: Type,
     in_async_fn: bool,
     return_type_span: Option<Span>,
@@ -790,6 +886,7 @@ struct FnChecker<'a> {
     errors: Vec<Diagnostic>,
     loop_depth: usize,
     unsafe_depth: usize,
+    scope_depth: usize,
 }
 
 impl<'a> FnChecker<'a> {
@@ -797,6 +894,7 @@ impl<'a> FnChecker<'a> {
         structs: &'a HashMap<String, StructInfo>,
         functions: &'a HashMap<String, FnSig>,
         statics: &'a HashMap<String, StaticInfo>,
+        trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
         fn_name: &str,
         is_unsafe: bool,
     ) -> Self {
@@ -808,6 +906,7 @@ impl<'a> FnChecker<'a> {
             structs,
             functions,
             statics,
+            trait_impls,
             expected_return,
             in_async_fn,
             return_type_span: None,
@@ -816,6 +915,7 @@ impl<'a> FnChecker<'a> {
             errors: Vec::new(),
             loop_depth: 0,
             unsafe_depth: if is_unsafe { 1 } else { 0 },
+            scope_depth: 0,
         }
     }
 
@@ -985,6 +1085,11 @@ impl<'a> FnChecker<'a> {
                 self.loop_depth += 1;
                 self.check_block(body, None);
                 self.loop_depth -= 1;
+            }
+            StmtKind::Scope { body } => {
+                self.scope_depth += 1;
+                self.check_block(body, None);
+                self.scope_depth -= 1;
             }
             StmtKind::Return(opt_expr) => {
                 let expected = self.expected_return.clone();
@@ -2999,10 +3104,149 @@ impl<'a> FnChecker<'a> {
                 }
                 return Type::U64;
             }
-            // Isolated std/sync atomic, mutex, barrier, semaphore, latch, channel intrinsics
+            "spawn_scoped" | "spawn_detached" => {
+                let is_scoped = callee == "spawn_scoped";
+                if is_scoped && self.scope_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0603",
+                            "`spawn_scoped` can only be called inside a structured `scope { ... }` block",
+                            span,
+                        )
+                        .with_note(
+                            "wrap the task spawns in `scope { ... }` so all child tasks are joined before borrowed data is dropped, or use `spawn_detached` for owned `Send` tasks",
+                            None,
+                        ),
+                    );
+                }
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 2 arguments (worker_fn, arg), found {}", callee, args.len()),
+                        span,
+                    ));
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::Unit;
+                }
+                let expected_param_ty = match &args[0].kind {
+                    ExprKind::Ident(fn_name) => {
+                        if let Some(sig) = self.functions.get(fn_name) {
+                            if sig.is_async {
+                                self.errors.push(Diagnostic::error(
+                                    "E0264",
+                                    format!("cannot spawn async fn `{}` directly with `{}`", fn_name, callee),
+                                    args[0].span,
+                                ));
+                                None
+                            } else if sig.params.len() != 1 {
+                                self.errors.push(Diagnostic::error(
+                                    "E0225",
+                                    format!(
+                                        "worker function `{}` passed to `{}` must take exactly 1 parameter, found {}",
+                                        fn_name, callee, sig.params.len()
+                                    ),
+                                    args[0].span,
+                                ));
+                                None
+                            } else {
+                                Some(sig.params[0].2.clone())
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0227",
+                                format!("undefined worker function `{}` in `{}`", fn_name, callee),
+                                args[0].span,
+                            ));
+                            None
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects a worker function identifier as its first argument", callee),
+                            args[0].span,
+                        ));
+                        None
+                    }
+                };
+                let actual_arg_ty = self.check_expr(&args[1], expected_param_ty.as_ref());
+                if let Some(ref exp_ty) = expected_param_ty {
+                    if !actual_arg_ty.is_error() && !exp_ty.is_error() && &actual_arg_ty != exp_ty {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!(
+                                "argument type mismatch in `{}`: worker expects `{}`, found `{}`",
+                                callee, exp_ty, actual_arg_ty
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                }
+                if !actual_arg_ty.is_error() {
+                    let check_res = match &actual_arg_ty {
+                        Type::Ref {
+                            mutable: false,
+                            inner,
+                        } => check_type_sync(inner, self.structs, self.trait_impls),
+                        _ => check_type_send(&actual_arg_ty, self.structs, self.trait_impls),
+                    };
+                    if let Err(violation) = check_res {
+                        self.errors.push(build_trait_violation_diagnostic(
+                            callee,
+                            &actual_arg_ty,
+                            &violation,
+                            args[1].span,
+                        ));
+                    }
+                }
+                return Type::Unit;
+            }
+            "chan_send" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`chan_send` expects 2 arguments (channel, value), found {}", args.len()),
+                        span,
+                    ));
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::I64;
+                }
+                let ch_ty = self.check_expr(&args[0], None);
+                let ch_ok = matches!(&ch_ty, Type::U64 | Type::Error)
+                    || matches!(&ch_ty, Type::Struct(n) if n == "Channel")
+                    || matches!(&ch_ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Struct(n) if n == "Channel"));
+                if !ch_ok {
+                    self.errors.push(Diagnostic::error(
+                        "E0226",
+                        format!("`chan_send` expects `&Channel` or `u64` channel handle, found `{}`", ch_ty),
+                        args[0].span,
+                    ));
+                }
+                let val_ty = self.check_expr(&args[1], None);
+                if !val_ty.is_error() {
+                    if let Err(violation) = check_type_send(&val_ty, self.structs, self.trait_impls) {
+                        self.errors.push(build_trait_violation_diagnostic(
+                            "chan_send",
+                            &val_ty,
+                            &violation,
+                            args[1].span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
+            // Isolated std/sync atomic, mutex, rwlock, barrier, semaphore, latch, channel, scope intrinsics
             "sync_cache_line_size" | "sync_hw_concurrency" | "task_rt_monotonic_ns" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;
+            }
+            "sync_scope_enter" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::U64;
             }
             "sync_cpu_relax" | "sync_thread_yield" | "task_rt_yield_now" => {
                 self.check_builtin_args(callee, args, &[], span);
@@ -3012,9 +3256,9 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::I64], span);
                 return Type::Unit;
             }
-            "sync_atomic_create" | "sync_mutex_create" | "sync_barrier_create"
-            | "sync_sem_create" | "sync_latch_create" | "sync_chan_bounded_create"
-            | "task_rt_create" => {
+            "sync_atomic_create" | "sync_mutex_create" | "sync_rwlock_create"
+            | "sync_barrier_create" | "sync_sem_create" | "sync_latch_create"
+            | "sync_chan_bounded_create" | "task_rt_create" => {
                 self.check_builtin_args(callee, args, &[Type::I64], span);
                 return Type::U64;
             }
@@ -3023,10 +3267,12 @@ impl<'a> FnChecker<'a> {
                 return Type::U64;
             }
             "sync_atomic_destroy" | "sync_mutex_destroy" | "sync_mutex_lock"
-            | "sync_mutex_unlock" | "sync_barrier_destroy" | "sync_sem_destroy"
-            | "sync_sem_acquire" | "sync_latch_destroy" | "sync_latch_count_down"
-            | "sync_latch_wait" | "sync_chan_destroy" | "sync_chan_close"
-            | "task_rt_destroy" | "task_rt_cancel" | "task_rt_handle_destroy"
+            | "sync_mutex_unlock" | "sync_rwlock_destroy" | "sync_rwlock_read_lock"
+            | "sync_rwlock_write_lock" | "sync_rwlock_unlock" | "sync_scope_join"
+            | "sync_barrier_destroy" | "sync_sem_destroy" | "sync_sem_acquire"
+            | "sync_latch_destroy" | "sync_latch_count_down" | "sync_latch_wait"
+            | "sync_chan_destroy" | "sync_chan_close" | "task_rt_destroy"
+            | "task_rt_cancel" | "task_rt_handle_destroy"
             | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Unit;
@@ -3053,8 +3299,9 @@ impl<'a> FnChecker<'a> {
                 );
                 return Type::Bool;
             }
-            "sync_mutex_try_lock" | "sync_barrier_wait" | "sync_sem_try_acquire"
-            | "sync_latch_try_wait" | "sync_chan_is_closed" | "task_rt_is_cancelled"
+            "sync_mutex_try_lock" | "sync_rwlock_try_read_lock" | "sync_rwlock_try_write_lock"
+            | "sync_barrier_wait" | "sync_sem_try_acquire" | "sync_latch_try_wait"
+            | "sync_chan_is_closed" | "task_rt_is_cancelled"
             | "task_rt_cancel_token_is_cancelled" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Bool;
@@ -3063,12 +3310,13 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::Bool;
             }
-            "sync_mutex_get" | "sync_sem_available" | "sync_latch_count" | "sync_chan_len"
-            | "task_rt_worker_count" | "task_rt_steal_count" | "task_rt_join" => {
+            "sync_mutex_get" | "sync_rwlock_get" | "sync_sem_available" | "sync_latch_count"
+            | "sync_chan_len" | "task_rt_worker_count" | "task_rt_steal_count"
+            | "task_rt_join" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::I64;
             }
-            "sync_mutex_set" | "sync_sem_release" => {
+            "sync_mutex_set" | "sync_rwlock_set" | "sync_sem_release" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
             }
@@ -3265,6 +3513,11 @@ fn block_always_returns(block: &Block) -> bool {
                 ..
             } => {
                 if block_always_returns(then_block) && block_always_returns(eb) {
+                    return true;
+                }
+            }
+            StmtKind::Scope { body } => {
+                if block_always_returns(body) {
                     return true;
                 }
             }
