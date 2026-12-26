@@ -357,6 +357,19 @@ pub fn resolve_type_expr(
     resolve_type(ty, structs)
 }
 
+/// Resolves a parsed `TypeExpr` against known structs, a normative `TypeEnv`,
+/// in-scope generic type parameters, optional `Self` type, and associated types.
+pub fn resolve_type_expr_in_ctx(
+    ty: &TypeExpr,
+    structs: &HashMap<String, StructInfo>,
+    env: &TypeEnv,
+    type_params: &[String],
+    self_type: Option<&Type>,
+    assoc_types: Option<&HashMap<String, Type>>,
+) -> Result<Type, Diagnostic> {
+    resolve_type_in_ctx(ty, structs, env, type_params, self_type, assoc_types)
+}
+
 /// Checks a single function body against a pre-resolved symbol table, returning
 /// per-expression types and any diagnostics emitted for that function.
 pub fn check_single_fn(
@@ -378,6 +391,29 @@ pub fn check_single_fn(
     (checker.expr_types, checker.errors)
 }
 
+/// Checks a single function body against a pre-resolved symbol table and normative `TypeEnv`,
+/// returning per-expression types and any diagnostics emitted for that function.
+pub fn check_single_fn_with_env(
+    fn_def: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    let mut checker = FnChecker::new_with_env(
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        Some(env),
+        &fn_def.name,
+        fn_def.is_unsafe,
+    );
+    checker.check_fn(fn_def);
+    (checker.expr_types, checker.errors)
+}
+
 /// Checks a single `static` initializer expression against a pre-resolved symbol table.
 pub fn check_single_static(
     st: &StaticDef,
@@ -386,10 +422,34 @@ pub fn check_single_static(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
 ) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    check_single_static_inner(st, structs, functions, statics, trait_impls, None)
+}
+
+/// Checks a single `static` initializer expression against a pre-resolved symbol table and `TypeEnv`.
+pub fn check_single_static_with_env(
+    st: &StaticDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    check_single_static_inner(st, structs, functions, statics, trait_impls, Some(env))
+}
+
+fn check_single_static_inner(
+    st: &StaticDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: Option<&TypeEnv>,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
     let Some(info) = statics.get(&st.name) else {
         return (HashMap::new(), Vec::new());
     };
-    let mut checker = FnChecker::new(structs, functions, statics, trait_impls, "", false);
+    let mut checker =
+        FnChecker::new_with_env(structs, functions, statics, trait_impls, env, "", false);
     if !info.ty.is_error() {
         if let Err(violation) = check_type_sync(&info.ty, structs, trait_impls) {
             checker.errors.push(build_trait_violation_diagnostic(
@@ -401,7 +461,7 @@ pub fn check_single_static(
         }
     }
     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
-    if init_ty != info.ty && !init_ty.is_error() && !info.ty.is_error() {
+    if !types_compatible(&init_ty, &info.ty) {
         checker.errors.push(Diagnostic::error(
             "E0205",
             format!(
@@ -409,6 +469,34 @@ pub fn check_single_static(
                 st.name, info.ty, init_ty
             ),
             st.init.span,
+        ));
+    }
+    (checker.expr_types, checker.errors)
+}
+
+/// Checks a single `const` initializer expression against a pre-resolved symbol table and `TypeEnv`.
+pub fn check_single_const_with_env(
+    c: &ConstDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    let Some(info) = statics.get(&c.name) else {
+        return (HashMap::new(), Vec::new());
+    };
+    let mut checker =
+        FnChecker::new_with_env(structs, functions, statics, trait_impls, Some(env), "", false);
+    let init_ty = checker.check_expr(&c.init, Some(&info.ty));
+    if !types_compatible(&init_ty, &info.ty) {
+        checker.errors.push(Diagnostic::error(
+            "E0205",
+            format!(
+                "type mismatch in `const {}`: expected `{}`, found `{}`",
+                c.name, info.ty, init_ty
+            ),
+            c.init.span,
         ));
     }
     (checker.expr_types, checker.errors)

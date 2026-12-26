@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use ichor_span::Diagnostic;
@@ -39,9 +40,12 @@ pub enum QueryKey {
     /// Resolves all visible types, functions, statics, and trait impls for a module and its
     /// transitive imports, checking for duplicate definitions and circular struct type cycles.
     NameResolution(ModuleId),
+    /// Resolves symbols scoped to a single module and its transitive imports, depending only on
+    /// `ModuleImports(m)` and `ModuleSignature(m)` for that transitive closure.
+    ModuleNameResolution(ModuleId),
     /// Extracts a single function's AST and computes its semantic body fingerprint.
     FnBodyAst(ModuleId, String),
-    /// Type-checks and borrow-checks a single function body against `NameResolution(ModuleId)`.
+    /// Type-checks and borrow-checks a single function body against `ModuleNameResolution(ModuleId)`.
     TypecheckFnBody(ModuleId, String),
     /// Type-checks all `static` initializers in a module.
     TypecheckModuleStatics(ModuleId),
@@ -128,6 +132,7 @@ pub struct QueryRuntime {
     revision: RwLock<Revision>,
     memos: RwLock<HashMap<QueryKey, MemoMeta>>,
     stats: Mutex<QueryStats>,
+    dirty: AtomicBool,
 }
 
 impl Default for QueryRuntime {
@@ -142,6 +147,7 @@ impl QueryRuntime {
             revision: RwLock::new(initial_revision),
             memos: RwLock::new(HashMap::new()),
             stats: Mutex::new(QueryStats::default()),
+            dirty: AtomicBool::new(true),
         }
     }
 
@@ -158,7 +164,20 @@ impl QueryRuntime {
             revision: RwLock::new(revision),
             memos: RwLock::new(memos),
             stats: Mutex::new(stats),
+            dirty: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
     }
 
     pub fn current_revision(&self) -> Revision {
@@ -343,6 +362,7 @@ impl QueryRuntime {
             },
         );
         drop(guard);
+        self.dirty.store(true, Ordering::Relaxed);
 
         {
             let mut st = self.stats.lock().unwrap();
@@ -390,6 +410,9 @@ impl QueryRuntime {
             },
         );
         drop(guard);
+        if !unchanged {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
 
         {
             let mut st = self.stats.lock().unwrap();

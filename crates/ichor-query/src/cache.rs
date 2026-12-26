@@ -11,7 +11,7 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 4;
 pub const CACHE_FILENAME: &str = "query-cache.bin";
 
 /// Exported function signature (without body) cached per module.
@@ -20,9 +20,13 @@ pub struct CachedFnSig {
     pub attrs: Vec<Attribute>,
     pub is_unsafe: bool,
     pub is_async: bool,
+    pub is_const: bool,
     pub name: String,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
+    pub fails: Vec<TypeExpr>,
+    pub needs: Vec<Vec<String>>,
     pub span: Span,
 }
 
@@ -35,10 +39,57 @@ pub struct CachedStaticSig {
     pub span: Span,
 }
 
-/// Semantic signature interface of a single `.ichor` module (excludes function bodies and static inits).
+/// Exported const signature (without initializer expression) cached per module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedConstSig {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+/// Exported trait method signature (without default body AST) cached per module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedTraitMethodSig {
+    pub sig: FnSigDef,
+    pub has_default_body: bool,
+    pub span: Span,
+}
+
+/// Exported trait signature (without default method bodies) cached per module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedTraitSig {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub supertraits: Vec<Vec<String>>,
+    pub assoc_types: Vec<String>,
+    pub methods: Vec<CachedTraitMethodSig>,
+    pub span: Span,
+}
+
+/// Exported impl block signature (method headers only, without method bodies or const inits).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedImplSig {
+    pub is_unsafe: bool,
+    pub generics: Vec<GenericParam>,
+    pub trait_ref: Option<TypeExpr>,
+    pub target_type: TypeExpr,
+    pub assoc_types: Vec<TypeAliasDef>,
+    pub methods: Vec<CachedFnSig>,
+    pub span: Span,
+}
+
+/// Semantic signature interface of a single `.ichor` module (excludes function bodies and static/const inits).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CachedModuleSignature {
+    pub uses_normative: bool,
+    pub needs_lowering: bool,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+    pub type_aliases: Vec<TypeAliasDef>,
+    pub traits: Vec<CachedTraitSig>,
+    pub impls: Vec<CachedImplSig>,
+    pub effects: Vec<EffectDef>,
+    pub consts: Vec<CachedConstSig>,
     pub fn_sigs: Vec<CachedFnSig>,
     pub extern_fns: Vec<ExternFnDecl>,
     pub statics: Vec<CachedStaticSig>,
@@ -56,6 +107,7 @@ pub struct DiskCacheData {
     pub module_signatures: HashMap<ModuleId, CachedModuleSignature>,
     pub module_fn_names: HashMap<ModuleId, Vec<String>>,
     pub module_has_statics: HashMap<ModuleId, bool>,
+    pub module_uses_normative: HashMap<ModuleId, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +154,10 @@ impl BinWriter {
     }
 
     fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -177,6 +233,10 @@ impl BinWriter {
             }
             QueryKey::TypecheckModuleStatics(m) => {
                 self.write_u8(8);
+                self.write_u32(m.0);
+            }
+            QueryKey::ModuleNameResolution(m) => {
+                self.write_u8(9);
                 self.write_u32(m.0);
             }
         }
@@ -261,12 +321,47 @@ impl BinWriter {
                     self.write_str(s);
                 }
             }
-            TypeExprKind::Generic { name, .. } => {
-                self.write_u8(0);
+            TypeExprKind::Generic { name, args } => {
+                self.write_u8(9);
                 self.write_str(name);
+                self.write_u32(args.len() as u32);
+                for arg in args {
+                    match arg {
+                        TypeArg::Type(t) => {
+                            self.write_u8(0);
+                            self.write_type_expr(t);
+                        }
+                        TypeArg::ConstInt(v) => {
+                            self.write_u8(1);
+                            self.write_i64(*v);
+                        }
+                    }
+                }
             }
-            TypeExprKind::Tuple(_) | TypeExprKind::Slice(_) | TypeExprKind::FnPtr { .. } => {
-                self.write_u8(7);
+            TypeExprKind::Tuple(elems) => {
+                self.write_u8(10);
+                self.write_u32(elems.len() as u32);
+                for e in elems {
+                    self.write_type_expr(e);
+                }
+            }
+            TypeExprKind::Slice(inner) => {
+                self.write_u8(11);
+                self.write_type_expr(inner);
+            }
+            TypeExprKind::FnPtr { params, ret } => {
+                self.write_u8(12);
+                self.write_u32(params.len() as u32);
+                for p in params {
+                    self.write_type_expr(p);
+                }
+                match ret {
+                    Some(r) => {
+                        self.write_u8(1);
+                        self.write_type_expr(r);
+                    }
+                    None => self.write_u8(0),
+                }
             }
         }
     }
@@ -284,6 +379,11 @@ impl BinWriter {
     fn write_param(&mut self, p: &Param) {
         self.write_str(&p.name);
         self.write_bool(p.mutable);
+        self.write_u8(match p.mode {
+            ParamMode::Borrow => 0,
+            ParamMode::Mut => 1,
+            ParamMode::Move => 2,
+        });
         self.write_type_expr(&p.ty);
         self.write_span(p.span);
     }
@@ -297,47 +397,263 @@ impl BinWriter {
         self.write_span(a.span);
     }
 
+    fn write_path_segs(&mut self, segs: &[String]) {
+        self.write_u32(segs.len() as u32);
+        for s in segs {
+            self.write_str(s);
+        }
+    }
+
+    fn write_generic_param(&mut self, g: &GenericParam) {
+        match g {
+            GenericParam::Type { name, bounds, span } => {
+                self.write_u8(0);
+                self.write_str(name);
+                self.write_u32(bounds.len() as u32);
+                for b in bounds {
+                    self.write_path_segs(b);
+                }
+                self.write_span(*span);
+            }
+            GenericParam::Const { name, ty, span } => {
+                self.write_u8(1);
+                self.write_str(name);
+                self.write_type_expr(ty);
+                self.write_span(*span);
+            }
+        }
+    }
+
+    fn write_struct_attrs(&mut self, attrs: &StructAttrs) {
+        self.write_u8(match attrs.repr {
+            ReprKind::Ichor => 0,
+            ReprKind::C => 1,
+            ReprKind::Packed => 2,
+        });
+        match attrs.align {
+            Some(a) => {
+                self.write_u8(1);
+                self.write_usize(a);
+            }
+            None => self.write_u8(0),
+        }
+        self.write_bool(attrs.layout_soa);
+        self.write_u32(attrs.derives.len() as u32);
+        for d in &attrs.derives {
+            self.write_str(d);
+        }
+    }
+
+    fn write_field_def(&mut self, f: &FieldDef) {
+        self.write_str(&f.name);
+        self.write_type_expr(&f.ty);
+        self.write_span(f.span);
+    }
+
+    fn write_type_alias(&mut self, ta: &TypeAliasDef) {
+        self.write_str(&ta.name);
+        self.write_u32(ta.generics.len() as u32);
+        for g in &ta.generics {
+            self.write_generic_param(g);
+        }
+        self.write_type_expr(&ta.ty);
+        self.write_span(ta.span);
+    }
+
+    fn write_fn_sig_def(&mut self, f: &FnSigDef) {
+        self.write_u32(f.attrs.len() as u32);
+        for a in &f.attrs {
+            self.write_attr(a);
+        }
+        self.write_bool(f.is_unsafe);
+        self.write_bool(f.is_async);
+        self.write_bool(f.is_const);
+        self.write_str(&f.name);
+        self.write_u32(f.generics.len() as u32);
+        for g in &f.generics {
+            self.write_generic_param(g);
+        }
+        self.write_u32(f.params.len() as u32);
+        for p in &f.params {
+            self.write_param(p);
+        }
+        self.write_opt_type_expr(&f.return_type);
+        self.write_u32(f.fails.len() as u32);
+        for ft in &f.fails {
+            self.write_type_expr(ft);
+        }
+        self.write_u32(f.needs.len() as u32);
+        for n in &f.needs {
+            self.write_path_segs(n);
+        }
+        self.write_span(f.span);
+    }
+
+    fn write_cached_fn_sig(&mut self, f: &CachedFnSig) {
+        self.write_u32(f.attrs.len() as u32);
+        for a in &f.attrs {
+            self.write_attr(a);
+        }
+        self.write_bool(f.is_unsafe);
+        self.write_bool(f.is_async);
+        self.write_bool(f.is_const);
+        self.write_str(&f.name);
+        self.write_u32(f.generics.len() as u32);
+        for g in &f.generics {
+            self.write_generic_param(g);
+        }
+        self.write_u32(f.params.len() as u32);
+        for p in &f.params {
+            self.write_param(p);
+        }
+        self.write_opt_type_expr(&f.return_type);
+        self.write_u32(f.fails.len() as u32);
+        for ft in &f.fails {
+            self.write_type_expr(ft);
+        }
+        self.write_u32(f.needs.len() as u32);
+        for n in &f.needs {
+            self.write_path_segs(n);
+        }
+        self.write_span(f.span);
+    }
+
     fn write_module_signature(&mut self, sig: &CachedModuleSignature) {
+        self.write_bool(sig.uses_normative);
+        self.write_bool(sig.needs_lowering);
+
         self.write_u32(sig.structs.len() as u32);
         for s in &sig.structs {
             self.write_str(&s.name);
-            self.write_u8(match s.attrs.repr {
-                ReprKind::Ichor => 0,
-                ReprKind::C => 1,
-                ReprKind::Packed => 2,
-            });
-            match s.attrs.align {
-                Some(a) => {
-                    self.write_u8(1);
-                    self.write_usize(a);
-                }
-                None => self.write_u8(0),
+            self.write_u32(s.generics.len() as u32);
+            for g in &s.generics {
+                self.write_generic_param(g);
             }
-            self.write_bool(s.attrs.layout_soa);
+            self.write_struct_attrs(&s.attrs);
+            match &s.kind {
+                StructKind::Named => self.write_u8(0),
+                StructKind::Tuple(tys) => {
+                    self.write_u8(1);
+                    self.write_u32(tys.len() as u32);
+                    for t in tys {
+                        self.write_type_expr(t);
+                    }
+                }
+                StructKind::Unit => self.write_u8(2),
+            }
             self.write_u32(s.fields.len() as u32);
             for f in &s.fields {
-                self.write_str(&f.name);
-                self.write_type_expr(&f.ty);
-                self.write_span(f.span);
+                self.write_field_def(f);
             }
             self.write_span(s.span);
         }
 
+        self.write_u32(sig.enums.len() as u32);
+        for e in &sig.enums {
+            self.write_str(&e.name);
+            self.write_u32(e.generics.len() as u32);
+            for g in &e.generics {
+                self.write_generic_param(g);
+            }
+            self.write_struct_attrs(&e.attrs);
+            self.write_u32(e.variants.len() as u32);
+            for v in &e.variants {
+                self.write_str(&v.name);
+                match &v.kind {
+                    VariantKind::Unit => self.write_u8(0),
+                    VariantKind::Tuple(tys) => {
+                        self.write_u8(1);
+                        self.write_u32(tys.len() as u32);
+                        for t in tys {
+                            self.write_type_expr(t);
+                        }
+                    }
+                    VariantKind::Struct(fields) => {
+                        self.write_u8(2);
+                        self.write_u32(fields.len() as u32);
+                        for f in fields {
+                            self.write_field_def(f);
+                        }
+                    }
+                }
+                self.write_span(v.span);
+            }
+            self.write_span(e.span);
+        }
+
+        self.write_u32(sig.type_aliases.len() as u32);
+        for ta in &sig.type_aliases {
+            self.write_type_alias(ta);
+        }
+
+        self.write_u32(sig.traits.len() as u32);
+        for t in &sig.traits {
+            self.write_str(&t.name);
+            self.write_u32(t.generics.len() as u32);
+            for g in &t.generics {
+                self.write_generic_param(g);
+            }
+            self.write_u32(t.supertraits.len() as u32);
+            for st in &t.supertraits {
+                self.write_path_segs(st);
+            }
+            self.write_u32(t.assoc_types.len() as u32);
+            for at in &t.assoc_types {
+                self.write_str(at);
+            }
+            self.write_u32(t.methods.len() as u32);
+            for tm in &t.methods {
+                self.write_fn_sig_def(&tm.sig);
+                self.write_bool(tm.has_default_body);
+                self.write_span(tm.span);
+            }
+            self.write_span(t.span);
+        }
+
+        self.write_u32(sig.impls.len() as u32);
+        for imp in &sig.impls {
+            self.write_bool(imp.is_unsafe);
+            self.write_u32(imp.generics.len() as u32);
+            for g in &imp.generics {
+                self.write_generic_param(g);
+            }
+            self.write_opt_type_expr(&imp.trait_ref);
+            self.write_type_expr(&imp.target_type);
+            self.write_u32(imp.assoc_types.len() as u32);
+            for ta in &imp.assoc_types {
+                self.write_type_alias(ta);
+            }
+            self.write_u32(imp.methods.len() as u32);
+            for m in &imp.methods {
+                self.write_cached_fn_sig(m);
+            }
+            self.write_span(imp.span);
+        }
+
+        self.write_u32(sig.effects.len() as u32);
+        for ef in &sig.effects {
+            self.write_str(&ef.name);
+            self.write_u32(ef.generics.len() as u32);
+            for g in &ef.generics {
+                self.write_generic_param(g);
+            }
+            self.write_u32(ef.operations.len() as u32);
+            for op in &ef.operations {
+                self.write_fn_sig_def(op);
+            }
+            self.write_span(ef.span);
+        }
+
+        self.write_u32(sig.consts.len() as u32);
+        for c in &sig.consts {
+            self.write_str(&c.name);
+            self.write_type_expr(&c.ty);
+            self.write_span(c.span);
+        }
+
         self.write_u32(sig.fn_sigs.len() as u32);
         for f in &sig.fn_sigs {
-            self.write_u32(f.attrs.len() as u32);
-            for a in &f.attrs {
-                self.write_attr(a);
-            }
-            self.write_bool(f.is_unsafe);
-            self.write_bool(f.is_async);
-            self.write_str(&f.name);
-            self.write_u32(f.params.len() as u32);
-            for p in &f.params {
-                self.write_param(p);
-            }
-            self.write_opt_type_expr(&f.return_type);
-            self.write_span(f.span);
+            self.write_cached_fn_sig(f);
         }
 
         self.write_u32(sig.extern_fns.len() as u32);
@@ -422,6 +738,11 @@ impl<'a> BinReader<'a> {
         Ok(u64::from_le_bytes(b.try_into().unwrap()))
     }
 
+    fn read_i64(&mut self) -> Result<i64, CacheLoadError> {
+        let b = self.read_exact(8)?;
+        Ok(i64::from_le_bytes(b.try_into().unwrap()))
+    }
+
     fn read_usize(&mut self) -> Result<usize, CacheLoadError> {
         Ok(self.read_u64()? as usize)
     }
@@ -475,6 +796,7 @@ impl<'a> BinReader<'a> {
             6 => Ok(QueryKey::FnBodyAst(m, self.read_str()?)),
             7 => Ok(QueryKey::TypecheckFnBody(m, self.read_str()?)),
             8 => Ok(QueryKey::TypecheckModuleStatics(m)),
+            9 => Ok(QueryKey::ModuleNameResolution(m)),
             other => Err(CacheLoadError::CorruptData(format!(
                 "invalid QueryKey tag {}",
                 other
@@ -604,6 +926,51 @@ impl<'a> BinReader<'a> {
                 }
                 TypeExprKind::Path(segs)
             }
+            9 => {
+                let name = self.read_str()?;
+                let count = self.read_u32()? as usize;
+                let mut args = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    match self.read_u8()? {
+                        0 => args.push(TypeArg::Type(self.read_type_expr(depth + 1)?)),
+                        1 => args.push(TypeArg::ConstInt(self.read_i64()?)),
+                        other => {
+                            return Err(CacheLoadError::CorruptData(format!(
+                                "invalid TypeArg tag {}",
+                                other
+                            )))
+                        }
+                    }
+                }
+                TypeExprKind::Generic { name, args }
+            }
+            10 => {
+                let count = self.read_u32()? as usize;
+                let mut elems = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    elems.push(self.read_type_expr(depth + 1)?);
+                }
+                TypeExprKind::Tuple(elems)
+            }
+            11 => TypeExprKind::Slice(Box::new(self.read_type_expr(depth + 1)?)),
+            12 => {
+                let count = self.read_u32()? as usize;
+                let mut params = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    params.push(self.read_type_expr(depth + 1)?);
+                }
+                let ret = match self.read_u8()? {
+                    0 => None,
+                    1 => Some(Box::new(self.read_type_expr(depth + 1)?)),
+                    other => {
+                        return Err(CacheLoadError::CorruptData(format!(
+                            "invalid FnPtr ret tag {}",
+                            other
+                        )))
+                    }
+                };
+                TypeExprKind::FnPtr { params, ret }
+            }
             other => {
                 return Err(CacheLoadError::CorruptData(format!(
                     "invalid TypeExprKind tag {}",
@@ -628,12 +995,23 @@ impl<'a> BinReader<'a> {
     fn read_param(&mut self) -> Result<Param, CacheLoadError> {
         let name = self.read_str()?;
         let mutable = self.read_bool()?;
+        let mode = match self.read_u8()? {
+            0 => ParamMode::Borrow,
+            1 => ParamMode::Mut,
+            2 => ParamMode::Move,
+            other => {
+                return Err(CacheLoadError::CorruptData(format!(
+                    "invalid ParamMode tag {}",
+                    other
+                )))
+            }
+        };
         let ty = self.read_type_expr(0)?;
         let span = self.read_span()?;
         Ok(Param {
             name,
             mutable,
-            mode: if mutable { ParamMode::Mut } else { ParamMode::Borrow },
+            mode,
             ty,
             span,
         })
@@ -650,90 +1028,426 @@ impl<'a> BinReader<'a> {
         Ok(Attribute { name, args, span })
     }
 
+    fn read_path_segs(&mut self) -> Result<Vec<String>, CacheLoadError> {
+        let count = self.read_u32()? as usize;
+        let mut segs = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            segs.push(self.read_str()?);
+        }
+        Ok(segs)
+    }
+
+    fn read_generic_param(&mut self) -> Result<GenericParam, CacheLoadError> {
+        match self.read_u8()? {
+            0 => {
+                let name = self.read_str()?;
+                let bcount = self.read_u32()? as usize;
+                let mut bounds = Vec::with_capacity(bcount.min(64));
+                for _ in 0..bcount {
+                    bounds.push(self.read_path_segs()?);
+                }
+                let span = self.read_span()?;
+                Ok(GenericParam::Type { name, bounds, span })
+            }
+            1 => {
+                let name = self.read_str()?;
+                let ty = self.read_type_expr(0)?;
+                let span = self.read_span()?;
+                Ok(GenericParam::Const { name, ty, span })
+            }
+            other => Err(CacheLoadError::CorruptData(format!(
+                "invalid GenericParam tag {}",
+                other
+            ))),
+        }
+    }
+
+    fn read_struct_attrs(&mut self) -> Result<StructAttrs, CacheLoadError> {
+        let repr = match self.read_u8()? {
+            0 => ReprKind::Ichor,
+            1 => ReprKind::C,
+            2 => ReprKind::Packed,
+            other => {
+                return Err(CacheLoadError::CorruptData(format!(
+                    "invalid repr tag {}",
+                    other
+                )))
+            }
+        };
+        let align = match self.read_u8()? {
+            0 => None,
+            1 => Some(self.read_usize()?),
+            other => {
+                return Err(CacheLoadError::CorruptData(format!(
+                    "invalid align tag {}",
+                    other
+                )))
+            }
+        };
+        let layout_soa = self.read_bool()?;
+        let dcount = self.read_u32()? as usize;
+        let mut derives = Vec::with_capacity(dcount.min(64));
+        for _ in 0..dcount {
+            derives.push(self.read_str()?);
+        }
+        Ok(StructAttrs {
+            repr,
+            align,
+            layout_soa,
+            derives,
+        })
+    }
+
+    fn read_field_def(&mut self) -> Result<FieldDef, CacheLoadError> {
+        let name = self.read_str()?;
+        let ty = self.read_type_expr(0)?;
+        let span = self.read_span()?;
+        Ok(FieldDef {
+            visibility: Visibility::Private,
+            name,
+            ty,
+            span,
+        })
+    }
+
+    fn read_type_alias(&mut self) -> Result<TypeAliasDef, CacheLoadError> {
+        let name = self.read_str()?;
+        let gcount = self.read_u32()? as usize;
+        let mut generics = Vec::with_capacity(gcount.min(64));
+        for _ in 0..gcount {
+            generics.push(self.read_generic_param()?);
+        }
+        let ty = self.read_type_expr(0)?;
+        let span = self.read_span()?;
+        Ok(TypeAliasDef {
+            visibility: Visibility::Private,
+            name,
+            generics,
+            ty,
+            span,
+        })
+    }
+
+    fn read_fn_sig_def(&mut self) -> Result<FnSigDef, CacheLoadError> {
+        let attr_count = self.read_u32()? as usize;
+        let mut attrs = Vec::with_capacity(attr_count.min(64));
+        for _ in 0..attr_count {
+            attrs.push(self.read_attr()?);
+        }
+        let is_unsafe = self.read_bool()?;
+        let is_async = self.read_bool()?;
+        let is_const = self.read_bool()?;
+        let name = self.read_str()?;
+        let gcount = self.read_u32()? as usize;
+        let mut generics = Vec::with_capacity(gcount.min(64));
+        for _ in 0..gcount {
+            generics.push(self.read_generic_param()?);
+        }
+        let param_count = self.read_u32()? as usize;
+        let mut params = Vec::with_capacity(param_count.min(256));
+        for _ in 0..param_count {
+            params.push(self.read_param()?);
+        }
+        let return_type = self.read_opt_type_expr()?;
+        let fail_count = self.read_u32()? as usize;
+        let mut fails = Vec::with_capacity(fail_count.min(64));
+        for _ in 0..fail_count {
+            fails.push(self.read_type_expr(0)?);
+        }
+        let need_count = self.read_u32()? as usize;
+        let mut needs = Vec::with_capacity(need_count.min(64));
+        for _ in 0..need_count {
+            needs.push(self.read_path_segs()?);
+        }
+        let span = self.read_span()?;
+        Ok(FnSigDef {
+            attrs,
+            visibility: Visibility::Private,
+            is_unsafe,
+            is_async,
+            is_const,
+            name,
+            generics,
+            params,
+            return_type,
+            fails,
+            needs,
+            where_bounds: Vec::new(),
+            span,
+        })
+    }
+
+    fn read_cached_fn_sig(&mut self) -> Result<CachedFnSig, CacheLoadError> {
+        let attr_count = self.read_u32()? as usize;
+        let mut attrs = Vec::with_capacity(attr_count.min(64));
+        for _ in 0..attr_count {
+            attrs.push(self.read_attr()?);
+        }
+        let is_unsafe = self.read_bool()?;
+        let is_async = self.read_bool()?;
+        let is_const = self.read_bool()?;
+        let name = self.read_str()?;
+        let gcount = self.read_u32()? as usize;
+        let mut generics = Vec::with_capacity(gcount.min(64));
+        for _ in 0..gcount {
+            generics.push(self.read_generic_param()?);
+        }
+        let param_count = self.read_u32()? as usize;
+        let mut params = Vec::with_capacity(param_count.min(256));
+        for _ in 0..param_count {
+            params.push(self.read_param()?);
+        }
+        let return_type = self.read_opt_type_expr()?;
+        let fail_count = self.read_u32()? as usize;
+        let mut fails = Vec::with_capacity(fail_count.min(64));
+        for _ in 0..fail_count {
+            fails.push(self.read_type_expr(0)?);
+        }
+        let need_count = self.read_u32()? as usize;
+        let mut needs = Vec::with_capacity(need_count.min(64));
+        for _ in 0..need_count {
+            needs.push(self.read_path_segs()?);
+        }
+        let span = self.read_span()?;
+        Ok(CachedFnSig {
+            attrs,
+            is_unsafe,
+            is_async,
+            is_const,
+            name,
+            generics,
+            params,
+            return_type,
+            fails,
+            needs,
+            span,
+        })
+    }
+
     fn read_module_signature(&mut self) -> Result<CachedModuleSignature, CacheLoadError> {
+        let uses_normative = self.read_bool()?;
+        let needs_lowering = self.read_bool()?;
+
         let struct_count = self.read_u32()? as usize;
         let mut structs = Vec::with_capacity(struct_count.min(4096));
         for _ in 0..struct_count {
             let name = self.read_str()?;
-            let repr = match self.read_u8()? {
-                0 => ReprKind::Ichor,
-                1 => ReprKind::C,
-                2 => ReprKind::Packed,
+            let gcount = self.read_u32()? as usize;
+            let mut generics = Vec::with_capacity(gcount.min(64));
+            for _ in 0..gcount {
+                generics.push(self.read_generic_param()?);
+            }
+            let attrs = self.read_struct_attrs()?;
+            let kind = match self.read_u8()? {
+                0 => StructKind::Named,
+                1 => {
+                    let tcount = self.read_u32()? as usize;
+                    let mut tys = Vec::with_capacity(tcount.min(256));
+                    for _ in 0..tcount {
+                        tys.push(self.read_type_expr(0)?);
+                    }
+                    StructKind::Tuple(tys)
+                }
+                2 => StructKind::Unit,
                 other => {
                     return Err(CacheLoadError::CorruptData(format!(
-                        "invalid repr tag {}",
+                        "invalid StructKind tag {}",
                         other
                     )))
                 }
             };
-            let align = match self.read_u8()? {
-                0 => None,
-                1 => Some(self.read_usize()?),
-                other => {
-                    return Err(CacheLoadError::CorruptData(format!(
-                        "invalid align tag {}",
-                        other
-                    )))
-                }
-            };
-            let layout_soa = self.read_bool()?;
             let field_count = self.read_u32()? as usize;
             let mut fields = Vec::with_capacity(field_count.min(4096));
             for _ in 0..field_count {
-                let fname = self.read_str()?;
-                let fty = self.read_type_expr(0)?;
-                let fspan = self.read_span()?;
-                fields.push(FieldDef {
-                    visibility: Visibility::Private,
-                    name: fname,
-                    ty: fty,
-                    span: fspan,
-                });
+                fields.push(self.read_field_def()?);
             }
             let span = self.read_span()?;
             structs.push(StructDef {
                 visibility: Visibility::Private,
                 name,
-                generics: Vec::new(),
-                attrs: StructAttrs {
-                    repr,
-                    align,
-                    layout_soa,
-                    derives: Vec::new(),
-                },
-                kind: StructKind::Named,
+                generics,
+                attrs,
+                kind,
                 fields,
                 span,
             });
         }
 
+        let enum_count = self.read_u32()? as usize;
+        let mut enums = Vec::with_capacity(enum_count.min(4096));
+        for _ in 0..enum_count {
+            let name = self.read_str()?;
+            let gcount = self.read_u32()? as usize;
+            let mut generics = Vec::with_capacity(gcount.min(64));
+            for _ in 0..gcount {
+                generics.push(self.read_generic_param()?);
+            }
+            let attrs = self.read_struct_attrs()?;
+            let vcount = self.read_u32()? as usize;
+            let mut variants = Vec::with_capacity(vcount.min(4096));
+            for _ in 0..vcount {
+                let vname = self.read_str()?;
+                let vkind = match self.read_u8()? {
+                    0 => VariantKind::Unit,
+                    1 => {
+                        let tcount = self.read_u32()? as usize;
+                        let mut tys = Vec::with_capacity(tcount.min(256));
+                        for _ in 0..tcount {
+                            tys.push(self.read_type_expr(0)?);
+                        }
+                        VariantKind::Tuple(tys)
+                    }
+                    2 => {
+                        let fcount = self.read_u32()? as usize;
+                        let mut fields = Vec::with_capacity(fcount.min(256));
+                        for _ in 0..fcount {
+                            fields.push(self.read_field_def()?);
+                        }
+                        VariantKind::Struct(fields)
+                    }
+                    other => {
+                        return Err(CacheLoadError::CorruptData(format!(
+                            "invalid VariantKind tag {}",
+                            other
+                        )))
+                    }
+                };
+                let vspan = self.read_span()?;
+                variants.push(VariantDef {
+                    name: vname,
+                    kind: vkind,
+                    span: vspan,
+                });
+            }
+            let span = self.read_span()?;
+            enums.push(EnumDef {
+                visibility: Visibility::Private,
+                name,
+                generics,
+                attrs,
+                variants,
+                span,
+            });
+        }
+
+        let ta_count = self.read_u32()? as usize;
+        let mut type_aliases = Vec::with_capacity(ta_count.min(4096));
+        for _ in 0..ta_count {
+            type_aliases.push(self.read_type_alias()?);
+        }
+
+        let trait_count = self.read_u32()? as usize;
+        let mut traits = Vec::with_capacity(trait_count.min(4096));
+        for _ in 0..trait_count {
+            let name = self.read_str()?;
+            let gcount = self.read_u32()? as usize;
+            let mut generics = Vec::with_capacity(gcount.min(64));
+            for _ in 0..gcount {
+                generics.push(self.read_generic_param()?);
+            }
+            let st_count = self.read_u32()? as usize;
+            let mut supertraits = Vec::with_capacity(st_count.min(64));
+            for _ in 0..st_count {
+                supertraits.push(self.read_path_segs()?);
+            }
+            let at_count = self.read_u32()? as usize;
+            let mut assoc_types = Vec::with_capacity(at_count.min(64));
+            for _ in 0..at_count {
+                assoc_types.push(self.read_str()?);
+            }
+            let m_count = self.read_u32()? as usize;
+            let mut methods = Vec::with_capacity(m_count.min(1024));
+            for _ in 0..m_count {
+                let sig = self.read_fn_sig_def()?;
+                let has_default_body = self.read_bool()?;
+                let mspan = self.read_span()?;
+                methods.push(CachedTraitMethodSig {
+                    sig,
+                    has_default_body,
+                    span: mspan,
+                });
+            }
+            let span = self.read_span()?;
+            traits.push(CachedTraitSig {
+                name,
+                generics,
+                supertraits,
+                assoc_types,
+                methods,
+                span,
+            });
+        }
+
+        let imp_count = self.read_u32()? as usize;
+        let mut impls = Vec::with_capacity(imp_count.min(4096));
+        for _ in 0..imp_count {
+            let is_unsafe = self.read_bool()?;
+            let gcount = self.read_u32()? as usize;
+            let mut generics = Vec::with_capacity(gcount.min(64));
+            for _ in 0..gcount {
+                generics.push(self.read_generic_param()?);
+            }
+            let trait_ref = self.read_opt_type_expr()?;
+            let target_type = self.read_type_expr(0)?;
+            let at_count = self.read_u32()? as usize;
+            let mut assoc_types = Vec::with_capacity(at_count.min(64));
+            for _ in 0..at_count {
+                assoc_types.push(self.read_type_alias()?);
+            }
+            let m_count = self.read_u32()? as usize;
+            let mut methods = Vec::with_capacity(m_count.min(1024));
+            for _ in 0..m_count {
+                methods.push(self.read_cached_fn_sig()?);
+            }
+            let span = self.read_span()?;
+            impls.push(CachedImplSig {
+                is_unsafe,
+                generics,
+                trait_ref,
+                target_type,
+                assoc_types,
+                methods,
+                span,
+            });
+        }
+
+        let eff_count = self.read_u32()? as usize;
+        let mut effects = Vec::with_capacity(eff_count.min(4096));
+        for _ in 0..eff_count {
+            let name = self.read_str()?;
+            let gcount = self.read_u32()? as usize;
+            let mut generics = Vec::with_capacity(gcount.min(64));
+            for _ in 0..gcount {
+                generics.push(self.read_generic_param()?);
+            }
+            let op_count = self.read_u32()? as usize;
+            let mut operations = Vec::with_capacity(op_count.min(1024));
+            for _ in 0..op_count {
+                operations.push(self.read_fn_sig_def()?);
+            }
+            let span = self.read_span()?;
+            effects.push(EffectDef {
+                visibility: Visibility::Private,
+                name,
+                generics,
+                operations,
+                span,
+            });
+        }
+
+        let const_count = self.read_u32()? as usize;
+        let mut consts = Vec::with_capacity(const_count.min(4096));
+        for _ in 0..const_count {
+            let name = self.read_str()?;
+            let ty = self.read_type_expr(0)?;
+            let span = self.read_span()?;
+            consts.push(CachedConstSig { name, ty, span });
+        }
+
         let fn_count = self.read_u32()? as usize;
         let mut fn_sigs = Vec::with_capacity(fn_count.min(16384));
         for _ in 0..fn_count {
-            let attr_count = self.read_u32()? as usize;
-            let mut attrs = Vec::with_capacity(attr_count.min(64));
-            for _ in 0..attr_count {
-                attrs.push(self.read_attr()?);
-            }
-            let is_unsafe = self.read_bool()?;
-            let is_async = self.read_bool()?;
-            let name = self.read_str()?;
-            let param_count = self.read_u32()? as usize;
-            let mut params = Vec::with_capacity(param_count.min(256));
-            for _ in 0..param_count {
-                params.push(self.read_param()?);
-            }
-            let return_type = self.read_opt_type_expr()?;
-            let span = self.read_span()?;
-            fn_sigs.push(CachedFnSig {
-                attrs,
-                is_unsafe,
-                is_async,
-                name,
-                params,
-                return_type,
-                span,
-            });
+            fn_sigs.push(self.read_cached_fn_sig()?);
         }
 
         let extern_count = self.read_u32()? as usize;
@@ -799,7 +1513,15 @@ impl<'a> BinReader<'a> {
         }
 
         Ok(CachedModuleSignature {
+            uses_normative,
+            needs_lowering,
             structs,
+            enums,
+            type_aliases,
+            traits,
+            impls,
+            effects,
+            consts,
             fn_sigs,
             extern_fns,
             statics,
@@ -888,6 +1610,15 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
     has_statics.sort_by_key(|(id, _)| **id);
     w.write_u32(has_statics.len() as u32);
     for (m, flag) in has_statics {
+        w.write_u32(m.0);
+        w.write_bool(*flag);
+    }
+
+    // Module uses_normative flags
+    let mut uses_normative: Vec<(&ModuleId, &bool)> = data.module_uses_normative.iter().collect();
+    uses_normative.sort_by_key(|(id, _)| **id);
+    w.write_u32(uses_normative.len() as u32);
+    for (m, flag) in uses_normative {
         w.write_u32(m.0);
         w.write_bool(*flag);
     }
@@ -1030,6 +1761,14 @@ pub fn load_disk_cache(
         module_has_statics.insert(id, flag);
     }
 
+    let norm_mod_count = r.read_u32()? as usize;
+    let mut module_uses_normative = HashMap::with_capacity(norm_mod_count.min(4096));
+    for _ in 0..norm_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let flag = r.read_bool()?;
+        module_uses_normative.insert(id, flag);
+    }
+
     if r.pos != payload_len {
         return Err(CacheLoadError::CorruptData(
             "trailing unconsumed bytes in cache payload".into(),
@@ -1045,5 +1784,6 @@ pub fn load_disk_cache(
         module_signatures,
         module_fn_names,
         module_has_statics,
+        module_uses_normative,
     })
 }

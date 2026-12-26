@@ -6,17 +6,23 @@ use std::time::Instant;
 
 use ichor_ast::*;
 use ichor_span::{Diagnostic, DiagnosticCollector, Span, DEFAULT_MAX_ERRORS_PER_FILE};
-use ichor_typeck::{FnSig, StaticInfo, StructInfo, TraitImplInfo, Type, TypedProgram};
+use ichor_typeck::{
+    EffectInfo, EnumInfo, EnumVariantInfo, FnSig, StaticInfo, StructInfo, TraitImplInfo, Type,
+    TypeEnv, TypedProgram,
+};
 
 use crate::cache::{
-    load_disk_cache, save_disk_cache, CacheLoadError, CachedFnSig, CachedModuleSignature,
-    CachedStaticSig, DiskCacheData, CACHE_FILENAME,
+    load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig, CachedFnSig, CachedImplSig,
+    CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, DiskCacheData,
+    CACHE_FILENAME,
 };
 use crate::engine::{ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 use crate::fingerprint::{
-    fingerprint_bytes, fingerprint_diagnostics, fingerprint_fn_body, fingerprint_static_init,
-    hash_extern_fn_semantic, hash_fn_sig_semantic, hash_static_sig_semantic,
-    hash_struct_def_semantic, hash_trait_impl_semantic, Fingerprint, Hasher128,
+    fingerprint_bytes, fingerprint_const_init, fingerprint_diagnostics, fingerprint_fn_body,
+    fingerprint_static_init, hash_effect_def_semantic, hash_enum_def_semantic,
+    hash_extern_fn_semantic, hash_fn_sig_def_semantic, hash_fn_sig_semantic, hash_generic_param,
+    hash_static_sig_semantic, hash_struct_def_semantic, hash_trait_impl_semantic,
+    hash_type_alias_semantic, hash_type_expr, Fingerprint, Hasher128,
 };
 
 /// Canonical `.ichor` source file extension.
@@ -345,6 +351,412 @@ fn expr_uses_normative(expr: &Expr) -> bool {
     }
 }
 
+/// Returns `true` if `prog` contains constructs that require whole-program AST lowering
+/// (`lower_high_level_program`) for semantic checking parity: inline `mod`, `trait`/`impl`
+/// blocks, generic definitions, or generic call/struct instantiations.
+///
+/// Non-generic `enum`, `match`, `const`, `type`, `effect`, `fails`, `needs`, `for`, `loop`,
+/// and string/char literals are handled directly by the red-green `TypeEnv` pipeline.
+fn program_needs_whole_program_lowering(prog: &Program) -> bool {
+    for item in &prog.items {
+        match item {
+            Item::Mod(_) | Item::Trait(_) | Item::Impl(_) => return true,
+            Item::Struct(s) if !s.generics.is_empty() => return true,
+            Item::Enum(e) if !e.generics.is_empty() => return true,
+            Item::Function(f) => {
+                if !f.generics.is_empty() || block_needs_whole_program_lowering(&f.body) {
+                    return true;
+                }
+            }
+            Item::Static(st) => {
+                if expr_needs_whole_program_lowering(&st.init) {
+                    return true;
+                }
+            }
+            Item::Const(c) => {
+                if expr_needs_whole_program_lowering(&c.init) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_needs_whole_program_lowering(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        if stmt_needs_whole_program_lowering(stmt) {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(expr_needs_whole_program_lowering)
+}
+
+fn stmt_needs_whole_program_lowering(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+            expr_needs_whole_program_lowering(init)
+        }
+        StmtKind::Assign { target, value } => {
+            expr_needs_whole_program_lowering(target) || expr_needs_whole_program_lowering(value)
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
+            expr_needs_whole_program_lowering(e)
+        }
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_needs_whole_program_lowering(cond)
+                || block_needs_whole_program_lowering(then_block)
+                || else_block
+                    .as_ref()
+                    .is_some_and(block_needs_whole_program_lowering)
+        }
+        StmtKind::While { cond, body } => {
+            expr_needs_whole_program_lowering(cond) || block_needs_whole_program_lowering(body)
+        }
+        StmtKind::For { iter, body, .. } => {
+            expr_needs_whole_program_lowering(iter) || block_needs_whole_program_lowering(body)
+        }
+        StmtKind::Loop { body } | StmtKind::Scope { body } => {
+            block_needs_whole_program_lowering(body)
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::BreakVal(None)
+        | StmtKind::Continue
+        | StmtKind::Error => false,
+    }
+}
+
+fn expr_needs_whole_program_lowering(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call {
+            type_args, args, ..
+        } => !type_args.is_empty() || args.iter().any(expr_needs_whole_program_lowering),
+        ExprKind::StructLit {
+            type_args, fields, ..
+        } => {
+            !type_args.is_empty()
+                || fields
+                    .iter()
+                    .any(|(_, e)| expr_needs_whole_program_lowering(e))
+        }
+        ExprKind::PathCall {
+            type_args, args, ..
+        } => !type_args.is_empty() || args.iter().any(expr_needs_whole_program_lowering),
+        ExprKind::CallExpr { callee, args } => {
+            expr_needs_whole_program_lowering(callee)
+                || args.iter().any(expr_needs_whole_program_lowering)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_needs_whole_program_lowering(receiver)
+                || args.iter().any(expr_needs_whole_program_lowering)
+        }
+        ExprKind::SimdAssociatedCall { args, .. } | ExprKind::ArrayLit(args) | ExprKind::Tuple(args) => {
+            args.iter().any(expr_needs_whole_program_lowering)
+        }
+        ExprKind::StringInterp { exprs, .. } => {
+            exprs.iter().any(expr_needs_whole_program_lowering)
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => false,
+            EnumVariantInit::Tuple(es) => es.iter().any(expr_needs_whole_program_lowering),
+            EnumVariantInit::Struct(fs) => {
+                fs.iter().any(|(_, e)| expr_needs_whole_program_lowering(e))
+            }
+        },
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Borrow { expr: e, .. }
+        | ExprKind::Move(e)
+        | ExprKind::MutArg(e)
+        | ExprKind::Deref(e)
+        | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleIndex { base: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Closure { body: e, .. }
+        | ExprKind::TryOp(e)
+        | ExprKind::Await(e) => expr_needs_whole_program_lowering(e),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => expr_needs_whole_program_lowering(lhs) || expr_needs_whole_program_lowering(rhs),
+        ExprKind::Match { scrutinee, arms } => {
+            expr_needs_whole_program_lowering(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(expr_needs_whole_program_lowering)
+                        || expr_needs_whole_program_lowering(&a.body)
+                })
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_needs_whole_program_lowering(cond)
+                || block_needs_whole_program_lowering(then_block)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_needs_whole_program_lowering)
+        }
+        ExprKind::LoopExpr(b) | ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
+            block_needs_whole_program_lowering(b)
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            block_needs_whole_program_lowering(try_block)
+                || block_needs_whole_program_lowering(catch_block)
+        }
+        ExprKind::Provide { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(_, e)| expr_needs_whole_program_lowering(e))
+                || block_needs_whole_program_lowering(body)
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::PathExpr(_)
+        | ExprKind::Error => false,
+    }
+}
+
+/// Re-assigns globally unique sequential expression IDs across merged in-memory module ASTs
+/// so whole-program lowering/typechecking never needs to re-read or re-parse files from disk.
+fn offset_item_expr_ids(item: &mut Item, next_id: &mut usize) {
+    match item {
+        Item::Function(f) => offset_block_expr_ids(&mut f.body, next_id),
+        Item::Static(st) => offset_expr_ids(&mut st.init, next_id),
+        Item::Const(c) => offset_expr_ids(&mut c.init, next_id),
+        Item::Trait(t) => {
+            for m in &mut t.methods {
+                if let Some(b) = &mut m.default_body {
+                    offset_block_expr_ids(b, next_id);
+                }
+            }
+        }
+        Item::Impl(imp) => {
+            for c in &mut imp.consts {
+                offset_expr_ids(&mut c.init, next_id);
+            }
+            for m in &mut imp.methods {
+                offset_block_expr_ids(&mut m.body, next_id);
+            }
+        }
+        Item::Mod(m) => {
+            if let Some(sub) = &mut m.items {
+                for it in sub {
+                    offset_item_expr_ids(it, next_id);
+                }
+            }
+        }
+        Item::ExternFn(_)
+        | Item::Struct(_)
+        | Item::Enum(_)
+        | Item::TraitImpl(_)
+        | Item::Effect(_)
+        | Item::TypeAlias(_)
+        | Item::Import(_) => {}
+    }
+}
+
+fn offset_block_expr_ids(block: &mut Block, next_id: &mut usize) {
+    for stmt in &mut block.stmts {
+        offset_stmt_expr_ids(stmt, next_id);
+    }
+    if let Some(tail) = &mut block.tail_expr {
+        offset_expr_ids(tail, next_id);
+    }
+}
+
+fn offset_stmt_expr_ids(stmt: &mut Stmt, next_id: &mut usize) {
+    match &mut stmt.kind {
+        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+            offset_expr_ids(init, next_id);
+        }
+        StmtKind::Assign { target, value } => {
+            offset_expr_ids(target, next_id);
+            offset_expr_ids(value, next_id);
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
+            offset_expr_ids(e, next_id);
+        }
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            offset_expr_ids(cond, next_id);
+            offset_block_expr_ids(then_block, next_id);
+            if let Some(eb) = else_block {
+                offset_block_expr_ids(eb, next_id);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            offset_expr_ids(cond, next_id);
+            offset_block_expr_ids(body, next_id);
+        }
+        StmtKind::For { iter, body, .. } => {
+            offset_expr_ids(iter, next_id);
+            offset_block_expr_ids(body, next_id);
+        }
+        StmtKind::Loop { body } | StmtKind::Scope { body } => {
+            offset_block_expr_ids(body, next_id);
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::BreakVal(None)
+        | StmtKind::Continue
+        | StmtKind::Error => {}
+    }
+}
+
+fn offset_expr_ids(expr: &mut Expr, next_id: &mut usize) {
+    expr.id = *next_id;
+    *next_id += 1;
+    match &mut expr.kind {
+        ExprKind::StringInterp { exprs, .. }
+        | ExprKind::ArrayLit(exprs)
+        | ExprKind::Tuple(exprs) => {
+            for e in exprs {
+                offset_expr_ids(e, next_id);
+            }
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Borrow { expr: e, .. }
+        | ExprKind::Move(e)
+        | ExprKind::MutArg(e)
+        | ExprKind::Deref(e)
+        | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleIndex { base: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Closure { body: e, .. }
+        | ExprKind::TryOp(e)
+        | ExprKind::Await(e) => {
+            offset_expr_ids(e, next_id);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            offset_expr_ids(lhs, next_id);
+            offset_expr_ids(rhs, next_id);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::PathCall { args, .. }
+        | ExprKind::SimdAssociatedCall { args, .. } => {
+            for a in args {
+                offset_expr_ids(a, next_id);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            offset_expr_ids(callee, next_id);
+            for a in args {
+                offset_expr_ids(a, next_id);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            offset_expr_ids(receiver, next_id);
+            for a in args {
+                offset_expr_ids(a, next_id);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, e) in fields {
+                offset_expr_ids(e, next_id);
+            }
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    offset_expr_ids(e, next_id);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, e) in fs {
+                    offset_expr_ids(e, next_id);
+                }
+            }
+        },
+        ExprKind::Match { scrutinee, arms } => {
+            offset_expr_ids(scrutinee, next_id);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    offset_expr_ids(g, next_id);
+                }
+                offset_expr_ids(&mut arm.body, next_id);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            offset_expr_ids(cond, next_id);
+            offset_block_expr_ids(then_block, next_id);
+            if let Some(eb) = else_branch {
+                offset_expr_ids(eb, next_id);
+            }
+        }
+        ExprKind::LoopExpr(b) | ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
+            offset_block_expr_ids(b, next_id);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            offset_block_expr_ids(try_block, next_id);
+            offset_block_expr_ids(catch_block, next_id);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, e) in bindings {
+                offset_expr_ids(e, next_id);
+            }
+            offset_block_expr_ids(body, next_id);
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::PathExpr(_)
+        | ExprKind::Error => {}
+    }
+}
+
 fn validate_ichor_extension(path: &Path) -> Result<(), String> {
     let ok = path
         .extension()
@@ -368,25 +780,71 @@ fn canonical_path_str(path: &Path) -> (PathBuf, String) {
     (canon, s)
 }
 
+fn cached_fn_sig_from_def(f: &FnDef) -> CachedFnSig {
+    CachedFnSig {
+        attrs: f.attrs.clone(),
+        is_unsafe: f.is_unsafe,
+        is_async: f.is_async,
+        is_const: f.is_const,
+        name: f.name.clone(),
+        generics: f.generics.clone(),
+        params: f.params.clone(),
+        return_type: f.return_type.clone(),
+        fails: f.fails.clone(),
+        needs: f.needs.clone(),
+        span: f.span,
+    }
+}
+
 fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<String>, bool) {
     let mut sig = CachedModuleSignature::default();
+    sig.uses_normative = program_uses_normative_features(prog);
+    sig.needs_lowering = program_needs_whole_program_lowering(prog);
     let mut fn_names = Vec::new();
     let mut has_statics = false;
 
     for item in &prog.items {
         match item {
             Item::Struct(s) => sig.structs.push(s.clone()),
+            Item::Enum(e) => sig.enums.push(e.clone()),
+            Item::TypeAlias(ta) => sig.type_aliases.push(ta.clone()),
+            Item::Trait(t) => sig.traits.push(CachedTraitSig {
+                name: t.name.clone(),
+                generics: t.generics.clone(),
+                supertraits: t.supertraits.clone(),
+                assoc_types: t.assoc_types.clone(),
+                methods: t
+                    .methods
+                    .iter()
+                    .map(|m| CachedTraitMethodSig {
+                        sig: m.sig.clone(),
+                        has_default_body: m.default_body.is_some(),
+                        span: m.span,
+                    })
+                    .collect(),
+                span: t.span,
+            }),
+            Item::Impl(imp) => sig.impls.push(CachedImplSig {
+                is_unsafe: imp.is_unsafe,
+                generics: imp.generics.clone(),
+                trait_ref: imp.trait_ref.clone(),
+                target_type: imp.target_type.clone(),
+                assoc_types: imp.assoc_types.clone(),
+                methods: imp.methods.iter().map(cached_fn_sig_from_def).collect(),
+                span: imp.span,
+            }),
+            Item::Effect(ef) => sig.effects.push(ef.clone()),
+            Item::Const(c) => {
+                has_statics = true;
+                sig.consts.push(CachedConstSig {
+                    name: c.name.clone(),
+                    ty: c.ty.clone(),
+                    span: c.span,
+                });
+            }
             Item::Function(f) => {
                 fn_names.push(f.name.clone());
-                sig.fn_sigs.push(CachedFnSig {
-                    attrs: f.attrs.clone(),
-                    is_unsafe: f.is_unsafe,
-                    is_async: f.is_async,
-                    name: f.name.clone(),
-                    params: f.params.clone(),
-                    return_type: f.return_type.clone(),
-                    span: f.span,
-                });
+                sig.fn_sigs.push(cached_fn_sig_from_def(f));
             }
             Item::ExternFn(ef) => sig.extern_fns.push(ef.clone()),
             Item::Static(st) => {
@@ -399,49 +857,124 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                 });
             }
             Item::TraitImpl(ti) => sig.trait_impls.push(ti.clone()),
-            Item::Import(_)
-            | Item::Const(_)
-            | Item::Mod(_)
-            | Item::TypeAlias(_)
-            | Item::Enum(_)
-            | Item::Trait(_)
-            | Item::Impl(_)
-            | Item::Effect(_) => {}
+            Item::Import(_) | Item::Mod(_) => {}
         }
     }
 
     (sig, fn_names, has_statics)
 }
 
+fn hash_cached_fn_sig(h: &mut Hasher128, f: &CachedFnSig) {
+    let dummy_fn = FnDef {
+        visibility: Visibility::Private,
+        attrs: f.attrs.clone(),
+        is_const: f.is_const,
+        is_unsafe: f.is_unsafe,
+        is_async: f.is_async,
+        name: f.name.clone(),
+        generics: f.generics.clone(),
+        params: f.params.clone(),
+        return_type: f.return_type.clone(),
+        fails: f.fails.clone(),
+        needs: f.needs.clone(),
+        where_bounds: Vec::new(),
+        body: Block {
+            stmts: Vec::new(),
+            tail_expr: None,
+            span: Span::dummy(),
+        },
+        span: Span::dummy(),
+    };
+    hash_fn_sig_semantic(h, &dummy_fn);
+}
+
 fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     let mut h = Hasher128::new();
+    h.write_bool(sig.uses_normative);
+    h.write_bool(sig.needs_lowering);
+
     h.write_usize(sig.structs.len());
     for s in &sig.structs {
         hash_struct_def_semantic(&mut h, s);
     }
+
+    h.write_usize(sig.enums.len());
+    for e in &sig.enums {
+        hash_enum_def_semantic(&mut h, e);
+    }
+
+    h.write_usize(sig.type_aliases.len());
+    for ta in &sig.type_aliases {
+        hash_type_alias_semantic(&mut h, ta);
+    }
+
+    h.write_usize(sig.traits.len());
+    for t in &sig.traits {
+        h.write_u8(0x20);
+        h.write_str(&t.name);
+        h.write_usize(t.generics.len());
+        for g in &t.generics {
+            hash_generic_param(&mut h, g);
+        }
+        h.write_usize(t.supertraits.len());
+        for st in &t.supertraits {
+            h.write_usize(st.len());
+            for seg in st {
+                h.write_str(seg);
+            }
+        }
+        h.write_usize(t.assoc_types.len());
+        for at in &t.assoc_types {
+            h.write_str(at);
+        }
+        h.write_usize(t.methods.len());
+        for m in &t.methods {
+            hash_fn_sig_def_semantic(&mut h, &m.sig);
+            h.write_bool(m.has_default_body);
+        }
+    }
+
+    h.write_usize(sig.impls.len());
+    for imp in &sig.impls {
+        h.write_u8(0x21);
+        h.write_bool(imp.is_unsafe);
+        h.write_usize(imp.generics.len());
+        for g in &imp.generics {
+            hash_generic_param(&mut h, g);
+        }
+        match &imp.trait_ref {
+            Some(tr) => {
+                h.write_u8(1);
+                hash_type_expr(&mut h, tr);
+            }
+            None => h.write_u8(0),
+        }
+        hash_type_expr(&mut h, &imp.target_type);
+        h.write_usize(imp.assoc_types.len());
+        for ta in &imp.assoc_types {
+            hash_type_alias_semantic(&mut h, ta);
+        }
+        h.write_usize(imp.methods.len());
+        for m in &imp.methods {
+            hash_cached_fn_sig(&mut h, m);
+        }
+    }
+
+    h.write_usize(sig.effects.len());
+    for ef in &sig.effects {
+        hash_effect_def_semantic(&mut h, ef);
+    }
+
+    h.write_usize(sig.consts.len());
+    for c in &sig.consts {
+        h.write_u8(0x22);
+        h.write_str(&c.name);
+        hash_type_expr(&mut h, &c.ty);
+    }
+
     h.write_usize(sig.fn_sigs.len());
     for f in &sig.fn_sigs {
-        let dummy_fn = FnDef {
-            visibility: Visibility::Private,
-            attrs: f.attrs.clone(),
-            is_const: false,
-            is_unsafe: f.is_unsafe,
-            is_async: f.is_async,
-            name: f.name.clone(),
-            generics: Vec::new(),
-            params: f.params.clone(),
-            return_type: f.return_type.clone(),
-            fails: Vec::new(),
-            needs: Vec::new(),
-            where_bounds: Vec::new(),
-            body: Block {
-                stmts: Vec::new(),
-                tail_expr: None,
-                span: Span::dummy(),
-            },
-            span: Span::dummy(),
-        };
-        hash_fn_sig_semantic(&mut h, &dummy_fn);
+        hash_cached_fn_sig(&mut h, f);
     }
     h.write_usize(sig.extern_fns.len());
     for ef in &sig.extern_fns {
@@ -470,7 +1003,32 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     h.finish()
 }
 
-fn fingerprint_resolved_symbols(typed: &TypedProgram, diags: &[Diagnostic]) -> Fingerprint {
+/// Complete resolved cross-module symbol table, normative `TypeEnv`, and borrowck parameter modes.
+struct ResolvedSymbols {
+    typed: TypedProgram,
+    env: TypeEnv,
+    param_modes: HashMap<String, Vec<ParamMode>>,
+    uses_normative_modes: bool,
+}
+
+fn hash_fn_sig_resolved(h: &mut Hasher128, f: &FnSig) {
+    h.write_str(&f.name);
+    h.write_bool(f.is_unsafe);
+    h.write_bool(f.is_extern);
+    h.write_bool(f.is_async);
+    h.write_bool(f.fast_math);
+    h.write_usize(f.params.len());
+    for (pname, pmut, pty) in &f.params {
+        h.write_str(pname);
+        h.write_bool(*pmut);
+        h.write_str(&pty.to_string());
+    }
+    h.write_str(&f.return_type.to_string());
+}
+
+fn fingerprint_resolved_symbols(resolved: &ResolvedSymbols, diags: &[Diagnostic]) -> Fingerprint {
+    let typed = &resolved.typed;
+    let env = &resolved.env;
     let mut h = Hasher128::new();
     let mut struct_names: Vec<&String> = typed.structs.keys().collect();
     struct_names.sort();
@@ -489,19 +1047,7 @@ fn fingerprint_resolved_symbols(typed: &TypedProgram, diags: &[Diagnostic]) -> F
     fn_names.sort();
     h.write_usize(fn_names.len());
     for name in fn_names {
-        let f = &typed.functions[name];
-        h.write_str(&f.name);
-        h.write_bool(f.is_unsafe);
-        h.write_bool(f.is_extern);
-        h.write_bool(f.is_async);
-        h.write_bool(f.fast_math);
-        h.write_usize(f.params.len());
-        for (pname, pmut, pty) in &f.params {
-            h.write_str(pname);
-            h.write_bool(*pmut);
-            h.write_str(&pty.to_string());
-        }
-        h.write_str(&f.return_type.to_string());
+        hash_fn_sig_resolved(&mut h, &typed.functions[name]);
     }
 
     let mut static_names: Vec<&String> = typed.statics.keys().collect();
@@ -525,30 +1071,197 @@ fn fingerprint_resolved_symbols(typed: &TypedProgram, diags: &[Diagnostic]) -> F
         h.write_bool(info.is_negative);
     }
 
+    // Hash TypeEnv fields deterministically
+    let mut enum_names: Vec<&String> = env.enums.keys().collect();
+    enum_names.sort();
+    h.write_usize(enum_names.len());
+    for name in enum_names {
+        let e = &env.enums[name];
+        h.write_str(&e.name);
+        h.write_usize(e.generics.len());
+        for g in &e.generics {
+            h.write_str(g);
+        }
+        h.write_usize(e.variants.len());
+        for v in &e.variants {
+            h.write_str(&v.name);
+            h.write_i64(v.tag);
+            h.write_bool(v.is_struct);
+            h.write_bool(v.is_tuple);
+            h.write_usize(v.fields.len());
+            for (fnm, fty) in &v.fields {
+                h.write_str(fnm);
+                h.write_str(&fty.to_string());
+            }
+        }
+    }
+
+    let mut alias_names: Vec<&String> = env.type_aliases.keys().collect();
+    alias_names.sort();
+    h.write_usize(alias_names.len());
+    for name in alias_names {
+        h.write_str(name);
+        h.write_str(&env.type_aliases[name].to_string());
+    }
+
+    let mut trait_names: Vec<&String> = env.traits.keys().collect();
+    trait_names.sort();
+    h.write_usize(trait_names.len());
+    for name in trait_names {
+        let t = &env.traits[name];
+        h.write_str(&t.name);
+        h.write_usize(t.assoc_types.len());
+        for at in &t.assoc_types {
+            h.write_str(at);
+        }
+        h.write_usize(t.methods.len());
+        for m in &t.methods {
+            hash_fn_sig_def_semantic(&mut h, &m.sig);
+            h.write_bool(m.default_body.is_some());
+        }
+    }
+
+    let mut method_keys: Vec<&(String, String)> = env.impl_methods.keys().collect();
+    method_keys.sort();
+    h.write_usize(method_keys.len());
+    for k in method_keys {
+        h.write_str(&k.0);
+        h.write_str(&k.1);
+        hash_fn_sig_resolved(&mut h, &env.impl_methods[k]);
+    }
+
+    let mut effect_names: Vec<&String> = env.effects.keys().collect();
+    effect_names.sort();
+    h.write_usize(effect_names.len());
+    for name in effect_names {
+        let ef = &env.effects[name];
+        h.write_str(&ef.name);
+        let mut op_names: Vec<&String> = ef.operations.keys().collect();
+        op_names.sort();
+        h.write_usize(op_names.len());
+        for opn in op_names {
+            hash_fn_sig_resolved(&mut h, &ef.operations[opn]);
+        }
+    }
+
+    let mut sg_names: Vec<&String> = env.struct_generics.keys().collect();
+    sg_names.sort();
+    h.write_usize(sg_names.len());
+    for name in sg_names {
+        h.write_str(name);
+        let gs = &env.struct_generics[name];
+        h.write_usize(gs.len());
+        for g in gs {
+            h.write_str(g);
+        }
+    }
+
+    let mut st_names: Vec<&String> = env.struct_is_tuple.keys().collect();
+    st_names.sort();
+    h.write_usize(st_names.len());
+    for name in st_names {
+        h.write_str(name);
+        h.write_bool(env.struct_is_tuple[name]);
+    }
+
+    let mut fg_names: Vec<&String> = env.fn_generics.keys().collect();
+    fg_names.sort();
+    h.write_usize(fg_names.len());
+    for name in fg_names {
+        h.write_str(name);
+        let gs = &env.fn_generics[name];
+        h.write_usize(gs.len());
+        for g in gs {
+            h.write_str(g);
+        }
+    }
+
+    let mut ff_names: Vec<&String> = env.fn_fails.keys().collect();
+    ff_names.sort();
+    h.write_usize(ff_names.len());
+    for name in ff_names {
+        h.write_str(name);
+        let fs = &env.fn_fails[name];
+        h.write_usize(fs.len());
+        for ft in fs {
+            h.write_str(&ft.to_string());
+        }
+    }
+
+    let mut fn_need_names: Vec<&String> = env.fn_needs.keys().collect();
+    fn_need_names.sort();
+    h.write_usize(fn_need_names.len());
+    for name in fn_need_names {
+        h.write_str(name);
+        let ns = &env.fn_needs[name];
+        h.write_usize(ns.len());
+        for n in ns {
+            h.write_str(n);
+        }
+    }
+
+    // Hash borrowck parameter modes
+    h.write_bool(resolved.uses_normative_modes);
+    let mut pm_names: Vec<&String> = resolved.param_modes.keys().collect();
+    pm_names.sort();
+    h.write_usize(pm_names.len());
+    for name in pm_names {
+        h.write_str(name);
+        let modes = &resolved.param_modes[name];
+        h.write_usize(modes.len());
+        for m in modes {
+            h.write_u8(match m {
+                ParamMode::Borrow => 0,
+                ParamMode::Mut => 1,
+                ParamMode::Move => 2,
+            });
+        }
+    }
+
     h.write_fingerprint(fingerprint_diagnostics(diags));
     h.finish()
 }
 
-/// Resolves all module signatures in deterministic `topo_order` into a `TypedProgram` skeleton
-/// (structs, function signatures, statics, trait impls) and returns any resolution/cycle diagnostics.
+fn extract_type_expr_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(n) => Some(n.clone()),
+        TypeExprKind::Generic { name, .. } => Some(name.clone()),
+        TypeExprKind::Path(segs) => segs.last().cloned(),
+        _ => None,
+    }
+}
+
+/// Resolves all module signatures in deterministic `topo_order` into a `ResolvedSymbols` bundle
+/// (`TypedProgram` skeleton + `TypeEnv` + borrowck parameter modes) and returns any resolution/cycle diagnostics.
 fn resolve_symbols_from_signatures(
     topo_order: &[ModuleId],
     module_paths: &HashMap<ModuleId, String>,
     signatures: &HashMap<ModuleId, CachedModuleSignature>,
-) -> (TypedProgram, Vec<Diagnostic>) {
+) -> (ResolvedSymbols, Vec<Diagnostic>) {
     let mut structs: HashMap<String, StructInfo> = HashMap::new();
     let mut struct_files: HashMap<String, String> = HashMap::new();
     let mut functions: HashMap<String, FnSig> = HashMap::new();
     let mut statics: HashMap<String, StaticInfo> = HashMap::new();
     let mut trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo> = HashMap::new();
+    let mut env = TypeEnv::default();
+    let mut param_modes: HashMap<String, Vec<ParamMode>> = HashMap::new();
+    let mut uses_normative_modes = false;
     let mut errors: Vec<Diagnostic> = Vec::new();
 
-    // Pass 1a: register struct names
+    // Pass 1a: register struct, enum, trait, and effect names
     for &mid in topo_order {
         let file = module_paths.get(&mid).cloned().unwrap_or_default();
         let Some(sig) = signatures.get(&mid) else {
             continue;
         };
+        if !sig.traits.is_empty()
+            || !sig.impls.is_empty()
+            || !sig.effects.is_empty()
+            || !sig.type_aliases.is_empty()
+            || !sig.consts.is_empty()
+        {
+            uses_normative_modes = true;
+        }
         for s in &sig.structs {
             if structs.contains_key(&s.name) {
                 errors.push(
@@ -571,29 +1284,240 @@ fn resolve_symbols_from_signatures(
                         span: s.span,
                     },
                 );
+                if !s.generics.is_empty() {
+                    env.struct_generics.insert(
+                        s.name.clone(),
+                        s.generics.iter().map(|g| g.name().to_string()).collect(),
+                    );
+                }
+                if matches!(s.kind, StructKind::Tuple(_)) {
+                    env.struct_is_tuple.insert(s.name.clone(), true);
+                }
+            }
+        }
+        for e in &sig.enums {
+            if !env.enums.contains_key(&e.name) {
+                env.enums.insert(
+                    e.name.clone(),
+                    EnumInfo {
+                        name: e.name.clone(),
+                        generics: e.generics.iter().map(|g| g.name().to_string()).collect(),
+                        variants: Vec::new(),
+                        span: e.span,
+                    },
+                );
+            }
+        }
+        for t in &sig.traits {
+            let tdef = TraitDef {
+                visibility: Visibility::Private,
+                name: t.name.clone(),
+                generics: t.generics.clone(),
+                supertraits: t.supertraits.clone(),
+                assoc_types: t.assoc_types.clone(),
+                methods: t
+                    .methods
+                    .iter()
+                    .map(|m| TraitMethod {
+                        sig: m.sig.clone(),
+                        default_body: if m.has_default_body {
+                            Some(Block {
+                                stmts: Vec::new(),
+                                tail_expr: None,
+                                span: m.span,
+                            })
+                        } else {
+                            None
+                        },
+                        span: m.span,
+                    })
+                    .collect(),
+                span: t.span,
+            };
+            env.traits.insert(t.name.clone(), tdef);
+        }
+        for ef in &sig.effects {
+            env.effects.insert(
+                ef.name.clone(),
+                EffectInfo {
+                    name: ef.name.clone(),
+                    operations: HashMap::new(),
+                    span: ef.span,
+                },
+            );
+        }
+    }
+
+    // Pass 1a.5: resolve type aliases
+    for &mid in topo_order {
+        let file = module_paths.get(&mid).cloned().unwrap_or_default();
+        let Some(sig) = signatures.get(&mid) else {
+            continue;
+        };
+        for ta in &sig.type_aliases {
+            let tparams: Vec<String> = ta.generics.iter().map(|g| g.name().to_string()).collect();
+            match ichor_typeck::resolve_type_expr_in_ctx(&ta.ty, &structs, &env, &tparams, None, None)
+            {
+                Ok(ty) => {
+                    env.type_aliases.insert(ta.name.clone(), ty);
+                }
+                Err(e) => errors.push(e.with_file(file.clone())),
             }
         }
     }
 
-    // Pass 1b: resolve struct field types
+    // Pass 1b: resolve struct field types, enum variant types, and effect operations
     for &mid in topo_order {
         let file = module_paths.get(&mid).cloned().unwrap_or_default();
         let Some(sig) = signatures.get(&mid) else {
             continue;
         };
         for s in &sig.structs {
+            let tparams: Vec<String> = s.generics.iter().map(|g| g.name().to_string()).collect();
             let mut resolved_fields = Vec::new();
             let mut field_spans = HashMap::new();
-            for field in &s.fields {
-                field_spans.insert(field.name.clone(), field.span);
-                match ichor_typeck::resolve_type_expr(&field.ty, &structs) {
-                    Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
-                    Err(e) => errors.push(e.with_file(file.clone())),
+            if let StructKind::Tuple(tys) = &s.kind {
+                for (i, t) in tys.iter().enumerate() {
+                    let fname = i.to_string();
+                    field_spans.insert(fname.clone(), t.span);
+                    match ichor_typeck::resolve_type_expr_in_ctx(
+                        t, &structs, &env, &tparams, None, None,
+                    ) {
+                        Ok(ty) => resolved_fields.push((fname, ty)),
+                        Err(e) => errors.push(e.with_file(file.clone())),
+                    }
+                }
+            } else {
+                for field in &s.fields {
+                    field_spans.insert(field.name.clone(), field.span);
+                    match ichor_typeck::resolve_type_expr_in_ctx(
+                        &field.ty, &structs, &env, &tparams, None, None,
+                    ) {
+                        Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
+                        Err(e) => errors.push(e.with_file(file.clone())),
+                    }
                 }
             }
             if let Some(info) = structs.get_mut(&s.name) {
                 info.fields = resolved_fields;
                 info.field_spans = field_spans;
+            }
+        }
+        for e in &sig.enums {
+            let tparams: Vec<String> = e.generics.iter().map(|g| g.name().to_string()).collect();
+            let mut variants = Vec::new();
+            for (tag_idx, v) in e.variants.iter().enumerate() {
+                match &v.kind {
+                    VariantKind::Unit => variants.push(EnumVariantInfo {
+                        name: v.name.clone(),
+                        tag: tag_idx as i64,
+                        fields: Vec::new(),
+                        tuple_fields: Vec::new(),
+                        struct_fields: Vec::new(),
+                        is_struct: false,
+                        is_tuple: false,
+                    }),
+                    VariantKind::Tuple(tys) => {
+                        let mut fields = Vec::new();
+                        let mut named_fields = Vec::new();
+                        for (fi, t) in tys.iter().enumerate() {
+                            match ichor_typeck::resolve_type_expr_in_ctx(
+                                t, &structs, &env, &tparams, None, None,
+                            ) {
+                                Ok(rt) => {
+                                    named_fields.push((format!("_{}", fi), rt.clone()));
+                                    fields.push(rt);
+                                }
+                                Err(err) => {
+                                    errors.push(err.with_file(file.clone()));
+                                    named_fields.push((format!("_{}", fi), Type::Error));
+                                    fields.push(Type::Error);
+                                }
+                            }
+                        }
+                        variants.push(EnumVariantInfo {
+                            name: v.name.clone(),
+                            tag: tag_idx as i64,
+                            fields: named_fields,
+                            tuple_fields: fields,
+                            struct_fields: Vec::new(),
+                            is_struct: false,
+                            is_tuple: true,
+                        });
+                    }
+                    VariantKind::Struct(fs) => {
+                        let mut fields = Vec::new();
+                        for f in fs {
+                            match ichor_typeck::resolve_type_expr_in_ctx(
+                                &f.ty, &structs, &env, &tparams, None, None,
+                            ) {
+                                Ok(rt) => fields.push((f.name.clone(), rt)),
+                                Err(err) => {
+                                    errors.push(err.with_file(file.clone()));
+                                    fields.push((f.name.clone(), Type::Error));
+                                }
+                            }
+                        }
+                        variants.push(EnumVariantInfo {
+                            name: v.name.clone(),
+                            tag: tag_idx as i64,
+                            fields: fields.clone(),
+                            tuple_fields: Vec::new(),
+                            struct_fields: fields,
+                            is_struct: true,
+                            is_tuple: false,
+                        });
+                    }
+                }
+            }
+            if let Some(info) = env.enums.get_mut(&e.name) {
+                info.variants = variants;
+            }
+        }
+        for ef in &sig.effects {
+            let mut ops = HashMap::new();
+            for op in &ef.operations {
+                let tparams: Vec<String> =
+                    op.generics.iter().map(|g| g.name().to_string()).collect();
+                let mut params = Vec::new();
+                for p in &op.params {
+                    match ichor_typeck::resolve_type_expr_in_ctx(
+                        &p.ty, &structs, &env, &tparams, None, None,
+                    ) {
+                        Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                        Err(err) => errors.push(err.with_file(file.clone())),
+                    }
+                }
+                let return_type = match &op.return_type {
+                    Some(rt) => match ichor_typeck::resolve_type_expr_in_ctx(
+                        rt, &structs, &env, &tparams, None, None,
+                    ) {
+                        Ok(ty) => ty,
+                        Err(err) => {
+                            errors.push(err.with_file(file.clone()));
+                            Type::Unit
+                        }
+                    },
+                    None => Type::Unit,
+                };
+                ops.insert(
+                    op.name.clone(),
+                    FnSig {
+                        name: op.name.clone(),
+                        is_unsafe: op.is_unsafe,
+                        is_extern: false,
+                        extern_abi: None,
+                        is_async: op.is_async,
+                        params,
+                        return_type,
+                        multiversion: None,
+                        fast_math: false,
+                        span: op.span,
+                    },
+                );
+            }
+            if let Some(info) = env.effects.get_mut(&ef.name) {
+                info.operations = ops;
             }
         }
     }
@@ -660,7 +1584,7 @@ fn resolve_symbols_from_signatures(
         errors.push(diag);
     }
 
-    // Pass 1c: resolve function signatures, extern fns, statics, and trait impls
+    // Pass 1c: resolve function signatures, extern fns, statics, consts, impls, and trait impls
     for &mid in topo_order {
         let file = module_paths.get(&mid).cloned().unwrap_or_default();
         let Some(sig) = signatures.get(&mid) else {
@@ -668,6 +1592,19 @@ fn resolve_symbols_from_signatures(
         };
 
         for f in &sig.fn_sigs {
+            let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
+            if modes.iter().any(|m| *m == ParamMode::Move)
+                || !f.generics.is_empty()
+                || !f.fails.is_empty()
+                || !f.needs.is_empty()
+                || f.params
+                    .iter()
+                    .any(|p| matches!(p.ty.kind, TypeExprKind::Generic { .. }))
+            {
+                uses_normative_modes = true;
+            }
+            param_modes.insert(f.name.clone(), modes);
+
             if functions.contains_key(&f.name) {
                 errors.push(
                     Diagnostic::error(
@@ -679,15 +1616,23 @@ fn resolve_symbols_from_signatures(
                 );
                 continue;
             }
+            let tparams: Vec<String> = f.generics.iter().map(|g| g.name().to_string()).collect();
+            if !tparams.is_empty() {
+                env.fn_generics.insert(f.name.clone(), tparams.clone());
+            }
             let mut params = Vec::new();
             for p in &f.params {
-                match ichor_typeck::resolve_type_expr(&p.ty, &structs) {
+                match ichor_typeck::resolve_type_expr_in_ctx(
+                    &p.ty, &structs, &env, &tparams, None, None,
+                ) {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
                     Err(e) => errors.push(e.with_file(file.clone())),
                 }
             }
             let return_type = match &f.return_type {
-                Some(rt) => match ichor_typeck::resolve_type_expr(rt, &structs) {
+                Some(rt) => match ichor_typeck::resolve_type_expr_in_ctx(
+                    rt, &structs, &env, &tparams, None, None,
+                ) {
                     Ok(ty) => ty,
                     Err(e) => {
                         errors.push(e.with_file(file.clone()));
@@ -696,6 +1641,24 @@ fn resolve_symbols_from_signatures(
                 },
                 None => Type::Unit,
             };
+            if !f.fails.is_empty() {
+                let mut fail_tys = Vec::new();
+                for ft in &f.fails {
+                    match ichor_typeck::resolve_type_expr_in_ctx(
+                        ft, &structs, &env, &tparams, None, None,
+                    ) {
+                        Ok(ty) => fail_tys.push(ty),
+                        Err(e) => errors.push(e.with_file(file.clone())),
+                    }
+                }
+                env.fn_fails.insert(f.name.clone(), fail_tys);
+            }
+            if !f.needs.is_empty() {
+                env.fn_needs.insert(
+                    f.name.clone(),
+                    f.needs.iter().filter_map(|p| p.last().cloned()).collect(),
+                );
+            }
             let mut multiversion: Option<Vec<String>> = None;
             let mut fast_math = false;
             let mut has_test_attr = false;
@@ -736,6 +1699,7 @@ fn resolve_symbols_from_signatures(
                         }
                     }
                     "fast_math" => fast_math = true,
+                    "inline" | "cold" | "hot" => {}
                     "test" => {
                         has_test_attr = true;
                         if !attr.args.is_empty() {
@@ -859,19 +1823,23 @@ fn resolve_symbols_from_signatures(
             }
             let mut params = Vec::new();
             for p in &ef.params {
-                match ichor_typeck::resolve_type_expr(&p.ty, &structs) {
+                match ichor_typeck::resolve_type_expr_in_ctx(&p.ty, &structs, &env, &[], None, None)
+                {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
                     Err(e) => errors.push(e.with_file(file.clone())),
                 }
             }
             let return_type = match &ef.return_type {
-                Some(rt) => match ichor_typeck::resolve_type_expr(rt, &structs) {
-                    Ok(ty) => ty,
-                    Err(e) => {
-                        errors.push(e.with_file(file.clone()));
-                        Type::Unit
+                Some(rt) => {
+                    match ichor_typeck::resolve_type_expr_in_ctx(rt, &structs, &env, &[], None, None)
+                    {
+                        Ok(ty) => ty,
+                        Err(e) => {
+                            errors.push(e.with_file(file.clone()));
+                            Type::Unit
+                        }
                     }
-                },
+                }
                 None => Type::Unit,
             };
             functions.insert(
@@ -903,13 +1871,15 @@ fn resolve_symbols_from_signatures(
                 );
                 continue;
             }
-            let ty = match ichor_typeck::resolve_type_expr(&st.ty, &structs) {
-                Ok(t) => t,
-                Err(e) => {
-                    errors.push(e.with_file(file.clone()));
-                    Type::I64
-                }
-            };
+            let ty =
+                match ichor_typeck::resolve_type_expr_in_ctx(&st.ty, &structs, &env, &[], None, None)
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errors.push(e.with_file(file.clone()));
+                        Type::I64
+                    }
+                };
             statics.insert(
                 st.name.clone(),
                 StaticInfo {
@@ -919,6 +1889,134 @@ fn resolve_symbols_from_signatures(
                     span: st.span,
                 },
             );
+        }
+
+        for c in &sig.consts {
+            let ty =
+                match ichor_typeck::resolve_type_expr_in_ctx(&c.ty, &structs, &env, &[], None, None)
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errors.push(e.with_file(file.clone()));
+                        Type::I64
+                    }
+                };
+            statics.insert(
+                c.name.clone(),
+                StaticInfo {
+                    name: c.name.clone(),
+                    mutable: false,
+                    ty,
+                    span: c.span,
+                },
+            );
+        }
+
+        for imp in &sig.impls {
+            let impl_tparams: Vec<String> =
+                imp.generics.iter().map(|g| g.name().to_string()).collect();
+            let self_ty = ichor_typeck::resolve_type_expr_in_ctx(
+                &imp.target_type,
+                &structs,
+                &env,
+                &impl_tparams,
+                None,
+                None,
+            )
+            .unwrap_or(Type::Error);
+            let target_name =
+                extract_type_expr_name(&imp.target_type).unwrap_or_else(|| self_ty.to_string());
+            let mut assoc_map: HashMap<String, Type> = HashMap::new();
+            for ta in &imp.assoc_types {
+                if let Ok(resolved) = ichor_typeck::resolve_type_expr_in_ctx(
+                    &ta.ty,
+                    &structs,
+                    &env,
+                    &impl_tparams,
+                    Some(&self_ty),
+                    None,
+                ) {
+                    assoc_map.insert(ta.name.clone(), resolved);
+                }
+            }
+            if let Some(tref) = &imp.trait_ref {
+                if let Some(tname) = extract_type_expr_name(tref) {
+                    if let Some(tdef) = env.traits.get(&tname) {
+                        for tm in &tdef.methods {
+                            if tm.default_body.is_none()
+                                && !imp.methods.iter().any(|m| m.name == tm.sig.name)
+                            {
+                                errors.push(
+                                    Diagnostic::error(
+                                        "E0246",
+                                        format!(
+                                            "missing required method `{}` in `impl {} for {}`",
+                                            tm.sig.name, tname, target_name
+                                        ),
+                                        imp.span,
+                                    )
+                                    .with_file(file.clone()),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            for m in &imp.methods {
+                let mut m_tparams = impl_tparams.clone();
+                for g in &m.generics {
+                    let gname = g.name().to_string();
+                    if !m_tparams.contains(&gname) {
+                        m_tparams.push(gname);
+                    }
+                }
+                let mut params = Vec::new();
+                for p in &m.params {
+                    match ichor_typeck::resolve_type_expr_in_ctx(
+                        &p.ty,
+                        &structs,
+                        &env,
+                        &m_tparams,
+                        Some(&self_ty),
+                        Some(&assoc_map),
+                    ) {
+                        Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                        Err(e) => errors.push(e.with_file(file.clone())),
+                    }
+                }
+                let return_type = match &m.return_type {
+                    Some(rt) => match ichor_typeck::resolve_type_expr_in_ctx(
+                        rt,
+                        &structs,
+                        &env,
+                        &m_tparams,
+                        Some(&self_ty),
+                        Some(&assoc_map),
+                    ) {
+                        Ok(ty) => ty,
+                        Err(e) => {
+                            errors.push(e.with_file(file.clone()));
+                            Type::Unit
+                        }
+                    },
+                    None => Type::Unit,
+                };
+                env.impl_methods.insert(
+                    (target_name.clone(), m.name.clone()),
+                    FnSig {
+                        name: m.name.clone(),
+                        is_unsafe: m.is_unsafe,
+                        is_extern: false,
+                        extern_abi: None,
+                        is_async: m.is_async,
+                        params,
+                        return_type,
+                        multiversion: None,
+                        fast_math: false,
+                        span: m.span,
+                    },
+                );
+            }
         }
 
         for ti in &sig.trait_impls {
@@ -981,16 +2079,22 @@ fn resolve_symbols_from_signatures(
         }
     }
 
+    let typed = TypedProgram {
+        structs,
+        enums: env.enums.clone(),
+        functions,
+        statics,
+        trait_impls,
+        expr_types: HashMap::new(),
+        method_resolutions: HashMap::new(),
+        lowered_program: None,
+    };
     (
-        TypedProgram {
-            structs,
-            enums: HashMap::new(),
-            functions,
-            statics,
-            trait_impls,
-            expr_types: HashMap::new(),
-            method_resolutions: HashMap::new(),
-            lowered_program: None,
+        ResolvedSymbols {
+            typed,
+            env,
+            param_modes,
+            uses_normative_modes,
         },
         errors,
     )
@@ -1010,11 +2114,13 @@ pub struct IncrementalFrontend {
     module_signatures: RwLock<HashMap<ModuleId, CachedModuleSignature>>,
     module_fn_names: RwLock<HashMap<ModuleId, Vec<String>>>,
     module_has_statics: RwLock<HashMap<ModuleId, bool>>,
+    module_uses_normative: RwLock<HashMap<ModuleId, bool>>,
     // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
     parsed_asts: RwLock<HashMap<ModuleId, Arc<Program>>>,
     fn_expr_types: RwLock<HashMap<(ModuleId, String), HashMap<usize, Type>>>,
     // In-memory source overlays (e.g., unsaved editor buffers in ichor-lsp) consulted before disk:
     source_overlays: RwLock<HashMap<String, String>>,
+    ensure_parsed_ast_calls: AtomicU64,
 }
 
 impl IncrementalFrontend {
@@ -1030,9 +2136,11 @@ impl IncrementalFrontend {
             module_signatures: RwLock::new(HashMap::new()),
             module_fn_names: RwLock::new(HashMap::new()),
             module_has_statics: RwLock::new(HashMap::new()),
+            module_uses_normative: RwLock::new(HashMap::new()),
             parsed_asts: RwLock::new(HashMap::new()),
             fn_expr_types: RwLock::new(HashMap::new()),
             source_overlays: RwLock::new(HashMap::new()),
+            ensure_parsed_ast_calls: AtomicU64::new(0),
         }
     }
 
@@ -1062,9 +2170,11 @@ impl IncrementalFrontend {
                     module_signatures: RwLock::new(data.module_signatures),
                     module_fn_names: RwLock::new(data.module_fn_names),
                     module_has_statics: RwLock::new(data.module_has_statics),
+                    module_uses_normative: RwLock::new(data.module_uses_normative),
                     parsed_asts: RwLock::new(HashMap::new()),
                     fn_expr_types: RwLock::new(HashMap::new()),
                     source_overlays: RwLock::new(HashMap::new()),
+                    ensure_parsed_ast_calls: AtomicU64::new(0),
                 }
             }
             Err(CacheLoadError::NotFound) => Self::new(compiler_version),
@@ -1121,8 +2231,12 @@ impl IncrementalFrontend {
     }
 
     /// Persists the current query dependency graph and fingerprints to `cache_dir/query-cache.bin`.
+    /// Skips writing when no query memos changed since the cache was loaded and the file already exists.
     pub fn save_to_dir(&self, cache_dir: &Path) -> Result<(), String> {
         let cache_path = cache_dir.join(CACHE_FILENAME);
+        if !self.runtime.is_dirty() && cache_path.is_file() {
+            return Ok(());
+        }
         let modules: Vec<(ModuleId, String)> = self
             .id_to_path
             .read()
@@ -1139,8 +2253,11 @@ impl IncrementalFrontend {
             module_signatures: self.module_signatures.read().unwrap().clone(),
             module_fn_names: self.module_fn_names.read().unwrap().clone(),
             module_has_statics: self.module_has_statics.read().unwrap().clone(),
+            module_uses_normative: self.module_uses_normative.read().unwrap().clone(),
         };
-        save_disk_cache(&cache_path, &data)
+        save_disk_cache(&cache_path, &data)?;
+        self.runtime.clear_dirty();
+        Ok(())
     }
 
     /// Advances the session to a new revision (for repeated in-memory incremental checks).
@@ -1148,6 +2265,12 @@ impl IncrementalFrontend {
         self.runtime.bump_revision();
         self.parsed_asts.write().unwrap().clear();
         self.fn_expr_types.write().unwrap().clear();
+        self.ensure_parsed_ast_calls.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the number of `ensure_parsed_ast` calls made in the current revision.
+    pub fn ensure_parsed_ast_calls(&self) -> u64 {
+        self.ensure_parsed_ast_calls.load(Ordering::Relaxed)
     }
 
     /// Returns the `FileSource` fingerprint recorded for `mod_id` in the current session.
@@ -1171,6 +2294,13 @@ impl IncrementalFrontend {
             .map(|m| m.value_fingerprint)
     }
 
+    /// Returns the `ModuleNameResolution` fingerprint recorded for `mod_id` in the current session.
+    pub fn module_name_resolution_fingerprint(&self, mod_id: ModuleId) -> Option<Fingerprint> {
+        self.runtime
+            .get_memo(&QueryKey::ModuleNameResolution(mod_id))
+            .map(|m| m.value_fingerprint)
+    }
+
     /// Returns the canonical file path string for `mod_id`.
     pub fn module_path_str(&self, mod_id: ModuleId) -> Option<String> {
         self.id_to_path.read().unwrap().get(&mod_id).cloned()
@@ -1186,9 +2316,52 @@ impl IncrementalFrontend {
             .unwrap_or_default()
     }
 
+    /// Returns `mod_id` and all its transitive imports in deterministic post-order
+    /// (dependencies before dependents, `mod_id` last), guarding against import cycles.
+    pub fn transitive_imports_topo(&self, mod_id: ModuleId) -> Vec<ModuleId> {
+        let imports_map = self.module_imports.read().unwrap();
+        let mut visited: HashSet<ModuleId> = HashSet::new();
+        let mut order: Vec<ModuleId> = Vec::new();
+
+        fn dfs(
+            mid: ModuleId,
+            imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
+            visited: &mut HashSet<ModuleId>,
+            order: &mut Vec<ModuleId>,
+        ) {
+            if !visited.insert(mid) {
+                return;
+            }
+            if let Some(deps) = imports_map.get(&mid) {
+                for &dep in deps {
+                    dfs(dep, imports_map, visited, order);
+                }
+            }
+            order.push(mid);
+        }
+
+        dfs(mod_id, &imports_map, &mut visited, &mut order);
+        order
+    }
+
     /// Returns the parsed AST for `mod_id`, lazily lexing and parsing it if it was green.
     pub fn ensure_parsed_ast_for_codegen(&self, mod_id: ModuleId) -> Option<Arc<Program>> {
-        self.ensure_parsed_ast(mod_id)
+        self.ensure_parsed_ast(mod_id, None, None)
+    }
+
+    /// Returns the sorted list of `ModuleId`s whose ASTs were parsed during this session.
+    pub fn parsed_module_ids(&self) -> Vec<ModuleId> {
+        let mut ids: Vec<ModuleId> = self.parsed_asts.read().unwrap().keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Returns `true` if any module in `topo_order` uses normative language features.
+    pub fn any_module_uses_normative(&self, topo_order: &[ModuleId]) -> bool {
+        let norm_map = self.module_uses_normative.read().unwrap();
+        topo_order
+            .iter()
+            .any(|mid| norm_map.get(mid).copied().unwrap_or(false))
     }
 
     /// Reconstructs the resolved global `TypedProgram` symbol skeleton (structs, function
@@ -1196,8 +2369,8 @@ impl IncrementalFrontend {
     pub fn build_resolved_symbols(&self, topo_order: &[ModuleId]) -> TypedProgram {
         let paths = self.id_to_path.read().unwrap();
         let sigs = self.module_signatures.read().unwrap();
-        let (typed, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
-        typed
+        let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+        resolved.typed
     }
 
     /// Collects the per-expression type map for all functions in `mod_id`, reusing any
@@ -1209,7 +2382,7 @@ impl IncrementalFrontend {
         typed: &TypedProgram,
     ) -> HashMap<usize, Type> {
         let mut combined = HashMap::new();
-        let Some(prog) = self.ensure_parsed_ast(mod_id) else {
+        let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) else {
             return combined;
         };
         let cached_map = self.fn_expr_types.read().unwrap();
@@ -1393,6 +2566,10 @@ impl IncrementalFrontend {
                 0,
             );
             self.module_imports.write().unwrap().insert(mod_id, Vec::new());
+            self.module_uses_normative
+                .write()
+                .unwrap()
+                .insert(mod_id, false);
             return Ok(Vec::new());
         };
 
@@ -1440,6 +2617,11 @@ impl IncrementalFrontend {
             h.finish()
         };
         let prog_arc = Arc::new(prog);
+        let is_normative = program_uses_normative_features(&prog_arc);
+        self.module_uses_normative
+            .write()
+            .unwrap()
+            .insert(mod_id, is_normative);
         self.parsed_asts
             .write()
             .unwrap()
@@ -1563,7 +2745,7 @@ impl IncrementalFrontend {
         &self,
         entry_id: ModuleId,
         topo_order: &[ModuleId],
-    ) -> Result<(Revision, Option<Arc<TypedProgram>>), QueryCycleError> {
+    ) -> Result<(Revision, Option<Arc<ResolvedSymbols>>), QueryCycleError> {
         let key = QueryKey::NameResolution(entry_id);
         let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
             Ok(self
@@ -1590,7 +2772,7 @@ impl IncrementalFrontend {
             }
         }
 
-        let ((typed, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
+        let ((resolved, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
             for &m in topo_order {
                 QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
             }
@@ -1599,21 +2781,85 @@ impl IncrementalFrontend {
             Ok(resolve_symbols_from_signatures(topo_order, &paths, &sigs))
         })?;
 
-        let fp = fingerprint_resolved_symbols(&typed, &diags);
+        let fp = fingerprint_resolved_symbols(&resolved, &diags);
         let (changed_at, _early_cutoff) =
             self.runtime.record_execution(key, fp, deps, diags, 0);
-        Ok((changed_at, Some(Arc::new(typed))))
+        Ok((changed_at, Some(Arc::new(resolved))))
+    }
+
+    /// Executes or verifies `ModuleNameResolution(mod_id)` scoped only to `mod_id` and its
+    /// transitive imports, depending only on `ModuleImports(m)` and `ModuleSignature(m)` for
+    /// modules in that transitive closure.
+    fn query_module_name_resolution(&self, mod_id: ModuleId) -> Result<Revision, QueryCycleError> {
+        let key = QueryKey::ModuleNameResolution(mod_id);
+        let scoped_topo = self.transitive_imports_topo(mod_id);
+        let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
+            Ok(self
+                .runtime
+                .get_memo(dep)
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision()))
+        };
+
+        let mut expected_deps: Vec<QueryKey> = Vec::with_capacity(scoped_topo.len() * 2);
+        for &m in &scoped_topo {
+            expected_deps.push(QueryKey::ModuleImports(m));
+            expected_deps.push(QueryKey::ModuleSignature(m));
+        }
+
+        let deps_match = self
+            .runtime
+            .get_memo(&key)
+            .map(|m| m.dependencies == expected_deps)
+            .unwrap_or(false);
+
+        if deps_match {
+            if let Some(ch) = self.runtime.try_mark_green(&key, &verify_dep)? {
+                return Ok(ch);
+            }
+        }
+
+        let ((resolved, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
+            for &m in &scoped_topo {
+                QueryRuntime::record_dependency(QueryKey::ModuleImports(m));
+                QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
+            }
+            let paths = self.id_to_path.read().unwrap();
+            let sigs = self.module_signatures.read().unwrap();
+            Ok(resolve_symbols_from_signatures(&scoped_topo, &paths, &sigs))
+        })?;
+
+        let fp = fingerprint_resolved_symbols(&resolved, &diags);
+        // Diagnostics are already collected from whole-program `NameResolution(entry_id)`;
+        // hashing `&diags` into `fp` still invalidates downstream queries when scoped errors change.
+        let (changed_at, _early_cutoff) =
+            self.runtime.record_execution(key, fp, deps, Vec::new(), 0);
+        Ok(changed_at)
     }
 
     /// Ensures the parsed AST for `mod_id` is available in memory (lazily parsing if needed).
-    fn ensure_parsed_ast(&self, mod_id: ModuleId) -> Option<Arc<Program>> {
+    fn ensure_parsed_ast(
+        &self,
+        mod_id: ModuleId,
+        lex_us: Option<&AtomicU64>,
+        parse_us: Option<&AtomicU64>,
+    ) -> Option<Arc<Program>> {
+        self.ensure_parsed_ast_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(ast) = self.parsed_asts.read().unwrap().get(&mod_id).cloned() {
             return Some(ast);
         }
         let file_str = self.module_path(mod_id);
         let src = self.read_source(Path::new(&file_str)).ok()?;
+        let t_lex = Instant::now();
         let (toks, _) = ichor_lexer::lex_lossy(&src);
+        if let Some(acc) = lex_us {
+            acc.fetch_add(t_lex.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        let t_parse = Instant::now();
         let (prog, _, _) = ichor_parser::parse_lossy_with_id_offset(&toks, 0);
+        if let Some(acc) = parse_us {
+            acc.fetch_add(t_parse.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let arc = Arc::new(prog);
         self.parsed_asts
             .write()
@@ -1627,6 +2873,8 @@ impl IncrementalFrontend {
         &self,
         mod_id: ModuleId,
         fn_name: &str,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
     ) -> Result<(Revision, usize), QueryCycleError> {
         let key = QueryKey::FnBodyAst(mod_id, fn_name.to_string());
         let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
@@ -1648,7 +2896,7 @@ impl IncrementalFrontend {
 
         let ((fp, span_start), deps) = QueryRuntime::with_query_frame(key.clone(), || {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
-            let ast = self.ensure_parsed_ast(mod_id);
+            let ast = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us));
             if let Some(prog) = ast {
                 for item in &prog.items {
                     if let Item::Function(f) = item {
@@ -1670,15 +2918,16 @@ impl IncrementalFrontend {
     /// Executes or verifies `TypecheckFnBody(mod_id, fn_name)` (typeck + borrowck).
     fn query_typecheck_fn_body(
         &self,
-        entry_id: ModuleId,
         mod_id: ModuleId,
         fn_name: &str,
         topo_order: &[ModuleId],
-        shared_symbols: &RwLock<Option<Arc<TypedProgram>>>,
+        shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
         typeck_us: &AtomicU64,
         borrowck_us: &AtomicU64,
     ) -> Result<(), QueryCycleError> {
-        let (_, fn_span_start) = self.query_fn_body_ast(mod_id, fn_name)?;
+        let (_, fn_span_start) = self.query_fn_body_ast(mod_id, fn_name, lex_us, parse_us)?;
         let key = QueryKey::TypecheckFnBody(mod_id, fn_name.to_string());
 
         // If the previous memo had non-empty diagnostics and the function's byte offset shifted,
@@ -1702,7 +2951,7 @@ impl IncrementalFrontend {
             }
         }
 
-        // RED: lazily ensure resolved TypedProgram skeleton is built in memory
+        // RED: lazily ensure resolved TypedProgram + TypeEnv skeleton is built in memory
         let existing_symbols = shared_symbols.read().unwrap().clone();
         let symbols_arc = if let Some(s) = existing_symbols {
             s
@@ -1713,8 +2962,8 @@ impl IncrementalFrontend {
             } else {
                 let paths = self.id_to_path.read().unwrap();
                 let sigs = self.module_signatures.read().unwrap();
-                let (typed, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
-                let arc = Arc::new(typed);
+                let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+                let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
                 arc
             }
@@ -1722,10 +2971,10 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let (diags, deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
+            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
             QueryRuntime::record_dependency(QueryKey::FnBodyAst(mod_id, fn_name.to_string()));
 
-            let Some(prog) = self.ensure_parsed_ast(mod_id) else {
+            let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
                 return Ok(Vec::new());
             };
             let Some(fn_def) = prog.items.iter().find_map(|it| match it {
@@ -1736,20 +2985,23 @@ impl IncrementalFrontend {
             };
 
             let t_tc = Instant::now();
-            let (expr_types, tc_errs) = ichor_typeck::check_single_fn(
+            let (expr_types, tc_errs) = ichor_typeck::check_single_fn_with_env(
                 fn_def,
-                &symbols_arc.structs,
-                &symbols_arc.functions,
-                &symbols_arc.statics,
-                &symbols_arc.trait_impls,
+                &symbols_arc.typed.structs,
+                &symbols_arc.typed.functions,
+                &symbols_arc.typed.statics,
+                &symbols_arc.typed.trait_impls,
+                &symbols_arc.env,
             );
             typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
 
             let t_bc = Instant::now();
             let bc_errs = ichor_borrowck::check_single_fn_borrows_with_expr_types(
                 fn_def,
-                &symbols_arc,
+                &symbols_arc.typed,
                 &expr_types,
+                Some(&symbols_arc.param_modes),
+                symbols_arc.uses_normative_modes,
             );
             borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
 
@@ -1774,13 +3026,14 @@ impl IncrementalFrontend {
         Ok(())
     }
 
-    /// Executes or verifies `TypecheckModuleStatics(mod_id)`.
+    /// Executes or verifies `TypecheckModuleStatics(mod_id)` (statics and consts).
     fn query_typecheck_statics(
         &self,
-        entry_id: ModuleId,
         mod_id: ModuleId,
         topo_order: &[ModuleId],
-        shared_symbols: &RwLock<Option<Arc<TypedProgram>>>,
+        shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
         typeck_us: &AtomicU64,
     ) -> Result<(), QueryCycleError> {
         let key = QueryKey::TypecheckModuleStatics(mod_id);
@@ -1805,8 +3058,8 @@ impl IncrementalFrontend {
             } else {
                 let paths = self.id_to_path.read().unwrap();
                 let sigs = self.module_signatures.read().unwrap();
-                let (typed, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
-                let arc = Arc::new(typed);
+                let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+                let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
                 arc
             }
@@ -1814,28 +3067,46 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let ((fp, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
+            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
 
-            let Some(prog) = self.ensure_parsed_ast(mod_id) else {
+            let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
                 return Ok((Fingerprint::ZERO, Vec::new()));
             };
             let mut h = Hasher128::new();
             let mut diags = Vec::new();
             let t_tc = Instant::now();
             for item in &prog.items {
-                if let Item::Static(st) = item {
-                    h.write_fingerprint(fingerprint_static_init(st));
-                    let (_et, errs) = ichor_typeck::check_single_static(
-                        st,
-                        &symbols_arc.structs,
-                        &symbols_arc.functions,
-                        &symbols_arc.statics,
-                        &symbols_arc.trait_impls,
-                    );
-                    for d in errs {
-                        diags.push(d.with_file(file_str.clone()));
+                match item {
+                    Item::Static(st) => {
+                        h.write_fingerprint(fingerprint_static_init(st));
+                        let (_et, errs) = ichor_typeck::check_single_static_with_env(
+                            st,
+                            &symbols_arc.typed.structs,
+                            &symbols_arc.typed.functions,
+                            &symbols_arc.typed.statics,
+                            &symbols_arc.typed.trait_impls,
+                            &symbols_arc.env,
+                        );
+                        for d in errs {
+                            diags.push(d.with_file(file_str.clone()));
+                        }
                     }
+                    Item::Const(c) => {
+                        h.write_fingerprint(fingerprint_const_init(c));
+                        let (_et, errs) = ichor_typeck::check_single_const_with_env(
+                            c,
+                            &symbols_arc.typed.structs,
+                            &symbols_arc.typed.functions,
+                            &symbols_arc.typed.statics,
+                            &symbols_arc.typed.trait_impls,
+                            &symbols_arc.env,
+                        );
+                        for d in errs {
+                            diags.push(d.with_file(file_str.clone()));
+                        }
+                    }
+                    _ => {}
                 }
             }
             typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2025,41 +3296,31 @@ impl IncrementalFrontend {
             }
         }
 
-        // Check whether any module in the project uses normative language features
-        // (enums, traits, impl blocks, effects, type aliases, consts, inline mods,
-        // generics, fails/needs clauses, etc.). If so, delegate semantic checking to
-        // the full-program normative typechecker + borrowchecker.
-        let mut uses_normative = false;
-        let mut merged_items = Vec::new();
-        for &mid in &topo_order {
-            if let Some(prog) = self.ensure_parsed_ast(mid) {
-                if program_uses_normative_features(&prog) {
-                    uses_normative = true;
-                }
-                merged_items.extend(prog.items.iter().cloned());
-            }
-        }
+        // Check cached per-module lowering flags (without parsing green modules!)
+        let needs_lowering = {
+            let sigs = self.module_signatures.read().unwrap();
+            topo_order
+                .iter()
+                .any(|mid| sigs.get(mid).is_some_and(|s| s.needs_lowering))
+        };
 
-        if uses_normative {
-            let merged_prog = if topo_order.len() > 1 {
-                let mut next_expr_id = 0usize;
-                let mut reindexed_items = Vec::new();
-                for &mid in &topo_order {
-                    if let Ok(src) = self.read_source(Path::new(&self.module_path(mid))) {
-                        let (tokens, _) = ichor_lexer::lex_lossy(&src);
-                        let (prog, updated_id, _) =
-                            ichor_parser::parse_lossy_with_id_offset(&tokens, next_expr_id);
-                        next_expr_id = updated_id;
-                        reindexed_items.extend(prog.items);
+        if needs_lowering {
+            let mut next_expr_id = 0usize;
+            let mut merged_items = Vec::new();
+            let multi_module = topo_order.len() > 1;
+            for &mid in &topo_order {
+                if let Some(prog) = self.ensure_parsed_ast(mid, Some(&lex_us), Some(&parse_us)) {
+                    for item in &prog.items {
+                        let mut cloned = item.clone();
+                        if multi_module {
+                            offset_item_expr_ids(&mut cloned, &mut next_expr_id);
+                        }
+                        merged_items.push(cloned);
                     }
                 }
-                Program {
-                    items: reindexed_items,
-                }
-            } else {
-                Program {
-                    items: merged_items,
-                }
+            }
+            let merged_prog = Program {
+                items: merged_items,
             };
             let entry_file = self.module_path(entry_id);
             let t_tc = Instant::now();
@@ -2128,13 +3389,41 @@ impl IncrementalFrontend {
             };
         }
 
-        // Phase 3: NameResolution (depends only on ModuleSignature fingerprints!)
+        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + per-module scoped
+        // ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics deps)
         let (_nr_changed_at, initial_symbols) = self
             .query_name_resolution(entry_id, &topo_order)
             .unwrap_or((self.runtime.current_revision(), None));
         let shared_symbols = RwLock::new(initial_symbols);
 
-        // Phase 4: Parallel per-function TypecheckFnBody (+ borrowck) and static checks
+        if opts.parallel && topo_order.len() > 1 {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(topo_order.len());
+            let chunk_size = (topo_order.len() + num_threads - 1) / num_threads;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = topo_order
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            for &mid in chunk {
+                                let _ = self.query_module_name_resolution(mid);
+                            }
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+        } else {
+            for &mid in &topo_order {
+                let _ = self.query_module_name_resolution(mid);
+            }
+        }
+
+        // Phase 4: Parallel per-function TypecheckFnBody (+ borrowck) and static/const checks
         let mut fn_work: Vec<(ModuleId, String)> = Vec::new();
         let mut static_work: Vec<ModuleId> = Vec::new();
         {
@@ -2163,12 +3452,14 @@ impl IncrementalFrontend {
                 for chunk in fn_work.chunks(chunk_size) {
                     let topo_ref = &topo_order;
                     let sym_ref = &shared_symbols;
+                    let lex_ref = &lex_us;
+                    let parse_ref = &parse_us;
                     let tc_ref = &typeck_us;
                     let bc_ref = &borrowck_us;
                     handles.push(scope.spawn(move || {
                         for (mid, fname) in chunk {
                             let _ = self.query_typecheck_fn_body(
-                                entry_id, *mid, fname, topo_ref, sym_ref, tc_ref, bc_ref,
+                                *mid, fname, topo_ref, sym_ref, lex_ref, parse_ref, tc_ref, bc_ref,
                             );
                         }
                     }));
@@ -2180,11 +3471,12 @@ impl IncrementalFrontend {
         } else {
             for (mid, fname) in &fn_work {
                 let _ = self.query_typecheck_fn_body(
-                    entry_id,
                     *mid,
                     fname,
                     &topo_order,
                     &shared_symbols,
+                    &lex_us,
+                    &parse_us,
                     &typeck_us,
                     &borrowck_us,
                 );
@@ -2193,10 +3485,11 @@ impl IncrementalFrontend {
 
         for mid in &static_work {
             let _ = self.query_typecheck_statics(
-                entry_id,
                 *mid,
                 &topo_order,
                 &shared_symbols,
+                &lex_us,
+                &parse_us,
                 &typeck_us,
             );
         }

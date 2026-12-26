@@ -4,8 +4,9 @@ pub mod fingerprint;
 pub mod pipeline;
 
 pub use cache::{
-    load_disk_cache, save_disk_cache, CacheLoadError, CachedFnSig, CachedModuleSignature,
-    CachedStaticSig, DiskCacheData, CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_MAGIC,
+    load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig, CachedFnSig, CachedImplSig,
+    CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, DiskCacheData,
+    CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_MAGIC,
 };
 pub use engine::{MemoMeta, ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 pub use fingerprint::{
@@ -270,5 +271,479 @@ mod tests {
         assert!(out3.diagnostics.is_empty(), "{:?}", out3.diagnostics);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn full_program_check_single_file(path: &std::path::Path) -> Vec<ichor_span::Diagnostic> {
+        let canon = std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let src = std::fs::read_to_string(path).unwrap();
+        let tokens = match ichor_lexer::lex(&src) {
+            Ok(t) => t,
+            Err(l_diags) => {
+                return l_diags
+                    .into_iter()
+                    .map(|d| d.with_file(canon.clone()))
+                    .collect();
+            }
+        };
+        let program = match ichor_parser::parse(&tokens) {
+            Ok(p) => p,
+            Err(p_diags) => {
+                return p_diags
+                    .into_iter()
+                    .map(|d| d.with_file(canon.clone()))
+                    .collect();
+            }
+        };
+        let (typed, mut diags) = ichor_typeck::check_program_lossy(&program);
+        if let Err(b_diags) = ichor_borrowck::check_borrows(&program, &typed) {
+            diags.extend(b_diags);
+        }
+        diags
+            .into_iter()
+            .map(|d| d.with_file(canon.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn binary_cache_roundtrip_and_v1_format_mismatch() {
+        let dir = temp_test_dir("cache_v2_codec");
+        let main_f = dir.join("main.ichor");
+        let cache_dir = dir.join(".ichor-cache");
+
+        // Exercise every normative signature item kind in the v2 binary codec
+        std::fs::write(
+            &main_f,
+            "enum Color { Red, Rgb(u8, u8, u8) }\n\
+             type Word = i64;\n\
+             const LIMIT: i64 = 42;\n\
+             static mut COUNTER: i64 = 0;\n\
+             effect Io { fn log(x: i64); }\n\
+             trait Show { fn show(self) -> i64; }\n\
+             struct Point { x: i64, y: i64 }\n\
+             impl Show for Point {\n\
+                 fn show(self) -> i64 { return self.x + self.y; }\n\
+             }\n\
+             fn helper(move p: Point, cb: fn(i64) -> bool) -> i64 needs Io {\n\
+                 let _b = cb(p.x);\n\
+                 return p.y + LIMIT;\n\
+             }\n\
+             fn main() {}\n",
+        )
+        .unwrap();
+
+        let opts = FrontendCheckOptions {
+            cache_dir: Some(cache_dir.clone()),
+            compiler_version: "0.1.0".to_string(),
+            ..Default::default()
+        };
+
+        let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+        // Load back from disk and verify every normative field round-tripped faithfully
+        let cache_file = cache_dir.join(CACHE_FILENAME);
+        let loaded = load_disk_cache(&cache_file, "0.1.0").unwrap();
+        let loaded_sig = loaded.module_signatures.get(&out1.entry_id).unwrap();
+        assert!(loaded_sig.uses_normative);
+        assert!(loaded_sig.needs_lowering);
+        assert_eq!(loaded_sig.enums.len(), 1);
+        assert_eq!(loaded_sig.enums[0].name, "Color");
+        assert_eq!(loaded_sig.type_aliases.len(), 1);
+        assert_eq!(loaded_sig.type_aliases[0].name, "Word");
+        assert_eq!(loaded_sig.consts.len(), 1);
+        assert_eq!(loaded_sig.consts[0].name, "LIMIT");
+        assert_eq!(loaded_sig.statics.len(), 1);
+        assert_eq!(loaded_sig.statics[0].name, "COUNTER");
+        assert_eq!(loaded_sig.effects.len(), 1);
+        assert_eq!(loaded_sig.effects[0].name, "Io");
+        assert_eq!(loaded_sig.traits.len(), 1);
+        assert_eq!(loaded_sig.traits[0].name, "Show");
+        assert_eq!(loaded_sig.impls.len(), 1);
+        assert_eq!(loaded_sig.fn_sigs.len(), 2);
+        let helper_sig = loaded_sig.fn_sigs.iter().find(|f| f.name == "helper").unwrap();
+        assert_eq!(helper_sig.params[0].mode, ichor_ast::ParamMode::Move);
+        assert_eq!(helper_sig.needs, vec![vec!["Io".to_string()]]);
+
+        // Verify v1 format version triggers CacheLoadError::FormatVersionMismatch cleanly
+        let mut raw = std::fs::read(&cache_file).unwrap();
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let body_len = raw.len() - 8;
+        let mut checksum: u64 = 0xcbf29ce484222325;
+        for &b in &raw[..body_len] {
+            checksum ^= b as u64;
+            checksum = checksum.wrapping_mul(0x100000001b3);
+        }
+        raw[body_len..body_len + 8].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&cache_file, &raw).unwrap();
+
+        let err = load_disk_cache(&cache_file, "0.1.0").unwrap_err();
+        assert_eq!(
+            err,
+            CacheLoadError::FormatVersionMismatch {
+                expected: CACHE_FORMAT_VERSION,
+                found: 1,
+            }
+        );
+
+        // And check_project_incremental falls back cleanly without panicking
+        let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(out2.stats.disk_cache_fallback);
+        assert!(!out2.stats.disk_cache_loaded);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_change_warm_check_40_modules_parses_zero_files() {
+        let dir = temp_test_dir("warm_40m_zero_parse");
+        let num_modules = 40usize;
+        let mut imports = Vec::new();
+        let mut calls = Vec::new();
+
+        for m in 0..num_modules {
+            let mod_path = dir.join(format!("mod_{m}.ichor"));
+            let mut body = String::new();
+            if m == 0 {
+                body.push_str("enum Mode { Fast, Slow }\nconst BASE: i64 = 10;\ntype Num = i64;\n");
+            }
+            for f in 0..5 {
+                body.push_str(&format!(
+                    "fn m{m}_f{f}(x: i64) -> i64 {{\n    let mut s = x + {f};\n    for i in 0..3 {{\n        s += i;\n    }}\n    return s;\n}}\n"
+                ));
+            }
+            std::fs::write(&mod_path, body).unwrap();
+            imports.push(format!("import mod_{m};"));
+            calls.push(format!("    total += m{m}_f0(1);"));
+        }
+
+        let main_path = dir.join("main.ichor");
+        std::fs::write(
+            &main_path,
+            format!(
+                "{}\nfn main() {{\n    let mut total = 0;\n{}\n    println_i64(total);\n}}\n",
+                imports.join("\n"),
+                calls.join("\n")
+            ),
+        )
+        .unwrap();
+
+        let cache_dir = dir.join(".ichor-cache");
+        let opts = FrontendCheckOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+
+        // Run 1: cold build primes disk cache
+        let out1 = check_project_incremental(&main_path, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        assert!(!out1.stats.disk_cache_loaded);
+        assert_eq!(out1.module_files.len(), 41);
+
+        // Run 2: zero-change warm build via IncrementalFrontend
+        let frontend = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+
+        let out2 = frontend.check_project(&main_path, &default_resolve_import, &opts);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(out2.stats.disk_cache_loaded);
+        assert!(!out2.stats.disk_cache_fallback);
+        assert_eq!(
+            frontend.ensure_parsed_ast_calls(),
+            0,
+            "zero-change warm check must not call ensure_parsed_ast"
+        );
+        assert_eq!(out2.timings.lex_us, 0, "expected lex_us == 0 on warm check");
+        assert_eq!(
+            out2.timings.parse_us, 0,
+            "expected parse_us == 0 on warm check"
+        );
+        assert!(
+            out2.stats.reexecuted_parses().is_empty(),
+            "expected zero re-executed parses"
+        );
+        assert!(
+            out2.stats.reexecuted_typecheck_fns().is_empty(),
+            "expected zero re-executed typecheck_fns"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unused_enum_single_fn_body_edit_keeps_name_resolution_green() {
+        let dir = temp_test_dir("unused_enum_early_cutoff");
+        let mod_0 = dir.join("mod_0.ichor");
+        let mod_1 = dir.join("mod_1.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(
+            &mod_0,
+            "enum DummyTag { A, B }\n\
+             fn mod_0_fn_0(x: i64) -> i64 {\n    return x + 1;\n}\n\
+             fn mod_0_fn_1(x: i64) -> i64 {\n    return x + 2;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &mod_1,
+            "fn mod_1_fn_0(x: i64) -> i64 {\n    return x * 3;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_f,
+            "import mod_0;\nimport mod_1;\nfn main() {\n    let v = mod_0_fn_0(1) + mod_0_fn_1(2) + mod_1_fn_0(3);\n    println_i64(v);\n}\n",
+        )
+        .unwrap();
+
+        let cache_dir = dir.join(".ichor-cache");
+        let opts = FrontendCheckOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+
+        let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        assert_eq!(out1.stats.reexecuted_typecheck_fns().len(), 4);
+
+        // Edit only mod_0_fn_0's body (adding lines to shift mod_0_fn_1's byte spans)
+        std::fs::write(
+            &mod_0,
+            "enum DummyTag { A, B }\n\
+             fn mod_0_fn_0(x: i64) -> i64 {\n    let tmp = x + 99;\n    return tmp + 1;\n}\n\
+             fn mod_0_fn_1(x: i64) -> i64 {\n    return x + 2;\n}\n",
+        )
+        .unwrap();
+
+        let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(out2.stats.disk_cache_loaded);
+
+        let rechecked = out2.stats.reexecuted_typecheck_fns();
+        assert_eq!(
+            rechecked.len(),
+            1,
+            "expected only mod_0_fn_0 re-checked, got {:?}",
+            rechecked
+        );
+        assert_eq!(rechecked[0].1, "mod_0_fn_0");
+
+        for key in &out2.stats.reexecuted_queries {
+            assert!(
+                !matches!(key, QueryKey::NameResolution(_)),
+                "NameResolution should stay green via early cutoff, but re-executed {:?}",
+                key
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normative_constructs_run_through_red_green_typecheck_fn_body() {
+        let dir = temp_test_dir("normative_red_green");
+        let helper = dir.join("helper.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(
+            &helper,
+            "enum Status { Ok, Err }\n\
+             const OFFSET: i64 = 7;\n\
+             type Score = i64;\n\
+             fn score_status(s: Status) -> Score {\n\
+                 let mut acc: Score = OFFSET;\n\
+                 match s {\n\
+                     Status::Ok => { acc += 1; }\n\
+                     Status::Err => { acc += 2; }\n\
+                 }\n\
+                 for i in 0..3 {\n\
+                     acc += i;\n\
+                 }\n\
+                 let mut k = 0;\n\
+                 loop {\n\
+                     if k >= 2 { break; }\n\
+                     k += 1;\n\
+                 }\n\
+                 return acc + k;\n\
+             }\n\
+             fn untouched(x: Score) -> Score {\n\
+                 let label = \"hello\";\n\
+                 let _n = label.len();\n\
+                 return x + OFFSET;\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_f,
+            "import helper;\nfn main() {\n    let a = score_status(Status::Ok);\n    let b = untouched(a);\n    println_i64(b);\n}\n",
+        )
+        .unwrap();
+
+        let cache_dir = dir.join(".ichor-cache");
+        let opts = FrontendCheckOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+
+        // Clean run must go through red-green TypecheckFnBody for all 3 functions
+        let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        assert_eq!(out1.stats.reexecuted_typecheck_fns().len(), 3);
+
+        // Edit body of score_status only
+        let edited = std::fs::read_to_string(&helper)
+            .unwrap()
+            .replace("acc += 1;", "acc += 10;");
+        std::fs::write(&helper, edited).unwrap();
+
+        let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        let rechecked = out2.stats.reexecuted_typecheck_fns();
+        assert_eq!(rechecked.len(), 1, "expected only score_status rechecked: {:?}", rechecked);
+        assert_eq!(rechecked[0].1, "score_status");
+        assert!(
+            !out2
+                .stats
+                .reexecuted_queries
+                .iter()
+                .any(|k| matches!(k, QueryKey::NameResolution(_))),
+            "NameResolution must stay green"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_program_fallback_parses_each_file_at_most_once() {
+        let dir = temp_test_dir("fallback_single_parse");
+        let traits_f = dir.join("traits.ichor");
+        let impls_f = dir.join("impls.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(
+            &traits_f,
+            "trait Measurable {\n    fn measure(self) -> i64;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &impls_f,
+            "import traits;\n\
+             struct Boxed { val: i64 }\n\
+             impl Measurable for Boxed {\n\
+                 fn measure(self) -> i64 {\n\
+                     return self.val;\n\
+                 }\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &main_f,
+            "import impls;\nfn main() {\n    let b = Boxed { val: 42 };\n    println_i64(b.measure());\n}\n",
+        )
+        .unwrap();
+
+        let frontend = IncrementalFrontend::new("test");
+        let opts = FrontendCheckOptions::default();
+        let out = frontend.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(out.module_files.len(), 3);
+        // Each file must be parsed at most once during fallback (never re-read/re-parsed twice).
+        assert!(
+            frontend.ensure_parsed_ast_calls() <= 3,
+            "expected <= 3 ensure_parsed_ast calls, got {}",
+            frontend.ensure_parsed_ast_calls()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parity_incremental_vs_full_program_normative_and_non_normative() {
+        let dir = temp_test_dir("parity_fixtures");
+        let fixtures: Vec<(&str, &str)> = vec![
+            (
+                "non_normative_ok.ichor",
+                "struct Pair { a: i64, b: i64 }\nfn sum(p: Pair) -> i64 { return p.a + p.b; }\nfn main() { let p = Pair { a: 1, b: 2 }; println_i64(sum(p)); }\n",
+            ),
+            (
+                "non_normative_err.ichor",
+                "fn bad(x: i64) -> bool { return x + 1; }\nfn main() {}\n",
+            ),
+            (
+                "enum_match_ok.ichor",
+                "enum Dir { Up, Down }\nfn to_num(d: Dir) -> i64 {\n    match d {\n        Dir::Up => { return 1; }\n        Dir::Down => { return 2; }\n    }\n}\nfn main() { println_i64(to_num(Dir::Up)); }\n",
+            ),
+            (
+                "enum_match_non_exhaustive.ichor",
+                "enum Dir { Up, Down }\nfn to_num(d: Dir) -> i64 {\n    match d {\n        Dir::Up => { return 1; }\n    }\n    return 0;\n}\nfn main() {}\n",
+            ),
+            (
+                "const_mismatch.ichor",
+                "const BAD: bool = 123;\nfn main() {}\n",
+            ),
+            (
+                "type_alias_mismatch.ichor",
+                "type Count = i64;\nfn f() -> Count { return true; }\nfn main() {}\n",
+            ),
+            (
+                "effect_unhandled.ichor",
+                "effect Net { fn ping() -> i64; }\nfn callee() -> i64 needs Net { return 1; }\nfn main() { let _x = callee(); }\n",
+            ),
+            (
+                "move_param_borrowck.ichor",
+                "struct Res { id: i64 }\nfn consume(move r: Res) -> i64 { return r.id; }\nfn main() {\n    let r = Res { id: 1 };\n    let _a = consume(r);\n    let _b = consume(r);\n}\n",
+            ),
+            (
+                "trait_missing_method.ichor",
+                "trait Greet { fn hi(self) -> i64; }\nstruct S { x: i64 }\nimpl Greet for S {}\nfn main() {}\n",
+            ),
+        ];
+
+        let opts = FrontendCheckOptions::default();
+        for (name, src) in fixtures {
+            let path = dir.join(name);
+            std::fs::write(&path, src).unwrap();
+            let full = full_program_check_single_file(&path);
+            let inc = check_project_incremental(&path, &default_resolve_import, &opts);
+            assert_eq!(
+                inc.diagnostics, full,
+                "diagnostic mismatch for fixture `{name}`:\nincremental={:?}\nfull={:?}",
+                inc.diagnostics, full
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_and_std_normative_modules_use_red_green_path() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+
+        // Pick real compiler/ and std/ modules that use normative syntax (const/enum/type/for/loop/match/strings)
+        // without requiring whole-program lowering.
+        let candidates = [
+            workspace_root.join("compiler/buf.ichor"),
+            workspace_root.join("compiler/lexer.ichor"),
+            workspace_root.join("std/num.ichor"),
+        ];
+
+        let opts = FrontendCheckOptions::default();
+        for path in candidates {
+            if !path.is_file() {
+                continue;
+            }
+            let inc = check_project_incremental(&path, &default_resolve_import, &opts);
+            assert!(
+                !inc.stats.reexecuted_typecheck_fns().is_empty(),
+                "expected {:?} to run through red-green TypecheckFnBody path, not whole-program fallback",
+                path
+            );
+        }
     }
 }

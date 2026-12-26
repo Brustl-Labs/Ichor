@@ -22,13 +22,16 @@ pub fn check_single_fn_borrows(fn_def: &FnDef, typed: &TypedProgram) -> Vec<Diag
     checker.errors
 }
 
-/// Zero-copy single-function borrow checker using an external per-function `expr_types` map.
+/// Zero-copy single-function borrow checker using an external per-function `expr_types` map
+/// and resolved cross-module parameter ownership modes.
 pub fn check_single_fn_borrows_with_expr_types(
     fn_def: &FnDef,
     typed: &TypedProgram,
     expr_types: &HashMap<usize, Type>,
+    param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
+    uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
-    let mut checker = BorrowChecker::with_expr_types(typed, expr_types);
+    let mut checker = BorrowChecker::with_modes(typed, expr_types, param_modes, uses_normative_modes);
     checker.check_fn(fn_def);
     checker.errors
 }
@@ -326,10 +329,6 @@ struct BorrowChecker<'a> {
 impl<'a> BorrowChecker<'a> {
     fn new(typed: &'a TypedProgram) -> Self {
         Self::with_modes(typed, &typed.expr_types, None, false)
-    }
-
-    fn with_expr_types(typed: &'a TypedProgram, expr_types: &'a HashMap<usize, Type>) -> Self {
-        Self::with_modes(typed, expr_types, None, false)
     }
 
     fn with_modes(

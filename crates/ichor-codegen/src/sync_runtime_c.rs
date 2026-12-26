@@ -10,6 +10,10 @@ pub const SYNC_RUNTIME_HEADERS: &str = r#"#if defined(__linux__) && !defined(_GN
 "#;
 
 pub const SYNC_RUNTIME_BODY: &str = r#"
+#ifndef ICHOR_RT_API
+#define ICHOR_RT_API static inline
+#endif
+
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -20,7 +24,7 @@ pub const SYNC_RUNTIME_BODY: &str = r#"
 
 /* ======================== Platform & Timing Helpers ======================== */
 
-static inline int64_t ichor_sync_cache_line_size(void) {
+ICHOR_RT_API int64_t ichor_sync_cache_line_size(void) {
 #if defined(__aarch64__) && defined(__APPLE__)
     return 128;
 #else
@@ -28,12 +32,12 @@ static inline int64_t ichor_sync_cache_line_size(void) {
 #endif
 }
 
-static inline int64_t ichor_sync_hw_concurrency(void) {
+ICHOR_RT_API int64_t ichor_sync_hw_concurrency(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return (n > 0) ? (int64_t)n : 1;
 }
 
-static inline void ichor_sync_cpu_relax(void) {
+ICHOR_RT_API void ichor_sync_cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
 #elif defined(__aarch64__)
@@ -43,11 +47,11 @@ static inline void ichor_sync_cpu_relax(void) {
 #endif
 }
 
-static inline void ichor_sync_thread_yield(void) {
+ICHOR_RT_API void ichor_sync_thread_yield(void) {
     sched_yield();
 }
 
-static inline void ichor_sync_sleep_ns(int64_t ns) {
+ICHOR_RT_API void ichor_sync_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
     struct timespec req;
     req.tv_sec = (time_t)(ns / 1000000000LL);
@@ -55,7 +59,7 @@ static inline void ichor_sync_sleep_ns(int64_t ns) {
     nanosleep(&req, NULL);
 }
 
-static inline int64_t ichor_task_rt_monotonic_ns(void) {
+ICHOR_RT_API int64_t ichor_task_rt_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
@@ -77,18 +81,18 @@ typedef struct {
     _Alignas(64) _Atomic int64_t val;
 } ichor_atomic_cell_t;
 
-static inline uint64_t ichor_sync_atomic_create(int64_t init) {
+ICHOR_RT_API uint64_t ichor_sync_atomic_create(int64_t init) {
     ichor_atomic_cell_t* c = NULL;
     if (posix_memalign((void**)&c, 64, sizeof(ichor_atomic_cell_t)) != 0 || !c) return 0;
     atomic_init(&c->val, init);
     return (uint64_t)(uintptr_t)c;
 }
 
-static inline void ichor_sync_atomic_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_atomic_destroy(uint64_t h) {
     if (h) free((void*)(uintptr_t)h);
 }
 
-static inline int64_t ichor_sync_atomic_load(uint64_t h, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_load(uint64_t h, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     memory_order mo = ichor_to_mem_order(ord);
@@ -96,7 +100,7 @@ static inline int64_t ichor_sync_atomic_load(uint64_t h, int64_t ord) {
     return atomic_load_explicit(&c->val, mo);
 }
 
-static inline void ichor_sync_atomic_store(uint64_t h, int64_t v, int64_t ord) {
+ICHOR_RT_API void ichor_sync_atomic_store(uint64_t h, int64_t v, int64_t ord) {
     if (!h) return;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     memory_order mo = ichor_to_mem_order(ord);
@@ -104,25 +108,25 @@ static inline void ichor_sync_atomic_store(uint64_t h, int64_t v, int64_t ord) {
     atomic_store_explicit(&c->val, v, mo);
 }
 
-static inline int64_t ichor_sync_atomic_fetch_add(uint64_t h, int64_t d, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_fetch_add(uint64_t h, int64_t d, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_fetch_add_explicit(&c->val, d, ichor_to_mem_order(ord));
 }
 
-static inline int64_t ichor_sync_atomic_fetch_sub(uint64_t h, int64_t d, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_fetch_sub(uint64_t h, int64_t d, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_fetch_sub_explicit(&c->val, d, ichor_to_mem_order(ord));
 }
 
-static inline int64_t ichor_sync_atomic_swap(uint64_t h, int64_t v, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_swap(uint64_t h, int64_t v, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_exchange_explicit(&c->val, v, ichor_to_mem_order(ord));
 }
 
-static inline bool ichor_sync_atomic_cas(uint64_t h, int64_t expected, int64_t desired, int64_t succ, int64_t fail) {
+ICHOR_RT_API bool ichor_sync_atomic_cas(uint64_t h, int64_t expected, int64_t desired, int64_t succ, int64_t fail) {
     if (!h) return false;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     memory_order fmo = ichor_to_mem_order(fail);
@@ -131,25 +135,25 @@ static inline bool ichor_sync_atomic_cas(uint64_t h, int64_t expected, int64_t d
     return atomic_compare_exchange_strong_explicit(&c->val, &exp, desired, ichor_to_mem_order(succ), fmo);
 }
 
-static inline int64_t ichor_sync_atomic_fetch_and(uint64_t h, int64_t m, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_fetch_and(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_fetch_and_explicit(&c->val, m, ichor_to_mem_order(ord));
 }
 
-static inline int64_t ichor_sync_atomic_fetch_or(uint64_t h, int64_t m, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_fetch_or(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_fetch_or_explicit(&c->val, m, ichor_to_mem_order(ord));
 }
 
-static inline int64_t ichor_sync_atomic_fetch_xor(uint64_t h, int64_t m, int64_t ord) {
+ICHOR_RT_API int64_t ichor_sync_atomic_fetch_xor(uint64_t h, int64_t m, int64_t ord) {
     if (!h) return 0;
     ichor_atomic_cell_t* c = (ichor_atomic_cell_t*)(uintptr_t)h;
     return atomic_fetch_xor_explicit(&c->val, m, ichor_to_mem_order(ord));
 }
 
-static inline void ichor_sync_atomic_fence(int64_t ord) {
+ICHOR_RT_API void ichor_sync_atomic_fence(int64_t ord) {
     atomic_thread_fence(ichor_to_mem_order(ord));
 }
 
@@ -160,7 +164,7 @@ typedef struct {
     int64_t value;
 } ichor_mutex_t;
 
-static inline uint64_t ichor_sync_mutex_create(int64_t init) {
+ICHOR_RT_API uint64_t ichor_sync_mutex_create(int64_t init) {
     ichor_mutex_t* m = NULL;
     if (posix_memalign((void**)&m, 64, sizeof(ichor_mutex_t)) != 0 || !m) return 0;
     pthread_mutex_init(&m->mu, NULL);
@@ -168,34 +172,34 @@ static inline uint64_t ichor_sync_mutex_create(int64_t init) {
     return (uint64_t)(uintptr_t)m;
 }
 
-static inline void ichor_sync_mutex_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_mutex_destroy(uint64_t h) {
     if (!h) return;
     ichor_mutex_t* m = (ichor_mutex_t*)(uintptr_t)h;
     pthread_mutex_destroy(&m->mu);
     free(m);
 }
 
-static inline void ichor_sync_mutex_lock(uint64_t h) {
+ICHOR_RT_API void ichor_sync_mutex_lock(uint64_t h) {
     if (!h) return;
     pthread_mutex_lock(&((ichor_mutex_t*)(uintptr_t)h)->mu);
 }
 
-static inline bool ichor_sync_mutex_try_lock(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_mutex_try_lock(uint64_t h) {
     if (!h) return false;
     return pthread_mutex_trylock(&((ichor_mutex_t*)(uintptr_t)h)->mu) == 0;
 }
 
-static inline void ichor_sync_mutex_unlock(uint64_t h) {
+ICHOR_RT_API void ichor_sync_mutex_unlock(uint64_t h) {
     if (!h) return;
     pthread_mutex_unlock(&((ichor_mutex_t*)(uintptr_t)h)->mu);
 }
 
-static inline int64_t ichor_sync_mutex_get(uint64_t h) {
+ICHOR_RT_API int64_t ichor_sync_mutex_get(uint64_t h) {
     if (!h) return 0;
     return ((ichor_mutex_t*)(uintptr_t)h)->value;
 }
 
-static inline void ichor_sync_mutex_set(uint64_t h, int64_t v) {
+ICHOR_RT_API void ichor_sync_mutex_set(uint64_t h, int64_t v) {
     if (!h) return;
     ((ichor_mutex_t*)(uintptr_t)h)->value = v;
 }
@@ -210,7 +214,7 @@ typedef struct {
     uint64_t generation;
 } ichor_barrier_t;
 
-static inline uint64_t ichor_sync_barrier_create(int64_t parties) {
+ICHOR_RT_API uint64_t ichor_sync_barrier_create(int64_t parties) {
     if (parties <= 0) parties = 1;
     ichor_barrier_t* b = (ichor_barrier_t*)calloc(1, sizeof(ichor_barrier_t));
     if (!b) return 0;
@@ -222,7 +226,7 @@ static inline uint64_t ichor_sync_barrier_create(int64_t parties) {
     return (uint64_t)(uintptr_t)b;
 }
 
-static inline void ichor_sync_barrier_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_barrier_destroy(uint64_t h) {
     if (!h) return;
     ichor_barrier_t* b = (ichor_barrier_t*)(uintptr_t)h;
     pthread_cond_destroy(&b->cv);
@@ -230,7 +234,7 @@ static inline void ichor_sync_barrier_destroy(uint64_t h) {
     free(b);
 }
 
-static inline bool ichor_sync_barrier_wait(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_barrier_wait(uint64_t h) {
     if (!h) return false;
     ichor_barrier_t* b = (ichor_barrier_t*)(uintptr_t)h;
     pthread_mutex_lock(&b->mu);
@@ -258,7 +262,7 @@ typedef struct {
     int64_t permits;
 } ichor_sem_t;
 
-static inline uint64_t ichor_sync_sem_create(int64_t permits) {
+ICHOR_RT_API uint64_t ichor_sync_sem_create(int64_t permits) {
     if (permits < 0) permits = 0;
     ichor_sem_t* s = (ichor_sem_t*)calloc(1, sizeof(ichor_sem_t));
     if (!s) return 0;
@@ -268,7 +272,7 @@ static inline uint64_t ichor_sync_sem_create(int64_t permits) {
     return (uint64_t)(uintptr_t)s;
 }
 
-static inline void ichor_sync_sem_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_sem_destroy(uint64_t h) {
     if (!h) return;
     ichor_sem_t* s = (ichor_sem_t*)(uintptr_t)h;
     pthread_cond_destroy(&s->cv);
@@ -276,7 +280,7 @@ static inline void ichor_sync_sem_destroy(uint64_t h) {
     free(s);
 }
 
-static inline void ichor_sync_sem_acquire(uint64_t h) {
+ICHOR_RT_API void ichor_sync_sem_acquire(uint64_t h) {
     if (!h) return;
     ichor_sem_t* s = (ichor_sem_t*)(uintptr_t)h;
     pthread_mutex_lock(&s->mu);
@@ -287,7 +291,7 @@ static inline void ichor_sync_sem_acquire(uint64_t h) {
     pthread_mutex_unlock(&s->mu);
 }
 
-static inline bool ichor_sync_sem_try_acquire(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_sem_try_acquire(uint64_t h) {
     if (!h) return false;
     ichor_sem_t* s = (ichor_sem_t*)(uintptr_t)h;
     pthread_mutex_lock(&s->mu);
@@ -300,7 +304,7 @@ static inline bool ichor_sync_sem_try_acquire(uint64_t h) {
     return ok;
 }
 
-static inline void ichor_sync_sem_release(uint64_t h, int64_t count) {
+ICHOR_RT_API void ichor_sync_sem_release(uint64_t h, int64_t count) {
     if (!h || count <= 0) return;
     ichor_sem_t* s = (ichor_sem_t*)(uintptr_t)h;
     pthread_mutex_lock(&s->mu);
@@ -310,7 +314,7 @@ static inline void ichor_sync_sem_release(uint64_t h, int64_t count) {
     pthread_mutex_unlock(&s->mu);
 }
 
-static inline int64_t ichor_sync_sem_available(uint64_t h) {
+ICHOR_RT_API int64_t ichor_sync_sem_available(uint64_t h) {
     if (!h) return 0;
     ichor_sem_t* s = (ichor_sem_t*)(uintptr_t)h;
     pthread_mutex_lock(&s->mu);
@@ -327,7 +331,7 @@ typedef struct {
     int64_t count;
 } ichor_latch_t;
 
-static inline uint64_t ichor_sync_latch_create(int64_t count) {
+ICHOR_RT_API uint64_t ichor_sync_latch_create(int64_t count) {
     if (count < 0) count = 0;
     ichor_latch_t* l = (ichor_latch_t*)calloc(1, sizeof(ichor_latch_t));
     if (!l) return 0;
@@ -337,7 +341,7 @@ static inline uint64_t ichor_sync_latch_create(int64_t count) {
     return (uint64_t)(uintptr_t)l;
 }
 
-static inline void ichor_sync_latch_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_latch_destroy(uint64_t h) {
     if (!h) return;
     ichor_latch_t* l = (ichor_latch_t*)(uintptr_t)h;
     pthread_cond_destroy(&l->cv);
@@ -345,7 +349,7 @@ static inline void ichor_sync_latch_destroy(uint64_t h) {
     free(l);
 }
 
-static inline void ichor_sync_latch_count_down(uint64_t h) {
+ICHOR_RT_API void ichor_sync_latch_count_down(uint64_t h) {
     if (!h) return;
     ichor_latch_t* l = (ichor_latch_t*)(uintptr_t)h;
     pthread_mutex_lock(&l->mu);
@@ -356,7 +360,7 @@ static inline void ichor_sync_latch_count_down(uint64_t h) {
     pthread_mutex_unlock(&l->mu);
 }
 
-static inline void ichor_sync_latch_wait(uint64_t h) {
+ICHOR_RT_API void ichor_sync_latch_wait(uint64_t h) {
     if (!h) return;
     ichor_latch_t* l = (ichor_latch_t*)(uintptr_t)h;
     pthread_mutex_lock(&l->mu);
@@ -366,7 +370,7 @@ static inline void ichor_sync_latch_wait(uint64_t h) {
     pthread_mutex_unlock(&l->mu);
 }
 
-static inline bool ichor_sync_latch_try_wait(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_latch_try_wait(uint64_t h) {
     if (!h) return true;
     ichor_latch_t* l = (ichor_latch_t*)(uintptr_t)h;
     pthread_mutex_lock(&l->mu);
@@ -375,7 +379,7 @@ static inline bool ichor_sync_latch_try_wait(uint64_t h) {
     return done;
 }
 
-static inline int64_t ichor_sync_latch_count(uint64_t h) {
+ICHOR_RT_API int64_t ichor_sync_latch_count(uint64_t h) {
     if (!h) return 0;
     ichor_latch_t* l = (ichor_latch_t*)(uintptr_t)h;
     pthread_mutex_lock(&l->mu);
@@ -399,7 +403,7 @@ typedef struct {
     bool closed;
 } ichor_chan_t;
 
-static inline uint64_t ichor_sync_chan_bounded_create(int64_t cap) {
+ICHOR_RT_API uint64_t ichor_sync_chan_bounded_create(int64_t cap) {
     if (cap <= 0) cap = 1;
     ichor_chan_t* ch = NULL;
     if (posix_memalign((void**)&ch, 64, sizeof(ichor_chan_t)) != 0 || !ch) return 0;
@@ -414,7 +418,7 @@ static inline uint64_t ichor_sync_chan_bounded_create(int64_t cap) {
     return (uint64_t)(uintptr_t)ch;
 }
 
-static inline uint64_t ichor_sync_chan_unbounded_create(void) {
+ICHOR_RT_API uint64_t ichor_sync_chan_unbounded_create(void) {
     ichor_chan_t* ch = NULL;
     if (posix_memalign((void**)&ch, 64, sizeof(ichor_chan_t)) != 0 || !ch) return 0;
     memset(ch, 0, sizeof(ichor_chan_t));
@@ -428,7 +432,7 @@ static inline uint64_t ichor_sync_chan_unbounded_create(void) {
     return (uint64_t)(uintptr_t)ch;
 }
 
-static inline void ichor_sync_chan_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_chan_destroy(uint64_t h) {
     if (!h) return;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_cond_destroy(&ch->not_empty);
@@ -453,7 +457,7 @@ static inline bool ichor_chan_grow_locked(ichor_chan_t* ch) {
     return true;
 }
 
-static inline int64_t ichor_sync_chan_send(uint64_t h, int64_t val) {
+ICHOR_RT_API int64_t ichor_sync_chan_send(uint64_t h, int64_t val) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -480,7 +484,7 @@ static inline int64_t ichor_sync_chan_send(uint64_t h, int64_t val) {
     return 0;
 }
 
-static inline int64_t ichor_sync_chan_try_send(uint64_t h, int64_t val) {
+ICHOR_RT_API int64_t ichor_sync_chan_try_send(uint64_t h, int64_t val) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -506,7 +510,7 @@ static inline int64_t ichor_sync_chan_try_send(uint64_t h, int64_t val) {
     return 0;
 }
 
-static inline int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
+ICHOR_RT_API int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -526,7 +530,7 @@ static inline int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
     return 0;
 }
 
-static inline int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
+ICHOR_RT_API int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -544,7 +548,7 @@ static inline int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
     return 0;
 }
 
-static inline void ichor_sync_chan_close(uint64_t h) {
+ICHOR_RT_API void ichor_sync_chan_close(uint64_t h) {
     if (!h) return;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -554,7 +558,7 @@ static inline void ichor_sync_chan_close(uint64_t h) {
     pthread_mutex_unlock(&ch->mu);
 }
 
-static inline bool ichor_sync_chan_is_closed(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_chan_is_closed(uint64_t h) {
     if (!h) return true;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -563,7 +567,7 @@ static inline bool ichor_sync_chan_is_closed(uint64_t h) {
     return c;
 }
 
-static inline int64_t ichor_sync_chan_len(uint64_t h) {
+ICHOR_RT_API int64_t ichor_sync_chan_len(uint64_t h) {
     if (!h) return 0;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
     pthread_mutex_lock(&ch->mu);
@@ -579,7 +583,7 @@ typedef struct ichor_cancel_tok_s {
     struct ichor_cancel_tok_s* parent;
 } ichor_cancel_tok_t;
 
-static inline uint64_t ichor_task_rt_cancel_token_create(uint64_t parent_h) {
+ICHOR_RT_API uint64_t ichor_task_rt_cancel_token_create(uint64_t parent_h) {
     ichor_cancel_tok_t* t = NULL;
     if (posix_memalign((void**)&t, 64, sizeof(ichor_cancel_tok_t)) != 0 || !t) return 0;
     atomic_init(&t->cancelled, 0);
@@ -587,7 +591,7 @@ static inline uint64_t ichor_task_rt_cancel_token_create(uint64_t parent_h) {
     return (uint64_t)(uintptr_t)t;
 }
 
-static inline void ichor_task_rt_cancel_token_cancel(uint64_t h) {
+ICHOR_RT_API void ichor_task_rt_cancel_token_cancel(uint64_t h) {
     if (!h) return;
     ichor_cancel_tok_t* t = (ichor_cancel_tok_t*)(uintptr_t)h;
     atomic_store_explicit(&t->cancelled, 1, memory_order_release);
@@ -601,11 +605,11 @@ static inline bool ichor_cancel_tok_check(ichor_cancel_tok_t* t) {
     return false;
 }
 
-static inline bool ichor_task_rt_cancel_token_is_cancelled(uint64_t h) {
+ICHOR_RT_API bool ichor_task_rt_cancel_token_is_cancelled(uint64_t h) {
     return ichor_cancel_tok_check((ichor_cancel_tok_t*)(uintptr_t)h);
 }
 
-static inline void ichor_task_rt_cancel_token_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_task_rt_cancel_token_destroy(uint64_t h) {
     if (h) free((void*)(uintptr_t)h);
 }
 
@@ -676,14 +680,14 @@ static _Thread_local ichor_worker_t* ichor_tls_worker = NULL;
 static _Thread_local ichor_task_t* ichor_tls_current_task = NULL;
 static _Thread_local int64_t ichor_tls_coop_budget = ICHOR_COOP_BUDGET_INIT;
 
-static inline bool ichor_task_rt_current_cancelled(void) {
+ICHOR_RT_API bool ichor_task_rt_current_cancelled(void) {
     ichor_task_t* t = ichor_tls_current_task;
     if (!t) return false;
     if (atomic_load_explicit(&t->cancelled, memory_order_acquire) != 0) return true;
     return ichor_cancel_tok_check(t->cancel_tok);
 }
 
-static inline bool ichor_task_rt_coop_tick(void) {
+ICHOR_RT_API bool ichor_task_rt_coop_tick(void) {
     ichor_tls_coop_budget -= 1;
     if (ichor_tls_coop_budget <= 0) {
         ichor_tls_coop_budget = ICHOR_COOP_BUDGET_INIT;
@@ -692,7 +696,7 @@ static inline bool ichor_task_rt_coop_tick(void) {
     return false;
 }
 
-static inline void ichor_task_rt_yield_now(void) {
+ICHOR_RT_API void ichor_task_rt_yield_now(void) {
     ichor_tls_coop_budget = ICHOR_COOP_BUDGET_INIT;
     sched_yield();
 }
@@ -951,7 +955,7 @@ static void* ichor_blocking_worker_main(void* arg) {
     return NULL;
 }
 
-static inline uint64_t ichor_task_rt_create(int64_t num_workers) {
+ICHOR_RT_API uint64_t ichor_task_rt_create(int64_t num_workers) {
     if (num_workers <= 0) num_workers = ichor_sync_hw_concurrency();
     if (num_workers > 64) num_workers = 64;
     ichor_rt_t* rt = NULL;
@@ -985,7 +989,7 @@ static inline uint64_t ichor_task_rt_create(int64_t num_workers) {
     return (uint64_t)(uintptr_t)rt;
 }
 
-static inline void ichor_task_rt_destroy(uint64_t rt_h) {
+ICHOR_RT_API void ichor_task_rt_destroy(uint64_t rt_h) {
     if (!rt_h) return;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     atomic_store_explicit(&rt->shutdown, 1, memory_order_release);
@@ -1015,12 +1019,12 @@ static inline void ichor_task_rt_destroy(uint64_t rt_h) {
     free(rt);
 }
 
-static inline int64_t ichor_task_rt_worker_count(uint64_t rt_h) {
+ICHOR_RT_API int64_t ichor_task_rt_worker_count(uint64_t rt_h) {
     if (!rt_h) return 0;
     return ((ichor_rt_t*)(uintptr_t)rt_h)->num_workers;
 }
 
-static inline int64_t ichor_task_rt_steal_count(uint64_t rt_h) {
+ICHOR_RT_API int64_t ichor_task_rt_steal_count(uint64_t rt_h) {
     if (!rt_h) return 0;
     return atomic_load_explicit(&((ichor_rt_t*)(uintptr_t)rt_h)->steal_count, memory_order_relaxed);
 }
@@ -1040,7 +1044,7 @@ static inline ichor_task_t* ichor_alloc_task(uint64_t fn_ptr, uint64_t arg, bool
     return t;
 }
 
-static inline uint64_t ichor_task_rt_spawn(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg) {
+ICHOR_RT_API uint64_t ichor_task_rt_spawn(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg) {
     if (!rt_h || !fn_ptr) return 0;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     ichor_task_t* t = ichor_alloc_task(fn_ptr, arg, false, 0);
@@ -1050,7 +1054,7 @@ static inline uint64_t ichor_task_rt_spawn(uint64_t rt_h, uint64_t fn_ptr, uint6
     return (uint64_t)(uintptr_t)t;
 }
 
-static inline uint64_t ichor_task_rt_spawn_with_cancel(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg, uint64_t cancel_tok_h) {
+ICHOR_RT_API uint64_t ichor_task_rt_spawn_with_cancel(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg, uint64_t cancel_tok_h) {
     if (!rt_h || !fn_ptr) return 0;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     ichor_task_t* t = ichor_alloc_task(fn_ptr, arg, false, cancel_tok_h);
@@ -1060,7 +1064,7 @@ static inline uint64_t ichor_task_rt_spawn_with_cancel(uint64_t rt_h, uint64_t f
     return (uint64_t)(uintptr_t)t;
 }
 
-static inline uint64_t ichor_task_rt_spawn_poll(uint64_t rt_h, uint64_t poll_fn_ptr, uint64_t state_ptr, uint64_t cancel_tok_h) {
+ICHOR_RT_API uint64_t ichor_task_rt_spawn_poll(uint64_t rt_h, uint64_t poll_fn_ptr, uint64_t state_ptr, uint64_t cancel_tok_h) {
     if (!rt_h || !poll_fn_ptr) return 0;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     ichor_task_t* t = ichor_alloc_task(poll_fn_ptr, state_ptr, true, cancel_tok_h);
@@ -1070,7 +1074,7 @@ static inline uint64_t ichor_task_rt_spawn_poll(uint64_t rt_h, uint64_t poll_fn_
     return (uint64_t)(uintptr_t)t;
 }
 
-static inline uint64_t ichor_task_rt_spawn_blocking(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg, uint64_t cancel_tok_h) {
+ICHOR_RT_API uint64_t ichor_task_rt_spawn_blocking(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg, uint64_t cancel_tok_h) {
     if (!rt_h || !fn_ptr) return 0;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     ichor_task_t* t = ichor_alloc_task(fn_ptr, arg, false, cancel_tok_h);
@@ -1093,7 +1097,7 @@ static inline uint64_t ichor_task_rt_spawn_blocking(uint64_t rt_h, uint64_t fn_p
     return (uint64_t)(uintptr_t)t;
 }
 
-static inline int64_t ichor_task_rt_join(uint64_t handle_h) {
+ICHOR_RT_API int64_t ichor_task_rt_join(uint64_t handle_h) {
     if (!handle_h) return 0;
     ichor_task_t* t = (ichor_task_t*)(uintptr_t)handle_h;
 
@@ -1120,7 +1124,7 @@ static inline int64_t ichor_task_rt_join(uint64_t handle_h) {
     return res;
 }
 
-static inline int64_t ichor_task_rt_try_join(uint64_t handle_h, uint64_t out_ptr) {
+ICHOR_RT_API int64_t ichor_task_rt_try_join(uint64_t handle_h, uint64_t out_ptr) {
     if (!handle_h) return -1;
     ichor_task_t* t = (ichor_task_t*)(uintptr_t)handle_h;
     if (atomic_load_explicit(&t->done, memory_order_acquire) == 0) {
@@ -1130,20 +1134,20 @@ static inline int64_t ichor_task_rt_try_join(uint64_t handle_h, uint64_t out_ptr
     return 0; /* ready */
 }
 
-static inline void ichor_task_rt_cancel(uint64_t handle_h) {
+ICHOR_RT_API void ichor_task_rt_cancel(uint64_t handle_h) {
     if (!handle_h) return;
     ichor_task_t* t = (ichor_task_t*)(uintptr_t)handle_h;
     atomic_store_explicit(&t->cancelled, 1, memory_order_release);
 }
 
-static inline bool ichor_task_rt_is_cancelled(uint64_t handle_h) {
+ICHOR_RT_API bool ichor_task_rt_is_cancelled(uint64_t handle_h) {
     if (!handle_h) return false;
     ichor_task_t* t = (ichor_task_t*)(uintptr_t)handle_h;
     return atomic_load_explicit(&t->cancelled, memory_order_acquire) != 0 ||
            ichor_cancel_tok_check(t->cancel_tok);
 }
 
-static inline void ichor_task_rt_handle_destroy(uint64_t handle_h) {
+ICHOR_RT_API void ichor_task_rt_handle_destroy(uint64_t handle_h) {
     if (!handle_h) return;
     ichor_task_release((ichor_task_t*)(uintptr_t)handle_h);
 }
@@ -1155,7 +1159,7 @@ typedef struct {
     int64_t value;
 } ichor_rwlock_t;
 
-static inline uint64_t ichor_sync_rwlock_create(int64_t init) {
+ICHOR_RT_API uint64_t ichor_sync_rwlock_create(int64_t init) {
     ichor_rwlock_t* r = NULL;
     if (posix_memalign((void**)&r, 64, sizeof(ichor_rwlock_t)) != 0 || !r) return 0;
     pthread_rwlock_init(&r->rw, NULL);
@@ -1163,44 +1167,44 @@ static inline uint64_t ichor_sync_rwlock_create(int64_t init) {
     return (uint64_t)(uintptr_t)r;
 }
 
-static inline void ichor_sync_rwlock_destroy(uint64_t h) {
+ICHOR_RT_API void ichor_sync_rwlock_destroy(uint64_t h) {
     if (!h) return;
     ichor_rwlock_t* r = (ichor_rwlock_t*)(uintptr_t)h;
     pthread_rwlock_destroy(&r->rw);
     free(r);
 }
 
-static inline void ichor_sync_rwlock_read_lock(uint64_t h) {
+ICHOR_RT_API void ichor_sync_rwlock_read_lock(uint64_t h) {
     if (!h) return;
     pthread_rwlock_rdlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
 }
 
-static inline bool ichor_sync_rwlock_try_read_lock(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_rwlock_try_read_lock(uint64_t h) {
     if (!h) return false;
     return pthread_rwlock_tryrdlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw) == 0;
 }
 
-static inline void ichor_sync_rwlock_write_lock(uint64_t h) {
+ICHOR_RT_API void ichor_sync_rwlock_write_lock(uint64_t h) {
     if (!h) return;
     pthread_rwlock_wrlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
 }
 
-static inline bool ichor_sync_rwlock_try_write_lock(uint64_t h) {
+ICHOR_RT_API bool ichor_sync_rwlock_try_write_lock(uint64_t h) {
     if (!h) return false;
     return pthread_rwlock_trywrlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw) == 0;
 }
 
-static inline void ichor_sync_rwlock_unlock(uint64_t h) {
+ICHOR_RT_API void ichor_sync_rwlock_unlock(uint64_t h) {
     if (!h) return;
     pthread_rwlock_unlock(&((ichor_rwlock_t*)(uintptr_t)h)->rw);
 }
 
-static inline int64_t ichor_sync_rwlock_get(uint64_t h) {
+ICHOR_RT_API int64_t ichor_sync_rwlock_get(uint64_t h) {
     if (!h) return 0;
     return ((ichor_rwlock_t*)(uintptr_t)h)->value;
 }
 
-static inline void ichor_sync_rwlock_set(uint64_t h, int64_t v) {
+ICHOR_RT_API void ichor_sync_rwlock_set(uint64_t h, int64_t v) {
     if (!h) return;
     ((ichor_rwlock_t*)(uintptr_t)h)->value = v;
 }
@@ -1213,12 +1217,12 @@ typedef struct {
     size_t cap;
 } ichor_sync_scope_t;
 
-static inline uint64_t ichor_sync_scope_enter(void) {
+ICHOR_RT_API uint64_t ichor_sync_scope_enter(void) {
     ichor_sync_scope_t* sc = (ichor_sync_scope_t*)calloc(1, sizeof(ichor_sync_scope_t));
     return (uint64_t)(uintptr_t)sc;
 }
 
-static inline void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), void* arg) {
+ICHOR_RT_API void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), void* arg) {
     if (!scope_h) {
         fn(arg);
         return;
@@ -1242,7 +1246,7 @@ static inline void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), 
     }
 }
 
-static inline void ichor_sync_scope_join(uint64_t scope_h) {
+ICHOR_RT_API void ichor_sync_scope_join(uint64_t scope_h) {
     if (!scope_h) return;
     ichor_sync_scope_t* sc = (ichor_sync_scope_t*)(uintptr_t)scope_h;
     for (size_t i = 0; i < sc->len; i++) {
@@ -1252,7 +1256,7 @@ static inline void ichor_sync_scope_join(uint64_t scope_h) {
     free(sc);
 }
 
-static inline void ichor_sync_thread_spawn_detached(void* (*fn)(void*), void* arg) {
+ICHOR_RT_API void ichor_sync_thread_spawn_detached(void* (*fn)(void*), void* arg) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

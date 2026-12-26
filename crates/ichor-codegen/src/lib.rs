@@ -18,6 +18,11 @@ use ichor_span::{Diagnostic, Span};
 pub use cranelift_backend::{
     compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
 };
+pub use x86_64_backend::{
+    compile_module_artifact, link_module_artifacts, link_module_artifacts_to_file,
+    supports_program as native_supports_mir, NativeModuleArtifact, NATIVE_MODULE_MAGIC,
+    NATIVE_MODULE_VERSION,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
@@ -333,7 +338,7 @@ pub fn compile_to_executable(
             }
         }
         Backend::Llvm => {
-            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() {
                 Backend::C
             } else {
                 Backend::Llvm
@@ -341,18 +346,20 @@ pub fn compile_to_executable(
         }
         Backend::C => Backend::C,
         Backend::Auto => {
-            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() {
                 Backend::C
             } else if program_requires_llvm(mir, &options.target) {
                 Backend::Llvm
+            } else if options.opt_level >= 3 {
+                Backend::Llvm
+            } else if uses_c_runtime_intrinsics(mir) {
+                Backend::C
             } else if options.opt_level == 0 {
                 if x86_64_backend::supports_program(mir) {
                     Backend::Native
                 } else {
                     Backend::Cranelift
                 }
-            } else if options.opt_level >= 3 {
-                Backend::Llvm
             } else {
                 Backend::C
             }

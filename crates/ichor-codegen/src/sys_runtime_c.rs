@@ -7,6 +7,10 @@ pub const SYS_RUNTIME_HEADERS: &str = r#"#if defined(__linux__) && !defined(_GNU
 "#;
 
 pub const SYS_RUNTIME_BODY: &str = r#"
+#ifndef ICHOR_RT_API
+#define ICHOR_RT_API static inline
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -31,11 +35,16 @@ static _Thread_local int64_t ichor_tls_last_errno = 0;
 static int ichor_saved_argc = 0;
 static char** ichor_saved_argv = NULL;
 
-static inline int64_t ichor_sys_args_count(void) {
+ICHOR_RT_API void ichor_sys_set_args(int argc, char** argv) {
+    ichor_saved_argc = argc;
+    ichor_saved_argv = argv;
+}
+
+ICHOR_RT_API int64_t ichor_sys_args_count(void) {
     return (int64_t)ichor_saved_argc;
 }
 
-static inline uint64_t ichor_sys_arg_ptr(int64_t idx) {
+ICHOR_RT_API uint64_t ichor_sys_arg_ptr(int64_t idx) {
     if (idx < 0 || idx >= (int64_t)ichor_saved_argc || ichor_saved_argv == NULL) {
         return 0;
     }
@@ -46,7 +55,7 @@ static inline uint64_t ichor_sys_arg_ptr(int64_t idx) {
     return (uint64_t)(uintptr_t)s;
 }
 
-static inline int64_t ichor_sys_arg_len(int64_t idx) {
+ICHOR_RT_API int64_t ichor_sys_arg_len(int64_t idx) {
     if (idx < 0 || idx >= (int64_t)ichor_saved_argc || ichor_saved_argv == NULL) {
         return -1;
     }
@@ -57,7 +66,7 @@ static inline int64_t ichor_sys_arg_len(int64_t idx) {
     return (int64_t)strlen(s);
 }
 
-static inline int64_t ichor_sys_platform_id(void) {
+ICHOR_RT_API int64_t ichor_sys_platform_id(void) {
 #if defined(__linux__)
     return 1;
 #elif defined(__APPLE__) || defined(__FreeBSD__)
@@ -67,7 +76,7 @@ static inline int64_t ichor_sys_platform_id(void) {
 #endif
 }
 
-static inline bool ichor_sys_uring_disabled_by_env(void) {
+ICHOR_RT_API bool ichor_sys_uring_disabled_by_env(void) {
     const char* v = getenv("ICHOR_DISABLE_IO_URING");
     if (v != NULL && v[0] == '1' && v[1] == '\0') {
         return true;
@@ -75,11 +84,11 @@ static inline bool ichor_sys_uring_disabled_by_env(void) {
     return false;
 }
 
-static inline int64_t ichor_sys_last_errno(void) {
+ICHOR_RT_API int64_t ichor_sys_last_errno(void) {
     return ichor_tls_last_errno;
 }
 
-static inline int64_t ichor_sys_monotonic_ns(void) {
+ICHOR_RT_API int64_t ichor_sys_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
@@ -87,7 +96,7 @@ static inline int64_t ichor_sys_monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-static inline uint64_t ichor_sys_random_u64(void) {
+ICHOR_RT_API uint64_t ichor_sys_random_u64(void) {
     uint64_t val = 0;
 #if defined(__linux__)
     size_t got = 0;
@@ -142,7 +151,7 @@ static inline uint64_t ichor_sys_random_u64(void) {
     return val;
 }
 
-static inline int64_t ichor_sys_open_bytes(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode) {
+ICHOR_RT_API int64_t ichor_sys_open_bytes(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode) {
     if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
         ichor_tls_last_errno = EINVAL;
         return -EINVAL;
@@ -165,7 +174,7 @@ static inline int64_t ichor_sys_open_bytes(uint64_t path_ptr, int64_t path_len, 
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_sys_open_temp(void) {
+ICHOR_RT_API int64_t ichor_sys_open_temp(void) {
     char tmpl[] = "/tmp/ichor_io_XXXXXX";
     int fd = mkstemp(tmpl);
     if (fd < 0) {
@@ -176,7 +185,7 @@ static inline int64_t ichor_sys_open_temp(void) {
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_sys_unlink_bytes(uint64_t path_ptr, int64_t path_len) {
+ICHOR_RT_API int64_t ichor_sys_unlink_bytes(uint64_t path_ptr, int64_t path_len) {
     if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
         ichor_tls_last_errno = EINVAL;
         return -EINVAL;
@@ -191,7 +200,7 @@ static inline int64_t ichor_sys_unlink_bytes(uint64_t path_ptr, int64_t path_len
     return 0;
 }
 
-static inline int64_t ichor_sys_close(int64_t fd) {
+ICHOR_RT_API int64_t ichor_sys_close(int64_t fd) {
     if (fd < 0) return -EBADF;
     if (close((int)fd) < 0) {
         ichor_tls_last_errno = errno;
@@ -200,7 +209,7 @@ static inline int64_t ichor_sys_close(int64_t fd) {
     return 0;
 }
 
-static inline int64_t ichor_sys_file_size(int64_t fd) {
+ICHOR_RT_API int64_t ichor_sys_file_size(int64_t fd) {
     struct stat st;
     if (fstat((int)fd, &st) < 0) {
         ichor_tls_last_errno = errno;
@@ -209,7 +218,7 @@ static inline int64_t ichor_sys_file_size(int64_t fd) {
     return (int64_t)st.st_size;
 }
 
-static inline int64_t ichor_sys_ftruncate(int64_t fd, int64_t size) {
+ICHOR_RT_API int64_t ichor_sys_ftruncate(int64_t fd, int64_t size) {
     if (size < 0) {
         ichor_tls_last_errno = EINVAL;
         return -EINVAL;
@@ -221,7 +230,7 @@ static inline int64_t ichor_sys_ftruncate(int64_t fd, int64_t size) {
     return 0;
 }
 
-static inline int64_t ichor_sys_pread(int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset) {
+ICHOR_RT_API int64_t ichor_sys_pread(int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset) {
     if (len < 0) return -EINVAL;
     if (len == 0) return 0;
     ssize_t n;
@@ -239,7 +248,7 @@ static inline int64_t ichor_sys_pread(int64_t fd, uint64_t buf_ptr, int64_t len,
     return (int64_t)n;
 }
 
-static inline int64_t ichor_sys_pwrite(int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset) {
+ICHOR_RT_API int64_t ichor_sys_pwrite(int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset) {
     if (len < 0) return -EINVAL;
     if (len == 0) return 0;
     ssize_t n;
@@ -257,15 +266,15 @@ static inline int64_t ichor_sys_pwrite(int64_t fd, uint64_t buf_ptr, int64_t len
     return (int64_t)n;
 }
 
-static inline int64_t ichor_sys_read(int64_t fd, uint64_t buf_ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_sys_read(int64_t fd, uint64_t buf_ptr, int64_t len) {
     return ichor_sys_pread(fd, buf_ptr, len, -1);
 }
 
-static inline int64_t ichor_sys_write(int64_t fd, uint64_t buf_ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_sys_write(int64_t fd, uint64_t buf_ptr, int64_t len) {
     return ichor_sys_pwrite(fd, buf_ptr, len, -1);
 }
 
-static inline int64_t ichor_sys_readv(int64_t fd, uint64_t iov_ptrs, uint64_t iov_lens, int64_t count, int64_t offset) {
+ICHOR_RT_API int64_t ichor_sys_readv(int64_t fd, uint64_t iov_ptrs, uint64_t iov_lens, int64_t count, int64_t offset) {
     if (count <= 0 || count > 16) return -EINVAL;
     struct iovec iovs[16];
     const uint64_t* ptrs = (const uint64_t*)(uintptr_t)iov_ptrs;
@@ -289,7 +298,7 @@ static inline int64_t ichor_sys_readv(int64_t fd, uint64_t iov_ptrs, uint64_t io
     return (int64_t)n;
 }
 
-static inline int64_t ichor_sys_writev(int64_t fd, uint64_t iov_ptrs, uint64_t iov_lens, int64_t count, int64_t offset) {
+ICHOR_RT_API int64_t ichor_sys_writev(int64_t fd, uint64_t iov_ptrs, uint64_t iov_lens, int64_t count, int64_t offset) {
     if (count <= 0 || count > 16) return -EINVAL;
     struct iovec iovs[16];
     const uint64_t* ptrs = (const uint64_t*)(uintptr_t)iov_ptrs;
@@ -313,7 +322,7 @@ static inline int64_t ichor_sys_writev(int64_t fd, uint64_t iov_ptrs, uint64_t i
     return (int64_t)n;
 }
 
-static inline int64_t ichor_sys_pipe_create(uint64_t fds_out_ptr) {
+ICHOR_RT_API int64_t ichor_sys_pipe_create(uint64_t fds_out_ptr) {
     int fds[2];
     if (pipe(fds) < 0) {
         ichor_tls_last_errno = errno;
@@ -325,7 +334,7 @@ static inline int64_t ichor_sys_pipe_create(uint64_t fds_out_ptr) {
     return 0;
 }
 
-static inline int64_t ichor_sys_socketpair_create(uint64_t fds_out_ptr, bool nonblock) {
+ICHOR_RT_API int64_t ichor_sys_socketpair_create(uint64_t fds_out_ptr, bool nonblock) {
     int fds[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) < 0) {
         ichor_tls_last_errno = errno;
@@ -343,7 +352,7 @@ static inline int64_t ichor_sys_socketpair_create(uint64_t fds_out_ptr, bool non
     return 0;
 }
 
-static inline int64_t ichor_sys_splice(int64_t fd_in, int64_t off_in, int64_t fd_out, int64_t off_out, int64_t len, int64_t flags) {
+ICHOR_RT_API int64_t ichor_sys_splice(int64_t fd_in, int64_t off_in, int64_t fd_out, int64_t off_out, int64_t len, int64_t flags) {
     if (len < 0) return -EINVAL;
     if (len == 0) return 0;
 #if defined(__linux__)
@@ -371,7 +380,7 @@ static inline int64_t ichor_sys_splice(int64_t fd_in, int64_t off_in, int64_t fd
 #endif
 }
 
-static inline uint64_t ichor_sys_mmap_ro(int64_t fd, int64_t len, int64_t offset) {
+ICHOR_RT_API uint64_t ichor_sys_mmap_ro(int64_t fd, int64_t len, int64_t offset) {
     if (fd < 0 || len <= 0 || offset < 0) {
         ichor_tls_last_errno = EINVAL;
         return 0;
@@ -384,7 +393,7 @@ static inline uint64_t ichor_sys_mmap_ro(int64_t fd, int64_t len, int64_t offset
     return (uint64_t)(uintptr_t)addr;
 }
 
-static inline int64_t ichor_sys_munmap(uint64_t addr, int64_t len) {
+ICHOR_RT_API int64_t ichor_sys_munmap(uint64_t addr, int64_t len) {
     if (addr == 0 || len <= 0) return 0;
     if (munmap((void*)(uintptr_t)addr, (size_t)len) < 0) {
         ichor_tls_last_errno = errno;
@@ -423,7 +432,7 @@ typedef struct ichor_uring_ctx {
     struct iovec iov_pool[64][16];
 } ichor_uring_ctx;
 
-static inline bool ichor_sys_uring_probe(void) {
+ICHOR_RT_API bool ichor_sys_uring_probe(void) {
     if (ichor_sys_uring_disabled_by_env()) return false;
     struct io_uring_params p;
     memset(&p, 0, sizeof(p));
@@ -435,7 +444,7 @@ static inline bool ichor_sys_uring_probe(void) {
     return true;
 }
 
-static inline uint64_t ichor_sys_uring_create(int64_t entries) {
+ICHOR_RT_API uint64_t ichor_sys_uring_create(int64_t entries) {
     if (entries <= 0) entries = 64;
     if (entries > 4096) entries = 4096;
     struct io_uring_params p;
@@ -507,7 +516,7 @@ static inline uint64_t ichor_sys_uring_create(int64_t entries) {
     return (uint64_t)(uintptr_t)ctx;
 }
 
-static inline int64_t ichor_sys_uring_destroy(uint64_t ring) {
+ICHOR_RT_API int64_t ichor_sys_uring_destroy(uint64_t ring) {
     if (ring == 0) return 0;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     if (ctx->sqes) munmap(ctx->sqes, ctx->sqes_sz);
@@ -537,7 +546,7 @@ static inline void ichor_uring_commit_sqe(ichor_uring_ctx* ctx, uint32_t new_tai
     ctx->pending_sqes += 1;
 }
 
-static inline int64_t ichor_sys_uring_register_buffers(uint64_t ring, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count) {
+ICHOR_RT_API int64_t ichor_sys_uring_register_buffers(uint64_t ring, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count) {
     if (ring == 0 || count <= 0 || count > 64) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     struct iovec iovs[64];
@@ -555,7 +564,7 @@ static inline int64_t ichor_sys_uring_register_buffers(uint64_t ring, uint64_t p
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_unregister_buffers(uint64_t ring) {
+ICHOR_RT_API int64_t ichor_sys_uring_unregister_buffers(uint64_t ring) {
     if (ring == 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     long r = syscall(__NR_io_uring_register, ctx->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
@@ -566,7 +575,7 @@ static inline int64_t ichor_sys_uring_unregister_buffers(uint64_t ring) {
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t user_data) {
     if (ring == 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -579,7 +588,7 @@ static inline int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t user_data
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_read(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_read(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
     if (ring == 0 || len < 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -595,7 +604,7 @@ static inline int64_t ichor_sys_uring_prep_read(uint64_t ring, int64_t fd, uint6
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_write(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_write(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
     if (ring == 0 || len < 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -611,7 +620,7 @@ static inline int64_t ichor_sys_uring_prep_write(uint64_t ring, int64_t fd, uint
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_readv(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_readv(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
     if (ring == 0 || count <= 0 || count > 16) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -635,7 +644,7 @@ static inline int64_t ichor_sys_uring_prep_readv(uint64_t ring, int64_t fd, uint
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_writev(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_writev(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
     if (ring == 0 || count <= 0 || count > 16) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -659,7 +668,7 @@ static inline int64_t ichor_sys_uring_prep_writev(uint64_t ring, int64_t fd, uin
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_read_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_read_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
     if (ring == 0 || len < 0 || buf_index < 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -676,7 +685,7 @@ static inline int64_t ichor_sys_uring_prep_read_fixed(uint64_t ring, int64_t fd,
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_prep_write_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
+ICHOR_RT_API int64_t ichor_sys_uring_prep_write_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
     if (ring == 0 || len < 0 || buf_index < 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
@@ -693,7 +702,7 @@ static inline int64_t ichor_sys_uring_prep_write_fixed(uint64_t ring, int64_t fd
     return 0;
 }
 
-static inline int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait_nr) {
+ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait_nr) {
     if (ring == 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t to_submit = ctx->pending_sqes;
@@ -713,11 +722,11 @@ static inline int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wai
     return (int64_t)r;
 }
 
-static inline int64_t ichor_sys_uring_submit(uint64_t ring) {
+ICHOR_RT_API int64_t ichor_sys_uring_submit(uint64_t ring) {
     return ichor_sys_uring_submit_and_wait(ring, 0);
 }
 
-static inline int64_t ichor_sys_uring_peek_cqe(uint64_t ring, uint64_t out_buf) {
+ICHOR_RT_API int64_t ichor_sys_uring_peek_cqe(uint64_t ring, uint64_t out_buf) {
     if (ring == 0 || out_buf == 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t head = atomic_load_explicit(ctx->cq_head, memory_order_relaxed);
@@ -732,7 +741,7 @@ static inline int64_t ichor_sys_uring_peek_cqe(uint64_t ring, uint64_t out_buf) 
     return 1;
 }
 
-static inline int64_t ichor_sys_uring_wait_cqe(uint64_t ring, uint64_t out_buf) {
+ICHOR_RT_API int64_t ichor_sys_uring_wait_cqe(uint64_t ring, uint64_t out_buf) {
     int64_t r = ichor_sys_uring_peek_cqe(ring, out_buf);
     if (r != 0) return r;
     int64_t w = ichor_sys_uring_submit_and_wait(ring, 1);
@@ -742,28 +751,28 @@ static inline int64_t ichor_sys_uring_wait_cqe(uint64_t ring, uint64_t out_buf) 
 
 #else
 /* Non-Linux fallback stubs for io_uring (triggers poll/kqueue backend automatically) */
-static inline bool ichor_sys_uring_probe(void) { return false; }
-static inline uint64_t ichor_sys_uring_create(int64_t entries) { (void)entries; ichor_tls_last_errno = ENOSYS; return 0; }
-static inline int64_t ichor_sys_uring_destroy(uint64_t ring) { (void)ring; return 0; }
-static inline int64_t ichor_sys_uring_register_buffers(uint64_t ring, uint64_t p, uint64_t l, int64_t c) { (void)ring;(void)p;(void)l;(void)c; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_unregister_buffers(uint64_t ring) { (void)ring; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t u) { (void)ring;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_read(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_write(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_readv(uint64_t r, int64_t f, uint64_t p, uint64_t l, int64_t c, int64_t o, uint64_t u) { (void)r;(void)f;(void)p;(void)l;(void)c;(void)o;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_writev(uint64_t r, int64_t f, uint64_t p, uint64_t l, int64_t c, int64_t o, uint64_t u) { (void)r;(void)f;(void)p;(void)l;(void)c;(void)o;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_read_fixed(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, int64_t i, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)i;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_prep_write_fixed(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, int64_t i, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)i;(void)u; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_submit(uint64_t r) { (void)r; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_submit_and_wait(uint64_t r, int64_t w) { (void)r;(void)w; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_peek_cqe(uint64_t r, uint64_t o) { (void)r;(void)o; return -ENOSYS; }
-static inline int64_t ichor_sys_uring_wait_cqe(uint64_t r, uint64_t o) { (void)r;(void)o; return -ENOSYS; }
+ICHOR_RT_API bool ichor_sys_uring_probe(void) { return false; }
+ICHOR_RT_API uint64_t ichor_sys_uring_create(int64_t entries) { (void)entries; ichor_tls_last_errno = ENOSYS; return 0; }
+ICHOR_RT_API int64_t ichor_sys_uring_destroy(uint64_t ring) { (void)ring; return 0; }
+ICHOR_RT_API int64_t ichor_sys_uring_register_buffers(uint64_t ring, uint64_t p, uint64_t l, int64_t c) { (void)ring;(void)p;(void)l;(void)c; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_unregister_buffers(uint64_t ring) { (void)ring; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t u) { (void)ring;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_read(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_write(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_readv(uint64_t r, int64_t f, uint64_t p, uint64_t l, int64_t c, int64_t o, uint64_t u) { (void)r;(void)f;(void)p;(void)l;(void)c;(void)o;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_writev(uint64_t r, int64_t f, uint64_t p, uint64_t l, int64_t c, int64_t o, uint64_t u) { (void)r;(void)f;(void)p;(void)l;(void)c;(void)o;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_read_fixed(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, int64_t i, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)i;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_prep_write_fixed(uint64_t r, int64_t f, uint64_t b, int64_t l, int64_t o, int64_t i, uint64_t u) { (void)r;(void)f;(void)b;(void)l;(void)o;(void)i;(void)u; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_submit(uint64_t r) { (void)r; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t r, int64_t w) { (void)r;(void)w; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_peek_cqe(uint64_t r, uint64_t o) { (void)r;(void)o; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_uring_wait_cqe(uint64_t r, uint64_t o) { (void)r;(void)o; return -ENOSYS; }
 #endif
 
 /* ======================== Portable epoll / kqueue Poll Runtime ======================== */
 #if defined(__linux__)
 
-static inline int64_t ichor_sys_poll_create(void) {
+ICHOR_RT_API int64_t ichor_sys_poll_create(void) {
     int fd = epoll_create1(EPOLL_CLOEXEC);
     if (fd < 0) {
         ichor_tls_last_errno = errno;
@@ -772,7 +781,7 @@ static inline int64_t ichor_sys_poll_create(void) {
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_sys_poll_close(int64_t pfd) {
+ICHOR_RT_API int64_t ichor_sys_poll_close(int64_t pfd) {
     return ichor_sys_close(pfd);
 }
 
@@ -784,7 +793,7 @@ static inline uint32_t ichor_interest_to_epoll(int64_t interest) {
     return ev;
 }
 
-static inline int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
+ICHOR_RT_API int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = ichor_interest_to_epoll(interest);
@@ -796,7 +805,7 @@ static inline int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t intere
     return 0;
 }
 
-static inline int64_t ichor_sys_poll_mod(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
+ICHOR_RT_API int64_t ichor_sys_poll_mod(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = ichor_interest_to_epoll(interest);
@@ -808,7 +817,7 @@ static inline int64_t ichor_sys_poll_mod(int64_t pfd, int64_t fd, int64_t intere
     return 0;
 }
 
-static inline int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
+ICHOR_RT_API int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
     if (epoll_ctl((int)pfd, EPOLL_CTL_DEL, (int)fd, NULL) < 0) {
         ichor_tls_last_errno = errno;
         return -errno;
@@ -816,7 +825,7 @@ static inline int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
     return 0;
 }
 
-static inline int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int64_t max_events, int64_t timeout_ms) {
+ICHOR_RT_API int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int64_t max_events, int64_t timeout_ms) {
     if (max_events <= 0) return 0;
     if (max_events > 64) max_events = 64;
     struct epoll_event evs[64];
@@ -842,7 +851,7 @@ static inline int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int6
 
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 
-static inline int64_t ichor_sys_poll_create(void) {
+ICHOR_RT_API int64_t ichor_sys_poll_create(void) {
     int fd = kqueue();
     if (fd < 0) {
         ichor_tls_last_errno = errno;
@@ -851,11 +860,11 @@ static inline int64_t ichor_sys_poll_create(void) {
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_sys_poll_close(int64_t pfd) {
+ICHOR_RT_API int64_t ichor_sys_poll_close(int64_t pfd) {
     return ichor_sys_close(pfd);
 }
 
-static inline int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
+ICHOR_RT_API int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
     struct kevent changes[2];
     int n = 0;
     uint16_t flags = EV_ADD | EV_ENABLE | ((interest & 4) ? EV_ONESHOT : 0);
@@ -873,11 +882,11 @@ static inline int64_t ichor_sys_poll_add(int64_t pfd, int64_t fd, int64_t intere
     return 0;
 }
 
-static inline int64_t ichor_sys_poll_mod(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
+ICHOR_RT_API int64_t ichor_sys_poll_mod(int64_t pfd, int64_t fd, int64_t interest, uint64_t token) {
     return ichor_sys_poll_add(pfd, fd, interest, token);
 }
 
-static inline int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
+ICHOR_RT_API int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
     struct kevent changes[2];
     EV_SET(&changes[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
     EV_SET(&changes[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
@@ -886,7 +895,7 @@ static inline int64_t ichor_sys_poll_del(int64_t pfd, int64_t fd) {
     return 0;
 }
 
-static inline int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int64_t max_events, int64_t timeout_ms) {
+ICHOR_RT_API int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int64_t max_events, int64_t timeout_ms) {
     if (max_events <= 0) return 0;
     if (max_events > 64) max_events = 64;
     struct kevent evs[64];
@@ -918,11 +927,11 @@ static inline int64_t ichor_sys_poll_wait(int64_t pfd, uint64_t events_out, int6
 }
 
 #else
-static inline int64_t ichor_sys_poll_create(void) { return -ENOSYS; }
-static inline int64_t ichor_sys_poll_close(int64_t pfd) { (void)pfd; return -ENOSYS; }
-static inline int64_t ichor_sys_poll_add(int64_t p, int64_t f, int64_t i, uint64_t t) { (void)p;(void)f;(void)i;(void)t; return -ENOSYS; }
-static inline int64_t ichor_sys_poll_mod(int64_t p, int64_t f, int64_t i, uint64_t t) { (void)p;(void)f;(void)i;(void)t; return -ENOSYS; }
-static inline int64_t ichor_sys_poll_del(int64_t p, int64_t f) { (void)p;(void)f; return -ENOSYS; }
-static inline int64_t ichor_sys_poll_wait(int64_t p, uint64_t o, int64_t m, int64_t t) { (void)p;(void)o;(void)m;(void)t; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_create(void) { return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_close(int64_t pfd) { (void)pfd; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_add(int64_t p, int64_t f, int64_t i, uint64_t t) { (void)p;(void)f;(void)i;(void)t; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_mod(int64_t p, int64_t f, int64_t i, uint64_t t) { (void)p;(void)f;(void)i;(void)t; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_del(int64_t p, int64_t f) { (void)p;(void)f; return -ENOSYS; }
+ICHOR_RT_API int64_t ichor_sys_poll_wait(int64_t p, uint64_t o, int64_t m, int64_t t) { (void)p;(void)o;(void)m;(void)t; return -ENOSYS; }
 #endif
 "#;
