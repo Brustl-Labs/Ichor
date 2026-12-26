@@ -1,0 +1,203 @@
+// benchmarks/io_uring_bench.ichor
+// Reproducible zero-copy I/O benchmark comparing Linux `io_uring` vs `poll` (`epoll`/`kqueue`),
+// plus kernel-space `splice` and `mmap` file scanning — analogous to anomalyco/blood's
+// zero-dependency `bench/io-uring` harness.
+//
+// Prints 6 deterministic integer metrics (one per line):
+//   1. active_uring_supported (1 or 0)
+//   2. uring_file_io_ns       (elapsed ns for 4 MiB batched fixed-buffer file I/O on io_uring, or 0)
+//   3. poll_file_io_ns        (elapsed ns for 4 MiB batched file I/O on poll fallback)
+//   4. socket_pingpong_ns     (elapsed ns for 256 zero-copy 4 KiB socketpair round-trips)
+//   5. splice_4mb_ns          (elapsed ns for 4 MiB kernel-space splice file-to-file copy)
+//   6. mmap_scan_4mb_ns       (elapsed ns for 4 MiB zero-copy mmap checksum scan)
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::sys::poll;
+import std::sys::uring;
+import std::io::traits;
+import std::io::splice;
+import std::fs::mmap;
+
+fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i64) -> i64 {
+    let er = io_engine_create(64, backend_pref);
+    if er.err != 0 { return -1; }
+    let mut eng = er.engine;
+
+    let fd = os_open_temp();
+    if fd < 0 { io_engine_destroy(eng); return -2; }
+
+    let wr = bytes_mut_with_capacity(block_size);
+    let rr = bytes_mut_with_capacity(block_size);
+    let mut wbuf = wr.buf;
+    let rbuf = rr.buf;
+    let mut i = 0;
+    while i < block_size {
+        bytes_mut_put_u8(&mut wbuf, (i * 7 + 1) & 255);
+        i += 1;
+    }
+
+    let vl = iovec_list_new(2);
+    let mut iovs = vl.list;
+    iovec_list_push_raw(&mut iovs, wbuf.ptr, block_size);
+    iovec_list_push_raw(&mut iovs, rbuf.ptr, block_size);
+    io_register_buffers(&mut eng, &iovs);
+
+    let blocks = total_bytes / block_size;
+    let batch = 16;
+
+    let t0 = os_monotonic_ns();
+    // Write 4 MiB in batches of 16 fixed-buffer ops
+    let mut b = 0;
+    while b < blocks {
+        let mut n = 0;
+        while n < batch && (b + n) < blocks {
+            io_prep_write_fixed(&mut eng, fd, wbuf.ptr, block_size, (b + n) * block_size, 0, (b + n) as u64);
+            n += 1;
+        }
+        io_engine_submit_and_wait(&mut eng, n);
+        let mut k = 0;
+        while k < n {
+            io_wait_cqe(&mut eng);
+            k += 1;
+        }
+        b = b + n;
+    }
+    // Read 4 MiB back in batches of 16 fixed-buffer ops
+    b = 0;
+    while b < blocks {
+        let mut n = 0;
+        while n < batch && (b + n) < blocks {
+            io_prep_read_fixed(&mut eng, fd, rbuf.ptr, block_size, (b + n) * block_size, 1, (b + n) as u64);
+            n += 1;
+        }
+        io_engine_submit_and_wait(&mut eng, n);
+        let mut k = 0;
+        while k < n {
+            io_wait_cqe(&mut eng);
+            k += 1;
+        }
+        b = b + n;
+    }
+    let elapsed = os_monotonic_ns() - t0;
+
+    io_unregister_buffers(&mut eng);
+    iovec_list_free(iovs);
+    bytes_mut_free(wbuf);
+    bytes_mut_free(rbuf);
+    os_close(fd);
+    io_engine_destroy(eng);
+    return elapsed;
+}
+
+fn bench_socket_zero_copy(iters: i64, msg_size: i64) -> i64 {
+    let er = io_engine_create(32, io_backend_auto());
+    if er.err != 0 { return -1; }
+    let mut eng = er.engine;
+    let sp = os_socketpair_create(false);
+    if sp.err != 0 { io_engine_destroy(eng); return -2; }
+
+    let wr = bytes_mut_with_capacity(msg_size);
+    let rr = bytes_mut_with_capacity(msg_size);
+    let mut wbuf = wr.buf;
+    let mut rbuf = rr.buf;
+    let mut i = 0;
+    while i < msg_size {
+        bytes_mut_put_u8(&mut wbuf, i & 255);
+        i += 1;
+    }
+
+    let t0 = os_monotonic_ns();
+    let mut k = 0;
+    while k < iters {
+        let wc = zc_write_once(&mut eng, sp.fd0, wbuf, -1);
+        wbuf = wc.buf;
+        bytes_mut_clear(&mut rbuf);
+        let rc = zc_read_once(&mut eng, sp.fd1, rbuf, msg_size, -1);
+        rbuf = rc.buf;
+        k += 1;
+    }
+    let elapsed = os_monotonic_ns() - t0;
+
+    bytes_mut_free(wbuf);
+    bytes_mut_free(rbuf);
+    os_close(sp.fd0);
+    os_close(sp.fd1);
+    io_engine_destroy(eng);
+    return elapsed;
+}
+
+fn bench_splice_and_mmap(total_bytes: i64) -> i64 {
+    let src_fd = os_open_temp();
+    let dst_fd = os_open_temp();
+    let chunk = 65536;
+    let cr = bytes_mut_with_capacity(chunk);
+    let mut buf = cr.buf;
+    let mut i = 0;
+    while i < chunk { bytes_mut_put_u8(&mut buf, (i * 13) & 255); i += 1; }
+    let mut off = 0;
+    while off < total_bytes {
+        os_pwrite(src_fd, buf.ptr, chunk, off);
+        off = off + chunk;
+    }
+    bytes_mut_free(buf);
+
+    let t0 = os_monotonic_ns();
+    let sr = splice_fd_to_fd(src_fd, 0, dst_fd, 0, total_bytes);
+    let splice_ns = os_monotonic_ns() - t0;
+    if sr.err != 0 || sr.transferred != total_bytes {
+        os_close(src_fd);
+        os_close(dst_fd);
+        return -1;
+    }
+    println_i64(splice_ns);
+
+    let t1 = os_monotonic_ns();
+    let mr = mmap_open_fd_ro(dst_fd, 0, 0);
+    if mr.err != 0 {
+        os_close(src_fd);
+        os_close(dst_fd);
+        return -2;
+    }
+    let view = mr.view;
+    let sl = mmap_as_slice(&view);
+    let checksum = slice_fnv1a(&sl);
+    mmap_close(view);
+    let mmap_ns = os_monotonic_ns() - t1;
+    if checksum == (0 as u64) {
+        return -3;
+    }
+    println_i64(mmap_ns);
+
+    os_close(src_fd);
+    os_close(dst_fd);
+    return 0;
+}
+
+fn main() -> i64 {
+    let total_bytes = 4 * 1024 * 1024;
+    let block_size = 16384;
+
+    if uring_is_supported() {
+        println_i64(1);
+        let u_ns = bench_file_io_with_backend(io_backend_uring(), total_bytes, block_size);
+        if u_ns < 0 { return 1; }
+        println_i64(u_ns);
+    } else {
+        println_i64(0);
+        println_i64(0);
+    }
+
+    let p_ns = bench_file_io_with_backend(io_backend_poll(), total_bytes, block_size);
+    if p_ns < 0 { return 2; }
+    println_i64(p_ns);
+
+    let s_ns = bench_socket_zero_copy(256, 4096);
+    if s_ns < 0 { return 3; }
+    println_i64(s_ns);
+
+    let sm = bench_splice_and_mmap(total_bytes);
+    if sm != 0 { return 4; }
+    return 0;
+}

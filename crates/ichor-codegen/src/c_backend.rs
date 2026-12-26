@@ -8,9 +8,28 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
+fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("sys_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
-    let mut out = String::with_capacity(8192);
+    let needs_sys = program_uses_sys_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys { 24576 } else { 8192 });
+    if needs_sys {
+        out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
+    }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdio.h>\n");
@@ -126,6 +145,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
     out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
     out.push_str("}\n\n");
+    if needs_sys {
+        out.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+        out.push('\n');
+    }
 
     // Forward declare all user functions
     for func in &mir.functions {
@@ -395,6 +418,7 @@ fn emit_stmt(
                 "mem_write_u8" => "ichor_mem_write_u8".to_string(),
                 "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
                 "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
+                other if other.starts_with("sys_") => format!("ichor_{}", other),
                 other => format!("ichor_fn_{}", other),
             };
             let arg_str: Vec<String> = args.iter().map(emit_operand).collect();

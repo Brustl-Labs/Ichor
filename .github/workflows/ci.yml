@@ -41,3 +41,6 @@ jobs:
 
       - name: Run Blood benchmark harness tests
         run: python3 -m unittest -v benchmarks/test_compare_blood.py
+
+      - name: Run zero-copy io_uring vs poll benchmark
+        run: ./target/release/ichor run benchmarks/io_uring_bench.ichor --release --timings

@@ -1,0 +1,488 @@
+// std/bytes/bytes.ichor
+// Reference-counted zero-copy `Bytes` and uniquely/shared-backed mutable `BytesMut`.
+//
+// Memory layout of backing allocation (header + payload):
+//   [0..8)             : i64 reference count
+//   [8..8 + shared_cap): contiguous byte storage
+//
+// Slicing, splitting, cloning `Bytes`, and freezing `BytesMut` -> `Bytes` perform
+// ZERO extra heap allocations and ZERO data copies.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+
+struct Bytes {
+    shared_ptr: u64,
+    shared_cap: i64,
+    ptr: u64,
+    len: i64,
+}
+
+struct BytesMut {
+    shared_ptr: u64,
+    shared_cap: i64,
+    ptr: u64,
+    len: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
+struct BytesMutCreateResult {
+    buf: BytesMut,
+    err: i64,
+}
+
+struct BytesFreezeResult {
+    bytes: Bytes,
+    alloc: Allocator,
+}
+
+fn bytes_header_size() -> i64 {
+    return 8;
+}
+
+fn bytes_rc_inc(shared_ptr: u64) {
+    if shared_ptr != (0 as u64) {
+        let rc = buf_read_i64(shared_ptr, 0);
+        buf_write_i64(shared_ptr, 0, rc + 1);
+    }
+}
+
+fn bytes_rc_dec_and_maybe_free(alloc: &mut Allocator, shared_ptr: u64, shared_cap: i64) {
+    if shared_ptr == (0 as u64) {
+        return;
+    }
+    let rc = buf_read_i64(shared_ptr, 0);
+    if rc <= 1 {
+        buf_write_i64(shared_ptr, 0, 0);
+        alloc_deallocate(alloc, shared_ptr, layout_array_u8(shared_cap + bytes_header_size()));
+    } else {
+        buf_write_i64(shared_ptr, 0, rc - 1);
+    }
+}
+
+// ============================================================================
+// Bytes (Immutable Reference-Counted Zero-Copy Buffer)
+// ============================================================================
+
+fn bytes_empty() -> Bytes {
+    return Bytes {
+        shared_ptr: 0 as u64,
+        shared_cap: 0,
+        ptr: 0 as u64,
+        len: 0,
+    };
+}
+
+fn bytes_len(b: &Bytes) -> i64 {
+    return b.len;
+}
+
+fn bytes_is_empty(b: &Bytes) -> bool {
+    return b.len <= 0;
+}
+
+fn bytes_refcount(b: &Bytes) -> i64 {
+    if b.shared_ptr == (0 as u64) {
+        return 0;
+    }
+    return buf_read_i64(b.shared_ptr, 0);
+}
+
+fn bytes_as_slice(b: &Bytes) -> Slice {
+    return slice_from_raw(b.ptr, b.len);
+}
+
+fn bytes_cursor(b: &Bytes) -> Cursor {
+    return cursor_new(bytes_as_slice(b));
+}
+
+fn bytes_get(b: &Bytes, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= b.len || b.ptr == (0 as u64) {
+        return none_i64();
+    }
+    return some_i64(buf_read_u8(b.ptr, idx));
+}
+
+// Zero-copy, zero-allocation shallow clone (increments refcount).
+fn bytes_clone(b: &Bytes) -> Bytes {
+    if b.shared_ptr == (0 as u64) || b.len <= 0 {
+        return bytes_empty();
+    }
+    bytes_rc_inc(b.shared_ptr);
+    return Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr,
+        len: b.len,
+    };
+}
+
+// Zero-copy, zero-allocation sub-range view sharing backing storage.
+fn bytes_slice(b: &Bytes, start: i64, end: i64) -> Bytes {
+    if start < 0 || end < start || end > b.len || b.ptr == (0 as u64) || start == end {
+        return bytes_empty();
+    }
+    bytes_rc_inc(b.shared_ptr);
+    return Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr + (start as u64),
+        len: end - start,
+    };
+}
+
+// Splits `b` into [0, at) returned and [at, len) kept in `b`. Zero allocations.
+fn bytes_split_to(b: &mut Bytes, at: i64) -> Bytes {
+    if at <= 0 || b.len <= 0 || b.ptr == (0 as u64) {
+        return bytes_empty();
+    }
+    let mut mid = at;
+    if mid > b.len {
+        mid = b.len;
+    }
+    bytes_rc_inc(b.shared_ptr);
+    let head = Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr,
+        len: mid,
+    };
+    b.ptr = b.ptr + (mid as u64);
+    b.len = b.len - mid;
+    return head;
+}
+
+// Splits `b` into [0, at) kept in `b` and [at, len) returned. Zero allocations.
+fn bytes_split_off(b: &mut Bytes, at: i64) -> Bytes {
+    if at >= b.len || b.len <= 0 || b.ptr == (0 as u64) {
+        return bytes_empty();
+    }
+    let mut mid = at;
+    if mid < 0 {
+        mid = 0;
+    }
+    bytes_rc_inc(b.shared_ptr);
+    let tail = Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr + (mid as u64),
+        len: b.len - mid,
+    };
+    b.len = mid;
+    return tail;
+}
+
+fn bytes_drop(b: Bytes, alloc: &mut Allocator) {
+    bytes_rc_dec_and_maybe_free(alloc, b.shared_ptr, b.shared_cap);
+}
+
+// ============================================================================
+// BytesMut (Mutable Growable Buffer with Zero-Copy Freeze & Split)
+// ============================================================================
+
+fn bytes_mut_new() -> BytesMut {
+    return BytesMut {
+        shared_ptr: 0 as u64,
+        shared_cap: 0,
+        ptr: 0 as u64,
+        len: 0,
+        cap: 0,
+        alloc: allocator_system(),
+    };
+}
+
+fn bytes_mut_new_in(alloc: Allocator) -> BytesMut {
+    return BytesMut {
+        shared_ptr: 0 as u64,
+        shared_cap: 0,
+        ptr: 0 as u64,
+        len: 0,
+        cap: 0,
+        alloc: alloc,
+    };
+}
+
+fn bytes_mut_with_capacity_in(cap: i64, alloc: Allocator) -> BytesMutCreateResult {
+    let mut b = bytes_mut_new_in(alloc);
+    if cap < 0 {
+        return BytesMutCreateResult { buf: b, err: alloc_err_invalid_layout() };
+    }
+    if cap == 0 {
+        return BytesMutCreateResult { buf: b, err: alloc_ok() };
+    }
+    let err = bytes_mut_try_reserve(&mut b, cap);
+    return BytesMutCreateResult { buf: b, err: err };
+}
+
+fn bytes_mut_with_capacity(cap: i64) -> BytesMutCreateResult {
+    return bytes_mut_with_capacity_in(cap, allocator_system());
+}
+
+fn bytes_mut_len(b: &BytesMut) -> i64 {
+    return b.len;
+}
+
+fn bytes_mut_capacity(b: &BytesMut) -> i64 {
+    return b.cap;
+}
+
+fn bytes_mut_remaining_mut(b: &BytesMut) -> i64 {
+    return b.cap - b.len;
+}
+
+fn bytes_mut_is_empty(b: &BytesMut) -> bool {
+    return b.len <= 0;
+}
+
+fn bytes_mut_ptr(b: &BytesMut) -> u64 {
+    return b.ptr;
+}
+
+fn bytes_mut_write_ptr(b: &BytesMut) -> u64 {
+    if b.ptr == (0 as u64) {
+        return 0 as u64;
+    }
+    return b.ptr + (b.len as u64);
+}
+
+fn bytes_mut_as_slice(b: &BytesMut) -> Slice {
+    return slice_from_raw(b.ptr, b.len);
+}
+
+fn bytes_mut_cursor(b: &BytesMut) -> Cursor {
+    return cursor_new(bytes_mut_as_slice(b));
+}
+
+fn bytes_mut_set_len(b: &mut BytesMut, new_len: i64) -> bool {
+    if new_len < 0 || new_len > b.cap {
+        return false;
+    }
+    b.len = new_len;
+    return true;
+}
+
+fn bytes_mut_clear(b: &mut BytesMut) {
+    b.len = 0;
+}
+
+fn bytes_mut_truncate(b: &mut BytesMut, new_len: i64) {
+    if new_len < 0 {
+        b.len = 0;
+    } else if new_len < b.len {
+        b.len = new_len;
+    }
+}
+
+// Advances the start of the buffer by `cnt` bytes in O(1) without copying.
+fn bytes_mut_advance(b: &mut BytesMut, cnt: i64) -> bool {
+    if cnt < 0 || cnt > b.len {
+        return false;
+    }
+    if cnt == 0 {
+        return true;
+    }
+    b.ptr = b.ptr + (cnt as u64);
+    b.len = b.len - cnt;
+    b.cap = b.cap - cnt;
+    return true;
+}
+
+fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
+    if additional < 0 {
+        return alloc_err_invalid_layout();
+    }
+    if additional == 0 {
+        return alloc_ok();
+    }
+    let max_bytes = 4_611_686_018_427_387_903;
+    if additional > max_bytes - b.len {
+        return alloc_err_overflow();
+    }
+    let needed = b.len + additional;
+    if needed <= b.cap {
+        return alloc_ok();
+    }
+
+    let mut new_cap = b.cap;
+    if new_cap < 64 {
+        new_cap = 64;
+    }
+    while new_cap < needed {
+        if new_cap > max_bytes / 2 {
+            new_cap = needed;
+            break;
+        }
+        new_cap = new_cap * 2;
+    }
+
+    let hdr = bytes_header_size();
+    // Fast path: unique owner positioned at base of allocation -> realloc in place.
+    let can_realloc = b.shared_ptr != (0 as u64)
+        && buf_read_i64(b.shared_ptr, 0) == 1
+        && b.ptr == b.shared_ptr + (hdr as u64);
+
+    if can_realloc {
+        let old_shared = b.shared_ptr;
+        let old_lay = layout_array_u8(b.shared_cap + hdr);
+        let new_lay = layout_array_u8(new_cap + hdr);
+        let res = alloc_reallocate(&mut b.alloc, old_shared, old_lay, new_lay);
+        if res.err != 0 {
+            return res.err;
+        }
+        b.shared_ptr = res.ptr;
+        b.shared_cap = new_cap;
+        b.ptr = res.ptr + (hdr as u64);
+        b.cap = new_cap;
+        return alloc_ok();
+    }
+
+    // Otherwise allocate fresh shared block and copy active bytes.
+    let new_lay = layout_array_u8(new_cap + hdr);
+    let res = alloc_allocate(&mut b.alloc, new_lay);
+    if res.err != 0 {
+        return res.err;
+    }
+    buf_write_i64(res.ptr, 0, 1);
+    let new_data_ptr = res.ptr + (hdr as u64);
+    if b.len > 0 && b.ptr != (0 as u64) {
+        buf_copy_bytes(new_data_ptr, b.ptr, b.len);
+    }
+    let old_shared = b.shared_ptr;
+    let old_shared_cap = b.shared_cap;
+    bytes_rc_dec_and_maybe_free(&mut b.alloc, old_shared, old_shared_cap);
+
+    b.shared_ptr = res.ptr;
+    b.shared_cap = new_cap;
+    b.ptr = new_data_ptr;
+    b.cap = new_cap;
+    return alloc_ok();
+}
+
+fn bytes_mut_put_u8(b: &mut BytesMut, val: i64) -> i64 {
+    if b.len == b.cap {
+        let err = bytes_mut_try_reserve(&mut *b, 1);
+        if err != 0 {
+            return err;
+        }
+    }
+    buf_write_u8(b.ptr, b.len, val & 255);
+    b.len = b.len + 1;
+    return alloc_ok();
+}
+
+fn bytes_mut_put_u16_be(b: &mut BytesMut, val: i64) -> i64 {
+    let err = bytes_mut_try_reserve(&mut *b, 2);
+    if err != 0 {
+        return err;
+    }
+    buf_write_u8(b.ptr, b.len, (val >> 8) & 255);
+    buf_write_u8(b.ptr, b.len + 1, val & 255);
+    b.len = b.len + 2;
+    return alloc_ok();
+}
+
+fn bytes_mut_put_u32_be(b: &mut BytesMut, val: i64) -> i64 {
+    let err = bytes_mut_try_reserve(&mut *b, 4);
+    if err != 0 {
+        return err;
+    }
+    buf_write_u8(b.ptr, b.len, (val >> 24) & 255);
+    buf_write_u8(b.ptr, b.len + 1, (val >> 16) & 255);
+    buf_write_u8(b.ptr, b.len + 2, (val >> 8) & 255);
+    buf_write_u8(b.ptr, b.len + 3, val & 255);
+    b.len = b.len + 4;
+    return alloc_ok();
+}
+
+fn bytes_mut_put_u64_be(b: &mut BytesMut, val: i64) -> i64 {
+    let err = bytes_mut_try_reserve(&mut *b, 8);
+    if err != 0 {
+        return err;
+    }
+    let mut i = 0;
+    while i < 8 {
+        let shift = (7 - i) * 8;
+        buf_write_u8(b.ptr, b.len + i, (val >> shift) & 255);
+        i += 1;
+    }
+    b.len = b.len + 8;
+    return alloc_ok();
+}
+
+fn bytes_mut_put_slice(b: &mut BytesMut, src: &Slice) -> i64 {
+    if src.len <= 0 || src.ptr == (0 as u64) {
+        return alloc_ok();
+    }
+    let err = bytes_mut_try_reserve(&mut *b, src.len);
+    if err != 0 {
+        return err;
+    }
+    buf_copy_bytes(b.ptr + (b.len as u64), src.ptr, src.len);
+    b.len = b.len + src.len;
+    return alloc_ok();
+}
+
+// Splits off [0, at) as an immutable zero-copy `Bytes` without reallocating.
+fn bytes_mut_split_to(b: &mut BytesMut, at: i64) -> Bytes {
+    if at <= 0 || b.len <= 0 || b.ptr == (0 as u64) {
+        return bytes_empty();
+    }
+    let mut mid = at;
+    if mid > b.len {
+        mid = b.len;
+    }
+    bytes_rc_inc(b.shared_ptr);
+    let head = Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr,
+        len: mid,
+    };
+    b.ptr = b.ptr + (mid as u64);
+    b.len = b.len - mid;
+    b.cap = b.cap - mid;
+    return head;
+}
+
+// Splits off [at, len) as an immutable zero-copy `Bytes` without reallocating.
+fn bytes_mut_split_off(b: &mut BytesMut, at: i64) -> Bytes {
+    if at >= b.len || b.len <= 0 || b.ptr == (0 as u64) {
+        return bytes_empty();
+    }
+    let mut mid = at;
+    if mid < 0 {
+        mid = 0;
+    }
+    bytes_rc_inc(b.shared_ptr);
+    let tail = Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr + (mid as u64),
+        len: b.len - mid,
+    };
+    b.len = mid;
+    b.cap = mid;
+    return tail;
+}
+
+// Consumes `BytesMut` and freezes it into an immutable `Bytes` with ZERO copies and ZERO allocs.
+fn bytes_mut_freeze(b: BytesMut) -> BytesFreezeResult {
+    let frozen = Bytes {
+        shared_ptr: b.shared_ptr,
+        shared_cap: b.shared_cap,
+        ptr: b.ptr,
+        len: b.len,
+    };
+    return BytesFreezeResult {
+        bytes: frozen,
+        alloc: b.alloc,
+    };
+}
+
+fn bytes_mut_free(b: BytesMut) -> Allocator {
+    let mut alloc = b.alloc;
+    bytes_rc_dec_and_maybe_free(&mut alloc, b.shared_ptr, b.shared_cap);
+    return alloc;
+}
