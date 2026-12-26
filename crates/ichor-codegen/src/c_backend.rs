@@ -10,7 +10,7 @@ use ichor_typeck::{StructInfo, Type};
 
 use crate::{parse_target_feature, SanitizerMode, TargetConfig};
 
-fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
@@ -25,7 +25,7 @@ fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
-fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for l in &func.locals {
             if matches!(&l.ty, Type::Struct(n) if Type::is_lock_guard_struct(n)) {
@@ -45,7 +45,7 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
-fn program_uses_std_rt_intrinsics(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_std_rt_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
@@ -63,11 +63,11 @@ fn program_uses_std_rt_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
-fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
     mir.extern_fns.iter().any(|e| e.name.starts_with("ichor_rt_"))
 }
 
-fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
@@ -117,6 +117,7 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n\n");
+    out.push_str("#define ICHOR_RT_API static inline\n");
     out.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
     out.push('\n');
 
