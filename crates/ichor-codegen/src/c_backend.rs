@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ichor_ast::{BinaryOp, UnaryOp};
@@ -80,6 +80,632 @@ pub(crate) fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
         }
     }
     false
+}
+
+/// Output of multi-CGU C11 code generation: a shared header plus one `.c` translation unit per CGU.
+#[derive(Debug, Clone)]
+pub struct CCguOutput {
+    pub common_header: String,
+    pub cgu_sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimeSlices {
+    needs_sys: bool,
+    needs_sync: bool,
+    needs_std_rt: bool,
+    needs_eco: bool,
+    needs_rt: bool,
+}
+
+impl RuntimeSlices {
+    fn from_mir(mir: &MirProgram) -> Self {
+        Self {
+            needs_sys: program_uses_sys_intrinsics(mir),
+            needs_sync: program_uses_sync_intrinsics(mir),
+            needs_std_rt: program_uses_std_rt_intrinsics(mir),
+            needs_eco: program_uses_eco_intrinsics(mir),
+            needs_rt: program_uses_rt_bridge(mir),
+        }
+    }
+
+    fn any(self) -> bool {
+        self.needs_sys
+            || self.needs_sync
+            || self.needs_std_rt
+            || self.needs_eco
+            || self.needs_rt
+    }
+
+    fn build_runtime_source(self) -> String {
+        let mut rt_src = String::with_capacity(32768);
+        if self.needs_sys {
+            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
+        } else if self.needs_sync {
+            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+        } else if self.needs_eco {
+            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
+        }
+        if self.needs_std_rt {
+            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
+        }
+        rt_src.push_str("#include <stdint.h>\n");
+        rt_src.push_str("#include <stdbool.h>\n");
+        rt_src.push_str("#include <stdio.h>\n");
+        rt_src.push_str("#include <stdlib.h>\n");
+        rt_src.push_str("#include <string.h>\n\n");
+        rt_src.push_str("#define ICHOR_RT_API\n\n");
+        if self.needs_sys {
+            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+            rt_src.push('\n');
+        }
+        if self.needs_sync {
+            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+            rt_src.push('\n');
+        }
+        if self.needs_std_rt {
+            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
+            rt_src.push('\n');
+        }
+        if self.needs_eco {
+            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
+            rt_src.push('\n');
+        }
+        if self.needs_rt {
+            rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+            rt_src.push('\n');
+        }
+        rt_src
+    }
+
+    fn emit_extern_decls(self, out: &mut String) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut emit_from = |src: &str| {
+            for line in src.lines() {
+                if let Some(rest) = line.strip_prefix("ICHOR_RT_API ") {
+                    if let Some(brace_idx) = rest.find('{') {
+                        let sig = rest[..brace_idx].trim();
+                        if !sig.is_empty() && seen.insert(sig.to_string()) {
+                            let _ = writeln!(out, "extern {};", sig);
+                        }
+                    }
+                }
+            }
+        };
+        if self.needs_sys {
+            emit_from(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+        }
+        if self.needs_sync {
+            emit_from(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+        }
+        if self.needs_std_rt {
+            emit_from(crate::std_runtime_c::STD_RUNTIME_BODY);
+        }
+        if self.needs_eco {
+            emit_from(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
+        }
+        if self.needs_rt && seen.insert("void ichor_rt_init_args(int argc, char** argv)".to_string()) {
+            out.push_str("extern void ichor_rt_init_args(int argc, char** argv);\n");
+        }
+        if !seen.is_empty() {
+            out.push('\n');
+        }
+    }
+}
+
+fn fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn compute_runtime_cache_key(
+    rt_src: &str,
+    compiler: &str,
+    opt_level: u8,
+    target: &TargetConfig,
+    sanitizer: SanitizerMode,
+    uses_pthread: bool,
+) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let mut feed = |bytes: &[u8]| {
+        h1 = fnv1a_64(h1, bytes);
+        h1 = fnv1a_64(h1, &[0xff]);
+        h2 = fnv1a_64(h2, bytes);
+        h2 = fnv1a_64(h2, &[0x5a]);
+    };
+    feed(b"ichor-c-rt-cache-v1");
+    feed(compiler.as_bytes());
+    feed(&[opt_level]);
+    if let Some(cpu) = &target.target_cpu {
+        feed(cpu.as_bytes());
+    } else {
+        feed(b"<default-cpu>");
+    }
+    for feat in &target.target_features {
+        feed(feat.as_bytes());
+    }
+    feed(&[if target.fast_math { 1 } else { 0 }]);
+    feed(sanitizer.as_str().as_bytes());
+    feed(&[if uses_pthread { 1 } else { 0 }]);
+    feed(rt_src.as_bytes());
+    format!("{:016x}{:016x}", h1, h2)
+}
+
+fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_map: &HashMap<String, StructInfo>) {
+    // Collect all array types used anywhere in the program so we can emit wrapper typedefs
+    let mut array_typedefs: BTreeMap<String, (Type, usize)> = BTreeMap::new();
+    for s in &mir.structs {
+        for (_, fty) in &s.fields {
+            collect_array_types(fty, &mut array_typedefs);
+        }
+    }
+    for func in &mir.functions {
+        collect_array_types(&func.return_type, &mut array_typedefs);
+        for l in &func.locals {
+            collect_array_types(&l.ty, &mut array_typedefs);
+        }
+    }
+
+    // Forward declare structs
+    for s in &mir.structs {
+        let _ = writeln!(out, "typedef struct ichor_struct_{0} ichor_struct_{0};", s.name);
+    }
+    if !mir.structs.is_empty() {
+        out.push('\n');
+    }
+
+    // Emit array wrapper typedefs (inner types first via simple topological depth sort)
+    let mut arr_list: Vec<(String, Type, usize)> = array_typedefs
+        .into_iter()
+        .map(|(k, (t, n))| (k, t, n))
+        .collect();
+    arr_list.sort_by_key(|(_, t, _)| type_depth(t));
+    for (cname, elem_ty, len) in &arr_list {
+        let elem_c = c_type(elem_ty);
+        let safe_len = (*len).max(1);
+        let _ = writeln!(
+            out,
+            "typedef struct {{ {} data[{}]; }} {};",
+            elem_c, safe_len, cname
+        );
+    }
+    if !arr_list.is_empty() {
+        out.push('\n');
+    }
+
+    // Define structs in topological order (value-embedded struct fields defined before containers)
+    let ordered_structs = topo_sort_structs(&mir.structs, struct_map);
+    for s in &ordered_structs {
+        let sl = mir.layouts.get(&s.name);
+        let is_packed = sl.map(|l| l.repr == ichor_ast::ReprKind::Packed).unwrap_or(false);
+        let explicit_align = sl.and_then(|l| l.explicit_align);
+        if is_packed {
+            let _ = writeln!(out, "struct __attribute__((packed)) ichor_struct_{} {{", s.name);
+        } else {
+            let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
+        }
+        if let Some(layout) = sl {
+            if layout.fields.is_empty() {
+                if let Some(a) = explicit_align {
+                    let _ = writeln!(out, "    _Alignas({}) uint8_t _empty;", a);
+                } else {
+                    out.push_str("    uint8_t _empty;\n");
+                }
+            } else {
+                for (i, fl) in layout.fields.iter().enumerate() {
+                    if i == 0 {
+                        if let Some(a) = explicit_align {
+                            let _ = writeln!(out, "    _Alignas({}) {} {};", a, c_type(&fl.ty), fl.name);
+                            continue;
+                        }
+                    }
+                    let _ = writeln!(out, "    {} {};", c_type(&fl.ty), fl.name);
+                }
+            }
+        } else if s.fields.is_empty() {
+            out.push_str("    uint8_t _empty;\n");
+        } else {
+            for (fname, fty) in &s.fields {
+                let _ = writeln!(out, "    {} {};", c_type(fty), fname);
+            }
+        }
+        out.push_str("};\n\n");
+    }
+
+    // Built-in print & memory intrinsics
+    out.push_str("static inline void ichor_print_i64(int64_t v) { printf(\"%lld\", (long long)v); }\n");
+    out.push_str("static inline void ichor_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
+    out.push_str("static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
+    out.push_str("static inline void ichor_println_f64(double v) { printf(\"%.6f\\n\", v); }\n");
+    out.push_str("static inline void ichor_print_f32(float v) { printf(\"%.6f\", (double)v); }\n");
+    out.push_str("static inline void ichor_println_f32(float v) { printf(\"%.6f\\n\", (double)v); }\n");
+    out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
+    out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
+    out.push_str("static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"assertion failed\\n\"); exit(101); } }\n");
+    out.push_str("static inline void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, \"assertion failed: %lld != %lld\\n\", (long long)a, (long long)b); exit(101); } }\n");
+    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n");
+    out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
+    out.push_str("    (void)align;\n");
+    out.push_str("    if (size <= 0) return 0;\n");
+    out.push_str("    void* p = malloc((size_t)size);\n");
+    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
+    out.push_str("}\n");
+    out.push_str("static inline uint64_t ichor_mem_realloc(uint64_t ptr, int64_t old_size, int64_t new_size, int64_t align) {\n");
+    out.push_str("    (void)old_size; (void)align;\n");
+    out.push_str("    if (new_size <= 0) return 0;\n");
+    out.push_str("    void* p = realloc((void*)(uintptr_t)ptr, (size_t)new_size);\n");
+    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_dealloc(uint64_t ptr, int64_t size, int64_t align) {\n");
+    out.push_str("    (void)size; (void)align;\n");
+    out.push_str("    if (ptr != 0) free((void*)(uintptr_t)ptr);\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t ichor_mem_read_i64(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return ((const int64_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_i64(uint64_t ptr, int64_t idx, int64_t val) {\n");
+    out.push_str("    ((int64_t*)(uintptr_t)ptr)[idx] = val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline uint64_t ichor_mem_read_u64(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return ((const uint64_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {\n");
+    out.push_str("    ((uint64_t*)(uintptr_t)ptr)[idx] = val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t ichor_mem_read_u8(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_u8(uint64_t ptr, int64_t idx, int64_t val) {\n");
+    out.push_str("    ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_copy_bytes(uint64_t dst, uint64_t src, int64_t len) {\n");
+    out.push_str("    if (len > 0) memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len);\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
+    out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
+    out.push_str("}\n\n");
+}
+
+/// Generates a shared C11 header and `M` parallel CGU `.c` translation units (splitting out the
+/// 5 C runtime sources to be linked from the precompiled cached C runtime object).
+pub fn generate_c_cgus(
+    mir: &MirProgram,
+    overflow_checks: bool,
+    codegen_units: Option<usize>,
+    header_name: &str,
+) -> CCguOutput {
+    let slices = RuntimeSlices::from_mir(mir);
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+    let extern_names: HashSet<String> = mir.extern_fns.iter().map(|e| e.name.clone()).collect();
+    let mut fn_param_tys: HashMap<String, Type> = HashMap::new();
+    for func in &mir.functions {
+        if let Some(&pid) = func.params.first() {
+            fn_param_tys.insert(func.name.clone(), func.locals[pid].ty.clone());
+        }
+    }
+
+    // Build common header shared by all C CGUs
+    let mut hdr = String::with_capacity(8192);
+    hdr.push_str("#ifndef ICHOR_COMMON_H\n#define ICHOR_COMMON_H\n");
+    hdr.push_str("#include <stdint.h>\n");
+    hdr.push_str("#include <stdbool.h>\n");
+    hdr.push_str("#include <stddef.h>\n");
+    hdr.push_str("#include <stdio.h>\n");
+    hdr.push_str("#include <stdlib.h>\n");
+    hdr.push_str("#include <string.h>\n\n");
+    hdr.push_str("#define ICHOR_RT_API static inline\n");
+    hdr.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
+    hdr.push('\n');
+
+    emit_common_type_and_helper_defs(&mut hdr, mir, &struct_map);
+
+    // Emit extern prototypes for any active C runtime slices (compiled in cached runtime `.o`)
+    slices.emit_extern_decls(&mut hdr);
+
+    // Emit `extern` declarations for module statics (actual definitions live only in CGU 0)
+    for st in &mir.statics {
+        let qual = if st.mutable { "" } else { "const " };
+        let _ = writeln!(hdr, "extern {}{} ichor_static_{};", qual, c_type(&st.ty), st.name);
+    }
+    if !mir.statics.is_empty() {
+        hdr.push('\n');
+    }
+
+    // Emit extern FFI declarations (including `ichor_rt_*` since RT_BRIDGE_C is in the cached runtime)
+    for ef in &mir.extern_fns {
+        let ret = if ef.return_type == Type::Unit {
+            "void".to_string()
+        } else {
+            c_type(&ef.return_type)
+        };
+        let params = if ef.params.is_empty() {
+            "void".to_string()
+        } else {
+            ef.params
+                .iter()
+                .map(c_type)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(hdr, "extern {} {}({});", ret, ef.name, params);
+    }
+    if !mir.extern_fns.is_empty() {
+        hdr.push('\n');
+    }
+
+    // Forward declare all user functions
+    for func in &mir.functions {
+        emit_fn_sig(&mut hdr, func);
+        hdr.push_str(";\n");
+    }
+    hdr.push('\n');
+
+    // Emit typed pthread trampolines in the shared header
+    let mut emitted_tramps: HashSet<String> = HashSet::new();
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    let worker = callee
+                        .strip_prefix("sync_scope_spawn_typed::")
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"));
+                    if let Some(wname) = worker {
+                        if emitted_tramps.insert(wname.to_string()) {
+                            if let Some(pty) = fn_param_tys.get(wname) {
+                                let cty = c_type(pty);
+                                let _ = writeln!(
+                                    hdr,
+                                    "static __attribute__((unused)) void* __ichor_tramp_{}(void* __raw) {{",
+                                    wname
+                                );
+                                let _ = writeln!(hdr, "    {} __val = *({}*)__raw;", cty, cty);
+                                hdr.push_str("    free(__raw);\n");
+                                let _ = writeln!(hdr, "    ichor_fn_{}(__val);", wname);
+                                hdr.push_str("    return NULL;\n}\n\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hdr.push_str("#endif /* ICHOR_COMMON_H */\n");
+
+    let partitions = crate::cgu::partition_functions(&mir.functions, codegen_units);
+
+    let emit_cgu = |cgu_idx: usize, fn_indices: &[usize]| -> String {
+        let mut out = String::with_capacity(4096);
+        let _ = writeln!(out, "#include \"{}\"\n", header_name);
+
+        // Define module-level statics only in CGU 0 (with external linkage)
+        if cgu_idx == 0 && !mir.statics.is_empty() {
+            for st in &mir.statics {
+                let qual = if st.mutable { "" } else { "const " };
+                let init_str = match st.ty {
+                    Type::Bool => {
+                        if st.init_bool {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }
+                    }
+                    Type::F32 => format!("((float){:.9e})", st.init_float as f32),
+                    Type::F64 => format!("{:.17e}", st.init_float),
+                    _ => format!("{}", st.init_int),
+                };
+                let _ = writeln!(
+                    out,
+                    "{}{} ichor_static_{} = {};",
+                    qual,
+                    c_type(&st.ty),
+                    st.name,
+                    init_str
+                );
+            }
+            out.push('\n');
+        }
+
+        // Emit function bodies for this CGU
+        for &idx in fn_indices {
+            emit_fn_body(
+                &mut out,
+                &mir.functions[idx],
+                &struct_map,
+                &extern_names,
+                &fn_param_tys,
+                overflow_checks,
+            );
+        }
+
+        // Emit C main entry point only in CGU 0
+        if cgu_idx == 0 {
+            if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
+                if slices.needs_std_rt || slices.needs_rt || slices.needs_sys {
+                    out.push_str("int main(int argc, char** argv) {\n");
+                    if slices.needs_std_rt {
+                        out.push_str("    ichor_std_rt_set_args(argc, argv);\n");
+                    }
+                    if slices.needs_rt {
+                        out.push_str("    ichor_rt_init_args(argc, argv);\n");
+                    }
+                    if slices.needs_sys {
+                        out.push_str("    ichor_sys_set_args(argc, argv);\n");
+                    }
+                } else {
+                    out.push_str("int main(void) {\n");
+                }
+                match main_fn.return_type {
+                    Type::Unit => {
+                        out.push_str("    ichor_fn_main();\n    return 0;\n");
+                    }
+                    _ => {
+                        out.push_str("    return (int)ichor_fn_main();\n");
+                    }
+                }
+                out.push_str("}\n");
+            }
+        }
+
+        out
+    };
+
+    let cgu_sources = if partitions.len() <= 1 {
+        vec![emit_cgu(0, &partitions[0])]
+    } else {
+        let struct_map_ref = &struct_map;
+        let extern_names_ref = &extern_names;
+        let fn_param_tys_ref = &fn_param_tys;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = partitions
+                .iter()
+                .enumerate()
+                .map(|(cgu_idx, fn_indices)| {
+                    s.spawn(move || {
+                        let _ = (struct_map_ref, extern_names_ref, fn_param_tys_ref);
+                        emit_cgu(cgu_idx, fn_indices)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("C CGU codegen thread panicked"))
+                .collect()
+        })
+    };
+
+    CCguOutput {
+        common_header: hdr,
+        cgu_sources,
+    }
+}
+
+fn ensure_cached_c_runtime_in_dir(
+    slices: RuntimeSlices,
+    compiler: &str,
+    opt_level: u8,
+    target: &TargetConfig,
+    sanitizer: SanitizerMode,
+    cache_dir: &Path,
+) -> Result<PathBuf, Diagnostic> {
+    let rt_src = slices.build_runtime_source();
+    let uses_pthread = slices.needs_sync || sanitizer == SanitizerMode::Thread;
+    let key = compute_runtime_cache_key(&rt_src, compiler, opt_level, target, sanitizer, uses_pthread);
+    let cache_obj_path = cache_dir.join(format!("ichor_rt_{}.o", key));
+
+    if cache_obj_path
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        return Ok(cache_obj_path);
+    }
+
+    std::fs::create_dir_all(cache_dir).map_err(|e| {
+        Diagnostic::error(
+            "E0401",
+            format!("failed to create C runtime cache directory: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let mut tmp_guard = crate::cgu::TempFileGuard::new();
+    let tmp_c = tmp_guard.track(crate::cgu::unique_temp_path(&cache_obj_path, "rt.c"));
+    let tmp_o = tmp_guard.track(crate::cgu::unique_temp_path(&cache_obj_path, "rt.tmp.o"));
+
+    std::fs::write(&tmp_c, &rt_src).map_err(|e| {
+        Diagnostic::error(
+            "E0401",
+            format!("failed to write temporary C runtime source: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let opt_flag = match opt_level {
+        0 => "-O0",
+        1 => "-O1",
+        2 => "-O2",
+        _ => "-O3",
+    };
+
+    let mut cmd = Command::new(compiler);
+    cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
+    if let Some(cpu) = &target.target_cpu {
+        cmd.arg(format!("-march={}", cpu));
+    }
+    for feat in &target.target_features {
+        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+            if enabled {
+                cmd.arg(format!("-m{}", clang_name));
+            } else {
+                cmd.arg(format!("-mno-{}", clang_name));
+            }
+        }
+    }
+    if target.fast_math {
+        cmd.arg("-ffast-math");
+    } else {
+        cmd.arg("-ffp-contract=off");
+    }
+    if uses_pthread {
+        cmd.arg("-pthread");
+    }
+    for flag in sanitizer.compiler_flags() {
+        cmd.arg(flag);
+    }
+
+    let status = cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
+    let _ = std::fs::remove_file(&tmp_c);
+
+    match status {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(Diagnostic::error(
+                "E0402",
+                format!(
+                    "cached C runtime compilation failed ({}): {}",
+                    compiler,
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Span::dummy(),
+            ));
+        }
+        Err(e) => {
+            return Err(Diagnostic::error(
+                "E0403",
+                format!(
+                    "failed to invoke C compiler `{}` for cached C runtime: {}",
+                    compiler, e
+                ),
+                Span::dummy(),
+            ));
+        }
+    }
+
+    // Atomically publish the compiled runtime object so concurrent processes never observe a
+    // partially written file.
+    if let Err(rename_err) = std::fs::rename(&tmp_o, &cache_obj_path) {
+        if !cache_obj_path
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+        {
+            return Err(Diagnostic::error(
+                "E0401",
+                format!("failed to atomically store cached C runtime object: {}", rename_err),
+                Span::dummy(),
+            ));
+        }
+    }
+
+    Ok(cache_obj_path)
 }
 
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
@@ -1330,6 +1956,7 @@ fn find_sanitizer_c_driver(sanitizer: SanitizerMode) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile_via_c(
     mir: &MirProgram,
     output_path: &Path,
@@ -1338,6 +1965,7 @@ pub fn compile_via_c(
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
     sanitizer: SanitizerMode,
+    codegen_units: Option<usize>,
 ) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
@@ -1352,17 +1980,8 @@ pub fn compile_via_c(
         }
     }
     let codegen_start = std::time::Instant::now();
-    let c_src = generate_c_with_options(mir, overflow_checks);
-    let tmp_c = output_path.with_extension("ichor.c");
-    let tmp_o = output_path.with_extension("ichor.o");
-    std::fs::write(&tmp_c, &c_src).map_err(|e| {
-        Diagnostic::error(
-            "E0401",
-            format!("failed to write temporary C file: {}", e),
-            Span::dummy(),
-        )
-    })?;
 
+    let slices = RuntimeSlices::from_mir(mir);
     let opt_flag = match opt_level {
         0 => "-O0",
         1 => "-O1",
@@ -1370,65 +1989,149 @@ pub fn compile_via_c(
         _ => "-O3",
     };
 
-    let uses_sync = program_uses_sync_intrinsics(mir);
-    let uses_eco = program_uses_eco_intrinsics(mir);
     let compiler = if sanitizer.is_enabled() {
         find_sanitizer_c_driver(sanitizer)
     } else {
         crate::linker::find_c_driver()
     };
-    let mut compile_cmd = Command::new(compiler);
-    compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-    if let Some(cpu) = &target.target_cpu {
-        compile_cmd.arg(format!("-march={}", cpu));
-    }
-    for feat in &target.target_features {
-        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                compile_cmd.arg(format!("-m{}", clang_name));
-            } else {
-                compile_cmd.arg(format!("-mno-{}", clang_name));
-            }
-        }
-    }
-    if target.fast_math {
-        compile_cmd.arg("-ffast-math");
-    } else {
-        compile_cmd.arg("-ffp-contract=off");
-    }
-    if uses_sync || sanitizer == SanitizerMode::Thread {
-        compile_cmd.arg("-pthread");
-    }
-    for flag in sanitizer.compiler_flags() {
-        compile_cmd.arg(flag);
-    }
-    let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
-    let _ = std::fs::remove_file(&tmp_c);
-    let codegen_us = codegen_start.elapsed().as_micros();
 
-    match compile_status {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let _ = std::fs::remove_file(&tmp_o);
-            return Err(Diagnostic::error(
-                "E0402",
-                format!(
-                    "C backend compilation failed ({}): {}",
-                    compiler,
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                Span::dummy(),
-            ));
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_o);
-            return Err(Diagnostic::error(
-                "E0403",
-                format!("failed to invoke C compiler `{}`: {}", compiler, e),
-                Span::dummy(),
-            ));
-        }
+    let mut temp_guard = crate::cgu::TempFileGuard::new();
+    let header_path = temp_guard.track(crate::cgu::unique_temp_path(output_path, "common.h"));
+    let header_name = header_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ichor_common.h")
+        .to_string();
+
+    let c_cgus = generate_c_cgus(mir, overflow_checks, codegen_units, &header_name);
+
+    std::fs::write(&header_path, &c_cgus.common_header).map_err(|e| {
+        Diagnostic::error(
+            "E0401",
+            format!("failed to write temporary C header file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let mut cgu_paths: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(c_cgus.cgu_sources.len());
+    for idx in 0..c_cgus.cgu_sources.len() {
+        let c_path = temp_guard.track(crate::cgu::unique_temp_path(
+            output_path,
+            &format!("cgu{}.c", idx),
+        ));
+        let o_path = temp_guard.track(crate::cgu::unique_temp_path(
+            output_path,
+            &format!("cgu{}.o", idx),
+        ));
+        cgu_paths.push((c_path, o_path));
     }
+
+    let rt_cache_dir = std::env::temp_dir().join("ichor-c-rt-cache");
+
+    let (cgu_results, cached_rt_res): (Vec<Result<(), Diagnostic>>, Result<Option<PathBuf>, Diagnostic>) =
+        std::thread::scope(|s| {
+            let cgu_handles: Vec<_> = c_cgus
+                .cgu_sources
+                .iter()
+                .zip(cgu_paths.iter())
+                .map(|(c_src, (c_path, o_path))| {
+                    s.spawn(move || {
+                        std::fs::write(c_path, c_src).map_err(|e| {
+                            Diagnostic::error(
+                                "E0401",
+                                format!("failed to write temporary C file: {}", e),
+                                Span::dummy(),
+                            )
+                        })?;
+
+                        let mut compile_cmd = Command::new(compiler);
+                        compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
+                        if let Some(cpu) = &target.target_cpu {
+                            compile_cmd.arg(format!("-march={}", cpu));
+                        }
+                        for feat in &target.target_features {
+                            if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+                                if enabled {
+                                    compile_cmd.arg(format!("-m{}", clang_name));
+                                } else {
+                                    compile_cmd.arg(format!("-mno-{}", clang_name));
+                                }
+                            }
+                        }
+                        if target.fast_math {
+                            compile_cmd.arg("-ffast-math");
+                        } else {
+                            compile_cmd.arg("-ffp-contract=off");
+                        }
+                        if slices.needs_sync || sanitizer == SanitizerMode::Thread {
+                            compile_cmd.arg("-pthread");
+                        }
+                        for flag in sanitizer.compiler_flags() {
+                            compile_cmd.arg(flag);
+                        }
+                        let compile_status = compile_cmd
+                            .arg("-c")
+                            .arg("-o")
+                            .arg(o_path)
+                            .arg(c_path)
+                            .output();
+                        let _ = std::fs::remove_file(c_path);
+
+                        match compile_status {
+                            Ok(out) if out.status.success() => Ok(()),
+                            Ok(out) => Err(Diagnostic::error(
+                                "E0402",
+                                format!(
+                                    "C backend compilation failed ({}): {}",
+                                    compiler,
+                                    String::from_utf8_lossy(&out.stderr)
+                                ),
+                                Span::dummy(),
+                            )),
+                            Err(e) => Err(Diagnostic::error(
+                                "E0403",
+                                format!("failed to invoke C compiler `{}`: {}", compiler, e),
+                                Span::dummy(),
+                            )),
+                        }
+                    })
+                })
+                .collect();
+
+            let rt_handle = if slices.any() {
+                let cache_dir_ref = &rt_cache_dir;
+                Some(s.spawn(move || {
+                    ensure_cached_c_runtime_in_dir(
+                        slices,
+                        compiler,
+                        opt_level,
+                        target,
+                        sanitizer,
+                        cache_dir_ref,
+                    )
+                    .map(Some)
+                }))
+            } else {
+                None
+            };
+
+            let cgu_res: Vec<Result<(), Diagnostic>> = cgu_handles
+                .into_iter()
+                .map(|h| h.join().expect("C CGU compile thread panicked"))
+                .collect();
+            let rt_res = match rt_handle {
+                Some(h) => h.join().expect("C runtime cache thread panicked"),
+                None => Ok(None),
+            };
+            (cgu_res, rt_res)
+        });
+
+    let _ = std::fs::remove_file(&header_path);
+    for res in cgu_results {
+        res?;
+    }
+    let cached_rt_obj = cached_rt_res?;
+    let codegen_us = codegen_start.elapsed().as_micros();
 
     let link_start = std::time::Instant::now();
     // When a sanitizer is enabled, use the same C compiler driver (and its
@@ -1450,18 +2153,23 @@ pub fn compile_via_c(
     for flag in sanitizer.link_flags() {
         link_cmd.arg(flag);
     }
-    link_cmd.arg(&tmp_o);
-    if uses_sync || sanitizer == SanitizerMode::Thread {
+    for (_, o_path) in &cgu_paths {
+        link_cmd.arg(o_path);
+    }
+    if let Some(ref rt_obj) = cached_rt_obj {
+        link_cmd.arg(rt_obj);
+    }
+    if slices.needs_sync || sanitizer == SanitizerMode::Thread {
         link_cmd.arg("-pthread");
     }
-    if uses_eco {
+    if slices.needs_eco {
         link_cmd.arg("-ldl").arg("-lm");
     } else if sanitizer.is_enabled() {
         link_cmd.arg("-lm");
     }
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
-    let _ = std::fs::remove_file(&tmp_o);
+    drop(temp_guard);
 
     match link_status {
         Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
@@ -1480,5 +2188,227 @@ pub fn compile_via_c(
             format!("failed to invoke C linker driver `{}`: {}", link_driver, e),
             Span::dummy(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_multi_fn_c_mir() -> MirProgram {
+        let mut functions = Vec::new();
+        for i in 0..6 {
+            let stmts = if i + 1 < 6 {
+                vec![MirStmt::Call {
+                    dest: Some(0),
+                    callee: format!("step_{}", i + 1),
+                    args: vec![Operand::Copy(Place::Local(1))],
+                }]
+            } else {
+                vec![MirStmt::Assign(
+                    Place::Local(0),
+                    Rvalue::Use(Operand::Copy(Place::Local(1))),
+                )]
+            };
+            functions.push(MirFunction {
+                name: format!("step_{}", i),
+                params: vec![1],
+                return_type: Type::I64,
+                multiversion: None,
+                fast_math: false,
+                locals: vec![
+                    LocalDecl {
+                        id: 0,
+                        name: "_ret".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 1,
+                        name: "x".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                ],
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    stmts,
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            });
+        }
+        functions.push(MirFunction {
+            name: "main".to_string(),
+            params: Vec::new(),
+            return_type: Type::I64,
+            multiversion: None,
+            fast_math: false,
+            locals: vec![LocalDecl {
+                id: 0,
+                name: "_ret".to_string(),
+                ty: Type::I64,
+                alias: AliasMeta::default(),
+            }],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(0),
+                    callee: "step_0".to_string(),
+                    args: vec![Operand::ConstInt(10, Type::I64)],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        });
+
+        MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: vec![MirStatic {
+                name: "GLOBAL_X".to_string(),
+                mutable: true,
+                ty: Type::I64,
+                init_int: 99,
+                init_float: 0.0,
+                init_bool: false,
+            }],
+            functions,
+        }
+    }
+
+    #[test]
+    fn parallel_c_cgus_share_header_and_define_statics_only_in_cgu0() {
+        let mir = make_multi_fn_c_mir();
+        let out = generate_c_cgus(&mir, false, Some(3), "shared_test.h");
+        assert_eq!(out.cgu_sources.len(), 3);
+
+        // Common header declares extern static and forward-declares all user functions
+        assert!(out
+            .common_header
+            .contains("extern int64_t ichor_static_GLOBAL_X;"));
+        for i in 0..6 {
+            assert!(out
+                .common_header
+                .contains(&format!("int64_t ichor_fn_step_{}(int64_t _l1);", i)));
+        }
+        assert!(out.common_header.contains("int64_t ichor_fn_main(void);"));
+
+        // CGU 0 defines the static and main()
+        assert!(out.cgu_sources[0].contains("#include \"shared_test.h\""));
+        assert!(out.cgu_sources[0].contains("int64_t ichor_static_GLOBAL_X = 99;"));
+        assert!(out.cgu_sources[0].contains("int main("));
+
+        // Non-zero CGUs include the common header but do NOT define statics or main()
+        for (idx, src) in out.cgu_sources.iter().enumerate().skip(1) {
+            assert!(src.contains("#include \"shared_test.h\""));
+            assert!(
+                !src.contains("ichor_static_GLOBAL_X ="),
+                "CGU {} must not define statics",
+                idx
+            );
+            assert!(
+                !src.contains("int main("),
+                "CGU {} must not define main()",
+                idx
+            );
+        }
+    }
+
+    #[test]
+    fn cached_c_runtime_reuses_object_and_keys_by_flags() {
+        let cache_dir = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_c_rt_cache_unit_test"),
+            "dir",
+        );
+        let slices = RuntimeSlices {
+            needs_sys: false,
+            needs_sync: false,
+            needs_std_rt: true,
+            needs_eco: false,
+            needs_rt: false,
+        };
+        let compiler = crate::linker::find_c_driver();
+        let target = TargetConfig::default();
+
+        let p1 = ensure_cached_c_runtime_in_dir(
+            slices,
+            compiler,
+            2,
+            &target,
+            SanitizerMode::None,
+            &cache_dir,
+        )
+        .expect("first runtime build should succeed");
+        assert!(p1.exists());
+        let mtime1 = std::fs::metadata(&p1).unwrap().modified().unwrap();
+
+        // Second call with identical parameters must hit the cache (same path, unchanged mtime)
+        let p2 = ensure_cached_c_runtime_in_dir(
+            slices,
+            compiler,
+            2,
+            &target,
+            SanitizerMode::None,
+            &cache_dir,
+        )
+        .expect("second runtime lookup should hit cache");
+        assert_eq!(p1, p2);
+        let mtime2 = std::fs::metadata(&p2).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2);
+
+        // Changing opt_level must produce a distinct cache entry
+        let p3 = ensure_cached_c_runtime_in_dir(
+            slices,
+            compiler,
+            0,
+            &target,
+            SanitizerMode::None,
+            &cache_dir,
+        )
+        .expect("opt_level=0 runtime build should succeed");
+        assert_ne!(p1, p3);
+        assert!(p3.exists());
+
+        // Changing target / sanitizer must produce distinct cache keys
+        let k_default = compute_runtime_cache_key("src", compiler, 2, &target, SanitizerMode::None, false);
+        let k_san = compute_runtime_cache_key("src", compiler, 2, &target, SanitizerMode::Address, false);
+        let mut target_fm = target.clone();
+        target_fm.fast_math = true;
+        let k_fm = compute_runtime_cache_key("src", compiler, 2, &target_fm, SanitizerMode::None, false);
+        assert_ne!(k_default, k_san);
+        assert_ne!(k_default, k_fm);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn compile_via_c_multi_cgu_links_and_runs_executable() {
+        let mir = make_multi_fn_c_mir();
+        let resolved = crate::linker::resolve_linker(None).expect("resolve host linker");
+        let out_bin = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_c_multi_cgu_bin"),
+            "exe",
+        );
+
+        let result = compile_via_c(
+            &mir,
+            &out_bin,
+            2,
+            false,
+            &TargetConfig::default(),
+            &resolved,
+            SanitizerMode::None,
+            Some(3),
+        );
+        assert!(result.is_ok(), "multi-CGU C compile failed: {:?}", result.err());
+        let status = Command::new(&out_bin)
+            .status()
+            .expect("run multi-CGU C executable");
+        assert_eq!(status.code(), Some(10));
+        let _ = std::fs::remove_file(&out_bin);
     }
 }
