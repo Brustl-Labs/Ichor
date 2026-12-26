@@ -1,0 +1,1032 @@
+use std::collections::HashMap;
+
+use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_typeck::Type;
+
+use crate::{BasicBlock, BlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirStmt, Operand, Place, Rvalue, Terminator};
+
+/// Performs MIR-level optimizations: constant folding, algebraic simplification,
+/// intra-block constant/copy propagation, temporary coalescing, dead-store elimination,
+/// CFG jump threading, and bounded small-function inlining.
+pub fn optimize_mir(mir: &mut MirProgram) {
+    for func in &mut mir.functions {
+        optimize_function(func);
+    }
+
+    // Run up to 2 rounds of bounded inlining (handles small helper chains like a -> b -> c)
+    for _ in 0..2 {
+        if inline_small_functions(mir) {
+            for func in &mut mir.functions {
+                optimize_function(func);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn optimize_function(func: &mut MirFunction) {
+    for _pass in 0..4 {
+        let mut changed = false;
+
+        let addr_taken = compute_addr_taken(func);
+
+        // 1. Constant folding & algebraic simplification
+        for bb in &mut func.blocks {
+            for stmt in &mut bb.stmts {
+                if let MirStmt::Assign(_, rval) = stmt {
+                    if fold_and_simplify_rvalue(rval, &func.locals) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Intra-block constant & copy propagation
+        if propagate_copies_and_consts(func, &addr_taken) {
+            changed = true;
+        }
+
+        // 3. Re-fold after propagation
+        for bb in &mut func.blocks {
+            for stmt in &mut bb.stmts {
+                if let MirStmt::Assign(_, rval) = stmt {
+                    if fold_and_simplify_rvalue(rval, &func.locals) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Adjacent temporary coalescing: `_t = rval; x = _t;` -> `x = rval;`
+        if coalesce_temps(func, &addr_taken) {
+            changed = true;
+        }
+
+        // 5. Dead store elimination
+        if eliminate_dead_stores(func, &addr_taken) {
+            changed = true;
+        }
+
+        // 6. CFG simplification (constant branches + jump threading)
+        if simplify_cfg(func) {
+            changed = true;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn place_root_local(place: &Place) -> LocalId {
+    match place {
+        Place::Local(lid) | Place::Deref(lid) => *lid,
+        Place::Field { base, .. } | Place::Index { base, .. } => place_root_local(base),
+    }
+}
+
+fn compute_addr_taken(func: &MirFunction) -> Vec<bool> {
+    let mut taken = vec![false; func.locals.len()];
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            if let MirStmt::Assign(_, Rvalue::Ref { place, .. }) = stmt {
+                let root = place_root_local(place);
+                if root < taken.len() {
+                    taken[root] = true;
+                }
+            }
+        }
+    }
+    taken
+}
+
+fn operand_type(op: &Operand, locals: &[LocalDecl]) -> Option<Type> {
+    match op {
+        Operand::ConstInt(_, ty) => Some(ty.clone()),
+        Operand::ConstFloat(_) => Some(Type::F64),
+        Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::Unit => Some(Type::Unit),
+        Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
+            locals.get(*lid).map(|d| d.ty.clone())
+        }
+        _ => None,
+    }
+}
+
+fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
+    match rval {
+        Rvalue::Unary(UnaryOp::Neg, Operand::ConstInt(v, ty)) => {
+            *rval = Rvalue::Use(Operand::ConstInt(v.wrapping_neg(), ty.clone()));
+            return true;
+        }
+        Rvalue::Unary(UnaryOp::Not, Operand::ConstBool(b)) => {
+            *rval = Rvalue::Use(Operand::ConstBool(!*b));
+            return true;
+        }
+        Rvalue::Unary(UnaryOp::Neg, Operand::ConstFloat(f)) => {
+            *rval = Rvalue::Use(Operand::ConstFloat(-*f));
+            return true;
+        }
+        Rvalue::Binary(op, Operand::ConstInt(a, ty), Operand::ConstInt(b, _)) => {
+            let is_unsigned = matches!(ty, Type::U64);
+            let folded = match op {
+                BinaryOp::Add => Some(Operand::ConstInt(a.wrapping_add(*b), ty.clone())),
+                BinaryOp::Sub => Some(Operand::ConstInt(a.wrapping_sub(*b), ty.clone())),
+                BinaryOp::Mul => Some(Operand::ConstInt(a.wrapping_mul(*b), ty.clone())),
+                BinaryOp::Div if *b != 0 => {
+                    if is_unsigned {
+                        Some(Operand::ConstInt(((*a as u64) / (*b as u64)) as i64, ty.clone()))
+                    } else if !(*a == i64::MIN && *b == -1) {
+                        Some(Operand::ConstInt(a.wrapping_div(*b), ty.clone()))
+                    } else {
+                        None
+                    }
+                }
+                BinaryOp::Rem if *b != 0 => {
+                    if is_unsigned {
+                        Some(Operand::ConstInt(((*a as u64) % (*b as u64)) as i64, ty.clone()))
+                    } else if !(*a == i64::MIN && *b == -1) {
+                        Some(Operand::ConstInt(a.wrapping_rem(*b), ty.clone()))
+                    } else {
+                        None
+                    }
+                }
+                BinaryOp::Eq => Some(Operand::ConstBool(a == b)),
+                BinaryOp::Ne => Some(Operand::ConstBool(a != b)),
+                BinaryOp::Lt => Some(Operand::ConstBool(if is_unsigned {
+                    (*a as u64) < (*b as u64)
+                } else {
+                    a < b
+                })),
+                BinaryOp::Le => Some(Operand::ConstBool(if is_unsigned {
+                    (*a as u64) <= (*b as u64)
+                } else {
+                    a <= b
+                })),
+                BinaryOp::Gt => Some(Operand::ConstBool(if is_unsigned {
+                    (*a as u64) > (*b as u64)
+                } else {
+                    a > b
+                })),
+                BinaryOp::Ge => Some(Operand::ConstBool(if is_unsigned {
+                    (*a as u64) >= (*b as u64)
+                } else {
+                    a >= b
+                })),
+                BinaryOp::BitAnd => Some(Operand::ConstInt(*a & *b, ty.clone())),
+                BinaryOp::BitOr => Some(Operand::ConstInt(*a | *b, ty.clone())),
+                BinaryOp::BitXor => Some(Operand::ConstInt(*a ^ *b, ty.clone())),
+                BinaryOp::Shl => {
+                    let sh = (*b as u32) & 63;
+                    Some(Operand::ConstInt(a.wrapping_shl(sh), ty.clone()))
+                }
+                BinaryOp::Shr => {
+                    let sh = (*b as u32) & 63;
+                    if is_unsigned {
+                        Some(Operand::ConstInt(((*a as u64) >> sh) as i64, ty.clone()))
+                    } else {
+                        Some(Operand::ConstInt(a.wrapping_shr(sh), ty.clone()))
+                    }
+                }
+                _ => None,
+            };
+            if let Some(opnd) = folded {
+                *rval = Rvalue::Use(opnd);
+                return true;
+            }
+        }
+        Rvalue::Binary(op, Operand::ConstBool(a), Operand::ConstBool(b)) => {
+            let folded = match op {
+                BinaryOp::And => Some(Operand::ConstBool(*a && *b)),
+                BinaryOp::Or => Some(Operand::ConstBool(*a || *b)),
+                BinaryOp::Eq => Some(Operand::ConstBool(a == b)),
+                BinaryOp::Ne => Some(Operand::ConstBool(a != b)),
+                _ => None,
+            };
+            if let Some(opnd) = folded {
+                *rval = Rvalue::Use(opnd);
+                return true;
+            }
+        }
+        // Algebraic identities & strength reduction
+        Rvalue::Binary(op, lhs, rhs) => {
+            // rhs is constant int
+            if let Operand::ConstInt(v, ty) = rhs {
+                let v = *v;
+                let ty = ty.clone();
+                match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr if v == 0 => {
+                        *rval = Rvalue::Use(lhs.clone());
+                        return true;
+                    }
+                    BinaryOp::Mul | BinaryOp::Div if v == 1 => {
+                        *rval = Rvalue::Use(lhs.clone());
+                        return true;
+                    }
+                    BinaryOp::Mul | BinaryOp::BitAnd if v == 0 => {
+                        *rval = Rvalue::Use(Operand::ConstInt(0, ty));
+                        return true;
+                    }
+                    BinaryOp::Mul if v > 1 && (v as u64).is_power_of_two() => {
+                        let shift = v.trailing_zeros() as i64;
+                        *rval = Rvalue::Binary(
+                            BinaryOp::Shl,
+                            lhs.clone(),
+                            Operand::ConstInt(shift, ty),
+                        );
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            // lhs is constant int (commutative ops)
+            if let Operand::ConstInt(v, ty) = lhs {
+                let v = *v;
+                let ty = ty.clone();
+                match op {
+                    BinaryOp::Add | BinaryOp::BitOr | BinaryOp::BitXor if v == 0 => {
+                        *rval = Rvalue::Use(rhs.clone());
+                        return true;
+                    }
+                    BinaryOp::Mul if v == 1 => {
+                        *rval = Rvalue::Use(rhs.clone());
+                        return true;
+                    }
+                    BinaryOp::Mul | BinaryOp::BitAnd if v == 0 => {
+                        *rval = Rvalue::Use(Operand::ConstInt(0, ty));
+                        return true;
+                    }
+                    BinaryOp::Mul if v > 1 && (v as u64).is_power_of_two() => {
+                        let shift = v.trailing_zeros() as i64;
+                        *rval = Rvalue::Binary(
+                            BinaryOp::Shl,
+                            rhs.clone(),
+                            Operand::ConstInt(shift, ty),
+                        );
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            // Boolean identities
+            if let Operand::ConstBool(b) = rhs {
+                match (*op, *b) {
+                    (BinaryOp::And, true) | (BinaryOp::Or, false) => {
+                        *rval = Rvalue::Use(lhs.clone());
+                        return true;
+                    }
+                    (BinaryOp::And, false) => {
+                        *rval = Rvalue::Use(Operand::ConstBool(false));
+                        return true;
+                    }
+                    (BinaryOp::Or, true) => {
+                        *rval = Rvalue::Use(Operand::ConstBool(true));
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            // x - x == 0, x ^ x == 0 for copy locals
+            if let (Operand::Copy(Place::Local(a)), Operand::Copy(Place::Local(b))) = (&*lhs, &*rhs) {
+                if a == b {
+                    if let Some(ty) = operand_type(lhs, locals) {
+                        match *op {
+                            BinaryOp::Sub | BinaryOp::BitXor => {
+                                *rval = Rvalue::Use(Operand::ConstInt(0, ty));
+                                return true;
+                            }
+                            BinaryOp::BitAnd | BinaryOp::BitOr => {
+                                *rval = Rvalue::Use(lhs.clone());
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn resolve_env(op: &Operand, env: &HashMap<LocalId, Operand>, locals: &[LocalDecl]) -> Option<Operand> {
+    let lid = match op {
+        Operand::Copy(Place::Local(l)) => *l,
+        Operand::Move(l) if locals.get(*l).map(|d| d.ty.is_copy()).unwrap_or(false) => *l,
+        _ => return None,
+    };
+    let mut cur = env.get(&lid)?.clone();
+    for _ in 0..4 {
+        match &cur {
+            Operand::Copy(Place::Local(next)) => {
+                if *next == lid {
+                    break;
+                }
+                if let Some(deeper) = env.get(next) {
+                    cur = deeper.clone();
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(cur)
+}
+
+fn subst_operand(op: &mut Operand, env: &HashMap<LocalId, Operand>, locals: &[LocalDecl]) -> bool {
+    if let Some(rep) = resolve_env(op, env, locals) {
+        *op = rep;
+        return true;
+    }
+    if let Operand::Copy(place) = op {
+        return subst_place_indices(place, env, locals);
+    }
+    false
+}
+
+fn subst_place_indices(place: &mut Place, env: &HashMap<LocalId, Operand>, locals: &[LocalDecl]) -> bool {
+    match place {
+        Place::Local(_) | Place::Deref(_) => false,
+        Place::Field { base, .. } => subst_place_indices(base, env, locals),
+        Place::Index { base, index, .. } => {
+            let c1 = subst_place_indices(base, env, locals);
+            let c2 = subst_operand(index, env, locals);
+            c1 || c2
+        }
+    }
+}
+
+fn invalidate_local(env: &mut HashMap<LocalId, Operand>, target: LocalId) {
+    env.remove(&target);
+    env.retain(|_, val| !matches!(val, Operand::Copy(Place::Local(l)) | Operand::Move(l) if *l == target));
+}
+
+fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
+    let mut changed = false;
+    let locals = &func.locals;
+
+    for bb in &mut func.blocks {
+        let mut env: HashMap<LocalId, Operand> = HashMap::new();
+
+        for stmt in &mut bb.stmts {
+            match stmt {
+                MirStmt::Drop(lid) => {
+                    invalidate_local(&mut env, *lid);
+                }
+                MirStmt::Call { dest, args, .. } => {
+                    for arg in args.iter_mut() {
+                        if subst_operand(arg, &env, locals) {
+                            changed = true;
+                        }
+                    }
+                    if let Some(d) = *dest {
+                        invalidate_local(&mut env, d);
+                    }
+                }
+                MirStmt::Assign(place, rval) => {
+                    if subst_place_indices(place, &env, locals) {
+                        changed = true;
+                    }
+                    match rval {
+                        Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) | Rvalue::BoxNew { value: op, .. } | Rvalue::ArrayRepeat { value: op, .. } => {
+                            if subst_operand(op, &env, locals) {
+                                changed = true;
+                            }
+                        }
+                        Rvalue::Binary(_, l, r) => {
+                            if subst_operand(l, &env, locals) {
+                                changed = true;
+                            }
+                            if subst_operand(r, &env, locals) {
+                                changed = true;
+                            }
+                        }
+                        Rvalue::Ref { place: rp, .. } => {
+                            if subst_place_indices(rp, &env, locals) {
+                                changed = true;
+                            }
+                        }
+                        Rvalue::StructInit { fields, .. } => {
+                            for (_, fop) in fields.iter_mut() {
+                                if subst_operand(fop, &env, locals) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        Rvalue::ArrayInit { elems, .. } => {
+                            for e in elems.iter_mut() {
+                                if subst_operand(e, &env, locals) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Update env based on written place
+                    match place {
+                        Place::Local(dst) => {
+                            let dst = *dst;
+                            invalidate_local(&mut env, dst);
+                            if !addr_taken[dst] && locals[dst].ty.is_copy() && is_scalar_type(&locals[dst].ty) {
+                                if let Rvalue::Use(op) = rval {
+                                    match op {
+                                        Operand::ConstInt(_, _) | Operand::ConstBool(_) | Operand::ConstFloat(_) => {
+                                            env.insert(dst, op.clone());
+                                        }
+                                        Operand::Copy(Place::Local(src)) | Operand::Move(src)
+                                            if *src != dst
+                                                && !addr_taken[*src]
+                                                && locals[*src].ty.is_copy()
+                                                && is_scalar_type(&locals[*src].ty) =>
+                                        {
+                                            env.insert(dst, Operand::Copy(Place::Local(*src)));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let root = place_root_local(place);
+                            invalidate_local(&mut env, root);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Substitute in terminator
+        match &mut bb.terminator {
+            Terminator::Branch { cond, .. } => {
+                if subst_operand(cond, &env, locals) {
+                    changed = true;
+                }
+            }
+            Terminator::Return(Some(op)) => {
+                if subst_operand(op, &env, locals) {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    changed
+}
+
+fn is_scalar_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I64 | Type::I32 | Type::U64 | Type::F64 | Type::Bool | Type::Unit | Type::Ref { .. } | Type::Box(_)
+    )
+}
+
+fn count_local_reads(func: &MirFunction) -> Vec<usize> {
+    let mut reads = vec![0usize; func.locals.len()];
+
+    fn visit_place_reads(place: &Place, reads: &mut [usize], is_write_target: bool) {
+        match place {
+            Place::Local(lid) => {
+                if !is_write_target && *lid < reads.len() {
+                    reads[*lid] += 1;
+                }
+            }
+            Place::Deref(lid) => {
+                if *lid < reads.len() {
+                    reads[*lid] += 1;
+                }
+            }
+            Place::Field {
+                base, through_ptr, ..
+            } => {
+                visit_place_reads(base, reads, is_write_target && !*through_ptr);
+            }
+            Place::Index {
+                base,
+                index,
+                through_ptr,
+                ..
+            } => {
+                visit_place_reads(base, reads, is_write_target && !*through_ptr);
+                visit_operand_reads(index, reads);
+            }
+        }
+    }
+
+    fn visit_operand_reads(op: &Operand, reads: &mut [usize]) {
+        match op {
+            Operand::Copy(place) => visit_place_reads(place, reads, false),
+            Operand::Move(lid) => {
+                if *lid < reads.len() {
+                    reads[*lid] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Drop(lid) => {
+                    if *lid < reads.len() {
+                        reads[*lid] += 1;
+                    }
+                }
+                MirStmt::Call { args, .. } => {
+                    for a in args {
+                        visit_operand_reads(a, &mut reads);
+                    }
+                }
+                MirStmt::Assign(place, rval) => {
+                    visit_place_reads(place, &mut reads, true);
+                    match rval {
+                        Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) | Rvalue::BoxNew { value: op, .. } | Rvalue::ArrayRepeat { value: op, .. } => {
+                            visit_operand_reads(op, &mut reads);
+                        }
+                        Rvalue::Binary(_, l, r) => {
+                            visit_operand_reads(l, &mut reads);
+                            visit_operand_reads(r, &mut reads);
+                        }
+                        Rvalue::Ref { place: rp, .. } => {
+                            visit_place_reads(rp, &mut reads, false);
+                        }
+                        Rvalue::StructInit { fields, .. } => {
+                            for (_, fop) in fields {
+                                visit_operand_reads(fop, &mut reads);
+                            }
+                        }
+                        Rvalue::ArrayInit { elems, .. } => {
+                            for e in elems {
+                                visit_operand_reads(e, &mut reads);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match &bb.terminator {
+            Terminator::Branch { cond, .. } => visit_operand_reads(cond, &mut reads),
+            Terminator::Return(Some(op)) => visit_operand_reads(op, &mut reads),
+            _ => {}
+        }
+    }
+
+    reads
+}
+
+fn coalesce_temps(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
+    let reads = count_local_reads(func);
+    let mut changed = false;
+
+    for bb in &mut func.blocks {
+        let mut i = 0;
+        while i + 1 < bb.stmts.len() {
+            let can_coalesce = match (&bb.stmts[i], &bb.stmts[i + 1]) {
+                (
+                    MirStmt::Assign(Place::Local(tmp), rval),
+                    MirStmt::Assign(Place::Local(dst), Rvalue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(src))),
+                ) if *tmp == *src
+                    && *tmp != *dst
+                    && !addr_taken[*tmp]
+                    && reads[*tmp] == 1
+                    && func.locals[*tmp].ty == func.locals[*dst].ty
+                    && (is_scalar_type(&func.locals[*dst].ty)
+                        || matches!(rval, Rvalue::ArrayRepeat { .. } | Rvalue::ArrayInit { .. } | Rvalue::StructInit { .. })) =>
+                {
+                    true
+                }
+                (
+                    MirStmt::Call { dest: Some(tmp), .. },
+                    MirStmt::Assign(Place::Local(dst), Rvalue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(src))),
+                ) if *tmp == *src
+                    && *tmp != *dst
+                    && !addr_taken[*tmp]
+                    && reads[*tmp] == 1
+                    && func.locals[*tmp].ty == func.locals[*dst].ty =>
+                {
+                    true
+                }
+                _ => false,
+            };
+
+            if can_coalesce {
+                let dst_lid = match &bb.stmts[i + 1] {
+                    MirStmt::Assign(Place::Local(dst), _) => *dst,
+                    _ => unreachable!(),
+                };
+                match &mut bb.stmts[i] {
+                    MirStmt::Assign(Place::Local(tmp), _) => *tmp = dst_lid,
+                    MirStmt::Call { dest: Some(tmp), .. } => *tmp = dst_lid,
+                    _ => unreachable!(),
+                }
+                bb.stmts.remove(i + 1);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    changed
+}
+
+fn is_pure_rvalue(rval: &Rvalue) -> bool {
+    match rval {
+        Rvalue::BoxNew { .. } => false,
+        Rvalue::Binary(BinaryOp::Div | BinaryOp::Rem, _, _) => false,
+        _ => true,
+    }
+}
+
+fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
+    let reads = count_local_reads(func);
+    let mut changed = false;
+
+    for bb in &mut func.blocks {
+        let before = bb.stmts.len();
+        bb.stmts.retain(|stmt| match stmt {
+            MirStmt::Assign(Place::Local(lid), rval) => {
+                if reads[*lid] == 0 && !addr_taken[*lid] && is_pure_rvalue(rval) {
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        });
+        if bb.stmts.len() != before {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn simplify_cfg(func: &mut MirFunction) -> bool {
+    let mut changed = false;
+
+    // 1. Fold constant branches & degenerate branches
+    for bb in &mut func.blocks {
+        match bb.terminator {
+            Terminator::Branch {
+                cond: Operand::ConstBool(b),
+                then_bb,
+                else_bb,
+            } => {
+                bb.terminator = Terminator::Goto(if b { then_bb } else { else_bb });
+                changed = true;
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } if then_bb == else_bb => {
+                bb.terminator = Terminator::Goto(then_bb);
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Jump threading through empty Goto-only blocks
+    let jump_target: Vec<Option<BlockId>> = func
+        .blocks
+        .iter()
+        .map(|bb| {
+            if bb.stmts.is_empty() && !bb.is_loop_header {
+                if let Terminator::Goto(t) = bb.terminator {
+                    if t != bb.id {
+                        return Some(t);
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+
+    let resolve_target = |mut t: BlockId| -> BlockId {
+        for _ in 0..8 {
+            if let Some(next) = jump_target.get(t).copied().flatten() {
+                t = next;
+            } else {
+                break;
+            }
+        }
+        t
+    };
+
+    for bb in &mut func.blocks {
+        match &mut bb.terminator {
+            Terminator::Goto(t) => {
+                let nt = resolve_target(*t);
+                if nt != *t {
+                    *t = nt;
+                    changed = true;
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                let nt = resolve_target(*then_bb);
+                let ne = resolve_target(*else_bb);
+                if nt != *then_bb || ne != *else_bb {
+                    *then_bb = nt;
+                    *else_bb = ne;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    changed
+}
+
+fn is_inlineable_callee(func: &MirFunction) -> bool {
+    if func.name == "main" {
+        return false;
+    }
+    if func.blocks.is_empty() || func.blocks.len() > 8 {
+        return false;
+    }
+    let total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
+    if total_stmts > 20 {
+        return false;
+    }
+    if !is_scalar_type(&func.return_type) {
+        return false;
+    }
+    for l in &func.locals {
+        if !is_scalar_type(&l.ty) {
+            return false;
+        }
+    }
+    for bb in &func.blocks {
+        if bb.is_loop_header {
+            return false;
+        }
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Drop(_) => return false,
+                MirStmt::Call { callee, .. } => {
+                    // Reject self-recursion and builtin/non-leaf calls so inlining stays strictly bounded
+                    if callee == &func.name {
+                        return false;
+                    }
+                    return false;
+                }
+                MirStmt::Assign(_, Rvalue::Ref { .. } | Rvalue::BoxNew { .. }) => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn remap_place(place: &Place, base: usize) -> Place {
+    match place {
+        Place::Local(l) => Place::Local(l + base),
+        Place::Deref(l) => Place::Deref(l + base),
+        Place::Field {
+            base: b,
+            struct_name,
+            field,
+            through_ptr,
+        } => Place::Field {
+            base: Box::new(remap_place(b, base)),
+            struct_name: struct_name.clone(),
+            field: field.clone(),
+            through_ptr: *through_ptr,
+        },
+        Place::Index {
+            base: b,
+            index,
+            through_ptr,
+            array_len,
+        } => Place::Index {
+            base: Box::new(remap_place(b, base)),
+            index: Box::new(remap_operand(index, base)),
+            through_ptr: *through_ptr,
+            array_len: *array_len,
+        },
+    }
+}
+
+fn remap_operand(op: &Operand, base: usize) -> Operand {
+    match op {
+        Operand::ConstInt(v, ty) => Operand::ConstInt(*v, ty.clone()),
+        Operand::ConstFloat(f) => Operand::ConstFloat(*f),
+        Operand::ConstBool(b) => Operand::ConstBool(*b),
+        Operand::Unit => Operand::Unit,
+        Operand::Copy(p) => Operand::Copy(remap_place(p, base)),
+        Operand::Move(l) => Operand::Move(l + base),
+    }
+}
+
+fn remap_rvalue(rval: &Rvalue, base: usize) -> Rvalue {
+    match rval {
+        Rvalue::Use(op) => Rvalue::Use(remap_operand(op, base)),
+        Rvalue::Unary(u, op) => Rvalue::Unary(*u, remap_operand(op, base)),
+        Rvalue::Binary(b, l, r) => Rvalue::Binary(*b, remap_operand(l, base), remap_operand(r, base)),
+        Rvalue::Ref { mutable, place } => Rvalue::Ref {
+            mutable: *mutable,
+            place: remap_place(place, base),
+        },
+        Rvalue::Cast(op, ty) => Rvalue::Cast(remap_operand(op, base), ty.clone()),
+        Rvalue::BoxNew { value, inner_ty } => Rvalue::BoxNew {
+            value: remap_operand(value, base),
+            inner_ty: inner_ty.clone(),
+        },
+        Rvalue::StructInit { name, fields } => Rvalue::StructInit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), remap_operand(v, base)))
+                .collect(),
+        },
+        Rvalue::ArrayInit { elems, elem_ty } => Rvalue::ArrayInit {
+            elems: elems.iter().map(|e| remap_operand(e, base)).collect(),
+            elem_ty: elem_ty.clone(),
+        },
+        Rvalue::ArrayRepeat {
+            value,
+            len,
+            elem_ty,
+        } => Rvalue::ArrayRepeat {
+            value: remap_operand(value, base),
+            len: *len,
+            elem_ty: elem_ty.clone(),
+        },
+    }
+}
+
+fn remap_terminator(term: &Terminator, local_base: usize, block_base: usize) -> Terminator {
+    match term {
+        Terminator::Goto(t) => Terminator::Goto(t + block_base),
+        Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } => Terminator::Branch {
+            cond: remap_operand(cond, local_base),
+            then_bb: then_bb + block_base,
+            else_bb: else_bb + block_base,
+        },
+        Terminator::Return(opt) => Terminator::Return(opt.as_ref().map(|o| remap_operand(o, local_base))),
+        Terminator::Unreachable => Terminator::Unreachable,
+    }
+}
+
+fn inline_small_functions(mir: &mut MirProgram) -> bool {
+    let callees: HashMap<String, MirFunction> = mir
+        .functions
+        .iter()
+        .filter(|f| is_inlineable_callee(f))
+        .map(|f| (f.name.clone(), f.clone()))
+        .collect();
+
+    if callees.is_empty() {
+        return false;
+    }
+
+    let mut any_inlined = false;
+
+    for func in &mut mir.functions {
+        // Avoid blowing up huge generated throughput files
+        let mut total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
+        if total_stmts > 256 {
+            continue;
+        }
+        let fn_name = func.name.clone();
+
+        let mut bb_idx = 0;
+        while bb_idx < func.blocks.len() && total_stmts <= 256 {
+            let call_pos = func.blocks[bb_idx].stmts.iter().position(|stmt| {
+                if let MirStmt::Call { callee, args, .. } = stmt {
+                    callee != &fn_name
+                        && callees
+                            .get(callee)
+                            .map(|cf| cf.params.len() == args.len())
+                            .unwrap_or(false)
+                } else {
+                    false
+                }
+            });
+
+            let Some(pos) = call_pos else {
+                bb_idx += 1;
+                continue;
+            };
+
+            let (dest, callee_name, args) = match func.blocks[bb_idx].stmts[pos].clone() {
+                MirStmt::Call { dest, callee, args } => (dest, callee, args),
+                _ => unreachable!(),
+            };
+            let cf = &callees[&callee_name];
+            let local_base = func.locals.len();
+            for l in &cf.locals {
+                func.locals.push(LocalDecl {
+                    id: l.id + local_base,
+                    name: format!("_inl_{}_{}", callee_name, l.name),
+                    ty: l.ty.clone(),
+                    alias: l.alias,
+                });
+            }
+
+            if cf.blocks.len() == 1 {
+                // Fast single-block inline: splice directly into bb_idx
+                let mut replacement = Vec::with_capacity(cf.params.len() + cf.blocks[0].stmts.len() + 1);
+                for (&pid, arg) in cf.params.iter().zip(args.iter()) {
+                    replacement.push(MirStmt::Assign(
+                        Place::Local(pid + local_base),
+                        Rvalue::Use(arg.clone()),
+                    ));
+                }
+                for cstmt in &cf.blocks[0].stmts {
+                    if let MirStmt::Assign(p, r) = cstmt {
+                        replacement.push(MirStmt::Assign(
+                            remap_place(p, local_base),
+                            remap_rvalue(r, local_base),
+                        ));
+                    }
+                }
+                if let (Some(d), Terminator::Return(Some(ret_op))) =
+                    (dest, &cf.blocks[0].terminator)
+                {
+                    replacement.push(MirStmt::Assign(
+                        Place::Local(d),
+                        Rvalue::Use(remap_operand(ret_op, local_base)),
+                    ));
+                }
+                total_stmts += replacement.len();
+                func.blocks[bb_idx].stmts.splice(pos..=pos, replacement);
+            } else {
+                // Multi-block inline: split bb_idx at `pos`, splice cloned callee CFG, continue at `cont_bb`
+                let after_stmts = func.blocks[bb_idx].stmts.split_off(pos + 1);
+                func.blocks[bb_idx].stmts.pop(); // remove the Call stmt
+                let old_term = std::mem::replace(&mut func.blocks[bb_idx].terminator, Terminator::Unreachable);
+                let old_latch = func.blocks[bb_idx].loop_latch_target.take();
+
+                // Append param assignments to current block
+                for (&pid, arg) in cf.params.iter().zip(args.iter()) {
+                    func.blocks[bb_idx].stmts.push(MirStmt::Assign(
+                        Place::Local(pid + local_base),
+                        Rvalue::Use(arg.clone()),
+                    ));
+                }
+
+                let block_base = func.blocks.len();
+                let cont_bb_id = block_base + cf.blocks.len();
+                func.blocks[bb_idx].terminator = Terminator::Goto(block_base);
+
+                // Clone callee blocks, turning Return into Assign(dest) + Goto(cont_bb_id)
+                for cbb in &cf.blocks {
+                    let mut stmts = Vec::with_capacity(cbb.stmts.len() + 1);
+                    for cstmt in &cbb.stmts {
+                        if let MirStmt::Assign(p, r) = cstmt {
+                            stmts.push(MirStmt::Assign(
+                                remap_place(p, local_base),
+                                remap_rvalue(r, local_base),
+                            ));
+                        }
+                    }
+                    let term = match &cbb.terminator {
+                        Terminator::Return(ret_opt) => {
+                            if let (Some(d), Some(ret_op)) = (dest, ret_opt) {
+                                stmts.push(MirStmt::Assign(
+                                    Place::Local(d),
+                                    Rvalue::Use(remap_operand(ret_op, local_base)),
+                                ));
+                            }
+                            Terminator::Goto(cont_bb_id)
+                        }
+                        other => remap_terminator(other, local_base, block_base),
+                    };
+                    total_stmts += stmts.len();
+                    func.blocks.push(BasicBlock {
+                        id: cbb.id + block_base,
+                        stmts,
+                        terminator: term,
+                        is_loop_header: false,
+                        loop_latch_target: None,
+                    });
+                }
+
+                // Append continuation block with remaining statements & original terminator
+                func.blocks.push(BasicBlock {
+                    id: cont_bb_id,
+                    stmts: after_stmts,
+                    terminator: old_term,
+                    is_loop_header: false,
+                    loop_latch_target: old_latch,
+                });
+            }
+
+            any_inlined = true;
+        }
+    }
+
+    any_inlined
+}

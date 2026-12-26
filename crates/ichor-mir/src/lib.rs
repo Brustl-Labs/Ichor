@@ -1,3 +1,5 @@
+pub mod opt;
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -311,76 +313,10 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     }
 }
 
-/// Performs constant folding and dead-branch simplification on MIR.
+/// Performs MIR-level optimizations (constant folding, copy propagation,
+/// temporary coalescing, dead store elimination, CFG simplification, and small-function inlining).
 pub fn optimize_mir(mir: &mut MirProgram) {
-    for func in &mut mir.functions {
-        for bb in &mut func.blocks {
-            for stmt in &mut bb.stmts {
-                if let MirStmt::Assign(_, rval) = stmt {
-                    fold_rvalue(rval);
-                }
-            }
-            if let Terminator::Branch {
-                cond: Operand::ConstBool(b),
-                then_bb,
-                else_bb,
-            } = bb.terminator
-            {
-                bb.terminator = Terminator::Goto(if b { then_bb } else { else_bb });
-            }
-        }
-    }
-}
-
-fn fold_rvalue(rval: &mut Rvalue) {
-    match rval {
-        Rvalue::Unary(op, Operand::ConstInt(v, ty)) => {
-            if matches!(op, UnaryOp::Neg) {
-                *rval = Rvalue::Use(Operand::ConstInt(v.wrapping_neg(), ty.clone()));
-            }
-        }
-        Rvalue::Unary(UnaryOp::Not, Operand::ConstBool(b)) => {
-            *rval = Rvalue::Use(Operand::ConstBool(!*b));
-        }
-        Rvalue::Unary(UnaryOp::Neg, Operand::ConstFloat(f)) => {
-            *rval = Rvalue::Use(Operand::ConstFloat(-*f));
-        }
-        Rvalue::Binary(op, Operand::ConstInt(a, ty), Operand::ConstInt(b, _)) => {
-            let folded = match op {
-                BinaryOp::Add => Some(Operand::ConstInt(a.wrapping_add(*b), ty.clone())),
-                BinaryOp::Sub => Some(Operand::ConstInt(a.wrapping_sub(*b), ty.clone())),
-                BinaryOp::Mul => Some(Operand::ConstInt(a.wrapping_mul(*b), ty.clone())),
-                BinaryOp::Div if *b != 0 => Some(Operand::ConstInt(a.wrapping_div(*b), ty.clone())),
-                BinaryOp::Rem if *b != 0 => Some(Operand::ConstInt(a.wrapping_rem(*b), ty.clone())),
-                BinaryOp::Eq => Some(Operand::ConstBool(a == b)),
-                BinaryOp::Ne => Some(Operand::ConstBool(a != b)),
-                BinaryOp::Lt => Some(Operand::ConstBool(a < b)),
-                BinaryOp::Le => Some(Operand::ConstBool(a <= b)),
-                BinaryOp::Gt => Some(Operand::ConstBool(a > b)),
-                BinaryOp::Ge => Some(Operand::ConstBool(a >= b)),
-                BinaryOp::BitAnd => Some(Operand::ConstInt(*a & *b, ty.clone())),
-                BinaryOp::BitOr => Some(Operand::ConstInt(*a | *b, ty.clone())),
-                BinaryOp::BitXor => Some(Operand::ConstInt(*a ^ *b, ty.clone())),
-                _ => None,
-            };
-            if let Some(opnd) = folded {
-                *rval = Rvalue::Use(opnd);
-            }
-        }
-        Rvalue::Binary(op, Operand::ConstBool(a), Operand::ConstBool(b)) => {
-            let folded = match op {
-                BinaryOp::And => Some(Operand::ConstBool(*a && *b)),
-                BinaryOp::Or => Some(Operand::ConstBool(*a || *b)),
-                BinaryOp::Eq => Some(Operand::ConstBool(a == b)),
-                BinaryOp::Ne => Some(Operand::ConstBool(a != b)),
-                _ => None,
-            };
-            if let Some(opnd) = folded {
-                *rval = Rvalue::Use(opnd);
-            }
-        }
-        _ => {}
-    }
+    opt::optimize_mir(mir);
 }
 
 struct LoopTargets {
