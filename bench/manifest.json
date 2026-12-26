@@ -88,7 +88,7 @@
           "status": "ready",
           "source": "bench/workloads/hash_agg_1brc/main.ichor",
           "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         },
         "rust": {
           "status": "ready",
@@ -100,7 +100,7 @@
           "status": "ready",
           "source": "bench/workloads/hash_agg_1brc/main.blood",
           "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         }
       }
     },
@@ -122,7 +122,7 @@
           "status": "ready",
           "source": "bench/workloads/stream_log_scan/main.ichor",
           "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         },
         "rust": {
           "status": "ready",
@@ -134,7 +134,7 @@
           "status": "ready",
           "source": "bench/workloads/stream_log_scan/main.blood",
           "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         }
       }
     },
@@ -191,7 +191,7 @@
           "status": "ready",
           "source": "bench/workloads/arena_tree_walk/main.ichor",
           "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         },
         "rust": {
           "status": "ready",
@@ -203,7 +203,7 @@
           "status": "ready",
           "source": "bench/workloads/arena_tree_walk/main.blood",
           "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         }
       }
     }

@@ -1,7 +1,50 @@
 // Domain 4: Memory allocation & data access throughput (arena allocation + tree traversal)
-// Deterministic dataset: arena_graph_v1 (seed=4004, num_nodes=4096, rounds=60)
+// Reads deterministic dataset arena_graph_v1 from disk via mmap + zero-copy Slice parsing.
 
-fn main() {
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::sys::poll;
+import std::fs::mmap;
+
+fn is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+fn parse_i64_range(ptr: u64, start: i64, end: i64) -> i64 {
+    let mut i = start;
+    let mut neg = false;
+    if i < end && buf_read_u8(ptr, i) == 45 {
+        neg = true;
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while i < end {
+        let b = buf_read_u8(ptr, i);
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48);
+        }
+        i += 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn main() -> i64 {
+    if os_args_count() < 2 {
+        return 1;
+    }
+    let path = os_arg_slice(1);
+    if slice_is_empty(&path) {
+        return 1;
+    }
+    let mr = mmap_open_path_ro(&path);
+    if mr.err != 0 {
+        return 1;
+    }
+    let view = mr.view;
+
     let mut left: [i64; 4096] = [-1; 4096];
     let mut right: [i64; 4096] = [-1; 4096];
     let mut weight: [i64; 4096] = [0; 4096];
@@ -9,7 +52,6 @@ fn main() {
     let mut stack: [i64; 4096] = [0; 4096];
 
     // Initialize binary tree topology in arena (parent(i) = (i - 1) / 2)
-    let mut state: i64 = 4004;
     let mut i: i64 = 0;
     while i < 4096 {
         let l = 2 * i + 1;
@@ -24,10 +66,66 @@ fn main() {
         } else {
             right[i] = -1;
         }
-        state = (state * 1103515245 + 12345) & 2147483647;
-        weight[i] = (state % 1024) + 1;
         i += 1;
     }
+
+    let data = mmap_as_slice(&view);
+    let ptr = slice_ptr(&data);
+    let total_len = slice_len(&data);
+    let mut pos: i64 = 0;
+    while pos < total_len {
+        let line_start = pos;
+        while pos < total_len && buf_read_u8(ptr, pos) != 10 {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+            pos += 1;
+        }
+        if line_start >= line_end {
+            continue;
+        }
+        if buf_read_u8(ptr, line_start) == 35 {
+            continue;
+        }
+
+        // Parse: <node_id> <parent_id> <weight>
+        let mut p = line_start;
+        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+        let n_start = p;
+        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+        let n_end = p;
+
+        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+
+        while p < line_end && is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+        let w_start = p;
+        while p < line_end && !is_ws(buf_read_u8(ptr, p)) {
+            p += 1;
+        }
+        let w_end = p;
+
+        if n_end > n_start && w_end > w_start {
+            let node_id = parse_i64_range(ptr, n_start, n_end);
+            let w = parse_i64_range(ptr, w_start, w_end);
+            if node_id >= 0 && node_id < 4096 {
+                weight[node_id] = w;
+            }
+        }
+    }
+
+    mmap_close(view);
 
     let mut total_checksum: i64 = 0;
     let mut round: i64 = 0;
@@ -74,4 +172,5 @@ fn main() {
 
     println_i64(subtree[0]);
     println_i64(total_checksum);
+    return 0;
 }

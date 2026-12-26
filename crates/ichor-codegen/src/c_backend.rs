@@ -309,11 +309,17 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        out.push_str("int main(int argc, char** argv) {\n");
-        if needs_rt {
-            out.push_str("    ichor_rt_init_args(argc, argv);\n");
+        if needs_rt || needs_sys {
+            out.push_str("int main(int argc, char** argv) {\n");
+            if needs_rt {
+                out.push_str("    ichor_rt_init_args(argc, argv);\n");
+            }
+            if needs_sys {
+                out.push_str("    ichor_saved_argc = argc;\n");
+                out.push_str("    ichor_saved_argv = argv;\n");
+            }
         } else {
-            out.push_str("    (void)argc; (void)argv;\n");
+            out.push_str("int main(void) {\n");
         }
         match main_fn.return_type {
             Type::Unit => {

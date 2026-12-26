@@ -18,6 +18,19 @@ fn os_platform_id() -> i64 {
     return sys_platform_id();
 }
 
+fn os_args_count() -> i64 {
+    return sys_args_count();
+}
+
+fn os_arg_slice(index: i64) -> Slice {
+    let ptr = sys_arg_ptr(index);
+    let len = sys_arg_len(index);
+    if ptr == (0 as u64) || len <= 0 {
+        return slice_empty();
+    }
+    return slice_from_raw(ptr, len);
+}
+
 fn os_uring_disabled_by_env() -> bool {
     return sys_uring_disabled_by_env();
 }
