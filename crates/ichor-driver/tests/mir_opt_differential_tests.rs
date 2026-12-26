@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ichor_driver::{compile_source, render_diagnostics, Backend, CompileOptions, EmitKind};
+use ichor_driver::{
+    compile_source, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -17,21 +19,9 @@ fn temp_bin_path(prefix: &str) -> PathBuf {
 }
 
 fn execute_binary(bin: &Path) -> Output {
-    const MAX_ATTEMPTS: usize = 50;
-    for attempt in 0..MAX_ATTEMPTS {
-        match Command::new(bin).output() {
-            Ok(output) => return output,
-            Err(err)
-                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    || err.raw_os_error() == Some(26))
-                    && attempt + 1 < MAX_ATTEMPTS =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
-        }
-    }
-    unreachable!()
+    Command::new(bin)
+        .output_retry()
+        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
 }
 
 fn compile_and_run(

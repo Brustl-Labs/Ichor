@@ -2,6 +2,7 @@ pub mod c_backend;
 pub mod cgu;
 pub mod cranelift_backend;
 pub mod ecosystem_runtime_c;
+pub mod exec;
 pub mod linker;
 pub mod llvm_backend;
 pub mod std_runtime_c;
@@ -18,6 +19,10 @@ use ichor_span::{Diagnostic, Span};
 
 pub use cranelift_backend::{
     compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+};
+pub use exec::{
+    command_output, command_spawn, command_status, is_etxtbsy, retry_on_etxtbsy, ExecCommandExt,
+    DEFAULT_ETXTBSY_MAX_ATTEMPTS,
 };
 pub use x86_64_backend::{
     compile_module_artifact, link_module_artifacts, link_module_artifacts_to_file,

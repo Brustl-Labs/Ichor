@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use ichor_ast::Item;
-use ichor_codegen::CodegenOptions;
+use ichor_codegen::{CodegenOptions, ExecCommandExt};
 use ichor_manifest::{Lockfile, PackageGraph, ResolveOptions, LOCKFILE_FILENAME};
 use ichor_mir::{BasicBlock, LocalDecl, MirFunction, MirProgram, MirStmt, Operand, Terminator};
 use ichor_span::{Diagnostic, Span};
@@ -415,7 +415,7 @@ fn execute_unit_test(
         };
     }
 
-    let output = Command::new(&bin_path).current_dir(&tmp_dir).output();
+    let output = Command::new(&bin_path).current_dir(&tmp_dir).output_retry();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let duration_ms = start.elapsed().as_millis() as u64;
 
@@ -538,7 +538,7 @@ fn execute_legacy_binary(
         };
     }
 
-    let output = Command::new(&bin_path).current_dir(&tmp_dir).output();
+    let output = Command::new(&bin_path).current_dir(&tmp_dir).output_retry();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let duration_ms = start.elapsed().as_millis() as u64;
 

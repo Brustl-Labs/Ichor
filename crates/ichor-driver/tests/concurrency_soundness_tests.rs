@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     check_file, check_source, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
-    SanitizerMode,
+    ExecCommandExt, SanitizerMode,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -47,7 +47,7 @@ fn compile_and_run_ichor(rel_path: &str) -> (i32, String, String) {
     }
 
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute compiled concurrency test binary");
     let _ = std::fs::remove_file(&bin);
 
@@ -90,7 +90,7 @@ fn compile_and_run_under_tsan(rel_path: &str) -> (i32, String, String) {
 
     let run_out = Command::new(&bin)
         .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
-        .output()
+        .output_retry()
         .expect("failed to execute TSan binary");
     let _ = std::fs::remove_file(&bin);
 
@@ -494,7 +494,7 @@ fn main() {
     }
 
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute RAII guard test binary");
     let _ = std::fs::remove_file(&bin);
     assert_eq!(output.status.code(), Some(0));

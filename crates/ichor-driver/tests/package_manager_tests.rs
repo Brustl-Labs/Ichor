@@ -12,7 +12,8 @@ use ichor_driver::{
     build_workspace, check_package, pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock,
     pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics, test_workspace,
     toolchain_install, toolchain_pin, toolchain_verify, AddOptions, Backend, CompileOptions,
-    Lockfile, Manifest, PublishOptions, ResolveOptions, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+    ExecCommandExt, Lockfile, Manifest, PublishOptions, ResolveOptions, LOCKFILE_FILENAME,
+    MANIFEST_FILENAME,
 };
 use ichor_manifest::registry::{pack_package_archive, sparse_index_rel_path};
 
@@ -165,7 +166,9 @@ math_core = { path = "../../pkg/math/core" }
 
     // Execute built app binary
     let cli_bin = ws.join("target/demo_cli");
-    let out = Command::new(&cli_bin).output().expect("run demo_cli");
+    let out = Command::new(&cli_bin)
+        .output_retry()
+        .expect("run demo_cli");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 

@@ -33,12 +33,14 @@ pub use test_runner::{
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
-    compile_module_artifact, compile_module_to_object, cranelift_supports_mir,
-    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once,
+    command_output, command_spawn, command_status, compile_module_artifact,
+    compile_module_to_object, cranelift_supports_mir, default_link_threads,
+    discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
     link_module_artifacts_to_file, link_objects_via_cranelift, mir_uses_c_runtime_intrinsics,
-    native_supports_mir, parse_target_feature, resolve_linker, Backend, CodegenOptions,
-    CodegenResult, ExternalFnSig, LinkerKind, LtoMode, NativeModuleArtifact, PgoMode,
-    ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
+    native_supports_mir, parse_target_feature, resolve_linker, retry_on_etxtbsy, Backend,
+    CodegenOptions, CodegenResult, ExecCommandExt, ExternalFnSig, LinkerKind, LtoMode,
+    NativeModuleArtifact, PgoMode, ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform,
+    DEFAULT_ETXTBSY_MAX_ATTEMPTS, LINKER_ENV_VAR,
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
@@ -1514,7 +1516,7 @@ fn run_test_file_with_discovery(
         let mut test_opts = options.clone();
         test_opts.output_path = Some(out_bin.to_path_buf());
         compile_file_with_graph(file_path, &test_opts, graph)?;
-        let status = std::process::Command::new(out_bin).status();
+        let status = std::process::Command::new(out_bin).status_retry();
         match status {
             Ok(st) if st.success() => return Ok(Some(vec![label.to_string()])),
             Ok(st) => {
@@ -1577,7 +1579,7 @@ fn run_test_file_with_discovery(
     test_opts.output_path = Some(out_bin.to_path_buf());
     compile_ast_to_binary(&ast, &origins, &test_opts, graph)?;
 
-    let status = std::process::Command::new(out_bin).status();
+    let status = std::process::Command::new(out_bin).status_retry();
     match status {
         Ok(st) if st.success() => Ok(Some(test_fns)),
         Ok(st) => Err(vec![Diagnostic::error(

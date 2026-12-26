@@ -4,7 +4,7 @@ use std::process::Command;
 
 use ichor_driver::{
     check_source, check_source_with_options, render_diagnostics_formatted, CheckOptions, ColorMode,
-    OutputFormat, RenderOptions,
+    ExecCommandExt, OutputFormat, RenderOptions,
 };
 use ichor_span::{
     is_valid_snake_case, lookup_code, DiagnosticCategory, DIAGNOSTIC_REGISTRY,
@@ -457,7 +457,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     // 1. JSON format on failing file
     let out_json = Command::new(&bin)
         .args(["check", bad_file.to_str().unwrap(), "--format", "json"])
-        .output()
+        .output_retry()
         .expect("run ichor check --format json");
     assert!(!out_json.status.success());
     let json_val: serde_json::Value =
@@ -469,7 +469,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     // 2. SARIF format on failing file
     let out_sarif = Command::new(&bin)
         .args(["check", bad_file.to_str().unwrap(), "--format=sarif"])
-        .output()
+        .output_retry()
         .expect("run ichor check --format=sarif");
     assert!(!out_sarif.status.success());
     let sarif_val: serde_json::Value =
@@ -485,7 +485,7 @@ fn cli_check_supports_all_formats_and_no_color() {
             "--format=compact",
             "--max-errors=2",
         ])
-        .output()
+        .output_retry()
         .expect("run ichor check --format=compact --max-errors=2");
     assert!(!out_compact.status.success());
     let stderr_str = String::from_utf8_lossy(&out_compact.stderr);
@@ -495,7 +495,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     let out_tty = Command::new(&bin)
         .env("NO_COLOR", "1")
         .args(["check", bad_file.to_str().unwrap(), "--format=tty"])
-        .output()
+        .output_retry()
         .expect("run ichor check --format=tty");
     assert!(!out_tty.status.success());
     let tty_str = String::from_utf8_lossy(&out_tty.stderr);
@@ -507,7 +507,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     std::fs::write(&ok_file, "fn main() {\n    let x: i64 = 42;\n    println_i64(x);\n}\n").unwrap();
     let out_ok = Command::new(&bin)
         .args(["check", ok_file.to_str().unwrap(), "--format", "json"])
-        .output()
+        .output_retry()
         .expect("run ichor check on valid file");
     assert!(out_ok.status.success());
     let ok_json: serde_json::Value =

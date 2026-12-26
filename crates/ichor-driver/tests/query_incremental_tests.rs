@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ichor_driver::{
     check_file_incremental, check_file_with_cache, check_project_incremental, compile_file,
-    Backend, CheckOptions, CompileOptions, EmitKind, FrontendCheckOptions, QueryKey,
+    Backend, CheckOptions, CompileOptions, EmitKind, ExecCommandExt, FrontendCheckOptions,
+    QueryKey,
 };
 use ichor_query::{
     default_resolve_import, load_disk_cache, CacheLoadError, CACHE_FILENAME, CACHE_FORMAT_VERSION,
@@ -337,7 +338,9 @@ fn dev_cached_opts(out_bin: PathBuf, cache_dir: PathBuf) -> CompileOptions {
 }
 
 fn run_binary_stdout(bin: &Path) -> String {
-    let out = Command::new(bin).output().expect("failed to execute binary");
+    let out = Command::new(bin)
+        .output_retry()
+        .expect("failed to execute binary");
     assert!(
         out.status.success(),
         "binary `{}` failed with status {:?}: {}",

@@ -1907,15 +1907,16 @@ fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
         .map(|st| st.success())
         .unwrap_or(false);
     let ok = if compiled_ok {
-        Command::new(&tmp_bin)
-            .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
-            .env("UBSAN_OPTIONS", "halt_on_error=1")
-            .env("TSAN_OPTIONS", "halt_on_error=1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|st| st.success())
-            .unwrap_or(false)
+        crate::command_status(
+            Command::new(&tmp_bin)
+                .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+                .env("UBSAN_OPTIONS", "halt_on_error=1")
+                .env("TSAN_OPTIONS", "halt_on_error=1")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .map(|st| st.success())
+        .unwrap_or(false)
     } else {
         false
     };
@@ -2407,8 +2408,7 @@ mod tests {
             Some(3),
         );
         assert!(result.is_ok(), "multi-CGU C compile failed: {:?}", result.err());
-        let status = Command::new(&out_bin)
-            .status()
+        let status = crate::command_status(&mut Command::new(&out_bin))
             .expect("run multi-CGU C executable");
         assert_eq!(status.code(), Some(10));
         let _ = std::fs::remove_file(&out_bin);

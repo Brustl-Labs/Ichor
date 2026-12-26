@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, SanitizerMode,
+    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
+    ExecCommandExt, SanitizerMode,
 };
 
 static IO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -65,7 +66,9 @@ fn run_ichor_test_file_with_env_and_opt(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let output = cmd.output().expect("failed to run compiled std/io test binary");
+    let output = cmd
+        .output_retry()
+        .expect("failed to run compiled std/io test binary");
     let _ = std::fs::remove_file(&bin);
 
     let code = output.status.code().unwrap_or(-1);
