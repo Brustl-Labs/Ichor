@@ -583,7 +583,7 @@ fn llvm_type(ty: &Type) -> String {
         Type::I64 | Type::U64 => "i64".into(),
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
-        Type::Ref { .. } | Type::Box(_) => "ptr".into(),
+        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) => "ptr".into(),
         Type::Struct(name) => format!("%struct.{}", name),
         Type::Array { elem, len } => format!("[{} x {}]", (*len).max(1), llvm_type(elem)),
         Type::Simd { elem, lanes } => format!("<{} x {}>", lanes, llvm_type(elem)),
@@ -2001,10 +2001,13 @@ impl<'a> FnEmitter<'a> {
     fn emit_place_ptr(&mut self, place: &Place) -> (String, Type) {
         match place {
             Place::Local(lid) => (format!("%_l{}", lid), self.func.locals[*lid].ty.clone()),
+            Place::Static(name) => (format!("@ichor_static_{}", name), Type::I64),
             Place::Deref(lid) => {
                 let ptr_ty = self.func.locals[*lid].ty.clone();
                 let inner_ty = match ptr_ty {
-                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                        *inner
+                    }
                     other => other,
                 };
                 let p = self.fresh();

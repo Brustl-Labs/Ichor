@@ -1,0 +1,6 @@
+[package]
+name = "native_abs"
+version = "0.1.0"
+entry = "src/lib.ichor"
+unsafe = true
+allow_ffi = true

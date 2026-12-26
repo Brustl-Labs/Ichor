@@ -1,0 +1,9 @@
+import safe_math;
+import native_abs;
+
+fn main() -> i64 {
+    let a: i64 = add_pair(10, 20);
+    let b: i64 = ffi_abs(-12);
+    print_i64(a + b);
+    return 0;
+}

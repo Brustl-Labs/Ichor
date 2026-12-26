@@ -25,6 +25,38 @@ pub fn pretty_print_program(program: &Program) -> String {
         match item {
             Item::Struct(s) => write_struct(s, &mut out),
             Item::Function(f) => write_fn(f, &mut out),
+            Item::ExternFn(ef) => {
+                out.push_str(&format!("extern \"{}\" fn {}(", ef.abi, ef.name));
+                for (i, p) in ef.params.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    if p.mutable {
+                        out.push_str("mut ");
+                    }
+                    out.push_str(&p.name);
+                    out.push_str(": ");
+                    write_type(&p.ty, &mut out);
+                }
+                out.push(')');
+                if let Some(ret) = &ef.return_type {
+                    out.push_str(" -> ");
+                    write_type(ret, &mut out);
+                }
+                out.push(';');
+            }
+            Item::Static(st) => {
+                out.push_str("static ");
+                if st.mutable {
+                    out.push_str("mut ");
+                }
+                out.push_str(&st.name);
+                out.push_str(": ");
+                write_type(&st.ty, &mut out);
+                out.push_str(" = ");
+                write_expr(&st.init, &mut out);
+                out.push(';');
+            }
             Item::Import(imp) => {
                 out.push_str("import ");
                 out.push_str(&imp.path.join("::"));
@@ -72,6 +104,9 @@ fn write_fn(f: &FnDef, out: &mut String) {
         }
         out.push_str("]\n");
     }
+    if f.is_unsafe {
+        out.push_str("unsafe ");
+    }
     out.push_str("fn ");
     out.push_str(&f.name);
     out.push('(');
@@ -107,6 +142,14 @@ pub fn write_type(ty: &TypeExpr, out: &mut String) {
                 out.push_str("& ");
             } else {
                 out.push('&');
+            }
+            write_type(inner, out);
+        }
+        TypeExprKind::RawPtr { mutable, inner } => {
+            if *mutable {
+                out.push_str("*mut ");
+            } else {
+                out.push_str("*const ");
             }
             write_type(inner, out);
         }
@@ -358,6 +401,10 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             out.push_str(" as ");
             write_type(ty, out);
             out.push(')');
+        }
+        ExprKind::UnsafeBlock(block) => {
+            out.push_str("unsafe ");
+            write_block(block, 0, out);
         }
     }
 }

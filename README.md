@@ -5,6 +5,7 @@
 ## Core Design Principles
 
 - **Compile-Time Memory Safety (Zero GC)**: Enforces ownership, move semantics, mutability, aliasing XOR mutability (`&T` vs `&mut T`), NLL-style borrow release, dangling-reference rejection, and deterministic RAII `Drop` elaboration at compile time.
+- **Explicit `unsafe` & Default-Deny Capability Manifests**: Restricts raw pointer dereferencing (`E0401`), `unsafe fn` calls (`E0402`), `extern` FFI calls (`E0403`), `static mut` access (`E0404`), and unchecked pointer/reference casts (`E0405`) to explicit `unsafe` blocks, and enforces default-deny, non-inheriting third-party package capabilities (`ichor.toml` / `ichor.lock`, `E0501`–`E0503`). See [SECURITY.md](SECURITY.md) and [docs/unsafe-and-capabilities.md](docs/unsafe-and-capabilities.md).
 - **Multi-Tier Native Backend Architecture**:
   - **`--backend=cranelift` / `--dev` (Pure-Rust Cranelift Dev Backend)**: Lowers Ichor MIR directly to native `x86_64` ELF object files in memory via Cranelift with zero external LLVM build dependencies — delivering fast sub-second dev compiles (~40ms) with full language support (`Box<T>`, structs, arrays, floats, RAII drops).
   - **`--backend=llvm` / `--release` (Textual LLVM 18 IR Release Backend)**: Translates Ichor MIR into LLVM 18 IR with `noalias`, `noundef`, `dereferenceable`, `inbounds`, and `!llvm.loop` vectorization metadata, compiled via host `clang -O3 -march=native` (with optional `--lto=thin` and PGO) for AVX2 + FMA vectorized native executables.
@@ -46,6 +47,7 @@ Ichor source files use the `.ichor` file extension.
 ichor build <file.ichor> [-o <out>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--lto=none|thin] [--pgo-generate[=<dir>]|--pgo-use=<path>] [--emit=tokens|ast|mir|layout|c|llvm-ir|clif] [--cache] [--timings]
 ichor run   <file.ichor> [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--timings]
 ichor check <file.ichor> [--timings]
+ichor audit [path/to/ichor.toml] [--write-lock]
 ```
 
 ## Running Tests

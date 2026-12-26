@@ -1,0 +1,8 @@
+[package]
+name = "granted_app"
+version = "0.1.0"
+entry = "src/main.ichor"
+
+[dependencies]
+safe_math = { path = "deps/safe_math" }
+native_abs = { path = "deps/native_abs", unsafe = true, allow_ffi = true }

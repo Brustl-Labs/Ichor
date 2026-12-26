@@ -233,7 +233,15 @@ pub fn compile_to_executable(
 }
 
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    if !mir.extern_fns.is_empty() || !mir.statics.is_empty() {
+        return true;
+    }
     for func in &mir.functions {
+        for l in &func.locals {
+            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. }) {
+                return true;
+            }
+        }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let ichor_mir::MirStmt::Call { callee, .. } = stmt {

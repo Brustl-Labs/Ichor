@@ -8,8 +8,28 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Function(FnDef),
+    ExternFn(ExternFnDecl),
+    Static(StaticDef),
     Struct(StructDef),
     Import(ImportDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFnDecl {
+    pub abi: String,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticDef {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: TypeExpr,
+    pub init: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +81,7 @@ pub struct Attribute {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub attrs: Vec<Attribute>,
+    pub is_unsafe: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
@@ -87,6 +108,7 @@ pub enum TypeExprKind {
     Named(String),
     Unit,
     Ref { mutable: bool, inner: Box<TypeExpr> },
+    RawPtr { mutable: bool, inner: Box<TypeExpr> },
     Box(Box<TypeExpr>),
     Array { elem: Box<TypeExpr>, len: usize },
     Simd { elem: Box<TypeExpr>, lanes: usize },
@@ -190,6 +212,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    UnsafeBlock(Block),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -17,11 +17,16 @@ pub enum TokenKind {
     True,
     False,
     As,
+    Unsafe,
+    Extern,
+    Static,
+    Const,
 
     // Identifiers & Literals
     Ident(String),
     IntLit(i64),
     FloatLit(f64),
+    StringLit(String),
 
     // Operators
     Plus,
@@ -355,6 +360,48 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     }
                 }
             }
+            b'"' => {
+                let start = pos;
+                pos += 1;
+                let mut val = String::new();
+                let mut closed = false;
+                while pos < len {
+                    let ch = bytes[pos];
+                    if ch == b'"' {
+                        pos += 1;
+                        closed = true;
+                        break;
+                    } else if ch == b'\\' && pos + 1 < len {
+                        pos += 1;
+                        let esc = match bytes[pos] {
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            b'\\' => '\\',
+                            b'"' => '"',
+                            b'0' => '\0',
+                            other => other as char,
+                        };
+                        val.push(esc);
+                        pos += 1;
+                    } else {
+                        val.push(ch as char);
+                        pos += 1;
+                    }
+                }
+                if !closed {
+                    errors.push(Diagnostic::error(
+                        "E0105",
+                        "unterminated string literal",
+                        Span::new(start, len),
+                    ));
+                } else {
+                    tokens.push(Token {
+                        kind: TokenKind::StringLit(val),
+                        span: Span::new(start, pos),
+                    });
+                }
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let start = pos;
                 pos += 1;
@@ -377,6 +424,10 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "true" => TokenKind::True,
                     "false" => TokenKind::False,
                     "as" => TokenKind::As,
+                    "unsafe" => TokenKind::Unsafe,
+                    "extern" => TokenKind::Extern,
+                    "static" => TokenKind::Static,
+                    "const" => TokenKind::Const,
                     _ => TokenKind::Ident(ident.to_string()),
                 };
                 tokens.push(Token { kind, span: Span::new(start, pos) });

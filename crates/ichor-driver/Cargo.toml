@@ -13,3 +13,4 @@ ichor-typeck = { path = "../ichor-typeck" }
 ichor-borrowck = { path = "../ichor-borrowck" }
 ichor-mir = { path = "../ichor-mir" }
 ichor-codegen = { path = "../ichor-codegen" }
+ichor-manifest = { path = "../ichor-manifest" }

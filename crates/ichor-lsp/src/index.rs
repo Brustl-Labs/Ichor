@@ -267,6 +267,12 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Unit => "()".to_string(),
         TypeExprKind::Ref { mutable: false, inner } => format!("&{}", format_type_expr(inner)),
         TypeExprKind::Ref { mutable: true, inner } => format!("&mut {}", format_type_expr(inner)),
+        TypeExprKind::RawPtr { mutable: false, inner } => {
+            format!("*const {}", format_type_expr(inner))
+        }
+        TypeExprKind::RawPtr { mutable: true, inner } => {
+            format!("*mut {}", format_type_expr(inner))
+        }
         TypeExprKind::Box(inner) => format!("Box<{}>", format_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("[{}; {}]", format_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("Simd<{}, {}>", format_type_expr(elem), lanes),
@@ -469,6 +475,17 @@ pub fn build_file_index(
                     &mut index,
                 );
             }
+            Item::ExternFn(ef) => {
+                for param in &ef.params {
+                    visit_type_expr(&param.ty, uri, &mut index);
+                }
+                if let Some(rt) = &ef.return_type {
+                    visit_type_expr(rt, uri, &mut index);
+                }
+            }
+            Item::Static(st) => {
+                visit_type_expr(&st.ty, uri, &mut index);
+            }
         }
     }
 
@@ -489,7 +506,9 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, index: &mut FileIndex) {
                 });
             }
         }
-        TypeExprKind::Ref { inner, .. } | TypeExprKind::Box(inner) => {
+        TypeExprKind::Ref { inner, .. }
+        | TypeExprKind::RawPtr { inner, .. }
+        | TypeExprKind::Box(inner) => {
             visit_type_expr(inner, uri, index);
         }
         TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
@@ -754,6 +773,10 @@ fn visit_expr(
                 visit_expr(arg, uri, tokens, typed, scopes, index);
             }
         }
+        ExprKind::UnsafeBlock(block) => {
+            let mut inner_scopes = scopes.to_vec();
+            visit_block(block, uri, "", tokens, typed, false, &mut inner_scopes, index);
+        }
         ExprKind::IntLit(_) | ExprKind::FloatLit(_) | ExprKind::BoolLit(_) | ExprKind::UnitLit => {}
     }
 }
@@ -869,6 +892,7 @@ pub fn compute_folding_ranges(text: &str, line_index: &LineIndex, program: &Prog
                     }
                 }
             }
+            Item::ExternFn(_) | Item::Static(_) => {}
         }
     }
     if let Some(st) = import_start {

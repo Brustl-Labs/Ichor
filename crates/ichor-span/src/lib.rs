@@ -36,6 +36,7 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub span: Span,
+    pub file: Option<String>,
     pub note: Option<(String, Option<Span>)>,
 }
 
@@ -46,8 +47,14 @@ impl Diagnostic {
             severity: Severity::Error,
             message: message.into(),
             span,
+            file: None,
             note: None,
         }
+    }
+
+    pub fn with_file(mut self, file: impl Into<String>) -> Self {
+        self.file = Some(file.into());
+        self
     }
 
     pub fn with_note(mut self, note: impl Into<String>, span: Option<Span>) -> Self {
@@ -57,15 +64,28 @@ impl Diagnostic {
 
     /// Renders a human-readable diagnostic with line/column numbers and caret highlighting.
     pub fn render(&self, filename: &str, source: &str) -> String {
+        let owned_source: Option<String>;
+        let (eff_filename, eff_source) = match &self.file {
+            Some(f) if f != filename => {
+                if let Ok(s) = std::fs::read_to_string(f) {
+                    owned_source = Some(s);
+                    (f.as_str(), owned_source.as_deref().unwrap())
+                } else {
+                    (f.as_str(), source)
+                }
+            }
+            Some(f) => (f.as_str(), source),
+            None => (filename, source),
+        };
         let mut out = String::new();
         let sev = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        let (line, col, line_text) = line_col_info(source, self.span.start);
+        let (line, col, line_text) = line_col_info(eff_source, self.span.start);
         out.push_str(&format!(
             "{}[{}]: {}\n  --> {}:{}:{}\n",
-            sev, self.code, self.message, filename, line, col
+            sev, self.code, self.message, eff_filename, line, col
         ));
         let line_num = format!("{}", line);
         let pad = " ".repeat(line_num.len());
@@ -83,10 +103,10 @@ impl Diagnostic {
 
         if let Some((note_msg, note_span)) = &self.note {
             if let Some(ns) = note_span {
-                let (nl, nc, _) = line_col_info(source, ns.start);
+                let (nl, nc, _) = line_col_info(eff_source, ns.start);
                 out.push_str(&format!(
                     " {} = note: {} ({}:{}:{})\n",
-                    pad, note_msg, filename, nl, nc
+                    pad, note_msg, eff_filename, nl, nc
                 ));
             } else {
                 out.push_str(&format!(" {} = note: {}\n", pad, note_msg));

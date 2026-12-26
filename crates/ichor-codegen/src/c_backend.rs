@@ -179,6 +179,52 @@ pub fn generate_c(mir: &MirProgram) -> String {
         out.push('\n');
     }
 
+    // Emit static globals
+    for st in &mir.statics {
+        let qual = if st.mutable { "" } else { "const " };
+        let init_str = match st.ty {
+            Type::Bool => if st.init_bool { "true".to_string() } else { "false".to_string() },
+            Type::F32 => format!("((float){:.9e})", st.init_float as f32),
+            Type::F64 => format!("{:.17e}", st.init_float),
+            _ => format!("{}", st.init_int),
+        };
+        let _ = writeln!(
+            out,
+            "static {}{} ichor_static_{} = {};",
+            qual,
+            c_type(&st.ty),
+            st.name,
+            init_str
+        );
+    }
+    if !mir.statics.is_empty() {
+        out.push('\n');
+    }
+
+    // Emit extern FFI declarations
+    let extern_names: std::collections::HashSet<String> =
+        mir.extern_fns.iter().map(|e| e.name.clone()).collect();
+    for ef in &mir.extern_fns {
+        let ret = if ef.return_type == Type::Unit {
+            "void".to_string()
+        } else {
+            c_type(&ef.return_type)
+        };
+        let params = if ef.params.is_empty() {
+            "void".to_string()
+        } else {
+            ef.params
+                .iter()
+                .map(c_type)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "extern {} {}({});", ret, ef.name, params);
+    }
+    if !mir.extern_fns.is_empty() {
+        out.push('\n');
+    }
+
     // Forward declare all user functions
     for func in &mir.functions {
         emit_fn_sig(&mut out, func);
@@ -188,7 +234,7 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit function bodies
     for func in &mir.functions {
-        emit_fn_body(&mut out, func, &struct_map);
+        emit_fn_body(&mut out, func, &struct_map, &extern_names);
     }
 
     // Emit C main entry point calling ichor_fn_main
@@ -255,7 +301,9 @@ fn topo_sort_structs(
 fn type_depth(ty: &Type) -> usize {
     match ty {
         Type::Array { elem, .. } => 1 + type_depth(elem),
-        Type::Box(inner) | Type::Ref { inner, .. } => 1 + type_depth(inner),
+        Type::Box(inner) | Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            1 + type_depth(inner)
+        }
         _ => 0,
     }
 }
@@ -272,7 +320,9 @@ fn collect_array_types(ty: &Type, out: &mut BTreeMap<String, (Type, usize)>) {
             let name = array_typedef_name(elem, *lanes);
             out.entry(name).or_insert_with(|| ((**elem).clone(), *lanes));
         }
-        Type::Box(inner) | Type::Ref { inner, .. } => collect_array_types(inner, out),
+        Type::Box(inner) | Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => {
+            collect_array_types(inner, out)
+        }
         _ => {}
     }
 }
@@ -294,6 +344,8 @@ fn mangle_type(ty: &Type) -> String {
         Type::Struct(s) => format!("S_{}", s),
         Type::Ref { mutable: false, inner } => format!("R_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
+        Type::RawPtr { mutable: false, inner } => format!("P_{}", mangle_type(inner)),
+        Type::RawPtr { mutable: true, inner } => format!("PM_{}", mangle_type(inner)),
         Type::Box(inner) => format!("B_{}", mangle_type(inner)),
         Type::Array { elem, len } => format!("A_{}_{}", mangle_type(elem), len),
         Type::Simd { elem, lanes } => format!("V_{}_{}", mangle_type(elem), lanes),
@@ -321,6 +373,8 @@ fn c_type(ty: &Type) -> String {
         Type::Struct(s) => format!("ichor_struct_{}", s),
         Type::Ref { mutable: false, inner } => format!("const {}*", c_type(inner)),
         Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
+        Type::RawPtr { mutable: false, inner } => format!("const {}*", c_type(inner)),
+        Type::RawPtr { mutable: true, inner } => format!("{}*", c_type(inner)),
         Type::Box(inner) => format!("{}*", c_type(inner)),
         Type::Array { elem, len } => array_typedef_name(elem, *len),
         Type::Simd { elem, lanes } => array_typedef_name(elem, *lanes),
@@ -355,7 +409,12 @@ fn emit_fn_sig(out: &mut String, func: &MirFunction) {
     out.push(')');
 }
 
-fn emit_fn_body(out: &mut String, func: &MirFunction, structs: &HashMap<String, StructInfo>) {
+fn emit_fn_body(
+    out: &mut String,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+    extern_names: &std::collections::HashSet<String>,
+) {
     emit_fn_sig(out, func);
     out.push_str(" {\n");
 
@@ -374,7 +433,7 @@ fn emit_fn_body(out: &mut String, func: &MirFunction, structs: &HashMap<String, 
     for bb in &func.blocks {
         let _ = writeln!(out, "bb{}:;", bb.id);
         for stmt in &bb.stmts {
-            emit_stmt(out, stmt, func, structs);
+            emit_stmt(out, stmt, func, structs, extern_names);
         }
         match &bb.terminator {
             Terminator::Goto(target) => {
@@ -441,6 +500,7 @@ fn emit_stmt(
     stmt: &MirStmt,
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
+    extern_names: &std::collections::HashSet<String>,
 ) {
     match stmt {
         MirStmt::Drop(lid) => {
@@ -469,6 +529,7 @@ fn emit_stmt(
                 "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
                 "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
                 other if other.starts_with("sys_") => format!("ichor_{}", other),
+                other if extern_names.contains(other) => other.to_string(),
                 other => format!("ichor_fn_{}", other),
             };
             let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
@@ -573,6 +634,7 @@ fn emit_stmt(
 fn emit_place(place: &Place) -> String {
     match place {
         Place::Local(lid) => format!("_l{}", lid),
+        Place::Static(name) => format!("ichor_static_{}", name),
         Place::Deref(lid) => format!("(*_l{})", lid),
         Place::Field {
             base,

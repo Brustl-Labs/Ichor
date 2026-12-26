@@ -82,6 +82,7 @@ fn optimize_function(func: &mut MirFunction) {
 fn place_root_local(place: &Place) -> LocalId {
     match place {
         Place::Local(lid) | Place::Deref(lid) => *lid,
+        Place::Static(_) => usize::MAX,
         Place::Field { base, .. } | Place::Index { base, .. } => place_root_local(base),
     }
 }
@@ -349,7 +350,7 @@ fn subst_operand(op: &mut Operand, env: &HashMap<LocalId, Operand>, locals: &[Lo
 
 fn subst_place_indices(place: &mut Place, env: &HashMap<LocalId, Operand>, locals: &[LocalDecl]) -> bool {
     match place {
-        Place::Local(_) | Place::Deref(_) => false,
+        Place::Local(_) | Place::Static(_) | Place::Deref(_) => false,
         Place::Field { base, .. } => subst_place_indices(base, env, locals),
         Place::Index { base, index, .. } => {
             let c1 = subst_place_indices(base, env, locals);
@@ -507,7 +508,15 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
 fn is_scalar_type(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::I64 | Type::I32 | Type::U64 | Type::F64 | Type::Bool | Type::Unit | Type::Ref { .. } | Type::Box(_)
+        Type::I64
+            | Type::I32
+            | Type::U64
+            | Type::F64
+            | Type::Bool
+            | Type::Unit
+            | Type::Ref { .. }
+            | Type::RawPtr { .. }
+            | Type::Box(_)
     )
 }
 
@@ -518,6 +527,7 @@ fn visit_place_reads(place: &Place, reads: &mut [usize], is_write_target: bool) 
                 reads[*lid] += 1;
             }
         }
+        Place::Static(_) => {}
         Place::Deref(lid) => {
             if *lid < reads.len() {
                 reads[*lid] += 1;
@@ -839,6 +849,7 @@ fn is_inlineable_callee(func: &MirFunction) -> bool {
 fn remap_place(place: &Place, base: usize) -> Place {
     match place {
         Place::Local(l) => Place::Local(l + base),
+        Place::Static(s) => Place::Static(s.clone()),
         Place::Deref(l) => Place::Deref(l + base),
         Place::Field {
             base: b,

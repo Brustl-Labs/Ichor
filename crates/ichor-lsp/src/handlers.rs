@@ -307,6 +307,32 @@ pub fn handle_document_symbol(
                     },
                 });
             }
+            Item::ExternFn(ef) => {
+                let r = doc.line_index.span_to_range(&doc.text, ef.span);
+                symbols.push(DocumentSymbol {
+                    name: ef.name.clone(),
+                    detail: Some(format!("extern \"{}\" fn", ef.abi)),
+                    kind: SYMBOL_KIND_FUNCTION,
+                    range: r,
+                    selection_range: r,
+                    children: None,
+                });
+            }
+            Item::Static(st) => {
+                let r = doc.line_index.span_to_range(&doc.text, st.span);
+                symbols.push(DocumentSymbol {
+                    name: st.name.clone(),
+                    detail: Some(if st.mutable {
+                        "static mut".to_string()
+                    } else {
+                        "static".to_string()
+                    }),
+                    kind: SYMBOL_KIND_VARIABLE,
+                    range: r,
+                    selection_range: r,
+                    children: None,
+                });
+            }
         }
     }
 

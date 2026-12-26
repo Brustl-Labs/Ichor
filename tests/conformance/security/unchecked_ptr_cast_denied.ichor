@@ -1,0 +1,7 @@
+// Expected error: E0405 (unchecked pointer/reference cast outside `unsafe`)
+fn main() -> i64 {
+    let x: i64 = 7;
+    let p: *const i64 = &x as *const i64;
+    let _ = p;
+    return 0;
+}

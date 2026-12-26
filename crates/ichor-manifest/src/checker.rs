@@ -1,0 +1,394 @@
+use std::collections::HashSet;
+
+use ichor_ast::{Block, Expr, ExprKind, Item, Stmt, StmtKind, TypeExpr, TypeExprKind};
+use ichor_span::{Diagnostic, Span};
+
+use crate::{HostCapability, PackageGraph, ResolvedPackage};
+
+/// Maps a built-in `sys_*` host intrinsic call to the required `HostCapability`.
+///
+/// Pure memory/computation intrinsics (`mem_*`, `print_i64`, etc.) do not require a host capability.
+pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
+    if !name.starts_with("sys_") {
+        return None;
+    }
+    if name.starts_with("sys_fs_")
+        || matches!(
+            name,
+            "sys_open"
+                | "sys_read"
+                | "sys_write"
+                | "sys_close"
+                | "sys_stat"
+                | "sys_unlink"
+                | "sys_mkdir"
+        )
+    {
+        return Some(HostCapability::Fs);
+    }
+    if name.starts_with("sys_net_")
+        || matches!(
+            name,
+            "sys_socket"
+                | "sys_connect"
+                | "sys_bind"
+                | "sys_listen"
+                | "sys_accept"
+                | "sys_send"
+                | "sys_recv"
+        )
+    {
+        return Some(HostCapability::Net);
+    }
+    if name.starts_with("sys_env_")
+        || matches!(name, "sys_getenv" | "sys_setenv" | "sys_args")
+    {
+        return Some(HostCapability::Env);
+    }
+    if name.starts_with("sys_process_")
+        || matches!(name, "sys_spawn" | "sys_exec" | "sys_kill" | "sys_exit")
+    {
+        return Some(HostCapability::Process);
+    }
+    if name.starts_with("sys_clock_") || matches!(name, "sys_time" | "sys_sleep") {
+        return Some(HostCapability::Clock);
+    }
+    if name.starts_with("sys_uring_")
+        || name.starts_with("sys_poll_")
+        || name.starts_with("sys_epoll_")
+        || name.starts_with("sys_kqueue_")
+        || name.starts_with("sys_io_")
+    {
+        return Some(HostCapability::Io);
+    }
+    Some(HostCapability::Sys)
+}
+
+/// Validates that every package's manifest-declared requested capabilities (`[package]` `unsafe`,
+/// `allow_ffi`, `caps`) are explicitly granted by the root `ichor.toml`.
+pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    for pkg in graph.packages.values() {
+        if pkg.is_root {
+            continue;
+        }
+        let manifest_file = pkg.manifest_path.display().to_string();
+        let dep_desc = pkg.dependency_description();
+
+        if pkg.requested.allow_unsafe && !pkg.granted.allow_unsafe {
+            let span = pkg.requested.unsafe_span.unwrap_or(Span::dummy());
+            diags.push(
+                Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "{} requests `unsafe` capability in its manifest, but root `ichor.toml` does not grant `unsafe = true`",
+                        dep_desc
+                    ),
+                    span,
+                )
+                .with_file(&manifest_file)
+                .with_note(
+                    format!(
+                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `unsafe = true` in the root `ichor.toml`",
+                        pkg.name
+                    ),
+                    None,
+                ),
+            );
+        }
+
+        if pkg.requested.allow_ffi && !pkg.granted.allow_ffi {
+            let span = pkg.requested.ffi_span.unwrap_or(Span::dummy());
+            diags.push(
+                Diagnostic::error(
+                    "E0502",
+                    format!(
+                        "{} requests `allow_ffi` capability in its manifest, but root `ichor.toml` does not grant `allow_ffi = true`",
+                        dep_desc
+                    ),
+                    span,
+                )
+                .with_file(&manifest_file)
+                .with_note(
+                    format!(
+                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `allow_ffi = true` in the root `ichor.toml`",
+                        pkg.name
+                    ),
+                    None,
+                ),
+            );
+        }
+
+        for cap in &pkg.requested.caps {
+            if !pkg.granted.caps.contains(cap) {
+                let span = pkg
+                    .requested
+                    .cap_spans
+                    .get(cap)
+                    .copied()
+                    .unwrap_or(Span::dummy());
+                diags.push(
+                    Diagnostic::error(
+                        "E0503",
+                        format!(
+                            "{} requests host capability `{}` in its manifest, but root `ichor.toml` does not grant `caps = [\"{}\"]`",
+                            dep_desc,
+                            cap.as_str(),
+                            cap.as_str()
+                        ),
+                        span,
+                    )
+                    .with_file(&manifest_file)
+                    .with_note(
+                        format!(
+                            "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `caps = [\"{}\"]` in the root `ichor.toml`",
+                            pkg.name,
+                            cap.as_str()
+                        ),
+                        None,
+                    ),
+                );
+            }
+        }
+    }
+    diags
+}
+
+/// Checks a single AST item belonging to `pkg` in `file_path` against `pkg.granted` capabilities.
+///
+/// `extern_fn_names` is the set of all `extern` function names declared in the compilation unit
+/// so calls to FFI functions are also caught even if declared elsewhere.
+pub fn check_item_capabilities(
+    item: &Item,
+    pkg: &ResolvedPackage,
+    file_path: &str,
+    extern_fn_names: &HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut checker = ItemCapChecker {
+        pkg,
+        file_path,
+        extern_fn_names,
+        diags,
+    };
+    checker.check_item(item);
+}
+
+struct ItemCapChecker<'a> {
+    pkg: &'a ResolvedPackage,
+    file_path: &'a str,
+    extern_fn_names: &'a HashSet<String>,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl<'a> ItemCapChecker<'a> {
+    fn emit_unsafe_denied(&mut self, action: &str, span: Span) {
+        if self.pkg.granted.allow_unsafe {
+            return;
+        }
+        let dep_desc = self.pkg.dependency_description();
+        let note = if self.pkg.is_root {
+            "root package explicitly set `unsafe = false` in `[package]` of `ichor.toml`".to_string()
+        } else {
+            format!(
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `unsafe = true` under `[capabilities.{}]` in the root `ichor.toml`",
+                self.pkg.name
+            )
+        };
+        self.diags.push(
+            Diagnostic::error(
+                "E0501",
+                format!(
+                    "{} is not permitted to {} (missing capability `unsafe`)",
+                    dep_desc, action
+                ),
+                span,
+            )
+            .with_file(self.file_path)
+            .with_note(note, None),
+        );
+    }
+
+    fn emit_ffi_denied(&mut self, action: &str, span: Span) {
+        if self.pkg.granted.allow_ffi {
+            return;
+        }
+        let dep_desc = self.pkg.dependency_description();
+        let note = if self.pkg.is_root {
+            "root package explicitly set `allow_ffi = false` in `[package]` of `ichor.toml`".to_string()
+        } else {
+            format!(
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `allow_ffi = true` under `[capabilities.{}]` in the root `ichor.toml`",
+                self.pkg.name
+            )
+        };
+        self.diags.push(
+            Diagnostic::error(
+                "E0502",
+                format!(
+                    "{} is not permitted to {} (missing capability `allow_ffi`)",
+                    dep_desc, action
+                ),
+                span,
+            )
+            .with_file(self.file_path)
+            .with_note(note, None),
+        );
+    }
+
+    fn emit_host_cap_denied(&mut self, cap: HostCapability, intrinsic: &str, span: Span) {
+        if self.pkg.granted.caps.contains(&cap) {
+            return;
+        }
+        let dep_desc = self.pkg.dependency_description();
+        let note = if self.pkg.is_root {
+            format!(
+                "root package restricted host capabilities in `[package]` of `ichor.toml`; add `\"{}\"` to `caps`",
+                cap.as_str()
+            )
+        } else {
+            format!(
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `caps = [\"{}\"]` under `[capabilities.{}]` in the root `ichor.toml`",
+                cap.as_str(),
+                self.pkg.name
+            )
+        };
+        self.diags.push(
+            Diagnostic::error(
+                "E0503",
+                format!(
+                    "{} is not permitted to call host intrinsic `{}` (missing host capability `{}`)",
+                    dep_desc,
+                    intrinsic,
+                    cap.as_str()
+                ),
+                span,
+            )
+            .with_file(self.file_path)
+            .with_note(note, None),
+        );
+    }
+
+    fn check_item(&mut self, item: &Item) {
+        match item {
+            Item::Function(f) => {
+                if f.is_unsafe {
+                    self.emit_unsafe_denied(&format!("declare `unsafe fn {}`", f.name), f.span);
+                }
+                self.check_block(&f.body);
+            }
+            Item::ExternFn(ef) => {
+                self.emit_ffi_denied(&format!("declare `extern fn {}`", ef.name), ef.span);
+            }
+            Item::Static(st) => {
+                if st.mutable {
+                    self.emit_unsafe_denied(&format!("declare `static mut {}`", st.name), st.span);
+                }
+                self.check_expr(&st.init);
+            }
+            Item::Struct(_) | Item::Import(_) => {}
+        }
+    }
+
+    fn check_block(&mut self, block: &Block) {
+        for stmt in &block.stmts {
+            self.check_stmt(stmt);
+        }
+        if let Some(tail) = &block.tail_expr {
+            self.check_expr(tail);
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Let { init, .. } => self.check_expr(init),
+            StmtKind::Assign { target, value } => {
+                self.check_expr(target);
+                self.check_expr(value);
+            }
+            StmtKind::Return(Some(e)) | StmtKind::Expr(e) => self.check_expr(e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.check_expr(cond);
+                self.check_block(then_block);
+                if let Some(eb) = else_block {
+                    self.check_block(eb);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                self.check_expr(cond);
+                self.check_block(body);
+            }
+        }
+    }
+
+    fn is_raw_ptr_type_expr(ty: &TypeExpr) -> bool {
+        matches!(ty.kind, TypeExprKind::RawPtr { .. })
+    }
+
+    fn check_expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::UnsafeBlock(block) => {
+                self.emit_unsafe_denied("use an `unsafe` block", expr.span);
+                self.check_block(block);
+            }
+            ExprKind::Call { callee, args } => {
+                if self.extern_fn_names.contains(callee) {
+                    self.emit_ffi_denied(&format!("call extern FFI function `{}`", callee), expr.span);
+                }
+                if let Some(cap) = intrinsic_required_capability(callee) {
+                    self.emit_host_cap_denied(cap, callee, expr.span);
+                }
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.check_expr(lhs);
+                self.check_expr(rhs);
+            }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.check_expr(inner);
+            }
+            ExprKind::Borrow { expr: inner, .. } | ExprKind::Deref(inner) => {
+                self.check_expr(inner);
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.check_expr(v);
+                }
+            }
+            ExprKind::FieldAccess { base, .. } => self.check_expr(base),
+            ExprKind::ArrayLit(elems) => {
+                for e in elems {
+                    self.check_expr(e);
+                }
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.check_expr(value),
+            ExprKind::Index { base, index } => {
+                self.check_expr(base);
+                self.check_expr(index);
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                if Self::is_raw_ptr_type_expr(ty) {
+                    self.emit_unsafe_denied("cast to a raw pointer type", expr.span);
+                }
+                self.check_expr(inner);
+            }
+            ExprKind::SimdAssociatedCall { args, .. } => {
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::IntLit(_)
+            | ExprKind::FloatLit(_)
+            | ExprKind::BoolLit(_)
+            | ExprKind::UnitLit
+            | ExprKind::Ident(_) => {}
+        }
+    }
+}

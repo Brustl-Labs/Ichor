@@ -129,7 +129,7 @@ impl<'a> Parser<'a> {
             match self.peek().kind {
                 TokenKind::Hash => {
                     if let Ok(attrs) = self.parse_attributes() {
-                        if self.check(&TokenKind::Fn) {
+                        if self.check(&TokenKind::Fn) || self.check(&TokenKind::Unsafe) {
                             if let Ok(mut f) = self.parse_fn() {
                                 f.attrs = attrs;
                                 items.push(Item::Function(f));
@@ -149,9 +149,25 @@ impl<'a> Parser<'a> {
                         self.sync_item();
                     }
                 }
-                TokenKind::Fn => {
+                TokenKind::Fn | TokenKind::Unsafe => {
                     if let Ok(f) = self.parse_fn() {
                         items.push(Item::Function(f));
+                    } else {
+                        self.sync_item();
+                    }
+                }
+                TokenKind::Extern => {
+                    if let Ok(ext_fns) = self.parse_extern() {
+                        for ef in ext_fns {
+                            items.push(Item::ExternFn(ef));
+                        }
+                    } else {
+                        self.sync_item();
+                    }
+                }
+                TokenKind::Static => {
+                    if let Ok(st) = self.parse_static() {
+                        items.push(Item::Static(st));
                     } else {
                         self.sync_item();
                     }
@@ -174,7 +190,7 @@ impl<'a> Parser<'a> {
                     let tok = self.bump();
                     self.errors.push(Diagnostic::error(
                         "E0112",
-                        format!("expected top-level `fn`, `struct`, or `import`, found `{:?}`", tok.kind),
+                        format!("expected top-level `fn`, `unsafe fn`, `extern`, `static`, `struct`, or `import`, found `{:?}`", tok.kind),
                         tok.span,
                     ));
                     self.sync_item();
@@ -187,7 +203,15 @@ impl<'a> Parser<'a> {
     fn sync_item(&mut self) {
         while !matches!(
             self.peek().kind,
-            TokenKind::Hash | TokenKind::At | TokenKind::Fn | TokenKind::Struct | TokenKind::Import | TokenKind::Eof
+            TokenKind::Hash
+                | TokenKind::At
+                | TokenKind::Fn
+                | TokenKind::Unsafe
+                | TokenKind::Extern
+                | TokenKind::Static
+                | TokenKind::Struct
+                | TokenKind::Import
+                | TokenKind::Eof
         ) {
             self.bump();
         }
@@ -377,7 +401,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn(&mut self) -> Result<FnDef, ()> {
-        let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let unsafe_span = if self.check(&TokenKind::Unsafe) {
+            Some(self.bump().span)
+        } else {
+            None
+        };
+        let fn_span = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let start = unsafe_span.unwrap_or(fn_span);
+        let is_unsafe = unsafe_span.is_some();
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
@@ -408,11 +439,97 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         Ok(FnDef {
             attrs: Vec::new(),
+            is_unsafe,
             name,
             params,
             return_type,
             body,
             span,
+        })
+    }
+
+    fn parse_extern(&mut self) -> Result<Vec<ExternFnDecl>, ()> {
+        let ext_start = self.expect(&TokenKind::Extern, "`extern`")?.span;
+        let abi = match self.peek().kind.clone() {
+            TokenKind::StringLit(s) => {
+                self.bump();
+                s
+            }
+            _ => "C".to_string(),
+        };
+
+        if self.eat(&TokenKind::LBrace) {
+            let mut decls = Vec::new();
+            while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                let decl = self.parse_extern_fn_sig(&abi, None)?;
+                decls.push(decl);
+            }
+            self.expect(&TokenKind::RBrace, "`}`")?;
+            Ok(decls)
+        } else {
+            let decl = self.parse_extern_fn_sig(&abi, Some(ext_start))?;
+            Ok(vec![decl])
+        }
+    }
+
+    fn parse_extern_fn_sig(
+        &mut self,
+        abi: &str,
+        outer_start: Option<Span>,
+    ) -> Result<ExternFnDecl, ()> {
+        let fn_start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let start = outer_start.unwrap_or(fn_start);
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+            let p_start = self.peek().span;
+            let mutable = self.eat(&TokenKind::Mut);
+            let (pname, _) = self.expect_ident()?;
+            self.expect(&TokenKind::Colon, "`:`")?;
+            let ty = self.parse_type()?;
+            let span = p_start.merge(ty.span);
+            params.push(Param {
+                name: pname,
+                mutable,
+                ty,
+                span,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        let return_type = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+        Ok(ExternFnDecl {
+            abi: abi.to_string(),
+            name,
+            params,
+            return_type,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_static(&mut self) -> Result<StaticDef, ()> {
+        let start = self.expect(&TokenKind::Static, "`static`")?.span;
+        let mutable = self.eat(&TokenKind::Mut);
+        let (name, _) = self.expect_ident()?;
+        self.expect(&TokenKind::Colon, "`:`")?;
+        let ty = self.parse_type()?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let init = self.parse_expr(0)?;
+        let end = self.expect(&TokenKind::Semi, "`;`")?.span;
+        Ok(StaticDef {
+            name,
+            mutable,
+            ty,
+            init,
+            span: start.merge(end),
         })
     }
 
@@ -434,6 +551,34 @@ impl<'a> Parser<'a> {
                 let span = tok.span.merge(inner.span);
                 Ok(TypeExpr {
                     kind: TypeExprKind::Ref {
+                        mutable,
+                        inner: Box::new(inner),
+                    },
+                    span,
+                })
+            }
+            TokenKind::Star => {
+                self.bump();
+                let mutable = if self.eat(&TokenKind::Mut) {
+                    true
+                } else if self.eat(&TokenKind::Const) {
+                    false
+                } else {
+                    let next = self.peek().clone();
+                    self.errors.push(Diagnostic::error(
+                        "E0114",
+                        format!(
+                            "expected `const` or `mut` after `*` in raw pointer type, found `{:?}`",
+                            next.kind
+                        ),
+                        next.span,
+                    ));
+                    return Err(());
+                };
+                let inner = self.parse_type()?;
+                let span = tok.span.merge(inner.span);
+                Ok(TypeExpr {
+                    kind: TypeExprKind::RawPtr {
                         mutable,
                         inner: Box::new(inner),
                     },
@@ -573,6 +718,25 @@ impl<'a> Parser<'a> {
                         })
                     })
                 }
+                TokenKind::Unsafe => (|| -> Result<Option<Stmt>, ()> {
+                    let expr = self.parse_unsafe_block()?;
+                    if self.eat(&TokenKind::Semi) {
+                        let span = expr.span;
+                        Ok(Some(Stmt {
+                            kind: StmtKind::Expr(expr),
+                            span,
+                        }))
+                    } else if self.check(&TokenKind::RBrace) {
+                        tail_expr = Some(Box::new(expr));
+                        Ok(None)
+                    } else {
+                        let span = expr.span;
+                        Ok(Some(Stmt {
+                            kind: StmtKind::Expr(expr),
+                            span,
+                        }))
+                    }
+                })(),
                 _ => (|| -> Result<Option<Stmt>, ()> {
                     let expr = self.parse_expr(0)?;
                     let assign_op = match self.peek().kind {
@@ -722,12 +886,80 @@ impl<'a> Parser<'a> {
                 expr: Box::new(self.clone_expr_fresh_ids(expr)),
                 ty: ty.clone(),
             },
+            ExprKind::UnsafeBlock(block) => ExprKind::UnsafeBlock(self.clone_block_fresh_ids(block)),
         };
         Expr {
             id,
             kind,
             span: expr.span,
         }
+    }
+
+    fn clone_block_fresh_ids(&mut self, block: &Block) -> Block {
+        let stmts = block
+            .stmts
+            .iter()
+            .map(|s| {
+                let kind = match &s.kind {
+                    StmtKind::Let {
+                        name,
+                        mutable,
+                        ty,
+                        init,
+                    } => StmtKind::Let {
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: ty.clone(),
+                        init: self.clone_expr_fresh_ids(init),
+                    },
+                    StmtKind::Assign { target, value } => StmtKind::Assign {
+                        target: self.clone_expr_fresh_ids(target),
+                        value: self.clone_expr_fresh_ids(value),
+                    },
+                    StmtKind::Expr(e) => StmtKind::Expr(self.clone_expr_fresh_ids(e)),
+                    StmtKind::If {
+                        cond,
+                        then_block,
+                        else_block,
+                    } => StmtKind::If {
+                        cond: self.clone_expr_fresh_ids(cond),
+                        then_block: self.clone_block_fresh_ids(then_block),
+                        else_block: else_block.as_ref().map(|b| self.clone_block_fresh_ids(b)),
+                    },
+                    StmtKind::While { cond, body } => StmtKind::While {
+                        cond: self.clone_expr_fresh_ids(cond),
+                        body: self.clone_block_fresh_ids(body),
+                    },
+                    StmtKind::Return(opt) => {
+                        StmtKind::Return(opt.as_ref().map(|e| self.clone_expr_fresh_ids(e)))
+                    }
+                    StmtKind::Break => StmtKind::Break,
+                    StmtKind::Continue => StmtKind::Continue,
+                };
+                Stmt { kind, span: s.span }
+            })
+            .collect();
+        let tail_expr = block
+            .tail_expr
+            .as_ref()
+            .map(|e| Box::new(self.clone_expr_fresh_ids(e)));
+        Block {
+            stmts,
+            tail_expr,
+            span: block.span,
+        }
+    }
+
+    fn parse_unsafe_block(&mut self) -> Result<Expr, ()> {
+        let start = self.expect(&TokenKind::Unsafe, "`unsafe`")?.span;
+        let block = self.parse_block()?;
+        let span = start.merge(block.span);
+        let id = self.alloc_id();
+        Ok(Expr {
+            id,
+            kind: ExprKind::UnsafeBlock(block),
+            span,
+        })
     }
 
     fn parse_let_stmt(&mut self) -> Result<Stmt, ()> {
@@ -984,6 +1216,7 @@ impl<'a> Parser<'a> {
                 let id = self.alloc_id();
                 Ok(Expr { id, kind: ExprKind::BoolLit(false), span: tok.span })
             }
+            TokenKind::Unsafe => self.parse_unsafe_block(),
             TokenKind::LParen => {
                 self.bump();
                 if self.check(&TokenKind::RParen) {

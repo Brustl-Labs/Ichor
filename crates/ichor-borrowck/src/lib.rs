@@ -406,6 +406,13 @@ impl<'a> BorrowChecker<'a> {
                             target.span,
                         ));
                     }
+                    Type::RawPtr { mutable: false, .. } => {
+                        self.errors.push(Diagnostic::error(
+                            "E0304",
+                            "cannot assign through immutable raw pointer `*const T`",
+                            target.span,
+                        ));
+                    }
                     Type::Box(_) => {
                         if let Some(root) = root_place_name(inner) {
                             if let Some((_, info)) = self.find_var(&root) {
@@ -785,6 +792,9 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(base, true);
                 self.check_expr(index, false);
             }
+            ExprKind::UnsafeBlock(block) => {
+                self.check_block(block, false);
+            }
         }
     }
 }
@@ -911,6 +921,9 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         ExprKind::Index { base, index } => {
             collect_expr_uses(base, out);
             collect_expr_uses(index, out);
+        }
+        ExprKind::UnsafeBlock(block) => {
+            collect_block_uses(block, out);
         }
         _ => {}
     }

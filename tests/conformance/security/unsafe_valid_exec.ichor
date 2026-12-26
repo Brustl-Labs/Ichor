@@ -1,0 +1,26 @@
+// Positive end-to-end fixture exercising unsafe blocks, unsafe fn, extern "C" FFI,
+// static mut, and raw pointer dereference.
+extern "C" fn labs(x: i64) -> i64;
+
+static mut ACCUM: i64 = 10;
+
+unsafe fn read_via_raw(p: *const i64) -> i64 {
+    return *p;
+}
+
+fn main() -> i64 {
+    let mut val: i64 = 32;
+    let from_ptr: i64 = unsafe {
+        let p: *mut i64 = &mut val as *mut i64;
+        *p = *p + 10;
+        let cp: *const i64 = p as *const i64;
+        read_via_raw(cp)
+    };
+    let from_ffi: i64 = unsafe { labs(-58) };
+    let total: i64 = unsafe {
+        ACCUM = ACCUM + from_ptr + from_ffi;
+        ACCUM
+    };
+    print_i64(total);
+    return 0;
+}
