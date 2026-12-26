@@ -11,6 +11,10 @@ pub const ECO_RUNTIME_HEADERS: &str = r#"#if defined(__linux__) && !defined(_GNU
 "#;
 
 pub const ECO_RUNTIME_BODY: &str = r#"
+#ifndef ICHOR_RT_API
+#define ICHOR_RT_API static inline
+#endif
+
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -25,7 +29,7 @@ pub const ECO_RUNTIME_BODY: &str = r#"
  * 1. Byte/Text Output Helper (eco_io_*)
  * ============================================================================ */
 
-static inline int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len) {
     if (ptr == 0 || len <= 0) return 0;
     size_t written = fwrite((const void*)(uintptr_t)ptr, 1, (size_t)len, stdout);
     fflush(stdout);
@@ -36,7 +40,7 @@ static inline int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len) {
  * 2. POSIX TCP / Loopback Socket Bridge (eco_tcp_*)
  * ============================================================================ */
 
-static inline int64_t ichor_eco_tcp_listen_loopback(int64_t port) {
+ICHOR_RT_API int64_t ichor_eco_tcp_listen_loopback(int64_t port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -errno;
     int opt = 1;
@@ -59,7 +63,7 @@ static inline int64_t ichor_eco_tcp_listen_loopback(int64_t port) {
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_eco_tcp_local_port(int64_t fd) {
+ICHOR_RT_API int64_t ichor_eco_tcp_local_port(int64_t fd) {
     if (fd < 0) return -EBADF;
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
@@ -69,7 +73,7 @@ static inline int64_t ichor_eco_tcp_local_port(int64_t fd) {
     return (int64_t)ntohs(addr.sin_port);
 }
 
-static inline int64_t ichor_eco_tcp_accept(int64_t listen_fd) {
+ICHOR_RT_API int64_t ichor_eco_tcp_accept(int64_t listen_fd) {
     if (listen_fd < 0) return -EBADF;
     struct sockaddr_in peer;
     socklen_t len = sizeof(peer);
@@ -80,7 +84,7 @@ static inline int64_t ichor_eco_tcp_accept(int64_t listen_fd) {
     return (int64_t)cfd;
 }
 
-static inline int64_t ichor_eco_tcp_connect_loopback(int64_t port) {
+ICHOR_RT_API int64_t ichor_eco_tcp_connect_loopback(int64_t port) {
     if (port <= 0 || port > 65535) return -EINVAL;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -errno;
@@ -99,7 +103,7 @@ static inline int64_t ichor_eco_tcp_connect_loopback(int64_t port) {
     return (int64_t)fd;
 }
 
-static inline int64_t ichor_eco_tcp_send(int64_t fd, uint64_t ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_eco_tcp_send(int64_t fd, uint64_t ptr, int64_t len) {
     if (fd < 0) return -EBADF;
     if (ptr == 0 || len <= 0) return 0;
 #ifdef MSG_NOSIGNAL
@@ -111,7 +115,7 @@ static inline int64_t ichor_eco_tcp_send(int64_t fd, uint64_t ptr, int64_t len) 
     return (int64_t)n;
 }
 
-static inline int64_t ichor_eco_tcp_recv(int64_t fd, uint64_t ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_eco_tcp_recv(int64_t fd, uint64_t ptr, int64_t len) {
     if (fd < 0) return -EBADF;
     if (ptr == 0 || len <= 0) return 0;
     ssize_t n = recv((int)fd, (void*)(uintptr_t)ptr, (size_t)len, 0);
@@ -119,7 +123,7 @@ static inline int64_t ichor_eco_tcp_recv(int64_t fd, uint64_t ptr, int64_t len) 
     return (int64_t)n;
 }
 
-static inline int64_t ichor_eco_tcp_set_timeout_ms(int64_t fd, int64_t ms) {
+ICHOR_RT_API int64_t ichor_eco_tcp_set_timeout_ms(int64_t fd, int64_t ms) {
     if (fd < 0) return -EBADF;
     struct timeval tv;
     tv.tv_sec = ms / 1000;
@@ -129,7 +133,7 @@ static inline int64_t ichor_eco_tcp_set_timeout_ms(int64_t fd, int64_t ms) {
     return 0;
 }
 
-static inline int64_t ichor_eco_tcp_close(int64_t fd) {
+ICHOR_RT_API int64_t ichor_eco_tcp_close(int64_t fd) {
     if (fd < 0) return -EBADF;
     if (close((int)fd) < 0) return -errno;
     return 0;
@@ -254,11 +258,11 @@ static int ichor_sqlite_ensure_loaded(void) {
     return ichor_sq_api.available;
 }
 
-static inline bool ichor_eco_sqlite_is_available(void) {
+ICHOR_RT_API bool ichor_eco_sqlite_is_available(void) {
     return ichor_sqlite_ensure_loaded() != 0;
 }
 
-static inline uint64_t ichor_eco_sqlite_open(uint64_t path_ptr, int64_t path_len) {
+ICHOR_RT_API uint64_t ichor_eco_sqlite_open(uint64_t path_ptr, int64_t path_len) {
     if (!ichor_sqlite_ensure_loaded()) return 0;
     char path_buf[4096];
     const char* path = ":memory:";
@@ -276,12 +280,12 @@ static inline uint64_t ichor_eco_sqlite_open(uint64_t path_ptr, int64_t path_len
     return (uint64_t)(uintptr_t)db;
 }
 
-static inline int64_t ichor_eco_sqlite_close(uint64_t db_handle) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_close(uint64_t db_handle) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return -1;
     return (int64_t)ichor_sq_api.close_v2((ichor_sqlite3*)(uintptr_t)db_handle);
 }
 
-static inline int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 || sql_len <= 0) return -1;
     char* sql = (char*)malloc((size_t)sql_len + 1);
     if (!sql) return -12;
@@ -294,7 +298,7 @@ static inline int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr
     return (int64_t)rc;
 }
 
-static inline uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
+ICHOR_RT_API uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 || sql_len <= 0) return 0;
     ichor_sqlite3_stmt* stmt = NULL;
     int rc = ichor_sq_api.prepare_v2(
@@ -308,17 +312,17 @@ static inline uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql
     return (uint64_t)(uintptr_t)stmt;
 }
 
-static inline int64_t ichor_eco_sqlite_bind_i64(uint64_t stmt, int64_t idx, int64_t val) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_bind_i64(uint64_t stmt, int64_t idx, int64_t val) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.bind_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
 }
 
-static inline int64_t ichor_eco_sqlite_bind_f64(uint64_t stmt, int64_t idx, double val) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_bind_f64(uint64_t stmt, int64_t idx, double val) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.bind_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
 }
 
-static inline int64_t ichor_eco_sqlite_bind_text(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_bind_text(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     /* SQLITE_TRANSIENT == ((void(*)(void*))-1) so SQLite makes a safe internal copy */
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
@@ -326,64 +330,64 @@ static inline int64_t ichor_eco_sqlite_bind_text(uint64_t stmt, int64_t idx, uin
     return (int64_t)ichor_sq_api.bind_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, s, (int)(len > 0 ? len : 0), transient_dtor);
 }
 
-static inline int64_t ichor_eco_sqlite_bind_blob(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_bind_blob(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
     const void* b = (ptr != 0 && len > 0) ? (const void*)(uintptr_t)ptr : "";
     return (int64_t)ichor_sq_api.bind_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, b, (int)(len > 0 ? len : 0), transient_dtor);
 }
 
-static inline int64_t ichor_eco_sqlite_bind_null(uint64_t stmt, int64_t idx) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_bind_null(uint64_t stmt, int64_t idx) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.bind_null((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx);
 }
 
-static inline int64_t ichor_eco_sqlite_step(uint64_t stmt) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_step(uint64_t stmt) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.step((ichor_sqlite3_stmt*)(uintptr_t)stmt);
 }
 
-static inline int64_t ichor_eco_sqlite_reset(uint64_t stmt) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_reset(uint64_t stmt) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.reset((ichor_sqlite3_stmt*)(uintptr_t)stmt);
 }
 
-static inline int64_t ichor_eco_sqlite_clear_bindings(uint64_t stmt) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_clear_bindings(uint64_t stmt) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.clear_bindings((ichor_sqlite3_stmt*)(uintptr_t)stmt);
 }
 
-static inline int64_t ichor_eco_sqlite_finalize(uint64_t stmt) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_finalize(uint64_t stmt) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
     return (int64_t)ichor_sq_api.finalize((ichor_sqlite3_stmt*)(uintptr_t)stmt);
 }
 
-static inline int64_t ichor_eco_sqlite_col_count(uint64_t stmt) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_count(uint64_t stmt) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
     return (int64_t)ichor_sq_api.col_count((ichor_sqlite3_stmt*)(uintptr_t)stmt);
 }
 
-static inline int64_t ichor_eco_sqlite_col_type(uint64_t stmt, int64_t col) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_type(uint64_t stmt, int64_t col) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 5;
     return (int64_t)ichor_sq_api.col_type((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
-static inline int64_t ichor_eco_sqlite_col_i64(uint64_t stmt, int64_t col) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_i64(uint64_t stmt, int64_t col) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
     return ichor_sq_api.col_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
-static inline double ichor_eco_sqlite_col_f64(uint64_t stmt, int64_t col) {
+ICHOR_RT_API double ichor_eco_sqlite_col_f64(uint64_t stmt, int64_t col) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0.0;
     return ichor_sq_api.col_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
-static inline int64_t ichor_eco_sqlite_col_bytes(uint64_t stmt, int64_t col) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_bytes(uint64_t stmt, int64_t col) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
     return (int64_t)ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
-static inline int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0 || dst_ptr == 0 || dst_cap <= 0) return 0;
     const unsigned char* txt = ichor_sq_api.col_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
@@ -393,7 +397,7 @@ static inline int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col,
     return copy_n;
 }
 
-static inline int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
     if (!ichor_sqlite_ensure_loaded() || stmt == 0 || dst_ptr == 0 || dst_cap <= 0) return 0;
     const void* blob = ichor_sq_api.col_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
@@ -403,17 +407,17 @@ static inline int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col,
     return copy_n;
 }
 
-static inline int64_t ichor_eco_sqlite_changes(uint64_t db_handle) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_changes(uint64_t db_handle) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return 0;
     return (int64_t)ichor_sq_api.changes((ichor_sqlite3*)(uintptr_t)db_handle);
 }
 
-static inline int64_t ichor_eco_sqlite_last_insert_rowid(uint64_t db_handle) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_last_insert_rowid(uint64_t db_handle) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return 0;
     return ichor_sq_api.last_insert_rowid((ichor_sqlite3*)(uintptr_t)db_handle);
 }
 
-static inline int64_t ichor_eco_sqlite_errcode(uint64_t db_handle) {
+ICHOR_RT_API int64_t ichor_eco_sqlite_errcode(uint64_t db_handle) {
     if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return -1;
     return (int64_t)ichor_sq_api.errcode((ichor_sqlite3*)(uintptr_t)db_handle);
 }
@@ -429,12 +433,12 @@ typedef struct {
     uint8_t* pixels; /* RGBA8: width * height * 4 */
 } ichor_gpu_surface_t;
 
-static inline int64_t ichor_eco_gpu_backend_kind(void) {
+ICHOR_RT_API int64_t ichor_eco_gpu_backend_kind(void) {
     /* 0 = headless software rasterizer (CI-safe default; native GPU hooks plug in here) */
     return 0;
 }
 
-static inline uint64_t ichor_eco_gpu_surface_create(int64_t width, int64_t height) {
+ICHOR_RT_API uint64_t ichor_eco_gpu_surface_create(int64_t width, int64_t height) {
     if (width <= 0 || height <= 0 || width > 8192 || height > 8192) return 0;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)calloc(1, sizeof(ichor_gpu_surface_t));
     if (!s) return 0;
@@ -450,7 +454,7 @@ static inline uint64_t ichor_eco_gpu_surface_create(int64_t width, int64_t heigh
     return (uint64_t)(uintptr_t)s;
 }
 
-static inline int64_t ichor_eco_gpu_surface_resize(uint64_t handle, int64_t width, int64_t height) {
+ICHOR_RT_API int64_t ichor_eco_gpu_surface_resize(uint64_t handle, int64_t width, int64_t height) {
     if (handle == 0 || width <= 0 || height <= 0 || width > 8192 || height > 8192) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     size_t byte_len = (size_t)width * (size_t)height * 4;
@@ -463,17 +467,17 @@ static inline int64_t ichor_eco_gpu_surface_resize(uint64_t handle, int64_t widt
     return 0;
 }
 
-static inline int64_t ichor_eco_gpu_surface_width(uint64_t handle) {
+ICHOR_RT_API int64_t ichor_eco_gpu_surface_width(uint64_t handle) {
     if (handle == 0) return 0;
     return ((ichor_gpu_surface_t*)(uintptr_t)handle)->width;
 }
 
-static inline int64_t ichor_eco_gpu_surface_height(uint64_t handle) {
+ICHOR_RT_API int64_t ichor_eco_gpu_surface_height(uint64_t handle) {
     if (handle == 0) return 0;
     return ((ichor_gpu_surface_t*)(uintptr_t)handle)->height;
 }
 
-static inline int64_t ichor_eco_gpu_surface_destroy(uint64_t handle) {
+ICHOR_RT_API int64_t ichor_eco_gpu_surface_destroy(uint64_t handle) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     free(s->pixels);
@@ -498,7 +502,7 @@ static inline void ichor_gpu_blend_pixel(ichor_gpu_surface_t* s, int64_t x, int6
     }
 }
 
-static inline int64_t ichor_eco_gpu_clear(uint64_t handle, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_clear(uint64_t handle, int64_t rgba) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     uint8_t r = (uint8_t)((rgba >> 24) & 0xFF);
@@ -515,7 +519,7 @@ static inline int64_t ichor_eco_gpu_clear(uint64_t handle, int64_t rgba) {
     return 0;
 }
 
-static inline int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t rgba) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     uint8_t r = (uint8_t)((rgba >> 24) & 0xFF);
@@ -534,7 +538,7 @@ static inline int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_
     return 0;
 }
 
-static inline int64_t ichor_eco_gpu_stroke_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t thickness, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_stroke_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t thickness, int64_t rgba) {
     if (handle == 0 || thickness <= 0) return -1;
     ichor_eco_gpu_fill_rect(handle, x, y, w, thickness, rgba);
     ichor_eco_gpu_fill_rect(handle, x, y + h - thickness, w, thickness, rgba);
@@ -543,7 +547,7 @@ static inline int64_t ichor_eco_gpu_stroke_rect(uint64_t handle, int64_t x, int6
     return 0;
 }
 
-static inline int64_t ichor_eco_gpu_fill_rounded_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t radius, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_fill_rounded_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t radius, int64_t rgba) {
     if (handle == 0 || w <= 0 || h <= 0) return -1;
     if (radius <= 0) return ichor_eco_gpu_fill_rect(handle, x, y, w, h, rgba);
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
@@ -576,7 +580,7 @@ static inline int64_t ichor_eco_gpu_fill_rounded_rect(uint64_t handle, int64_t x
     return 0;
 }
 
-static inline int64_t ichor_eco_gpu_draw_line(uint64_t handle, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t thickness, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_draw_line(uint64_t handle, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t thickness, int64_t rgba) {
     if (handle == 0) return -1;
     int64_t t = thickness > 0 ? thickness : 1;
     int64_t dx = x1 > x0 ? (x1 - x0) : (x0 - x1);
@@ -648,7 +652,7 @@ static void ichor_gpu_glyph_5x7(char c, uint8_t rows[7]) {
     }
 }
 
-static inline int64_t ichor_eco_gpu_draw_text(uint64_t handle, int64_t x, int64_t y, uint64_t ptr, int64_t len, int64_t scale, int64_t rgba) {
+ICHOR_RT_API int64_t ichor_eco_gpu_draw_text(uint64_t handle, int64_t x, int64_t y, uint64_t ptr, int64_t len, int64_t scale, int64_t rgba) {
     if (handle == 0 || ptr == 0 || len <= 0) return 0;
     int64_t sc = scale > 0 ? scale : 1;
     const char* s = (const char*)(uintptr_t)ptr;
@@ -668,7 +672,7 @@ static inline int64_t ichor_eco_gpu_draw_text(uint64_t handle, int64_t x, int64_
     return len;
 }
 
-static inline int64_t ichor_eco_gpu_read_pixel(uint64_t handle, int64_t x, int64_t y) {
+ICHOR_RT_API int64_t ichor_eco_gpu_read_pixel(uint64_t handle, int64_t x, int64_t y) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     if (x < 0 || y < 0 || x >= s->width || y >= s->height) return -1;
@@ -679,14 +683,14 @@ static inline int64_t ichor_eco_gpu_read_pixel(uint64_t handle, int64_t x, int64
          | ((int64_t)s->pixels[idx + 3]);
 }
 
-static inline int64_t ichor_eco_gpu_present(uint64_t handle) {
+ICHOR_RT_API int64_t ichor_eco_gpu_present(uint64_t handle) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     s->frame_count += 1;
     return s->frame_count;
 }
 
-static inline int64_t ichor_eco_gpu_export_ppm(uint64_t handle, uint64_t path_ptr, int64_t path_len) {
+ICHOR_RT_API int64_t ichor_eco_gpu_export_ppm(uint64_t handle, uint64_t path_ptr, int64_t path_len) {
     if (handle == 0 || path_ptr == 0 || path_len <= 0 || path_len >= 4096) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     char path_buf[4096];
