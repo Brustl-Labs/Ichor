@@ -40,6 +40,15 @@ pub fn lower_async_functions(
         return;
     }
 
+    // Replace any synthetic `__AsyncFrame_<fn>` definitions registered during type checking
+    // with the exact MIR-lowered state machine frame structs.
+    structs.retain(|s| {
+        s.name
+            .strip_prefix("__AsyncFrame_")
+            .map(|fn_name| !async_names.contains(fn_name))
+            .unwrap_or(true)
+    });
+
     let mut new_functions: Vec<MirFunction> = Vec::with_capacity(functions.len() + async_names.len());
 
     for func in functions.drain(..) {

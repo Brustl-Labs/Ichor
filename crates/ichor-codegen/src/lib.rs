@@ -331,7 +331,9 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
     }
     for func in &mir.functions {
         for l in &func.locals {
-            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. }) {
+            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. })
+                || matches!(&l.ty, ichor_typeck::Type::Struct(n) if ichor_typeck::Type::is_lock_guard_struct(n))
+            {
                 return true;
             }
         }

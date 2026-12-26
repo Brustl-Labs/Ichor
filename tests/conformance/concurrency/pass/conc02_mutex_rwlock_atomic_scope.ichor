@@ -12,15 +12,13 @@ struct SyncBundle {
 fn mutate_worker(b: &SyncBundle) -> i64 {
     let mut i = 0;
     while i < 500 {
-        mutex_lock(&b.mu);
-        let mv = mutex_get_locked(&b.mu);
-        mutex_set_locked(&b.mu, mv + 1);
-        mutex_unlock(&b.mu);
+        let mut mg = mutex_lock(&b.mu);
+        let mv = mutex_guard_get(&mg);
+        mutex_guard_set(&mut mg, mv + 1);
 
-        rwlock_write_lock(&b.rw);
-        let rv = rwlock_get(&b.rw);
-        rwlock_set(&b.rw, rv + 2);
-        rwlock_unlock(&b.rw);
+        let mut rg = rwlock_write_lock(&b.rw);
+        let rv = rwlock_write_guard_get(&rg);
+        rwlock_write_guard_set(&mut rg, rv + 2);
 
         atomic_fetch_add(&b.atom, 3, ordering_acq_rel());
         i += 1;
@@ -42,13 +40,13 @@ fn main() {
         spawn_scoped(mutate_worker, &bundle);
     }
 
-    mutex_lock(&bundle.mu);
-    let m_final = mutex_get_locked(&bundle.mu);
-    mutex_unlock(&bundle.mu);
+    let mg = mutex_lock(&bundle.mu);
+    let m_final = mutex_guard_get(&mg);
+    mutex_guard_unlock(mg);
 
-    rwlock_read_lock(&bundle.rw);
-    let r_final = rwlock_get(&bundle.rw);
-    rwlock_unlock(&bundle.rw);
+    let rg = rwlock_read_lock(&bundle.rw);
+    let r_final = rwlock_read_guard_get(&rg);
+    rwlock_read_guard_unlock(rg);
 
     let a_final = atomic_load(&bundle.atom, ordering_seq_cst());
 

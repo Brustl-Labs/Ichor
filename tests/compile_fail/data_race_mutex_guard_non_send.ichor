@@ -1,0 +1,15 @@
+// category: data-race
+// description: Sending a !Send MutexGuard across threads via chan_send
+// expect-error: E0601
+// expect-substring: MutexGuard
+
+import std::sync;
+
+fn main() {
+    let m = mutex_new(1);
+    let ch = channel_unbounded();
+    let g = mutex_lock(&m);
+    chan_send(&ch, g);
+    channel_free(ch);
+    mutex_free(m);
+}

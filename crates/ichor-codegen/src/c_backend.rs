@@ -27,6 +27,11 @@ fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
 
 fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
+        for l in &func.locals {
+            if matches!(&l.ty, Type::Struct(n) if Type::is_lock_guard_struct(n)) {
+                return true;
+            }
+        }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let MirStmt::Call { callee, .. } = stmt {
@@ -590,11 +595,22 @@ fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<Str
             let _ = writeln!(out, "    free({});", expr);
         }
         Type::Struct(name) => {
-            if let Some(info) = structs.get(name) {
+            if name == "MutexGuard" {
+                let _ = writeln!(out, "    ichor_sync_mutex_unlock(({}).handle);", expr);
+            } else if name == "RwLockReadGuard" || name == "RwLockWriteGuard" {
+                let _ = writeln!(out, "    ichor_sync_rwlock_unlock(({}).handle);", expr);
+            } else if let Some(info) = structs.get(name) {
                 for (fname, fty) in &info.fields {
                     if fty.needs_drop(structs) {
                         emit_drop_code(out, &format!("({}).{}", expr, fname), fty, structs);
                     }
+                }
+            }
+        }
+        Type::Array { elem, len } => {
+            if elem.needs_drop(structs) {
+                for i in 0..*len {
+                    emit_drop_code(out, &format!("({}).data[{}]", expr, i), elem, structs);
                 }
             }
         }

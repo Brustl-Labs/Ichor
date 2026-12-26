@@ -139,14 +139,39 @@ impl Type {
         }
     }
 
+    pub fn is_lock_guard_struct(name: &str) -> bool {
+        matches!(name, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard")
+    }
+
     pub fn needs_drop(&self, structs: &HashMap<String, StructInfo>) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        self.needs_drop_inner(structs, &mut visited)
+    }
+
+    fn needs_drop_inner(
+        &self,
+        structs: &HashMap<String, StructInfo>,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
         match self {
             Type::Box(_) => true,
-            Type::Struct(name) => structs
-                .get(name)
-                .map(|s| s.fields.iter().any(|(_, ty)| ty.needs_drop(structs)))
-                .unwrap_or(false),
-            Type::Array { elem, .. } => elem.needs_drop(structs),
+            Type::Struct(name) => {
+                // Async frames manage their own local drops inside `__poll_<fn>`.
+                if name.starts_with("__AsyncFrame_") {
+                    return false;
+                }
+                if Self::is_lock_guard_struct(name) {
+                    return true;
+                }
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                structs
+                    .get(name)
+                    .map(|s| s.fields.iter().any(|(_, ty)| ty.needs_drop_inner(structs, visited)))
+                    .unwrap_or(false)
+            }
+            Type::Array { elem, .. } => elem.needs_drop_inner(structs, visited),
             _ => false,
         }
     }
@@ -297,6 +322,16 @@ pub fn check_single_static(
         return (HashMap::new(), Vec::new());
     };
     let mut checker = FnChecker::new(structs, functions, statics, trait_impls, "", false);
+    if !info.ty.is_error() {
+        if let Err(violation) = check_type_sync(&info.ty, structs, trait_impls) {
+            checker.errors.push(build_trait_violation_diagnostic(
+                &format!("static {}", st.name),
+                &info.ty,
+                &violation,
+                st.span,
+            ));
+        }
+    }
     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
     if init_ty != info.ty && !init_ty.is_error() && !info.ty.is_error() {
         checker.errors.push(Diagnostic::error(
@@ -867,6 +902,97 @@ fn check_program_impl(
         );
     }
 
+    // Pass 1.5: synthesize `__AsyncFrame_<name>` StructInfo for every `async fn`
+    // (parameters, return type, local variables, and awaited sub-futures) before Pass 2
+    // so `Send`/`Sync` checks on async futures inspect all captured types.
+    let mut synthesized_frames: Vec<(String, StructInfo)> = Vec::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if !f.is_async {
+                continue;
+            }
+            let Some(sig) = functions.get(&f.name) else {
+                continue;
+            };
+            let mut collector = FnChecker::new(
+                &structs,
+                &functions,
+                &statics,
+                &trait_impls,
+                &f.name,
+                f.is_unsafe,
+            );
+            collector.check_concurrency_bounds = false;
+            collector.async_frame_locals = Some(Vec::new());
+            collector.check_fn(f);
+
+            let frame_name = format!("__AsyncFrame_{}", f.name);
+            let mut fields: Vec<(String, Type)> = Vec::new();
+            let mut field_spans: HashMap<String, Span> = HashMap::new();
+            let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+            fields.push(("__state".to_string(), Type::I64));
+            used_names.insert("__state".to_string());
+
+            if sig.return_type != Type::Unit && !sig.return_type.is_error() {
+                let rspan = f.return_type.as_ref().map(|t| t.span).unwrap_or(f.span);
+                fields.push(("__result".to_string(), sig.return_type.clone()));
+                field_spans.insert("__result".to_string(), rspan);
+                used_names.insert("__result".to_string());
+            }
+
+            for (pidx, (pname, _, pty)) in sig.params.iter().enumerate() {
+                if *pty == Type::Unit || pty.is_error() {
+                    continue;
+                }
+                let fname = if used_names.insert(pname.clone()) {
+                    pname.clone()
+                } else {
+                    let alt = format!("{}$param{}", pname, pidx);
+                    used_names.insert(alt.clone());
+                    alt
+                };
+                let pspan = f.params.get(pidx).map(|p| p.span).unwrap_or(f.span);
+                fields.push((fname.clone(), pty.clone()));
+                field_spans.insert(fname, pspan);
+            }
+
+            if let Some(captured) = collector.async_frame_locals {
+                for (lidx, (lname, lty, lspan)) in captured.into_iter().enumerate() {
+                    if lty == Type::Unit
+                        || lty.is_error()
+                        || matches!(&lty, Type::Struct(s) if s == "__YieldNow")
+                    {
+                        continue;
+                    }
+                    let fname = if used_names.insert(lname.clone()) {
+                        lname
+                    } else {
+                        let alt = format!("{}${}", lname, lidx);
+                        used_names.insert(alt.clone());
+                        alt
+                    };
+                    fields.push((fname.clone(), lty));
+                    field_spans.insert(fname, lspan);
+                }
+            }
+
+            synthesized_frames.push((
+                frame_name.clone(),
+                StructInfo {
+                    name: frame_name,
+                    attrs: StructAttrs::default(),
+                    fields,
+                    field_spans,
+                    span: f.span,
+                },
+            ));
+        }
+    }
+    for (frame_name, sinfo) in synthesized_frames {
+        structs.insert(frame_name, sinfo);
+    }
+
     // Pass 2: check static initializers and function bodies (parallelized across threads for large programs)
     let mut expr_types = HashMap::new();
     for (idx, item) in program.items.iter().enumerate() {
@@ -881,6 +1007,16 @@ fn check_program_impl(
                         "",
                         false,
                     );
+                    if !info.ty.is_error() {
+                        if let Err(violation) = check_type_sync(&info.ty, &structs, &trait_impls) {
+                            checker.errors.push(build_trait_violation_diagnostic(
+                                &format!("static {}", st.name),
+                                &info.ty,
+                                &violation,
+                                st.span,
+                            ));
+                        }
+                    }
                     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
                     if init_ty != info.ty {
                         checker.errors.push(Diagnostic::error(
@@ -1116,6 +1252,8 @@ struct FnChecker<'a> {
     loop_depth: usize,
     unsafe_depth: usize,
     scope_depth: usize,
+    check_concurrency_bounds: bool,
+    async_frame_locals: Option<Vec<(String, Type, Span)>>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -1145,6 +1283,8 @@ impl<'a> FnChecker<'a> {
             loop_depth: 0,
             unsafe_depth: if is_unsafe { 1 } else { 0 },
             scope_depth: 0,
+            check_concurrency_bounds: true,
+            async_frame_locals: None,
         }
     }
 
@@ -1248,6 +1388,9 @@ impl<'a> FnChecker<'a> {
                 } else {
                     init_ty
                 };
+                if let Some(ref mut captured) = self.async_frame_locals {
+                    captured.push((name.clone(), final_ty.clone(), stmt.span));
+                }
                 self.insert(name.clone(), final_ty);
             }
             StmtKind::Assign { target, value } => {
@@ -1884,6 +2027,15 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let fut_ty = self.check_expr(inner, None);
+                if let Some(ref mut captured) = self.async_frame_locals {
+                    if !matches!(&fut_ty, Type::Struct(s) if s == "__YieldNow") {
+                        captured.push((
+                            format!("__await_{}", inner.id),
+                            fut_ty.clone(),
+                            inner.span,
+                        ));
+                    }
+                }
                 match &fut_ty {
                     Type::Struct(s) if s == "__YieldNow" => Type::Unit,
                     Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
@@ -3446,7 +3598,7 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                 }
-                if !actual_arg_ty.is_error() {
+                if self.check_concurrency_bounds && !actual_arg_ty.is_error() {
                     let check_res = match &actual_arg_ty {
                         Type::Ref {
                             mutable: false,
@@ -3489,7 +3641,7 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let val_ty = self.check_expr(&args[1], None);
-                if !val_ty.is_error() {
+                if self.check_concurrency_bounds && !val_ty.is_error() {
                     if let Err(violation) = check_type_send(&val_ty, self.structs, self.trait_impls) {
                         self.errors.push(build_trait_violation_diagnostic(
                             "chan_send",
@@ -3572,13 +3724,55 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::Bool;
             }
-            "sync_mutex_get" | "sync_rwlock_get" | "sync_sem_available" | "sync_latch_count"
+            "sync_mutex_get" | "sync_rwlock_get" => {
+                if self.unsafe_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0402",
+                            format!(
+                                // SAFETY-REVIEW: diagnostic string literal explaining unsafe context requirement
+                                "call to unsafe intrinsic `{}` requires an `unsafe` block or `unsafe fn`",
+                                callee
+                            ),
+                            span,
+                        )
+                        .with_note(
+                            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard`, `RwLockReadGuard`, or `RwLockWriteGuard` in safe code",
+                            None,
+                        ),
+                    );
+                }
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sync_mutex_set" | "sync_rwlock_set" => {
+                if self.unsafe_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0402",
+                            format!(
+                                // SAFETY-REVIEW: diagnostic string literal explaining unsafe context requirement
+                                "call to unsafe intrinsic `{}` requires an `unsafe` block or `unsafe fn`",
+                                callee
+                            ),
+                            span,
+                        )
+                        .with_note(
+                            "raw lockless mutex/rwlock accessors do not verify lock ownership; use `MutexGuard` or `RwLockWriteGuard` in safe code",
+                            None,
+                        ),
+                    );
+                }
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_sem_available" | "sync_latch_count"
             | "sync_chan_len" | "task_rt_worker_count" | "task_rt_steal_count"
             | "task_rt_join" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::I64;
             }
-            "sync_mutex_set" | "sync_rwlock_set" | "sync_sem_release" => {
+            "sync_sem_release" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
             }
