@@ -112,6 +112,8 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
 
     // External libc and base LLVM intrinsic declarations
     out.push_str("declare i32 @printf(ptr noundef, ...)\n");
+    out.push_str("declare i64 @write(i32 noundef, ptr noundef, i64 noundef)\n");
+    out.push_str("declare void @exit(i32 noundef) noreturn\n");
     out.push_str("declare noalias ptr @malloc(i64 noundef)\n");
     out.push_str("declare void @free(ptr noundef)\n");
     out.push_str("declare ptr @getenv(ptr noundef)\n");
@@ -127,6 +129,9 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
     out.push_str("@.fmt_str_ln = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1\n");
     out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
     out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
+    out.push_str("@.msg_assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\0A\", align 1\n");
+    out.push_str("@.msg_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: left != right\\0A\", align 1\n");
+    out.push_str("@.msg_panic = private unnamed_addr constant [15 x i8] c\"explicit panic\\0A\", align 1\n");
     if need_cpu_init {
         out.push_str(
             "@.env_disable_avx2 = private unnamed_addr constant [19 x i8] c\"ICHOR_DISABLE_AVX2\\00\", align 1\n",
@@ -560,6 +565,34 @@ fn emit_print_helpers(out: &mut String) {
          \x20\x20%d = fpext float %v to double\n\
          \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %d)\n\
          \x20\x20ret void\n\
+         }\n\n\
+         define internal void @ichor_assert(i8 noundef %cond) nounwind {\n\
+         entry:\n\
+         \x20\x20%ok = icmp ne i8 %cond, 0\n\
+         \x20\x20br i1 %ok, label %pass, label %fail\n\
+         pass:\n\
+         \x20\x20ret void\n\
+         fail:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert, i64 noundef 17)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
+         }\n\n\
+         define internal void @ichor_assert_eq(i64 noundef %a, i64 noundef %b) nounwind {\n\
+         entry:\n\
+         \x20\x20%ok = icmp eq i64 %a, %b\n\
+         \x20\x20br i1 %ok, label %pass, label %fail\n\
+         pass:\n\
+         \x20\x20ret void\n\
+         fail:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert_eq, i64 noundef 32)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
+         }\n\n\
+         define internal void @ichor_panic() nounwind {\n\
+         entry:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic, i64 noundef 15)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
          }\n\n\
          define internal void @ichor_print_bool(i8 noundef %v) nounwind inlinehint {\n\
          entry:\n\
@@ -1471,6 +1504,26 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_call(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) {
+        if callee == "assert" {
+            let (v, _) = self.emit_scalar_operand(&args[0]);
+            let _ = writeln!(self.out, "  call void @ichor_assert(i8 noundef {})", v);
+            return;
+        }
+        if callee == "assert_eq" {
+            let (a, _) = self.emit_scalar_operand(&args[0]);
+            let (b, _) = self.emit_scalar_operand(&args[1]);
+            let _ = writeln!(
+                self.out,
+                "  call void @ichor_assert_eq(i64 noundef {}, i64 noundef {})",
+                a, b
+            );
+            return;
+        }
+        if callee == "panic" {
+            let _ = writeln!(self.out, "  call void @ichor_panic()");
+            return;
+        }
+
         // Built-in print intrinsics
         let builtin = match callee {
             "print_i64" => Some(("@ichor_print_i64", "i64")),

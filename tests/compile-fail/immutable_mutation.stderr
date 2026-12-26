@@ -1,0 +1,5 @@
+error[E0302]: cannot assign twice to immutable variable `x`
+ --> $TESTS/compile-fail/immutable_mutation.ichor:4:5
+   |
+ 4 |     x = 2; //~ ERROR: cannot assign to immutable variable `x`
+   |     ^

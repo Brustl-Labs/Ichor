@@ -41,7 +41,15 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
         return Some(HostCapability::Net);
     }
     if name.starts_with("sys_env_")
-        || matches!(name, "sys_getenv" | "sys_setenv" | "sys_args")
+        || matches!(
+            name,
+            "sys_getenv"
+                | "sys_setenv"
+                | "sys_args"
+                | "sys_args_count"
+                | "sys_arg_ptr"
+                | "sys_arg_len"
+        )
     {
         return Some(HostCapability::Env);
     }

@@ -2,7 +2,7 @@
 # Unified builder for Ichor fuzz targets across libFuzzer, AFL++, and C-ABI replay.
 #
 # Usage:
-#   ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer|afl|replay --sanitizer=asan|ubsan|asan+ubsan|msan|none [--target=<name>|all]
+#   ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer|afl|replay --sanitizer=asan|ubsan|asan+ubsan|msan|none [--target=<name>|a,b|all] [--profile=release|dev]
 
 set -euo pipefail
 
@@ -17,6 +17,7 @@ source "$FUZZ_DIR/profiles/sanitizers.env"
 BACKEND="replay"
 SANITIZER="asan+ubsan"
 TARGET="all"
+PROFILE="release"
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
 
 for arg in "$@"; do
@@ -24,8 +25,9 @@ for arg in "$@"; do
         --backend=*) BACKEND="${arg#*=}" ;;
         --sanitizer=*) SANITIZER="${arg#*=}" ;;
         --target=*) TARGET="${arg#*=}" ;;
+        --profile=*) PROFILE="${arg#*=}" ;;
         -h|--help)
-            echo "Usage: $0 --backend=libfuzzer|afl|replay --sanitizer=asan|ubsan|asan+ubsan|msan|none [--target=<name>|all]"
+            echo "Usage: $0 --backend=libfuzzer|afl|replay --sanitizer=asan|ubsan|asan+ubsan|msan|none [--target=<name>|a,b|all] [--profile=release|dev]"
             exit 0
             ;;
         *)
@@ -34,6 +36,21 @@ for arg in "$@"; do
             ;;
     esac
 done
+
+case "$PROFILE" in
+    release)
+        CARGO_PROFILE_ARGS=(--release)
+        PROFILE_DIR="release"
+        ;;
+    dev|debug)
+        CARGO_PROFILE_ARGS=()
+        PROFILE_DIR="debug"
+        ;;
+    *)
+        echo "error: unknown profile '$PROFILE' (expected: release, dev)" >&2
+        exit 2
+        ;;
+esac
 
 ALL_TARGETS=(
     fuzz_lexer
@@ -57,7 +74,7 @@ is_structure_aware() {
 if [[ "$TARGET" == "all" ]]; then
     TARGETS=("${ALL_TARGETS[@]}")
 else
-    TARGETS=("$TARGET")
+    IFS=',' read -r -a TARGETS <<< "$TARGET"
 fi
 
 ichor_configure_sanitizer "$SANITIZER"
@@ -70,25 +87,24 @@ if [[ "$BACKEND" == "libfuzzer" || "$BACKEND" == "afl" ]]; then
     RUST_FLAGS="$ICHOR_RUST_SANCOV_FLAGS"
 fi
 if [[ -n "$ICHOR_RUST_SAN_FLAGS" ]]; then
-    RUST_FLAGS="$RUST_FLAGS $ICHOR_RUST_SAN_FLAGS"
+    RUST_FLAGS="${RUST_FLAGS:+${RUST_FLAGS} }${ICHOR_RUST_SAN_FLAGS}"
 fi
 
-echo "==> Building libichor_fuzz.a (backend=$BACKEND, sanitizer=$SANITIZER, target=$HOST_TRIPLE)"
+echo "==> Building libichor_fuzz.a (backend=$BACKEND, sanitizer=$SANITIZER, profile=$PROFILE_DIR, target=$HOST_TRIPLE)"
 if [[ -n "$RUST_FLAGS" ]]; then
     RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUST_FLAGS" cargo build \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
-        --release \
+        "${CARGO_PROFILE_ARGS[@]}" \
         --lib \
         --target "$HOST_TRIPLE"
-    STATICLIB="$FUZZ_DIR/target/$HOST_TRIPLE/release/libichor_fuzz.a"
 else
     cargo build \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
-        --release \
+        "${CARGO_PROFILE_ARGS[@]}" \
         --lib \
         --target "$HOST_TRIPLE"
-    STATICLIB="$FUZZ_DIR/target/$HOST_TRIPLE/release/libichor_fuzz.a"
 fi
+STATICLIB="$FUZZ_DIR/target/$HOST_TRIPLE/$PROFILE_DIR/libichor_fuzz.a"
 
 for t in "${TARGETS[@]}"; do
     ENTRY="ichor_fuzz_target_${t}"

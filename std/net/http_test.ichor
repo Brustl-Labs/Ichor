@@ -1,0 +1,130 @@
+// std/net/http_test.ichor
+// Unit & end-to-end loopback TCP tests for std/net/http.ichor.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::net::tcp;
+import std::net::http;
+
+fn test_http_loopback_roundtrip() -> i64 {
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) { return 1; }
+    let port = tcp_listener_port(&listener);
+    if port <= 0 { return 2; }
+
+    // Client connects to loopback listener (POSIX loopback completes handshake immediately)
+    let mut client = tcp_connect_loopback(port);
+    if !tcp_stream_is_ok(&client) { return 3; }
+    let mut server_conn = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&server_conn) { return 4; }
+
+    tcp_set_timeout_ms(&client, 2000);
+    tcp_set_timeout_ms(&server_conn, 2000);
+
+    // Prepare request path "/api/echo", host "127.0.0.1", content-type "application/json", body {"id":7}
+    let mut path_buf = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut path_buf.buf, 47, 97, 112, 105);   // /api
+    buf_put_ascii4(&mut path_buf.buf, 47, 101, 99, 104);   // /ech
+    bytes_mut_put_u8(&mut path_buf.buf, 111);              // o
+    let path = bytes_mut_as_slice(&path_buf.buf);
+
+    let mut host_buf = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut host_buf.buf, 49, 50, 55, 46);     // 127.
+    buf_put_ascii4(&mut host_buf.buf, 48, 46, 48, 46);     // 0.0.
+    bytes_mut_put_u8(&mut host_buf.buf, 49);               // 1
+    let host = bytes_mut_as_slice(&host_buf.buf);
+
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    http_put_json_content_type_slice(&mut ct_buf.buf);
+    let ct = bytes_mut_as_slice(&ct_buf.buf);
+
+    let mut k_id_buf = bytes_mut_with_capacity(8);
+    buf_put_ascii2(&mut k_id_buf.buf, 105, 100); // "id"
+    let k_id = bytes_mut_as_slice(&k_id_buf.buf);
+
+    let mut req_json = json_writer_new(64);
+    json_begin_object(&mut req_json);
+    json_put_key(&mut req_json, &k_id);
+    json_put_i64(&mut req_json, 7);
+    json_end_object(&mut req_json);
+    let req_body = json_writer_as_slice(&req_json);
+
+    // 1. Client sends HTTP/1.1 POST request over real loopback TCP
+    if http_client_send_request(&client, http_method_post(), &path, &host, &ct, &req_body) <= 0 {
+        return 5;
+    }
+
+    // 2. Server reads and parses the request
+    let mut srv_rx = bytes_mut_with_capacity(512);
+    if http_read_message(&server_conn, &mut srv_rx.buf) <= 0 {
+        return 6;
+    }
+    let srv_raw = bytes_mut_as_slice(&srv_rx.buf);
+    let req = http_parse_request(&srv_raw);
+    if !http_route_matches(&req, http_method_post(), &path) {
+        return 7;
+    }
+
+    // Verify JSON field in request body
+    let req_id_field = json_find_field(&req.body, &k_id);
+    if !req_id_field.found { return 8; }
+    let req_id_opt = slice_parse_i64(&req_id_field.raw);
+    if !req_id_opt.found || req_id_opt.value != 7 { return 9; }
+
+    // 3. Server sends 201 Created JSON response {"id":70}
+    let mut resp_json = json_writer_new(64);
+    json_begin_object(&mut resp_json);
+    json_put_key(&mut resp_json, &k_id);
+    json_put_i64(&mut resp_json, req_id_opt.value * 10);
+    json_end_object(&mut resp_json);
+    let resp_body = json_writer_as_slice(&resp_json);
+
+    if http_server_send_json(&server_conn, http_status_created(), &resp_body) <= 0 {
+        return 10;
+    }
+
+    // 4. Client reads and parses the response
+    let mut cli_rx = bytes_mut_with_capacity(512);
+    if http_read_message(&client, &mut cli_rx.buf) <= 0 {
+        return 11;
+    }
+    let cli_raw = bytes_mut_as_slice(&cli_rx.buf);
+    let resp = http_parse_response(&cli_raw);
+    if !resp.valid || resp.status_code != http_status_created() {
+        return 12;
+    }
+    let resp_id_field = json_find_field(&resp.body, &k_id);
+    if !resp_id_field.found { return 13; }
+    let resp_id_opt = slice_parse_i64(&resp_id_field.raw);
+    if !resp_id_opt.found || resp_id_opt.value != 70 { return 14; }
+
+    // Verify case-insensitive Content-Type header lookup ("CONTENT-TYPE")
+    let mut ct_hdr_key = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut ct_hdr_key.buf, 67, 79, 78, 84); // CONT
+    buf_put_ascii4(&mut ct_hdr_key.buf, 69, 78, 84, 45); // ENT-
+    buf_put_ascii4(&mut ct_hdr_key.buf, 84, 89, 80, 69); // TYPE
+    let ct_hdr_s = bytes_mut_as_slice(&ct_hdr_key.buf);
+    let ct_found = http_find_header(&resp.headers_raw, &ct_hdr_s);
+    if !slice_eq(&ct_found, &ct) { return 15; }
+
+    // Clean up all resources
+    bytes_mut_free(ct_hdr_key.buf);
+    bytes_mut_free(cli_rx.buf);
+    bytes_mut_free(srv_rx.buf);
+    json_writer_free(resp_json);
+    json_writer_free(req_json);
+    bytes_mut_free(k_id_buf.buf);
+    bytes_mut_free(ct_buf.buf);
+    bytes_mut_free(host_buf.buf);
+    bytes_mut_free(path_buf.buf);
+    tcp_stream_close(&mut server_conn);
+    tcp_stream_close(&mut client);
+    tcp_listener_close(&mut listener);
+    return 0;
+}
+
+fn main() {
+    println_i64(test_http_loopback_roundtrip());
+}

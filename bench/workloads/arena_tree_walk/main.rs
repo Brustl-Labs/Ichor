@@ -23,24 +23,20 @@ fn main() {
     }
 
     let args: Vec<String> = env::args().collect();
-    if args.len() > 1 {
-        let text = fs::read_to_string(&args[1]).expect("failed to read arena_graph_v1 dataset");
-        for line in text.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut it = line.split_whitespace();
-            let node_id: usize = it.next().unwrap().parse().unwrap();
-            let _parent: i64 = it.next().unwrap().parse().unwrap();
-            let w: i64 = it.next().unwrap().parse().unwrap();
-            weight[node_id] = w;
+    if args.len() <= 1 {
+        eprintln!("usage: arena_tree_walk <dataset_path>");
+        std::process::exit(1);
+    }
+    let text = fs::read_to_string(&args[1]).expect("failed to read arena_graph_v1 dataset");
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-    } else {
-        let mut state: i64 = 4004;
-        for i in 0..4096_usize {
-            state = (state * 1103515245 + 12345) & 2147483647;
-            weight[i] = (state % 1024) + 1;
-        }
+        let mut it = line.split_whitespace();
+        let node_id: usize = it.next().unwrap().parse().unwrap();
+        let _parent: i64 = it.next().unwrap().parse().unwrap();
+        let w: i64 = it.next().unwrap().parse().unwrap();
+        weight[node_id] = w;
     }
 
     let mut total_checksum: i64 = 0;

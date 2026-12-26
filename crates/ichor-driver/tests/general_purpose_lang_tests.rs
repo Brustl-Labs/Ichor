@@ -496,14 +496,14 @@ fn main() -> i64 {
     string_push_str(&mut s, ", world ");
     string_push_i64(&mut s, 42);
     assert_eq_str(string_as_str(&s), "hello, world 42", "string concat");
-    assert(str_starts_with(string_as_str(&s), "hello"), "starts_with");
-    assert(str_ends_with(string_as_str(&s), "42"), "ends_with");
-    assert(str_contains(string_as_str(&s), "world"), "contains");
+    assert_true(str_starts_with(string_as_str(&s), "hello"), "starts_with");
+    assert_true(str_ends_with(string_as_str(&s), "42"), "ends_with");
+    assert_true(str_contains(string_as_str(&s), "world"), "contains");
     assert_eq_str(str_trim_ascii("  ichor \n\t "), "ichor", "trim");
     string_free(s);
 
-    assert(path_is_absolute("/usr/bin/ichor"), "is_absolute");
-    assert(!path_is_absolute("src/main.ichor"), "relative");
+    assert_true(path_is_absolute("/usr/bin/ichor"), "is_absolute");
+    assert_true(!path_is_absolute("src/main.ichor"), "relative");
 
     let joined = path_join("/tmp/demo", "tasks.txt");
     assert_eq_str(string_as_str(&joined), "/tmp/demo/tasks.txt", "path_join");
@@ -551,14 +551,14 @@ fn run_fs_check() -> Result<i64, i64> {{
     let _ = fs_create_dir("{dir}")?;
     let written = fs_write_str("{file}", "ichor-stdlib-ok")?;
     assert_eq_i64(written, 15, "written bytes");
-    assert(fs_exists("{file}"), "file exists");
+    assert_true(fs_exists("{file}"), "file exists");
 
     let content = fs_read_to_string("{file}")?;
     assert_eq_str(string_as_str(&content), "ichor-stdlib-ok", "read back");
     string_free(content);
 
     let _ = fs_remove_file("{file}")?;
-    assert(!fs_exists("{file}"), "removed");
+    assert_true(!fs_exists("{file}"), "removed");
     Result::Ok(1)
 }}
 
@@ -566,14 +566,14 @@ fn main() -> i64 {{
     let _ = env_set_var("ICHOR_TEST_KEY", "ichor_value");
     let got = option_unwrap_or::<str>(env_var("ICHOR_TEST_KEY"), "");
     assert_eq_str(got, "ichor_value", "env_var roundtrip");
-    assert(option_is_some::<str>(env_current_dir()), "env_current_dir");
-    assert(env_args_count() >= 1, "argc >= 1");
+    assert_true(option_is_some::<str>(env_current_dir()), "env_current_dir");
+    assert_true(env_args_count() >= 1, "argc >= 1");
 
     let proc_rc = result_unwrap_or::<i64, i64>(process_run("true"), -1);
     assert_eq_i64(proc_rc, 0, "process_run true");
 
     let fs_res = run_fs_check();
-    assert(result_is_ok::<i64, i64>(fs_res), "fs check ok");
+    assert_true(result_is_ok::<i64, i64>(fs_res), "fs check ok");
     println_str("std_fs_env_proc_ok");
     0
 }}
@@ -659,8 +659,8 @@ fn test_enum_match() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("Passed 2 test(s)"),
-        "expected 'Passed 2 test(s)' in test output, got:\n{}",
+        stdout.contains("2 passed; 0 failed"),
+        "expected '2 passed; 0 failed' in test output, got:\n{}",
         stdout
     );
 }

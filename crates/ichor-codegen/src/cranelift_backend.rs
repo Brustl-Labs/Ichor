@@ -19,6 +19,7 @@ use crate::llvm_backend::is_aggregate;
 
 const RUNTIME_SHIM_C: &str = r#"#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 void ichor_print_i64(int64_t v) { printf("%lld", (long long)v); }
 void ichor_println_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void ichor_print_f64(double v) { printf("%.6f", v); }
@@ -27,6 +28,9 @@ void ichor_print_f32(float v) { printf("%.6f", (double)v); }
 void ichor_println_f32(float v) { printf("%.6f\n", (double)v); }
 void ichor_print_bool(uint8_t v) { printf("%s", v ? "true" : "false"); }
 void ichor_println_bool(uint8_t v) { printf("%s\n", v ? "true" : "false"); }
+void ichor_assert(uint8_t cond) { if (!cond) { fprintf(stderr, "assertion failed\n"); exit(101); } }
+void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, "assertion failed: %lld != %lld\n", (long long)a, (long long)b); exit(101); } }
+void ichor_panic(void) { fprintf(stderr, "explicit panic\n"); exit(101); }
 "#;
 
 fn align_shift(align: usize) -> u8 {
@@ -97,6 +101,9 @@ struct ExternDecls {
     println_f32: FuncId,
     print_bool: FuncId,
     println_bool: FuncId,
+    assert_fn: FuncId,
+    assert_eq_fn: FuncId,
+    panic_fn: FuncId,
 }
 
 fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic> {
@@ -128,6 +135,9 @@ fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic>
         println_f32: decl("ichor_println_f32", &[types::F32], None)?,
         print_bool: decl("ichor_print_bool", &[types::I8], None)?,
         println_bool: decl("ichor_println_bool", &[types::I8], None)?,
+        assert_fn: decl("ichor_assert", &[types::I8], None)?,
+        assert_eq_fn: decl("ichor_assert_eq", &[types::I64, types::I64], None)?,
+        panic_fn: decl("ichor_panic", &[], None)?,
     })
 }
 
@@ -500,6 +510,31 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
     }
 
     fn lower_call(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) {
+        if callee == "assert" {
+            let (v, _) = self.lower_scalar_operand(&args[0]);
+            let fref = self
+                .module
+                .declare_func_in_func(self.externs.assert_fn, self.builder.func);
+            self.builder.ins().call(fref, &[v]);
+            return;
+        }
+        if callee == "assert_eq" {
+            let (a, _) = self.lower_scalar_operand(&args[0]);
+            let (b, _) = self.lower_scalar_operand(&args[1]);
+            let fref = self
+                .module
+                .declare_func_in_func(self.externs.assert_eq_fn, self.builder.func);
+            self.builder.ins().call(fref, &[a, b]);
+            return;
+        }
+        if callee == "panic" {
+            let fref = self
+                .module
+                .declare_func_in_func(self.externs.panic_fn, self.builder.func);
+            self.builder.ins().call(fref, &[]);
+            return;
+        }
+
         let builtin_fid = match callee {
             "print_i64" => Some(self.externs.print_i64),
             "println_i64" => Some(self.externs.println_i64),
@@ -1034,7 +1069,7 @@ pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnosti
 }
 
 fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
-    let rt_obj = std::env::temp_dir().join("ichor_cranelift_rt_v1.o");
+    let rt_obj = std::env::temp_dir().join("ichor_cranelift_rt_v2.o");
     if rt_obj.exists() {
         return Ok(rt_obj);
     }

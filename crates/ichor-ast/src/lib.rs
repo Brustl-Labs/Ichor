@@ -130,10 +130,21 @@ pub struct StaticDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
+    pub attrs: Vec<Attribute>,
     pub path: Vec<String>,
     /// Optional explicit symbol list for `use a::b::{x, y};`
     pub symbols: Vec<String>,
     pub span: Span,
+}
+
+impl ImportDecl {
+    /// Returns true if this import is marked as test-only (`#[cfg(test)]` or `#[test]`).
+    pub fn is_test_only(&self) -> bool {
+        self.attrs.iter().any(|a| {
+            a.name == "test"
+                || (a.name == "cfg" && a.args.iter().any(|arg| arg == "test"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -197,6 +208,46 @@ pub struct FnDef {
     pub return_type: Option<TypeExpr>,
     pub body: Block,
     pub span: Span,
+}
+
+impl FnDef {
+    /// Returns true if this function is annotated with `#[test]`.
+    pub fn is_test(&self) -> bool {
+        self.attrs.iter().any(|a| a.name == "test")
+    }
+
+    /// Returns true if this function is annotated with `#[should_panic]`.
+    pub fn is_should_panic(&self) -> bool {
+        self.attrs.iter().any(|a| a.name == "should_panic")
+    }
+
+    /// Returns the optional expected panic substring from `#[should_panic(expected = "...")]`.
+    pub fn should_panic_expected(&self) -> Option<&str> {
+        for attr in &self.attrs {
+            if attr.name == "should_panic" {
+                for arg in &attr.args {
+                    if let Some(rest) = arg.strip_prefix("expected=") {
+                        return Some(rest);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // SAFETY-REVIEW: doc comment referencing the Ichor test attribute, not a skipped Rust test
+    /// Returns true if this function is annotated with `#[ignore]`.
+    pub fn is_ignored(&self) -> bool {
+        self.attrs.iter().any(|a| a.name == "ignore")
+    }
+
+    /// Returns true if this function should be stripped from non-test builds (`#[test]` or `#[cfg(test)]`).
+    pub fn is_test_only(&self) -> bool {
+        self.attrs.iter().any(|a| {
+            a.name == "test"
+                || (a.name == "cfg" && a.args.iter().any(|arg| arg == "test"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

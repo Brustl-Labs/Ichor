@@ -22,10 +22,10 @@ Complete reference for `ichor` subcommands and flags.
 
 ## Codegen Backends and Optimization Flags
 
-- `--dev` — Cranelift backend at `-O0` (fast sub-second dev compiles)
+- `--dev` — dev profile (`auto` backend: Native ELF64 when supported or Cranelift, at `-O0`; default for `build`/`run`/`test`)
 - `--release` — LLVM IR backend at `-O3 -march=native` (AVX2 + FMA)
-- `--backend=auto|native|cranelift|llvm|c` — explicit backend selection
-- `--opt=0|1|2|3` — optimization level
+- `--backend=auto|native|cranelift|llvm|c` — explicit backend selection (default: `auto`)
+- `--opt=0|1|2|3` — optimization level (default: `0`)
 - `--emit=tokens|ast|mir|layout|c|llvm-ir|clif` — emit intermediate representations
 - `--timings` — print per-phase compilation timings
 - `--cache` — enable content-addressed incremental binary cache

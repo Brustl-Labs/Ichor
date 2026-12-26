@@ -86,6 +86,57 @@ class TestManifestSchema(unittest.TestCase):
         self.assertTrue(any("rust" in e for e in errs))
         self.assertTrue(any("blood" in e for e in errs))
 
+    def test_repo_manifest_ready_targets_all_use_dataset(self) -> None:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        for suite in manifest["suites"]:
+            if suite["status"] != "ready":
+                continue
+            for t_name, t_cfg in suite["targets"].items():
+                if t_cfg["status"] == "ready":
+                    self.assertIn(
+                        "{dataset}",
+                        t_cfg["run_cmd"],
+                        f"Ready target {suite['id']}/{t_name} must pass {{dataset}} in run_cmd",
+                    )
+
+    def test_asymmetric_dataset_run_cmd_rejected(self) -> None:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        bad = copy.deepcopy(manifest)
+        bad["suites"][0]["targets"]["ichor"]["run_cmd"] = ["{bin}"]
+        errs = validate_manifest(bad)
+        self.assertTrue(
+            any("{dataset}" in e and "asymmetric" in e for e in errs),
+            f"Expected asymmetric {{dataset}} error, got {errs}",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "manifest.json"
+            bad_path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(SchemaValidationError):
+                load_and_validate_manifest(bad_path, repo_root=REPO_ROOT, check_files_exist=False)
+
+    def test_pending_suite_asymmetric_when_target_ready_rejected(self) -> None:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        bad = copy.deepcopy(manifest)
+        pending_suite = next(s for s in bad["suites"] if s["id"] == "async_work_scheduler")
+        pending_suite["targets"]["ichor"]["status"] = "ready"
+        pending_suite["targets"]["ichor"]["run_cmd"] = ["{bin}"]
+        errs = validate_manifest(bad)
+        self.assertTrue(
+            any("{dataset}" in e and "asymmetric" in e for e in errs),
+            f"Expected asymmetric {{dataset}} error on pending suite, got {errs}",
+        )
+
+    def test_ready_suite_all_targets_missing_dataset_rejected(self) -> None:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        bad = copy.deepcopy(manifest)
+        for t_cfg in bad["suites"][0]["targets"].values():
+            t_cfg["run_cmd"] = ["{bin}"]
+        errs = validate_manifest(bad)
+        self.assertTrue(
+            any("{dataset}" in e for e in errs),
+            f"Expected missing {{dataset}} error on ready suite, got {errs}",
+        )
+
 
 class TestDeterministicDatasets(unittest.TestCase):
     def test_datasets_are_deterministic_and_offline(self) -> None:
@@ -205,9 +256,26 @@ class TestAbbaAndTaskset(unittest.TestCase):
 
 
 class TestEndToEndRunner(unittest.TestCase):
-    def _write_mock_blood(self, directory: Path, stdout_text: str) -> Path:
+    def _write_mock_blood(
+        self,
+        directory: Path,
+        stdout_text: str,
+        require_dataset: bool = True,
+    ) -> Path:
         script = directory / "mock_blood"
-        payload_script = f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({stdout_text!r})\n"
+        if require_dataset:
+            payload_script = (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "if len(sys.argv) < 2 or not Path(sys.argv[1]).is_file():\n"
+                "    sys.exit(1)\n"
+                f"sys.stdout.write({stdout_text!r})\n"
+            )
+        else:
+            payload_script = (
+                f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({stdout_text!r})\n"
+            )
         script.write_text(
             "#!/usr/bin/env python3\n"
             "import stat, sys\n"
@@ -315,6 +383,133 @@ class TestEndToEndRunner(unittest.TestCase):
                 json_out.exists(),
                 "Parity gate failure must NOT emit a passing JSON report",
             )
+
+    def test_lcg_bypass_ignoring_dataset_rejected_by_runner(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bypass_blood = self._write_mock_blood(
+                td_path, "128\n421870472\n", require_dataset=False
+            )
+            json_out = td_path / "should_not_exist.json"
+
+            rc = runner_main(
+                [
+                    "--manifest",
+                    str(MANIFEST_PATH),
+                    "--suite",
+                    "hash_agg_1brc",
+                    "--competitors",
+                    "blood",
+                    "--blocks",
+                    "1",
+                    "--warmup",
+                    "0",
+                    "--blood-bin",
+                    str(bypass_blood),
+                    "--require-blood",
+                    "--json-out",
+                    str(json_out),
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertFalse(
+                json_out.exists(),
+                "LCG bypass ignoring missing dataset must NOT emit a passing JSON report",
+            )
+
+    def test_all_ready_suites_disk_io_sensitivity_and_parity(self) -> None:
+        manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        ichor_bin = (
+            REPO_ROOT / "target" / "release" / "ichor"
+            if (REPO_ROOT / "target" / "release" / "ichor").is_file()
+            else REPO_ROOT / "target" / "debug" / "ichor"
+        )
+        self.assertTrue(ichor_bin.is_file(), f"ichor binary not found at {ichor_bin}")
+
+        modified_payloads = {
+            "hash_agg_1brc": "S001;42\nS002;-17\n",
+            "stream_log_scan": "INFO id=0 st=500 sz=128\nWARN id=1 st=200 sz=64\n",
+            "arena_tree_walk": "# nodes=4096 rounds=60 seed=9999\n0 -1 777\n1 0 333\n",
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for suite in manifest["suites"]:
+                if suite["status"] != "ready":
+                    continue
+                sid = suite["id"]
+                ds_id = suite["dataset_id"]
+                ds_path, _ = ensure_dataset(ds_id, manifest["datasets"][ds_id], REPO_ROOT)
+                parity = suite["parity"]
+                mod_path = td_path / f"{sid}_modified.dat"
+                mod_path.write_text(modified_payloads[sid], encoding="utf-8")
+                missing_path = td_path / f"{sid}_does_not_exist.dat"
+
+                for target_name in ("ichor", "rust"):
+                    t_cfg = suite["targets"][target_name]
+                    bin_path = td_path / f"{sid}_{target_name}"
+                    ctx = {
+                        "root": str(REPO_ROOT),
+                        "ichor_bin": str(ichor_bin),
+                        "rustc_bin": "rustc",
+                        "blood_bin": "",
+                        "source": str(REPO_ROOT / t_cfg["source"]),
+                        "bin": str(bin_path),
+                        "dataset": str(ds_path),
+                        "build_dir": str(td_path),
+                    }
+                    build_cmd = [arg.format(**ctx) for arg in t_cfg["build_cmd"]]
+                    bproc = subprocess.run(
+                        build_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True
+                    )
+                    self.assertEqual(
+                        bproc.returncode,
+                        0,
+                        f"Build failed for {sid}/{target_name}:\n{bproc.stdout}\n{bproc.stderr}",
+                    )
+
+                    # 1. Real dataset passes parity
+                    ok_proc = subprocess.run([str(bin_path), str(ds_path)], capture_output=True)
+                    res = verify_parity(
+                        suite_id=sid,
+                        target=target_name,
+                        method=parity["method"],
+                        source=parity["source"],
+                        expected_digest=parity["expected"],
+                        returncode=ok_proc.returncode,
+                        stdout_bytes=ok_proc.stdout,
+                    )
+                    self.assertTrue(res.passed)
+
+                    # 2. Missing CLI argument exits non-zero (no LCG fallback)
+                    noarg_proc = subprocess.run([str(bin_path)], capture_output=True)
+                    self.assertNotEqual(
+                        noarg_proc.returncode,
+                        0,
+                        f"{sid}/{target_name} must exit non-zero when dataset argument is omitted",
+                    )
+
+                    # 3. Non-existent dataset path exits non-zero
+                    miss_proc = subprocess.run(
+                        [str(bin_path), str(missing_path)], capture_output=True
+                    )
+                    self.assertNotEqual(
+                        miss_proc.returncode,
+                        0,
+                        f"{sid}/{target_name} must exit non-zero on non-existent dataset path",
+                    )
+
+                    # 4. Modified dataset produces a different digest (or fails)
+                    mod_proc = subprocess.run(
+                        [str(bin_path), str(mod_path)], capture_output=True
+                    )
+                    if mod_proc.returncode == 0:
+                        mod_digest = compute_digest(mod_proc.stdout, parity["method"])
+                        self.assertNotEqual(
+                            mod_digest,
+                            parity["expected"].lower(),
+                            f"{sid}/{target_name} produced unchanged digest on modified dataset",
+                        )
 
 
 if __name__ == "__main__":

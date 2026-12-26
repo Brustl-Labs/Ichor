@@ -68,6 +68,16 @@ pub fn pretty_print_program(program: &Program) -> String {
                 out.push(';');
             }
             Item::Import(imp) => {
+                for attr in &imp.attrs {
+                    out.push_str("#[");
+                    out.push_str(&attr.name);
+                    if !attr.args.is_empty() {
+                        out.push('(');
+                        out.push_str(&attr.args.join(", "));
+                        out.push(')');
+                    }
+                    out.push_str("]\n");
+                }
                 out.push_str("import ");
                 out.push_str(&imp.path.join("::"));
                 out.push(';');
@@ -236,7 +246,23 @@ fn write_block(block: &Block, indent: usize, out: &mut String) {
     }
     if let Some(tail) = &block.tail_expr {
         write_indent(indent + 1, out);
-        write_expr(tail, out);
+        if let ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_block,
+        } = &tail.kind
+        {
+            out.push_str("if ");
+            write_cond_expr(cond, out);
+            out.push(' ');
+            write_block(then_block, indent + 1, out);
+            if let Some(eb) = else_block {
+                out.push_str(" else ");
+                write_block(eb, indent + 1, out);
+            }
+        } else {
+            write_expr(tail, out);
+        }
         out.push('\n');
     }
     write_indent(indent, out);
@@ -450,6 +476,20 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             write_type(ty, out);
             out.push(')');
         }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            out.push_str("if ");
+            write_cond_expr(cond, out);
+            out.push(' ');
+            write_block(then_block, 0, out);
+            if let Some(eb) = else_block {
+                out.push_str(" else ");
+                write_block(eb, 0, out);
+            }
+        }
         ExprKind::UnsafeBlock(block) => {
             out.push_str("unsafe ");
             write_block(block, 0, out);
@@ -586,13 +626,60 @@ fn type_eq(a: &TypeExpr, b: &TypeExpr) -> bool {
 }
 
 fn block_eq(a: &Block, b: &Block) -> bool {
-    a.stmts.len() == b.stmts.len()
-        && a.stmts.iter().zip(&b.stmts).all(|(x, y)| stmt_eq(x, y))
-        && match (&a.tail_expr, &b.tail_expr) {
-            (None, None) => true,
-            (Some(x), Some(y)) => expr_eq(x, y),
+    if a.stmts.len() == b.stmts.len() {
+        return a.stmts.iter().zip(&b.stmts).all(|(x, y)| stmt_eq(x, y))
+            && match (&a.tail_expr, &b.tail_expr) {
+                (None, None) => true,
+                (Some(x), Some(y)) => expr_eq(x, y),
+                _ => false,
+            };
+    }
+    // The parser promotes a trailing `if-else` statement with a value-producing branch
+    // into `tail_expr: Some(ExprKind::IfExpr { .. })`; treat both forms as equivalent.
+    fn trailing_if_matches(with_stmt: &Block, with_tail: &Block) -> bool {
+        if with_stmt.tail_expr.is_some() || with_stmt.stmts.len() != with_tail.stmts.len() + 1 {
+            return false;
+        }
+        let Some(last_stmt) = with_stmt.stmts.last() else {
+            return false;
+        };
+        let Some(tail_expr) = with_tail.tail_expr.as_deref() else {
+            return false;
+        };
+        if !with_stmt
+            .stmts
+            .iter()
+            .take(with_tail.stmts.len())
+            .zip(&with_tail.stmts)
+            .all(|(x, y)| stmt_eq(x, y))
+        {
+            return false;
+        }
+        match (&last_stmt.kind, &tail_expr.kind) {
+            (
+                StmtKind::If {
+                    cond: cx,
+                    then_block: tx,
+                    else_block: ex,
+                },
+                ExprKind::IfExpr {
+                    cond: cy,
+                    then_block: ty,
+                    else_block: ey,
+                },
+            ) => {
+                expr_eq(cx, cy)
+                    && block_eq(tx, ty)
+                    && match (ex, ey) {
+                        (None, None) => true,
+                        (Some(bx), Some(by)) => block_eq(bx, by),
+                        _ => false,
+                    }
+            }
             _ => false,
         }
+    }
+    trailing_if_matches(a, b) || trailing_if_matches(b, a)
 }
 
 fn stmt_eq(a: &Stmt, b: &Stmt) -> bool {

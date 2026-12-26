@@ -362,3 +362,343 @@ fn map_and_show_return_accurate_signatures_docs_and_json() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+// =========================================================================
+// Default profile & --dev: opt_level 0 + Backend::Auto routing & overrides
+// =========================================================================
+
+#[test]
+fn default_compile_options_and_auto_backend_routing() {
+    use ichor_driver::{compile_file, Backend, CompileOptions};
+
+    let defaults = CompileOptions::default();
+    assert_eq!(defaults.opt_level, 0);
+    assert_eq!(defaults.backend, Backend::Auto);
+
+    let base = fresh_dir("default_profile_driver");
+
+    // 1. Simple integer program -> Backend::Native on Linux x86_64 (Cranelift elsewhere)
+    let simple_src = base.join("simple.ichor");
+    fs::write(
+        &simple_src,
+        "fn add(a: i64, b: i64) -> i64 { return a + b; }\n\
+         fn main() -> i64 { println_i64(add(20, 22)); return 0; }\n",
+    )
+    .unwrap();
+    let simple_bin = base.join("simple_bin");
+    let res = compile_file(
+        &simple_src,
+        &CompileOptions {
+            output_path: Some(simple_bin.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("default compile of simple program should succeed");
+    let expected_native = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        Backend::Native
+    } else {
+        Backend::Cranelift
+    };
+    assert_eq!(res.backend_used, Some(expected_native));
+    let out = Command::new(&simple_bin).output().expect("run simple_bin");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+
+    // 2. f64 program -> falls back cleanly to Backend::Cranelift at default opt_level 0
+    let f64_src = base.join("float_prog.ichor");
+    fs::write(
+        &f64_src,
+        "fn main() -> i64 {\n\
+         \tlet x: f64 = 1.5 + 2.5;\n\
+         \tprintln_f64(x);\n\
+         \treturn 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let f64_bin = base.join("f64_bin");
+    let f64_res = compile_file(
+        &f64_src,
+        &CompileOptions {
+            output_path: Some(f64_bin.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("default compile of f64 program should succeed via Cranelift");
+    assert_eq!(f64_res.backend_used, Some(Backend::Cranelift));
+    let f64_out = Command::new(&f64_bin).output().expect("run f64_bin");
+    assert!(f64_out.status.success());
+
+    // 3. Struct larger than 8 bytes returned by value -> falls back cleanly to Backend::Cranelift
+    let struct_src = base.join("large_struct.ichor");
+    fs::write(
+        &struct_src,
+        "struct Pair { a: i64, b: i64 }\n\
+         fn make_pair(x: i64, y: i64) -> Pair { return Pair { a: x, b: y }; }\n\
+         fn main() -> i64 {\n\
+         \tlet p: Pair = make_pair(19, 23);\n\
+         \tprintln_i64(p.a + p.b);\n\
+         \treturn 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let struct_bin = base.join("struct_bin");
+    let struct_res = compile_file(
+        &struct_src,
+        &CompileOptions {
+            output_path: Some(struct_bin.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("default compile of >8B struct program should succeed via Cranelift");
+    assert_eq!(struct_res.backend_used, Some(Backend::Cranelift));
+    let struct_out = Command::new(&struct_bin).output().expect("run struct_bin");
+    assert!(struct_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&struct_out.stdout).trim(), "42");
+
+    // 4. Backward compatibility: opt_level 2 with Backend::Auto still selects Backend::C
+    let opt2_bin = base.join("simple_opt2");
+    let opt2_res = compile_file(
+        &simple_src,
+        &CompileOptions {
+            opt_level: 2,
+            output_path: Some(opt2_bin.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("opt_level 2 compile should succeed");
+    assert_eq!(opt2_res.backend_used, Some(Backend::C));
+
+    // 5. Release profile: opt_level 3 with Backend::Auto selects Backend::Llvm
+    let opt3_bin = base.join("simple_opt3");
+    let opt3_res = compile_file(
+        &simple_src,
+        &CompileOptions {
+            opt_level: 3,
+            output_path: Some(opt3_bin.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("opt_level 3 compile should succeed");
+    assert_eq!(opt3_res.backend_used, Some(Backend::Llvm));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_default_dev_release_and_override_profiles() {
+    let base = fresh_dir("cli_profiles");
+
+    // Help text & guides reflect updated defaults
+    let help = run_ichor(&base, &["--help"]);
+    assert!(help.status.success());
+    let help_err = String::from_utf8_lossy(&help.stderr);
+    assert!(
+        help_err.contains("Optimization level (default: 0)"),
+        "expected default: 0 in --help, got:\n{}",
+        help_err
+    );
+    assert!(
+        help_err.contains("--dev") && help_err.contains("auto backend"),
+        "expected updated --dev help text, got:\n{}",
+        help_err
+    );
+
+    let cli_guide = run_ichor(&base, &["guide", "cli"]);
+    assert!(cli_guide.status.success());
+    let cli_guide_txt = String::from_utf8_lossy(&cli_guide.stdout);
+    assert!(cli_guide_txt.contains("default: `0`"));
+    assert!(cli_guide_txt.contains("Native ELF64"));
+
+    let simple_src = base.join("simple.ichor");
+    fs::write(
+        &simple_src,
+        "fn main() -> i64 { println_i64(99); return 0; }\n",
+    )
+    .unwrap();
+    let f64_src = base.join("f64.ichor");
+    fs::write(
+        &f64_src,
+        "fn main() -> i64 { let x: f64 = 3.5; println_f64(x); return 0; }\n",
+    )
+    .unwrap();
+
+    // Flagless default build -> native-elf64 on Linux x86_64
+    let default_bin = base.join("default_bin");
+    let default_build = run_ichor(
+        &base,
+        &[
+            "build",
+            simple_src.to_str().unwrap(),
+            "-o",
+            default_bin.to_str().unwrap(),
+            "--timings",
+        ],
+    );
+    assert!(
+        default_build.status.success(),
+        "default build failed: {}",
+        String::from_utf8_lossy(&default_build.stderr)
+    );
+    let default_timings = String::from_utf8_lossy(&default_build.stderr);
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        assert!(
+            default_timings.contains("linker=native-elf64"),
+            "expected native-elf64 for flagless default build, got: {}",
+            default_timings
+        );
+    }
+    let default_run = Command::new(&default_bin).output().unwrap();
+    assert!(default_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&default_run.stdout).trim(), "99");
+
+    // --dev build -> Backend::Auto -> native-elf64 on supported program
+    let dev_bin = base.join("dev_bin");
+    let dev_build = run_ichor(
+        &base,
+        &[
+            "build",
+            simple_src.to_str().unwrap(),
+            "--dev",
+            "-o",
+            dev_bin.to_str().unwrap(),
+            "--timings",
+        ],
+    );
+    assert!(
+        dev_build.status.success(),
+        "--dev build failed: {}",
+        String::from_utf8_lossy(&dev_build.stderr)
+    );
+    let dev_timings = String::from_utf8_lossy(&dev_build.stderr);
+    if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+        assert!(
+            dev_timings.contains("linker=native-elf64"),
+            "expected native-elf64 for --dev build on supported program, got: {}",
+            dev_timings
+        );
+    }
+
+    // --dev on f64 program -> falls back cleanly to Cranelift (not native-elf64)
+    let dev_f64_bin = base.join("dev_f64_bin");
+    let dev_f64 = run_ichor(
+        &base,
+        &[
+            "build",
+            f64_src.to_str().unwrap(),
+            "--dev",
+            "-o",
+            dev_f64_bin.to_str().unwrap(),
+            "--timings",
+        ],
+    );
+    assert!(
+        dev_f64.status.success(),
+        "--dev f64 build failed: {}",
+        String::from_utf8_lossy(&dev_f64.stderr)
+    );
+    let dev_f64_timings = String::from_utf8_lossy(&dev_f64.stderr);
+    assert!(
+        !dev_f64_timings.contains("linker=native-elf64"),
+        "expected Cranelift fallback for f64 under --dev, got: {}",
+        dev_f64_timings
+    );
+
+    // Explicit --backend=cranelift overrides --dev regardless of flag order
+    for (label, args) in [
+        (
+            "dev_then_cranelift",
+            vec![
+                "build",
+                simple_src.to_str().unwrap(),
+                "--dev",
+                "--backend=cranelift",
+                "--timings",
+            ],
+        ),
+        (
+            "cranelift_then_dev",
+            vec![
+                "build",
+                simple_src.to_str().unwrap(),
+                "--backend=cranelift",
+                "--dev",
+                "--timings",
+            ],
+        ),
+    ] {
+        let out_bin = base.join(label);
+        let mut full_args = args;
+        full_args.push("-o");
+        full_args.push(out_bin.to_str().unwrap());
+        let res = run_ichor(&base, &full_args);
+        assert!(
+            res.status.success(),
+            "{} failed: {}",
+            label,
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let timings = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            !timings.contains("linker=native-elf64"),
+            "{} should respect explicit --backend=cranelift, got: {}",
+            label,
+            timings
+        );
+    }
+
+    // --release preserves LLVM -O3 (not native-elf64)
+    let rel_bin = base.join("rel_bin");
+    let rel_build = run_ichor(
+        &base,
+        &[
+            "build",
+            simple_src.to_str().unwrap(),
+            "--release",
+            "-o",
+            rel_bin.to_str().unwrap(),
+            "--timings",
+        ],
+    );
+    assert!(
+        rel_build.status.success(),
+        "--release build failed: {}",
+        String::from_utf8_lossy(&rel_build.stderr)
+    );
+    let rel_timings = String::from_utf8_lossy(&rel_build.stderr);
+    assert!(
+        !rel_timings.contains("linker=native-elf64"),
+        "expected LLVM backend for --release, got: {}",
+        rel_timings
+    );
+    let rel_run = Command::new(&rel_bin).output().unwrap();
+    assert!(rel_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&rel_run.stdout).trim(), "99");
+
+    // --opt=2 backward compatibility (does not use native-elf64)
+    let opt2_bin = base.join("opt2_bin");
+    let opt2_build = run_ichor(
+        &base,
+        &[
+            "build",
+            simple_src.to_str().unwrap(),
+            "--opt=2",
+            "-o",
+            opt2_bin.to_str().unwrap(),
+            "--timings",
+        ],
+    );
+    assert!(
+        opt2_build.status.success(),
+        "--opt=2 build failed: {}",
+        String::from_utf8_lossy(&opt2_build.stderr)
+    );
+    let opt2_timings = String::from_utf8_lossy(&opt2_build.stderr);
+    assert!(
+        !opt2_timings.contains("linker=native-elf64"),
+        "expected C backend for --opt=2, got: {}",
+        opt2_timings
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+

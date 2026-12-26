@@ -1,0 +1,68 @@
+// examples/ecosystem/grpc_demo.ichor
+// Demonstrates Ichor's built-in gRPC ecosystem (HTTP/2 frames + LPM + Protobuf) over loopback TCP.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::encoding::protobuf;
+import std::net::tcp;
+import std::net::grpc;
+
+fn main() {
+    let mut listener = tcp_listen_loopback(0);
+    let port = tcp_listener_port(&listener);
+    let mut client = tcp_connect_loopback(port);
+    let mut server = tcp_accept(&listener);
+
+    // Unary RPC: /kv/mul {field1=6, field2=7} -> {field1=42}
+    let mut mpath = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut mpath.buf, 47, 107, 118, 47); // /kv/
+    buf_put_ascii3(&mut mpath.buf, 109, 117, 108);    // mul
+    let mpath_s = bytes_mut_as_slice(&mpath.buf);
+
+    let mut req_pb = bytes_mut_with_capacity(32);
+    pb_put_i64_field(&mut req_pb.buf, 1, 6);
+    pb_put_i64_field(&mut req_pb.buf, 2, 7);
+    let req_pb_s = bytes_mut_as_slice(&req_pb.buf);
+    let empty = slice_empty();
+
+    grpc_client_send_unary(&client, 1, &mpath_s, &empty, &req_pb_s);
+
+    // Server handles unary RPC
+    let mut sbuf = bytes_mut_with_capacity(256);
+    h2_read_frame_tcp(&server, &mut sbuf.buf); // HEADERS
+    let fdata = h2_read_frame_tcp(&server, &mut sbuf.buf); // DATA
+    let lpm = grpc_decode_lpm(&fdata.payload);
+    let mut cur = cursor_new(lpm.payload);
+    let a = pb_next_field(&mut cur);
+    let b = pb_next_field(&mut cur);
+    let prod = a.int_val * b.int_val;
+
+    let mut resp_pb = bytes_mut_with_capacity(32);
+    pb_put_i64_field(&mut resp_pb.buf, 1, prod);
+    let resp_pb_s = bytes_mut_as_slice(&resp_pb.buf);
+    grpc_server_send_message(&server, 1, &resp_pb_s);
+    grpc_server_send_trailers(&server, 1, grpc_status_ok(), &empty);
+
+    // Client receives DATA + TRAILERS and prints result (42)
+    let mut cbuf = bytes_mut_with_capacity(256);
+    let cdata = h2_read_frame_tcp(&client, &mut cbuf.buf);
+    let clpm = grpc_decode_lpm(&cdata.payload);
+    let mut rcur = cursor_new(clpm.payload);
+    let ans = pb_next_field(&mut rcur);
+    let result_val = ans.int_val;
+    h2_read_frame_tcp(&client, &mut cbuf.buf); // TRAILERS
+
+    bytes_mut_free(cbuf.buf);
+    bytes_mut_free(resp_pb.buf);
+    bytes_mut_free(sbuf.buf);
+    bytes_mut_free(req_pb.buf);
+    bytes_mut_free(mpath.buf);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+    tcp_listener_close(&mut listener);
+
+    println_i64(result_val);
+}

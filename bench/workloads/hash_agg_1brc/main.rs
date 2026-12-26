@@ -65,26 +65,19 @@ fn main() {
     let mut maxs = [0_i64; 512];
 
     let args: Vec<String> = env::args().collect();
-    if args.len() > 1 {
-        let data = fs::read(&args[1]).expect("failed to read stations_1brc_v1 dataset");
-        for line in data.split(|&b| b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(semi) = line.iter().position(|&b| b == b';') {
-                // Format: S###;<temp>
-                let station = parse_i64(&line[1..semi]);
-                let temp = parse_i64(&line[semi + 1..]);
-                hash_insert(&mut keys, &mut counts, &mut sums, &mut mins, &mut maxs, station, temp);
-            }
+    if args.len() <= 1 {
+        eprintln!("usage: hash_agg_1brc <dataset_path>");
+        std::process::exit(1);
+    }
+    let data = fs::read(&args[1]).expect("failed to read stations_1brc_v1 dataset");
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
         }
-    } else {
-        let mut state: i64 = 1001;
-        for _ in 0..200_000 {
-            state = (state * 1103515245 + 12345) & 2147483647;
-            let station = state % 256;
-            state = (state * 1103515245 + 12345) & 2147483647;
-            let temp = (state % 1000) - 500;
+        if let Some(semi) = line.iter().position(|&b| b == b';') {
+            // Format: S###;<temp>
+            let station = parse_i64(&line[1..semi]);
+            let temp = parse_i64(&line[semi + 1..]);
             hash_insert(&mut keys, &mut counts, &mut sums, &mut mins, &mut maxs, station, temp);
         }
     }
