@@ -232,49 +232,54 @@ fn main() {
 }
 
 fn find_tsan_c_compiler() -> &'static str {
-    for driver in ["clang", "gcc"] {
-        let tmp_bin = std::env::temp_dir().join(format!(
-            "ichor_tsan_probe_{}_{}",
-            std::process::id(),
-            driver
-        ));
-        let ok = Command::new(driver)
-            .args([
-                "-std=c11",
-                "-fsanitize=thread",
-                "-pthread",
-                "-x",
-                "c",
-                "-",
-                "-o",
-            ])
-            .arg(&tmp_bin)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .and_then(|mut child| {
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(b"int main(void) { return 0; }\n");
-                }
-                child.wait()
-            })
-            .map(|st| st.success())
-            .unwrap_or(false)
-            && Command::new(&tmp_bin)
-                .env("TSAN_OPTIONS", "halt_on_error=1")
+    static TSAN_COMPILER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *TSAN_COMPILER.get_or_init(|| {
+        for driver in ["clang", "gcc"] {
+            let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_bin = std::env::temp_dir().join(format!(
+                "ichor_tsan_probe_{}_{}_{}",
+                std::process::id(),
+                id,
+                driver
+            ));
+            let ok = Command::new(driver)
+                .args([
+                    "-std=c11",
+                    "-fsanitize=thread",
+                    "-pthread",
+                    "-x",
+                    "c",
+                    "-",
+                    "-o",
+                ])
+                .arg(&tmp_bin)
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status()
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use std::io::Write;
+                        let _ = stdin.write_all(b"int main(void) { return 0; }\n");
+                    }
+                    child.wait()
+                })
                 .map(|st| st.success())
-                .unwrap_or(false);
-        let _ = std::fs::remove_file(&tmp_bin);
-        if ok {
-            return driver;
+                .unwrap_or(false)
+                && Command::new(&tmp_bin)
+                    .env("TSAN_OPTIONS", "halt_on_error=1")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|st| st.success())
+                    .unwrap_or(false);
+            let _ = std::fs::remove_file(&tmp_bin);
+            if ok {
+                return driver;
+            }
         }
-    }
-    panic!("no working C compiler with ThreadSanitizer (-fsanitize=thread) found");
+        panic!("no working C compiler with ThreadSanitizer (-fsanitize=thread) found");
+    })
 }
 
 fn compile_and_run_c_runtime_under_tsan(test_name: &str, c_preamble: &str, c_main: &str) {
