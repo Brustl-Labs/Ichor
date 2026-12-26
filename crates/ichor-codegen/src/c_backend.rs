@@ -1309,13 +1309,12 @@ fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<Str
                 }
             }
         }
-        Type::Array { elem, len } => {
-            if elem.needs_drop(structs) {
+        Type::Array { elem, len }
+            if elem.needs_drop(structs) => {
                 for i in 0..*len {
                     emit_drop_code(out, &format!("({}).data[{}]", expr, i), elem, structs);
                 }
             }
-        }
         _ => {}
     }
 }
@@ -2030,7 +2029,8 @@ pub fn compile_via_c(
 
     let rt_cache_dir = std::env::temp_dir().join("ichor-c-rt-cache");
 
-    let (cgu_results, cached_rt_res): (Vec<Result<(), Diagnostic>>, Result<Option<PathBuf>, Diagnostic>) =
+    type CguCompileResults = (Vec<Result<(), Diagnostic>>, Result<Option<PathBuf>, Diagnostic>);
+    let (cgu_results, cached_rt_res): CguCompileResults =
         std::thread::scope(|s| {
             let cgu_handles: Vec<_> = c_cgus
                 .cgu_sources

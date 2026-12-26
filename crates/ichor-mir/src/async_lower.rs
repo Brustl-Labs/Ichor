@@ -225,13 +225,13 @@ fn transform_async_fn(
         is_loop_header: false,
         loop_latch_target: None,
     });
-    for i in 0..orig_block_count {
+    for (i, orig_block) in orig.blocks.iter().enumerate() {
         poll_blocks.push(BasicBlock {
             id: i + 1,
             stmts: Vec::new(),
             terminator: Terminator::Unreachable,
-            is_loop_header: orig.blocks[i].is_loop_header,
-            loop_latch_target: orig.blocks[i].loop_latch_target.map(|t| t + 1),
+            is_loop_header: orig_block.is_loop_header,
+            loop_latch_target: orig_block.loop_latch_target.map(|t| t + 1),
         });
     }
 

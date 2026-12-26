@@ -355,9 +355,7 @@ pub fn compile_to_executable(
         Backend::Auto => {
             if options.sanitizer.is_enabled() {
                 Backend::C
-            } else if program_requires_llvm(mir, &options.target) {
-                Backend::Llvm
-            } else if options.opt_level >= 3 {
+            } else if program_requires_llvm(mir, &options.target) || options.opt_level >= 3 {
                 Backend::Llvm
             } else if uses_c_runtime_intrinsics(mir) {
                 Backend::C

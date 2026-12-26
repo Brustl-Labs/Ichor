@@ -877,17 +877,13 @@ impl<'a> BinReader<'a> {
             });
         }
 
-        Ok(Diagnostic {
-            code,
-            severity,
-            message,
-            span,
-            file,
-            primary_label,
-            secondary_spans,
-            notes,
-            fixes,
-        })
+        let mut diag = Diagnostic::new(code, severity, message, span);
+        diag.file = file;
+        diag.primary_label = primary_label;
+        diag.secondary_spans = secondary_spans;
+        diag.notes = notes;
+        diag.fixes = fixes;
+        Ok(diag)
     }
 
     fn read_type_expr(&mut self, depth: usize) -> Result<TypeExpr, CacheLoadError> {
@@ -1554,7 +1550,7 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
 
     // Memos (sorted by QueryKey)
     let mut memos: Vec<(&QueryKey, &MemoMeta)> = data.memos.iter().collect();
-    memos.sort_by(|(a, _), (b, _)| a.cmp(b));
+    memos.sort_by_key(|(a, _)| *a);
     w.write_u32(memos.len() as u32);
     for (k, m) in memos {
         w.write_query_key(k);

@@ -288,7 +288,7 @@ pub enum Rvalue {
         len: usize,
         elem_ty: Type,
     },
-    SimdOp(SimdOp),
+    SimdOp(Box<SimdOp>),
 }
 
 #[derive(Debug, Clone)]
@@ -666,7 +666,7 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
             .map(|n| n.get())
             .unwrap_or(1)
             .min(root_fns.len());
-        let chunk_size = (root_fns.len() + num_threads - 1) / num_threads;
+        let chunk_size = root_fns.len().div_ceil(num_threads);
         let chunks_out: Vec<Vec<(MirFunction, Vec<EffectSpecRequest>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in root_fns.chunks(chunk_size) {
@@ -2886,7 +2886,7 @@ impl<'a> MirBuilder<'a> {
             let tmp = self.alloc_temp(Type::Bool);
             self.push_stmt(MirStmt::Assign(
                 Place::Local(tmp),
-                Rvalue::SimdOp(SimdOp::CpuFeature(feat.to_string())),
+                Rvalue::SimdOp(Box::new(SimdOp::CpuFeature(feat.to_string()))),
             ));
             return Operand::Copy(Place::Local(tmp));
         }
@@ -3116,7 +3116,10 @@ impl<'a> MirBuilder<'a> {
         };
 
         let tmp = self.alloc_temp(ty);
-        self.push_stmt(MirStmt::Assign(Place::Local(tmp), Rvalue::SimdOp(op)));
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(tmp),
+            Rvalue::SimdOp(Box::new(op)),
+        ));
         Operand::Copy(Place::Local(tmp))
     }
 

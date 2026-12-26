@@ -147,9 +147,7 @@ impl PropRunner {
     {
         // 1. If an explicit seed was provided via ICHOR_PROPTEST_SEED, run it directly first.
         if let Some(seed) = self.config.explicit_seed {
-            if let Err(failure) = self.run_single_seed(test_name, strategy, seed, false, &mut property) {
-                return Err(failure);
-            }
+            self.run_single_seed(test_name, strategy, seed, false, &mut property)?;
             return Ok(PropRunSummary {
                 replayed_seeds: 1,
                 generated_cases: 0,
@@ -161,18 +159,14 @@ impl PropRunner {
             .unwrap_or_else(|e| panic!("failed to load regression seeds: {}", e));
 
         for &seed in &saved_seeds {
-            if let Err(failure) = self.run_single_seed(test_name, strategy, seed, true, &mut property) {
-                return Err(failure);
-            }
+            self.run_single_seed(test_name, strategy, seed, true, &mut property)?;
         }
 
         // 3. Generate deterministic random cases derived from the test name (no wall-clock).
         let base_seed = deterministic_test_seed(test_name);
         for case_idx in 0..self.config.cases {
             let case_seed = splitmix64(base_seed.wrapping_add((case_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
-            if let Err(failure) = self.run_single_seed(test_name, strategy, case_seed, false, &mut property) {
-                return Err(failure);
-            }
+            self.run_single_seed(test_name, strategy, case_seed, false, &mut property)?;
         }
 
         Ok(PropRunSummary {

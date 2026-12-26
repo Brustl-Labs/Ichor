@@ -64,7 +64,7 @@ fn collect_fns_and_modes<'a>(
         match it {
             Item::Function(f) => {
                 let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
-                if modes.iter().any(|m| *m == ParamMode::Move)
+                if modes.contains(&ParamMode::Move)
                     || !f.generics.is_empty()
                     || !f.fails.is_empty()
                     || !f.needs.is_empty()
@@ -136,7 +136,7 @@ fn check_borrows_impl(
             .map(|n| n.get())
             .unwrap_or(1)
             .min(fns.len());
-        let chunk_size = (fns.len() + num_threads - 1) / num_threads;
+        let chunk_size = fns.len().div_ceil(num_threads);
         let pm_ref = &param_modes;
         let results: Vec<Vec<Diagnostic>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -499,9 +499,10 @@ impl<'a> BorrowChecker<'a> {
                 let variant_name = path.last().map(|s| s.as_str()).unwrap_or("");
                 let mut field_tys: Vec<Type> = Vec::new();
                 if let Type::Generic { name, args } = peeled {
-                    if name == "Option" && variant_name == "Some" && !args.is_empty() {
-                        field_tys.push(args[0].clone());
-                    } else if name == "Result" && variant_name == "Ok" && !args.is_empty() {
+                    if ((name == "Option" && variant_name == "Some")
+                        || (name == "Result" && variant_name == "Ok"))
+                        && !args.is_empty()
+                    {
                         field_tys.push(args[0].clone());
                     } else if name == "Result" && variant_name == "Err" && args.len() >= 2 {
                         field_tys.push(args[1].clone());
@@ -2805,11 +2806,10 @@ fn block_diverges(block: &Block) -> bool {
                     return true;
                 }
             }
-            StmtKind::Scope { body } => {
-                if block_diverges(body) {
+            StmtKind::Scope { body }
+                if block_diverges(body) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }

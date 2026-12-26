@@ -1,8 +1,8 @@
-/// Minimal, isolated C11 runtime helpers for Ichor's everyday standard library
-/// (`std/string`, `std/env`, `std/fs`, `std/process`, `std/test`).
-///
-/// Kept completely separate from `sys_runtime_c.rs` so it never conflicts with
-/// low-level OS syscall / C ABI interop layers.
+//! Minimal, isolated C11 runtime helpers for Ichor's everyday standard library
+//! (`std/string`, `std/env`, `std/fs`, `std/process`, `std/test`).
+//!
+//! Kept completely separate from `sys_runtime_c.rs` so it never conflicts with
+//! low-level OS syscall / C ABI interop layers.
 
 pub const STD_RUNTIME_HEADERS: &str = r#"#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L

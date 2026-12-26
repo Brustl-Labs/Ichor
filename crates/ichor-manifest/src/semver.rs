@@ -105,8 +105,8 @@ impl Comparator {
             Comparator::Any => true,
             Comparator::Exact(maj, min, pat) => {
                 v.major == *maj
-                    && min.map_or(true, |m| v.minor == m)
-                    && pat.map_or(true, |p| v.patch == p)
+                    && min.is_none_or(|m| v.minor == m)
+                    && pat.is_none_or(|p| v.patch == p)
             }
             Comparator::Greater(bound) => v > bound,
             Comparator::GreaterEq(bound) => v >= bound,

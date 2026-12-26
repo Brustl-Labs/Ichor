@@ -2,6 +2,8 @@ use ichor_ast::*;
 use ichor_lexer::{Token, TokenKind};
 use ichor_span::{Diagnostic, DiagnosticFix, FixApplicability, Span};
 
+type WherePredicates = Vec<(String, Vec<Vec<String>>)>;
+
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
     parse_with_id_offset(tokens, 0).map(|(prog, _)| prog)
 }
@@ -222,7 +224,7 @@ impl<'a> Parser<'a> {
                 self.sync_item_after(prev_pos, stop.as_ref());
             }
             if self.pos == prev_pos && !self.check(&TokenKind::Eof) {
-                if stop.as_ref().map_or(false, |s| self.check(s)) {
+                if stop.as_ref().is_some_and(|s| self.check(s)) {
                     break;
                 }
                 self.bump();
@@ -304,13 +306,13 @@ impl<'a> Parser<'a> {
 
     fn sync_item_after(&mut self, prev_pos: usize, stop: Option<&TokenKind>) {
         if self.pos == prev_pos && !self.check(&TokenKind::Eof) {
-            if stop.map_or(false, |s| self.check(s)) {
+            if stop.is_some_and(|s| self.check(s)) {
                 return;
             }
             self.bump();
         }
         while !self.check(&TokenKind::Eof) {
-            if stop.map_or(false, |s| self.check(s)) {
+            if stop.is_some_and(|s| self.check(s)) {
                 break;
             }
             if matches!(
@@ -760,7 +762,7 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn parse_optional_where_clause(&mut self) -> Result<Vec<(String, Vec<Vec<String>>)>, ()> {
+    fn parse_optional_where_clause(&mut self) -> Result<WherePredicates, ()> {
         if !self.eat(&TokenKind::Where) {
             return Ok(Vec::new());
         }
@@ -889,11 +891,10 @@ impl<'a> Parser<'a> {
                 ty,
                 span,
             });
-            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
-                if !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
+            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi)
+                && !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
                     break;
                 }
-            }
         }
         Ok(fields)
     }
@@ -938,11 +939,10 @@ impl<'a> Parser<'a> {
                 kind,
                 span: vspan.merge(end),
             });
-            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
-                if !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
+            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi)
+                && !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
                     break;
                 }
-            }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(EnumDef {
@@ -2483,11 +2483,10 @@ impl<'a> Parser<'a> {
                 body,
                 span: arm_span,
             });
-            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
-                if !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
+            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi)
+                && !self.check(&TokenKind::RBrace) && !self.peek().newline_before {
                     break;
                 }
-            }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         let id = self.alloc_id();

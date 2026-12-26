@@ -157,9 +157,11 @@ impl QueryRuntime {
         disk_cache_loaded: bool,
         disk_cache_fallback: bool,
     ) -> Self {
-        let mut stats = QueryStats::default();
-        stats.disk_cache_loaded = disk_cache_loaded;
-        stats.disk_cache_fallback = disk_cache_fallback;
+        let stats = QueryStats {
+            disk_cache_loaded,
+            disk_cache_fallback,
+            ..QueryStats::default()
+        };
         Self {
             revision: RwLock::new(revision),
             memos: RwLock::new(memos),
