@@ -11,7 +11,7 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 pub const CACHE_FILENAME: &str = "query-cache.bin";
 
 /// Exported function signature (without body) cached per module.
@@ -177,6 +177,10 @@ impl BinWriter {
             }
             QueryKey::TypecheckModuleStatics(m) => {
                 self.write_u8(8);
+                self.write_u32(m.0);
+            }
+            QueryKey::ModuleNameResolution(m) => {
+                self.write_u8(9);
                 self.write_u32(m.0);
             }
         }
@@ -475,6 +479,7 @@ impl<'a> BinReader<'a> {
             6 => Ok(QueryKey::FnBodyAst(m, self.read_str()?)),
             7 => Ok(QueryKey::TypecheckFnBody(m, self.read_str()?)),
             8 => Ok(QueryKey::TypecheckModuleStatics(m)),
+            9 => Ok(QueryKey::ModuleNameResolution(m)),
             other => Err(CacheLoadError::CorruptData(format!(
                 "invalid QueryKey tag {}",
                 other
