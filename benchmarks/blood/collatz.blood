@@ -1,0 +1,25 @@
+namespace bench
+
+fn collatz_steps(n: i64) -> i64 {
+    let x: i64 = n
+    let steps: i64 = 0
+    while x > 1 {
+        if (x & 1) == 0 {
+            x = x / 2
+        } else {
+            x = 3 * x + 1
+        }
+        steps += 1
+    }
+    steps
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    let n: i64 = 1
+    while n <= 200000 {
+        total += collatz_steps(n)
+        n += 1
+    }
+    std.sys.Stdio.write_out("${total}\n")?
+}
