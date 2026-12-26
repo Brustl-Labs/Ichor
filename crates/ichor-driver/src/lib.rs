@@ -1436,11 +1436,17 @@ fn compile_ast_to_binary(
     ichor_borrowck::check_borrows(ast, &typed)?;
     timings.borrowck_us = t.elapsed().as_micros();
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(ast, &typed);
-    if options.opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
-    }
+    ichor_mir::optimize_mir_with_config(
+        &mut mir,
+        ichor_mir::MirOptConfig {
+            opt_level: options.opt_level,
+            overflow_checks,
+        },
+    );
     timings.mir_us = t.elapsed().as_micros();
 
     let out_path = options
@@ -2122,9 +2128,13 @@ pub(crate) fn compile_file_with_graph(
 
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
-    if options.opt_level > 0 {
-        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
-    }
+    ichor_mir::optimize_mir_with_config(
+        &mut mir,
+        ichor_mir::MirOptConfig {
+            opt_level: options.opt_level,
+            overflow_checks,
+        },
+    );
     timings.mir_us = t.elapsed().as_micros();
 
     if options.emit == EmitKind::Mir {
@@ -2538,9 +2548,13 @@ fn compile_single_module_object(
 
     let t_mir = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &mod_typed);
-    if opt_level > 0 {
-        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
-    }
+    ichor_mir::optimize_mir_with_config(
+        &mut mir,
+        ichor_mir::MirOptConfig {
+            opt_level,
+            overflow_checks,
+        },
+    );
     mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
 
     if mir_uses_c_runtime_intrinsics(&mir) || !cranelift_supports_mir(&mir) {
@@ -3412,9 +3426,13 @@ pub fn compile_source(
 
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
-    if options.opt_level > 0 {
-        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
-    }
+    ichor_mir::optimize_mir_with_config(
+        &mut mir,
+        ichor_mir::MirOptConfig {
+            opt_level: options.opt_level,
+            overflow_checks,
+        },
+    );
     timings.mir_us = t.elapsed().as_micros();
 
     if options.emit == EmitKind::Mir {

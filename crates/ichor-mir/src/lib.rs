@@ -694,6 +694,8 @@ fn eval_static_init(expr: &Expr) -> (i64, f64, bool) {
     }
 }
 
+pub use opt::MirOptConfig;
+
 /// Performs MIR-level optimizations (constant folding, copy propagation,
 /// temporary coalescing, dead store elimination, CFG simplification, range-check elimination,
 /// and small-function inlining).
@@ -706,6 +708,11 @@ pub fn optimize_mir(mir: &mut MirProgram) {
 /// algebraic simplifications are disabled so overflowing expressions trap at runtime.
 pub fn optimize_mir_with_options(mir: &mut MirProgram, overflow_checks: bool) {
     opt::optimize_mir_with_options(mir, overflow_checks);
+}
+
+/// Performs MIR-level optimizations controlled by `MirOptConfig` (`opt_level` and `overflow_checks`).
+pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
+    opt::optimize_mir_with_config(mir, config);
 }
 
 struct LoopTargets {
