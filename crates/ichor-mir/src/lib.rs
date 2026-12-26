@@ -278,7 +278,9 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         }
         Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit => TypeLayout { size: 1, align: 1 },
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => {
+            TypeLayout { size: 1, align: 1 }
+        }
         Type::Simd { elem, lanes } => {
             let elem_l = layout_of(elem, structs);
             let total = (elem_l.size * (*lanes)).max(1);
@@ -706,6 +708,7 @@ impl<'a> MirBuilder<'a> {
 
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
+            StmtKind::Error => {}
             StmtKind::Let { name, init, .. } => {
                 let ty = self
                     .typed
@@ -950,7 +953,7 @@ impl<'a> MirBuilder<'a> {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
             ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
-            ExprKind::UnitLit => Operand::Unit,
+            ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
                 let lid = self.lookup_var(name).expect("resolved variable");
                 if self.locals[lid].ty.is_copy() {

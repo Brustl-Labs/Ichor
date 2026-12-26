@@ -99,7 +99,8 @@ fn supports_type(ty: &Type) -> bool {
         | Type::U32
         | Type::F32
         | Type::F64
-        | Type::Simd { .. } => false,
+        | Type::Simd { .. }
+        | Type::Error => false,
     }
 }
 

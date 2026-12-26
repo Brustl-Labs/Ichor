@@ -41,7 +41,7 @@ fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
         Type::I8 | Type::U8 => types::I8,
         Type::F32 => types::F32,
         Type::F64 => types::F64,
-        Type::Bool | Type::Unit => types::I8,
+        Type::Bool | Type::Unit | Type::Error => types::I8,
         Type::Ref { .. } | Type::Box(_) => ptr_ty,
         Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
     }

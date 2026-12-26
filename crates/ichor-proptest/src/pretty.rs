@@ -133,6 +133,7 @@ pub fn write_type(ty: &TypeExpr, out: &mut String) {
             out.push_str(&lanes.to_string());
             out.push('>');
         }
+        TypeExprKind::Error => out.push_str("/*error*/"),
     }
 }
 
@@ -219,6 +220,7 @@ fn write_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
         }
         StmtKind::Break => out.push_str("break;"),
         StmtKind::Continue => out.push_str("continue;"),
+        StmtKind::Error => out.push_str("/*error*/;"),
     }
 }
 
@@ -253,6 +255,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
         }
         ExprKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
         ExprKind::UnitLit => out.push_str("()"),
+        ExprKind::Error => out.push_str("/*error*/"),
         ExprKind::Ident(s) => out.push_str(s),
         ExprKind::Unary { op, expr } => {
             out.push('(');
