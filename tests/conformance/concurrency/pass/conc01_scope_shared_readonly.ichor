@@ -1,0 +1,46 @@
+// Conformance PASS: Parallel read-only processing of shared immutable data in `scope`.
+// Scenario 1: Auto-derived `Sync` on `Buffer` allows zero-copy `&Buffer` sharing across
+// multiple `spawn_scoped` worker threads without locks or lifetime annotations.
+
+import std::sync;
+
+struct Buffer {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+struct ReadOnlyJob {
+    buf_ptr: u64,
+    acc_handle: u64,
+}
+
+struct SharedState {
+    buf: Buffer,
+    acc: AtomicI64,
+}
+
+fn sum_worker(state: &SharedState) -> i64 {
+    let s = state.buf.a + state.buf.b + state.buf.c + state.buf.d;
+    atomic_fetch_add(&state.acc, s, ordering_acq_rel());
+    return s;
+}
+
+fn main() {
+    let state = SharedState {
+        buf: Buffer { a: 10, b: 20, c: 30, d: 40 },
+        acc: atomic_new(0),
+    };
+
+    scope {
+        spawn_scoped(sum_worker, &state);
+        spawn_scoped(sum_worker, &state);
+        spawn_scoped(sum_worker, &state);
+        spawn_scoped(sum_worker, &state);
+    }
+
+    let total = atomic_load(&state.acc, ordering_seq_cst());
+    atomic_free(state.acc);
+    println_i64(total);
+}

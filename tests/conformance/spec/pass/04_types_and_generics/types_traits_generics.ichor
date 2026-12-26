@@ -1,0 +1,40 @@
+// Positive fixture: Chapter 5 — Structs, enums, traits, impls, generics, views, SIMD, raw pointers.
+
+pub type Matrix4 = [[f32; 4]; 4]
+
+pub struct Marker
+pub struct Meters(f64)
+
+pub struct Pair<A, B> {
+    pub first: A,
+    pub second: B,
+}
+
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub trait Measurable {
+    type Output
+    fn measure(self: view Self) -> Self::Output
+}
+
+impl Measurable for Meters {
+    type Output = f64
+
+    fn measure(self: view Self) -> f64 {
+        self.0
+    }
+}
+
+fn nested_generics(items: Vec<Option<Box<i64>>>, lane: Simd<f32, 8>) -> view i64 {
+    let v = Simd<f32, 8>::splat(1.0)
+    let cb: fn(i64, i64) -> i64 = add_pair
+    let ptr_ok: Option<view i64> = Option::None
+    return &0
+}
+
+fn add_pair(a: i64, b: i64) -> i64 {
+    a + b
+}

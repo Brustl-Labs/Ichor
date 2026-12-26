@@ -1,0 +1,31 @@
+// Conformance PASS: Early `return` inside a `scope { ... }` block still joins all child
+// tasks before the parent stack frame is unwound.
+
+import std::sync;
+
+fn delayed_inc(a: &AtomicI64) -> i64 {
+    sleep_ns(1000000);
+    atomic_fetch_add(a, 10, ordering_acq_rel());
+    return 1;
+}
+
+fn run_with_early_return(a: &AtomicI64, early: bool) -> i64 {
+    scope {
+        spawn_scoped(delayed_inc, a);
+        spawn_scoped(delayed_inc, a);
+        spawn_scoped(delayed_inc, a);
+        if early {
+            return 99;
+        }
+    }
+    return 0;
+}
+
+fn main() {
+    let a = atomic_new(0);
+    let rc = run_with_early_return(&a, true);
+    // Because `scope` joined all 3 child tasks before returning 99, `a` MUST already be 30.
+    let val = atomic_load(&a, ordering_seq_cst());
+    atomic_free(a);
+    println_i64(rc + val);
+}

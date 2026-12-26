@@ -1,0 +1,20 @@
+// Conformance FAIL (E0602): Struct containing `RefCell` is not `Sync` and cannot be
+// shared across threads via `spawn_scoped`.
+import std::sync;
+
+struct Holder {
+    inner_cell: RefCell,
+}
+
+fn inspector(h: &Holder) -> i64 {
+    return h.inner_cell.value;
+}
+
+fn main() {
+    let h = Holder {
+        inner_cell: refcell_new(7),
+    };
+    scope {
+        spawn_scoped(inspector, &h);
+    }
+}

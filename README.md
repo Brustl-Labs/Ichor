@@ -122,8 +122,12 @@ See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for tem
 | `sum_loop` (50M LCG) | `rustc -O` | 148.64 | **81.90** |
 | `sum_loop` (50M LCG) | `clang -O3` | 136.46 | 102.94 |
 
-## Architecture
+## Architecture & Normative Specifications
 
+- See [docs/language-spec.md](docs/language-spec.md) for the normative `.ichor` language specification (lexical structure, semicolon-free continuation, lifetime-free ownership modes, typed `fails` errors, algebraic `needs`/`provide` effects, unambiguous header closures, private-by-default visibility, and borrow-by-default collections).
+- See [docs/grammar/ichor.ebnf](docs/grammar/ichor.ebnf) for the machine-readable LALR(1) formal grammar (verified zero shift-reduce / zero reduce-reduce conflicts via `python3 tools/spec_check.py` against `tests/conformance/spec/`).
+- See [docs/style-guide.md](docs/style-guide.md) for the normative style and ownership-predicting naming specification.
+- See [docs/ownership-spec.md](docs/ownership-spec.md) for the lifetime-free ownership and local origin-inference specification (`OWN-01`–`OWN-16`).
 - See [docs/architecture.md](docs/architecture.md) for a deep dive into the compiler pipeline, ownership/borrow verification model, MIR drop elaboration, and codegen backends.
 - See [docs/layout-and-ir-aliasing.md](docs/layout-and-ir-aliasing.md) for the normative specification covering default ABI-free struct layout, niche packing, `@repr(C)` / `@repr(packed)` / `@align(N)` / `@layout(SoA)`, monomorphization, zero-cost iterators, and Ownership-to-LLVM IR aliasing rules.
 

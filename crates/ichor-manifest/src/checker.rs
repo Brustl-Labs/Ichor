@@ -343,6 +343,14 @@ impl<'a> ItemCapChecker<'a> {
                 }
                 self.check_expr(&st.init);
             }
+            Item::TraitImpl(ti) => {
+                if ti.is_unsafe {
+                    self.emit_unsafe_denied(
+                        &format!("declare `unsafe impl {} for {}`", ti.trait_kind, ti.target_type),
+                        ti.span,
+                    );
+                }
+            }
             Item::Struct(_) | Item::Import(_) => {}
         }
     }
@@ -378,6 +386,9 @@ impl<'a> ItemCapChecker<'a> {
             }
             StmtKind::While { cond, body } => {
                 self.check_expr(cond);
+                self.check_block(body);
+            }
+            StmtKind::Scope { body } => {
                 self.check_block(body);
             }
             StmtKind::Error => {}

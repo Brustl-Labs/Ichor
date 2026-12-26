@@ -1,0 +1,31 @@
+// Positive fixture: Chapter 7 — Typed error propagation (`fails`, `?`, `try`/`catch`) and algebraic effects (`effect`, `needs`, `provide`).
+
+pub effect Logger {
+    fn info(msg: str)
+    fn error(msg: str)
+}
+
+pub effect Clock {
+    fn now_ms() -> u64
+}
+
+pub fn load_config(path: str) -> Config
+    fails IoError | ParseError
+    needs Logger, Clock
+{
+    let ts = Clock::now_ms()
+    Logger::info("loading {path} at {ts}")
+    let raw = read_file(path)?
+    let cfg = parse_toml(raw)?
+    cfg
+}
+
+pub fn run_with_handlers() -> Config {
+    provide Logger = ConsoleLogger::new(), Clock = SystemClock::new() {
+        try {
+            load_config("ichor.toml")?
+        } catch (err) {
+            Config::default()
+        }
+    }
+}

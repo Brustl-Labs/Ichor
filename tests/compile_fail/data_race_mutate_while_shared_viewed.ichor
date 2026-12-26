@@ -1,0 +1,11 @@
+// category: data-race
+// description: Mutating an owner while an active shared reader view still exists
+// expect-error: E0307
+// expect-substring: counter
+
+fn main() {
+    let mut counter: i64 = 10;
+    let reader: view i64 = &counter;
+    counter = 20;
+    println_i64(*reader);
+}

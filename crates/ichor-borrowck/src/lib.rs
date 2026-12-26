@@ -188,6 +188,7 @@ struct VarInfo {
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
     scopes: Vec<HashMap<String, VarInfo>>,
+    concurrency_scopes: Vec<String>,
     errors: Vec<Diagnostic>,
 }
 
@@ -196,6 +197,7 @@ impl<'a> BorrowChecker<'a> {
         Self {
             typed,
             scopes: vec![HashMap::new()],
+            concurrency_scopes: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -450,6 +452,43 @@ impl<'a> BorrowChecker<'a> {
                     }
                 }
 
+                // Check for borrowed reference escaping into a global `static` / `static mut`
+                if let ExprKind::Ident(target_name) = &target.kind {
+                    if self.typed.statics.contains_key(target_name) {
+                        let val_ty = self
+                            .typed
+                            .expr_types
+                            .get(&value.id)
+                            .cloned()
+                            .unwrap_or(Type::Unit);
+                        let val_origins = self.infer_expr_origins(value);
+                        if matches!(val_ty, Type::Ref { .. }) || !val_origins.is_empty() {
+                            let mut diag = Diagnostic::error(
+                                "E0604",
+                                format!(
+                                    "borrowed reference cannot escape into global static `{}`",
+                                    target_name
+                                ),
+                                value.span,
+                            )
+                            .with_primary_label("reference escapes into global static here")
+                            .with_note(
+                                "references borrowed on the stack or inside a `scope` block cannot be stored in global `static` variables",
+                                None,
+                            );
+                            if let Some(origin) = val_origins.iter().next() {
+                                if let Some(dspan) = origin.decl_span() {
+                                    diag = diag.with_secondary_span(
+                                        dspan,
+                                        format!("borrowed from `{}` declared here", origin.name()),
+                                    );
+                                }
+                            }
+                            self.errors.push(diag);
+                        }
+                    }
+                }
+
                 // Evaluate RHS first
                 self.check_expr(value, false);
                 // Then verify LHS mutability and borrow constraints
@@ -525,6 +564,13 @@ impl<'a> BorrowChecker<'a> {
                 // After the loop, a `while` body may have executed 0 or more times,
                 // so merge `after_iter1` with `before_loop`.
                 self.scopes = merge_branch_states(after_iter1, before_loop);
+            }
+            StmtKind::Scope { body } => {
+                let scope_holder = format!("__scope_tasks_{}", self.concurrency_scopes.len());
+                self.concurrency_scopes.push(scope_holder.clone());
+                self.check_block(body, false);
+                self.concurrency_scopes.pop();
+                self.release_borrows_held_by(&scope_holder);
             }
             StmtKind::Return(opt_expr) => {
                 if let Some(e) = opt_expr {
@@ -664,6 +710,7 @@ impl<'a> BorrowChecker<'a> {
                 .find_var(name)
                 .map(|(_, info)| info.origins.clone())
                 .unwrap_or_default(),
+            ExprKind::Cast { expr: inner, .. } => self.infer_expr_origins(inner),
             ExprKind::Call { callee, args } => {
                 let mut out = BTreeSet::new();
                 if let Some(sig) = self.typed.functions.get(callee) {
@@ -896,6 +943,202 @@ impl<'a> BorrowChecker<'a> {
             callee,
             "size_of" | "align_of" | "offset_of" | "fn_addr" | "async_frame_size"
         ) {
+            return BTreeSet::new();
+        }
+        if callee == "spawn_scoped" {
+            if let Some(arg) = args.get(1) {
+                let scope_holder = self.concurrency_scopes.last().cloned();
+                let arg_ty = self
+                    .typed
+                    .expr_types
+                    .get(&arg.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                if let ExprKind::Borrow {
+                    mutable,
+                    expr: inner,
+                } = &arg.kind
+                {
+                    if let Some(name) = root_place_name(inner) {
+                        if *mutable {
+                            if let Some((_, info)) = self.find_var(&name) {
+                                if let Some(prev) = info.borrows.iter().find(|b| {
+                                    b.holder
+                                        .as_deref()
+                                        .map(|h| h.starts_with("__scope_tasks_"))
+                                        .unwrap_or(false)
+                                }) {
+                                    let prev_span = prev.span;
+                                    self.errors.push(
+                                        Diagnostic::error(
+                                            "E0606",
+                                            format!(
+                                                "cannot pass mutable reference `&mut {}` to multiple concurrent tasks in `scope`",
+                                                name
+                                            ),
+                                            arg.span,
+                                        )
+                                        .with_primary_label(format!("second concurrent mutable borrow of `{}`", name))
+                                        .with_secondary_span(prev_span, "first concurrent task borrow occurs here")
+                                        .with_note(
+                                            "wrap shared mutable state in `Mutex`, `RwLock`, or `AtomicI64` before sharing across concurrent tasks",
+                                            None,
+                                        ),
+                                    );
+                                    return BTreeSet::new();
+                                }
+                            }
+                        }
+                        self.record_borrow(
+                            &name,
+                            if *mutable {
+                                BorrowKind::Mut
+                            } else {
+                                BorrowKind::Shared
+                            },
+                            scope_holder,
+                            arg.span,
+                        );
+                    }
+                } else if matches!(arg_ty, Type::Ref { .. }) {
+                    let is_mut = matches!(arg_ty, Type::Ref { mutable: true, .. });
+                    let origins = self.infer_expr_origins(arg);
+                    self.check_expr(arg, false);
+                    if let Some(sh) = scope_holder {
+                        for origin in &origins {
+                            if let Some(info) = self.find_var_mut(origin.name()) {
+                                if is_mut
+                                    && info.borrows.iter().any(|b| {
+                                        b.holder
+                                            .as_deref()
+                                            .map(|h| h.starts_with("__scope_tasks_"))
+                                            .unwrap_or(false)
+                                    })
+                                {
+                                    self.errors.push(
+                                        Diagnostic::error(
+                                            "E0606",
+                                            format!(
+                                                "cannot share mutable reference to `{}` across concurrent tasks in `scope`",
+                                                origin.name()
+                                            ),
+                                            arg.span,
+                                        )
+                                        .with_note(
+                                            "wrap shared mutable state in `Mutex`, `RwLock`, or `AtomicI64`",
+                                            None,
+                                        ),
+                                    );
+                                } else {
+                                    info.borrows.push(ActiveBorrow {
+                                        kind: if is_mut {
+                                            BorrowKind::Mut
+                                        } else {
+                                            BorrowKind::Shared
+                                        },
+                                        holder: Some(sh.clone()),
+                                        span: arg.span,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.check_expr(arg, false);
+                }
+            }
+            return BTreeSet::new();
+        }
+        if callee == "spawn_detached" {
+            if let Some(arg) = args.get(1) {
+                let arg_ty = self
+                    .typed
+                    .expr_types
+                    .get(&arg.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let origins = self.infer_expr_origins(arg);
+                if matches!(arg_ty, Type::Ref { .. }) || !origins.is_empty() {
+                    let mut diag = Diagnostic::error(
+                        "E0604",
+                        "borrowed reference cannot escape into detached task `spawn_detached`: detached thread may outlive the borrowed value",
+                        arg.span,
+                    )
+                    .with_primary_label("borrowed reference escapes scope here")
+                    .with_note(
+                        "use `scope { spawn_scoped(...); }` to borrow stack data safely across tasks, or move an owned `Send` value into `spawn_detached`",
+                        None,
+                    );
+                    if let Some(origin) = origins.iter().next() {
+                        if let Some(dspan) = origin.decl_span() {
+                            diag = diag.with_secondary_span(
+                                dspan,
+                                format!("borrowed from `{}` declared here", origin.name()),
+                            );
+                        }
+                    }
+                    self.errors.push(diag);
+                }
+                self.check_expr(arg, false);
+            }
+            return BTreeSet::new();
+        }
+        if callee == "chan_send" {
+            if let Some(ch_arg) = args.first() {
+                if let ExprKind::Borrow {
+                    mutable,
+                    expr: inner,
+                } = &ch_arg.kind
+                {
+                    if let Some(name) = root_place_name(inner) {
+                        let h = format!("__call_borrow_{}", ch_arg.id);
+                        self.record_borrow(
+                            &name,
+                            if *mutable {
+                                BorrowKind::Mut
+                            } else {
+                                BorrowKind::Shared
+                            },
+                            Some(h.clone()),
+                            ch_arg.span,
+                        );
+                        self.release_borrows_held_by(&h);
+                    }
+                } else {
+                    self.check_expr(ch_arg, false);
+                }
+            }
+            if let Some(val_arg) = args.get(1) {
+                let val_ty = self
+                    .typed
+                    .expr_types
+                    .get(&val_arg.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let origins = self.infer_expr_origins(val_arg);
+                if matches!(val_ty, Type::Ref { .. }) || !origins.is_empty() {
+                    let mut diag = Diagnostic::error(
+                        "E0604",
+                        "borrowed reference cannot escape through channel `chan_send`: receiver may outlive the borrowed value",
+                        val_arg.span,
+                    )
+                    .with_primary_label("borrowed reference escapes through channel here")
+                    .with_note(
+                        "transfer owned `Send` values over channels instead of stack-borrowed references",
+                        None,
+                    );
+                    if let Some(origin) = origins.iter().next() {
+                        if let Some(dspan) = origin.decl_span() {
+                            diag = diag.with_secondary_span(
+                                dspan,
+                                format!("borrowed from `{}` declared here", origin.name()),
+                            );
+                        }
+                    }
+                    self.errors.push(diag);
+                }
+                self.check_expr(val_arg, false);
+            }
             return BTreeSet::new();
         }
         let sig = self.typed.functions.get(callee).cloned();
@@ -1431,6 +1674,9 @@ fn collect_stmt_uses(stmt: &Stmt, out: &mut HashSet<String>) {
             collect_expr_uses(cond, out);
             collect_block_uses(body, out);
         }
+        StmtKind::Scope { body } => {
+            collect_block_uses(body, out);
+        }
         StmtKind::Return(opt) => {
             if let Some(e) = opt {
                 collect_expr_uses(e, out);
@@ -1498,6 +1744,11 @@ fn block_diverges(block: &Block) -> bool {
                 ..
             } => {
                 if block_diverges(then_block) && block_diverges(eb) {
+                    return true;
+                }
+            }
+            StmtKind::Scope { body } => {
+                if block_diverges(body) {
                     return true;
                 }
             }

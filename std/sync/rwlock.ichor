@@ -1,0 +1,52 @@
+// std/sync/rwlock.ichor
+// Cache-line-aligned reader-writer lock protecting a shared i64 state cell.
+// Allows multiple concurrent readers OR a single exclusive writer.
+
+struct RwLock {
+    handle: u64,
+}
+
+// SAFETY: `RwLock` protects all reads and writes to its inner state via
+// `pthread_rwlock_t` synchronization in the isolated C11 runtime.
+unsafe impl Send for RwLock {}
+unsafe impl Sync for RwLock {}
+
+fn rwlock_new(init: i64) -> RwLock {
+    return RwLock { handle: sync_rwlock_create(init) };
+}
+
+fn rwlock_raw(rw: &RwLock) -> u64 {
+    return rw.handle;
+}
+
+fn rwlock_read_lock(rw: &RwLock) {
+    sync_rwlock_read_lock(rw.handle);
+}
+
+fn rwlock_try_read_lock(rw: &RwLock) -> bool {
+    return sync_rwlock_try_read_lock(rw.handle);
+}
+
+fn rwlock_write_lock(rw: &RwLock) {
+    sync_rwlock_write_lock(rw.handle);
+}
+
+fn rwlock_try_write_lock(rw: &RwLock) -> bool {
+    return sync_rwlock_try_write_lock(rw.handle);
+}
+
+fn rwlock_unlock(rw: &RwLock) {
+    sync_rwlock_unlock(rw.handle);
+}
+
+fn rwlock_get(rw: &RwLock) -> i64 {
+    return sync_rwlock_get(rw.handle);
+}
+
+fn rwlock_set(rw: &RwLock, val: i64) {
+    sync_rwlock_set(rw.handle, val);
+}
+
+fn rwlock_free(rw: RwLock) {
+    sync_rwlock_destroy(rw.handle);
+}

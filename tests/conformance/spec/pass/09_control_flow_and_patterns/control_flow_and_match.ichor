@@ -1,0 +1,31 @@
+// Positive fixture: Chapter 9 — Control flow, pattern matching (or-patterns, ranges, guards, struct/enum/tuple), unsafe, async/await.
+
+enum Event {
+    Click { x: i64, y: i64 },
+    Key(char),
+    Tick(i64),
+    Quit,
+}
+
+async fn handle_event(ev: Event, ptr: *const i64) -> i64 {
+    let score = match ev {
+        Event::Click { x, y: 0 } => x
+        Event::Click { x, .. } if x > 100 => x * 2
+        Event::Click { x, y } => x + y
+        Event::Key('q' | 'Q') => 0
+        Event::Key(_) => 1
+        Event::Tick(0..10) => 10
+        Event::Tick(10..=20) => 20
+        Event::Tick(n) => n
+        Event::Quit => -1
+    }
+
+    let mut total = score
+    for i in 0..5 {
+        total += i
+    }
+
+    let raw_val = unsafe { *ptr }
+    let fetched = fetch_async().await
+    total + raw_val + fetched
+}

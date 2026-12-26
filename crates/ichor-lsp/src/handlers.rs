@@ -350,6 +350,7 @@ pub fn handle_document_symbol(
                     children: None,
                 });
             }
+            Item::TraitImpl(_) => {}
         }
     }
 

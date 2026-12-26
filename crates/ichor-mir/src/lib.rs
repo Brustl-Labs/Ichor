@@ -618,6 +618,8 @@ struct MirBuilder<'a> {
     /// Tracks whether a droppable local is still live (not moved)
     live_drops: HashMap<LocalId, bool>,
     loop_stack: Vec<LoopTargets>,
+    /// Active structured concurrency scopes: `(scope_drop_depth, scope_handle_local)`.
+    scope_joins: Vec<(usize, LocalId)>,
 }
 
 fn lower_fn(
@@ -636,6 +638,7 @@ fn lower_fn(
         scope_drops: vec![Vec::new()],
         live_drops: HashMap::new(),
         loop_stack: Vec::new(),
+        scope_joins: Vec::new(),
     };
     b.current_bb = b.new_block();
 
@@ -746,6 +749,23 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn emit_drops_from_depth(&mut self, min_depth: usize) {
+        // First join any active structured concurrency scopes at or deeper than `min_depth`
+        // BEFORE dropping any local variables that child tasks may be borrowing.
+        let active_joins: Vec<LocalId> = self
+            .scope_joins
+            .iter()
+            .rev()
+            .filter(|(d, _)| *d >= min_depth)
+            .map(|(_, lid)| *lid)
+            .collect();
+        for scope_lid in active_joins {
+            self.push_stmt(MirStmt::Call {
+                dest: None,
+                callee: "sync_scope_join".to_string(),
+                args: vec![Operand::Copy(Place::Local(scope_lid))],
+            });
+        }
+
         let depth = self.scope_drops.len();
         for d in (min_depth..depth).rev() {
             let drops = self.scope_drops[d].clone();
@@ -898,6 +918,25 @@ impl<'a> MirBuilder<'a> {
 
                 self.loop_stack.pop();
                 self.current_bb = exit_bb;
+            }
+            StmtKind::Scope { body } => {
+                let scope_local = self.alloc_temp(Type::U64);
+                self.push_stmt(MirStmt::Call {
+                    dest: Some(scope_local),
+                    callee: "sync_scope_enter".to_string(),
+                    args: Vec::new(),
+                });
+                let depth = self.scope_drops.len();
+                self.scope_joins.push((depth, scope_local));
+                self.lower_block(body);
+                self.scope_joins.pop();
+                if !self.is_current_terminated() {
+                    self.push_stmt(MirStmt::Call {
+                        dest: None,
+                        callee: "sync_scope_join".to_string(),
+                        args: vec![Operand::Copy(Place::Local(scope_local))],
+                    });
+                }
             }
             StmtKind::Return(opt_expr) => {
                 let val = opt_expr.as_ref().map(|e| self.lower_expr(e));
@@ -1229,6 +1268,121 @@ impl<'a> MirBuilder<'a> {
                         }
                     }
                     return Operand::Unit;
+                }
+                if callee == "spawn_scoped" {
+                    if let (Some(fn_arg), Some(val_arg)) = (args.first(), args.get(1)) {
+                        if let ExprKind::Ident(worker_name) = &fn_arg.kind {
+                            let arg_op = self.lower_expr(val_arg);
+                            if let Some(&(_, scope_local)) = self.scope_joins.last() {
+                                self.push_stmt(MirStmt::Call {
+                                    dest: None,
+                                    callee: format!("sync_scope_spawn_typed::{}", worker_name),
+                                    args: vec![Operand::Copy(Place::Local(scope_local)), arg_op],
+                                });
+                            }
+                        }
+                    }
+                    return Operand::Unit;
+                }
+                if callee == "spawn_detached" {
+                    if let (Some(fn_arg), Some(val_arg)) = (args.first(), args.get(1)) {
+                        if let ExprKind::Ident(worker_name) = &fn_arg.kind {
+                            let arg_op = self.lower_expr(val_arg);
+                            self.push_stmt(MirStmt::Call {
+                                dest: None,
+                                callee: format!("sync_detached_spawn_typed::{}", worker_name),
+                                args: vec![arg_op],
+                            });
+                        }
+                    }
+                    return Operand::Unit;
+                }
+                if callee == "chan_send" {
+                    if let (Some(ch_arg), Some(val_arg)) = (args.first(), args.get(1)) {
+                        let ch_ty = self
+                            .typed
+                            .expr_types
+                            .get(&ch_arg.id)
+                            .cloned()
+                            .unwrap_or(Type::U64);
+                        let ch_op = self.lower_expr(ch_arg);
+                        let ch_handle_op = match &ch_ty {
+                            Type::Ref { inner, .. }
+                                if matches!(inner.as_ref(), Type::Struct(n) if n == "Channel") =>
+                            {
+                                let ch_lid = match ch_op {
+                                    Operand::Copy(Place::Local(l)) | Operand::Move(l) => l,
+                                    other => {
+                                        let t = self.alloc_temp(ch_ty.clone());
+                                        self.push_stmt(MirStmt::Assign(
+                                            Place::Local(t),
+                                            Rvalue::Use(other),
+                                        ));
+                                        t
+                                    }
+                                };
+                                let h_tmp = self.alloc_temp(Type::U64);
+                                self.push_stmt(MirStmt::Assign(
+                                    Place::Local(h_tmp),
+                                    Rvalue::Use(Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(ch_lid)),
+                                        struct_name: "Channel".to_string(),
+                                        field: "handle".to_string(),
+                                        through_ptr: true,
+                                    })),
+                                ));
+                                Operand::Copy(Place::Local(h_tmp))
+                            }
+                            Type::Struct(n) if n == "Channel" => {
+                                let ch_lid = match ch_op {
+                                    Operand::Copy(Place::Local(l)) | Operand::Move(l) => l,
+                                    other => {
+                                        let t = self.alloc_temp(ch_ty.clone());
+                                        self.push_stmt(MirStmt::Assign(
+                                            Place::Local(t),
+                                            Rvalue::Use(other),
+                                        ));
+                                        t
+                                    }
+                                };
+                                let h_tmp = self.alloc_temp(Type::U64);
+                                self.push_stmt(MirStmt::Assign(
+                                    Place::Local(h_tmp),
+                                    Rvalue::Use(Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(ch_lid)),
+                                        struct_name: "Channel".to_string(),
+                                        field: "handle".to_string(),
+                                        through_ptr: false,
+                                    })),
+                                ));
+                                Operand::Copy(Place::Local(h_tmp))
+                            }
+                            _ => ch_op,
+                        };
+                        let val_ty = self
+                            .typed
+                            .expr_types
+                            .get(&val_arg.id)
+                            .cloned()
+                            .unwrap_or(Type::I64);
+                        let val_op = self.lower_expr(val_arg);
+                        let tmp = self.alloc_temp(Type::I64);
+                        if val_ty == Type::I64 {
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(tmp),
+                                callee: "sync_chan_send".to_string(),
+                                args: vec![ch_handle_op, val_op],
+                            });
+                        } else {
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(tmp),
+                                callee: "sync_chan_send_boxed".to_string(),
+                                args: vec![ch_handle_op, val_op],
+                            });
+                        }
+                        return Operand::Copy(Place::Local(tmp));
+                    }
+                    return Operand::ConstInt(0, Type::I64);
                 }
                 if callee == "box_new" {
                     let arg_op = self.lower_expr(&args[0]);

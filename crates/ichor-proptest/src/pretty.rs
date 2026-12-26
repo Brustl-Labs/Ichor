@@ -24,6 +24,16 @@ pub fn pretty_print_program(program: &Program) -> String {
         }
         match item {
             Item::Struct(s) => write_struct(s, &mut out),
+            Item::TraitImpl(ti) => {
+                if ti.is_unsafe {
+                    out.push_str("unsafe ");
+                }
+                out.push_str("impl ");
+                if ti.is_negative {
+                    out.push('!');
+                }
+                out.push_str(&format!("{} for {} {{}}", ti.trait_kind, ti.target_type));
+            }
             Item::Function(f) => write_fn(f, &mut out),
             Item::ExternFn(ef) => {
                 out.push_str(&format!("extern \"{}\" fn {}(", ef.abi, ef.name));
@@ -254,6 +264,10 @@ fn write_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             out.push_str("while ");
             write_cond_expr(cond, out);
             out.push(' ');
+            write_block(body, indent, out);
+        }
+        StmtKind::Scope { body } => {
+            out.push_str("scope ");
             write_block(body, indent, out);
         }
         StmtKind::Return(val) => {
@@ -491,6 +505,12 @@ fn item_eq(a: &Item, b: &Item) -> bool {
                 && block_eq(&x.body, &y.body)
         }
         (Item::Import(x), Item::Import(y)) => x.path == y.path,
+        (Item::TraitImpl(x), Item::TraitImpl(y)) => {
+            x.is_unsafe == y.is_unsafe
+                && x.is_negative == y.is_negative
+                && x.trait_kind == y.trait_kind
+                && x.target_type == y.target_type
+        }
         _ => false,
     }
 }
@@ -597,6 +617,7 @@ fn stmt_eq(a: &Stmt, b: &Stmt) -> bool {
             StmtKind::While { cond: cx, body: bx },
             StmtKind::While { cond: cy, body: by },
         ) => expr_eq(cx, cy) && block_eq(bx, by),
+        (StmtKind::Scope { body: bx }, StmtKind::Scope { body: by }) => block_eq(bx, by),
         (StmtKind::Return(x), StmtKind::Return(y)) => match (x, y) {
             (None, None) => true,
             (Some(ex), Some(ey)) => expr_eq(ex, ey),

@@ -1,0 +1,12 @@
+// category: mutable-aliasing
+// description: Simultaneous shared view and mutable view of the same owner
+// expect-error: E0306
+// expect-substring: shared_val
+
+fn main() {
+    let mut shared_val: i64 = 10;
+    let w: mut view i64 = &mut shared_val;
+    let r: view i64 = &shared_val;
+    println_i64(*r);
+    *w = 25;
+}

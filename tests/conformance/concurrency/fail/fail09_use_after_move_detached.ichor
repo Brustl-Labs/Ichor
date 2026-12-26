@@ -1,0 +1,16 @@
+// Conformance FAIL (E0301): Moving an owned `Send` struct into `spawn_detached`
+// invalidates the binding in the sender, preventing aliasing after transfer.
+struct Request {
+    id: i64,
+    payload: i64,
+}
+
+fn worker(r: Request) -> i64 {
+    return r.id + r.payload;
+}
+
+fn main() {
+    let req = Request { id: 1, payload: 2 };
+    spawn_detached(worker, req);
+    println_i64(req.id);
+}

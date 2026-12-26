@@ -165,6 +165,22 @@ impl<'a> Parser<'a> {
                         self.sync_item_after(prev_pos);
                     }
                 }
+                TokenKind::Unsafe
+                    if matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "impl") =>
+                {
+                    if let Ok(ti) = self.parse_trait_impl() {
+                        items.push(Item::TraitImpl(ti));
+                    } else {
+                        self.sync_item_after(prev_pos);
+                    }
+                }
+                TokenKind::Ident(ref s) if s == "impl" => {
+                    if let Ok(ti) = self.parse_trait_impl() {
+                        items.push(Item::TraitImpl(ti));
+                    } else {
+                        self.sync_item_after(prev_pos);
+                    }
+                }
                 TokenKind::Fn | TokenKind::Unsafe | TokenKind::Async => {
                     if let Ok(f) = self.parse_fn() {
                         items.push(Item::Function(f));
@@ -239,6 +255,56 @@ impl<'a> Parser<'a> {
         ) {
             self.bump();
         }
+    }
+
+    fn parse_trait_impl(&mut self) -> Result<TraitImplDef, ()> {
+        let start_span = self.peek().span;
+        let is_unsafe = self.eat(&TokenKind::Unsafe);
+        let (kw, kw_span) = self.expect_ident()?;
+        if kw != "impl" {
+            self.errors.push(Diagnostic::error(
+                "E0110",
+                format!("expected `impl`, found `{}`", kw),
+                kw_span,
+            ));
+            return Err(());
+        }
+        let is_negative = self.eat(&TokenKind::Bang);
+        let (trait_name, trait_span) = self.expect_ident()?;
+        let trait_kind = match trait_name.as_str() {
+            "Send" => MarkerTrait::Send,
+            "Sync" => MarkerTrait::Sync,
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "E0112",
+                    format!(
+                        "unknown marker trait `{}` (expected `Send` or `Sync`)",
+                        trait_name
+                    ),
+                    trait_span,
+                ));
+                return Err(());
+            }
+        };
+        let (for_kw, for_span) = self.expect_ident()?;
+        if for_kw != "for" {
+            self.errors.push(Diagnostic::error(
+                "E0110",
+                format!("expected `for`, found `{}`", for_kw),
+                for_span,
+            ));
+            return Err(());
+        }
+        let (target_type, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+        Ok(TraitImplDef {
+            is_unsafe,
+            is_negative,
+            trait_kind,
+            target_type,
+            span: start_span.merge(end),
+        })
     }
 
     fn parse_attributes(&mut self) -> Result<Vec<Attribute>, ()> {
@@ -775,6 +841,11 @@ impl<'a> Parser<'a> {
                 TokenKind::Let => self.parse_let_stmt().map(Some),
                 TokenKind::If => self.parse_if_stmt().map(Some),
                 TokenKind::While => self.parse_while_stmt().map(Some),
+                TokenKind::Ident(ref s)
+                    if s == "scope" && matches!(self.peek_at(1).kind, TokenKind::LBrace) =>
+                {
+                    self.parse_scope_stmt().map(Some)
+                }
                 TokenKind::Return => self.parse_return_stmt().map(Some),
                 TokenKind::Break => {
                     let s = self.bump().span;
@@ -1042,6 +1113,9 @@ impl<'a> Parser<'a> {
                         cond: self.clone_expr_fresh_ids(cond),
                         body: self.clone_block_fresh_ids(body),
                     },
+                    StmtKind::Scope { body } => StmtKind::Scope {
+                        body: self.clone_block_fresh_ids(body),
+                    },
                     StmtKind::Return(opt) => {
                         StmtKind::Return(opt.as_ref().map(|e| self.clone_expr_fresh_ids(e)))
                     }
@@ -1212,6 +1286,16 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
         Ok(Stmt {
             kind: StmtKind::While { cond, body },
+            span,
+        })
+    }
+
+    fn parse_scope_stmt(&mut self) -> Result<Stmt, ()> {
+        let start = self.bump().span; // contextual `scope`
+        let body = self.parse_block()?;
+        let span = start.merge(body.span);
+        Ok(Stmt {
+            kind: StmtKind::Scope { body },
             span,
         })
     }

@@ -1,0 +1,15 @@
+// category: mutable-aliasing
+// description: Passing aliasing mutable views of the same owner to a function call
+// expect-error: E0305
+// expect-substring: value
+
+fn swap_values(a: mut view i64, b: mut view i64) {
+    let tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+fn main() {
+    let mut value: i64 = 1;
+    swap_values(&mut value, &mut value);
+}

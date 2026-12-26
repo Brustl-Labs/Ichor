@@ -1,0 +1,11 @@
+// category: use-after-free
+// description: Using a heap-allocated Box<T> after ownership has been moved
+// expect-error: E0301
+// expect-pattern: use of moved value `buf`
+
+fn main() {
+    let buf = box_new(42);
+    let moved_buf = buf;
+    println_i64(*buf);
+    println_i64(*moved_buf);
+}
