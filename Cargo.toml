@@ -11,6 +11,7 @@ members = [
     "crates/ichor-codegen",
     "crates/ichor-driver",
     "crates/ichor-cli",
+    "crates/ichor-proptest",
 ]
 
 [workspace.package]

@@ -20,6 +20,12 @@ jobs:
       - name: Run unit and integration tests
         run: cargo test --workspace
 
+      - name: Run property-based test suite (CI depth + regression seed replay)
+        env:
+          ICHOR_PROPTEST_CASES: "256"
+          ICHOR_PROPTEST_PERSIST: "0"
+        run: cargo test -p ichor-proptest
+
       - name: Run example programs
         run: |
           ./target/release/ichor run examples/hello.ichor --backend=native --opt=0 --timings

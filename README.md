@@ -53,6 +53,24 @@ The test suite includes crate-level unit tests and 30 end-to-end integration tes
 cargo test --workspace
 ```
 
+### Property-Based Testing & Seed Persistence
+
+Ichor includes a zero-dependency host-language property testing harness (`crates/ichor-proptest`) that runs automatically as part of `cargo test --workspace`. It provides bounded-depth `.ichor` token, AST, typed-program, ownership/borrow, and standard-library collection generators with automatic shrinking and deterministic seed replay.
+
+- **Run the property suite directly**:
+  ```bash
+  cargo test -p ichor-proptest
+  ```
+- **Override iteration counts** (defaults to `64` cases per property from `tests/property_seeds/proptest.toml` for fast local runs; CI runs `256` cases):
+  ```bash
+  ICHOR_PROPTEST_CASES=500 cargo test -p ichor-proptest
+  ```
+- **Reproduce any failure locally** using the seed printed in the failure report:
+  ```bash
+  ICHOR_PROPTEST_SEED=0x5b234765f5a235e8 cargo test -p ichor-proptest prop_parser_ast_pretty_print_roundtrip
+  ```
+- **Shrink & commit regression seeds**: When a newly generated case fails locally, the harness shrinks it to a minimal counterexample and appends the failing seed to `tests/property_seeds/<test_name>.seeds` (disable with `ICHOR_PROPTEST_PERSIST=0`). Every subsequent test run and CI job automatically replays all committed seeds in `tests/property_seeds/` before generating fresh random cases. After fixing a bug, commit the updated `.seeds` file alongside the fix to prevent regressions.
+
 ## Benchmarks
 
 Run the automated compile-time and runtime benchmark suite comparing Ichor against `rustc -O` and `clang -O3`:

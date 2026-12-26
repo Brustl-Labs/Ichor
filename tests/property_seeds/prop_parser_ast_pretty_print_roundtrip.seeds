@@ -1,0 +1,5 @@
+# Regression seeds for property test `prop_parser_ast_pretty_print_roundtrip`
+# Replay locally with: ICHOR_PROPTEST_SEED=<seed> cargo test -p ichor-proptest prop_parser_ast_pretty_print_roundtrip
+0x1a2b3c4d5e6f7081 # baseline multi-item struct+fn AST round-trip regression seed
+0x9f8e7d6c5b4a3928 # nested if/while + borrow/cast AST round-trip regression seed
+0x5b234765f5a235e8 # error=parse failed on pretty-printed AST: fn idx_84_2(mut p_0: &&()) { }  errors: [Diagnostic { code: "E0114", severity: Error, message: "expected type, found `

@@ -1,0 +1,3 @@
+# Regression seeds for property test `prop_parser_ast_determinism`
+# Replay locally with: ICHOR_PROPTEST_SEED=<seed> cargo test -p ichor-proptest prop_parser_ast_determinism
+0x6caaea1aaa93eebd # error=parse pass A failed: [Diagnostic { code: "E0114", severity: Error, message: "expected type, found `AmpAmp`", span: Span { start: 29, end: 31 }, note: None
