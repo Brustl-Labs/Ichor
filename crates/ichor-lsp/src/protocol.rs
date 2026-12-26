@@ -192,10 +192,17 @@ pub struct Hover {
 // LSP SymbolKind constants (LSP 3.17)
 pub const SYMBOL_KIND_FILE: u32 = 1;
 pub const SYMBOL_KIND_MODULE: u32 = 2;
-pub const SYMBOL_KIND_STRUCT: u32 = 23;
+pub const SYMBOL_KIND_METHOD: u32 = 6;
+pub const SYMBOL_KIND_FIELD: u32 = 8;
+pub const SYMBOL_KIND_ENUM: u32 = 10;
+pub const SYMBOL_KIND_INTERFACE: u32 = 11;
 pub const SYMBOL_KIND_FUNCTION: u32 = 12;
 pub const SYMBOL_KIND_VARIABLE: u32 = 13;
-pub const SYMBOL_KIND_FIELD: u32 = 8;
+pub const SYMBOL_KIND_CONSTANT: u32 = 14;
+pub const SYMBOL_KIND_OBJECT: u32 = 19;
+pub const SYMBOL_KIND_ENUM_MEMBER: u32 = 22;
+pub const SYMBOL_KIND_STRUCT: u32 = 23;
+pub const SYMBOL_KIND_TYPE_PARAMETER: u32 = 26;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,11 +241,16 @@ pub struct FoldingRange {
 }
 
 // LSP CompletionItemKind constants (LSP 3.17)
+pub const COMPLETION_KIND_METHOD: u32 = 2;
 pub const COMPLETION_KIND_FUNCTION: u32 = 3;
 pub const COMPLETION_KIND_FIELD: u32 = 5;
 pub const COMPLETION_KIND_VARIABLE: u32 = 6;
+pub const COMPLETION_KIND_INTERFACE: u32 = 8;
 pub const COMPLETION_KIND_MODULE: u32 = 9;
+pub const COMPLETION_KIND_ENUM: u32 = 13;
 pub const COMPLETION_KIND_KEYWORD: u32 = 14;
+pub const COMPLETION_KIND_ENUM_MEMBER: u32 = 20;
+pub const COMPLETION_KIND_CONSTANT: u32 = 21;
 pub const COMPLETION_KIND_STRUCT: u32 = 22;
 pub const COMPLETION_KIND_TYPE_PARAM: u32 = 25;
 

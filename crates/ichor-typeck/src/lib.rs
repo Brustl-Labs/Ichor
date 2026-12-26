@@ -3664,6 +3664,9 @@ impl<'a> FnChecker<'a> {
                                         false
                                     }
                                 }
+                                Type::Generic { name: rname, .. } => {
+                                    (is_opt && rname == "Option") || (is_res && rname == "Result")
+                                }
                                 _ => false,
                             };
                             if !ret_compatible
@@ -3681,6 +3684,43 @@ impl<'a> FnChecker<'a> {
                             }
                             unwrapped = Some(ok_ty);
                         }
+                    }
+                } else if let Type::Generic { name, args } = &inner_ty {
+                    let is_opt = name == "Option";
+                    let is_res = name == "Result";
+                    if is_opt || is_res {
+                        let ok_ty = args.first().cloned().unwrap_or(Type::Unit);
+                        let ret_compatible = match &self.expected_return {
+                            Type::Generic { name: rname, .. } => {
+                                (is_opt && rname == "Option") || (is_res && rname == "Result")
+                            }
+                            Type::Enum(ren) => {
+                                if let Some(rei) = self.env.and_then(|e| e.enums.get(ren)) {
+                                    if is_opt {
+                                        rei.variants.iter().any(|v| v.name == "None")
+                                    } else {
+                                        rei.variants.iter().any(|v| v.name == "Err")
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !ret_compatible
+                            && self.current_fails.is_empty()
+                            && self.in_try_depth == 0
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "E0245",
+                                format!(
+                                    "`?` on `{}` requires a compatible return type, found `{}`",
+                                    inner_ty, self.expected_return
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        unwrapped = Some(ok_ty);
                     }
                 }
                 if let Some(ok_ty) = unwrapped {
@@ -5775,6 +5815,21 @@ impl<'a> FnChecker<'a> {
                     self.errors.push(Diagnostic::error(
                         "E0244",
                         "non-exhaustive `match` on `Option`: must cover both `Some` and `None`",
+                        span,
+                    ));
+                }
+            }
+            Type::Generic { name, .. } if name == "Result" => {
+                let mut covered = std::collections::HashSet::new();
+                for arm in arms {
+                    if arm.guard.is_none() {
+                        collect_covered_variants(&arm.pat, &mut covered);
+                    }
+                }
+                if !covered.contains("Ok") || !covered.contains("Err") {
+                    self.errors.push(Diagnostic::error(
+                        "E0244",
+                        "non-exhaustive `match` on `Result`: must cover both `Ok` and `Err`",
                         span,
                     ));
                 }

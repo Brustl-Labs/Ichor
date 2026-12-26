@@ -12,6 +12,8 @@ ichor-parser = { path = "../ichor-parser" }
 ichor-typeck = { path = "../ichor-typeck" }
 ichor-borrowck = { path = "../ichor-borrowck" }
 ichor-driver = { path = "../ichor-driver" }
+ichor-manifest = { path = "../ichor-manifest" }
+ichor-query = { path = "../ichor-query" }
 ichor-fmt = { path = "../ichor-fmt" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

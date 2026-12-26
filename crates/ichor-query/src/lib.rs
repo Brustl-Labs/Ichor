@@ -15,7 +15,7 @@ pub use fingerprint::{
 };
 pub use pipeline::{
     check_project_incremental, default_resolve_import, FrontendCheckOptions, FrontendCheckOutput,
-    FrontendTimings, ImportResolver, IncrementalFrontend, SOURCE_EXTENSION,
+    FrontendTimings, ImportResolver, IncrementalFrontend, ModuleGraphDiscovery, SOURCE_EXTENSION,
 };
 
 #[cfg(test)]
@@ -227,6 +227,48 @@ mod tests {
             "Box<Node> should not be flagged as infinite-size cycle: {:?}",
             out_ok.diagnostics
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_source_overlay_overrides_disk_and_falls_back_on_removal() {
+        let dir = temp_test_dir("overlay");
+        let helper = dir.join("helper.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(&helper, "fn get_val() -> i64 {\n    return 42;\n}\n").unwrap();
+        std::fs::write(
+            &main_f,
+            "import helper;\nfn main() {\n    let x: i64 = get_val();\n    println_i64(x);\n}\n",
+        )
+        .unwrap();
+
+        let frontend = IncrementalFrontend::new("0.1.0");
+        let opts = FrontendCheckOptions::default();
+
+        // Disk state compiles cleanly
+        let out1 = frontend.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+        // Unsaved in-memory overlay changes helper return type to bool -> main must fail with E0205
+        frontend.set_source_overlay(
+            &helper,
+            "fn get_val() -> bool {\n    return true;\n}\n".to_string(),
+        );
+        frontend.next_revision();
+        let out2 = frontend.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            out2.diagnostics.iter().any(|d| d.code == "E0205"),
+            "expected E0205 from unsaved overlay, got {:?}",
+            out2.diagnostics
+        );
+
+        // Removing overlay falls back to disk -> compiles cleanly again
+        frontend.remove_source_overlay(&helper);
+        frontend.next_revision();
+        let out3 = frontend.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out3.diagnostics.is_empty(), "{:?}", out3.diagnostics);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
