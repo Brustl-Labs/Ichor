@@ -1007,7 +1007,8 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
                         mutable: false,
                         ty: None,
                         init: Expr {
-                            id: 1,
+                            module_id: ichor_ast::ModuleId::ROOT,
+                            id: ichor_ast::LocalExprId(1),
                             kind: ExprKind::Closure {
                                 params: vec![(
                                     "x".to_string(),
@@ -1017,7 +1018,8 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
                                     }),
                                 )],
                                 body: Box::new(Expr {
-                                    id: 2,
+                                    module_id: ichor_ast::ModuleId::ROOT,
+                                    id: ichor_ast::LocalExprId(2),
                                     kind: ExprKind::Ident("x".to_string()),
                                     span: sp,
                                 }),
@@ -1028,7 +1030,8 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
                     span: sp,
                 }],
                 tail_expr: Some(Box::new(Expr {
-                    id: 3,
+                    module_id: ichor_ast::ModuleId::ROOT,
+                    id: ichor_ast::LocalExprId(3),
                     kind: ExprKind::IntLit(0),
                     span: sp,
                 })),
@@ -1057,15 +1060,15 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
 
     let mut expr_types = HashMap::new();
     expr_types.insert(
-        1,
+        (ichor_ast::ModuleId::ROOT, ichor_ast::LocalExprId(1)),
         Type::FnPtr {
             params: vec![Type::I64],
             ret: Box::new(Type::I64),
             effects: Vec::new(),
         },
     );
-    expr_types.insert(2, Type::I64);
-    expr_types.insert(3, Type::I64);
+    expr_types.insert((ichor_ast::ModuleId::ROOT, ichor_ast::LocalExprId(2)), Type::I64);
+    expr_types.insert((ichor_ast::ModuleId::ROOT, ichor_ast::LocalExprId(3)), Type::I64);
 
     let typed = TypedProgram {
         structs: HashMap::new(),

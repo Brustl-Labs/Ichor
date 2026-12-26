@@ -1571,7 +1571,7 @@ fn visit_block(
                     name,
                     Span::new(stmt.span.start, init.span.start.max(stmt.span.start)),
                 );
-                let inferred = typed.expr_types.get(&init.id).cloned();
+                let inferred = typed.expr_types.get(&init.key()).cloned();
                 let key = SymbolKey::Local {
                     uri: uri.to_string(),
                     fn_name: fn_name.to_string(),
@@ -1753,7 +1753,7 @@ fn visit_expr(
     scopes: &[HashMap<String, (SymbolKey, Option<Type>)>],
     index: &mut FileIndex,
 ) {
-    let expr_ty = typed.expr_types.get(&expr.id).cloned();
+    let expr_ty = typed.expr_types.get(&expr.key()).cloned();
     match &expr.kind {
         ExprKind::Ident(name) => {
             if let Some((key, var_ty)) = lookup_local(scopes, name) {
@@ -1892,7 +1892,7 @@ fn visit_expr(
             let method_span = find_ident_span_in(tokens, method, method_search);
             let recv_type_name = typed
                 .expr_types
-                .get(&receiver.id)
+                .get(&receiver.key())
                 .and_then(unwrap_struct_name)
                 .map(str::to_string)
                 .or_else(|| {
@@ -1998,7 +1998,7 @@ fn visit_expr(
                     uri: uri.to_string(),
                     span: fspan,
                     is_definition: false,
-                    inferred_type: typed.expr_types.get(&fval.id).cloned(),
+                    inferred_type: typed.expr_types.get(&fval.key()).cloned(),
                 });
                 visit_expr(fval, uri, tokens, typed, scopes, index);
                 cursor = fval.span.end;
@@ -2053,7 +2053,7 @@ fn visit_expr(
             let fspan = find_last_ident_span_in(tokens, field, field_search);
             let struct_name = typed
                 .expr_types
-                .get(&base.id)
+                .get(&base.key())
                 .and_then(unwrap_struct_name)
                 .map(str::to_string)
                 .or_else(|| {

@@ -79,7 +79,6 @@ pub struct ParsedFile {
     pub content_hash: u64,
     pub tokens: Vec<Token>,
     pub program: Program,
-    pub next_expr_id: usize,
     pub lex_parse_diagnostics: Vec<Diagnostic>,
     pub imports: Vec<(Vec<String>, Span)>,
     pub mod_decls: Vec<(String, Span)>,
@@ -330,8 +329,8 @@ impl AnalysisDb {
 
         self.parse_count += 1;
         let (tokens, mut diags) = ichor_lexer::lex_lossy(&doc.text);
-        let (program, next_expr_id, parse_diags) =
-            ichor_parser::parse_lossy_with_id_offset(&tokens, 0);
+        let (program, parse_diags) =
+            ichor_parser::parse_lossy_with_module_id(&tokens, ichor_ast::ModuleId::ROOT);
         diags.extend(parse_diags);
 
         let mut imports = Vec::new();
@@ -349,7 +348,6 @@ impl AnalysisDb {
             content_hash: doc.content_hash,
             tokens,
             program,
-            next_expr_id,
             lex_parse_diagnostics: diags,
             imports,
             mod_decls,
@@ -500,13 +498,12 @@ impl AnalysisDb {
 
         self.analyze_count += 1;
 
-        // Build merged Program with exact expression-ID offsets for imported files,
-        // and keep root file's parsed AST & expression IDs intact (starting at 0 for root!).
+        // Build merged Program with distinct ModuleIds for imported files,
+        // keeping the root file's parsed AST & module-local expression IDs intact (ModuleId::ROOT).
         let mut merged_items: Vec<Item> = Vec::new();
         let mut item_mask: Vec<bool> = Vec::new();
-        let mut next_expr_id = root_parsed.next_expr_id;
 
-        for dep_uri in &dep_uris {
+        for (dep_idx, dep_uri) in dep_uris.iter().enumerate() {
             if token.is_cancelled() {
                 return Err(());
             }
@@ -519,9 +516,9 @@ impl AnalysisDb {
             };
             if let Some(src) = dep_text {
                 let (dep_tokens, _) = ichor_lexer::lex_lossy(&src);
-                let (dep_prog, updated_id, _) =
-                    ichor_parser::parse_lossy_with_id_offset(&dep_tokens, next_expr_id);
-                next_expr_id = updated_id;
+                let dep_mod_id = ichor_ast::ModuleId((dep_idx as u32) + 1);
+                let (dep_prog, _) =
+                    ichor_parser::parse_lossy_with_module_id(&dep_tokens, dep_mod_id);
                 for it in dep_prog.items {
                     match it {
                         Item::Import(_) => {}
@@ -546,7 +543,7 @@ impl AnalysisDb {
             }
         }
 
-        inject_builtin_prelude(&mut merged_items, &mut item_mask, &mut next_expr_id);
+        inject_builtin_prelude(&mut merged_items, &mut item_mask);
 
         let merged_program = Program {
             items: merged_items,
@@ -765,7 +762,6 @@ impl AnalysisDb {
 fn inject_builtin_prelude(
     items: &mut Vec<Item>,
     item_mask: &mut Vec<bool>,
-    next_expr_id: &mut usize,
 ) {
     let has_option = items
         .iter()
@@ -777,9 +773,8 @@ fn inject_builtin_prelude(
         return;
     }
     let (tokens, _) = ichor_lexer::lex_lossy(BUILTIN_PRELUDE_SRC);
-    let (prelude_prog, updated_id, _) =
-        ichor_parser::parse_lossy_with_id_offset(&tokens, *next_expr_id);
-    *next_expr_id = updated_id;
+    let (prelude_prog, _) =
+        ichor_parser::parse_lossy_with_module_id(&tokens, ichor_ast::ModuleId::PRELUDE);
 
     let mut to_prepend = Vec::new();
     for item in prelude_prog.items {
