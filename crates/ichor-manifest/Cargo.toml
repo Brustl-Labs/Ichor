@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 ichor-span = { path = "../ichor-span" }
 ichor-ast = { path = "../ichor-ast" }
+flate2 = "1"
+tar = "0.4"
