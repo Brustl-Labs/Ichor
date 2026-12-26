@@ -3,7 +3,7 @@ use std::process::{Command, ExitCode};
 
 use ichor_driver::{
     check_source, compile_source, default_output_path, load_source_file, render_diagnostics,
-    Backend, CompileOptions, EmitKind,
+    Backend, CompileOptions, EmitKind, LtoMode, PgoMode,
 };
 
 fn print_usage() {
@@ -14,13 +14,18 @@ fn print_usage() {
          \tichor run   <file.ichor> [OPTIONS]\n\
          \tichor check <file.ichor> [--timings]\n\n\
          OPTIONS:\n\
-         \t-o <path>                 Output executable path\n\
-         \t--backend=auto|native|c   Codegen backend (default: auto)\n\
-         \t--opt=0|1|2|3             Optimization level (default: 2; 0 selects native x86_64)\n\
-         \t--emit=tokens|ast|mir|c   Emit intermediate representation instead of binary\n\
-         \t--cache                   Enable content-addressed incremental binary cache\n\
-         \t--timings                 Print per-phase compilation timings\n\
-         \t-h, --help                Show this help message"
+         \t-o <path>                                 Output executable path\n\
+         \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
+         \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
+         \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
+         \t--opt=0|1|2|3                             Optimization level (default: 2)\n\
+         \t--lto=none|thin                           Link-time optimization for LLVM backend\n\
+         \t--pgo-generate[=<dir>]                    Enable PGO profile generation (LLVM backend)\n\
+         \t--pgo-use=<path>                          Enable PGO profile use (LLVM backend)\n\
+         \t--emit=tokens|ast|mir|c|llvm-ir|ll|clif   Emit intermediate representation instead of binary\n\
+         \t--cache                                   Enable content-addressed incremental binary cache\n\
+         \t--timings                                 Print per-phase compilation timings\n\
+         \t-h, --help                                Show this help message"
     );
 }
 
@@ -44,6 +49,8 @@ fn main() -> ExitCode {
 
     let mut input_path: Option<PathBuf> = None;
     let mut options = CompileOptions::default();
+    let mut explicit_backend = false;
+    let mut explicit_opt = false;
     let mut show_timings = false;
     let mut i = 1;
     while i < args.len() {
@@ -56,17 +63,38 @@ fn main() -> ExitCode {
             options.output_path = Some(PathBuf::from(&args[i + 1]));
             i += 2;
             continue;
+        } else if arg == "--release" {
+            if !explicit_backend {
+                options.backend = Backend::Llvm;
+            }
+            if !explicit_opt {
+                options.opt_level = 3;
+            }
+        } else if arg == "--dev" {
+            if !explicit_backend {
+                options.backend = Backend::Cranelift;
+            }
+            if !explicit_opt {
+                options.opt_level = 0;
+            }
         } else if let Some(val) = arg.strip_prefix("--backend=") {
+            explicit_backend = true;
             options.backend = match val {
                 "auto" => Backend::Auto,
                 "native" => Backend::Native,
+                "cranelift" => Backend::Cranelift,
+                "llvm" => Backend::Llvm,
                 "c" => Backend::C,
                 _ => {
-                    eprintln!("error: invalid backend `{}` (expected auto|native|c)", val);
+                    eprintln!(
+                        "error: invalid backend `{}` (expected auto|native|cranelift|llvm|c)",
+                        val
+                    );
                     return ExitCode::FAILURE;
                 }
             };
         } else if let Some(val) = arg.strip_prefix("--opt=") {
+            explicit_opt = true;
             match val.parse::<u8>() {
                 Ok(lvl) if lvl <= 3 => options.opt_level = lvl,
                 _ => {
@@ -74,12 +102,29 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--lto=") {
+            options.lto = match val {
+                "none" | "off" => LtoMode::None,
+                "thin" => LtoMode::Thin,
+                _ => {
+                    eprintln!("error: invalid lto mode `{}` (expected none|thin)", val);
+                    return ExitCode::FAILURE;
+                }
+            };
+        } else if arg == "--pgo-generate" {
+            options.pgo = PgoMode::Generate(PathBuf::from("."));
+        } else if let Some(val) = arg.strip_prefix("--pgo-generate=") {
+            options.pgo = PgoMode::Generate(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--pgo-use=") {
+            options.pgo = PgoMode::Use(PathBuf::from(val));
         } else if let Some(val) = arg.strip_prefix("--emit=") {
             options.emit = match val {
                 "tokens" => EmitKind::Tokens,
                 "ast" => EmitKind::Ast,
                 "mir" => EmitKind::Mir,
                 "c" => EmitKind::C,
+                "llvm-ir" | "ll" => EmitKind::LlvmIr,
+                "clif" => EmitKind::Clif,
                 _ => {
                     eprintln!("error: invalid emit kind `{}`", val);
                     return ExitCode::FAILURE;

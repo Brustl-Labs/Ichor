@@ -1,0 +1,375 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ichor_driver::{
+    compile_source, load_source_file, render_diagnostics, Backend, CompileOptions, EmitKind,
+    LtoMode,
+};
+
+static DIFF_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_bin_path(prefix: &str) -> PathBuf {
+    let id = DIFF_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ichor_diff_{}_{}_{}",
+        prefix,
+        std::process::id(),
+        id
+    ))
+}
+
+fn compile_and_run_with(
+    source: &str,
+    backend: Backend,
+    opt_level: u8,
+    lto: LtoMode,
+) -> (i32, String) {
+    let bin = temp_bin_path(&format!("{:?}", backend));
+    let opts = CompileOptions {
+        backend,
+        opt_level,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        lto,
+        ..Default::default()
+    };
+    let res = compile_source(source, &opts);
+    if let Err(diags) = res {
+        panic!(
+            "compilation failed ({:?} -O{}):\n{}",
+            backend,
+            opt_level,
+            render_diagnostics("diff.ichor", source, &diags)
+        );
+    }
+    let output = Command::new(&bin)
+        .output()
+        .expect("failed to execute compiled binary");
+    let _ = std::fs::remove_file(&bin);
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    (code, stdout)
+}
+
+/// Differential test oracle: compiles and runs `source` on BOTH the Cranelift dev backend
+/// and the LLVM IR release backend, asserting identical exit codes and stdout.
+fn assert_differential(source: &str, expected_code: i32, expected_stdout: &str) {
+    let (clif_code, clif_out) =
+        compile_and_run_with(source, Backend::Cranelift, 0, LtoMode::None);
+    let (llvm_code, llvm_out) = compile_and_run_with(source, Backend::Llvm, 3, LtoMode::None);
+
+    assert_eq!(
+        clif_code, llvm_code,
+        "exit code mismatch between Cranelift ({}) and LLVM ({})",
+        clif_code, llvm_code
+    );
+    assert_eq!(
+        clif_out, llvm_out,
+        "stdout mismatch between Cranelift and LLVM:\n--- Cranelift ---\n{}\n--- LLVM ---\n{}",
+        clif_out, llvm_out
+    );
+    assert_eq!(clif_code, expected_code, "unexpected exit code");
+    assert_eq!(clif_out, expected_stdout, "unexpected stdout");
+}
+
+#[test]
+fn diff_arithmetic_wrapping_and_bitwise() {
+    let src = r#"
+        fn main() {
+            let a: i64 = 10 + 20 * 3;
+            let b: i64 = (100 - 40) / 5;
+            let c: i64 = 17 % 5;
+            let d: i64 = -42;
+            // Two's complement wrapping overflow must match identically across Cranelift & LLVM
+            let max_i64: i64 = 9223372036854775807;
+            let wrapped: i64 = max_i64 + 1;
+            let bw: i64 = ((255 & 15) | 48) ^ 5;
+            let sh: i64 = (1 << 10) >> 3;
+            println_i64(a);
+            println_i64(b);
+            println_i64(c);
+            println_i64(d);
+            println_i64(wrapped);
+            println_i64(bw);
+            println_i64(sh);
+            println_bool(a > b && c == 2);
+            println_bool(!(a < b));
+        }
+    "#;
+    assert_differential(
+        src,
+        0,
+        "70\n12\n2\n-42\n-9223372036854775808\n58\n128\ntrue\ntrue\n",
+    );
+}
+
+#[test]
+fn diff_i32_u64_f64_and_casts() {
+    let src = r#"
+        fn main() {
+            let x: i32 = -15;
+            let y: i32 = 4;
+            let z: i64 = (x / y) as i64;
+            let u1: u64 = 100 as u64;
+            let u2: u64 = 7 as u64;
+            let urem: i64 = (u1 % u2) as i64;
+            let f1: f64 = 2.5;
+            let f2: f64 = 4.0;
+            let prod: f64 = f1 * f2 + 0.5;
+            println_i64(z);
+            println_i64(urem);
+            println_f64(prod);
+            println_i64(prod as i64);
+            println_bool(f1 < f2);
+        }
+    "#;
+    assert_differential(src, 0, "-3\n2\n10.500000\n10\ntrue\n");
+}
+
+#[test]
+fn diff_control_flow_recursion_and_many_args() {
+    let src = r#"
+        fn fib(n: i64) -> i64 {
+            if n <= 1 {
+                return n;
+            }
+            return fib(n - 1) + fib(n - 2);
+        }
+        fn sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+            return a + b + c + d + e + f + g + h;
+        }
+        fn main() -> i64 {
+            let mut i = 0;
+            let mut acc = 0;
+            while i < 20 {
+                i += 1;
+                if i % 2 == 0 {
+                    continue;
+                }
+                if i > 11 {
+                    break;
+                }
+                acc += i;
+            }
+            println_i64(fib(18));
+            println_i64(sum8(1, 2, 3, 4, 5, 6, 7, 8));
+            println_i64(acc);
+            return 7;
+        }
+    "#;
+    assert_differential(src, 7, "2584\n36\n36\n");
+}
+
+#[test]
+fn diff_structs_by_value_and_ref_and_layout() {
+    let src = r#"
+        struct Mixed {
+            flag: bool,
+            small: i32,
+            big: i64,
+            val: f64,
+        }
+        fn make_mixed(b: bool, s: i32, g: i64, v: f64) -> Mixed {
+            return Mixed { flag: b, small: s, big: g, val: v };
+        }
+        fn mutate(m: &mut Mixed) {
+            m.small = m.small + 10;
+            m.big = m.big * 2;
+            m.val = m.val + 1.5;
+        }
+        fn consume(m: Mixed) -> i64 {
+            return (m.small as i64) + m.big + (m.val as i64);
+        }
+        fn main() {
+            let mut m = make_mixed(true, 5, 100, 2.5);
+            mutate(&mut m);
+            println_bool(m.flag);
+            println_i64(consume(m));
+        }
+    "#;
+    assert_differential(src, 0, "true\n219\n");
+}
+
+#[test]
+fn diff_arrays_and_sieve() {
+    let src = r#"
+        fn fill_and_sum(arr: &mut [i64; 16]) -> i64 {
+            let mut i = 0;
+            while i < 16 {
+                arr[i] = i * i;
+                i += 1;
+            }
+            let mut s = 0;
+            let mut j = 0;
+            while j < 16 {
+                s += arr[j];
+                j += 1;
+            }
+            return s;
+        }
+        fn main() {
+            let mut data: [i64; 16] = [0; 16];
+            let sum = fill_and_sum(&mut data);
+            let lit: [i64; 4] = [10, 20, 30, 40];
+            println_i64(sum);
+            println_i64(lit[0] + lit[3]);
+        }
+    "#;
+    assert_differential(src, 0, "1240\n50\n");
+}
+
+#[test]
+fn diff_box_ownership_and_nested_raii_drop() {
+    let src = r#"
+        struct Holder {
+            inner: Box<i64>,
+            tag: i64,
+        }
+        fn take_holder(h: Holder) -> i64 {
+            return *h.inner + h.tag;
+        }
+        fn main() {
+            let mut b = box_new(41);
+            *b = *b + 1;
+            let h = Holder { inner: b, tag: 58 };
+            let res = take_holder(h);
+            println_i64(res);
+        }
+    "#;
+    assert_differential(src, 0, "100\n");
+}
+
+#[test]
+fn diff_examples_and_vec_fma_benchmark() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    for rel in [
+        "examples/hello.ichor",
+        "examples/ownership.ichor",
+        "examples/sieve.ichor",
+        "benchmarks/workloads/vec_fma.ichor",
+    ] {
+        let path = workspace_root.join(rel);
+        let src = load_source_file(&path).expect("load .ichor source");
+        let (clif_code, clif_out) =
+            compile_and_run_with(&src, Backend::Cranelift, 0, LtoMode::None);
+        let (llvm_code, llvm_out) = compile_and_run_with(&src, Backend::Llvm, 3, LtoMode::None);
+        assert_eq!(clif_code, 0, "Cranelift failed on {}", rel);
+        assert_eq!(llvm_code, 0, "LLVM failed on {}", rel);
+        assert_eq!(
+            clif_out, llvm_out,
+            "differential output mismatch on {}",
+            rel
+        );
+    }
+}
+
+#[test]
+fn test_llvm_ir_emits_required_metadata_and_thinlto() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = load_source_file(&workspace_root.join("benchmarks/workloads/vec_fma.ichor"))
+        .expect("load vec_fma.ichor");
+
+    let ir_res = compile_source(
+        &src,
+        &CompileOptions {
+            emit: EmitKind::LlvmIr,
+            ..Default::default()
+        },
+    )
+    .expect("emit LLVM IR");
+    let ir = ir_res.emitted_text.expect("LLVM IR text");
+
+    assert!(ir.contains("noalias"), "expected `noalias` in LLVM IR");
+    assert!(ir.contains("noundef"), "expected `noundef` in LLVM IR");
+    assert!(
+        ir.contains("dereferenceable("),
+        "expected `dereferenceable` in LLVM IR"
+    );
+    assert!(
+        ir.contains("getelementptr inbounds"),
+        "expected `getelementptr inbounds` in LLVM IR"
+    );
+    assert!(
+        ir.contains("llvm.loop.vectorize.enable"),
+        "expected vectorization hint metadata in LLVM IR"
+    );
+
+    // Also verify ThinLTO compilation succeeds on host clang 18.1.3
+    let (code, out) = compile_and_run_with(&src, Backend::Llvm, 3, LtoMode::Thin);
+    assert_eq!(code, 0);
+    assert!(!out.trim().is_empty());
+}
+
+#[test]
+fn test_cranelift_emits_valid_x86_64_elf_object() {
+    let src = "fn add(a: i64, b: i64) -> i64 { return a + b; }\nfn main() { println_i64(add(2, 3)); }\n";
+    let tokens = ichor_lexer::lex(src).unwrap();
+    let ast = ichor_parser::parse(&tokens).unwrap();
+    let typed = ichor_typeck::check_program(&ast).unwrap();
+    let mir = ichor_mir::lower_program(&ast, &typed);
+
+    let obj = ichor_codegen::cranelift_backend::compile_to_object(&mir, 0)
+        .expect("Cranelift object compilation");
+    // Verify ELF64 relocatable object magic, class=64-bit, type=ET_REL(1), machine=EM_X86_64(62)
+    assert!(obj.len() > 64);
+    assert_eq!(&obj[0..4], b"\x7fELF");
+    assert_eq!(obj[4], 2, "expected ELF64");
+    assert_eq!(u16::from_le_bytes([obj[16], obj[17]]), 1, "expected ET_REL");
+    assert_eq!(
+        u16::from_le_bytes([obj[18], obj[19]]),
+        62,
+        "expected EM_X86_64"
+    );
+}
+
+#[test]
+fn test_llvm_release_assembly_contains_avx2_and_fma() {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = load_source_file(&workspace_root.join("benchmarks/workloads/vec_fma.ichor"))
+        .expect("load vec_fma.ichor");
+
+    let bin = temp_bin_path("avx2_fma");
+    let opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 3,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        ..Default::default()
+    };
+    compile_source(&src, &opts).expect("LLVM release build of vec_fma.ichor");
+
+    let objdump = Command::new("objdump")
+        .arg("-d")
+        .arg(&bin)
+        .output()
+        .expect("run objdump -d");
+    let _ = std::fs::remove_file(&bin);
+    assert!(objdump.status.success(), "objdump failed");
+
+    let disasm = String::from_utf8_lossy(&objdump.stdout);
+    let has_avx2 = disasm.contains("%ymm");
+    let has_fma = disasm.contains("vfmadd");
+    assert!(
+        has_avx2,
+        "expected AVX2 256-bit `%ymm` vector instructions in LLVM release binary"
+    );
+    assert!(
+        has_fma,
+        "expected FMA `vfmadd*` instructions in LLVM release binary"
+    );
+}

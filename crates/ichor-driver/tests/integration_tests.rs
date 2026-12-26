@@ -28,6 +28,7 @@ fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, Strin
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: None,
+        ..Default::default()
     };
     let res = compile_source(source, &opts);
     if let Err(diags) = res {
@@ -314,6 +315,7 @@ fn test_incremental_cache_hit() {
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
     };
     let r1 = compile_source(src, &opts).unwrap();
     assert!(!r1.timings.cache_hit);
@@ -596,7 +598,12 @@ fn test_discover_ichor_source_files() {
         .collect();
     assert_eq!(
         workload_names,
-        vec!["fib_rec.ichor", "sieve.ichor", "sum_loop.ichor"]
+        vec![
+            "fib_rec.ichor",
+            "sieve.ichor",
+            "sum_loop.ichor",
+            "vec_fma.ichor"
+        ]
     );
 }
 

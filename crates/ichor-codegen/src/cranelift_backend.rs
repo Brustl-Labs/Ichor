@@ -1,0 +1,1028 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Value};
+use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+
+use ichor_ast::{BinaryOp, UnaryOp};
+use ichor_mir::*;
+use ichor_span::{Diagnostic, Span};
+use ichor_typeck::{StructInfo, Type};
+
+use crate::llvm_backend::is_aggregate;
+
+const RUNTIME_SHIM_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
+void ichor_print_i64(int64_t v) { printf("%lld", (long long)v); }
+void ichor_println_i64(int64_t v) { printf("%lld\n", (long long)v); }
+void ichor_print_f64(double v) { printf("%.6f", v); }
+void ichor_println_f64(double v) { printf("%.6f\n", v); }
+void ichor_print_bool(uint8_t v) { printf("%s", v ? "true" : "false"); }
+void ichor_println_bool(uint8_t v) { printf("%s\n", v ? "true" : "false"); }
+"#;
+
+fn align_shift(align: usize) -> u8 {
+    align.max(1).trailing_zeros() as u8
+}
+
+fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
+    match ty {
+        Type::I64 | Type::U64 => types::I64,
+        Type::I32 => types::I32,
+        Type::F64 => types::F64,
+        Type::Bool | Type::Unit => types::I8,
+        Type::Ref { .. } | Type::Box(_) => ptr_ty,
+        Type::Struct(_) | Type::Array { .. } => ptr_ty,
+    }
+}
+
+fn build_object_module(opt_level: u8) -> Result<ObjectModule, Diagnostic> {
+    let mut flag_builder = settings::builder();
+    let clif_opt = match opt_level {
+        0 => "none",
+        1 => "speed",
+        _ => "speed",
+    };
+    flag_builder
+        .set("opt_level", clif_opt)
+        .map_err(|e| Diagnostic::error("E0420", format!("cranelift flag error: {}", e), Span::dummy()))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| Diagnostic::error("E0420", format!("cranelift flag error: {}", e), Span::dummy()))?;
+
+    let isa_builder = cranelift_native::builder().map_err(|e| {
+        Diagnostic::error(
+            "E0421",
+            format!("host machine not supported by Cranelift: {}", e),
+            Span::dummy(),
+        )
+    })?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| Diagnostic::error("E0422", format!("cranelift ISA error: {}", e), Span::dummy()))?;
+
+    let obj_builder = ObjectBuilder::new(
+        isa,
+        "ichor_module",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| Diagnostic::error("E0423", format!("cranelift object builder error: {}", e), Span::dummy()))?;
+
+    Ok(ObjectModule::new(obj_builder))
+}
+
+struct ExternDecls {
+    malloc: FuncId,
+    free: FuncId,
+    print_i64: FuncId,
+    println_i64: FuncId,
+    print_f64: FuncId,
+    println_f64: FuncId,
+    print_bool: FuncId,
+    println_bool: FuncId,
+}
+
+fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic> {
+    let ptr_ty = module.target_config().pointer_type();
+    let cc = CallConv::SystemV;
+
+    let mut decl = |name: &str, params: &[types::Type], ret: Option<types::Type>| -> Result<FuncId, Diagnostic> {
+        let mut sig = module.make_signature();
+        sig.call_conv = cc;
+        for &p in params {
+            sig.params.push(AbiParam::new(p));
+        }
+        if let Some(r) = ret {
+            sig.returns.push(AbiParam::new(r));
+        }
+        module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| Diagnostic::error("E0424", format!("cranelift declare `{}`: {}", name, e), Span::dummy()))
+    };
+
+    Ok(ExternDecls {
+        malloc: decl("malloc", &[types::I64], Some(ptr_ty))?,
+        free: decl("free", &[ptr_ty], None)?,
+        print_i64: decl("ichor_print_i64", &[types::I64], None)?,
+        println_i64: decl("ichor_println_i64", &[types::I64], None)?,
+        print_f64: decl("ichor_print_f64", &[types::F64], None)?,
+        println_f64: decl("ichor_println_f64", &[types::F64], None)?,
+        print_bool: decl("ichor_print_bool", &[types::I8], None)?,
+        println_bool: decl("ichor_println_bool", &[types::I8], None)?,
+    })
+}
+
+fn compile_mir_into_module(
+    mir: &MirProgram,
+    module: &mut ObjectModule,
+    mut clif_dump: Option<&mut String>,
+) -> Result<(), Diagnostic> {
+    let ptr_ty = module.target_config().pointer_type();
+    let cc = CallConv::SystemV;
+    let externs = declare_externs(module)?;
+
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+
+    // Forward declare all user functions
+    let mut user_funcs: HashMap<String, (FuncId, Type, Vec<Type>)> = HashMap::new();
+    for func in &mir.functions {
+        let mut sig = module.make_signature();
+        sig.call_conv = cc;
+        if is_aggregate(&func.return_type) {
+            sig.params.push(AbiParam::new(ptr_ty));
+        }
+        let mut ptypes = Vec::with_capacity(func.params.len());
+        for &pid in &func.params {
+            let pty = func.locals[pid].ty.clone();
+            sig.params.push(AbiParam::new(clif_scalar_type(&pty, ptr_ty)));
+            ptypes.push(pty);
+        }
+        if func.return_type != Type::Unit && !is_aggregate(&func.return_type) {
+            sig.returns
+                .push(AbiParam::new(clif_scalar_type(&func.return_type, ptr_ty)));
+        }
+        let sym = format!("ichor_fn_{}", func.name);
+        let fid = module
+            .declare_function(&sym, Linkage::Local, &sig)
+            .map_err(|e| Diagnostic::error("E0425", format!("cranelift declare `{}`: {}", sym, e), Span::dummy()))?;
+        user_funcs.insert(func.name.clone(), (fid, func.return_type.clone(), ptypes));
+    }
+
+    let mut ctx = module.make_context();
+    let mut fb_ctx = FunctionBuilderContext::new();
+
+    for func in &mir.functions {
+        let (fid, _, _) = &user_funcs[&func.name];
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(*fid)
+            .signature
+            .clone();
+
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let mut lowerer = ClifFnLowerer {
+                builder: &mut builder,
+                module,
+                mir,
+                func,
+                structs: &struct_map,
+                user_funcs: &user_funcs,
+                externs: &externs,
+                ptr_ty,
+                local_slots: Vec::new(),
+                sret_param: None,
+                clif_blocks: Vec::new(),
+            };
+            lowerer.lower();
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+
+        if let Some(dump) = clif_dump.as_deref_mut() {
+            dump.push_str(&format!("; fn {}\n{}\n", func.name, ctx.func.display()));
+        }
+
+        module
+            .define_function(*fid, &mut ctx)
+            .map_err(|e| Diagnostic::error("E0426", format!("cranelift define `{}`: {}", func.name, e), Span::dummy()))?;
+        module.clear_context(&mut ctx);
+    }
+
+    // Emit C `main` entry point calling `ichor_fn_main`
+    if let Some((main_fid, main_ret_ty, _)) = user_funcs.get("main").cloned() {
+        let mut main_sig = module.make_signature();
+        main_sig.call_conv = cc;
+        main_sig.returns.push(AbiParam::new(types::I32));
+        let entry_fid = module
+            .declare_function("main", Linkage::Export, &main_sig)
+            .map_err(|e| Diagnostic::error("E0427", format!("cranelift declare `main`: {}", e), Span::dummy()))?;
+
+        ctx.func.signature = main_sig;
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let bb = builder.create_block();
+            builder.switch_to_block(bb);
+            let callee = module.declare_func_in_func(main_fid, builder.func);
+            let call = builder.ins().call(callee, &[]);
+            let ret_i32 = match main_ret_ty {
+                Type::Unit => builder.ins().iconst(types::I32, 0),
+                Type::I32 => builder.inst_results(call)[0],
+                Type::I64 | Type::U64 => {
+                    let v = builder.inst_results(call)[0];
+                    builder.ins().ireduce(types::I32, v)
+                }
+                Type::Bool => {
+                    let v = builder.inst_results(call)[0];
+                    builder.ins().uextend(types::I32, v)
+                }
+                _ => builder.ins().iconst(types::I32, 0),
+            };
+            builder.ins().return_(&[ret_i32]);
+            builder.seal_all_blocks();
+            builder.finalize();
+        }
+
+        if let Some(dump) = clif_dump.as_deref_mut() {
+            dump.push_str(&format!("; main wrapper\n{}\n", ctx.func.display()));
+        }
+
+        module
+            .define_function(entry_fid, &mut ctx)
+            .map_err(|e| Diagnostic::error("E0428", format!("cranelift define `main`: {}", e), Span::dummy()))?;
+        module.clear_context(&mut ctx);
+    }
+
+    Ok(())
+}
+
+struct ClifFnLowerer<'a, 'b> {
+    builder: &'a mut FunctionBuilder<'b>,
+    module: &'a mut ObjectModule,
+    mir: &'a MirProgram,
+    func: &'a MirFunction,
+    structs: &'a HashMap<String, StructInfo>,
+    user_funcs: &'a HashMap<String, (FuncId, Type, Vec<Type>)>,
+    externs: &'a ExternDecls,
+    ptr_ty: types::Type,
+    local_slots: Vec<StackSlot>,
+    sret_param: Option<Value>,
+    clif_blocks: Vec<cranelift_codegen::ir::Block>,
+}
+
+impl<'a, 'b> ClifFnLowerer<'a, 'b> {
+    fn layout(&self, ty: &Type) -> TypeLayout {
+        layout_of(ty, &self.mir.layouts)
+    }
+
+    fn lower(&mut self) {
+        let entry_bb = self.builder.create_block();
+        self.builder.append_block_params_for_function_params(entry_bb);
+        self.builder.switch_to_block(entry_bb);
+
+        // Allocate stack slots for all locals with identical alignment & size to LLVM
+        for decl in &self.func.locals {
+            let l = self.layout(&decl.ty);
+            let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                l.size.max(1) as u32,
+                align_shift(l.align),
+            ));
+            self.local_slots.push(slot);
+        }
+
+        let incoming_params: Vec<Value> = self.builder.block_params(entry_bb).to_vec();
+        let mut p_idx = 0usize;
+        if is_aggregate(&self.func.return_type) {
+            self.sret_param = Some(incoming_params[0]);
+            p_idx = 1;
+        }
+
+        for &pid in &self.func.params {
+            let pval = incoming_params[p_idx];
+            p_idx += 1;
+            let ty = self.func.locals[pid].ty.clone();
+            let dst_addr = self.builder.ins().stack_addr(self.ptr_ty, self.local_slots[pid], 0);
+            if is_aggregate(&ty) {
+                let l = self.layout(&ty);
+                let sz = self.builder.ins().iconst(self.ptr_ty, l.size as i64);
+                self.builder
+                    .call_memcpy(self.module.target_config(), dst_addr, pval, sz);
+            } else {
+                self.builder.ins().store(MemFlags::trusted(), pval, dst_addr, 0);
+            }
+        }
+
+        // Pre-create Cranelift blocks for each MIR basic block
+        for _ in &self.func.blocks {
+            self.clif_blocks.push(self.builder.create_block());
+        }
+
+        if !self.clif_blocks.is_empty() {
+            self.builder.ins().jump(self.clif_blocks[0], &[]);
+        } else {
+            self.builder.ins().return_(&[]);
+            return;
+        }
+
+        for (bi, bb) in self.func.blocks.iter().enumerate() {
+            self.builder.switch_to_block(self.clif_blocks[bi]);
+            for stmt in &bb.stmts {
+                self.lower_stmt(stmt);
+            }
+            self.lower_terminator(&bb.terminator);
+        }
+    }
+
+    fn lower_terminator(&mut self, term: &Terminator) {
+        match term {
+            Terminator::Goto(target) => {
+                self.builder.ins().jump(self.clif_blocks[*target], &[]);
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let (cval, _) = self.lower_scalar_operand(cond);
+                self.builder.ins().brif(
+                    cval,
+                    self.clif_blocks[*then_bb],
+                    &[],
+                    self.clif_blocks[*else_bb],
+                    &[],
+                );
+            }
+            Terminator::Return(opt) => {
+                if self.func.return_type == Type::Unit {
+                    self.builder.ins().return_(&[]);
+                } else if is_aggregate(&self.func.return_type) {
+                    if let (Some(sret), Some(op)) = (self.sret_param, opt) {
+                        let (src_addr, ty) = self.lower_aggregate_addr(op);
+                        let l = self.layout(&ty);
+                        let sz = self.builder.ins().iconst(self.ptr_ty, l.size as i64);
+                        self.builder
+                            .call_memcpy(self.module.target_config(), sret, src_addr, sz);
+                    }
+                    self.builder.ins().return_(&[]);
+                } else if let Some(op) = opt {
+                    let (v, _) = self.lower_scalar_operand(op);
+                    self.builder.ins().return_(&[v]);
+                } else {
+                    let cty = clif_scalar_type(&self.func.return_type, self.ptr_ty);
+                    let z = if cty == types::F64 {
+                        self.builder.ins().f64const(0.0)
+                    } else {
+                        self.builder.ins().iconst(cty, 0)
+                    };
+                    self.builder.ins().return_(&[z]);
+                }
+            }
+            Terminator::Unreachable => {
+                if self.func.return_type == Type::Unit {
+                    self.builder.ins().return_(&[]);
+                } else {
+                    self.builder
+                        .ins()
+                        .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+                }
+            }
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &MirStmt) {
+        match stmt {
+            MirStmt::Drop(lid) => {
+                let ty = self.func.locals[*lid].ty.clone();
+                let addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
+                self.lower_drop_addr(addr, &ty);
+            }
+            MirStmt::Call { dest, callee, args } => {
+                self.lower_call(*dest, callee, args);
+            }
+            MirStmt::Assign(place, rval) => {
+                let (dst_addr, dst_ty) = self.lower_place_addr(place);
+                self.lower_rvalue_into(dst_addr, &dst_ty, rval);
+            }
+        }
+    }
+
+    fn lower_drop_addr(&mut self, slot_addr: Value, ty: &Type) {
+        match ty {
+            Type::Box(inner) => {
+                let heap_ptr = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::trusted(), slot_addr, 0);
+                if inner.needs_drop(self.structs) {
+                    self.lower_drop_addr(heap_ptr, inner);
+                }
+                let free_ref = self
+                    .module
+                    .declare_func_in_func(self.externs.free, self.builder.func);
+                self.builder.ins().call(free_ref, &[heap_ptr]);
+            }
+            Type::Struct(name) => {
+                if let Some(sl) = self.mir.layouts.get(name).cloned() {
+                    for field in &sl.fields {
+                        if field.ty.needs_drop(self.structs) {
+                            let faddr = if field.offset == 0 {
+                                slot_addr
+                            } else {
+                                self.builder.ins().iadd_imm(slot_addr, field.offset as i64)
+                            };
+                            self.lower_drop_addr(faddr, &field.ty);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_call(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) {
+        let builtin_fid = match callee {
+            "print_i64" => Some(self.externs.print_i64),
+            "println_i64" => Some(self.externs.println_i64),
+            "print_f64" => Some(self.externs.print_f64),
+            "println_f64" => Some(self.externs.println_f64),
+            "print_bool" => Some(self.externs.print_bool),
+            "println_bool" => Some(self.externs.println_bool),
+            _ => None,
+        };
+        if let Some(fid) = builtin_fid {
+            let (v, _) = self.lower_scalar_operand(&args[0]);
+            let fref = self.module.declare_func_in_func(fid, self.builder.func);
+            self.builder.ins().call(fref, &[v]);
+            return;
+        }
+
+        let (fid, ret_ty, param_tys) = self.user_funcs[callee].clone();
+        let ret_is_agg = is_aggregate(&ret_ty);
+
+        let mut call_args = Vec::new();
+        if ret_is_agg {
+            let sret_addr = if let Some(d) = dest {
+                self.builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[d], 0)
+            } else {
+                let l = self.layout(&ret_ty);
+                let tmp_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    l.size.max(1) as u32,
+                    align_shift(l.align),
+                ));
+                self.builder.ins().stack_addr(self.ptr_ty, tmp_slot, 0)
+            };
+            call_args.push(sret_addr);
+        }
+
+        for (arg, pty) in args.iter().zip(param_tys.iter()) {
+            if is_aggregate(pty) {
+                let (addr, _) = self.lower_aggregate_addr(arg);
+                call_args.push(addr);
+            } else {
+                let (val, _) = self.lower_scalar_operand(arg);
+                call_args.push(val);
+            }
+        }
+
+        let fref = self.module.declare_func_in_func(fid, self.builder.func);
+        let inst = self.builder.ins().call(fref, &call_args);
+
+        if !ret_is_agg && ret_ty != Type::Unit {
+            if let Some(d) = dest {
+                let res = self.builder.inst_results(inst)[0];
+                let dst_addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[d], 0);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), res, dst_addr, 0);
+            }
+        }
+    }
+
+    fn lower_rvalue_into(&mut self, dst_addr: Value, dst_ty: &Type, rval: &Rvalue) {
+        match rval {
+            Rvalue::Use(op) => {
+                if is_aggregate(dst_ty) {
+                    let (src_addr, _) = self.lower_aggregate_addr(op);
+                    let l = self.layout(dst_ty);
+                    let sz = self.builder.ins().iconst(self.ptr_ty, l.size as i64);
+                    self.builder
+                        .call_memcpy(self.module.target_config(), dst_addr, src_addr, sz);
+                } else if *dst_ty != Type::Unit {
+                    let (val, _) = self.lower_scalar_operand(op);
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), val, dst_addr, 0);
+                }
+            }
+            Rvalue::Unary(op, inner) => {
+                let (v, ty) = self.lower_scalar_operand(inner);
+                let res = match op {
+                    UnaryOp::Neg => {
+                        if ty == Type::F64 {
+                            self.builder.ins().fneg(v)
+                        } else {
+                            self.builder.ins().ineg(v)
+                        }
+                    }
+                    UnaryOp::Not => self.builder.ins().bxor_imm(v, 1),
+                };
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), res, dst_addr, 0);
+            }
+            Rvalue::Binary(op, lhs, rhs) => {
+                let (lv, lty) = self.lower_scalar_operand(lhs);
+                let (rv, _) = self.lower_scalar_operand(rhs);
+                let res = self.lower_binary_op(*op, &lty, lv, rv);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), res, dst_addr, 0);
+            }
+            Rvalue::Ref { place, .. } => {
+                let (p, _) = self.lower_place_addr(place);
+                self.builder.ins().store(MemFlags::trusted(), p, dst_addr, 0);
+            }
+            Rvalue::Cast(op, target_ty) => {
+                let (v, src_ty) = self.lower_scalar_operand(op);
+                let cast_v = self.lower_cast(v, &src_ty, target_ty);
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), cast_v, dst_addr, 0);
+            }
+            Rvalue::BoxNew { value, inner_ty } => {
+                let l = self.layout(inner_ty);
+                let sz = self.builder.ins().iconst(types::I64, l.size.max(1) as i64);
+                let malloc_ref = self
+                    .module
+                    .declare_func_in_func(self.externs.malloc, self.builder.func);
+                let call = self.builder.ins().call(malloc_ref, &[sz]);
+                let heap_ptr = self.builder.inst_results(call)[0];
+                if is_aggregate(inner_ty) {
+                    let (src_addr, _) = self.lower_aggregate_addr(value);
+                    let csz = self.builder.ins().iconst(self.ptr_ty, l.size as i64);
+                    self.builder
+                        .call_memcpy(self.module.target_config(), heap_ptr, src_addr, csz);
+                } else {
+                    let (v, _) = self.lower_scalar_operand(value);
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), v, heap_ptr, 0);
+                }
+                self.builder
+                    .ins()
+                    .store(MemFlags::trusted(), heap_ptr, dst_addr, 0);
+            }
+            Rvalue::StructInit { name, fields } => {
+                if let Some(sl) = self.mir.layouts.get(name).cloned() {
+                    for (fname, fop) in fields {
+                        if let Some(fl) = sl.fields.iter().find(|f| f.name == *fname) {
+                            let faddr = if fl.offset == 0 {
+                                dst_addr
+                            } else {
+                                self.builder.ins().iadd_imm(dst_addr, fl.offset as i64)
+                            };
+                            self.lower_rvalue_into(faddr, &fl.ty, &Rvalue::Use(fop.clone()));
+                        }
+                    }
+                }
+            }
+            Rvalue::ArrayInit { elems, elem_ty } => {
+                let elem_l = self.layout(elem_ty);
+                let stride = (elem_l.size + elem_l.align - 1) & !(elem_l.align - 1);
+                for (i, e) in elems.iter().enumerate() {
+                    let off = (i * stride) as i64;
+                    let eaddr = if off == 0 {
+                        dst_addr
+                    } else {
+                        self.builder.ins().iadd_imm(dst_addr, off)
+                    };
+                    self.lower_rvalue_into(eaddr, elem_ty, &Rvalue::Use(e.clone()));
+                }
+            }
+            Rvalue::ArrayRepeat {
+                value,
+                len,
+                elem_ty,
+            } => {
+                if *len == 0 {
+                    return;
+                }
+                let elem_l = self.layout(elem_ty);
+                let stride = ((elem_l.size + elem_l.align - 1) & !(elem_l.align - 1)) as i64;
+                let agg = is_aggregate(elem_ty);
+                let val_v = if agg {
+                    self.lower_aggregate_addr(value).0
+                } else {
+                    self.lower_scalar_operand(value).0
+                };
+
+                let loop_hdr = self.builder.create_block();
+                let loop_exit = self.builder.create_block();
+                self.builder.append_block_param(loop_hdr, types::I64);
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().jump(loop_hdr, &[zero]);
+
+                self.builder.switch_to_block(loop_hdr);
+                let idx = self.builder.block_params(loop_hdr)[0];
+                let off = self.builder.ins().imul_imm(idx, stride);
+                let eaddr = self.builder.ins().iadd(dst_addr, off);
+                if agg {
+                    let sz = self.builder.ins().iconst(self.ptr_ty, elem_l.size as i64);
+                    self.builder
+                        .call_memcpy(self.module.target_config(), eaddr, val_v, sz);
+                } else {
+                    self.builder
+                        .ins()
+                        .store(MemFlags::trusted(), val_v, eaddr, 0);
+                }
+                let next = self.builder.ins().iadd_imm(idx, 1);
+                let limit = self.builder.ins().iconst(types::I64, *len as i64);
+                let cond = self.builder.ins().icmp(IntCC::UnsignedLessThan, next, limit);
+                self.builder
+                    .ins()
+                    .brif(cond, loop_hdr, &[next], loop_exit, &[]);
+
+                self.builder.switch_to_block(loop_exit);
+            }
+        }
+    }
+
+    fn lower_binary_op(&mut self, op: BinaryOp, ty: &Type, lv: Value, rv: Value) -> Value {
+        if *ty == Type::F64 {
+            return match op {
+                BinaryOp::Add => self.builder.ins().fadd(lv, rv),
+                BinaryOp::Sub => self.builder.ins().fsub(lv, rv),
+                BinaryOp::Mul => self.builder.ins().fmul(lv, rv),
+                BinaryOp::Div => self.builder.ins().fdiv(lv, rv),
+                BinaryOp::Eq => self.builder.ins().fcmp(FloatCC::Equal, lv, rv),
+                BinaryOp::Ne => self.builder.ins().fcmp(FloatCC::NotEqual, lv, rv),
+                BinaryOp::Lt => self.builder.ins().fcmp(FloatCC::LessThan, lv, rv),
+                BinaryOp::Le => self.builder.ins().fcmp(FloatCC::LessThanOrEqual, lv, rv),
+                BinaryOp::Gt => self.builder.ins().fcmp(FloatCC::GreaterThan, lv, rv),
+                BinaryOp::Ge => self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lv, rv),
+                _ => lv,
+            };
+        }
+
+        let is_unsigned = *ty == Type::U64;
+        match op {
+            BinaryOp::Add => self.builder.ins().iadd(lv, rv),
+            BinaryOp::Sub => self.builder.ins().isub(lv, rv),
+            BinaryOp::Mul => self.builder.ins().imul(lv, rv),
+            BinaryOp::Div => {
+                if is_unsigned {
+                    self.builder.ins().udiv(lv, rv)
+                } else {
+                    self.builder.ins().sdiv(lv, rv)
+                }
+            }
+            BinaryOp::Rem => {
+                if is_unsigned {
+                    self.builder.ins().urem(lv, rv)
+                } else {
+                    self.builder.ins().srem(lv, rv)
+                }
+            }
+            BinaryOp::BitAnd | BinaryOp::And => self.builder.ins().band(lv, rv),
+            BinaryOp::BitOr | BinaryOp::Or => self.builder.ins().bor(lv, rv),
+            BinaryOp::BitXor => self.builder.ins().bxor(lv, rv),
+            BinaryOp::Shl => self.builder.ins().ishl(lv, rv),
+            BinaryOp::Shr => {
+                if is_unsigned {
+                    self.builder.ins().ushr(lv, rv)
+                } else {
+                    self.builder.ins().sshr(lv, rv)
+                }
+            }
+            BinaryOp::Eq => self.builder.ins().icmp(IntCC::Equal, lv, rv),
+            BinaryOp::Ne => self.builder.ins().icmp(IntCC::NotEqual, lv, rv),
+            BinaryOp::Lt => self.builder.ins().icmp(
+                if is_unsigned {
+                    IntCC::UnsignedLessThan
+                } else {
+                    IntCC::SignedLessThan
+                },
+                lv,
+                rv,
+            ),
+            BinaryOp::Le => self.builder.ins().icmp(
+                if is_unsigned {
+                    IntCC::UnsignedLessThanOrEqual
+                } else {
+                    IntCC::SignedLessThanOrEqual
+                },
+                lv,
+                rv,
+            ),
+            BinaryOp::Gt => self.builder.ins().icmp(
+                if is_unsigned {
+                    IntCC::UnsignedGreaterThan
+                } else {
+                    IntCC::SignedGreaterThan
+                },
+                lv,
+                rv,
+            ),
+            BinaryOp::Ge => self.builder.ins().icmp(
+                if is_unsigned {
+                    IntCC::UnsignedGreaterThanOrEqual
+                } else {
+                    IntCC::SignedGreaterThanOrEqual
+                },
+                lv,
+                rv,
+            ),
+        }
+    }
+
+    fn lower_cast(&mut self, val: Value, src: &Type, dst: &Type) -> Value {
+        if src == dst {
+            return val;
+        }
+        match (src, dst) {
+            (Type::I64, Type::U64) | (Type::U64, Type::I64) => val,
+            (Type::I64 | Type::U64, Type::I32) => self.builder.ins().ireduce(types::I32, val),
+            (Type::I32, Type::I64 | Type::U64) => self.builder.ins().sextend(types::I64, val),
+            (Type::I64 | Type::I32, Type::F64) => self.builder.ins().fcvt_from_sint(types::F64, val),
+            (Type::U64, Type::F64) => self.builder.ins().fcvt_from_uint(types::F64, val),
+            (Type::F64, Type::I64) => self.builder.ins().fcvt_to_sint_sat(types::I64, val),
+            (Type::F64, Type::I32) => self.builder.ins().fcvt_to_sint_sat(types::I32, val),
+            (Type::F64, Type::U64) => self.builder.ins().fcvt_to_uint_sat(types::I64, val),
+            (Type::Bool, Type::I64 | Type::U64) => self.builder.ins().uextend(types::I64, val),
+            (Type::Bool, Type::I32) => self.builder.ins().uextend(types::I32, val),
+            (Type::I64 | Type::U64 | Type::I32, Type::Bool) => {
+                self.builder.ins().icmp_imm(IntCC::NotEqual, val, 0)
+            }
+            _ => val,
+        }
+    }
+
+    fn lower_place_addr(&mut self, place: &Place) -> (Value, Type) {
+        match place {
+            Place::Local(lid) => {
+                let addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
+                (addr, self.func.locals[*lid].ty.clone())
+            }
+            Place::Deref(lid) => {
+                let slot_addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
+                let ptr = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::trusted(), slot_addr, 0);
+                let inner_ty = match &self.func.locals[*lid].ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                (ptr, inner_ty)
+            }
+            Place::Field {
+                base,
+                struct_name,
+                field,
+                through_ptr,
+            } => {
+                let (mut base_addr, _) = self.lower_place_addr(base);
+                if *through_ptr {
+                    base_addr =
+                        self.builder
+                            .ins()
+                            .load(self.ptr_ty, MemFlags::trusted(), base_addr, 0);
+                }
+                let sl = &self.mir.layouts[struct_name];
+                let fl = sl
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .expect("struct field exists");
+                let faddr = if fl.offset == 0 {
+                    base_addr
+                } else {
+                    self.builder.ins().iadd_imm(base_addr, fl.offset as i64)
+                };
+                (faddr, fl.ty.clone())
+            }
+            Place::Index {
+                base,
+                index,
+                through_ptr,
+                ..
+            } => {
+                let (mut base_addr, base_ty) = self.lower_place_addr(base);
+                if *through_ptr {
+                    base_addr =
+                        self.builder
+                            .ins()
+                            .load(self.ptr_ty, MemFlags::trusted(), base_addr, 0);
+                }
+                let arr_ty = match base_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => *inner,
+                    other => other,
+                };
+                let elem_ty = match arr_ty {
+                    Type::Array { elem, .. } => *elem,
+                    other => other,
+                };
+                let elem_l = self.layout(&elem_ty);
+                let stride = ((elem_l.size + elem_l.align - 1) & !(elem_l.align - 1)) as i64;
+                let (mut idx_val, idx_ty) = self.lower_scalar_operand(index);
+                if idx_ty == Type::I32 {
+                    idx_val = self.builder.ins().sextend(types::I64, idx_val);
+                }
+                let byte_off = self.builder.ins().imul_imm(idx_val, stride);
+                let elem_addr = self.builder.ins().iadd(base_addr, byte_off);
+                (elem_addr, elem_ty)
+            }
+        }
+    }
+
+    fn lower_aggregate_addr(&mut self, op: &Operand) -> (Value, Type) {
+        match op {
+            Operand::Copy(place) => self.lower_place_addr(place),
+            Operand::Move(lid) => {
+                let addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
+                (addr, self.func.locals[*lid].ty.clone())
+            }
+            _ => panic!("expected aggregate operand"),
+        }
+    }
+
+    fn lower_scalar_operand(&mut self, op: &Operand) -> (Value, Type) {
+        match op {
+            Operand::ConstInt(v, ty) => {
+                let cty = clif_scalar_type(ty, self.ptr_ty);
+                (self.builder.ins().iconst(cty, *v), ty.clone())
+            }
+            Operand::ConstFloat(f) => (self.builder.ins().f64const(*f), Type::F64),
+            Operand::ConstBool(b) => (
+                self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
+                Type::Bool,
+            ),
+            Operand::Unit => (self.builder.ins().iconst(types::I8, 0), Type::Unit),
+            Operand::Copy(place) => {
+                let (addr, ty) = self.lower_place_addr(place);
+                let cty = clif_scalar_type(&ty, self.ptr_ty);
+                let v = self
+                    .builder
+                    .ins()
+                    .load(cty, MemFlags::trusted(), addr, 0);
+                (v, ty)
+            }
+            Operand::Move(lid) => {
+                let ty = self.func.locals[*lid].ty.clone();
+                let addr = self
+                    .builder
+                    .ins()
+                    .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
+                let cty = clif_scalar_type(&ty, self.ptr_ty);
+                let v = self
+                    .builder
+                    .ins()
+                    .load(cty, MemFlags::trusted(), addr, 0);
+                (v, ty)
+            }
+        }
+    }
+}
+
+/// Compiles Ichor MIR directly to a native `x86_64` ELF relocatable object file (`.o`)
+/// in memory using pure-Rust Cranelift (zero LLVM build dependencies).
+pub fn compile_to_object(mir: &MirProgram, opt_level: u8) -> Result<Vec<u8>, Diagnostic> {
+    let mut module = build_object_module(opt_level)?;
+    compile_mir_into_module(mir, &mut module, None)?;
+    let product = module.finish();
+    product
+        .emit()
+        .map_err(|e| Diagnostic::error("E0429", format!("cranelift object emit error: {}", e), Span::dummy()))
+}
+
+/// Emits textual Cranelift IR (CLIF) for inspection via `--emit=clif`.
+pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
+    let mut module = build_object_module(opt_level)?;
+    let mut dump = String::with_capacity(8192);
+    compile_mir_into_module(mir, &mut module, Some(&mut dump))?;
+    Ok(dump)
+}
+
+fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
+    let rt_obj = std::env::temp_dir().join("ichor_cranelift_rt_v1.o");
+    if rt_obj.exists() {
+        return Ok(rt_obj);
+    }
+
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id());
+    let unique = tid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let tmp_c = std::env::temp_dir().join(format!("ichor_rt_{}_{}.c", pid, unique));
+    let tmp_o = std::env::temp_dir().join(format!("ichor_rt_{}_{}.o", pid, unique));
+
+    std::fs::write(&tmp_c, RUNTIME_SHIM_C).map_err(|e| {
+        Diagnostic::error(
+            "E0430",
+            format!("failed to write Cranelift runtime shim C file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let cc = find_linker_driver();
+    let res = Command::new(cc)
+        .arg("-O2")
+        .arg("-fPIC")
+        .arg("-c")
+        .arg(&tmp_c)
+        .arg("-o")
+        .arg(&tmp_o)
+        .output();
+    let _ = std::fs::remove_file(&tmp_c);
+
+    match res {
+        Ok(out) if out.status.success() => {
+            let _ = std::fs::rename(&tmp_o, &rt_obj);
+            if rt_obj.exists() {
+                Ok(rt_obj)
+            } else {
+                Ok(tmp_o)
+            }
+        }
+        Ok(out) => Err(Diagnostic::error(
+            "E0431",
+            format!(
+                "failed to compile Cranelift runtime shim: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0432",
+            format!("failed to invoke `{}` for Cranelift runtime shim: {}", cc, e),
+            Span::dummy(),
+        )),
+    }
+}
+
+fn find_linker_driver() -> &'static str {
+    for cc in ["cc", "clang", "gcc"] {
+        if Command::new(cc).arg("--version").output().is_ok() {
+            return cc;
+        }
+    }
+    "cc"
+}
+
+/// Compiles Ichor MIR to a runnable `x86_64` ELF executable via Cranelift object emission
+/// and fast native linking.
+pub fn compile_via_cranelift(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+) -> Result<(), Diagnostic> {
+    let obj_bytes = compile_to_object(mir, opt_level)?;
+    let tmp_obj = output_path.with_extension("ichor.o");
+    std::fs::write(&tmp_obj, &obj_bytes).map_err(|e| {
+        Diagnostic::error(
+            "E0433",
+            format!("failed to write Cranelift object file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let rt_obj = ensure_runtime_shim_object()?;
+    let linker = find_linker_driver();
+    let status = Command::new(linker)
+        .arg(&tmp_obj)
+        .arg(&rt_obj)
+        .arg("-o")
+        .arg(output_path)
+        .output();
+
+    let _ = std::fs::remove_file(&tmp_obj);
+
+    match status {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(Diagnostic::error(
+            "E0434",
+            format!(
+                "Cranelift link failed ({}): {}",
+                linker,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0435",
+            format!("failed to invoke linker `{}`: {}", linker, e),
+            Span::dummy(),
+        )),
+    }
+}
