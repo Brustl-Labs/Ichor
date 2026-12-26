@@ -1,0 +1,12 @@
+// category: mutable-aliasing
+// description: Mutably reborrowing through an immutable view binding declared with let mut
+// expect-error: E0304
+// expect-substring: immutable reference
+
+fn main() {
+    let x: i64 = 10;
+    let mut r: &i64 = &x;
+    let mr: &mut i64 = &mut *r;
+    *mr = 20;
+    println_i64(x);
+}

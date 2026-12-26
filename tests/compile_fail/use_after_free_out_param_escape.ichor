@@ -1,0 +1,16 @@
+// category: use-after-free
+// description: Escaping a local stack reference through a mutable out-parameter dereference
+// expect-error: E0310
+// expect-substring: escape
+
+fn write_local(out: &mut &i64) {
+    let local: i64 = 42;
+    *out = &local;
+}
+
+fn main() {
+    let x: i64 = 1;
+    let mut r: &i64 = &x;
+    write_local(&mut r);
+    println_i64(*r);
+}

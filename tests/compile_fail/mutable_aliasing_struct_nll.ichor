@@ -1,0 +1,17 @@
+// category: mutable-aliasing
+// description: Moving a struct holding a mutable view must preserve the active borrow across NLL
+// expect-error: E0305
+// expect-substring: already borrowed
+
+struct MutHolder {
+    r: &mut i64,
+}
+
+fn main() {
+    let mut x: i64 = 1;
+    let h1 = MutHolder { r: &mut x };
+    let h2 = h1;
+    let r2: &mut i64 = &mut x;
+    *h2.r = 10;
+    *r2 = 20;
+}

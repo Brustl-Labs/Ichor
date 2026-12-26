@@ -21,7 +21,7 @@ import std::io::splice;
 import std::fs::mmap;
 
 fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i64) -> i64 {
-    let er = io_engine_create(64, backend_pref);
+    let er = io_engine_create(128, backend_pref);
     if er.err != 0 { return -1; }
     let mut eng = er.engine;
 
@@ -44,44 +44,85 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     iovec_list_push_raw(&mut iovs, rbuf.ptr, block_size);
     io_register_buffers(&mut eng, &iovs);
 
+    let mut alloc = allocator_system();
+    let fds_mem = alloc_allocate(&mut alloc, layout_array_i64(1));
+    let mut use_fixed_file = false;
+    if fds_mem.err == 0 && io_engine_active_backend(&eng) == io_backend_uring() {
+        buf_write_i64(fds_mem.ptr, 0, fd);
+        if io_register_files(&mut eng, fds_mem.ptr, 1) == 0 {
+            use_fixed_file = true;
+        }
+    }
+
     let blocks = total_bytes / block_size;
-    let batch = 16;
+    let batch = 64;
+    let cqe_batch_mem = alloc_allocate(&mut alloc, layout_array_i64(batch * 3));
+    if cqe_batch_mem.err != 0 {
+        if use_fixed_file { io_unregister_files(&mut eng); }
+        if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
+        io_unregister_buffers(&mut eng);
+        iovec_list_free(iovs);
+        bytes_mut_free(wbuf);
+        bytes_mut_free(rbuf);
+        os_close(fd);
+        io_engine_destroy(eng);
+        return -3;
+    }
+
+    let target_fd = if use_fixed_file { 0 } else { fd };
 
     let t0 = os_monotonic_ns();
-    // Write 4 MiB in batches of 16 fixed-buffer ops
+    // Write 4 MiB in batches of 64 fixed-buffer (and fixed-file on io_uring) ops
     let mut b = 0;
     while b < blocks {
         let mut n = 0;
         while n < batch && (b + n) < blocks {
-            io_prep_write_fixed(&mut eng, fd, wbuf.ptr, block_size, (b + n) * block_size, 0, (b + n) as u64);
+            if use_fixed_file {
+                io_set_next_sqe_flags(&mut eng, uring_sqe_flag_fixed_file());
+            }
+            io_prep_write_fixed(&mut eng, target_fd, wbuf.ptr, block_size, (b + n) * block_size, 0, (b + n) as u64);
             n += 1;
         }
         io_engine_submit_and_wait(&mut eng, n);
-        let mut k = 0;
-        while k < n {
-            io_wait_cqe(&mut eng);
-            k += 1;
+        let mut reaped = 0;
+        while reaped < n {
+            let got = io_peek_batch_cqe(&mut eng, cqe_batch_mem.ptr, n - reaped);
+            if got > 0 {
+                reaped = reaped + got;
+            } else {
+                io_engine_submit_and_wait(&mut eng, n - reaped);
+            }
         }
         b = b + n;
     }
-    // Read 4 MiB back in batches of 16 fixed-buffer ops
+    // Read 4 MiB back in batches of 64 fixed-buffer (and fixed-file on io_uring) ops
     b = 0;
     while b < blocks {
         let mut n = 0;
         while n < batch && (b + n) < blocks {
-            io_prep_read_fixed(&mut eng, fd, rbuf.ptr, block_size, (b + n) * block_size, 1, (b + n) as u64);
+            if use_fixed_file {
+                io_set_next_sqe_flags(&mut eng, uring_sqe_flag_fixed_file());
+            }
+            io_prep_read_fixed(&mut eng, target_fd, rbuf.ptr, block_size, (b + n) * block_size, 1, (b + n) as u64);
             n += 1;
         }
         io_engine_submit_and_wait(&mut eng, n);
-        let mut k = 0;
-        while k < n {
-            io_wait_cqe(&mut eng);
-            k += 1;
+        let mut reaped = 0;
+        while reaped < n {
+            let got = io_peek_batch_cqe(&mut eng, cqe_batch_mem.ptr, n - reaped);
+            if got > 0 {
+                reaped = reaped + got;
+            } else {
+                io_engine_submit_and_wait(&mut eng, n - reaped);
+            }
         }
         b = b + n;
     }
     let elapsed = os_monotonic_ns() - t0;
 
+    alloc_deallocate(&mut alloc, cqe_batch_mem.ptr, layout_array_i64(batch * 3));
+    if use_fixed_file { io_unregister_files(&mut eng); }
+    if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
     io_unregister_buffers(&mut eng);
     iovec_list_free(iovs);
     bytes_mut_free(wbuf);
@@ -111,11 +152,19 @@ fn bench_socket_zero_copy(iters: i64, msg_size: i64) -> i64 {
     let t0 = os_monotonic_ns();
     let mut k = 0;
     while k < iters {
-        let wc = zc_write_once(&mut eng, sp.fd0, wbuf, -1);
-        wbuf = wc.buf;
         bytes_mut_clear(&mut rbuf);
-        let rc = zc_read_once(&mut eng, sp.fd1, rbuf, msg_size, -1);
-        rbuf = rc.buf;
+        zc_write_submit(&mut eng, sp.fd0, wbuf, -1, 1 as u64);
+        zc_read_submit(&mut eng, sp.fd1, rbuf, msg_size, -1, 2 as u64);
+        io_engine_submit_and_wait(&mut eng, 2);
+        let c0 = zc_wait_buf_completion(&mut eng);
+        let c1 = zc_wait_buf_completion(&mut eng);
+        if c0.user_data == (1 as u64) {
+            wbuf = c0.buf;
+            rbuf = c1.buf;
+        } else {
+            rbuf = c0.buf;
+            wbuf = c1.buf;
+        }
         k += 1;
     }
     let elapsed = os_monotonic_ns() - t0;
