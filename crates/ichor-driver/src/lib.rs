@@ -7,8 +7,11 @@ pub use ichor_codegen::{
     parse_target_feature, Backend, CodegenOptions, LtoMode, PgoMode, TargetConfig,
 };
 pub use ichor_manifest::{
-    discover_manifest, format_audit_report, CapabilitySet, HostCapability, Lockfile, Manifest,
-    PackageGraph, ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+    active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
+    pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why,
+    toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions, CapabilitySet,
+    HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions, ResolveOptions,
+    ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
@@ -574,11 +577,292 @@ fn load_program_with_imports_lossy(
     )
 }
 
-/// Runs static checking on a package rooted at `manifest_path` (`ichor.toml`).
+/// Runs static checking on a package or workspace rooted at `manifest_path` (`ichor.toml`).
 pub fn check_package(manifest_path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
-    let graph = PackageGraph::resolve(manifest_path).map_err(|d| vec![d])?;
-    let entry = graph.root_package().entry_file.clone();
+    check_package_with_options(manifest_path, &ResolveOptions::default())
+}
+
+/// Runs static checking on a package or workspace with explicit `ResolveOptions` (`--offline`, `--locked`).
+pub fn check_package_with_options(
+    manifest_path: &Path,
+    resolve_opts: &ResolveOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
+        .map_err(|d| vec![d])?;
+    if resolve_opts.locked {
+        let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
+        let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
+            vec![Diagnostic::error(
+                "E0504",
+                format!("`--locked` requires `{}` to exist", lock_path.display()),
+                Span::dummy(),
+            )
+            .with_file(lock_path.display().to_string())
+            .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
+        })?;
+        let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
+        lock.verify(&graph, &lock_path)?;
+    }
+
+    if graph.is_workspace {
+        let mut total = PhaseTimings::default();
+        let mut all_diags = Vec::new();
+        for member_name in &graph.workspace_members {
+            if let Some(pkg) = graph.packages.get(member_name) {
+                if pkg.entry_file.is_file() {
+                    match check_file_with_graph_and_options(
+                        &pkg.entry_file,
+                        Some(&graph),
+                        &CheckOptions::default(),
+                    ) {
+                        Ok(t) => total.total_us += t.total_us,
+                        Err(d) => all_diags.extend(d),
+                    }
+                }
+            }
+        }
+        if all_diags.is_empty() {
+            return Ok(total);
+        } else {
+            return Err(all_diags);
+        }
+    }
+
+    let entry = graph
+        .root_package()
+        .ok_or_else(|| {
+            vec![Diagnostic::error(
+                "E0504",
+                "manifest has neither `[package]` nor `[workspace]` members",
+                Span::dummy(),
+            )
+            .with_file(manifest_path.display().to_string())]
+        })?
+        .entry_file
+        .clone();
     check_file_with_graph_and_options(&entry, Some(&graph), &CheckOptions::default())
+}
+
+/// Summary of building or testing a workspace or package.
+#[derive(Debug, Clone)]
+pub struct WorkspaceActionReport {
+    pub members_processed: Vec<String>,
+    pub lockfile_path: PathBuf,
+    pub outputs: Vec<(String, Option<PathBuf>)>,
+}
+
+/// Builds a single package or all members of a workspace, sharing one root `ichor.lock`.
+pub fn build_workspace(
+    manifest_path: &Path,
+    options: &CompileOptions,
+    resolve_opts: &ResolveOptions,
+) -> Result<WorkspaceActionReport, Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
+        .map_err(|d| vec![d])?;
+    let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
+
+    if resolve_opts.locked {
+        let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
+            vec![Diagnostic::error(
+                "E0504",
+                format!("`--locked` requires `{}` to exist", lock_path.display()),
+                Span::dummy(),
+            )
+            .with_file(lock_path.display().to_string())
+            .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
+        })?;
+        let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
+        lock.verify(&graph, &lock_path)?;
+    } else {
+        let lock = Lockfile::from_graph(&graph);
+        let _ = std::fs::write(&lock_path, lock.to_toml_string());
+    }
+
+    let targets: Vec<String> = if graph.is_workspace {
+        graph.workspace_members.clone()
+    } else {
+        vec![graph.root_name.clone()]
+    };
+
+    let target_dir = graph.root_dir.join("target");
+    let _ = std::fs::create_dir_all(&target_dir);
+
+    let mut members_processed = Vec::new();
+    let mut outputs = Vec::new();
+    let mut all_diags = Vec::new();
+
+    for name in &targets {
+        let Some(pkg) = graph.packages.get(name) else {
+            continue;
+        };
+        if !pkg.entry_file.is_file() {
+            continue;
+        }
+        let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
+        let has_main = src.contains("fn main(") || src.contains("fn main (");
+        if has_main {
+            let mut pkg_opts = options.clone();
+            if pkg_opts.output_path.is_none() || graph.is_workspace {
+                pkg_opts.output_path = Some(target_dir.join(&pkg.name));
+            }
+            match compile_file_with_graph(&pkg.entry_file, &pkg_opts, Some(&graph)) {
+                Ok(res) => {
+                    members_processed.push(pkg.name.clone());
+                    outputs.push((pkg.name.clone(), res.output_binary));
+                }
+                Err(d) => all_diags.extend(d),
+            }
+        } else {
+            // Library package: type/borrow/capability check
+            match check_file_with_graph_and_options(
+                &pkg.entry_file,
+                Some(&graph),
+                &CheckOptions::default(),
+            ) {
+                Ok(_) => {
+                    members_processed.push(pkg.name.clone());
+                    outputs.push((pkg.name.clone(), None));
+                }
+                Err(d) => all_diags.extend(d),
+            }
+        }
+    }
+
+    if !all_diags.is_empty() {
+        return Err(all_diags);
+    }
+
+    Ok(WorkspaceActionReport {
+        members_processed,
+        lockfile_path: lock_path,
+        outputs,
+    })
+}
+
+/// Tests a single package or all members of a workspace (running any `tests/*.ichor`
+/// files and checking/executing member packages under one shared `ichor.lock`).
+pub fn test_workspace(
+    manifest_path: &Path,
+    options: &CompileOptions,
+    resolve_opts: &ResolveOptions,
+) -> Result<WorkspaceActionReport, Vec<Diagnostic>> {
+    let mut dev_resolve = resolve_opts.clone();
+    dev_resolve.include_dev = true;
+    let graph = PackageGraph::resolve_with_options(manifest_path, &dev_resolve)
+        .map_err(|d| vec![d])?;
+    let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
+
+    if resolve_opts.locked {
+        let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
+            vec![Diagnostic::error(
+                "E0504",
+                format!("`--locked` requires `{}` to exist", lock_path.display()),
+                Span::dummy(),
+            )
+            .with_file(lock_path.display().to_string())
+            .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
+        })?;
+        let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
+        lock.verify(&graph, &lock_path)?;
+    } else if !lock_path.is_file() {
+        let lock = Lockfile::from_graph(&graph);
+        let _ = std::fs::write(&lock_path, lock.to_toml_string());
+    }
+
+    let targets: Vec<String> = if graph.is_workspace {
+        graph.workspace_members.clone()
+    } else {
+        vec![graph.root_name.clone()]
+    };
+
+    let test_bin_dir = graph.root_dir.join("target").join("tests");
+    let _ = std::fs::create_dir_all(&test_bin_dir);
+
+    let mut members_processed = Vec::new();
+    let mut outputs = Vec::new();
+    let mut all_diags = Vec::new();
+
+    for name in &targets {
+        let Some(pkg) = graph.packages.get(name) else {
+            continue;
+        };
+        // 1. Check member's main/lib entry
+        if pkg.entry_file.is_file() {
+            if let Err(d) = check_file_with_graph_and_options(
+                &pkg.entry_file,
+                Some(&graph),
+                &CheckOptions::default(),
+            ) {
+                all_diags.extend(d);
+                continue;
+            }
+        }
+        // 2. Discover and execute any `tests/*.ichor` test files in this member
+        let tests_dir = pkg.root_dir.join("tests");
+        if tests_dir.is_dir() {
+            if let Ok(test_files) = discover_source_files(&tests_dir) {
+                for tf in test_files {
+                    let stem = tf
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("test");
+                    let out_bin = test_bin_dir.join(format!("{}_{}", pkg.name, stem));
+                    let mut test_opts = options.clone();
+                    test_opts.output_path = Some(out_bin.clone());
+                    match compile_file_with_graph(&tf, &test_opts, Some(&graph)) {
+                        Ok(_) => {
+                            let status = std::process::Command::new(&out_bin).status();
+                            match status {
+                                Ok(st) if st.success() => {
+                                    outputs.push((format!("{}::{}", pkg.name, stem), Some(out_bin)));
+                                }
+                                Ok(st) => {
+                                    all_diags.push(
+                                        Diagnostic::error(
+                                            "E0505",
+                                            format!(
+                                                "test `{}::{}` exited with non-zero status {:?}",
+                                                pkg.name,
+                                                stem,
+                                                st.code()
+                                            ),
+                                            Span::dummy(),
+                                        )
+                                        .with_file(tf.display().to_string()),
+                                    );
+                                }
+                                Err(e) => {
+                                    all_diags.push(
+                                        Diagnostic::error(
+                                            "E0505",
+                                            format!(
+                                                "failed to execute test `{}::{}`: {}",
+                                                pkg.name, stem, e
+                                            ),
+                                            Span::dummy(),
+                                        )
+                                        .with_file(tf.display().to_string()),
+                                    );
+                                }
+                            }
+                        }
+                        Err(d) => all_diags.extend(d),
+                    }
+                }
+            }
+        }
+        members_processed.push(pkg.name.clone());
+    }
+
+    if !all_diags.is_empty() {
+        return Err(all_diags);
+    }
+
+    Ok(WorkspaceActionReport {
+        members_processed,
+        lockfile_path: lock_path,
+        outputs,
+    })
 }
 
 /// Compiles a package rooted at `manifest_path` (`ichor.toml`).
@@ -587,7 +871,18 @@ pub fn compile_package(
     options: &CompileOptions,
 ) -> Result<CompileResult, Vec<Diagnostic>> {
     let graph = PackageGraph::resolve(manifest_path).map_err(|d| vec![d])?;
-    let entry = graph.root_package().entry_file.clone();
+    let entry = graph
+        .root_package()
+        .ok_or_else(|| {
+            vec![Diagnostic::error(
+                "E0504",
+                "virtual workspace has no root `[package]`; use `build_workspace` or specify a member manifest",
+                Span::dummy(),
+            )
+            .with_file(manifest_path.display().to_string())]
+        })?
+        .entry_file
+        .clone();
     compile_file_with_graph(&entry, options, Some(&graph))
 }
 

@@ -1,11 +1,15 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    audit_package, check_file_with_options, check_package, collect_and_sort, compile_file,
-    default_output_path, load_source_file, parse_target_feature, render_diagnostics,
-    render_diagnostics_formatted, Backend, CheckOptions, ColorMode, CompileOptions, EmitKind,
-    LtoMode, OutputFormat, PgoMode, RenderOptions, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    audit_package, build_workspace, check_file_with_options, check_package,
+    check_package_with_options, collect_and_sort, compile_file, default_output_path,
+    discover_manifest, load_source_file, parse_target_feature, pkg_add, pkg_audit, pkg_fetch,
+    pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
+    render_diagnostics_formatted, test_workspace, toolchain_install, toolchain_pin, toolchain_show,
+    toolchain_verify, AddOptions, Backend, CheckOptions, ColorMode, CompileOptions, EmitKind,
+    LtoMode, OutputFormat, PgoMode, PublishOptions, RenderOptions, ResolveOptions,
+    DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), String> {
@@ -17,7 +21,10 @@ fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), St
         Ok(())
     } else if let Some(feats) = flag.strip_prefix("target-feature=") {
         if feats.is_empty() {
-            return Err("`-C target-feature=` requires a comma-separated feature list (e.g. `+avx2,+fma`)".into());
+            return Err(
+                "`-C target-feature=` requires a comma-separated feature list (e.g. `+avx2,+fma`)"
+                    .into(),
+            );
         }
         for tok in feats.split(',') {
             let trimmed = tok.trim();
@@ -46,13 +53,20 @@ fn print_usage() {
     eprintln!(
         "Ichor Compiler v0.1.0 — Fast, memory-safe systems programming language\n\n\
          USAGE:\n\
-         \tichor build <file.ichor> [OPTIONS]\n\
+         \tichor build [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor run   <file.ichor> [OPTIONS]\n\
-         \tichor check <file.ichor> [--format=tty|compact|json|sarif] [--max-errors=N] [--color=auto|always|never] [--timings]\n\
+         \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
+         \tichor toolchain <pin|install|verify|show> [ARGS]\n\
          \tichor audit [path/to/ichor.toml] [--write-lock]\n\
          \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
+         \t--workspace                               Operate on all workspace members\n\
+         \t--manifest-path <path>                    Path to ichor.toml manifest\n\
+         \t--locked                                  Assert ichor.lock is up-to-date and checksums match\n\
+         \t--offline                                 Run without network access (cache only)\n\
          \t--format=tty|compact|json|sarif           Diagnostic output format (default: tty)\n\
          \t--max-errors=<N>                          Maximum reported errors per file (default: 50)\n\
          \t--color=auto|always|never                 ANSI terminal color mode (default: auto)\n\
@@ -73,6 +87,731 @@ fn print_usage() {
     );
 }
 
+fn resolve_manifest_arg(manifest_opt: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = manifest_opt {
+        if p.is_dir() {
+            return p.join(MANIFEST_FILENAME);
+        }
+        return p;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    discover_manifest(&cwd).unwrap_or_else(|| cwd.join(MANIFEST_FILENAME))
+}
+
+fn print_manifest_diags(manifest_path: &Path, diags: &[ichor_driver::Diagnostic]) {
+    let manifest_src = std::fs::read_to_string(manifest_path).unwrap_or_default();
+    let manifest_name = manifest_path.display().to_string();
+    eprint!("{}", render_diagnostics(&manifest_name, &manifest_src, diags));
+}
+
+fn run_pkg_command(args: &[String]) -> ExitCode {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        eprintln!(
+            "USAGE: ichor pkg <SUBCOMMAND> [OPTIONS]\n\n\
+             SUBCOMMANDS:\n\
+             \tinit [dir] [--workspace] [--name <name>] [--lib|--bin]\n\
+             \tadd <spec> [--path <p> | --git <url> [--tag <t>|--branch <b>|--rev <sha>] | --registry <url>] [--dev] [--grant <cap,...>] [--offline] [--locked]\n\
+             \tremove <name> [--dev]\n\
+             \tupdate [name] [--offline]\n\
+             \tlock [--locked] [--offline]\n\
+             \tfetch [--locked] [--offline]\n\
+             \twhy <pkg>\n\
+             \tinfo [pkg]\n\
+             \taudit [path/to/ichor.toml] [--write-lock]\n\
+             \tpublish [--registry <url>] [--dry-run] [--out <dir>]"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let action = args[0].as_str();
+    let rest = &args[1..];
+
+    match action {
+        "init" => {
+            let mut dir = PathBuf::from(".");
+            let mut workspace = false;
+            let mut name: Option<String> = None;
+            let mut is_lib = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--workspace" => workspace = true,
+                    "--lib" => is_lib = true,
+                    "--bin" => is_lib = false,
+                    "--name" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--name` requires a package name (e.g. `ichor pkg init --name my_app`)");
+                            return ExitCode::FAILURE;
+                        }
+                        name = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--name=") => {
+                        name = Some(a.trim_start_matches("--name=").to_string());
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg init`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => dir = PathBuf::from(pos),
+                }
+                i += 1;
+            }
+            match pkg_init(&dir, workspace, name.as_deref(), is_lib) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&dir.join(MANIFEST_FILENAME), &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "add" => {
+            let mut opts = AddOptions::default();
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--path` requires a directory path (e.g. `--path deps/mylib`)");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.path = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--path=") => {
+                        opts.path = Some(PathBuf::from(a.trim_start_matches("--path=")));
+                    }
+                    "--git" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--git` requires a repository URL");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.git = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--git=") => {
+                        opts.git = Some(a.trim_start_matches("--git=").to_string());
+                    }
+                    "--tag" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--tag` requires a Git tag name");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.tag = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--tag=") => {
+                        opts.tag = Some(a.trim_start_matches("--tag=").to_string());
+                    }
+                    "--branch" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--branch` requires a Git branch name");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.branch = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--branch=") => {
+                        opts.branch = Some(a.trim_start_matches("--branch=").to_string());
+                    }
+                    "--rev" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--rev` requires a Git commit SHA");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.rev = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--rev=") => {
+                        opts.rev = Some(a.trim_start_matches("--rev=").to_string());
+                    }
+                    "--registry" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--registry` requires a sparse registry URL or name");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.registry = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--registry=") => {
+                        opts.registry = Some(a.trim_start_matches("--registry=").to_string());
+                    }
+                    "--grant" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--grant` requires capability names (e.g. `--grant .Net,.Clock`)");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.grants.push(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--grant=") => {
+                        opts.grants
+                            .push(a.trim_start_matches("--grant=").to_string());
+                    }
+                    "--dev" => opts.dev = true,
+                    "--offline" => opts.offline = true,
+                    "--locked" => opts.locked = true,
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path to `ichor.toml`");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg add`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => {
+                        if opts.spec.is_empty() {
+                            opts.spec = pos.to_string();
+                        } else {
+                            eprintln!("error: unexpected positional argument `{}` for `ichor pkg add`", pos);
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if opts.spec.is_empty() {
+                eprintln!(
+                    "error: missing package specifier for `ichor pkg add`\n  hint: run `ichor pkg add <name[@version]> [--path <p> | --git <url> | --registry <url>]`"
+                );
+                return ExitCode::FAILURE;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_add(&manifest_path, &opts) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "remove" => {
+            let mut dep_name = String::new();
+            let mut dev = false;
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dev" => dev = true,
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg remove`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => dep_name = pos.to_string(),
+                }
+                i += 1;
+            }
+            if dep_name.is_empty() {
+                eprintln!("error: missing dependency name for `ichor pkg remove`\n  hint: run `ichor pkg remove <name>`");
+                return ExitCode::FAILURE;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_remove(&manifest_path, &dep_name, dev) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "update" => {
+            let mut target: Option<String> = None;
+            let mut offline = false;
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--offline" => offline = true,
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg update`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => target = Some(pos.to_string()),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_update(&manifest_path, target.as_deref(), offline) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "lock" | "fetch" => {
+            let mut locked = false;
+            let mut offline = false;
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--locked" => locked = true,
+                    "--offline" => offline = true,
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg {}`", a, action);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => manifest_opt = Some(PathBuf::from(pos)),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            let res = if action == "lock" {
+                pkg_lock(&manifest_path, locked, offline)
+            } else {
+                pkg_fetch(&manifest_path, locked, offline)
+            };
+            match res {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(diags) => {
+                    print_manifest_diags(&manifest_path, &diags);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "why" => {
+            let mut target = String::new();
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg why`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => target = pos.to_string(),
+                }
+                i += 1;
+            }
+            if target.is_empty() {
+                eprintln!("error: missing package name for `ichor pkg why`\n  hint: run `ichor pkg why <pkg>`");
+                return ExitCode::FAILURE;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_why(&manifest_path, &target) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "info" => {
+            let mut target: Option<String> = None;
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg info`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => target = Some(pos.to_string()),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_info(&manifest_path, target.as_deref()) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "audit" => {
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut write_lock = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--write-lock" => write_lock = true,
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg audit`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => manifest_opt = Some(PathBuf::from(pos)),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_audit(&manifest_path, write_lock) {
+                Ok((_graph, report, _lock)) => {
+                    print!("{}", report);
+                    match check_package(&manifest_path) {
+                        Ok(_) => ExitCode::SUCCESS,
+                        Err(diags) => {
+                            print_manifest_diags(&manifest_path, &diags);
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "publish" => {
+            let mut opts = PublishOptions::default();
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dry-run" => opts.dry_run = true,
+                    "--registry" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--registry` requires a URL");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.registry = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--registry=") => {
+                        opts.registry = Some(a.trim_start_matches("--registry=").to_string());
+                    }
+                    "--out" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--out` requires a directory path");
+                            return ExitCode::FAILURE;
+                        }
+                        opts.out_dir = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--out=") => {
+                        opts.out_dir = Some(PathBuf::from(a.trim_start_matches("--out=")));
+                    }
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg publish`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => manifest_opt = Some(PathBuf::from(pos)),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match pkg_publish(&manifest_path, &opts) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "error: unknown `ichor pkg` subcommand `{}`\n  hint: supported subcommands are init, add, remove, update, lock, fetch, why, info, audit, publish",
+                other
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_toolchain_command(args: &[String]) -> ExitCode {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        eprintln!(
+            "USAGE: ichor toolchain <SUBCOMMAND> [OPTIONS]\n\n\
+             SUBCOMMANDS:\n\
+             \tpin <version> [--channel <ch>] [--manifest-path <ichor.toml>]\n\
+             \tinstall <version> [--offline]\n\
+             \tverify [--manifest-path <ichor.toml>]\n\
+             \tshow [--manifest-path <ichor.toml>]"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let action = args[0].as_str();
+    let rest = &args[1..];
+
+    match action {
+        "pin" => {
+            let mut version = String::new();
+            let mut channel: Option<String> = None;
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--channel" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--channel` requires a channel name (e.g. `stable`)");
+                            return ExitCode::FAILURE;
+                        }
+                        channel = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--channel=") => {
+                        channel = Some(a.trim_start_matches("--channel=").to_string());
+                    }
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor toolchain pin`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => version = pos.to_string(),
+                }
+                i += 1;
+            }
+            if version.is_empty() {
+                eprintln!("error: missing version for `ichor toolchain pin`\n  hint: run `ichor toolchain pin 0.1.0`");
+                return ExitCode::FAILURE;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match toolchain_pin(&manifest_path, &version, channel.as_deref()) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "install" => {
+            let mut version = String::new();
+            let mut offline = false;
+            for arg in rest {
+                if arg == "--offline" {
+                    offline = true;
+                } else if arg.starts_with('-') {
+                    eprintln!("error: unknown option `{}` for `ichor toolchain install`", arg);
+                    return ExitCode::FAILURE;
+                } else {
+                    version = arg.clone();
+                }
+            }
+            if version.is_empty() {
+                eprintln!("error: missing version for `ichor toolchain install`\n  hint: run `ichor toolchain install 0.1.0`");
+                return ExitCode::FAILURE;
+            }
+            match toolchain_install(&version, offline) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    eprint!("{}", render_diagnostics("toolchain", "", &[d]));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "verify" => {
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor toolchain verify`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => manifest_opt = Some(PathBuf::from(pos)),
+                }
+                i += 1;
+            }
+            let manifest_path = resolve_manifest_arg(manifest_opt);
+            match toolchain_verify(&manifest_path) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(&manifest_path, &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "show" | "current" => {
+            let mut manifest_opt: Option<PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--manifest-path" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--manifest-path` requires a path");
+                            return ExitCode::FAILURE;
+                        }
+                        manifest_opt = Some(PathBuf::from(&rest[i + 1]));
+                        i += 1;
+                    }
+                    a if a.starts_with("--manifest-path=") => {
+                        manifest_opt =
+                            Some(PathBuf::from(a.trim_start_matches("--manifest-path=")));
+                    }
+                    pos if !pos.starts_with('-') => manifest_opt = Some(PathBuf::from(pos)),
+                    a => {
+                        eprintln!("error: unknown option `{}` for `ichor toolchain show`", a);
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
+            let mp = manifest_opt.or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                discover_manifest(&cwd)
+            });
+            match toolchain_show(mp.as_deref()) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    eprint!("{}", render_diagnostics("toolchain", "", &[d]));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "error: unknown `ichor toolchain` subcommand `{}`\n  hint: supported subcommands are pin, install, verify, show",
+                other
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -80,7 +819,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args[0] == "--version" || args[0] == "-V" {
-        println!("ichor 0.1.0");
+        println!("ichor {}", ichor_driver::active_toolchain_version());
         return ExitCode::SUCCESS;
     }
 
@@ -91,6 +830,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+    if subcmd == "pkg" {
+        return run_pkg_command(&args[1..]);
+    }
+    if subcmd == "toolchain" {
+        return run_toolchain_command(&args[1..]);
     }
     if subcmd == "audit" {
         let mut target: Option<PathBuf> = None;
@@ -132,13 +877,16 @@ fn main() -> ExitCode {
             }
         }
     }
-    if !matches!(subcmd, "build" | "run" | "check") {
+    if !matches!(subcmd, "build" | "run" | "check" | "test") {
         eprintln!("error: unknown subcommand `{}`", subcmd);
         print_usage();
         return ExitCode::FAILURE;
     }
 
     let mut input_path: Option<PathBuf> = None;
+    let mut manifest_path_opt: Option<PathBuf> = None;
+    let mut workspace_mode = false;
+    let mut resolve_opts = ResolveOptions::default();
     let mut options = CompileOptions::default();
     let mut render_options = RenderOptions::default();
     let mut max_errors_per_file = DEFAULT_MAX_ERRORS_PER_FILE;
@@ -156,6 +904,22 @@ fn main() -> ExitCode {
             options.output_path = Some(PathBuf::from(&args[i + 1]));
             i += 2;
             continue;
+        } else if arg == "--workspace" {
+            workspace_mode = true;
+        } else if arg == "--locked" {
+            resolve_opts.locked = true;
+        } else if arg == "--offline" {
+            resolve_opts.offline = true;
+        } else if arg == "--manifest-path" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--manifest-path` requires a path to `ichor.toml`");
+                return ExitCode::FAILURE;
+            }
+            manifest_path_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            manifest_path_opt = Some(PathBuf::from(val));
         } else if arg == "--format" {
             if i + 1 >= args.len() {
                 eprintln!("error: `--format` requires a format argument (tty|compact|json|sarif)");
@@ -326,6 +1090,81 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         i += 1;
+    }
+
+    // Handle `ichor test` or workspace/manifest-based `ichor build` / `ichor check`
+    let is_manifest_input = input_path.as_ref().map_or(false, |p| {
+        p.is_dir()
+            || p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n == MANIFEST_FILENAME)
+                .unwrap_or(false)
+    });
+
+    if subcmd == "test"
+        || workspace_mode
+        || manifest_path_opt.is_some()
+        || is_manifest_input
+        || (input_path.is_none() && matches!(subcmd, "build" | "check"))
+    {
+        let mp = resolve_manifest_arg(manifest_path_opt.or(input_path));
+        if !mp.is_file() {
+            eprintln!(
+                "error: missing input `.ichor` file or `{}` at `{}`\n  hint: pass a `.ichor` file or run `ichor pkg init` to create `ichor.toml`",
+                MANIFEST_FILENAME,
+                mp.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        return match subcmd {
+            "check" => match check_package_with_options(&mp, &resolve_opts) {
+                Ok(timings) => {
+                    if show_timings {
+                        eprintln!("{}", timings.format_summary());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(diags) => {
+                    print_manifest_diags(&mp, &diags);
+                    ExitCode::FAILURE
+                }
+            },
+            "build" => match build_workspace(&mp, &options, &resolve_opts) {
+                Ok(report) => {
+                    println!(
+                        "Built {} package(s): [{}] (lockfile: {})",
+                        report.members_processed.len(),
+                        report.members_processed.join(", "),
+                        report.lockfile_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diags) => {
+                    print_manifest_diags(&mp, &diags);
+                    ExitCode::FAILURE
+                }
+            },
+            "test" => match test_workspace(&mp, &options, &resolve_opts) {
+                Ok(report) => {
+                    println!(
+                        "Tested {} package(s): [{}], {} test binary(ies) passed (lockfile: {})",
+                        report.members_processed.len(),
+                        report.members_processed.join(", "),
+                        report.outputs.len(),
+                        report.lockfile_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(diags) => {
+                    print_manifest_diags(&mp, &diags);
+                    ExitCode::FAILURE
+                }
+            },
+            _ => {
+                eprintln!("error: `ichor run` requires a `.ichor` source file");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let Some(input) = input_path else {

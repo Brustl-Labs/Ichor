@@ -50,8 +50,28 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
     {
         return Some(HostCapability::Process);
     }
+    if name.starts_with("sys_stdio_")
+        || matches!(name, "sys_stdin" | "sys_stdout" | "sys_stderr")
+    {
+        return Some(HostCapability::Stdio);
+    }
+    if name.starts_with("sys_tty_") || matches!(name, "sys_isatty" | "sys_term_size") {
+        return Some(HostCapability::Tty);
+    }
     if name.starts_with("sys_clock_") || matches!(name, "sys_time" | "sys_sleep") {
         return Some(HostCapability::Clock);
+    }
+    if name.starts_with("sys_random_") || matches!(name, "sys_rand" | "sys_getrandom") {
+        return Some(HostCapability::Random);
+    }
+    if name.starts_with("sys_db_") || matches!(name, "sys_db_open" | "sys_db_query") {
+        return Some(HostCapability::Db);
+    }
+    if name.starts_with("sys_scheduler_")
+        || name.starts_with("sys_sched_")
+        || matches!(name, "sys_yield" | "sys_spawn_task")
+    {
+        return Some(HostCapability::Scheduler);
     }
     if name.starts_with("sys_uring_")
         || name.starts_with("sys_poll_")
@@ -64,12 +84,12 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
     Some(HostCapability::Sys)
 }
 
-/// Validates that every package's manifest-declared requested capabilities (`[package]` `unsafe`,
-/// `allow_ffi`, `caps`) are explicitly granted by the root `ichor.toml`.
+/// Validates that every package's manifest-declared requested capabilities (`[package]` / `[capabilities]`
+/// `unsafe`, `allow_ffi`, `caps`, `test_caps`) are explicitly granted by the root `ichor.toml`.
 pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     for pkg in graph.packages.values() {
-        if pkg.is_root {
+        if pkg.is_root || pkg.is_workspace_member {
             continue;
         }
         let manifest_file = pkg.manifest_path.display().to_string();
@@ -89,8 +109,8 @@ pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic>
                 .with_file(&manifest_file)
                 .with_note(
                     format!(
-                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `unsafe = true` in the root `ichor.toml`",
-                        pkg.name
+                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` (or `[grants.{}]`) with `unsafe = true` in the root `ichor.toml`",
+                        pkg.name, pkg.name
                     ),
                     None,
                 ),
@@ -111,8 +131,8 @@ pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic>
                 .with_file(&manifest_file)
                 .with_note(
                     format!(
-                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `allow_ffi = true` in the root `ichor.toml`",
-                        pkg.name
+                        "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` (or `[grants.{}]`) with `allow_ffi = true` in the root `ichor.toml`",
+                        pkg.name, pkg.name
                     ),
                     None,
                 ),
@@ -131,19 +151,53 @@ pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic>
                     Diagnostic::error(
                         "E0503",
                         format!(
-                            "{} requests host capability `{}` in its manifest, but root `ichor.toml` does not grant `caps = [\"{}\"]`",
+                            "{} requests host capability `{}` (`{}`) in its manifest, but root `ichor.toml` does not grant it",
                             dep_desc,
+                            cap.display_name(),
                             cap.as_str(),
-                            cap.as_str()
                         ),
                         span,
                     )
                     .with_file(&manifest_file)
                     .with_note(
                         format!(
-                            "capabilities are default-deny and never inherited transitively; to grant this, add `[capabilities.{}]` with `caps = [\"{}\"]` in the root `ichor.toml`",
+                            "capabilities are default-deny and never inherited transitively; to grant this, add `[grants]` `{} = [\"{}\"]` or `[capabilities.{}]` with `caps = [\"{}\"]` in the root `ichor.toml`",
+                            pkg.name,
+                            cap.display_name(),
                             pkg.name,
                             cap.as_str()
+                        ),
+                        None,
+                    ),
+                );
+            }
+        }
+
+        for cap in &pkg.requested.test_caps {
+            if !pkg.granted.test_caps.contains(cap) && !pkg.granted.caps.contains(cap) {
+                let span = pkg
+                    .requested
+                    .test_cap_spans
+                    .get(cap)
+                    .copied()
+                    .unwrap_or(Span::dummy());
+                diags.push(
+                    Diagnostic::error(
+                        "E0503",
+                        format!(
+                            "{} requests test host capability `{}` (`{}`) in its manifest, but root `ichor.toml` does not grant it",
+                            dep_desc,
+                            cap.display_name(),
+                            cap.as_str(),
+                        ),
+                        span,
+                    )
+                    .with_file(&manifest_file)
+                    .with_note(
+                        format!(
+                            "to grant this test capability, add `[grants.{}]` with `test_caps = [\"{}\"]` in the root `ichor.toml`",
+                            pkg.name,
+                            cap.display_name()
                         ),
                         None,
                     ),
@@ -191,8 +245,8 @@ impl<'a> ItemCapChecker<'a> {
             "root package explicitly set `unsafe = false` in `[package]` of `ichor.toml`".to_string()
         } else {
             format!(
-                "third-party packages are default-deny and never inherit capabilities transitively; grant `unsafe = true` under `[capabilities.{}]` in the root `ichor.toml`",
-                self.pkg.name
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `unsafe = true` under `[capabilities.{}]` (or `[grants.{}]`) in the root `ichor.toml`",
+                self.pkg.name, self.pkg.name
             )
         };
         self.diags.push(
@@ -218,8 +272,8 @@ impl<'a> ItemCapChecker<'a> {
             "root package explicitly set `allow_ffi = false` in `[package]` of `ichor.toml`".to_string()
         } else {
             format!(
-                "third-party packages are default-deny and never inherit capabilities transitively; grant `allow_ffi = true` under `[capabilities.{}]` in the root `ichor.toml`",
-                self.pkg.name
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `allow_ffi = true` under `[capabilities.{}]` (or `[grants.{}]`) in the root `ichor.toml`",
+                self.pkg.name, self.pkg.name
             )
         };
         self.diags.push(
@@ -243,23 +297,26 @@ impl<'a> ItemCapChecker<'a> {
         let dep_desc = self.pkg.dependency_description();
         let note = if self.pkg.is_root {
             format!(
-                "root package restricted host capabilities in `[package]` of `ichor.toml`; add `\"{}\"` to `caps`",
-                cap.as_str()
+                "root package restricted host capabilities in `[package]`/`[capabilities]` of `ichor.toml`; add `\"{}\"` to `caps`",
+                cap.display_name()
             )
         } else {
             format!(
-                "third-party packages are default-deny and never inherit capabilities transitively; grant `caps = [\"{}\"]` under `[capabilities.{}]` in the root `ichor.toml`",
+                "third-party packages are default-deny and never inherit capabilities transitively; grant `caps = [\"{}\"]` under `[capabilities.{}]` or `[grants]` `{} = [\"{}\"]` in the root `ichor.toml`",
                 cap.as_str(),
-                self.pkg.name
+                self.pkg.name,
+                self.pkg.name,
+                cap.display_name(),
             )
         };
         self.diags.push(
             Diagnostic::error(
                 "E0503",
                 format!(
-                    "{} is not permitted to call host intrinsic `{}` (missing host capability `{}`)",
+                    "{} is not permitted to call host intrinsic `{}` (missing host capability `{}` / `{}`)",
                     dep_desc,
                     intrinsic,
+                    cap.display_name(),
                     cap.as_str()
                 ),
                 span,
