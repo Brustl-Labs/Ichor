@@ -30,8 +30,9 @@ A binary project contains:
 ## Everyday Commands
 
 - `ichor check` — fast type, borrow, and capability check without codegen
-- `ichor test` — type-check package and run all `tests/*.ichor` tests
-- `ichor run` — compile and execute the package binary (or a specific `.ichor` file)
+- `ichor test` — type-check package and run all `tests/*.ichor` tests (default `-O0` dev profile)
+- `ichor run` — compile and execute the package binary (or a specific `.ichor` file) using the default `-O0` `auto` backend (Native ELF64 or Cranelift)
+- `ichor build` — build a binary in the default `-O0` `auto` dev profile (`--dev` selects the same profile explicitly)
 - `ichor build --release` — optimized LLVM IR native build (`-O3 -march=native`)
 - `ichor map --sig` — inspect module structure and function signatures
 - `ichor show <symbol> --docs` — inspect a symbol's signature, docs, and source

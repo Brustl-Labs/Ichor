@@ -601,10 +601,22 @@ fn test_discover_ichor_source_files() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(
-        example_names,
-        vec!["hello.ichor", "ownership.ichor", "sieve.ichor"]
-    );
+    for expected in [
+        "hello.ichor",
+        "ownership.ichor",
+        "sieve.ichor",
+        "gpu_ui_demo.ichor",
+        "sqlite_demo.ichor",
+        "http_server_client_demo.ichor",
+        "grpc_demo.ichor",
+    ] {
+        assert!(
+            example_names.iter().any(|n| n == expected),
+            "expected `{}` to be discovered in examples/, found {:?}",
+            expected,
+            example_names
+        );
+    }
 
     let workload_files = discover_source_files(&workspace_root.join("benchmarks/workloads"))
         .expect("should discover benchmarks/workloads/*.ichor");

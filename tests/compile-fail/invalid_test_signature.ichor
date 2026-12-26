@@ -1,0 +1,5 @@
+// Test frontend regression: #[test] functions must take zero arguments.
+#[test]
+fn invalid_test_with_arg(x: i64) { //~ ERROR: must take zero arguments
+    assert_eq(x, 1);
+}

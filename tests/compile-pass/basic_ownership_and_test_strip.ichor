@@ -1,0 +1,22 @@
+// Valid program verifying ownership, structs, and #[test] stripping on `ichor build`.
+
+struct Pair {
+    a: i64,
+    b: i64,
+}
+
+fn sum_pair(p: &Pair) -> i64 {
+    return p.a + p.b;
+}
+
+#[test]
+fn stripped_from_standard_build() {
+    let p = Pair { a: 10, b: 32 };
+    assert_eq(sum_pair(&p), 42);
+}
+
+fn main() {
+    let p = Pair { a: 20, b: 22 };
+    let total = sum_pair(&p);
+    assert_eq(total, 42);
+}

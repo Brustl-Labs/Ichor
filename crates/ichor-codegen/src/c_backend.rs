@@ -40,15 +40,33 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
+fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("eco_") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys || needs_sync { 32768 } else { 8192 });
+    let needs_eco = program_uses_eco_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco { 32768 } else { 8192 });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    } else if needs_eco {
+        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
@@ -151,6 +169,9 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_println_f32(float v) { printf(\"%.6f\\n\", (double)v); }\n");
     out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
     out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
+    out.push_str("static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"assertion failed\\n\"); exit(101); } }\n");
+    out.push_str("static inline void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, \"assertion failed: %lld != %lld\\n\", (long long)a, (long long)b); exit(101); } }\n");
+    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n");
     // Isolated low-level heap memory intrinsics (used exclusively by std/alloc/allocator.ichor)
     out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
     out.push_str("    (void)align;\n");
@@ -198,6 +219,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
     }
     if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+        out.push('\n');
+    }
+    if needs_eco {
+        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
         out.push('\n');
     }
 
@@ -297,7 +322,13 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        out.push_str("int main(void) {\n");
+        if needs_sys {
+            out.push_str("int main(int argc, char** argv) {\n");
+            out.push_str("    ichor_saved_argc = argc;\n");
+            out.push_str("    ichor_saved_argv = argv;\n");
+        } else {
+            out.push_str("int main(void) {\n");
+        }
         match main_fn.return_type {
             Type::Unit => {
                 out.push_str("    ichor_fn_main();\n    return 0;\n");
@@ -659,6 +690,9 @@ fn emit_stmt(
                 "println_f32" => "ichor_println_f32".to_string(),
                 "print_bool" => "ichor_print_bool".to_string(),
                 "println_bool" => "ichor_println_bool".to_string(),
+                "assert" => "ichor_assert".to_string(),
+                "assert_eq" => "ichor_assert_eq".to_string(),
+                "panic" => "ichor_panic".to_string(),
                 "mem_alloc" => "ichor_mem_alloc".to_string(),
                 "mem_realloc" => "ichor_mem_realloc".to_string(),
                 "mem_dealloc" => "ichor_mem_dealloc".to_string(),
@@ -673,7 +707,8 @@ fn emit_stmt(
                 other
                     if other.starts_with("sys_")
                         || other.starts_with("sync_")
-                        || other.starts_with("task_rt_") =>
+                        || other.starts_with("task_rt_")
+                        || other.starts_with("eco_") =>
                 {
                     format!("ichor_{}", other)
                 }
@@ -870,6 +905,7 @@ pub fn compile_via_c(
     };
 
     let uses_sync = program_uses_sync_intrinsics(mir);
+    let uses_eco = program_uses_eco_intrinsics(mir);
     let compiler = crate::linker::find_c_driver();
     let mut compile_cmd = Command::new(compiler);
     compile_cmd.arg("-std=c11").arg(opt_flag);
@@ -932,6 +968,9 @@ pub fn compile_via_c(
     link_cmd.arg(&tmp_o);
     if uses_sync {
         link_cmd.arg("-pthread");
+    }
+    if uses_eco {
+        link_cmd.arg("-ldl").arg("-lm");
     }
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();

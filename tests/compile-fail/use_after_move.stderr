@@ -1,0 +1,8 @@
+error[E0301]: use of moved value `buf`
+ --> $TESTS/compile-fail/use_after_move.ichor:5:18
+   |
+ 5 |     println_i64(*buf); //~ ERROR: use of moved value `buf`
+   |                  ^^^ value used here after move
+ 4 |     let moved = buf;
+   |                 --- value moved here
+   = note: value moved here ($TESTS/compile-fail/use_after_move.ichor:4:17)

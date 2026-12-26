@@ -450,6 +450,7 @@ def run_benchmark_manifest(
             # Build all active targets (ichor + active competitors)
             built_run_cmds: Dict[str, List[str]] = {}
             built_out_files: Dict[str, Optional[Path]] = {}
+            built_missing_ds_cmds: Dict[str, Optional[List[str]]] = {}
             for t_name in ["ichor", *active_competitors]:
                 t_cfg = targets_cfg[t_name]
                 t_dir = tmp_root / sid / t_name
@@ -477,6 +478,30 @@ def run_benchmark_manifest(
                 built_out_files[t_name] = (
                     (t_dir / parity_file_rel) if parity_file_rel else None
                 )
+                if any("{dataset}" in arg for arg in t_cfg["run_cmd"]):
+                    missing_ctx = dict(ctx)
+                    missing_ctx["dataset"] = str(t_dir / "__nonexistent_dataset__.dat")
+                    built_missing_ds_cmds[t_name] = _format_cmd(
+                        t_cfg["run_cmd"], missing_ctx
+                    )
+                else:
+                    built_missing_ds_cmds[t_name] = None
+
+            def _verify_dataset_dependency(target_name: str) -> None:
+                probe_cmd = built_missing_ds_cmds.get(target_name)
+                if probe_cmd is None:
+                    return
+                run_cwd = tmp_root / sid / target_name
+                _, probe_rc, _, _ = _run_once(probe_cmd, cwd=run_cwd)
+                if probe_rc == 0:
+                    raise ParityGateError(
+                        suite_id=sid,
+                        target=target_name,
+                        method=parity_method,
+                        expected="non-zero exit on missing dataset",
+                        actual="0",
+                        reason="target exited 0 with non-existent dataset path (possible hardcoded LCG bypass)",
+                    )
 
             def _exec_and_gate(target_name: str) -> Tuple[float, ParityResult]:
                 out_f = built_out_files[target_name]
@@ -500,9 +525,10 @@ def run_benchmark_manifest(
                 )
                 return wall_ms, p_res
 
-            # Mandatory pre-timing parity gate on every active target
+            # Mandatory pre-timing dataset-dependency & parity gate on every active target
             parity_results: Dict[str, Dict[str, Any]] = {}
             for t_name in ["ichor", *active_competitors]:
+                _verify_dataset_dependency(t_name)
                 _, p_res = _exec_and_gate(t_name)
                 parity_results[t_name] = p_res.to_dict()
 

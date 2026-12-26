@@ -1,5 +1,10 @@
 // Domain 1: Data structures & aggregation (1BRC-style open-addressing hash table + sort)
-// Deterministic dataset: stations_1brc_v1 (seed=1001, num_records=200000, num_stations=256)
+// Reads deterministic dataset stations_1brc_v1 from disk via mmap + zero-copy Slice parsing.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::sys::poll;
+import std::fs::mmap;
 
 fn hash_insert(
     keys: &mut [i64; 512],
@@ -39,23 +44,76 @@ fn hash_insert(
     }
 }
 
-fn main() {
+fn parse_i64_range(ptr: u64, start: i64, end: i64) -> i64 {
+    let mut i = start;
+    let mut neg = false;
+    if i < end && buf_read_u8(ptr, i) == 45 {
+        neg = true;
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while i < end {
+        let b = buf_read_u8(ptr, i);
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48);
+        }
+        i += 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn main() -> i64 {
+    if os_args_count() < 2 {
+        return 1;
+    }
+    let path = os_arg_slice(1);
+    if slice_is_empty(&path) {
+        return 1;
+    }
+    let mr = mmap_open_path_ro(&path);
+    if mr.err != 0 {
+        return 1;
+    }
+    let view = mr.view;
+
     let mut keys: [i64; 512] = [-1; 512];
     let mut counts: [i64; 512] = [0; 512];
     let mut sums: [i64; 512] = [0; 512];
     let mut mins: [i64; 512] = [0; 512];
     let mut maxs: [i64; 512] = [0; 512];
 
-    let mut state: i64 = 1001;
-    let mut i: i64 = 0;
-    while i < 200000 {
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let station = state % 256;
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let temp = (state % 1000) - 500;
-        hash_insert(&mut keys, &mut counts, &mut sums, &mut mins, &mut maxs, station, temp);
-        i += 1;
+    let data = mmap_as_slice(&view);
+    let ptr = slice_ptr(&data);
+    let total_len = slice_len(&data);
+    let mut pos: i64 = 0;
+    while pos < total_len {
+        let line_start = pos;
+        let mut semi: i64 = -1;
+        while pos < total_len {
+            let b = buf_read_u8(ptr, pos);
+            if b == 10 {
+                break;
+            }
+            if b == 59 && semi == -1 {
+                semi = pos;
+            }
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+            pos += 1;
+        }
+        if semi > line_start + 1 && semi < line_end {
+            let station = parse_i64_range(ptr, line_start + 1, semi);
+            let temp = parse_i64_range(ptr, semi + 1, line_end);
+            hash_insert(&mut keys, &mut counts, &mut sums, &mut mins, &mut maxs, station, temp);
+        }
     }
+
+    mmap_close(view);
 
     // Compact occupied slots into sorted order by station id (insertion sort)
     let mut s_keys: [i64; 256] = [0; 256];
@@ -65,18 +123,18 @@ fn main() {
     while slot < 512 {
         if keys[slot] != -1 {
             let k = keys[slot];
-            let mut pos = n;
-            while pos > 0 {
-                if s_keys[pos - 1] > k {
-                    s_keys[pos] = s_keys[pos - 1];
-                    s_idx[pos] = s_idx[pos - 1];
-                    pos -= 1;
+            let mut pos_s = n;
+            while pos_s > 0 {
+                if s_keys[pos_s - 1] > k {
+                    s_keys[pos_s] = s_keys[pos_s - 1];
+                    s_idx[pos_s] = s_idx[pos_s - 1];
+                    pos_s -= 1;
                 } else {
                     break;
                 }
             }
-            s_keys[pos] = k;
-            s_idx[pos] = slot;
+            s_keys[pos_s] = k;
+            s_idx[pos_s] = slot;
             n += 1;
         }
         slot += 1;
@@ -92,4 +150,5 @@ fn main() {
     }
     println_i64(n);
     println_i64(checksum);
+    return 0;
 }
