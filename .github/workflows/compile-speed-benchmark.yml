@@ -1,0 +1,91 @@
+name: Compile-Speed Benchmarks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compile-speed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build ichor-cli (release)
+        run: cargo build --release -p ichor-cli
+
+      - name: Run compile-speed benchmark harness tests
+        run: python3 -m unittest -v benchmarks/compile_speed/test_compile_speed.py
+
+      - name: Run dual-language compile-speed benchmarks (PR regression check)
+        if: github.event_name == 'pull_request'
+        run: |
+          mkdir -p artifacts
+          cp target/release/ichor artifacts/ichor-head
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          if git diff --quiet "$BASE_SHA" HEAD -- crates/ Cargo.toml Cargo.lock; then
+            echo "No compiler Rust source changes vs $BASE_SHA; reusing built ichor binary for same-runner base baseline."
+            cp artifacts/ichor-head artifacts/ichor-base
+          else
+            echo "Compiler Rust sources changed vs $BASE_SHA; building base ichor binary in temporary worktree..."
+            BASE_WORKTREE="$(mktemp -d)"
+            trap 'git worktree remove --force "$BASE_WORKTREE" >/dev/null 2>&1 || true' EXIT
+            git worktree add --detach "$BASE_WORKTREE" "$BASE_SHA"
+            CARGO_TARGET_DIR="$PWD/target" cargo build --release -p ichor-cli --manifest-path "$BASE_WORKTREE/Cargo.toml"
+            cp target/release/ichor artifacts/ichor-base
+            git worktree remove --force "$BASE_WORKTREE"
+            trap - EXIT
+          fi
+
+          echo "Measuring base ($BASE_SHA) compile-speed baseline on this runner..."
+          python3 benchmarks/compile_speed/runner.py \
+            --ichor-bin "$PWD/artifacts/ichor-base" \
+            --output-json artifacts/baseline-main.json
+
+          echo "Measuring PR head compile-speed against same-runner base baseline..."
+          set +e
+          python3 benchmarks/compile_speed/runner.py \
+            --ichor-bin "$PWD/artifacts/ichor-head" \
+            --baseline artifacts/baseline-main.json \
+            --compare-metric ratio \
+            --warn-threshold-pct 10 \
+            --fail-threshold-pct 25 \
+            --github-annotations \
+            --fail-on-regression \
+            --output-json artifacts/compile-speed-report.json \
+            --output-csv artifacts/compile-speed-history.csv \
+            --markdown-summary artifacts/compile-speed-summary.md
+          STATUS=$?
+          set -e
+          if [ -f artifacts/compile-speed-summary.md ]; then
+            cat artifacts/compile-speed-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$STATUS"
+
+      - name: Run dual-language compile-speed benchmarks (main baseline)
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p artifacts
+          python3 benchmarks/compile_speed/runner.py \
+            --output-json artifacts/compile-speed-report.json \
+            --output-csv artifacts/compile-speed-history.csv \
+            --markdown-summary artifacts/compile-speed-summary.md
+          cat artifacts/compile-speed-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload compile-speed JSON and CSV artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-speed-results-${{ github.event_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/compile-speed-report.json
+            artifacts/compile-speed-history.csv
+            artifacts/compile-speed-summary.md
+          retention-days: 90
