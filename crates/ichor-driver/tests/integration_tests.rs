@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ichor_driver::{
     check_source, compile_source, default_output_path, discover_source_files, is_ichor_source_path,
     load_source_file, render_diagnostics, validate_source_path, Backend, CompileOptions, EmitKind,
-    SOURCE_EXTENSION,
+    ExecCommandExt, SOURCE_EXTENSION,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -21,21 +21,9 @@ fn temp_bin_path(prefix: &str) -> PathBuf {
 }
 
 fn execute_compiled_binary(bin: &Path) -> std::process::Output {
-    const MAX_ATTEMPTS: usize = 50;
-    for attempt in 0..MAX_ATTEMPTS {
-        match Command::new(bin).output() {
-            Ok(output) => return output,
-            Err(err)
-                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    || err.raw_os_error() == Some(26))
-                    && attempt + 1 < MAX_ATTEMPTS =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
-        }
-    }
-    unreachable!()
+    Command::new(bin)
+        .output_retry()
+        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
 }
 
 fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, String) {
@@ -741,4 +729,36 @@ fn test_lexer_parser_diagnostics_render_ichor_filename() {
     let parse_diags = check_source(parse_err_src).unwrap_err();
     let parse_rendered = render_diagnostics("broken_parse.ichor", parse_err_src, &parse_diags);
     assert!(parse_rendered.contains("broken_parse.ichor:1:"));
+}
+
+#[test]
+fn test_native_elf64_parallel_compile_and_execute_stress() {
+    const THREADS: usize = 8;
+    const ITERS_PER_THREAD: usize = 15;
+
+    let mut handles = Vec::with_capacity(THREADS);
+    for t in 0..THREADS {
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..ITERS_PER_THREAD {
+                let expected = (t * 100 + iter + 1) as i64;
+                let src = format!(
+                    "fn compute(x: i64) -> i64 {{ x + 0 }}\nfn main() -> i64 {{ println_i64(compute({})); 0 }}\n",
+                    expected
+                );
+                let (code, stdout) = compile_and_run(&src, Backend::Native, 0);
+                assert_eq!(code, 0, "thread {} iter {} exited non-zero", t, iter);
+                assert_eq!(
+                    stdout.trim(),
+                    expected.to_string(),
+                    "thread {} iter {} produced wrong output",
+                    t,
+                    iter
+                );
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("stress worker thread panicked");
+    }
 }

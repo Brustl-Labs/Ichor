@@ -4,7 +4,7 @@ use std::process::Command;
 
 use ichor_driver::{
     check_source, compile_file, compile_source, discover_source_files, Backend, CompileOptions,
-    EmitKind,
+    EmitKind, ExecCommandExt,
 };
 
 fn workspace_root() -> PathBuf {
@@ -64,7 +64,9 @@ fn ownership_conformance_pass_suite() {
         let res = compile_file(&fixture, &opts)
             .unwrap_or_else(|e| panic!("failed to compile {}: {:?}", rel, e));
         let out_bin = res.output_binary.expect("binary path");
-        let out = Command::new(&out_bin).output().expect("run compiled binary");
+        let out = Command::new(&out_bin)
+            .output_retry()
+            .expect("run compiled binary");
         let _ = fs::remove_file(&out_bin);
         assert!(
             out.status.success(),
@@ -233,7 +235,7 @@ fn compile_and_run_with_backend(src: &str, backend: Backend, opt_level: u8, tag:
     .unwrap_or_else(|e| panic!("compile failed for {tag} ({backend:?} -O{opt_level}): {e:?}"));
 
     let out = Command::new(&bin)
-        .output()
+        .output_retry()
         .unwrap_or_else(|e| panic!("failed to run {tag} ({backend:?} -O{opt_level}): {e}"));
     let _ = fs::remove_file(&bin);
     assert!(

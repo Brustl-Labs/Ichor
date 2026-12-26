@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ichor_driver::{
-    check_source, compile_file, compile_source, Backend, CompileOptions, EmitKind, TargetConfig,
+    check_source, compile_file, compile_source, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    TargetConfig,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -26,7 +27,9 @@ fn build_and_run(src: &str, name: &str, opts: CompileOptions) -> (i32, String) {
     compile_source(src, &full_opts).unwrap_or_else(|diags| {
         panic!("compilation failed for `{}`: {:#?}", name, diags);
     });
-    let out = Command::new(&bin).output().expect("execute compiled binary");
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("execute compiled binary");
     let _ = std::fs::remove_file(&bin);
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -271,7 +274,7 @@ fn main() {
         u8_asm
     );
 
-    let out = Command::new(&bin).output().expect("run binary");
+    let out = Command::new(&bin).output_retry().expect("run binary");
     let _ = std::fs::remove_file(&bin);
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "15\n");
@@ -371,7 +374,7 @@ fn main() {
         dot_asm
     );
 
-    let out = Command::new(&bin).output().expect("run autovec");
+    let out = Command::new(&bin).output_retry().expect("run autovec");
     let _ = std::fs::remove_file(&bin);
     assert!(out.status.success());
     // out[0] = 3.5 -> 3; d = 1024 * 3.0 = 3072 => 3075
@@ -465,7 +468,7 @@ fn main() {
     let out_host = Command::new(&bin)
         .env_remove("ICHOR_DISABLE_AVX2")
         .env_remove("ICHOR_CPU_FEATURES")
-        .output()
+        .output_retry()
         .expect("run multiversion on host");
     assert!(out_host.status.success());
     assert_eq!(String::from_utf8_lossy(&out_host.stdout), "true\n113\n");
@@ -474,7 +477,7 @@ fn main() {
     let out_no_avx2 = Command::new(&bin)
         .env("ICHOR_DISABLE_AVX2", "1")
         .env_remove("ICHOR_CPU_FEATURES")
-        .output()
+        .output_retry()
         .expect("run multiversion with ICHOR_DISABLE_AVX2=1");
     assert!(out_no_avx2.status.success());
     assert_eq!(String::from_utf8_lossy(&out_no_avx2.stdout), "false\n113\n");
@@ -483,7 +486,7 @@ fn main() {
     let out_base = Command::new(&bin)
         .env("ICHOR_CPU_FEATURES", "baseline")
         .env_remove("ICHOR_DISABLE_AVX2")
-        .output()
+        .output_retry()
         .expect("run multiversion with ICHOR_CPU_FEATURES=baseline");
     let _ = std::fs::remove_file(&bin);
     assert!(out_base.status.success());
@@ -671,7 +674,9 @@ fn main() {
         },
     )
     .expect("compile runtime oob test");
-    let out = Command::new(&bin).output().expect("execute oob binary");
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("execute oob binary");
     let _ = std::fs::remove_file(&bin);
     assert!(
         !out.status.success(),
@@ -730,7 +735,9 @@ fn main() {
     )
     .expect("compile std::simd program");
 
-    let out = Command::new(&bin_file).output().expect("run std::simd binary");
+    let out = Command::new(&bin_file)
+        .output_retry()
+        .expect("run std::simd binary");
     let _ = std::fs::remove_file(&src_file);
     let _ = std::fs::remove_file(&bin_file);
     assert!(out.status.success());
@@ -860,7 +867,9 @@ fn main() {
     );
 
     if host_has_avx2 {
-        let out = Command::new(&bin).output().expect("run autovec_ymm_widths");
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("run autovec_ymm_widths");
         assert!(out.status.success());
         // 4 + 30 + 7 = 41
         assert_eq!(String::from_utf8_lossy(&out.stdout), "41\n");
@@ -983,7 +992,9 @@ fn main() {
     );
 
     if host_has_avx2 {
-        let out = Command::new(&bin).output().expect("run fp_strict_vs_fast");
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("run fp_strict_vs_fast");
         assert!(out.status.success());
         // 3072 + 3072 = 6144
         assert_eq!(String::from_utf8_lossy(&out.stdout), "6144\n");

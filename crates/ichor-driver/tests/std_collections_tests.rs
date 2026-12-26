@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, SanitizerMode,
+    check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
+    ExecCommandExt, SanitizerMode,
 };
 
 static STD_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -58,7 +59,7 @@ fn run_ichor_test_file(rel_path: &str) -> (i32, String) {
     let output = Command::new(&bin)
         .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-        .output()
+        .output_retry()
         .expect("failed to run compiled std test binary");
     let _ = std::fs::remove_file(&bin);
 

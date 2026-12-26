@@ -3,7 +3,7 @@ use std::process::Command;
 
 use ichor_driver::{
     compile_file, compile_source, discover_linker_with_lookup, Backend, CompileOptions, EmitKind,
-    LinkerKind, TargetPlatform, LINKER_ENV_VAR,
+    ExecCommandExt, LinkerKind, TargetPlatform, LINKER_ENV_VAR,
 };
 
 fn unique_tmp_dir(tag: &str) -> PathBuf {
@@ -117,7 +117,9 @@ fn compile_and_run_with_explicit_linkers_and_timings_across_backends() {
             summary
         );
 
-        let run = Command::new(&out_bin).output().expect("execute binary");
+        let run = Command::new(&out_bin)
+            .output_retry()
+            .expect("execute binary");
         assert!(run.status.success(), "binary failed for backend {}", name);
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
     }
@@ -136,7 +138,9 @@ fn compile_and_run_with_explicit_linkers_and_timings_across_backends() {
         };
         let res = compile_source(src, &opts).expect("compile with absolute ld.bfd path");
         assert_eq!(res.timings.linker_used.as_deref(), Some("ld.bfd"));
-        let run = Command::new(&out_bin).output().expect("execute binary");
+        let run = Command::new(&out_bin)
+            .output_retry()
+            .expect("execute binary");
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
     }
@@ -216,7 +220,9 @@ linker = "ld.bfd"
     let res = compile_file(&main_ichor, &opts).expect("compile with manifest [build].linker");
     assert_eq!(res.timings.linker_used.as_deref(), Some("ld.bfd"));
 
-    let run = Command::new(&out_bin).output().expect("run binary");
+    let run = Command::new(&out_bin)
+        .output_retry()
+        .expect("run binary");
     assert!(run.status.success());
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
 
@@ -259,7 +265,7 @@ fn cli_linker_and_env_override_behavior() {
             "-o",
             out_bin.to_str().unwrap(),
         ])
-        .output()
+        .output_retry()
         .expect("run ichor with bad --linker");
     assert!(!bad_cli.status.success(), "bad --linker must fail");
     let stderr = String::from_utf8_lossy(&bad_cli.stderr);
@@ -280,7 +286,7 @@ fn cli_linker_and_env_override_behavior() {
             "-o",
             out_bin.to_str().unwrap(),
         ])
-        .output()
+        .output_retry()
         .expect("run ichor with bad ICHOR_LINKER");
     assert!(!bad_env.status.success(), "bad ICHOR_LINKER must fail");
     let stderr_env = String::from_utf8_lossy(&bad_env.stderr);
@@ -302,7 +308,7 @@ fn cli_linker_and_env_override_behavior() {
             "-o",
             out_bin.to_str().unwrap(),
         ])
-        .output()
+        .output_retry()
         .expect("run ichor with ICHOR_LINKER=ld.bfd");
     assert!(
         ok_env.status.success(),
@@ -330,7 +336,7 @@ fn cli_linker_and_env_override_behavior() {
                 "-o",
                 out_bin.to_str().unwrap(),
             ])
-            .output()
+            .output_retry()
             .expect("run ichor with --linker=ld.gold overriding ICHOR_LINKER");
         assert!(
             override_cli.status.success(),

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     compile_source, load_source_file, render_diagnostics, Backend, CompileOptions, EmitKind,
-    LtoMode,
+    ExecCommandExt, LtoMode,
 };
 
 static DIFF_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -45,7 +45,7 @@ fn compile_and_run_with(
         );
     }
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute compiled binary");
     let _ = std::fs::remove_file(&bin);
     let code = output.status.code().unwrap_or(-1);

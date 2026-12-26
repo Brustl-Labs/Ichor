@@ -3,7 +3,8 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, LtoMode, PgoMode,
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt, LtoMode,
+    PgoMode,
 };
 
 static LLVM_STD_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -63,7 +64,7 @@ fn run_ichor_file_llvm(rel_path: &str, backend: Backend, opt_level: u8) -> (i32,
     );
 
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute LLVM-compiled binary");
     let _ = std::fs::remove_file(&bin);
     let code = output.status.code().unwrap_or(-1);
@@ -97,7 +98,7 @@ fn run_source_with_opts(
     let backend_used = compiled.backend_used.expect("backend_used must be set");
     let output = Command::new(&bin)
         .args(args)
-        .output()
+        .output_retry()
         .expect("failed to execute binary");
     let _ = std::fs::remove_file(&bin);
     let code = output.status.code().unwrap_or(-1);

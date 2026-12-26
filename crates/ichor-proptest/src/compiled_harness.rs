@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
-    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, SanitizerMode,
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    SanitizerMode,
 };
 
 static DRIVER_BUILD_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -152,7 +153,7 @@ impl CompiledIchorDriver {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_retry()
             .map_err(|e| format!("failed to spawn compiled driver `{}`: {}", self.name, e))?;
 
         if let Some(mut stdin) = child.stdin.take() {

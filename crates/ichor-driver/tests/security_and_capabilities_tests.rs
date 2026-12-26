@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     audit_package, check_file, check_package, check_source, compile_file, compile_package,
-    render_diagnostics, Backend, CompileOptions, EmitKind, Lockfile, LOCKFILE_FILENAME,
+    render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt, Lockfile,
+    LOCKFILE_FILENAME,
 };
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -149,7 +150,9 @@ fn compiles_and_executes_valid_unsafe_ffi_static_mut_and_raw_ptrs() {
     let res = compile_file(&fixture, &opts).expect("valid unsafe fixture must compile");
     assert_eq!(res.backend_used, Some(Backend::C));
 
-    let out = Command::new(&bin).output().expect("execute binary");
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("execute binary");
     assert!(out.status.success(), "binary failed: {:?}", out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     // ACCUM (10) + from_ptr (32 + 10 = 42) + labs(-58) (58) = 110
@@ -322,7 +325,9 @@ fn granted_project_fixture_compiles_executes_and_audits_cleanly() {
     };
 
     compile_package(&manifest, &opts).expect("granted_project must compile");
-    let out = Command::new(&bin).output().expect("run granted_app");
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("run granted_app");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 
@@ -485,7 +490,9 @@ unsafe = true
     compile_package(&dir.join("ichor.toml"), &opts)
         .expect("must succeed after explicit root grant for transitive dep_c");
 
-    let out = Command::new(&bin).output().expect("execute root_app_bin");
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("execute root_app_bin");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 

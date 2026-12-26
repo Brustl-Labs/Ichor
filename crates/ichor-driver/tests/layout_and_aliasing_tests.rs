@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ichor_driver::{check_source, compile_file, Backend, CompileOptions, EmitKind};
+use ichor_driver::{
+    check_source, compile_file, Backend, CompileOptions, EmitKind, ExecCommandExt,
+};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,7 +32,9 @@ fn run_fixture_on_backend(rel_path: &str, backend: Backend, tag: &str) -> String
     let res = compile_file(&fixture, &opts)
         .unwrap_or_else(|e| panic!("failed to compile {} on {:?}: {:?}", rel_path, backend, e));
     let out_bin = res.output_binary.expect("binary output");
-    let output = Command::new(&out_bin).output().expect("execute binary");
+    let output = Command::new(&out_bin)
+        .output_retry()
+        .expect("execute binary");
     let _ = std::fs::remove_file(&out_bin);
     assert!(
         output.status.success(),

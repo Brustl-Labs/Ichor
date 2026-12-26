@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+use ichor_driver::ExecCommandExt;
 use serde_json::Value;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -47,7 +48,7 @@ fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
     Command::new(ichor_bin())
         .args(args)
         .current_dir(cwd)
-        .output()
+        .output_retry()
         .expect("execute ichor")
 }
 
@@ -400,7 +401,9 @@ fn default_compile_options_and_auto_backend_routing() {
         Backend::Cranelift
     };
     assert_eq!(res.backend_used, Some(expected_native));
-    let out = Command::new(&simple_bin).output().expect("run simple_bin");
+    let out = Command::new(&simple_bin)
+        .output_retry()
+        .expect("run simple_bin");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
 
@@ -425,7 +428,9 @@ fn default_compile_options_and_auto_backend_routing() {
     )
     .expect("default compile of f64 program should succeed via Cranelift");
     assert_eq!(f64_res.backend_used, Some(Backend::Cranelift));
-    let f64_out = Command::new(&f64_bin).output().expect("run f64_bin");
+    let f64_out = Command::new(&f64_bin)
+        .output_retry()
+        .expect("run f64_bin");
     assert!(f64_out.status.success());
 
     // 3. Struct larger than 8 bytes returned by value -> falls back cleanly to Backend::Cranelift
@@ -451,7 +456,9 @@ fn default_compile_options_and_auto_backend_routing() {
     )
     .expect("default compile of >8B struct program should succeed via Cranelift");
     assert_eq!(struct_res.backend_used, Some(Backend::Cranelift));
-    let struct_out = Command::new(&struct_bin).output().expect("run struct_bin");
+    let struct_out = Command::new(&struct_bin)
+        .output_retry()
+        .expect("run struct_bin");
     assert!(struct_out.status.success());
     assert_eq!(String::from_utf8_lossy(&struct_out.stdout).trim(), "42");
 
@@ -547,7 +554,7 @@ fn cli_default_dev_release_and_override_profiles() {
             default_timings
         );
     }
-    let default_run = Command::new(&default_bin).output().unwrap();
+    let default_run = Command::new(&default_bin).output_retry().unwrap();
     assert!(default_run.status.success());
     assert_eq!(String::from_utf8_lossy(&default_run.stdout).trim(), "99");
 
@@ -670,7 +677,7 @@ fn cli_default_dev_release_and_override_profiles() {
         "expected LLVM backend for --release, got: {}",
         rel_timings
     );
-    let rel_run = Command::new(&rel_bin).output().unwrap();
+    let rel_run = Command::new(&rel_bin).output_retry().unwrap();
     assert!(rel_run.status.success());
     assert_eq!(String::from_utf8_lossy(&rel_run.stdout).trim(), "99");
 

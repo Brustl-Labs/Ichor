@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ichor_driver::{compile_file, render_diagnostics, Backend, CompileOptions, EmitKind};
+use ichor_driver::{
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+};
 
 static ECO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -44,7 +46,7 @@ fn run_ichor_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
     }
 
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute compiled ecosystem test binary");
     let _ = std::fs::remove_file(&bin);
 
@@ -251,7 +253,7 @@ fn main() {
     let mut child = Command::new(&bin_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_retry()
         .expect("spawn h2c interop server");
 
     let mut port_line = String::new();
