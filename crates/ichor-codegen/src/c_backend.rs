@@ -40,6 +40,10 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
+fn program_uses_rt_bridge(mir: &MirProgram) -> bool {
+    mir.extern_fns.iter().any(|e| e.name.starts_with("ichor_rt_"))
+}
+
 fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
@@ -59,8 +63,9 @@ fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
 pub fn generate_c(mir: &MirProgram) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
+    let needs_rt = program_uses_rt_bridge(mir);
     let needs_eco = program_uses_eco_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco { 32768 } else { 8192 });
+    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_eco || needs_rt { 32768 } else { 8192 });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
@@ -225,6 +230,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
         out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
         out.push('\n');
     }
+    if needs_rt {
+        out.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+        out.push('\n');
+    }
 
     // Emit static globals
     for st in &mir.statics {
@@ -252,6 +261,9 @@ pub fn generate_c(mir: &MirProgram) -> String {
     let extern_names: std::collections::HashSet<String> =
         mir.extern_fns.iter().map(|e| e.name.clone()).collect();
     for ef in &mir.extern_fns {
+        if needs_rt && ef.name.starts_with("ichor_rt_") {
+            continue;
+        }
         let ret = if ef.return_type == Type::Unit {
             "void".to_string()
         } else {
@@ -322,10 +334,15 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        if needs_sys {
+        if needs_rt || needs_sys {
             out.push_str("int main(int argc, char** argv) {\n");
-            out.push_str("    ichor_saved_argc = argc;\n");
-            out.push_str("    ichor_saved_argv = argv;\n");
+            if needs_rt {
+                out.push_str("    ichor_rt_init_args(argc, argv);\n");
+            }
+            if needs_sys {
+                out.push_str("    ichor_saved_argc = argc;\n");
+                out.push_str("    ichor_saved_argv = argv;\n");
+            }
         } else {
             out.push_str("int main(void) {\n");
         }
@@ -860,6 +877,26 @@ fn emit_operand(op: &Operand) -> String {
         Operand::ConstFloat(f, Type::F32) => format!("((float){:.9e})", *f as f32),
         Operand::ConstFloat(f, _) => format!("{:.17e}", f),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
+        Operand::ConstStr(s) => {
+            let mut esc = String::with_capacity(s.len() + 24);
+            esc.push_str("((const uint8_t*)\"");
+            for b in s.bytes() {
+                match b {
+                    b'\\' => esc.push_str("\\\\"),
+                    b'"' => esc.push_str("\\\""),
+                    b'\n' => esc.push_str("\\n"),
+                    b'\r' => esc.push_str("\\r"),
+                    b'\t' => esc.push_str("\\t"),
+                    0 => esc.push_str("\\0"),
+                    0x20..=0x7E => esc.push(b as char),
+                    other => {
+                        let _ = write!(esc, "\\x{:02x}", other);
+                    }
+                }
+            }
+            esc.push_str("\")");
+            esc
+        }
         Operand::Unit => "0".to_string(),
         Operand::Copy(p) => emit_place(p),
         Operand::Move(lid) => format!("_l{}", lid),

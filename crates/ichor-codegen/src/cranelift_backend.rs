@@ -1016,6 +1016,13 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
                 Type::Bool,
             ),
+            Operand::ConstStr(_) => (
+                self.builder.ins().iconst(self.ptr_ty, 0),
+                Type::RawPtr {
+                    mutable: false,
+                    inner: Box::new(Type::U8),
+                },
+            ),
             Operand::Unit => (self.builder.ins().iconst(types::I8, 0), Type::Unit),
             Operand::Copy(place) => {
                 let (addr, ty) = self.lower_place_addr(place);

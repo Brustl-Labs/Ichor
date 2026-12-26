@@ -1,0 +1,105 @@
+// std/fs/file.ichor
+// High-level filesystem read/write/stat/unlink API built on `std::sys::ffi` and `std::mem`.
+
+import std::sys::ffi;
+import std::mem;
+
+struct FileBytes {
+    ptr: u64,
+    len: i64,
+    err: i64,
+}
+
+fn fs_open_rdonly() -> i64 { return 0; }
+fn fs_open_wronly_creat_trunc() -> i64 { return 1 + 4 + 8; }
+
+fn fs_exists(path_ptr: u64, path_len: i64) -> bool {
+    // SAFETY: `ichor_rt_file_exists` validates bounds and NUL-terminates a stack copy.
+    let r = unsafe { ichor_rt_file_exists(path_ptr, path_len) };
+    return r != 0;
+}
+
+fn fs_exists_cstr(path: *const u8) -> bool {
+    return fs_exists(cstr_ptr_u64(path), cstr_len(path));
+}
+
+fn fs_remove(path_ptr: u64, path_len: i64) -> i64 {
+    // SAFETY: `ichor_rt_unlink` validates bounds and NUL-terminates a stack copy.
+    return unsafe { ichor_rt_unlink(path_ptr, path_len) };
+}
+
+fn fs_remove_cstr(path: *const u8) -> i64 {
+    return fs_remove(cstr_ptr_u64(path), cstr_len(path));
+}
+
+// Reads an entire file into a newly heap-allocated NUL-terminated byte buffer.
+fn fs_read_file(path_ptr: u64, path_len: i64) -> FileBytes {
+    // SAFETY: `ichor_rt_open` validates path length and invokes POSIX `open(2)`.
+    let fd = unsafe { ichor_rt_open(path_ptr, path_len, fs_open_rdonly(), 0) };
+    if fd < 0 {
+        return FileBytes { ptr: 0 as u64, len: 0, err: fd };
+    }
+    // SAFETY: `fd` is a valid open file descriptor.
+    let sz = unsafe { ichor_rt_file_size(fd) };
+    if sz < 0 {
+        // SAFETY: Closing open descriptor `fd` on error path.
+        unsafe { ichor_rt_close(fd); }
+        return FileBytes { ptr: 0 as u64, len: 0, err: sz };
+    }
+    let buf = mem_rt_alloc(sz + 1);
+    if buf == (0 as u64) {
+        // SAFETY: Closing open descriptor `fd` on allocation failure.
+        unsafe { ichor_rt_close(fd); }
+        return FileBytes { ptr: 0 as u64, len: 0, err: -12 };
+    }
+    let mut total = 0;
+    while total < sz {
+        // SAFETY: `buf + total` has at least `sz - total` writable bytes.
+        let n = unsafe { ichor_rt_read(fd, buf + (total as u64), sz - total) };
+        if n <= 0 {
+            break;
+        }
+        total += n;
+    }
+    mem_rt_write_u8(buf, total, 0);
+    // SAFETY: Closing open descriptor `fd` after read completion.
+    unsafe { ichor_rt_close(fd); }
+    return FileBytes { ptr: buf, len: total, err: 0 };
+}
+
+fn fs_read_file_cstr(path: *const u8) -> FileBytes {
+    return fs_read_file(cstr_ptr_u64(path), cstr_len(path));
+}
+
+// Writes `len` bytes from `data_ptr` to `path`, creating or truncating the file.
+fn fs_write_file(path_ptr: u64, path_len: i64, data_ptr: u64, data_len: i64) -> i64 {
+    // SAFETY: `ichor_rt_open` validates path length and opens/creates the target file.
+    let fd = unsafe { ichor_rt_open(path_ptr, path_len, fs_open_wronly_creat_trunc(), 420) };
+    if fd < 0 {
+        return fd;
+    }
+    let mut written = 0;
+    while written < data_len {
+        // SAFETY: `data_ptr + written` has at least `data_len - written` readable bytes.
+        let n = unsafe { ichor_rt_write(fd, data_ptr + (written as u64), data_len - written) };
+        if n <= 0 {
+            // SAFETY: Closing open descriptor `fd` on write error.
+            unsafe { ichor_rt_close(fd); }
+            return -5;
+        }
+        written += n;
+    }
+    // SAFETY: Closing open descriptor `fd` after write completion.
+    let cerr = unsafe { ichor_rt_close(fd) };
+    return cerr;
+}
+
+fn fs_write_file_cstr(path: *const u8, data_ptr: u64, data_len: i64) -> i64 {
+    return fs_write_file(cstr_ptr_u64(path), cstr_len(path), data_ptr, data_len);
+}
+
+fn fs_free_file_bytes(fb: FileBytes) {
+    if fb.ptr != (0 as u64) {
+        mem_rt_free(fb.ptr);
+    }
+}

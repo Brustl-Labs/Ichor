@@ -1341,6 +1341,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::StringLit(_)
             | ExprKind::UnitLit
             | ExprKind::Error => {}
             ExprKind::Ident(name) => {

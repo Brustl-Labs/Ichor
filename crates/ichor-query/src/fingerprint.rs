@@ -462,6 +462,10 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             hash_expr_semantic(h, inner);
         }
         ExprKind::Error => h.write_u8(20),
+        ExprKind::StringLit(s) => {
+            h.write_u8(21);
+            h.write_str(s);
+        }
     }
 }
 

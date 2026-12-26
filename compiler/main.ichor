@@ -1,0 +1,341 @@
+// compiler/main.ichor
+// Self-Hosted Ichor Compiler (`ichorc`) CLI Driver.
+//
+// Usage:
+//   ichorc build <file.ichor> [-o <out>] [--backend=c|native|wasm] [--emit=c|elf|wasm] [--opt=0|1|2|3] [--incremental] [--cache-dir=<dir>]
+//   ichorc check <file.ichor> [--incremental] [--cache-dir=<dir>]
+//   ichorc affected-tests [--cache-dir=<dir>] <test1.ichor> [test2.ichor ...]
+//   ichorc version
+//   ichorc help
+
+import std::sys::ffi;
+import std::io::stdio;
+import std::fs::file;
+import std::env;
+import std::process;
+import compiler::buf;
+import compiler::ast;
+import compiler::loader;
+import compiler::sema;
+import compiler::borrowck;
+import compiler::codegen_c;
+import compiler::codegen_wasm;
+import compiler::codegen_elf;
+import compiler::incremental;
+
+fn arg_to_buf(idx: i64) -> ByteBuf {
+    let n = env_arg_len(idx);
+    if n <= 0 {
+        return bb_new();
+    }
+    let mut b = bb_with_cap(n + 1);
+    let copied = env_arg_copy(idx, b.ptr, n);
+    b.len = copied;
+    return b;
+}
+
+fn print_help() {
+    stdout_writeln_cstr("ichorc 0.1.0 (Self-Hosted Ichor Compiler)");
+    stdout_writeln_cstr("Usage:");
+    stdout_writeln_cstr("  ichorc build <file.ichor> [-o <out>] [--backend=c|native|wasm] [--emit=c|elf|wasm] [--opt=0|1|2|3] [--incremental] [--cache-dir=<dir>]");
+    stdout_writeln_cstr("  ichorc check <file.ichor> [--incremental] [--cache-dir=<dir>]");
+    stdout_writeln_cstr("  ichorc affected-tests [--cache-dir=<dir>] <test1.ichor> [test2.ichor ...]");
+    stdout_writeln_cstr("  ichorc version");
+    stdout_writeln_cstr("  ichorc help");
+}
+
+fn main() -> i64 {
+    let argc = env_args_count();
+    if argc < 2 {
+        print_help();
+        return 1;
+    }
+
+    let cmd = arg_to_buf(1);
+    if bb_eq_cstr(&cmd, "help") || bb_eq_cstr(&cmd, "-h") || bb_eq_cstr(&cmd, "--help") {
+        print_help();
+        bb_free(cmd);
+        return 0;
+    }
+    if bb_eq_cstr(&cmd, "version") || bb_eq_cstr(&cmd, "--version") {
+        stdout_writeln_cstr("ichorc 0.1.0 (self-hosted .ichor compiler)");
+        bb_free(cmd);
+        return 0;
+    }
+
+    let is_build = bb_eq_cstr(&cmd, "build");
+    let is_check = bb_eq_cstr(&cmd, "check");
+    let is_affected = bb_eq_cstr(&cmd, "affected-tests");
+    bb_free(cmd);
+
+    if !is_build && !is_check && !is_affected {
+        stderr_writeln_cstr("ichorc: error: unknown subcommand (expected `build`, `check`, `affected-tests`, `version`, or `help`)");
+        return 1;
+    }
+
+    // Handle `affected-tests` subcommand
+    if is_affected {
+        let mut cache_dir = bb_new();
+        bb_push_cstr(&mut cache_dir, ".ichorc-cache");
+        let mut test_count = 0;
+        let mut errs = 0;
+        let mut ai = 2;
+        while ai < argc {
+            let a = arg_to_buf(ai);
+            if bb_starts_with_cstr(&a, 0, a.len, "--cache-dir=") {
+                bb_clear(&mut cache_dir);
+                bb_push_slice(&mut cache_dir, &a, 12, a.len - 12);
+                bb_free(a);
+            } else {
+                test_count += 1;
+                if inc_check_affected_test(&cache_dir, &a) != 0 {
+                    errs += 1;
+                }
+                bb_free(a);
+            }
+            ai += 1;
+        }
+        bb_free(cache_dir);
+        if test_count == 0 {
+            stderr_writeln_cstr("ichorc: error: `affected-tests` requires at least one `.ichor` test file");
+            return 1;
+        }
+        if errs != 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    let mut input_path = bb_new();
+    let mut output_path = bb_new();
+    let mut cache_dir = bb_new();
+    bb_push_cstr(&mut cache_dir, ".ichorc-cache");
+
+    // backend_mode: 0 = c (default), 1 = native (x86_64 ELF64), 2 = wasm
+    let mut backend_mode = 0;
+    let mut emit_c_only = false;
+    let mut incremental = false;
+    let mut opt_level = 2;
+
+    let mut i = 2;
+    while i < argc {
+        let a = arg_to_buf(i);
+        if bb_eq_cstr(&a, "-o") {
+            bb_free(a);
+            if i + 1 >= argc {
+                stderr_writeln_cstr("ichorc: error: `-o` requires an output path");
+                bb_free(input_path);
+                bb_free(output_path);
+                bb_free(cache_dir);
+                return 1;
+            }
+            i += 1;
+            bb_free(output_path);
+            output_path = arg_to_buf(i);
+        } else if bb_eq_cstr(&a, "--emit=c") {
+            emit_c_only = true;
+            backend_mode = 0;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--backend=c") {
+            backend_mode = 0;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--backend=native") || bb_eq_cstr(&a, "--emit=elf") {
+            backend_mode = 1;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--backend=wasm") || bb_eq_cstr(&a, "--emit=wasm") {
+            backend_mode = 2;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--incremental") {
+            incremental = true;
+            bb_free(a);
+        } else if bb_starts_with_cstr(&a, 0, a.len, "--cache-dir=") {
+            bb_clear(&mut cache_dir);
+            bb_push_slice(&mut cache_dir, &a, 12, a.len - 12);
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=0") {
+            opt_level = 0;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=1") {
+            opt_level = 1;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=2") {
+            opt_level = 2;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=3") {
+            opt_level = 3;
+            bb_free(a);
+        } else {
+            bb_free(input_path);
+            input_path = a;
+        }
+        i += 1;
+    }
+
+    if input_path.len == 0 {
+        stderr_writeln_cstr("ichorc: error: missing input `.ichor` file");
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 1;
+    }
+
+    // Incremental fast path: skip unchanged compilations when cache is valid
+    if incremental {
+        let mut can_skip = false;
+        let mut hit_mods = 0;
+        if is_check {
+            hit_mods = inc_check_manifest_hit(&cache_dir, &input_path, "check");
+            if hit_mods > 0 {
+                can_skip = true;
+            }
+        } else if output_path.len > 0 && fs_exists(output_path.ptr, output_path.len) {
+            hit_mods = inc_check_manifest_hit(&cache_dir, &input_path, "build");
+            if hit_mods > 0 {
+                can_skip = true;
+            }
+        }
+        if can_skip {
+            stdout_write_cstr("ichorc: incremental cache hit (");
+            let mut mb = bb_new();
+            bb_push_i64(&mut mb, hit_mods);
+            stdout_write(mb.ptr, mb.len);
+            bb_free(mb);
+            stdout_writeln_cstr(" modules unchanged)");
+            bb_free(input_path);
+            bb_free(output_path);
+            bb_free(cache_dir);
+            return 0;
+        }
+    }
+
+    let mut ast = ast_new();
+    let mut loader = loader_new();
+    let lerr = load_file_recursive(&mut loader, &input_path, &mut ast);
+    if lerr != 0 {
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 1;
+    }
+
+    let serr = sema_check_program(&mut ast);
+    if serr != 0 {
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 1;
+    }
+
+    let berr = borrowck_check_program(&ast);
+    if berr != 0 {
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 1;
+    }
+
+    if is_check {
+        if incremental {
+            inc_write_manifest(&cache_dir, &input_path, "check", &loader);
+        }
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 0;
+    }
+
+    // Direct WebAssembly (.wasm) backend
+    if backend_mode == 2 {
+        let wasm_bytes = codegen_emit_wasm(&ast);
+        if output_path.len == 0 {
+            bb_push_cstr(&mut output_path, "a.wasm");
+        }
+        let werr = fs_write_file(output_path.ptr, output_path.len, wasm_bytes.ptr, wasm_bytes.len);
+        bb_free(wasm_bytes);
+        if werr == 0 && incremental {
+            inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+        }
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        if werr != 0 {
+            stderr_writeln_cstr("ichorc: error: failed to write WebAssembly output file");
+            return 1;
+        }
+        return 0;
+    }
+
+    // Direct native Linux x86_64 ELF64 backend
+    if backend_mode == 1 {
+        let elf_bytes = codegen_emit_elf64(&ast);
+        if output_path.len == 0 {
+            bb_push_cstr(&mut output_path, "a.out");
+        }
+        let eerr = codegen_write_elf64_bin(&elf_bytes, &output_path);
+        bb_free(elf_bytes);
+        if eerr == 0 && incremental {
+            inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+        }
+        loader_free(loader);
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return eerr;
+    }
+
+    // Default ISO C11 backend
+    let c_src = codegen_emit_c(&ast);
+    ast_free(ast);
+
+    if emit_c_only {
+        if output_path.len > 0 {
+            let werr = fs_write_file(output_path.ptr, output_path.len, c_src.ptr, c_src.len);
+            bb_free(c_src);
+            if werr == 0 && incremental {
+                inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+            }
+            loader_free(loader);
+            bb_free(input_path);
+            bb_free(output_path);
+            bb_free(cache_dir);
+            if werr != 0 {
+                stderr_writeln_cstr("ichorc: error: failed to write C output file");
+                return 1;
+            }
+            return 0;
+        }
+        stdout_write(c_src.ptr, c_src.len);
+        bb_free(c_src);
+        loader_free(loader);
+        bb_free(input_path);
+        bb_free(output_path);
+        bb_free(cache_dir);
+        return 0;
+    }
+
+    if output_path.len == 0 {
+        bb_push_cstr(&mut output_path, "a.out");
+    }
+
+    let cerr = codegen_compile_c_to_bin(&c_src, &output_path, opt_level);
+    bb_free(c_src);
+    if cerr == 0 && incremental {
+        inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+    }
+    loader_free(loader);
+    bb_free(input_path);
+    bb_free(output_path);
+    bb_free(cache_dir);
+    return cerr;
+}

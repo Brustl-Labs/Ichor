@@ -2186,6 +2186,13 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::ConstFloat(f, ty) => (format_llvm_float(*f, ty), ty.clone()),
             Operand::ConstBool(b) => ((if *b { "1" } else { "0" }).to_string(), Type::Bool),
+            Operand::ConstStr(_) => (
+                "null".to_string(),
+                Type::RawPtr {
+                    mutable: false,
+                    inner: Box::new(Type::U8),
+                },
+            ),
             Operand::Unit => ("0".to_string(), Type::Unit),
             Operand::Copy(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place);
