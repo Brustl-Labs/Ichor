@@ -322,7 +322,7 @@ struct BorrowChecker<'a> {
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
-    concurrency_scopes: Vec<String>,
+    concurrency_scopes: Vec<(String, usize)>,
     provide_depth: usize,
     errors: Vec<Diagnostic>,
 }
@@ -348,6 +348,150 @@ impl<'a> BorrowChecker<'a> {
             provide_depth: 0,
             errors: Vec::new(),
         }
+    }
+
+    fn type_contains_non_send_guard(&self, ty: &Type) -> Option<String> {
+        let mut visited = HashSet::new();
+        self.type_contains_non_send_guard_inner(ty, &mut visited)
+    }
+
+    fn type_contains_non_send_guard_inner(
+        &self,
+        ty: &Type,
+        visited: &mut HashSet<String>,
+    ) -> Option<String> {
+        match ty {
+            Type::Struct(name) => {
+                if matches!(
+                    name.as_str(),
+                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
+                ) {
+                    return Some(name.clone());
+                }
+                if !visited.insert(name.clone()) {
+                    return None;
+                }
+                if let Some(sinfo) = self.typed.structs.get(name) {
+                    for (_, fty) in &sinfo.fields {
+                        if let Some(g) = self.type_contains_non_send_guard_inner(fty, visited) {
+                            return Some(g);
+                        }
+                    }
+                }
+                None
+            }
+            Type::Generic { name, args } => {
+                if matches!(
+                    name.as_str(),
+                    "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
+                ) {
+                    return Some(name.clone());
+                }
+                for arg in args {
+                    if let Some(g) = self.type_contains_non_send_guard_inner(arg, visited) {
+                        return Some(g);
+                    }
+                }
+                if visited.insert(name.clone()) {
+                    if let Some(sinfo) = self.typed.structs.get(name) {
+                        for (_, fty) in &sinfo.fields {
+                            if let Some(g) = self.type_contains_non_send_guard_inner(fty, visited) {
+                                return Some(g);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Type::Enum(name) => {
+                if !visited.insert(format!("enum::{}", name)) {
+                    return None;
+                }
+                if let Some(einfo) = self.typed.enums.get(name) {
+                    for variant in &einfo.variants {
+                        for (_, fty) in &variant.fields {
+                            if let Some(g) = self.type_contains_non_send_guard_inner(fty, visited) {
+                                return Some(g);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Type::Ref { inner, .. }
+            | Type::Box(inner)
+            | Type::Slice(inner)
+            | Type::Array { elem: inner, .. } => {
+                self.type_contains_non_send_guard_inner(inner, visited)
+            }
+            Type::Tuple(elems) => {
+                for elem in elems {
+                    if let Some(g) = self.type_contains_non_send_guard_inner(elem, visited) {
+                        return Some(g);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn check_await_suspension_safety(&mut self, await_span: Span) {
+        let mut guard_errors = Vec::new();
+        let mut borrow_errors = Vec::new();
+        for scope in &self.scopes {
+            for (name, info) in scope {
+                if matches!(info.state, VarState::Moved(_)) {
+                    continue;
+                }
+                if let Some(guard_name) = self.type_contains_non_send_guard(&info.ty) {
+                    guard_errors.push(
+                        Diagnostic::error(
+                            "E0601",
+                            format!(
+                                "`{}` of type `{}` (containing `!Send` lock guard `{}`) cannot be held across an `.await` suspension point",
+                                name,
+                                info.ty,
+                                guard_name
+                            ),
+                            await_span,
+                        )
+                        .with_note(
+                            "lock guard bound here; unlock or drop it before awaiting",
+                            Some(info.decl_span),
+                        ),
+                    );
+                    continue;
+                }
+                if self.type_contains_ref(&info.ty) {
+                    for origin in &info.origins {
+                        if let Origin::Local {
+                            name: orig_name,
+                            ..
+                        } = origin
+                        {
+                            borrow_errors.push(
+                                Diagnostic::error(
+                                    "E0604",
+                                    format!(
+                                        "borrow `{}` of local variable `{}` cannot be held across an `.await` suspension point",
+                                        name, orig_name
+                                    ),
+                                    await_span,
+                                )
+                                .with_note(
+                                    "local borrow bound here; do not hold stack references across await",
+                                    Some(info.decl_span),
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.errors.extend(guard_errors);
+        self.errors.extend(borrow_errors);
     }
 
     fn type_contains_ref(&self, ty: &Type) -> bool {
@@ -952,8 +1096,10 @@ impl<'a> BorrowChecker<'a> {
                 self.scopes = merge_branch_states(after_loop, before_loop);
             }
             StmtKind::Scope { body } => {
+                let scope_entry_depth = self.scopes.len().saturating_sub(1);
                 let scope_holder = format!("__scope_tasks_{}", self.concurrency_scopes.len());
-                self.concurrency_scopes.push(scope_holder.clone());
+                self.concurrency_scopes
+                    .push((scope_holder.clone(), scope_entry_depth));
                 self.check_block(body, false);
                 self.concurrency_scopes.pop();
                 self.release_borrows_held_by(&scope_holder);
@@ -1353,8 +1499,11 @@ impl<'a> BorrowChecker<'a> {
         }
         if callee == "spawn_scoped" {
             if let Some(arg) = args.get(1) {
-                let scope_holder = self.concurrency_scopes.last().cloned();
-                let arg_ty = self.expr_types
+                let scope_entry = self.concurrency_scopes.last().cloned();
+                let scope_holder = scope_entry.as_ref().map(|(h, _)| h.clone());
+                let scope_entry_depth = scope_entry.as_ref().map(|(_, d)| *d);
+                let arg_ty = self
+                    .expr_types
                     .get(&arg.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -1364,6 +1513,33 @@ impl<'a> BorrowChecker<'a> {
                 } = &arg.kind
                 {
                     if let Some(name) = root_place_name(inner) {
+                        if let Some(max_depth) = scope_entry_depth {
+                            let origins = self.origins_for_place_borrow(&name);
+                            for origin in &origins {
+                                if origin.scope_depth() > max_depth {
+                                    let mut diag = Diagnostic::error(
+                                        "E0604",
+                                        format!(
+                                            "borrowed value `{}` does not live long enough for enclosing `scope` block in `spawn_scoped`",
+                                            origin.name()
+                                        ),
+                                        arg.span,
+                                    )
+                                    .with_primary_label("borrowed local may be dropped before `scope` joins")
+                                    .with_note(
+                                        "declare borrowed data outside the `scope { ... }` block so it outlives all scoped tasks",
+                                        None,
+                                    );
+                                    if let Some(dspan) = origin.decl_span() {
+                                        diag = diag.with_secondary_span(
+                                            dspan,
+                                            format!("`{}` declared in inner block here", origin.name()),
+                                        );
+                                    }
+                                    self.errors.push(diag);
+                                }
+                            }
+                        }
                         if *mutable {
                             if let Some((_, info)) = self.find_var(&name) {
                                 if let Some(prev) = info.borrows.iter().find(|b| {
@@ -1406,9 +1582,35 @@ impl<'a> BorrowChecker<'a> {
                             arg.span,
                         );
                     }
-                } else if matches!(arg_ty, Type::Ref { .. }) {
+                } else {
                     let is_mut = matches!(arg_ty, Type::Ref { mutable: true, .. });
                     let origins = self.infer_expr_origins(arg);
+                    if let Some(max_depth) = scope_entry_depth {
+                        for origin in &origins {
+                            if origin.scope_depth() > max_depth {
+                                let mut diag = Diagnostic::error(
+                                    "E0604",
+                                    format!(
+                                        "borrowed value `{}` does not live long enough for enclosing `scope` block in `spawn_scoped`",
+                                        origin.name()
+                                    ),
+                                    arg.span,
+                                )
+                                .with_primary_label("borrowed local may be dropped before `scope` joins")
+                                .with_note(
+                                    "declare borrowed data outside the `scope { ... }` block so it outlives all scoped tasks",
+                                    None,
+                                );
+                                if let Some(dspan) = origin.decl_span() {
+                                    diag = diag.with_secondary_span(
+                                        dspan,
+                                        format!("`{}` declared in inner block here", origin.name()),
+                                    );
+                                }
+                                self.errors.push(diag);
+                            }
+                        }
+                    }
                     self.check_expr(arg, false);
                     if let Some(sh) = scope_holder {
                         for origin in &origins {
@@ -1449,8 +1651,6 @@ impl<'a> BorrowChecker<'a> {
                             }
                         }
                     }
-                } else {
-                    self.check_expr(arg, false);
                 }
             }
             return BTreeSet::new();
@@ -1548,7 +1748,7 @@ impl<'a> BorrowChecker<'a> {
         let sig = self.typed.functions.get(callee).cloned();
         let returns_ref = sig
             .as_ref()
-            .map(|s| matches!(s.return_type, Type::Ref { .. }))
+            .map(|s| self.type_contains_ref(&s.return_type))
             .unwrap_or(false);
         let reborrow_first = matches!(callee, "simd_store" | "simd_store_masked");
 
@@ -2139,9 +2339,12 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             ExprKind::Unary { expr: inner, .. }
-            | ExprKind::Cast { expr: inner, .. }
-            | ExprKind::Await(inner) => {
+            | ExprKind::Cast { expr: inner, .. } => {
                 self.check_expr(inner, false);
+            }
+            ExprKind::Await(inner) => {
+                self.check_expr(inner, false);
+                self.check_await_suspension_safety(expr.span);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
                 self.check_expr(lhs, false);

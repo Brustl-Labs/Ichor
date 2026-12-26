@@ -42,17 +42,19 @@ fn test_stackless_async_await() -> i64 {
     return 0;
 }
 
-// 2. Stackless pollable Future on M:N work-stealing executor
-fn poll_counter_future(state_ptr: u64) -> i64 {
+// 2. Stackless pollable Future on M:N work-stealing executor (canonical waker poll ABI)
+// State layout: [0]: step (__state), [1]: acc (__result), [2]: target
+fn poll_counter_future(state_ptr: u64, waker: u64) -> i64 {
     let step = mem_read_i64(state_ptr, 0);
-    let target = mem_read_i64(state_ptr, 1);
-    let acc = mem_read_i64(state_ptr, 2);
+    let acc = mem_read_i64(state_ptr, 1);
+    let target = mem_read_i64(state_ptr, 2);
     if step < target {
         mem_write_i64(state_ptr, 0, step + 1);
-        mem_write_i64(state_ptr, 2, acc + step + 1);
-        return 0; // Pending -> re-queued cooperatively without OS stack
+        mem_write_i64(state_ptr, 1, acc + step + 1);
+        task_rt_waker_wake(waker);
+        return 0; // Pending -> re-queued via waker without OS stack
     }
-    return acc; // Ready(acc)
+    return 1; // Ready (output stored in slot 1 = __result)
 }
 
 fn test_executor_stackless_futures() -> i64 {
@@ -64,8 +66,8 @@ fn test_executor_stackless_futures() -> i64 {
     while i < 32 {
         let sptr = states + ((i * 24) as u64);
         mem_write_i64(sptr, 0, 0);  // step = 0
-        mem_write_i64(sptr, 1, 10); // target = 10 -> sum(1..=10) = 55
-        mem_write_i64(sptr, 2, 0);  // acc = 0
+        mem_write_i64(sptr, 1, 0);  // acc (__result) = 0
+        mem_write_i64(sptr, 2, 10); // target = 10 -> sum(1..=10) = 55
         let fut = future_from_raw(fn_addr(poll_counter_future), sptr, 24);
         scope_spawn_future(&mut sc, fut);
         i += 1;
@@ -80,16 +82,27 @@ fn test_executor_stackless_futures() -> i64 {
 
 // 3. Scope error propagation & sibling cancellation cascade
 fn failing_child(arg: u64) -> i64 {
-    let _ = arg;
-    sleep_ns(2000000); // 2ms
+    // Wait until at least one sibling has entered its body so the test
+    // deterministically exercises in-flight cancellation cascade under load.
+    let mut waited = 0;
+    while waited < 2000 {
+        if sync_atomic_load(arg, ordering_acquire()) >= 1 {
+            return -42; // error triggers sibling cancellation
+        }
+        sleep_ns(1000000); // 1ms
+        waited += 1;
+    }
     return -42; // error triggers sibling cancellation
 }
 
 fn cancellable_sibling(arg: u64) -> i64 {
+    let started_ptr = mem_read_u64(arg, 0);
+    let seen_ptr = mem_read_u64(arg, 1);
+    sync_atomic_fetch_add(started_ptr, 1, ordering_acq_rel());
     let mut spins = 0;
     while spins < 2000 {
         if task_is_current_cancelled() {
-            sync_atomic_fetch_add(arg, 1, ordering_acq_rel());
+            sync_atomic_fetch_add(seen_ptr, 1, ordering_acq_rel());
             return -125; // ECANCELED
         }
         sleep_ns(1000000); // 1ms
@@ -100,17 +113,23 @@ fn cancellable_sibling(arg: u64) -> i64 {
 
 fn test_scope_cancellation_cascade() -> i64 {
     let exec = executor_new(4);
+    let started = atomic_new(0);
     let cancelled_seen = atomic_new(0);
+    let ctx = mem_alloc(16, 8);
+    mem_write_u64(ctx, 0, atomic_raw(&started));
+    mem_write_u64(ctx, 1, atomic_raw(&cancelled_seen));
     let mut sc = scope_new(&exec);
 
-    scope_spawn(&mut sc, fn_addr(failing_child), 0 as u64);
+    scope_spawn(&mut sc, fn_addr(failing_child), atomic_raw(&started));
     let mut i = 0;
     while i < 6 {
-        scope_spawn(&mut sc, fn_addr(cancellable_sibling), atomic_raw(&cancelled_seen));
+        scope_spawn(&mut sc, fn_addr(cancellable_sibling), ctx);
         i += 1;
     }
     let jr = scope_join_all(sc);
     let seen = atomic_load(&cancelled_seen, ordering_seq_cst());
+    mem_dealloc(ctx, 16, 8);
+    atomic_free(started);
     atomic_free(cancelled_seen);
     executor_destroy(exec);
 

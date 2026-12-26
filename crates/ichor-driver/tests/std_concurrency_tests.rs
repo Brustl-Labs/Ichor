@@ -233,9 +233,11 @@ fn main() {
 
 fn find_tsan_c_compiler() -> &'static str {
     for driver in ["clang", "gcc"] {
+        let probe_id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_bin = std::env::temp_dir().join(format!(
-            "ichor_tsan_probe_{}_{}",
+            "ichor_tsan_probe_{}_{}_{}",
             std::process::id(),
+            probe_id,
             driver
         ));
         let ok = Command::new(driver)
@@ -529,4 +531,210 @@ int main(void) {
 "#;
     compile_and_run_c_runtime_under_tsan("pthread_create_failure_cleanup", c_preamble, c_main);
 }
+
+#[test]
+fn test_tsan_and_asan_cancel_token_parent_dropped_before_child() {
+    let c_main = r#"
+typedef struct {
+    uint64_t child_tok;
+    _Atomic int64_t* observed_cancel;
+} child_arg_t;
+
+static int64_t child_worker(uint64_t raw) {
+    child_arg_t* a = (child_arg_t*)(uintptr_t)raw;
+    for (int i = 0; i < 64; ++i) {
+        if (ichor_task_rt_cancel_token_is_cancelled(a->child_tok)) {
+            atomic_fetch_add_explicit(a->observed_cancel, 1, memory_order_relaxed);
+            break;
+        }
+        sched_yield();
+    }
+    return 0;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(4);
+    if (!rt) return 1;
+
+    for (int iter = 0; iter < 64; ++iter) {
+        uint64_t parent = ichor_task_rt_cancel_token_create(0);
+        uint64_t child = ichor_task_rt_cancel_token_create(parent);
+
+        _Atomic int64_t observed;
+        atomic_init(&observed, 0);
+        child_arg_t arg = { child, &observed };
+
+        uint64_t h = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)child_worker, (uint64_t)(uintptr_t)&arg);
+
+        /* Cancel and immediately destroy parent while child token and worker are still active */
+        ichor_task_rt_cancel_token_cancel(parent);
+        ichor_task_rt_cancel_token_destroy(parent);
+
+        ichor_task_rt_join(h);
+        ichor_task_rt_handle_destroy(h);
+
+        /* Child token must still safely see cancellation after parent handle was destroyed */
+        if (!ichor_task_rt_cancel_token_is_cancelled(child)) {
+            fprintf(stderr, "child token did not observe parent cancellation\n");
+            return 2;
+        }
+        ichor_task_rt_cancel_token_destroy(child);
+    }
+
+    ichor_task_rt_destroy(rt);
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("cancel_token_parent_dropped_before_child", "", c_main);
+
+    // Also run under AddressSanitizer + UBSan with leak detection enabled
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let c_path = std::env::temp_dir().join(format!(
+        "ichor_rt_asan_cancel_{}_{}.c",
+        std::process::id(),
+        id
+    ));
+    let bin_path = std::env::temp_dir().join(format!(
+        "ichor_rt_asan_cancel_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let mut full_src = String::new();
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    full_src.push_str(
+        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <errno.h>\n",
+    );
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_BODY);
+    full_src.push_str(c_main);
+    std::fs::write(&c_path, &full_src).expect("write ASan C harness");
+    let compile_out = Command::new("gcc")
+        .args([
+            "-std=c11",
+            "-O2",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-g",
+            "-pthread",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke gcc for ASan CancelToken harness");
+    let _ = std::fs::remove_file(&c_path);
+    assert!(
+        compile_out.status.success(),
+        "failed to compile ASan CancelToken harness:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    let run_out = Command::new(&bin_path)
+        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        .env("UBSAN_OPTIONS", "halt_on_error=1")
+        .output()
+        .expect("run ASan CancelToken harness");
+    let _ = std::fs::remove_file(&bin_path);
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "ASan CancelToken harness failed:\n{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[test]
+fn test_tsan_scope_1000_tasks_bounded_worker_pool_and_ready_zero() {
+    let c_preamble = r#"
+static _Atomic int g_total_pthreads_created = 0;
+
+static int ichor_counting_pthread_create(
+    pthread_t* thread,
+    const pthread_attr_t* attr,
+    void* (*start_routine)(void*),
+    void* arg
+) {
+    atomic_fetch_add_explicit(&g_total_pthreads_created, 1, memory_order_acq_rel);
+    return pthread_create(thread, attr, start_routine, arg);
+}
+
+#define pthread_create ichor_counting_pthread_create
+"#;
+    let c_main = r#"
+#undef pthread_create
+
+typedef struct {
+    int64_t state;
+    int64_t result;
+    _Atomic int64_t* counter;
+} poll_zero_frame_t;
+
+static int64_t poll_ready_zero(uint64_t frame_ptr, uint64_t waker_h) {
+    poll_zero_frame_t* f = (poll_zero_frame_t*)(uintptr_t)frame_ptr;
+    if (f->state < 2) {
+        f->state += 1;
+        ichor_task_rt_waker_wake(waker_h);
+        return ICHOR_POLL_PENDING;
+    }
+    f->result = 0;
+    if (f->counter) {
+        atomic_fetch_add_explicit(f->counter, 1, memory_order_relaxed);
+    }
+    return ICHOR_POLL_READY;
+}
+
+static void* sync_counter_worker(void* raw) {
+    _Atomic int64_t* counter = (_Atomic int64_t*)raw;
+    atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+    return NULL;
+}
+
+int main(void) {
+    /* 1. block_on_poll with Ready(0) must complete cleanly without looping */
+    _Atomic int64_t poll_done;
+    atomic_init(&poll_done, 0);
+    poll_zero_frame_t bf = { 0, 999, &poll_done };
+    int64_t ret = ichor_task_rt_block_on_poll(
+        (uint64_t)(uintptr_t)poll_ready_zero,
+        (uint64_t)(uintptr_t)&bf
+    );
+    if (ret != 0 || bf.result != 0 ||
+        atomic_load_explicit(&poll_done, memory_order_acquire) != 1) {
+        fprintf(stderr, "block_on_poll Ready(0) failed: ret=%lld res=%lld\n",
+                (long long)ret, (long long)bf.result);
+        return 1;
+    }
+
+    /* 2. 1,000 concurrent scoped tasks (500 sync + 500 async poll) on bounded worker pool */
+    _Atomic int64_t counter;
+    atomic_init(&counter, 0);
+    uint64_t sc = ichor_sync_scope_enter();
+    for (int i = 0; i < 500; ++i) {
+        ichor_sync_scope_spawn(sc, sync_counter_worker, &counter);
+    }
+    for (int i = 0; i < 500; ++i) {
+        poll_zero_frame_t* pf = (poll_zero_frame_t*)calloc(1, sizeof(poll_zero_frame_t));
+        pf->counter = &counter;
+        ichor_sync_scope_spawn_poll(
+            sc,
+            (uint64_t)(uintptr_t)poll_ready_zero,
+            (void*)pf
+        );
+    }
+    ichor_sync_scope_join(sc);
+
+    int64_t total = atomic_load_explicit(&counter, memory_order_acquire);
+    int pthreads = atomic_load_explicit(&g_total_pthreads_created, memory_order_acquire);
+    if (total != 1000) {
+        fprintf(stderr, "expected 1000 scoped tasks, got %lld\n", (long long)total);
+        return 2;
+    }
+    if (pthreads > 64) {
+        fprintf(stderr, "expected bounded worker pool (<= 64 pthreads), created %d\n", pthreads);
+        return 3;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("scope_1000_tasks_bounded_pool", c_preamble, c_main);
+}
+
 

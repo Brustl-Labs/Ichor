@@ -164,6 +164,14 @@ fn collect_referenced_user_fns(
                             refs.insert(target_fn.to_string());
                         }
                     } else if let Some(wname) = callee
+                        .strip_prefix("sync_scope_spawn_async::")
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"))
+                    {
+                        let poll_name = format!("__poll_{}", wname);
+                        if fn_sigs.contains_key(&poll_name) {
+                            refs.insert(poll_name);
+                        }
+                    } else if let Some(wname) = callee
                         .strip_prefix("sync_scope_spawn_typed::")
                         .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"))
                     {
@@ -1240,6 +1248,7 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_current_cancelled"
         | "task_rt_coop_tick"
         | "task_rt_is_cancelled"
+        | "task_rt_scope_is_cancelled"
         | "eco_sqlite_is_available"
         | "rt_fs_exists" => Type::Bool,
         "sync_cpu_relax"
@@ -1268,13 +1277,21 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "sync_rwlock_set"
         | "sync_scope_join"
         | "sync_scope_spawn"
+        | "sync_scope_spawn_poll"
         | "sync_thread_spawn_detached"
+        | "sync_detached_spawn_poll"
         | "task_rt_cancel_token_cancel"
         | "task_rt_cancel_token_destroy"
         | "task_rt_yield_now"
+        | "task_rt_waker_wake"
         | "task_rt_destroy"
         | "task_rt_cancel"
         | "task_rt_handle_destroy"
+        | "task_rt_scope_spawn"
+        | "task_rt_scope_spawn_poll"
+        | "task_rt_scope_spawn_blocking"
+        | "task_rt_scope_cancel"
+        | "task_rt_scope_join_all"
         | "rt_proc_exit" => Type::Unit,
         _ => Type::I64,
     }
@@ -2948,6 +2965,77 @@ impl<'a> FnEmitter<'a> {
                     addr, target_fn
                 );
                 let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", addr, d);
+            }
+            return;
+        }
+
+        if let Some(wname) = callee.strip_prefix("sync_scope_spawn_async::") {
+            if args.len() == 2 {
+                let frame_ty = Type::Struct(format!("__AsyncFrame_{}", wname));
+                let (scope_h, _) = self.emit_scalar_operand(&args[0]);
+                let l = self.layout(&frame_ty);
+                let fbox = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call noalias ptr @malloc(i64 noundef {})",
+                    fbox,
+                    l.size.max(1)
+                );
+                let (aptr, _) = self.emit_aggregate_ptr(&args[1]);
+                let _ = writeln!(
+                    self.out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                    l.align, fbox, l.align, aptr, l.size
+                );
+                let poll_addr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = ptrtoint ptr @ichor_fn___poll_{} to i64",
+                    poll_addr, wname
+                );
+                self.intrinsics.insert(
+                    "declare void @ichor_sync_scope_spawn_poll(i64, i64, ptr)".to_string(),
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  call void @ichor_sync_scope_spawn_poll(i64 {}, i64 {}, ptr {})",
+                    scope_h, poll_addr, fbox
+                );
+            }
+            return;
+        }
+
+        if let Some(wname) = callee.strip_prefix("sync_detached_spawn_async::") {
+            if args.len() == 1 {
+                let frame_ty = Type::Struct(format!("__AsyncFrame_{}", wname));
+                let l = self.layout(&frame_ty);
+                let fbox = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call noalias ptr @malloc(i64 noundef {})",
+                    fbox,
+                    l.size.max(1)
+                );
+                let (aptr, _) = self.emit_aggregate_ptr(&args[0]);
+                let _ = writeln!(
+                    self.out,
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                    l.align, fbox, l.align, aptr, l.size
+                );
+                let poll_addr = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = ptrtoint ptr @ichor_fn___poll_{} to i64",
+                    poll_addr, wname
+                );
+                self.intrinsics.insert(
+                    "declare void @ichor_sync_detached_spawn_poll(i64, ptr)".to_string(),
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  call void @ichor_sync_detached_spawn_poll(i64 {}, ptr {})",
+                    poll_addr, fbox
+                );
             }
             return;
         }

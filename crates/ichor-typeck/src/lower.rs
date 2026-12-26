@@ -1850,6 +1850,9 @@ impl LowerCtx {
             if let GenericParam::Type { bounds, .. } = gp {
                 for bound_path in bounds {
                     if let Some(bound) = bound_path.last() {
+                        if matches!(bound.as_str(), "Send" | "Sync") {
+                            continue;
+                        }
                         if !self
                             .implemented_traits
                             .contains(&(ta_name.clone(), bound.clone()))

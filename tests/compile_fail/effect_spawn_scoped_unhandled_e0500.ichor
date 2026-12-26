@@ -1,0 +1,19 @@
+// category: effect-safety
+// description: Spawning a worker with unhandled needs effect in spawn_scoped
+// expect-error: E0500
+// expect-substring: Logger
+
+effect Logger {
+    fn log(msg: i64);
+}
+
+fn worker(x: i64) -> i64 needs Logger {
+    Logger::log(x);
+    return x;
+}
+
+fn main() {
+    scope {
+        spawn_scoped(worker, 1);
+    }
+}

@@ -11,8 +11,8 @@ mod exhaustiveness;
 pub mod lower;
 mod eco_builtins;
 pub use concurrency::{
-    build_trait_violation_diagnostic, check_type_send, check_type_sync, TraitImplInfo,
-    TraitViolation,
+    build_trait_violation_diagnostic, check_type_send, check_type_sync, ConcurrencyCtx,
+    TraitImplInfo, TraitViolation,
 };
 pub use lower::{lower_high_level_program, mangle_type_expr, program_needs_lowering};
 
@@ -479,7 +479,17 @@ fn check_single_static_inner(
     let mut checker =
         FnChecker::new_with_env(structs, functions, statics, trait_impls, env, "", false);
     if !info.ty.is_error() {
-        if let Err(violation) = check_type_sync(&info.ty, structs, trait_impls) {
+        let empty_enums = HashMap::new();
+        let empty_sg = HashMap::new();
+        let empty_tpb = HashMap::new();
+        let cctx = ConcurrencyCtx {
+            structs,
+            enums: env.map(|e| &e.enums).unwrap_or(&empty_enums),
+            trait_impls,
+            struct_generics: env.map(|e| &e.struct_generics).unwrap_or(&empty_sg),
+            type_param_bounds: &empty_tpb,
+        };
+        if let Err(violation) = check_type_sync(&info.ty, &cctx) {
             checker.errors.push(build_trait_violation_diagnostic(
                 &format!("static {}", st.name),
                 &info.ty,
@@ -657,6 +667,7 @@ pub struct TypeEnv {
     pub struct_generics: HashMap<String, Vec<String>>,
     pub struct_is_tuple: HashMap<String, bool>,
     pub fn_generics: HashMap<String, Vec<String>>,
+    pub fn_marker_bounds: HashMap<String, HashMap<String, std::collections::HashSet<MarkerTrait>>>,
     pub fn_fails: HashMap<String, Vec<Type>>,
     pub fn_needs: HashMap<String, Vec<String>>,
 }
@@ -1078,6 +1089,7 @@ fn check_program_impl(
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
     let mut errors = Vec::new();
+    let orig_program = program;
     let (lowered_program, lowered_effect_impls) =
         if item_mask.is_none() && lower::program_needs_lowering(program) {
             let (lowered, eff_impls, lower_errs) =
@@ -1419,6 +1431,38 @@ fn check_program_impl(
             let tparams: Vec<String> = f.generics.iter().map(generic_param_name).collect();
             if !tparams.is_empty() {
                 env.fn_generics.insert(f.name.clone(), tparams.clone());
+            }
+            let mut mbounds: HashMap<String, std::collections::HashSet<MarkerTrait>> = HashMap::new();
+            for gp in &f.generics {
+                if let GenericParam::Type { name, bounds, .. } = gp {
+                    for bpath in bounds {
+                        match bpath.last().map(|s| s.as_str()) {
+                            Some("Send") => {
+                                mbounds.entry(name.clone()).or_default().insert(MarkerTrait::Send);
+                            }
+                            Some("Sync") => {
+                                mbounds.entry(name.clone()).or_default().insert(MarkerTrait::Sync);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (tp_name, bounds) in &f.where_bounds {
+                for bpath in bounds {
+                    match bpath.last().map(|s| s.as_str()) {
+                        Some("Send") => {
+                            mbounds.entry(tp_name.clone()).or_default().insert(MarkerTrait::Send);
+                        }
+                        Some("Sync") => {
+                            mbounds.entry(tp_name.clone()).or_default().insert(MarkerTrait::Sync);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !mbounds.is_empty() {
+                env.fn_marker_bounds.insert(f.name.clone(), mbounds);
             }
             let mut params = Vec::new();
             for p in &f.params {
@@ -2083,7 +2127,15 @@ fn check_program_impl(
                         false,
                     );
                     if !info.ty.is_error() {
-                        if let Err(violation) = check_type_sync(&info.ty, &structs, &trait_impls) {
+                        let empty_tpb = HashMap::new();
+                        let cctx = ConcurrencyCtx {
+                            structs: &structs,
+                            enums: &env.enums,
+                            trait_impls: &trait_impls,
+                            struct_generics: &env.struct_generics,
+                            type_param_bounds: &empty_tpb,
+                        };
+                        if let Err(violation) = check_type_sync(&info.ty, &cctx) {
                             checker.errors.push(build_trait_violation_diagnostic(
                                 &format!("static {}", st.name),
                                 &info.ty,
@@ -2274,6 +2326,87 @@ fn check_program_impl(
             method_resolutions.extend(checker.method_resolutions);
             warnings.extend(checker.warnings);
             errors.extend(checker.errors);
+        }
+    }
+
+    // Also check Send/Sync bounds on generic function definitions prior to monomorphization
+    // so unbounded `Type::TypeParam` sends are rejected at the generic definition site.
+    if lowered_program.is_some() {
+        let mut orig_flat: Vec<(usize, &Item)> = Vec::new();
+        flatten_program_items(&orig_program.items, &mut orig_flat, None);
+        for &(_, item) in &orig_flat {
+            if let Item::Function(f) = item {
+                if f.generics.is_empty() {
+                    continue;
+                }
+                let tparams: Vec<String> = f.generics.iter().map(generic_param_name).collect();
+                let mut mbounds: HashMap<String, std::collections::HashSet<MarkerTrait>> =
+                    HashMap::new();
+                for gp in &f.generics {
+                    if let GenericParam::Type { name, bounds, .. } = gp {
+                        for bpath in bounds {
+                            match bpath.last().map(|s| s.as_str()) {
+                                Some("Send") => {
+                                    mbounds
+                                        .entry(name.clone())
+                                        .or_default()
+                                        .insert(MarkerTrait::Send);
+                                }
+                                Some("Sync") => {
+                                    mbounds
+                                        .entry(name.clone())
+                                        .or_default()
+                                        .insert(MarkerTrait::Sync);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                for (tp_name, bounds) in &f.where_bounds {
+                    for bpath in bounds {
+                        match bpath.last().map(|s| s.as_str()) {
+                            Some("Send") => {
+                                mbounds
+                                    .entry(tp_name.clone())
+                                    .or_default()
+                                    .insert(MarkerTrait::Send);
+                            }
+                            Some("Sync") => {
+                                mbounds
+                                    .entry(tp_name.clone())
+                                    .or_default()
+                                    .insert(MarkerTrait::Sync);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut checker = FnChecker::new_with_env(
+                    &structs,
+                    &functions,
+                    &statics,
+                    &trait_impls,
+                    Some(&env),
+                    &f.name,
+                    f.is_unsafe,
+                );
+                checker.type_params = tparams.clone();
+                checker.type_param_bounds = mbounds;
+                checker.scopes.push(HashMap::new());
+                for p in &f.params {
+                    let pty = resolve_type_in_ctx(&p.ty, &structs, &env, &tparams, None, None)
+                        .unwrap_or(Type::Error);
+                    checker.insert(p.name.clone(), pty);
+                }
+                checker.check_block(&f.body, None);
+                checker.scopes.pop();
+                for d in checker.errors {
+                    if matches!(d.code, "E0601" | "E0602") {
+                        errors.push(d);
+                    }
+                }
+            }
         }
     }
 
@@ -2863,6 +2996,7 @@ struct FnChecker<'a> {
     trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: Option<&'a TypeEnv>,
     type_params: Vec<String>,
+    type_param_bounds: HashMap<String, std::collections::HashSet<MarkerTrait>>,
     self_type: Option<Type>,
     assoc_types: HashMap<String, Type>,
     current_fails: Vec<Type>,
@@ -2913,6 +3047,9 @@ impl<'a> FnChecker<'a> {
         let type_params = env
             .and_then(|e| e.fn_generics.get(fn_name).cloned())
             .unwrap_or_default();
+        let type_param_bounds = env
+            .and_then(|e| e.fn_marker_bounds.get(fn_name).cloned())
+            .unwrap_or_default();
         let current_fails = env
             .and_then(|e| e.fn_fails.get(fn_name).cloned())
             .unwrap_or_default();
@@ -2927,6 +3064,7 @@ impl<'a> FnChecker<'a> {
             trait_impls,
             env,
             type_params,
+            type_param_bounds,
             self_type: None,
             assoc_types: HashMap::new(),
             current_fails,
@@ -6357,17 +6495,96 @@ impl<'a> FnChecker<'a> {
                     }
                     return Type::Unit;
                 }
-                let expected_param_ty = match &args[0].kind {
+                let (expected_param_ty, async_worker_name) = match &args[0].kind {
                     ExprKind::Ident(fn_name) => {
                         if let Some(sig) = self.functions.get(fn_name) {
-                            if sig.is_async {
-                                self.errors.push(Diagnostic::error(
-                                    "E0264",
-                                    format!("cannot spawn async fn `{}` directly with `{}`", fn_name, callee),
-                                    args[0].span,
-                                ));
-                                None
-                            } else if sig.params.len() != 1 {
+                            if sig.is_extern && self.unsafe_depth == 0 {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0403",
+                                        format!(
+                                            // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                                            "spawning extern FFI worker `{}` in `{}` requires an `unsafe` block or `unsafe fn`",
+                                            fn_name, callee
+                                        ),
+                                        args[0].span,
+                                    )
+                                    .with_note(
+                                        "foreign functions cannot be verified by the Ichor compiler",
+                                        Some(sig.span),
+                                    ),
+                                );
+                            } else if sig.is_unsafe && self.unsafe_depth == 0 {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0402",
+                                        format!(
+                                            // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                            "spawning unsafe worker `{}` in `{}` requires an `unsafe` block or `unsafe fn`",
+                                            fn_name, callee
+                                        ),
+                                        args[0].span,
+                                    )
+                                    .with_note(
+                                        "caller must uphold the worker function's safety invariants inside `unsafe`",
+                                        Some(sig.span),
+                                    ),
+                                );
+                            }
+
+                            if let Some(worker_needs) =
+                                self.env.and_then(|e| e.fn_needs.get(fn_name)).cloned()
+                            {
+                                for eff in &worker_needs {
+                                    if is_scoped {
+                                        self.require_effect(
+                                            eff,
+                                            format!(
+                                                "worker function `{}` in `spawn_scoped` requires effect `{}` which is not provided or declared in `needs`",
+                                                fn_name, eff
+                                            ),
+                                            args[0].span,
+                                        );
+                                    } else {
+                                        self.errors.push(Diagnostic::error(
+                                            "E0500",
+                                            format!(
+                                                "detached worker function `{}` in `spawn_detached` cannot require effect `{}`",
+                                                fn_name, eff
+                                            ),
+                                            args[0].span,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            if let Some(worker_fails) =
+                                self.env.and_then(|e| e.fn_fails.get(fn_name)).cloned()
+                            {
+                                if !worker_fails.is_empty() {
+                                    let fail_list: Vec<String> =
+                                        worker_fails.iter().map(|t| t.to_string()).collect();
+                                    self.errors.push(
+                                        Diagnostic::error(
+                                            "E0226",
+                                            format!(
+                                                "worker function `{}` in `{}` declares `fails {}`, which cannot be propagated across `{}`",
+                                                fn_name,
+                                                callee,
+                                                fail_list.join(", "),
+                                                callee
+                                            ),
+                                            args[0].span,
+                                        )
+                                        .with_note(
+                                            "handle errors inside the worker function or report them via a Channel/Mutex before spawning",
+                                            Some(sig.span),
+                                        ),
+                                    );
+                                }
+                            }
+
+                            if sig.params.len() != 1 {
                                 self.errors.push(Diagnostic::error(
                                     "E0225",
                                     format!(
@@ -6376,34 +6593,14 @@ impl<'a> FnChecker<'a> {
                                     ),
                                     args[0].span,
                                 ));
-                                None
+                                (None, None)
                             } else {
-                                if let Some(worker_needs) =
-                                    self.env.and_then(|e| e.fn_needs.get(fn_name)).cloned()
-                                {
-                                    for eff in &worker_needs {
-                                        if is_scoped {
-                                            self.require_effect(
-                                                eff,
-                                                format!(
-                                                    "worker function `{}` in `spawn_scoped` requires effect `{}` which is not provided or declared in `needs`",
-                                                    fn_name, eff
-                                                ),
-                                                args[0].span,
-                                            );
-                                        } else {
-                                            self.errors.push(Diagnostic::error(
-                                                "E0500",
-                                                format!(
-                                                    "detached worker function `{}` in `spawn_detached` cannot require effect `{}`",
-                                                    fn_name, eff
-                                                ),
-                                                args[0].span,
-                                            ));
-                                        }
-                                    }
-                                }
-                                Some(sig.params[0].2.clone())
+                                let async_name = if sig.is_async {
+                                    Some(fn_name.clone())
+                                } else {
+                                    None
+                                };
+                                (Some(sig.params[0].2.clone()), async_name)
                             }
                         } else {
                             self.errors.push(Diagnostic::error(
@@ -6411,7 +6608,7 @@ impl<'a> FnChecker<'a> {
                                 format!("undefined worker function `{}` in `{}`", fn_name, callee),
                                 args[0].span,
                             ));
-                            None
+                            (None, None)
                         }
                     }
                     _ => {
@@ -6420,7 +6617,7 @@ impl<'a> FnChecker<'a> {
                             format!("`{}` expects a worker function identifier as its first argument", callee),
                             args[0].span,
                         ));
-                        None
+                        (None, None)
                     }
                 };
                 let actual_arg_ty = self.check_expr(&args[1], expected_param_ty.as_ref());
@@ -6436,21 +6633,43 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                 }
-                if self.check_concurrency_bounds && !actual_arg_ty.is_error() {
-                    let check_res = match &actual_arg_ty {
-                        Type::Ref {
-                            mutable: false,
-                            inner,
-                        } => check_type_sync(inner, self.structs, self.trait_impls),
-                        _ => check_type_send(&actual_arg_ty, self.structs, self.trait_impls),
+                if self.check_concurrency_bounds {
+                    let empty_enums = HashMap::new();
+                    let empty_sg = HashMap::new();
+                    let cctx = ConcurrencyCtx {
+                        structs: self.structs,
+                        enums: self.env.map(|e| &e.enums).unwrap_or(&empty_enums),
+                        trait_impls: self.trait_impls,
+                        struct_generics: self.env.map(|e| &e.struct_generics).unwrap_or(&empty_sg),
+                        type_param_bounds: &self.type_param_bounds,
                     };
-                    if let Err(violation) = check_res {
-                        self.errors.push(build_trait_violation_diagnostic(
-                            callee,
-                            &actual_arg_ty,
-                            &violation,
-                            args[1].span,
-                        ));
+                    if !actual_arg_ty.is_error() {
+                        let check_res = match &actual_arg_ty {
+                            Type::Ref {
+                                mutable: false,
+                                inner,
+                            } => check_type_sync(inner, &cctx),
+                            _ => check_type_send(&actual_arg_ty, &cctx),
+                        };
+                        if let Err(violation) = check_res {
+                            self.errors.push(build_trait_violation_diagnostic(
+                                callee,
+                                &actual_arg_ty,
+                                &violation,
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    if let Some(ref wname) = async_worker_name {
+                        let frame_ty = Type::Struct(format!("__AsyncFrame_{}", wname));
+                        if let Err(violation) = check_type_send(&frame_ty, &cctx) {
+                            self.errors.push(build_trait_violation_diagnostic(
+                                callee,
+                                &frame_ty,
+                                &violation,
+                                args[0].span,
+                            ));
+                        }
                     }
                 }
                 return Type::Unit;
@@ -6480,7 +6699,16 @@ impl<'a> FnChecker<'a> {
                 }
                 let val_ty = self.check_expr(&args[1], None);
                 if self.check_concurrency_bounds && !val_ty.is_error() {
-                    if let Err(violation) = check_type_send(&val_ty, self.structs, self.trait_impls) {
+                    let empty_enums = HashMap::new();
+                    let empty_sg = HashMap::new();
+                    let cctx = ConcurrencyCtx {
+                        structs: self.structs,
+                        enums: self.env.map(|e| &e.enums).unwrap_or(&empty_enums),
+                        trait_impls: self.trait_impls,
+                        struct_generics: self.env.map(|e| &e.struct_generics).unwrap_or(&empty_sg),
+                        type_param_bounds: &self.type_param_bounds,
+                    };
+                    if let Err(violation) = check_type_send(&val_ty, &cctx) {
                         self.errors.push(build_trait_violation_diagnostic(
                             "chan_send",
                             &val_ty,
@@ -6524,8 +6752,9 @@ impl<'a> FnChecker<'a> {
             | "sync_barrier_destroy" | "sync_sem_destroy" | "sync_sem_acquire"
             | "sync_latch_destroy" | "sync_latch_count_down" | "sync_latch_wait"
             | "sync_chan_destroy" | "sync_chan_close" | "task_rt_destroy"
-            | "task_rt_cancel" | "task_rt_handle_destroy"
-            | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy" => {
+            | "task_rt_cancel" | "task_rt_handle_destroy" | "task_rt_waker_wake"
+            | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy"
+            | "task_rt_scope_cancel" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Unit;
             }
@@ -6554,7 +6783,7 @@ impl<'a> FnChecker<'a> {
             "sync_mutex_try_lock" | "sync_rwlock_try_read_lock" | "sync_rwlock_try_write_lock"
             | "sync_barrier_wait" | "sync_sem_try_acquire" | "sync_latch_try_wait"
             | "sync_chan_is_closed" | "task_rt_is_cancelled"
-            | "task_rt_cancel_token_is_cancelled" => {
+            | "task_rt_cancel_token_is_cancelled" | "task_rt_scope_is_cancelled" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Bool;
             }
@@ -6606,7 +6835,7 @@ impl<'a> FnChecker<'a> {
             }
             "sync_sem_available" | "sync_latch_count"
             | "sync_chan_len" | "task_rt_worker_count" | "task_rt_steal_count"
-            | "task_rt_join" => {
+            | "task_rt_join" | "task_rt_scope_task_count" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::I64;
             }
@@ -6618,9 +6847,26 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::I64;
             }
-            "sync_chan_recv" | "sync_chan_try_recv" | "task_rt_try_join" => {
+            "sync_chan_recv" | "sync_chan_try_recv" | "task_rt_try_join"
+            | "task_rt_block_on_poll" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
                 return Type::I64;
+            }
+            "task_rt_default" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::U64;
+            }
+            "task_rt_scope_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_scope_spawn" | "task_rt_scope_spawn_poll" | "task_rt_scope_spawn_blocking" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
+                return Type::Unit;
+            }
+            "task_rt_scope_join_all" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::Unit;
             }
             "task_rt_cancel_token_create" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);

@@ -450,6 +450,7 @@ pub fn generate_c_cgus(
 
     // Emit typed pthread trampolines in the shared header
     let mut emitted_tramps: HashSet<String> = HashSet::new();
+    let mut emitted_poll_tramps: HashSet<String> = HashSet::new();
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
@@ -471,6 +472,25 @@ pub fn generate_c_cgus(
                                 let _ = writeln!(hdr, "    ichor_fn_{}(__val);", wname);
                                 hdr.push_str("    return NULL;\n}\n\n");
                             }
+                        }
+                    }
+                    let poll_worker = callee
+                        .strip_prefix("__ichor_fn_addr___poll_")
+                        .or_else(|| callee.strip_prefix("sync_scope_spawn_async::"))
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"));
+                    if let Some(wname) = poll_worker {
+                        if emitted_poll_tramps.insert(wname.to_string()) {
+                            let _ = writeln!(
+                                hdr,
+                                "static __attribute__((unused)) int64_t __ichor_poll_tramp_{}(uint64_t __frame_ptr, uint64_t __waker) {{",
+                                wname
+                            );
+                            let _ = writeln!(
+                                hdr,
+                                "    return ichor_fn___poll_{}((ichor_struct___AsyncFrame_{}*)(uintptr_t)__frame_ptr, __waker);",
+                                wname, wname
+                            );
+                            hdr.push_str("}\n\n");
                         }
                     }
                 }
@@ -971,6 +991,7 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         }
     }
     let mut emitted_tramps = std::collections::HashSet::new();
+    let mut emitted_poll_tramps = std::collections::HashSet::new();
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
@@ -992,6 +1013,25 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
                                 let _ = writeln!(out, "    ichor_fn_{}(__val);", wname);
                                 out.push_str("    return NULL;\n}\n\n");
                             }
+                        }
+                    }
+                    let poll_worker = callee
+                        .strip_prefix("__ichor_fn_addr___poll_")
+                        .or_else(|| callee.strip_prefix("sync_scope_spawn_async::"))
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"));
+                    if let Some(wname) = poll_worker {
+                        if emitted_poll_tramps.insert(wname.to_string()) {
+                            let _ = writeln!(
+                                out,
+                                "static int64_t __ichor_poll_tramp_{}(uint64_t __frame_ptr, uint64_t __waker) {{",
+                                wname
+                            );
+                            let _ = writeln!(
+                                out,
+                                "    return ichor_fn___poll_{}((ichor_struct___AsyncFrame_{}*)(uintptr_t)__frame_ptr, __waker);",
+                                wname, wname
+                            );
+                            out.push_str("}\n\n");
                         }
                     }
                 }
@@ -1420,10 +1460,49 @@ fn emit_stmt(
         MirStmt::Call { dest, callee, args } => {
             if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
                 if let Some(d) = dest {
+                    if let Some(wname) = target_fn.strip_prefix("__poll_") {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (uint64_t)(uintptr_t)&__ichor_poll_tramp_{};",
+                            d, wname
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = (uint64_t)(uintptr_t)&ichor_fn_{};",
+                            d, target_fn
+                        );
+                    }
+                }
+                return;
+            }
+            if let Some(wname) = callee.strip_prefix("sync_scope_spawn_async::") {
+                if args.len() == 2 {
+                    let frame_cty = format!("ichor_struct___AsyncFrame_{}", wname);
                     let _ = writeln!(
                         out,
-                        "    _l{} = (uint64_t)(uintptr_t)&ichor_fn_{};",
-                        d, target_fn
+                        "    {{ {}* __fbox = ({}*)malloc(sizeof({})); *__fbox = {}; ichor_sync_scope_spawn_poll({}, (uint64_t)(uintptr_t)&__ichor_poll_tramp_{}, (void*)__fbox); }}",
+                        frame_cty,
+                        frame_cty,
+                        frame_cty,
+                        emit_operand(&args[1]),
+                        emit_operand(&args[0]),
+                        wname
+                    );
+                }
+                return;
+            }
+            if let Some(wname) = callee.strip_prefix("sync_detached_spawn_async::") {
+                if args.len() == 1 {
+                    let frame_cty = format!("ichor_struct___AsyncFrame_{}", wname);
+                    let _ = writeln!(
+                        out,
+                        "    {{ {}* __fbox = ({}*)malloc(sizeof({})); *__fbox = {}; ichor_sync_detached_spawn_poll((uint64_t)(uintptr_t)&__ichor_poll_tramp_{}, (void*)__fbox); }}",
+                        frame_cty,
+                        frame_cty,
+                        frame_cty,
+                        emit_operand(&args[0]),
+                        wname
                     );
                 }
                 return;

@@ -177,22 +177,30 @@ fn transform_async_fn(
         }],
     };
 
-    // 3. Build poll function `fn __poll_<fn_name>(frame: &mut __AsyncFrame_<fn_name>) -> i64`
-    let mut poll_locals: Vec<LocalDecl> = vec![LocalDecl {
-        id: 0,
-        name: "__frame".to_string(),
-        ty: Type::Ref {
-            mutable: true,
-            inner: Box::new(frame_ty.clone()),
+    // 3. Build poll function `fn __poll_<fn_name>(frame: &mut __AsyncFrame_<fn_name>, waker: u64) -> i64`
+    let mut poll_locals: Vec<LocalDecl> = vec![
+        LocalDecl {
+            id: 0,
+            name: "__frame".to_string(),
+            ty: Type::Ref {
+                mutable: true,
+                inner: Box::new(frame_ty.clone()),
+            },
+            alias: AliasMeta {
+                noalias: true,
+                readonly: false,
+                nonnull: true,
+                dereferenceable_bytes: None,
+                is_owned_heap: false,
+            },
         },
-        alias: AliasMeta {
-            noalias: true,
-            readonly: false,
-            nonnull: true,
-            dereferenceable_bytes: None,
-            is_owned_heap: false,
+        LocalDecl {
+            id: 1,
+            name: "__waker".to_string(),
+            ty: Type::U64,
+            alias: AliasMeta::default(),
         },
-    }];
+    ];
 
     let frame_field = |fname: &str| -> Place {
         Place::Field {
@@ -400,11 +408,16 @@ fn transform_async_fn(
                     });
                     resume_targets.push((state_id, resume_bb));
 
-                    // Current block sets frame->__state = state_id and returns 0 (Pending)
+                    // Current block sets frame->__state = state_id, wakes waker for cooperative reschedule, and returns 0 (Pending)
                     poll_blocks[cur_bb_id].stmts.push(MirStmt::Assign(
                         frame_field("__state"),
                         Rvalue::Use(Operand::ConstInt(state_id, Type::I64)),
                     ));
+                    poll_blocks[cur_bb_id].stmts.push(MirStmt::Call {
+                        dest: None,
+                        callee: "task_rt_waker_wake".to_string(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    });
                     poll_blocks[cur_bb_id].terminator =
                         Terminator::Return(Some(Operand::ConstInt(0, Type::I64)));
 
@@ -451,11 +464,13 @@ fn transform_async_fn(
 
                     let poll_sub_bb = poll_blocks.len();
                     let pending_bb = poll_sub_bb + 1;
-                    let ready_bb = poll_sub_bb + 2;
+                    let check_cancel_bb = poll_sub_bb + 2;
+                    let cancelled_bb = poll_sub_bb + 3;
+                    let ready_bb = poll_sub_bb + 4;
 
                     poll_blocks[cur_bb_id].terminator = Terminator::Goto(poll_sub_bb);
 
-                    // poll_sub_bb: call __poll_<sub_fn>(&mut frame->__sub_<k>)
+                    // poll_sub_bb: call __poll_<sub_fn>(&mut frame->__sub_<k>, waker)
                     let sub_ref_tmp = alloc_poll_temp(
                         &mut poll_locals,
                         Type::Ref {
@@ -465,6 +480,7 @@ fn transform_async_fn(
                     );
                     let poll_res_tmp = alloc_poll_temp(&mut poll_locals, Type::I64);
                     let is_pending_tmp = alloc_poll_temp(&mut poll_locals, Type::Bool);
+                    let is_cancelled_tmp = alloc_poll_temp(&mut poll_locals, Type::Bool);
 
                     let poll_sub_stmts = vec![
                         MirStmt::Assign(
@@ -477,7 +493,10 @@ fn transform_async_fn(
                         MirStmt::Call {
                             dest: Some(poll_res_tmp),
                             callee: format!("__poll_{}", sub_fn),
-                            args: vec![Operand::Copy(Place::Local(sub_ref_tmp))],
+                            args: vec![
+                                Operand::Copy(Place::Local(sub_ref_tmp)),
+                                Operand::Copy(Place::Local(1)),
+                            ],
                         },
                         MirStmt::Assign(
                             Place::Local(is_pending_tmp),
@@ -494,17 +513,49 @@ fn transform_async_fn(
                         terminator: Terminator::Branch {
                             cond: Operand::Copy(Place::Local(is_pending_tmp)),
                             then_bb: pending_bb,
+                            else_bb: check_cancel_bb,
+                        },
+                        is_loop_header: false,
+                        loop_latch_target: None,
+                    });
+
+                    // pending_bb: return 0 (Pending)
+                    poll_blocks.push(BasicBlock {
+                        id: pending_bb,
+                        stmts: Vec::new(),
+                        terminator: Terminator::Return(Some(Operand::ConstInt(0, Type::I64))),
+                        is_loop_header: false,
+                        loop_latch_target: None,
+                    });
+
+                    // check_cancel_bb: if poll_res == 2 -> cancelled_bb else ready_bb
+                    poll_blocks.push(BasicBlock {
+                        id: check_cancel_bb,
+                        stmts: vec![MirStmt::Assign(
+                            Place::Local(is_cancelled_tmp),
+                            Rvalue::Binary(
+                                BinaryOp::Eq,
+                                Operand::Copy(Place::Local(poll_res_tmp)),
+                                Operand::ConstInt(2, Type::I64),
+                            ),
+                        )],
+                        terminator: Terminator::Branch {
+                            cond: Operand::Copy(Place::Local(is_cancelled_tmp)),
+                            then_bb: cancelled_bb,
                             else_bb: ready_bb,
                         },
                         is_loop_header: false,
                         loop_latch_target: None,
                     });
 
-                    // pending_bb: return 0
+                    // cancelled_bb: mark frame done (-1) and propagate 2 (Cancelled)
                     poll_blocks.push(BasicBlock {
-                        id: pending_bb,
-                        stmts: Vec::new(),
-                        terminator: Terminator::Return(Some(Operand::ConstInt(0, Type::I64))),
+                        id: cancelled_bb,
+                        stmts: vec![MirStmt::Assign(
+                            frame_field("__state"),
+                            Rvalue::Use(Operand::ConstInt(-1, Type::I64)),
+                        )],
+                        terminator: Terminator::Return(Some(Operand::ConstInt(2, Type::I64))),
                         is_loop_header: false,
                         loop_latch_target: None,
                     });
@@ -931,7 +982,7 @@ fn transform_async_fn(
 
     let poll_fn = MirFunction {
         name: format!("__poll_{}", fn_name),
-        params: vec![0],
+        params: vec![0, 1],
         return_type: Type::I64,
         multiversion: None,
         fast_math: orig.fast_math,
