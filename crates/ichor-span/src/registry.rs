@@ -85,6 +85,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0102", 102, "invalid_float_literal", "Invalid floating-point literal", DiagnosticCategory::Lexer),
     err("E0103", 103, "invalid_integer_literal", "Invalid integer literal", DiagnosticCategory::Lexer),
     err("E0104", 104, "unexpected_character", "Unexpected character in source input", DiagnosticCategory::Lexer),
+    err("E0105", 105, "unterminated_string_literal", "Unterminated string literal", DiagnosticCategory::Lexer),
 
     // --- Parser (E0110..E0119) ---
     err("E0110", 110, "unexpected_token", "Expected a specific token during parsing", DiagnosticCategory::Parser),
@@ -167,6 +168,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0402", 402, "c_compiler_failed", "External C compiler failed to compile generated C code", DiagnosticCategory::Codegen),
     err("E0403", 403, "c_compiler_invoke_error", "Failed to invoke external C compiler", DiagnosticCategory::Codegen),
     err("E0404", 404, "c_backend_missing_compiler", "No suitable C compiler found for C backend", DiagnosticCategory::Codegen),
+    err("E0405", 405, "unchecked_pointer_cast", "Unchecked raw pointer or reference cast requires an `unsafe` block", DiagnosticCategory::Type),
     err("E0410", 410, "native_codegen_error", "Native/LLVM backend code generation error", DiagnosticCategory::Codegen),
     err("E0411", 411, "native_object_write_error", "Failed to write native/LLVM object or IR file", DiagnosticCategory::Codegen),
     err("E0412", 412, "native_linker_failed", "Native/LLVM linker or toolchain invocation failed", DiagnosticCategory::Codegen),
@@ -192,6 +194,8 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0500", 500, "unhandled_effect", "Effect performed without a matching handler in scope", DiagnosticCategory::Effect),
     err("E0501", 501, "effect_signature_mismatch", "Effect operation arguments or return type do not match declaration", DiagnosticCategory::Effect),
     err("E0502", 502, "unknown_effect", "Reference to an undeclared effect", DiagnosticCategory::Effect),
+    err("E0503", 503, "missing_host_capability", "Package uses a host capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
+    err("E0504", 504, "invalid_capability_manifest", "Invalid or malformed `ichor.toml` capability manifest", DiagnosticCategory::Io),
 ];
 
 /// Looks up a diagnostic code in the central registry by its canonical string code (e.g. `"E0211"`).

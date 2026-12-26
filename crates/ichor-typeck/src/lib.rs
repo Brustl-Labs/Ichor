@@ -55,6 +55,7 @@ pub enum Type {
     Unit,
     Struct(String),
     Ref { mutable: bool, inner: Box<Type> },
+    RawPtr { mutable: bool, inner: Box<Type> },
     Box(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Simd { elem: Box<Type>, lanes: usize },
@@ -78,6 +79,7 @@ impl Type {
             | Type::Bool
             | Type::Unit
             | Type::Simd { .. }
+            | Type::RawPtr { .. }
             | Type::Error => true,
             Type::Ref { mutable: false, .. } => true,
             Type::Array { elem, .. } => elem.is_copy(),
@@ -161,6 +163,8 @@ impl fmt::Display for Type {
             Type::Struct(s) => write!(f, "{}", s),
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
+            Type::RawPtr { mutable: false, inner } => write!(f, "*const {}", inner),
+            Type::RawPtr { mutable: true, inner } => write!(f, "*mut {}", inner),
             Type::Box(inner) => write!(f, "Box<{}>", inner),
             Type::Array { elem, len } => write!(f, "[{}; {}]", elem, len),
             Type::Simd { elem, lanes } => write!(f, "Simd<{}, {}>", elem, lanes),
@@ -178,8 +182,19 @@ pub struct StructInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct StaticInfo {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
+    pub is_unsafe: bool,
+    pub is_extern: bool,
+    pub extern_abi: Option<String>,
     pub is_async: bool,
     pub params: Vec<(String, bool, Type)>,
     pub return_type: Type,
@@ -192,6 +207,7 @@ pub struct FnSig {
 pub struct TypedProgram {
     pub structs: HashMap<String, StructInfo>,
     pub functions: HashMap<String, FnSig>,
+    pub statics: HashMap<String, StaticInfo>,
     pub expr_types: HashMap<usize, Type>,
 }
 
@@ -261,6 +277,7 @@ fn check_program_impl(
 ) -> (TypedProgram, Vec<Diagnostic>) {
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
+    let mut statics = HashMap::new();
     let mut errors = Vec::new();
 
     let should_report = |idx: usize| -> bool {
@@ -444,12 +461,93 @@ fn check_program_impl(
                 f.name.clone(),
                 FnSig {
                     name: f.name.clone(),
+                    is_unsafe: f.is_unsafe,
+                    is_extern: false,
+                    extern_abi: None,
                     is_async: f.is_async,
                     params,
                     return_type,
                     multiversion,
                     fast_math,
                     span: f.span,
+                },
+            );
+        } else if let Item::ExternFn(ef) = item {
+            if functions.contains_key(&ef.name) {
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0201",
+                        format!("duplicate function definition `{}`", ef.name),
+                        ef.span,
+                    ));
+                }
+                continue;
+            }
+            let mut params = Vec::new();
+            for p in &ef.params {
+                match resolve_type(&p.ty, &structs) {
+                    Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+            let return_type = match &ef.return_type {
+                Some(rt) => match resolve_type(rt, &structs) {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        if should_report(idx) {
+                            errors.push(e);
+                        }
+                        Type::Unit
+                    }
+                },
+                None => Type::Unit,
+            };
+            functions.insert(
+                ef.name.clone(),
+                FnSig {
+                    name: ef.name.clone(),
+                    is_unsafe: true,
+                    is_extern: true,
+                    extern_abi: Some(ef.abi.clone()),
+                    is_async: false,
+                    params,
+                    return_type,
+                    multiversion: None,
+                    fast_math: false,
+                    span: ef.span,
+                },
+            );
+        } else if let Item::Static(st) = item {
+            if statics.contains_key(&st.name) {
+                if should_report(idx) {
+                    errors.push(Diagnostic::error(
+                        "E0201",
+                        format!("duplicate static definition `{}`", st.name),
+                        st.span,
+                    ));
+                }
+                continue;
+            }
+            let ty = match resolve_type(&st.ty, &structs) {
+                Ok(t) => t,
+                Err(e) => {
+                    if should_report(idx) {
+                        errors.push(e);
+                    }
+                    Type::I64
+                }
+            };
+            statics.insert(
+                st.name.clone(),
+                StaticInfo {
+                    name: st.name.clone(),
+                    mutable: st.mutable,
+                    ty,
+                    span: st.span,
                 },
             );
         }
@@ -460,13 +558,38 @@ fn check_program_impl(
             TypedProgram {
                 structs,
                 functions,
+                statics,
                 expr_types: HashMap::new(),
             },
             errors,
         );
     }
 
-    // Pass 2: check function bodies (parallelized across threads for large programs)
+    // Pass 2: check static initializers and function bodies (parallelized across threads for large programs)
+    let mut expr_types = HashMap::new();
+    for (idx, item) in program.items.iter().enumerate() {
+        if let Item::Static(st) = item {
+            if should_report(idx) {
+                if let Some(info) = statics.get(&st.name) {
+                    let mut checker = FnChecker::new(&structs, &functions, &statics, "", false);
+                    let init_ty = checker.check_expr(&st.init, Some(&info.ty));
+                    if init_ty != info.ty {
+                        checker.errors.push(Diagnostic::error(
+                            "E0205",
+                            format!(
+                                "type mismatch in `static {}`: expected `{}`, found `{}`",
+                                st.name, info.ty, init_ty
+                            ),
+                            st.init.span,
+                        ));
+                    }
+                    expr_types.extend(checker.expr_types);
+                    errors.extend(checker.errors);
+                }
+            }
+        }
+    }
+
     let fns: Vec<&FnDef> = program
         .items
         .iter()
@@ -476,8 +599,6 @@ fn check_program_impl(
             _ => None,
         })
         .collect();
-
-    let mut expr_types = HashMap::new();
 
     if fns.len() >= 32 {
         let num_threads = std::thread::available_parallelism()
@@ -490,11 +611,13 @@ fn check_program_impl(
             for chunk in fns.chunks(chunk_size) {
                 let structs_ref = &structs;
                 let funcs_ref = &functions;
+                let statics_ref = &statics;
                 handles.push(scope.spawn(move || {
                     let mut local_types = HashMap::new();
                     let mut local_errs = Vec::new();
                     for f in chunk {
-                        let mut checker = FnChecker::new(structs_ref, funcs_ref, &f.name);
+                        let mut checker =
+                            FnChecker::new(structs_ref, funcs_ref, statics_ref, &f.name, f.is_unsafe);
                         checker.check_fn(f);
                         local_types.extend(checker.expr_types);
                         local_errs.extend(checker.errors);
@@ -510,7 +633,7 @@ fn check_program_impl(
         }
     } else {
         for f in fns {
-            let mut checker = FnChecker::new(&structs, &functions, &f.name);
+            let mut checker = FnChecker::new(&structs, &functions, &statics, &f.name, f.is_unsafe);
             checker.check_fn(f);
             expr_types.extend(checker.expr_types);
             errors.extend(checker.errors);
@@ -521,6 +644,7 @@ fn check_program_impl(
         TypedProgram {
             structs,
             functions,
+            statics,
             expr_types,
         },
         errors,
@@ -615,6 +739,10 @@ fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<
             mutable: *mutable,
             inner: Box::new(resolve_type(inner, structs)?),
         }),
+        TypeExprKind::RawPtr { mutable, inner } => Ok(Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(resolve_type(inner, structs)?),
+        }),
         TypeExprKind::Box(inner) => Ok(Type::Box(Box::new(resolve_type(inner, structs)?))),
         TypeExprKind::Array { elem, len } => Ok(Type::Array {
             elem: Box::new(resolve_type(elem, structs)?),
@@ -653,6 +781,7 @@ fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<
 struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
     functions: &'a HashMap<String, FnSig>,
+    statics: &'a HashMap<String, StaticInfo>,
     expected_return: Type,
     in_async_fn: bool,
     return_type_span: Option<Span>,
@@ -660,13 +789,16 @@ struct FnChecker<'a> {
     expr_types: HashMap<usize, Type>,
     errors: Vec<Diagnostic>,
     loop_depth: usize,
+    unsafe_depth: usize,
 }
 
 impl<'a> FnChecker<'a> {
     fn new(
         structs: &'a HashMap<String, StructInfo>,
         functions: &'a HashMap<String, FnSig>,
+        statics: &'a HashMap<String, StaticInfo>,
         fn_name: &str,
+        is_unsafe: bool,
     ) -> Self {
         let (expected_return, in_async_fn) = functions
             .get(fn_name)
@@ -675,6 +807,7 @@ impl<'a> FnChecker<'a> {
         Self {
             structs,
             functions,
+            statics,
             expected_return,
             in_async_fn,
             return_type_span: None,
@@ -682,6 +815,7 @@ impl<'a> FnChecker<'a> {
             expr_types: HashMap::new(),
             errors: Vec::new(),
             loop_depth: 0,
+            unsafe_depth: if is_unsafe { 1 } else { 0 },
         }
     }
 
@@ -788,6 +922,19 @@ impl<'a> FnChecker<'a> {
                 self.insert(name.clone(), final_ty);
             }
             StmtKind::Assign { target, value } => {
+                if let ExprKind::Ident(name) = &target.kind {
+                    if self.lookup(name).is_none() {
+                        if let Some(st) = self.statics.get(name) {
+                            if !st.mutable {
+                                self.errors.push(Diagnostic::error(
+                                    "E0302",
+                                    format!("cannot assign to immutable static `{}`", name),
+                                    target.span,
+                                ));
+                            }
+                        }
+                    }
+                }
                 let target_ty = self.check_expr(target, None);
                 let val_ty = self.check_expr(value, Some(&target_ty));
                 if !target_ty.is_error() && !val_ty.is_error() && target_ty != val_ty {
@@ -901,27 +1048,51 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(t) => t,
                 None => {
-                    let candidates = self.scopes.iter().flat_map(|s| s.keys().map(|k| k.as_str()));
-                    let suggestions = suggest_near_names(name, candidates, 3);
-                    let mut diag = Diagnostic::error(
-                        "E0211",
-                        format!("undefined variable `{}`", name),
-                        expr.span,
-                    )
-                    .with_primary_label("not found in this scope");
-                    if let Some(note) = format_suggestion_note(&suggestions) {
-                        diag = diag.with_note(note, None);
-                    }
-                    if let Some(best) = suggestions.first() {
-                        diag = diag.with_fix(DiagnosticFix::new(
-                            format!("replace with `{}`", best),
+                    if let Some(st) = self.statics.get(name) {
+                        if st.mutable && self.unsafe_depth == 0 {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0404",
+                                    format!(
+                                        "use of mutable static `{}` requires an `unsafe` block or `unsafe fn`",
+                                        name
+                                    ),
+                                    expr.span,
+                                )
+                                .with_note(
+                                    "mutable global state can cause data races and aliasing violations",
+                                    Some(st.span),
+                                ),
+                            );
+                        }
+                        st.ty.clone()
+                    } else {
+                        let candidates = self
+                            .scopes
+                            .iter()
+                            .flat_map(|s| s.keys().map(|k| k.as_str()))
+                            .chain(self.statics.keys().map(|k| k.as_str()));
+                        let suggestions = suggest_near_names(name, candidates, 3);
+                        let mut diag = Diagnostic::error(
+                            "E0211",
+                            format!("undefined variable `{}`", name),
                             expr.span,
-                            best.clone(),
-                            FixApplicability::MaybeIncorrect,
-                        ));
+                        )
+                        .with_primary_label("not found in this scope");
+                        if let Some(note) = format_suggestion_note(&suggestions) {
+                            diag = diag.with_note(note, None);
+                        }
+                        if let Some(best) = suggestions.first() {
+                            diag = diag.with_fix(DiagnosticFix::new(
+                                format!("replace with `{}`", best),
+                                expr.span,
+                                best.clone(),
+                                FixApplicability::MaybeIncorrect,
+                            ));
+                        }
+                        self.errors.push(diag);
+                        Type::Error
                     }
-                    self.errors.push(diag);
-                    Type::Error
                 }
             },
             ExprKind::Error => Type::Error,
@@ -1068,6 +1239,22 @@ impl<'a> FnChecker<'a> {
                 match inner_ty {
                     Type::Ref { inner, .. } => *inner,
                     Type::Box(inner) => *inner,
+                    Type::RawPtr { inner, .. } => {
+                        if self.unsafe_depth == 0 {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0401",
+                                    "dereference of raw pointer requires an `unsafe` block or `unsafe fn`",
+                                    expr.span,
+                                )
+                                .with_note(
+                                    "raw pointers may be null, misaligned, or dangling",
+                                    None,
+                                ),
+                            );
+                        }
+                        *inner
+                    }
                     other => {
                         self.errors.push(Diagnostic::error(
                             "E0215",
@@ -1300,11 +1487,36 @@ impl<'a> FnChecker<'a> {
                 let from_ty = self.check_expr(inner, None);
                 match resolve_type(ty, self.structs) {
                     Ok(to_ty) => {
-                        if !from_ty.is_error()
-                            && !to_ty.is_error()
-                            && (!(from_ty.is_numeric() || from_ty == Type::Bool)
-                                || !to_ty.is_numeric())
-                        {
+                        let is_safe_cast =
+                            (from_ty.is_numeric() || from_ty == Type::Bool) && to_ty.is_numeric();
+                        let is_unchecked_cast = matches!(
+                            (&from_ty, &to_ty),
+                            (
+                                Type::Ref { .. } | Type::RawPtr { .. },
+                                Type::RawPtr { .. }
+                            ) | (Type::I64 | Type::U64, Type::RawPtr { .. })
+                                | (Type::RawPtr { .. }, Type::I64 | Type::U64)
+                        );
+                        if from_ty.is_error() || to_ty.is_error() || is_safe_cast {
+                            // Allowed in safe and unsafe contexts (or poisoned error type)
+                        } else if is_unchecked_cast {
+                            if self.unsafe_depth == 0 {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0405",
+                                        format!(
+                                            "unchecked cast from `{}` to `{}` requires an `unsafe` block or `unsafe fn`",
+                                            from_ty, to_ty
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_note(
+                                        "pointer and reference casts can bypass type and provenance safety",
+                                        None,
+                                    ),
+                                );
+                            }
+                        } else {
                             self.errors.push(Diagnostic::error(
                                 "E0224",
                                 format!("invalid cast from `{}` to `{}`", from_ty, to_ty),
@@ -1318,6 +1530,12 @@ impl<'a> FnChecker<'a> {
                         from_ty
                     }
                 }
+            }
+            ExprKind::UnsafeBlock(block) => {
+                self.unsafe_depth += 1;
+                let ty = self.check_block(block, expected);
+                self.unsafe_depth -= 1;
+                ty
             }
             ExprKind::Await(inner) => {
                 if !self.in_async_fn {
@@ -2914,6 +3132,38 @@ impl<'a> FnChecker<'a> {
             return Type::Error;
         };
 
+        if sig.is_extern && self.unsafe_depth == 0 {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0403",
+                    format!(
+                        "call to extern FFI function `{}` requires an `unsafe` block or `unsafe fn`",
+                        callee
+                    ),
+                    span,
+                )
+                .with_note(
+                    "foreign functions cannot be verified by the Ichor compiler",
+                    Some(sig.span),
+                ),
+            );
+        } else if sig.is_unsafe && self.unsafe_depth == 0 {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0402",
+                    format!(
+                        "call to unsafe function `{}` requires an `unsafe` block or `unsafe fn`",
+                        callee
+                    ),
+                    span,
+                )
+                .with_note(
+                    "caller must uphold the function's safety invariants inside `unsafe`",
+                    Some(sig.span),
+                ),
+            );
+        }
+
         if args.len() != sig.params.len() {
             self.errors.push(Diagnostic::error(
                 "E0225",
@@ -3002,6 +3252,13 @@ fn block_always_returns(block: &Block) -> bool {
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Return(_) => return true,
+            StmtKind::Expr(e) => {
+                if let ExprKind::UnsafeBlock(b) = &e.kind {
+                    if block_always_returns(b) {
+                        return true;
+                    }
+                }
+            }
             StmtKind::If {
                 then_block,
                 else_block: Some(eb),

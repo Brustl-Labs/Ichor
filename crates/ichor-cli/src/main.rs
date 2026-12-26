@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    check_file_with_options, collect_and_sort, compile_file, default_output_path, load_source_file,
-    parse_target_feature, render_diagnostics_formatted, Backend, CheckOptions, ColorMode,
-    CompileOptions, EmitKind, LtoMode, OutputFormat, PgoMode, RenderOptions,
-    DEFAULT_MAX_ERRORS_PER_FILE,
+    audit_package, check_file_with_options, check_package, collect_and_sort, compile_file,
+    default_output_path, load_source_file, parse_target_feature, render_diagnostics,
+    render_diagnostics_formatted, Backend, CheckOptions, ColorMode, CompileOptions, EmitKind,
+    LtoMode, OutputFormat, PgoMode, RenderOptions, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), String> {
@@ -49,6 +49,7 @@ fn print_usage() {
          \tichor build <file.ichor> [OPTIONS]\n\
          \tichor run   <file.ichor> [OPTIONS]\n\
          \tichor check <file.ichor> [--format=tty|compact|json|sarif] [--max-errors=N] [--color=auto|always|never] [--timings]\n\
+         \tichor audit [path/to/ichor.toml] [--write-lock]\n\
          \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
@@ -90,6 +91,46 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
+    }
+    if subcmd == "audit" {
+        let mut target: Option<PathBuf> = None;
+        let mut write_lock = false;
+        for arg in args.iter().skip(1) {
+            if arg == "--write-lock" {
+                write_lock = true;
+            } else if arg.starts_with('-') {
+                eprintln!("error: unknown option `{}` for `ichor audit`", arg);
+                return ExitCode::FAILURE;
+            } else if target.is_none() {
+                target = Some(PathBuf::from(arg));
+            } else {
+                eprintln!("error: unexpected argument `{}` for `ichor audit`", arg);
+                return ExitCode::FAILURE;
+            }
+        }
+        let manifest_path = match target {
+            Some(p) if p.is_dir() => p.join(MANIFEST_FILENAME),
+            Some(p) => p,
+            None => PathBuf::from(MANIFEST_FILENAME),
+        };
+        let manifest_src = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+        let manifest_name = manifest_path.display().to_string();
+        match audit_package(&manifest_path, write_lock) {
+            Ok((_graph, report, _lock)) => {
+                print!("{}", report);
+                match check_package(&manifest_path) {
+                    Ok(_) => return ExitCode::SUCCESS,
+                    Err(diags) => {
+                        eprint!("{}", render_diagnostics(&manifest_name, &manifest_src, &diags));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Err(diags) => {
+                eprint!("{}", render_diagnostics(&manifest_name, &manifest_src, &diags));
+                return ExitCode::FAILURE;
+            }
+        }
     }
     if !matches!(subcmd, "build" | "run" | "check") {
         eprintln!("error: unknown subcommand `{}`", subcmd);

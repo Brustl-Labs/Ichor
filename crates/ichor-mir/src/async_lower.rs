@@ -240,6 +240,7 @@ fn transform_async_fn(
         out_stmts: &mut Vec<MirStmt>,
     ) -> Place {
         match place {
+            Place::Static(name) => Place::Static(name.clone()),
             Place::Local(lid) => {
                 if local_is_unit[*lid] {
                     let tmp = poll_locals.len();

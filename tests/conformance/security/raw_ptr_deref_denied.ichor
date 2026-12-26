@@ -1,0 +1,10 @@
+// Expected error: E0401 (raw pointer dereference outside `unsafe`)
+fn read_raw(p: *const i64) -> i64 {
+    return *p;
+}
+
+fn main() -> i64 {
+    let x: i64 = 10;
+    let p: *const i64 = unsafe { &x as *const i64 };
+    return read_raw(p);
+}

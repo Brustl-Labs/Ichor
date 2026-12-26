@@ -9,7 +9,7 @@ pub mod typed;
 /// Keywords and reserved type names excluded from generated identifiers.
 pub const RESERVED_WORDS: &[&str] = &[
     "fn", "struct", "let", "mut", "if", "else", "while", "return", "break", "continue", "true",
-    "false", "as", "Box",
+    "false", "as", "unsafe", "extern", "static", "const", "Box",
 ];
 
 /// Generates a valid `.ichor` identifier that is never a keyword or `Box`.

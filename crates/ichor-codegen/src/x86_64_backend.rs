@@ -99,6 +99,7 @@ fn supports_type(ty: &Type) -> bool {
         | Type::U32
         | Type::F32
         | Type::F64
+        | Type::RawPtr { .. }
         | Type::Simd { .. }
         | Type::Error => false,
     }
@@ -308,7 +309,7 @@ const SYSV_ARG_REGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8
 fn direct_addr_taken_local(place: &Place) -> Option<LocalId> {
     match place {
         Place::Local(lid) => Some(*lid),
-        Place::Deref(_) => None,
+        Place::Static(_) | Place::Deref(_) => None,
         Place::Field {
             base, through_ptr, ..
         }
@@ -415,6 +416,7 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                     reads[*lid] += 1;
                 }
             }
+            Place::Static(_) => {}
             Place::Deref(lid) => {
                 weights[*lid] = weights[*lid].saturating_add(w);
                 mark(*lid);
@@ -818,6 +820,7 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
 fn place_mentions_local(place: &Place, lid: LocalId) -> bool {
     match place {
         Place::Local(l) | Place::Deref(l) => *l == lid,
+        Place::Static(_) => false,
         Place::Field { base, .. } => place_mentions_local(base, lid),
         Place::Index { base, index, .. } => {
             place_mentions_local(base, lid) || operand_mentions_local(index, lid)
@@ -1786,6 +1789,7 @@ fn try_resolve_direct_addr(
             Loc::Stack(off) => Some(DirectAddr::BaseDisp(Reg::Rbp, off)),
             Loc::Reg(_) => None,
         },
+        Place::Static(_) => None,
         Place::Deref(lid) => match layout.locs[*lid] {
             Loc::Reg(r) => Some(DirectAddr::BaseDisp(r, 0)),
             Loc::Stack(_) => None,
@@ -1899,6 +1903,9 @@ fn emit_place_addr_into(
             Loc::Stack(off) => asm.emit_lea_r_mem(dst, Reg::Rbp, off),
             Loc::Reg(_) => unreachable!("address-taken local must be on stack"),
         },
+        Place::Static(_) => {
+            unreachable!("statics are lowered by C backend")
+        }
         Place::Deref(lid) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),
             Loc::Stack(off) => asm.emit_mov_r_mem(dst, Reg::Rbp, off),

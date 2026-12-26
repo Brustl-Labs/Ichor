@@ -42,7 +42,7 @@ fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
         Type::F32 => types::F32,
         Type::F64 => types::F64,
         Type::Bool | Type::Unit | Type::Error => types::I8,
-        Type::Ref { .. } | Type::Box(_) => ptr_ty,
+        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) => ptr_ty,
         Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
     }
 }
@@ -872,6 +872,10 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                     .stack_addr(self.ptr_ty, self.local_slots[*lid], 0);
                 (addr, self.func.locals[*lid].ty.clone())
             }
+            Place::Static(_) => {
+                let zero = self.builder.ins().iconst(self.ptr_ty, 0);
+                (zero, Type::Unit)
+            }
             Place::Deref(lid) => {
                 let slot_addr = self
                     .builder
@@ -882,7 +886,9 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                     .ins()
                     .load(self.ptr_ty, MemFlags::trusted(), slot_addr, 0);
                 let inner_ty = match &self.func.locals[*lid].ty {
-                    Type::Ref { inner, .. } | Type::Box(inner) => (**inner).clone(),
+                    Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                        (**inner).clone()
+                    }
                     other => other.clone(),
                 };
                 (ptr, inner_ty)

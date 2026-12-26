@@ -158,6 +158,13 @@ impl Ansi {
 pub fn render_single_tty(diag: &Diagnostic, default_file: &str, source: &str, use_color: bool) -> String {
     let mut sources = HashMap::new();
     sources.insert(default_file.to_string(), source.to_string());
+    if let Some(f) = &diag.file {
+        if f != default_file {
+            if let Ok(s) = std::fs::read_to_string(f) {
+                sources.insert(f.clone(), s);
+            }
+        }
+    }
     render_single_tty_multi(diag, default_file, &sources, use_color)
 }
 

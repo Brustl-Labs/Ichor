@@ -48,9 +48,29 @@ pub struct AliasMeta {
 }
 
 #[derive(Debug, Clone)]
+pub struct MirExternFn {
+    pub abi: String,
+    pub name: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirStatic {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: Type,
+    pub init_int: i64,
+    pub init_float: f64,
+    pub init_bool: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MirProgram {
     pub structs: Vec<StructInfo>,
     pub layouts: HashMap<String, StructLayout>,
+    pub extern_fns: Vec<MirExternFn>,
+    pub statics: Vec<MirStatic>,
     pub functions: Vec<MirFunction>,
 }
 
@@ -104,6 +124,7 @@ pub enum MirStmt {
 #[derive(Debug, Clone)]
 pub enum Place {
     Local(LocalId),
+    Static(String),
     Deref(LocalId),
     Field {
         base: Box<Place>,
@@ -274,9 +295,12 @@ fn align_up(offset: usize, align: usize) -> usize {
 /// Shared by all native backends so memory layout is identical across Cranelift and LLVM.
 pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayout {
     match ty {
-        Type::I64 | Type::U64 | Type::F64 | Type::Ref { .. } | Type::Box(_) => {
-            TypeLayout { size: 8, align: 8 }
-        }
+        Type::I64
+        | Type::U64
+        | Type::F64
+        | Type::Ref { .. }
+        | Type::RawPtr { .. }
+        | Type::Box(_) => TypeLayout { size: 8, align: 8 },
         Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
         Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => {
@@ -476,6 +500,37 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     structs.sort_by(|a, b| a.name.cmp(&b.name));
     let mut layouts = compute_struct_layouts(&structs);
 
+    let mut extern_fns = Vec::new();
+    let mut statics = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::ExternFn(ef) => {
+                if let Some(sig) = typed.functions.get(&ef.name) {
+                    extern_fns.push(MirExternFn {
+                        abi: ef.abi.clone(),
+                        name: ef.name.clone(),
+                        params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
+                        return_type: sig.return_type.clone(),
+                    });
+                }
+            }
+            Item::Static(st) => {
+                if let Some(info) = typed.statics.get(&st.name) {
+                    let (init_int, init_float, init_bool) = eval_static_init(&st.init);
+                    statics.push(MirStatic {
+                        name: st.name.clone(),
+                        mutable: st.mutable,
+                        ty: info.ty.clone(),
+                        init_int,
+                        init_float,
+                        init_bool,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     let fns: Vec<&FnDef> = program
         .items
         .iter()
@@ -516,7 +571,25 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
     MirProgram {
         structs,
         layouts,
+        extern_fns,
+        statics,
         functions,
+    }
+}
+
+fn eval_static_init(expr: &Expr) -> (i64, f64, bool) {
+    match &expr.kind {
+        ExprKind::IntLit(v) => (*v, *v as f64, *v != 0),
+        ExprKind::FloatLit(v) => (*v as i64, *v, *v != 0.0),
+        ExprKind::BoolLit(b) => (if *b { 1 } else { 0 }, if *b { 1.0 } else { 0.0 }, *b),
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => {
+            let (i, f, b) = eval_static_init(inner);
+            (i.wrapping_neg(), -f, b)
+        }
+        _ => (0, 0.0, false),
     }
 }
 
@@ -853,8 +926,11 @@ impl<'a> MirBuilder<'a> {
     fn lower_place(&mut self, expr: &Expr) -> Place {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                let lid = self.lookup_var(name).expect("resolved variable");
-                Place::Local(lid)
+                if let Some(lid) = self.lookup_var(name) {
+                    Place::Local(lid)
+                } else {
+                    Place::Static(name.clone())
+                }
             }
             ExprKind::Deref(inner) => {
                 let op = self.lower_expr_no_move(inner);
@@ -882,10 +958,12 @@ impl<'a> MirBuilder<'a> {
                     .unwrap_or(Type::Unit);
                 let (struct_name, through_ptr) = match &base_ty {
                     Type::Struct(n) => (n.clone(), false),
-                    Type::Ref { inner, .. } | Type::Box(inner) => match inner.as_ref() {
-                        Type::Struct(n) => (n.clone(), true),
-                        _ => (String::new(), true),
-                    },
+                    Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                        match inner.as_ref() {
+                            Type::Struct(n) => (n.clone(), true),
+                            _ => (String::new(), true),
+                        }
+                    }
                     _ => (String::new(), false),
                 };
                 let base_place = self.lower_place(base);
@@ -903,13 +981,16 @@ impl<'a> MirBuilder<'a> {
                     .get(&base.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
-                let through_ptr = matches!(base_ty, Type::Ref { .. } | Type::Box(_));
+                let through_ptr =
+                    matches!(base_ty, Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_));
                 let array_len = match &base_ty {
                     Type::Array { len, .. } => Some(*len),
-                    Type::Ref { inner, .. } | Type::Box(inner) => match inner.as_ref() {
-                        Type::Array { len, .. } => Some(*len),
-                        _ => None,
-                    },
+                    Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                        match inner.as_ref() {
+                            Type::Array { len, .. } => Some(*len),
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 };
                 let base_place = self.lower_place(base);
@@ -938,8 +1019,10 @@ impl<'a> MirBuilder<'a> {
 
     fn lower_expr_no_move(&mut self, expr: &Expr) -> Operand {
         if let ExprKind::Ident(name) = &expr.kind {
-            let lid = self.lookup_var(name).expect("resolved variable");
-            return Operand::Copy(Place::Local(lid));
+            if let Some(lid) = self.lookup_var(name) {
+                return Operand::Copy(Place::Local(lid));
+            }
+            return Operand::Copy(Place::Static(name.clone()));
         }
         self.lower_expr(expr)
     }
@@ -958,13 +1041,16 @@ impl<'a> MirBuilder<'a> {
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
             ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
-                let lid = self.lookup_var(name).expect("resolved variable");
-                if self.locals[lid].ty.is_copy() {
-                    Operand::Copy(Place::Local(lid))
+                if let Some(lid) = self.lookup_var(name) {
+                    if self.locals[lid].ty.is_copy() {
+                        Operand::Copy(Place::Local(lid))
+                    } else {
+                        // Ownership transfers out; do not drop at original owner's scope exit
+                        self.live_drops.insert(lid, false);
+                        Operand::Move(lid)
+                    }
                 } else {
-                    // Ownership transfers out; do not drop at original owner's scope exit
-                    self.live_drops.insert(lid, false);
-                    Operand::Move(lid)
+                    Operand::Copy(Place::Static(name.clone()))
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -1267,6 +1353,9 @@ impl<'a> MirBuilder<'a> {
                 let tmp = self.alloc_temp(ty.clone());
                 self.push_stmt(MirStmt::Assign(Place::Local(tmp), Rvalue::Cast(val, ty)));
                 Operand::Copy(Place::Local(tmp))
+            }
+            ExprKind::UnsafeBlock(block) => {
+                self.lower_block(block).unwrap_or(Operand::Unit)
             }
             ExprKind::Await(inner) => {
                 let fut_ty = self

@@ -6,6 +6,10 @@ use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
     parse_target_feature, Backend, CodegenOptions, LtoMode, PgoMode, TargetConfig,
 };
+pub use ichor_manifest::{
+    discover_manifest, format_audit_report, CapabilitySet, HostCapability, Lockfile, Manifest,
+    PackageGraph, ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+};
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
     OutputFormat, RenderOptions, Span, DEFAULT_MAX_ERRORS_PER_FILE,
@@ -164,18 +168,35 @@ pub struct CompileResult {
     pub timings: PhaseTimings,
 }
 
-/// Resolves a module path like `["std", "alloc", "allocator"]` to a `.ichor` file path.
+/// Per-item provenance tracking for capability enforcement and multi-file diagnostics.
+#[derive(Debug, Clone)]
+struct ItemOrigin {
+    file_path: String,
+    is_std: bool,
+}
+
+/// Resolves a module path like `["std", "alloc", "allocator"]` or `["dep_pkg", "sub"]`
+/// to a `.ichor` file path.
 fn resolve_import_path(
     current_file: &Path,
     module_path: &[String],
     span: Span,
+    graph: Option<&PackageGraph>,
 ) -> Result<PathBuf, Diagnostic> {
     if module_path.is_empty() {
         return Err(Diagnostic::error(
             "E0120",
             "empty import path",
             span,
-        ));
+        )
+        .with_file(current_file.display().to_string()));
+    }
+
+    // 0. Check declared package dependencies in the active PackageGraph
+    if let Some(g) = graph {
+        if let Some(dep_file) = g.resolve_dependency_import(current_file, module_path) {
+            return Ok(dep_file);
+        }
     }
 
     let mut rel = PathBuf::new();
@@ -252,25 +273,33 @@ fn resolve_import_path(
             rel.display()
         ),
         span,
-    ))
+    )
+    .with_file(current_file.display().to_string()))
 }
 
-/// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s.
+/// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s,
+/// tracking per-item source file origin for capability checking.
 fn load_program_with_imports(
     entry_path: &Path,
+    graph: Option<&PackageGraph>,
     timings: &mut PhaseTimings,
-) -> Result<(Program, String), Vec<Diagnostic>> {
+) -> Result<(Program, Vec<ItemOrigin>, String), Vec<Diagnostic>> {
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
+    let mut merged_origins: Vec<ItemOrigin> = Vec::new();
     let mut next_expr_id: usize = 0;
     let mut combined_source = String::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         file_path: &Path,
+        is_std: bool,
+        graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
         merged_items: &mut Vec<Item>,
+        merged_origins: &mut Vec<ItemOrigin>,
         next_expr_id: &mut usize,
         combined_source: &mut String,
         timings: &mut PhaseTimings,
@@ -279,27 +308,40 @@ fn load_program_with_imports(
         if visited.contains(&canonical) {
             return Ok(());
         }
+        let file_str = file_path.display().to_string();
         if active_stack.contains(&canonical) {
             return Err(vec![Diagnostic::error(
                 "E0122",
                 format!("circular module import involving `{}`", file_path.display()),
                 Span::dummy(),
-            )]);
+            )
+            .with_file(&file_str)]);
         }
         active_stack.insert(canonical.clone());
 
         let source = load_source_file(file_path).map_err(|e| {
-            vec![Diagnostic::error("E0123", e, Span::dummy())]
+            vec![Diagnostic::error("E0123", e, Span::dummy()).with_file(&file_str)]
         })?;
         combined_source.push_str(&source);
         combined_source.push('\n');
 
         let t = Instant::now();
-        let tokens = ichor_lexer::lex(&source)?;
+        let tokens = ichor_lexer::lex(&source).map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| d.with_file(&file_str))
+                .collect::<Vec<_>>()
+        })?;
         timings.lex_us += t.elapsed().as_micros();
 
         let t = Instant::now();
-        let (prog, updated_id) = ichor_parser::parse_with_id_offset(&tokens, *next_expr_id)?;
+        let (prog, updated_id) =
+            ichor_parser::parse_with_id_offset(&tokens, *next_expr_id).map_err(|diags| {
+                diags
+                    .into_iter()
+                    .map(|d| d.with_file(&file_str))
+                    .collect::<Vec<_>>()
+            })?;
         *next_expr_id = updated_id;
         timings.parse_us += t.elapsed().as_micros();
 
@@ -308,13 +350,18 @@ fn load_program_with_imports(
         for item in prog.items {
             match item {
                 Item::Import(imp) => {
-                    let target = resolve_import_path(file_path, &imp.path, imp.span)
+                    let target_is_std =
+                        is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
+                    let target = resolve_import_path(file_path, &imp.path, imp.span, graph)
                         .map_err(|d| vec![d])?;
                     visit(
                         &target,
+                        target_is_std,
+                        graph,
                         visited,
                         active_stack,
                         merged_items,
+                        merged_origins,
                         next_expr_id,
                         combined_source,
                         timings,
@@ -324,7 +371,13 @@ fn load_program_with_imports(
             }
         }
 
-        merged_items.extend(own_items);
+        for item in own_items {
+            merged_items.push(item);
+            merged_origins.push(ItemOrigin {
+                file_path: file_str.clone(),
+                is_std,
+            });
+        }
         active_stack.remove(&canonical);
         visited.insert(canonical);
         Ok(())
@@ -332,26 +385,69 @@ fn load_program_with_imports(
 
     visit(
         entry_path,
+        false,
+        graph,
         &mut visited,
         &mut active_stack,
         &mut merged_items,
+        &mut merged_origins,
         &mut next_expr_id,
         &mut combined_source,
         timings,
     )?;
 
-    Ok((Program { items: merged_items }, combined_source))
+    Ok((Program { items: merged_items }, merged_origins, combined_source))
+}
+
+/// Verifies manifest-level and AST-level capabilities for all loaded items against the
+/// resolved `PackageGraph`.
+fn check_program_capabilities(
+    ast: &Program,
+    origins: &[ItemOrigin],
+    graph: &PackageGraph,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diags = ichor_manifest::check_manifest_capability_grants(graph);
+
+    let mut extern_fn_names: HashSet<String> = HashSet::new();
+    for item in &ast.items {
+        if let Item::ExternFn(ef) = item {
+            extern_fn_names.insert(ef.name.clone());
+        }
+    }
+
+    for (item, origin) in ast.items.iter().zip(origins.iter()) {
+        if origin.is_std {
+            continue;
+        }
+        if let Some(pkg) = graph.owner_of_file(Path::new(&origin.file_path)) {
+            ichor_manifest::check_item_capabilities(
+                item,
+                pkg,
+                &origin.file_path,
+                &extern_fn_names,
+                &mut diags,
+            );
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
 }
 
 /// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s
 /// with full error recovery so multiple independent syntax and import errors are collected.
 fn load_program_with_imports_lossy(
     entry_path: &Path,
+    graph: Option<&PackageGraph>,
     timings: &mut PhaseTimings,
-) -> (Program, String, Vec<Diagnostic>) {
+) -> (Program, Vec<ItemOrigin>, String, Vec<Diagnostic>) {
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
+    let mut merged_origins: Vec<ItemOrigin> = Vec::new();
     let mut next_expr_id: usize = 0;
     let mut combined_source = String::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -359,9 +455,12 @@ fn load_program_with_imports_lossy(
     #[allow(clippy::too_many_arguments)]
     fn visit(
         file_path: &Path,
+        is_std: bool,
+        graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
         merged_items: &mut Vec<Item>,
+        merged_origins: &mut Vec<ItemOrigin>,
         next_expr_id: &mut usize,
         combined_source: &mut String,
         diagnostics: &mut Vec<Diagnostic>,
@@ -418,44 +517,106 @@ fn load_program_with_imports_lossy(
         let mut own_items = Vec::new();
         for item in prog.items {
             match item {
-                Item::Import(imp) => match resolve_import_path(file_path, &imp.path, imp.span) {
-                    Ok(target) => visit(
-                        &target,
-                        visited,
-                        active_stack,
-                        merged_items,
-                        next_expr_id,
-                        combined_source,
-                        diagnostics,
-                        timings,
-                    ),
-                    Err(d) => diagnostics.push(d.with_file(file_str.clone())),
-                },
+                Item::Import(imp) => {
+                    let target_is_std =
+                        is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
+                    match resolve_import_path(file_path, &imp.path, imp.span, graph) {
+                        Ok(target) => visit(
+                            &target,
+                            target_is_std,
+                            graph,
+                            visited,
+                            active_stack,
+                            merged_items,
+                            merged_origins,
+                            next_expr_id,
+                            combined_source,
+                            diagnostics,
+                            timings,
+                        ),
+                        Err(d) => diagnostics.push(d.with_file(file_str.clone())),
+                    }
+                }
                 other => own_items.push(other),
             }
         }
 
-        merged_items.extend(own_items);
+        for item in own_items {
+            merged_items.push(item);
+            merged_origins.push(ItemOrigin {
+                file_path: file_str.clone(),
+                is_std,
+            });
+        }
         active_stack.remove(&canonical);
         visited.insert(canonical);
     }
 
     visit(
         entry_path,
+        false,
+        graph,
         &mut visited,
         &mut active_stack,
         &mut merged_items,
+        &mut merged_origins,
         &mut next_expr_id,
         &mut combined_source,
         &mut diagnostics,
         timings,
     );
 
-    (Program { items: merged_items }, combined_source, diagnostics)
+    (
+        Program { items: merged_items },
+        merged_origins,
+        combined_source,
+        diagnostics,
+    )
 }
 
-/// Runs static checking on a `.ichor` file, resolving any `import` declarations and
-/// recovering across syntax, type, and borrow errors in a single pass.
+/// Runs static checking on a package rooted at `manifest_path` (`ichor.toml`).
+pub fn check_package(manifest_path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve(manifest_path).map_err(|d| vec![d])?;
+    let entry = graph.root_package().entry_file.clone();
+    check_file_with_graph_and_options(&entry, Some(&graph), &CheckOptions::default())
+}
+
+/// Compiles a package rooted at `manifest_path` (`ichor.toml`).
+pub fn compile_package(
+    manifest_path: &Path,
+    options: &CompileOptions,
+) -> Result<CompileResult, Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve(manifest_path).map_err(|d| vec![d])?;
+    let entry = graph.root_package().entry_file.clone();
+    compile_file_with_graph(&entry, options, Some(&graph))
+}
+
+/// Audits a package rooted at `manifest_path` (`ichor.toml`), returning the resolved
+/// `PackageGraph`, human-readable audit report, and optional `Lockfile`.
+pub fn audit_package(
+    manifest_path: &Path,
+    write_lock: bool,
+) -> Result<(PackageGraph, String, Lockfile), Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve(manifest_path).map_err(|d| vec![d])?;
+    let report = format_audit_report(&graph);
+    let lock = Lockfile::from_graph(&graph);
+    if write_lock {
+        let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
+        if let Err(e) = std::fs::write(&lock_path, lock.to_toml_string()) {
+            return Err(vec![Diagnostic::error(
+                "E0504",
+                format!("failed to write `{}`: {}", lock_path.display(), e),
+                Span::dummy(),
+            )
+            .with_file(lock_path.display().to_string())]);
+        }
+    }
+    Ok((graph, report, lock))
+}
+
+/// Runs static checking on a `.ichor` file, resolving any `import` declarations,
+/// automatically enforcing the nearest ancestor `ichor.toml` capability manifest if present,
+/// and recovering across syntax, type, and borrow errors in a single pass.
 pub fn check_file(path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
     check_file_with_options(path, &CheckOptions::default())
 }
@@ -465,13 +626,31 @@ pub fn check_file_with_options(
     path: &Path,
     options: &CheckOptions,
 ) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    let graph = match discover_manifest(path) {
+        Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
+        None => None,
+    };
+    check_file_with_graph_and_options(path, graph.as_ref(), options)
+}
+
+fn check_file_with_graph_and_options(
+    path: &Path,
+    graph: Option<&PackageGraph>,
+    options: &CheckOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
     let entry_file = path.display().to_string();
 
-    let (ast, _, front_diags) = load_program_with_imports_lossy(path, &mut timings);
+    let (ast, origins, _, front_diags) = load_program_with_imports_lossy(path, graph, &mut timings);
     let mut collector = DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
     collector.extend(front_diags);
+
+    if let Some(g) = graph {
+        if let Err(cap_diags) = check_program_capabilities(&ast, &origins, g) {
+            collector.extend(cap_diags);
+        }
+    }
 
     let t = Instant::now();
     let (typed, type_diags) = ichor_typeck::check_program_lossy(&ast);
@@ -497,10 +676,23 @@ pub fn check_file_with_options(
     }
 }
 
-/// Runs the full compilation pipeline on a `.ichor` file, resolving any `import` declarations.
+/// Runs the full compilation pipeline on a `.ichor` file, resolving any `import` declarations
+/// and automatically enforcing the nearest ancestor `ichor.toml` capability manifest if present.
 pub fn compile_file(
     path: &Path,
     options: &CompileOptions,
+) -> Result<CompileResult, Vec<Diagnostic>> {
+    let graph = match discover_manifest(path) {
+        Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
+        None => None,
+    };
+    compile_file_with_graph(path, options, graph.as_ref())
+}
+
+fn compile_file_with_graph(
+    path: &Path,
+    options: &CompileOptions,
+    graph: Option<&PackageGraph>,
 ) -> Result<CompileResult, Vec<Diagnostic>> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
@@ -512,7 +704,11 @@ pub fn compile_file(
         return compile_source(&src, options);
     }
 
-    let (ast, combined_source) = load_program_with_imports(path, &mut timings)?;
+    let (ast, origins, combined_source) = load_program_with_imports(path, graph, &mut timings)?;
+
+    if let Some(g) = graph {
+        check_program_capabilities(&ast, &origins, g)?;
+    }
 
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {

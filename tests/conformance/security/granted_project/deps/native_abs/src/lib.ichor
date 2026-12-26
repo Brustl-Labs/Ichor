@@ -1,0 +1,5 @@
+extern "C" fn labs(x: i64) -> i64;
+
+fn ffi_abs(x: i64) -> i64 {
+    return unsafe { labs(x) };
+}
