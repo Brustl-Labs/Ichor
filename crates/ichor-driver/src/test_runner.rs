@@ -218,7 +218,7 @@ fn discover_unit_tests_in_file(
     file_path: &Path,
     prefix: &str,
 ) -> Result<(Vec<DiscoveredUnitTest>, bool), TestRunError> {
-    let source = crate::load_source_file(file_path).map_err(|e| TestRunError::Harness(e))?;
+    let source = crate::load_source_file(file_path).map_err(TestRunError::Harness)?;
     let file_str = file_path.display().to_string();
     let tokens = ichor_lexer::lex(&source).map_err(|diags| TestRunError::Compile {
         file: file_path.to_path_buf(),

@@ -710,9 +710,11 @@ fn collect_head_ctors(pat: &DeconstructedPat, out: &mut Vec<Ctor>) {
     }
 }
 
+type IntRangeList = Vec<(i128, i128)>;
+
 /// Splits integer ranges appearing in column 0 over `[min, max]` into elementary disjoint intervals,
 /// returning `(covered_intervals, uncovered_gaps)`.
-fn split_int_ranges(ctors: &[Ctor], min: i128, max: i128) -> (Vec<(i128, i128)>, Vec<(i128, i128)>) {
+fn split_int_ranges(ctors: &[Ctor], min: i128, max: i128) -> (IntRangeList, IntRangeList) {
     let mut intervals: Vec<(i128, i128)> = Vec::new();
     for c in ctors {
         if let Ctor::IntRange(lo, hi) = *c {
@@ -811,8 +813,8 @@ fn split_constructors(
         Type::Never => CtorSplit::Complete(Vec::new()),
         Type::Unit => CtorSplit::Complete(vec![Ctor::Unit]),
         Type::Bool => {
-            let has_false = present.iter().any(|c| *c == Ctor::Bool(false));
-            let has_true = present.iter().any(|c| *c == Ctor::Bool(true));
+            let has_false = present.contains(&Ctor::Bool(false));
+            let has_true = present.contains(&Ctor::Bool(true));
             if has_false && has_true {
                 CtorSplit::Complete(vec![Ctor::Bool(false), Ctor::Bool(true)])
             } else {
@@ -1079,10 +1081,8 @@ fn find_witnesses(
                 return Vec::new();
             }
             let has_explicit_ctors = matrix.iter().any(|r| {
-                r.first().is_some_and(|p| match p {
-                    DeconstructedPat::Wildcard | DeconstructedPat::Empty => false,
-                    _ => true,
-                })
+                r.first()
+                    .is_some_and(|p| !matches!(p, DeconstructedPat::Wildcard | DeconstructedPat::Empty))
             });
             for mctor in missing {
                 if results.len() >= limit {

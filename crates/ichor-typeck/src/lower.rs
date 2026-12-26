@@ -160,13 +160,12 @@ pub fn program_needs_lowering(program: &Program) -> bool {
                     return true;
                 }
             }
-            Item::Const(c) => {
-                if type_expr_needs_lowering(&c.ty, &user_types)
-                    || expr_needs_lowering(&c.init, &user_types)
-                {
+            Item::Const(c)
+                if (type_expr_needs_lowering(&c.ty, &user_types)
+                    || expr_needs_lowering(&c.init, &user_types))
+                => {
                     return true;
                 }
-            }
             _ => {}
         }
     }

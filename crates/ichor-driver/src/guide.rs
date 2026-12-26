@@ -147,7 +147,7 @@ pub fn parse_guide_sections(markdown: &str) -> Vec<GuideSection> {
         if !in_fence && trimmed.starts_with('#') {
             let level = trimmed.chars().take_while(|c| *c == '#').count();
             let rest = trimmed[level..].trim();
-            if level >= 1 && level <= 6 && !rest.is_empty() {
+            if (1..=6).contains(&level) && !rest.is_empty() {
                 if let Some((heading, prev_level)) = current_heading.take() {
                     sections.push(GuideSection {
                         heading,

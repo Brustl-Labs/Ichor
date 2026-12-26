@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use crate::registry::{lookup_code, DiagnosticCodeInfo};
 
@@ -167,9 +168,9 @@ impl DiagnosticFix {
     }
 }
 
-/// Unified structured compiler diagnostic record.
+/// Heap-allocated inner payload of [`Diagnostic`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Diagnostic {
+pub struct DiagnosticInner {
     pub code: &'static str,
     pub severity: Severity,
     pub message: String,
@@ -179,6 +180,30 @@ pub struct Diagnostic {
     pub secondary_spans: Vec<LabeledSpan>,
     pub notes: Vec<DiagnosticNote>,
     pub fixes: Vec<DiagnosticFix>,
+}
+
+/// Unified structured compiler diagnostic record.
+///
+/// Stores its payload behind a `Box<DiagnosticInner>` so `Diagnostic` stays
+/// pointer-sized and can be returned directly in `Result<T, Diagnostic>`
+/// without inflating stack frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    inner: Box<DiagnosticInner>,
+}
+
+impl Deref for Diagnostic {
+    type Target = DiagnosticInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for Diagnostic {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 impl Diagnostic {
@@ -194,15 +219,17 @@ impl Diagnostic {
             code
         );
         Self {
-            code,
-            severity,
-            message: message.into(),
-            span,
-            file: None,
-            primary_label: None,
-            secondary_spans: Vec::new(),
-            notes: Vec::new(),
-            fixes: Vec::new(),
+            inner: Box::new(DiagnosticInner {
+                code,
+                severity,
+                message: message.into(),
+                span,
+                file: None,
+                primary_label: None,
+                secondary_spans: Vec::new(),
+                notes: Vec::new(),
+                fixes: Vec::new(),
+            }),
         }
     }
 

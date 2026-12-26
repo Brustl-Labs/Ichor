@@ -1,4 +1,4 @@
-.PHONY: help build test bootstrap fuzz-smoke sanitize fuzz-nightly
+.PHONY: help build lint test bootstrap fuzz-smoke sanitize fuzz-nightly
 
 # Toolchain-agnostic verification entry points for Brustl-Labs/Ichor.
 # CI workflows (.github/workflows/ci.yml and .github/workflows/nightly-qa.yml)
@@ -14,6 +14,9 @@ help:
 
 build:
 	@./scripts/verify.sh build
+
+lint:
+	@./scripts/verify.sh lint
 
 test:
 	@./scripts/verify.sh test

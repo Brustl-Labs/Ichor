@@ -2,7 +2,7 @@
 
 use core::fmt;
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionError {
@@ -218,7 +218,7 @@ pub struct IchorMap<K, V> {
 
 impl<K: Eq + Hash, V> IchorMap<K, V> {
     pub fn with_max_entries(max_entries: usize) -> Self {
-        let cap = (max_entries.min(64)).max(8).next_power_of_two();
+        let cap = max_entries.clamp(8, 64).next_power_of_two();
         let mut buckets = Vec::with_capacity(cap);
         for _ in 0..cap {
             buckets.push(Bucket::Empty);
@@ -241,9 +241,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
     }
 
     fn hash_key(&self, key: &K) -> usize {
-        let mut hasher = self.hash_builder.build_hasher();
-        key.hash(&mut hasher);
-        hasher.finish() as usize
+        self.hash_builder.hash_one(key) as usize
     }
 
     fn maybe_rehash(&mut self) {

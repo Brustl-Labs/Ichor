@@ -233,7 +233,7 @@ pub fn token_stream_strategy(max_len: usize) -> VecStrategy<TokenKindStrategy> {
 #[derive(Debug, Clone, Copy)]
 pub struct InvalidLexInputStrategy;
 
-fn shrink_string(s: &String) -> Vec<String> {
+fn shrink_string(s: &str) -> Vec<String> {
     if s.len() <= 1 {
         return Vec::new();
     }
@@ -274,6 +274,6 @@ impl Strategy for InvalidLexInputStrategy {
                 format!("let a = 1; {} /* {}", ch1, ch2)
             }
         };
-        CandidateTree::new(bad, shrink_string)
+        CandidateTree::new(bad, |src| shrink_string(src))
     }
 }

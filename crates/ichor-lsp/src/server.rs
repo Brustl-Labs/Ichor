@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use crate::db::{AnalysisDb, CancellationToken};
+use crate::db::{AnalysisDb, CancellationToken, Cancelled};
 use crate::handlers;
 use crate::protocol::*;
 use crate::text::{apply_content_changes, uri_to_path};
@@ -274,7 +274,9 @@ impl LspServer {
                 match handlers::handle_hover(&mut self.db, &params, token) {
                     Ok(Some(hover)) => Response::ok(req.id, serde_json::to_value(hover).unwrap()),
                     Ok(None) => Response::ok(req.id, Value::Null),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/definition" => {
@@ -284,7 +286,9 @@ impl LspServer {
                 match handlers::handle_definition(&mut self.db, &params, token) {
                     Ok(Some(loc)) => Response::ok(req.id, serde_json::to_value(loc).unwrap()),
                     Ok(None) => Response::ok(req.id, Value::Null),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/documentSymbol" => {
@@ -297,7 +301,9 @@ impl LspServer {
                 };
                 match handlers::handle_document_symbol(&mut self.db, &params, token) {
                     Ok(syms) => Response::ok(req.id, serde_json::to_value(syms).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "workspace/symbol" => {
@@ -310,7 +316,9 @@ impl LspServer {
                 };
                 match handlers::handle_workspace_symbol(&mut self.db, &params, token) {
                     Ok(syms) => Response::ok(req.id, serde_json::to_value(syms).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/foldingRange" => {
@@ -323,7 +331,9 @@ impl LspServer {
                 };
                 match handlers::handle_folding_range(&mut self.db, &params, token) {
                     Ok(ranges) => Response::ok(req.id, serde_json::to_value(ranges).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/completion" => {
@@ -332,7 +342,9 @@ impl LspServer {
                 };
                 match handlers::handle_completion(&mut self.db, &params, token) {
                     Ok(list) => Response::ok(req.id, serde_json::to_value(list).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/references" => {
@@ -341,7 +353,9 @@ impl LspServer {
                 };
                 match handlers::handle_references(&mut self.db, &params, token) {
                     Ok(locs) => Response::ok(req.id, serde_json::to_value(locs).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/prepareRename" => {
@@ -355,7 +369,9 @@ impl LspServer {
                 match handlers::handle_prepare_rename(&mut self.db, &params, token) {
                     Ok(Ok(res)) => Response::ok(req.id, serde_json::to_value(res).unwrap()),
                     Ok(Err((code, msg))) => Response::err(req.id, code, msg),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/rename" => {
@@ -365,7 +381,9 @@ impl LspServer {
                 match handlers::handle_rename(&mut self.db, &params, token) {
                     Ok(Ok(edit)) => Response::ok(req.id, serde_json::to_value(edit).unwrap()),
                     Ok(Err((code, msg))) => Response::err(req.id, code, msg),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/codeAction" => {
@@ -374,7 +392,9 @@ impl LspServer {
                 };
                 match handlers::handle_code_action(&mut self.db, &params, token) {
                     Ok(actions) => Response::ok(req.id, serde_json::to_value(actions).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             "textDocument/formatting" => {
@@ -383,7 +403,9 @@ impl LspServer {
                 };
                 match handlers::handle_formatting(&mut self.db, &params, token) {
                     Ok(edits) => Response::ok(req.id, serde_json::to_value(edits).unwrap()),
-                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
                 }
             }
             other => Response::err(

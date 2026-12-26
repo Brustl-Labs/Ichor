@@ -168,8 +168,7 @@ pub fn persist_regression_seed(
 
     // Keep single-line sanitized summary comment alongside the seed.
     let single_line: String = counterexample_summary
-        .replace('\r', " ")
-        .replace('\n', " ")
+        .replace(['\r', '\n'], " ")
         .chars()
         .take(160)
         .collect();

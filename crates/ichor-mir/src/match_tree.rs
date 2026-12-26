@@ -82,10 +82,9 @@ impl<'a> MirBuilder<'a> {
             self.collect_arm_binding_types(&arm.pat, &scrut_ty, &mut binding_tys);
             let mut locals = HashMap::new();
             for (name, bty) in binding_tys {
-                if !locals.contains_key(&name) {
-                    let lid = self.alloc_local(name.clone(), bty);
-                    locals.insert(name, lid);
-                }
+                locals
+                    .entry(name.clone())
+                    .or_insert_with(|| self.alloc_local(name, bty));
             }
             arm_infos.push(ArmCompileInfo {
                 body_bb: self.new_block(),
@@ -605,30 +604,29 @@ impl<'a> MirBuilder<'a> {
                             spec_rows.push(nr);
                         }
                     }
-                    PatternKind::StructVariant { path, fields, .. } => {
-                        if path.last().map(|s| s.as_str()) == Some(vinfo.name.as_str()) {
-                            let mut nr = row.clone();
-                            let mut sub = Vec::with_capacity(vinfo.fields.len());
-                            for (fname, _) in &vinfo.fields {
-                                if let Some((_, opt_sub)) = fields.iter().find(|(n, _)| n == fname)
-                                {
-                                    match opt_sub {
-                                        Some(sp) => sub.push(sp.clone()),
-                                        None => sub.push(Pattern {
-                                            kind: PatternKind::Binding {
-                                                name: fname.clone(),
-                                                mutable: false,
-                                            },
-                                            span: pat.span,
-                                        }),
-                                    }
-                                } else {
-                                    sub.push(wildcard_like(pat));
+                    PatternKind::StructVariant { path, fields, .. }
+                        if path.last().map(|s| s.as_str()) == Some(vinfo.name.as_str()) =>
+                    {
+                        let mut nr = row.clone();
+                        let mut sub = Vec::with_capacity(vinfo.fields.len());
+                        for (fname, _) in &vinfo.fields {
+                            if let Some((_, opt_sub)) = fields.iter().find(|(n, _)| n == fname) {
+                                match opt_sub {
+                                    Some(sp) => sub.push(sp.clone()),
+                                    None => sub.push(Pattern {
+                                        kind: PatternKind::Binding {
+                                            name: fname.clone(),
+                                            mutable: false,
+                                        },
+                                        span: pat.span,
+                                    }),
                                 }
+                            } else {
+                                sub.push(wildcard_like(pat));
                             }
-                            nr.cols.splice(col_idx..=col_idx, sub);
-                            spec_rows.push(nr);
                         }
+                        nr.cols.splice(col_idx..=col_idx, sub);
+                        spec_rows.push(nr);
                     }
                     _ => {}
                 }

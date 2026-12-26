@@ -166,7 +166,7 @@ impl NativeModuleArtifact {
         let mut call_fixups = Vec::with_capacity(fixups_count.min(16384));
         for _ in 0..fixups_count {
             let fixup_pos = read_u32(&mut pos)? as usize;
-            if fixup_pos.checked_add(4).map_or(true, |end| end > code.len()) {
+            if fixup_pos.checked_add(4).is_none_or(|end| end > code.len()) {
                 return Err("call fixup offset out of bounds in native module artifact".into());
             }
             let callee = read_str(&mut pos)?;
@@ -536,7 +536,7 @@ pub fn emit_elf64_bytes_with_options(
 
     for func in &mir.functions {
         // Align function entry to 16 bytes for better I-cache / branch prediction
-        while asm.pos() % 16 != 0 {
+        while !asm.pos().is_multiple_of(16) {
             asm.emit(&[0x90]); // nop
         }
         let off = asm.pos();
@@ -693,7 +693,7 @@ pub fn compile_module_artifact(
     let mut main_returns_unit: Option<bool> = None;
 
     for func in &mir.functions {
-        while asm.pos() % 16 != 0 {
+        while !asm.pos().is_multiple_of(16) {
             asm.emit(&[0x90]); // nop
         }
         let off = asm.pos();
@@ -784,7 +784,7 @@ pub fn link_module_artifacts(artifacts: &[NativeModuleArtifact]) -> Result<Vec<u
         if art.code.is_empty() && art.exports.is_empty() {
             continue;
         }
-        while asm.pos() % 16 != 0 {
+        while !asm.pos().is_multiple_of(16) {
             asm.emit(&[0x90]); // nop
         }
         let base_off = asm.pos();
@@ -1035,8 +1035,8 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
     for bb in &func.blocks {
         let mut mark_loop = |target: BlockId| {
             if target <= bb.id {
-                for id in target..=bb.id {
-                    block_weight[id] = block_weight[id].saturating_mul(16).min(1 << 20);
+                for weight in &mut block_weight[target..=bb.id] {
+                    *weight = weight.saturating_mul(16).min(1 << 20);
                 }
             }
         };
@@ -1542,11 +1542,11 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
 
     let frame_size: u32 = if use_frame_ptr {
         let mut fs = (total_stack + 15) & !15;
-        if !is_leaf && ((fs / 8 + callee_saved_used.len()) % 2 != 0) {
+        if !is_leaf && !(fs / 8 + callee_saved_used.len()).is_multiple_of(2) {
             fs += 8;
         }
         fs as u32
-    } else if !is_leaf && (callee_saved_used.len() % 2 == 0) {
+    } else if !is_leaf && callee_saved_used.len().is_multiple_of(2) {
         8
     } else {
         0
@@ -2115,6 +2115,7 @@ fn emit_operand_addr_into(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stmt(
     asm: &mut X64Emitter,
     stmt: &MirStmt,
@@ -2423,15 +2424,13 @@ fn emit_drop_local(
                 }
             }
         }
-        Type::Array { elem, len } => {
-            if elem.needs_drop(ctx.structs) {
-                if let Loc::Stack(base_off) = layout.locs[lid] {
-                    let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
-                    for i in 0..*len {
-                        let eoff = (i as i32) * elem_sz;
-                        asm.emit_lea_r_mem(Reg::Rax, Reg::Rbp, base_off + eoff);
-                        emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
-                    }
+        Type::Array { elem, len } if elem.needs_drop(ctx.structs) => {
+            if let Loc::Stack(base_off) = layout.locs[lid] {
+                let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
+                for i in 0..*len {
+                    let eoff = (i as i32) * elem_sz;
+                    asm.emit_lea_r_mem(Reg::Rax, Reg::Rbp, base_off + eoff);
+                    emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
                 }
             }
         }
@@ -2479,22 +2478,20 @@ fn emit_drop_ptr_value(
                 }
             }
         }
-        Type::Array { elem, len } => {
-            if elem.needs_drop(ctx.structs) {
-                let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
-                for i in 0..*len {
-                    let eoff = (i as i32) * elem_sz;
-                    asm.emit_push(addr_reg);
-                    asm.emit_alu_ri(5, Reg::Rsp, 8);
-                    if eoff > 0 {
-                        asm.emit_lea_r_mem(Reg::Rax, addr_reg, eoff);
-                    } else {
-                        asm.emit_mov_rr(Reg::Rax, addr_reg);
-                    }
-                    emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
-                    asm.emit_alu_ri(0, Reg::Rsp, 8);
-                    asm.emit_pop(addr_reg);
+        Type::Array { elem, len } if elem.needs_drop(ctx.structs) => {
+            let elem_sz = array_elem_stride(elem, ctx.layouts) as i32;
+            for i in 0..*len {
+                let eoff = (i as i32) * elem_sz;
+                asm.emit_push(addr_reg);
+                asm.emit_alu_ri(5, Reg::Rsp, 8);
+                if eoff > 0 {
+                    asm.emit_lea_r_mem(Reg::Rax, addr_reg, eoff);
+                } else {
+                    asm.emit_mov_rr(Reg::Rax, addr_reg);
                 }
+                emit_drop_ptr_value(asm, Reg::Rax, elem, ctx, call_fixups);
+                asm.emit_alu_ri(0, Reg::Rsp, 8);
+                asm.emit_pop(addr_reg);
             }
         }
         _ => {}
@@ -2502,6 +2499,7 @@ fn emit_drop_ptr_value(
 }
 
 /// Evaluates `rval` directly into `dst` (which may be a local's register or `Reg::Rax`).
+#[allow(clippy::too_many_arguments)]
 fn emit_rvalue_into(
     asm: &mut X64Emitter,
     rval: &Rvalue,
@@ -2604,6 +2602,7 @@ fn operand_is_reg(op: &Operand, reg: Reg, layout: &FnLayout) -> bool {
     matches!(op, Operand::Copy(Place::Local(l)) | Operand::Move(l) if layout.locs[*l] == Loc::Reg(reg))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_binary_into(
     asm: &mut X64Emitter,
     op: BinaryOp,

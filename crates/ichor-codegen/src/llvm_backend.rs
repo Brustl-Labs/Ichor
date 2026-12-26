@@ -321,7 +321,7 @@ fn generate_llvm_ir_for_cgu(
             bb.stmts.iter().any(|s| {
                 matches!(
                     s,
-                    MirStmt::Assign(_, Rvalue::SimdOp(SimdOp::CpuFeature(_)))
+                    MirStmt::Assign(_, Rvalue::SimdOp(sop)) if matches!(sop.as_ref(), SimdOp::CpuFeature(_))
                 )
             })
         })
@@ -923,7 +923,7 @@ fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction], is_intern
     // bit 4 (16): bmi1
     // bit 5 (32): bmi2
     let linkage = if is_internal { "internal " } else { "" };
-    let _ = write!(out, "define {}void @ichor_init_cpu_features() nounwind {{\n", linkage);
+    let _ = writeln!(out, "define {}void @ichor_init_cpu_features() nounwind {{", linkage);
     out.push_str(
         "entry:\n\
   ; Query CPUID leaf 1 (SSE4.2, OSXSAVE, AVX, FMA)\n\
@@ -2387,8 +2387,8 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
-            Type::Array { elem, len } => {
-                if elem.needs_drop(self.structs) {
+            Type::Array { elem, len }
+                if elem.needs_drop(self.structs) => {
                     let arr_ll_ty = llvm_type(ty);
                     for i in 0..*len {
                         let eptr = self.fresh();
@@ -2400,7 +2400,6 @@ impl<'a> FnEmitter<'a> {
                         self.emit_drop_ptr(&eptr, elem);
                     }
                 }
-            }
             _ => {}
         }
     }

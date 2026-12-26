@@ -113,7 +113,7 @@ pub fn format_cst(cst: &CstNode) -> String {
                     TriviaKind::Whitespace => {}
                     TriviaKind::LineComment | TriviaKind::DocComment | TriviaKind::BlockComment => {
                         if emitted_any {
-                            let nls = newline_run.min(2).max(1);
+                            let nls = newline_run.clamp(1, 2);
                             trim_trailing_spaces(&mut out);
                             for _ in 0..nls {
                                 out.push('\n');
@@ -137,11 +137,15 @@ pub fn format_cst(cst: &CstNode) -> String {
                         }
                     }
                 }
-                let nls = if is_closing {
-                    1
-                } else if prev_tok
-                    .map(|p| matches!(p.kind, TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket))
-                    .unwrap_or(false)
+                let nls = if is_closing
+                    || prev_tok
+                        .map(|p| {
+                            matches!(
+                                p.kind,
+                                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket
+                            )
+                        })
+                        .unwrap_or(false)
                 {
                     1
                 } else {

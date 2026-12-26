@@ -62,7 +62,7 @@ pub fn parse_proc_cpuinfo(content: &str) -> (String, Vec<String>) {
             if let Some((_, val)) = line.split_once(':') {
                 let raw_flags: Vec<&str> = val.split_whitespace().collect();
                 for &wanted in TRACKED_SIMD_FLAGS {
-                    if raw_flags.iter().any(|f| *f == wanted) {
+                    if raw_flags.contains(&wanted) {
                         simd_flags.push(wanted.to_string());
                     }
                 }

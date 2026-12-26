@@ -170,7 +170,7 @@ pub(crate) enum SsaRvalue {
         len: usize,
         elem_ty: Type,
     },
-    SimdOp(SsaSimdOp),
+    SimdOp(Box<SsaSimdOp>),
 }
 
 #[derive(Debug, Clone)]
@@ -1206,9 +1206,9 @@ pub(crate) fn construct_ssa(func: &MirFunction, addr_taken: &[bool]) -> (SsaFunc
                 len: *len,
                 elem_ty: elem_ty.clone(),
             },
-            Rvalue::SimdOp(sop) => {
-                SsaRvalue::SimdOp(rename_simd(sop, promotable, stacks, undef_val, vals, locals))
-            }
+            Rvalue::SimdOp(sop) => SsaRvalue::SimdOp(Box::new(rename_simd(
+                sop, promotable, stacks, undef_val, vals, locals,
+            ))),
         }
     }
 
@@ -1778,7 +1778,7 @@ pub(crate) fn destroy_ssa(ssa: &SsaFunction, func: &mut MirFunction) {
                 len: *len,
                 elem_ty: elem_ty.clone(),
             },
-            SsaRvalue::SimdOp(sop) => Rvalue::SimdOp(lower_simd(sop, v2l)),
+            SsaRvalue::SimdOp(sop) => Rvalue::SimdOp(Box::new(lower_simd(sop, v2l))),
         }
     };
 

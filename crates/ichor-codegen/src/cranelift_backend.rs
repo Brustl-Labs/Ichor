@@ -379,7 +379,7 @@ fn compile_mir_into_module(
                 builder.finalize();
             }
 
-            if let Some(dump) = clif_dump.as_deref_mut() {
+            if let Some(dump) = clif_dump {
                 dump.push_str(&format!("; main wrapper\n{}\n", ctx.func.display()));
             }
 
@@ -614,8 +614,8 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                     }
                 }
             }
-            Type::Array { elem, len } => {
-                if elem.needs_drop(self.structs) {
+            Type::Array { elem, len }
+                if elem.needs_drop(self.structs) => {
                     let elem_sz = layout_of(elem, &self.mir.layouts).size;
                     for i in 0..*len {
                         let off = (i * elem_sz) as i64;
@@ -627,7 +627,6 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                         self.lower_drop_addr(eaddr, elem);
                     }
                 }
-            }
             _ => {}
         }
     }

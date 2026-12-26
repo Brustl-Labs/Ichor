@@ -23,6 +23,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -35,6 +37,9 @@ jobs:
           echo "Detected fast linkers:"
           command -v mold && mold --version || true
           command -v ld.lld && ld.lld --version || true
+
+      - name: Run Clippy lints
+        run: ./scripts/verify.sh lint
 
       - name: Build workspace
         run: ./scripts/verify.sh build

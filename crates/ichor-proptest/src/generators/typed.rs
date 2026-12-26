@@ -77,9 +77,7 @@ impl Strategy for WellTypedProgramStrategy {
                 "    let bx: Box<i64> = box_new({});\n    let bx_val: i64 = *bx;\n",
                 bval
             ));
-            src.push_str(&format!(
-                "    let p = Pair {{ a: v0, b: bx_val }};\n    let total: i64 = add_ref(&p.a, p.b);\n    return total;\n"
-            ));
+            src.push_str("    let p = Pair { a: v0, b: bx_val };\n    let total: i64 = add_ref(&p.a, p.b);\n    return total;\n");
         } else {
             let last = num_locals - 1;
             src.push_str(&format!(

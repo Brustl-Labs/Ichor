@@ -375,11 +375,10 @@ fn program_needs_whole_program_lowering(prog: &Program) -> bool {
                     return true;
                 }
             }
-            Item::Const(c) => {
-                if expr_needs_whole_program_lowering(&c.init) {
+            Item::Const(c)
+                if expr_needs_whole_program_lowering(&c.init) => {
                     return true;
                 }
-            }
             _ => {}
         }
     }
@@ -585,9 +584,11 @@ fn cached_fn_sig_from_def(f: &FnDef) -> CachedFnSig {
 }
 
 fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<String>, bool) {
-    let mut sig = CachedModuleSignature::default();
-    sig.uses_normative = program_uses_normative_features(prog);
-    sig.needs_lowering = program_needs_whole_program_lowering(prog);
+    let mut sig = CachedModuleSignature {
+        uses_normative: program_uses_normative_features(prog),
+        needs_lowering: program_needs_whole_program_lowering(prog),
+        ..CachedModuleSignature::default()
+    };
     let mut fn_names = Vec::new();
     let mut has_statics = false;
 
@@ -1383,7 +1384,7 @@ fn resolve_symbols_from_signatures(
 
         for f in &sig.fn_sigs {
             let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
-            if modes.iter().any(|m| *m == ParamMode::Move)
+            if modes.contains(&ParamMode::Move)
                 || !f.generics.is_empty()
                 || !f.fails.is_empty()
                 || !f.needs.is_empty()
@@ -1844,7 +1845,13 @@ fn resolve_symbols_from_signatures(
                 continue;
             }
             let key = (ti.target_type.clone(), ti.trait_kind);
-            if trait_impls.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = trait_impls.entry(key) {
+                e.insert(TraitImplInfo {
+                        is_unsafe: ti.is_unsafe,
+                        is_negative: ti.is_negative,
+                        span: ti.span,
+                    });
+            } else {
                 errors.push(
                     Diagnostic::error(
                         "E0201",
@@ -1855,15 +1862,6 @@ fn resolve_symbols_from_signatures(
                         ti.span,
                     )
                     .with_file(file.clone()),
-                );
-            } else {
-                trait_impls.insert(
-                    key,
-                    TraitImplInfo {
-                        is_unsafe: ti.is_unsafe,
-                        is_negative: ti.is_negative,
-                        span: ti.span,
-                    },
                 );
             }
         }
@@ -2934,6 +2932,7 @@ impl IncrementalFrontend {
     }
 
     /// Executes or verifies `TypecheckFnBody(mod_id, fn_name)` (typeck + borrowck).
+    #[allow(clippy::too_many_arguments)]
     fn query_typecheck_fn_body(
         &self,
         mod_id: ModuleId,
@@ -3159,7 +3158,7 @@ impl IncrementalFrontend {
                         .map(|n| n.get())
                         .unwrap_or(1)
                         .min(frontier.len());
-                    let chunk_size = (frontier.len() + num_threads - 1) / num_threads;
+                    let chunk_size = frontier.len().div_ceil(num_threads);
                     std::thread::scope(|scope| {
                         let handles: Vec<_> = frontier
                             .chunks(chunk_size)
@@ -3286,7 +3285,7 @@ impl IncrementalFrontend {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(topo_order.len());
-            let chunk_size = (topo_order.len() + num_threads - 1) / num_threads;
+            let chunk_size = topo_order.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = topo_order
                     .chunks(chunk_size)
@@ -3328,7 +3327,7 @@ impl IncrementalFrontend {
                     .map(|n| n.get())
                     .unwrap_or(1)
                     .min(missing_mids.len());
-                let chunk_size = (missing_mids.len() + num_threads - 1) / num_threads;
+                let chunk_size = missing_mids.len().div_ceil(num_threads);
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = missing_mids
                         .chunks(chunk_size)
@@ -3442,7 +3441,7 @@ impl IncrementalFrontend {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(topo_order.len());
-            let chunk_size = (topo_order.len() + num_threads - 1) / num_threads;
+            let chunk_size = topo_order.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = topo_order
                     .chunks(chunk_size)
@@ -3483,7 +3482,7 @@ impl IncrementalFrontend {
                 .map(|n| n.get())
                 .unwrap_or(1)
                 .min(fn_work.len());
-            let chunk_size = (fn_work.len() + num_threads - 1) / num_threads;
+            let chunk_size = fn_work.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for chunk in fn_work.chunks(chunk_size) {

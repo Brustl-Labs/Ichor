@@ -118,7 +118,7 @@ impl BenchmarkReport {
                     self.host
                         .simd_flags
                         .iter()
-                        .map(|f| JsonValue::str_val(f))
+                        .map(JsonValue::str_val)
                         .collect(),
                 ),
             ),
@@ -354,7 +354,7 @@ fn compiler_to_json(c: &CompilerInfo) -> JsonValue {
         ("backend", JsonValue::opt_str(c.backend.as_deref())),
         (
             "flags",
-            JsonValue::Array(c.flags.iter().map(|f| JsonValue::str_val(f)).collect()),
+            JsonValue::Array(c.flags.iter().map(JsonValue::str_val).collect()),
         ),
         ("reason", JsonValue::opt_str(c.reason.as_deref())),
     ])
@@ -1006,18 +1006,16 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
 
         let mut rust_res = if let Some(ref rustc_bin) = rust_compiler.binary {
             let out_bin = wl_dir.join(format!("{}_rust", wl.name));
-            match compile_rust(Path::new(rustc_bin), &wl.rust_src, &out_bin) {
-                Ok(compile_ms) => {
-                    compiled_bins.push(("rust", out_bin, compile_ms));
-                    TargetResult {
-                        status: "pending".to_string(),
-                        reason: None,
-                        compile_ms: Some(compile_ms),
-                        runtime: None,
-                        stdout: None,
-                    }
+            {
+                let compile_ms = compile_rust(Path::new(rustc_bin), &wl.rust_src, &out_bin)?;
+                compiled_bins.push(("rust", out_bin, compile_ms));
+                TargetResult {
+                    status: "pending".to_string(),
+                    reason: None,
+                    compile_ms: Some(compile_ms),
+                    runtime: None,
+                    stdout: None,
                 }
-                Err(e) => return Err(e),
             }
         } else {
             TargetResult {
@@ -1031,23 +1029,21 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
 
         let mut ichor_res = if let Some(ref ichor_bin) = ichor_compiler.binary {
             let out_bin = wl_dir.join(format!("{}_ichor", wl.name));
-            match compile_ichor(
+            {
+                let compile_ms = compile_ichor(
                 Path::new(ichor_bin),
                 &ichor_compiler.flags,
                 &wl.ichor_src,
                 &out_bin,
-            ) {
-                Ok(compile_ms) => {
-                    compiled_bins.push(("ichor", out_bin, compile_ms));
-                    TargetResult {
-                        status: "pending".to_string(),
-                        reason: None,
-                        compile_ms: Some(compile_ms),
-                        runtime: None,
-                        stdout: None,
-                    }
+            )?;
+                compiled_bins.push(("ichor", out_bin, compile_ms));
+                TargetResult {
+                    status: "pending".to_string(),
+                    reason: None,
+                    compile_ms: Some(compile_ms),
+                    runtime: None,
+                    stdout: None,
                 }
-                Err(e) => return Err(e),
             }
         } else {
             TargetResult {
@@ -1062,18 +1058,16 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
         let mut blood_res = match (&blood_compiler.binary, &wl.blood_src) {
             (Some(blood_bin), Some(blood_src)) => {
                 let out_bin = wl_dir.join(format!("{}_blood", wl.name));
-                match compile_blood(Path::new(blood_bin), blood_src, &out_bin, &wl_dir) {
-                    Ok(compile_ms) => {
-                        compiled_bins.push(("blood", out_bin, compile_ms));
-                        TargetResult {
-                            status: "pending".to_string(),
-                            reason: None,
-                            compile_ms: Some(compile_ms),
-                            runtime: None,
-                            stdout: None,
-                        }
+                {
+                    let compile_ms = compile_blood(Path::new(blood_bin), blood_src, &out_bin, &wl_dir)?;
+                    compiled_bins.push(("blood", out_bin, compile_ms));
+                    TargetResult {
+                        status: "pending".to_string(),
+                        reason: None,
+                        compile_ms: Some(compile_ms),
+                        runtime: None,
+                        stdout: None,
                     }
-                    Err(e) => return Err(e),
                 }
             }
             (None, _) => TargetResult {

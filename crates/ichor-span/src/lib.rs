@@ -7,7 +7,7 @@ pub mod suggest;
 pub use collector::{collect_and_sort, DiagnosticCollector, DEFAULT_MAX_ERRORS_PER_FILE};
 pub use model::{
     clamp_char_boundary, line_col_info, span_to_source_pos, Diagnostic, DiagnosticFix,
-    DiagnosticNote, FixApplicability, LabeledSpan, Severity, SourcePos, Span,
+    DiagnosticInner, DiagnosticNote, FixApplicability, LabeledSpan, Severity, SourcePos, Span,
 };
 pub use registry::{
     is_valid_snake_case, lookup_by_name, lookup_code, DiagnosticCategory, DiagnosticCodeInfo,
@@ -23,6 +23,15 @@ pub use suggest::{damerau_levenshtein, format_suggestion_note, suggest_near_name
 mod tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn diagnostic_is_pointer_sized() {
+        assert!(
+            std::mem::size_of::<Diagnostic>() <= 16,
+            "Diagnostic should stay pointer-sized, got {} bytes",
+            std::mem::size_of::<Diagnostic>()
+        );
+    }
 
     #[test]
     fn renders_diagnostic_with_location() {
