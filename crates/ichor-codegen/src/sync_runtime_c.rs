@@ -972,6 +972,10 @@ ICHOR_RT_API uint64_t ichor_task_rt_create(int64_t num_workers) {
     atomic_init(&rt->active_tasks, 0);
 
     if (posix_memalign((void**)&rt->workers, 64, (size_t)num_workers * sizeof(ichor_worker_t)) != 0 || !rt->workers) {
+        pthread_cond_destroy(&rt->global_cv);
+        pthread_mutex_destroy(&rt->global_mu);
+        pthread_cond_destroy(&rt->blk_cv);
+        pthread_mutex_destroy(&rt->blk_mu);
         free(rt);
         return 0;
     }
@@ -984,7 +988,22 @@ ICHOR_RT_API uint64_t ichor_task_rt_create(int64_t num_workers) {
         atomic_init(&rt->workers[i].deque.bottom, 0);
     }
     for (int64_t i = 0; i < num_workers; ++i) {
-        pthread_create(&rt->workers[i].thread, NULL, ichor_worker_main, &rt->workers[i]);
+        if (pthread_create(&rt->workers[i].thread, NULL, ichor_worker_main, &rt->workers[i]) != 0) {
+            atomic_store_explicit(&rt->shutdown, 1, memory_order_release);
+            pthread_mutex_lock(&rt->global_mu);
+            pthread_cond_broadcast(&rt->global_cv);
+            pthread_mutex_unlock(&rt->global_mu);
+            for (int64_t j = 0; j < i; ++j) {
+                pthread_join(rt->workers[j].thread, NULL);
+            }
+            pthread_cond_destroy(&rt->global_cv);
+            pthread_mutex_destroy(&rt->global_mu);
+            pthread_cond_destroy(&rt->blk_cv);
+            pthread_mutex_destroy(&rt->blk_mu);
+            free(rt->workers);
+            free(rt);
+            return 0;
+        }
     }
     return (uint64_t)(uintptr_t)rt;
 }
@@ -1002,13 +1021,17 @@ ICHOR_RT_API void ichor_task_rt_destroy(uint64_t rt_h) {
         pthread_join(rt->workers[i].thread, NULL);
     }
 
-    pthread_mutex_lock(&rt->blk_mu);
-    pthread_cond_broadcast(&rt->blk_cv);
-    int64_t bcount = rt->blk_threads_count;
-    pthread_mutex_unlock(&rt->blk_mu);
-
-    for (int64_t i = 0; i < bcount; ++i) {
-        pthread_join(rt->blk_threads[i], NULL);
+    int64_t joined = 0;
+    for (;;) {
+        pthread_mutex_lock(&rt->blk_mu);
+        pthread_cond_broadcast(&rt->blk_cv);
+        if (joined >= rt->blk_threads_count) {
+            pthread_mutex_unlock(&rt->blk_mu);
+            break;
+        }
+        pthread_t tid = rt->blk_threads[joined++];
+        pthread_mutex_unlock(&rt->blk_mu);
+        pthread_join(tid, NULL);
     }
 
     pthread_cond_destroy(&rt->global_cv);
@@ -1081,16 +1104,39 @@ ICHOR_RT_API uint64_t ichor_task_rt_spawn_blocking(uint64_t rt_h, uint64_t fn_pt
     if (!t) return 0;
 
     pthread_mutex_lock(&rt->blk_mu);
-    if (rt->blk_tail) {
-        rt->blk_tail->next = t;
+    if (atomic_load_explicit(&rt->shutdown, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&rt->blk_mu);
+        pthread_cond_destroy(&t->cv);
+        pthread_mutex_destroy(&t->mu);
+        free(t);
+        return 0;
+    }
+    ichor_task_t* prev_tail = rt->blk_tail;
+    if (prev_tail) {
+        prev_tail->next = t;
         rt->blk_tail = t;
     } else {
         rt->blk_head = t;
         rt->blk_tail = t;
     }
     if (rt->blk_idle_threads == 0 && rt->blk_threads_count < rt->blk_max_threads) {
-        int64_t idx = rt->blk_threads_count++;
-        pthread_create(&rt->blk_threads[idx], NULL, ichor_blocking_worker_main, rt);
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, ichor_blocking_worker_main, rt) == 0) {
+            rt->blk_threads[rt->blk_threads_count++] = tid;
+        } else if (rt->blk_threads_count == 0) {
+            if (prev_tail) {
+                prev_tail->next = NULL;
+                rt->blk_tail = prev_tail;
+            } else {
+                rt->blk_head = NULL;
+                rt->blk_tail = NULL;
+            }
+            pthread_mutex_unlock(&rt->blk_mu);
+            pthread_cond_destroy(&t->cv);
+            pthread_mutex_destroy(&t->mu);
+            free(t);
+            return 0;
+        }
     }
     pthread_cond_signal(&rt->blk_cv);
     pthread_mutex_unlock(&rt->blk_mu);
@@ -1212,6 +1258,7 @@ ICHOR_RT_API void ichor_sync_rwlock_set(uint64_t h, int64_t v) {
 /* ======================== Structured Scope & Detached Pthread Spawning ======================== */
 
 typedef struct {
+    pthread_mutex_t mu;
     pthread_t* threads;
     size_t len;
     size_t cap;
@@ -1219,6 +1266,8 @@ typedef struct {
 
 ICHOR_RT_API uint64_t ichor_sync_scope_enter(void) {
     ichor_sync_scope_t* sc = (ichor_sync_scope_t*)calloc(1, sizeof(ichor_sync_scope_t));
+    if (!sc) return 0;
+    pthread_mutex_init(&sc->mu, NULL);
     return (uint64_t)(uintptr_t)sc;
 }
 
@@ -1228,10 +1277,12 @@ ICHOR_RT_API void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), v
         return;
     }
     ichor_sync_scope_t* sc = (ichor_sync_scope_t*)(uintptr_t)scope_h;
+    pthread_mutex_lock(&sc->mu);
     if (sc->len >= sc->cap) {
         size_t new_cap = sc->cap ? sc->cap * 2 : 8;
         pthread_t* next = (pthread_t*)realloc(sc->threads, new_cap * sizeof(pthread_t));
         if (!next) {
+            pthread_mutex_unlock(&sc->mu);
             fn(arg);
             return;
         }
@@ -1241,7 +1292,9 @@ ICHOR_RT_API void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), v
     pthread_t tid;
     if (pthread_create(&tid, NULL, fn, arg) == 0) {
         sc->threads[sc->len++] = tid;
+        pthread_mutex_unlock(&sc->mu);
     } else {
+        pthread_mutex_unlock(&sc->mu);
         fn(arg);
     }
 }
@@ -1249,9 +1302,18 @@ ICHOR_RT_API void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), v
 ICHOR_RT_API void ichor_sync_scope_join(uint64_t scope_h) {
     if (!scope_h) return;
     ichor_sync_scope_t* sc = (ichor_sync_scope_t*)(uintptr_t)scope_h;
-    for (size_t i = 0; i < sc->len; i++) {
-        pthread_join(sc->threads[i], NULL);
+    size_t idx = 0;
+    for (;;) {
+        pthread_mutex_lock(&sc->mu);
+        if (idx >= sc->len) {
+            pthread_mutex_unlock(&sc->mu);
+            break;
+        }
+        pthread_t tid = sc->threads[idx++];
+        pthread_mutex_unlock(&sc->mu);
+        pthread_join(tid, NULL);
     }
+    pthread_mutex_destroy(&sc->mu);
     free(sc->threads);
     free(sc);
 }
