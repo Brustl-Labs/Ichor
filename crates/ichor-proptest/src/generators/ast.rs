@@ -115,13 +115,16 @@ fn gen_struct(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> StructDef {
     let mut fields = Vec::with_capacity(n_fields);
     for f_idx in 0..n_fields {
         fields.push(FieldDef {
+            visibility: Visibility::Private,
             name: format!("f_{}", f_idx),
             ty: gen_type(rng, cfg.max_type_depth, cfg.max_array_len),
             span: DUMMY_SPAN,
         });
     }
     StructDef {
+        visibility: Visibility::Private,
         name,
+        type_params: Vec::new(),
         attrs: StructAttrs::default(),
         fields,
         span: DUMMY_SPAN,
@@ -147,10 +150,12 @@ fn gen_fn(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> FnDef {
     };
     let body = gen_block(rng, cfg, cfg.max_block_depth);
     FnDef {
+        visibility: Visibility::Private,
         attrs: Vec::new(),
         is_unsafe: false,
         is_async: false,
         name,
+        type_params: Vec::new(),
         params,
         return_type,
         body,
@@ -348,6 +353,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
                     .collect();
                 ExprKind::Call {
                     callee: gen_ident(rng),
+                    type_args: Vec::new(),
                     args,
                 }
             }
@@ -358,6 +364,7 @@ pub fn gen_expr(rng: &mut TestRng, depth: usize, max_array_len: usize) -> Expr {
                     .collect();
                 ExprKind::StructLit {
                     name: gen_type_ident(rng),
+                    type_args: Vec::new(),
                     fields,
                 }
             }

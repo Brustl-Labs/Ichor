@@ -14,6 +14,14 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Async => "async".into(),
         TokenKind::Await => "await".into(),
         TokenKind::Struct => "struct".into(),
+        TokenKind::Enum => "enum".into(),
+        TokenKind::Match => "match".into(),
+        TokenKind::Trait => "trait".into(),
+        TokenKind::Impl => "impl".into(),
+        TokenKind::For => "for".into(),
+        TokenKind::Pub => "pub".into(),
+        TokenKind::Mod => "mod".into(),
+        TokenKind::Use => "use".into(),
         TokenKind::Import => "import".into(),
         TokenKind::Let => "let".into(),
         TokenKind::Mut => "mut".into(),
@@ -59,6 +67,8 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::StarEq => "*=".into(),
         TokenKind::SlashEq => "/=".into(),
         TokenKind::Arrow => "->".into(),
+        TokenKind::FatArrow => "=>".into(),
+        TokenKind::Question => "?".into(),
         TokenKind::LParen => "(".into(),
         TokenKind::RParen => ")".into(),
         TokenKind::LBrace => "{".into(),
@@ -217,7 +227,7 @@ impl Strategy for InvalidLexInputStrategy {
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
         let bad = match rng.gen_inclusive_usize(0, 3) {
             0 => {
-                let ch = *rng.choose(&['$', '~', '`', '?', '\\']);
+                let ch = *rng.choose(&['$', '~', '`', '\\']);
                 let prefix = gen_ident(rng);
                 format!("fn {}() {{ {} }}", prefix, ch)
             }
@@ -234,7 +244,7 @@ impl Strategy for InvalidLexInputStrategy {
             }
             _ => {
                 let ch1 = *rng.choose(&['$', '~', '\\']);
-                let ch2 = *rng.choose(&['~', '`', '?']);
+                let ch2 = *rng.choose(&['~', '`', '$']);
                 format!("let a = 1; {} /* {}", ch1, ch2)
             }
         };

@@ -1,0 +1,26 @@
+/// Optional value type representing either `Some(T)` or `None`.
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub fn option_is_some<T>(opt: Option<T>) -> bool {
+    match opt {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fn option_is_none<T>(opt: Option<T>) -> bool {
+    match opt {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+pub fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
+    match opt {
+        Option::Some(v) => v,
+        Option::None => default,
+    }
+}

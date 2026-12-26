@@ -42,8 +42,12 @@ fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
         Type::F32 => types::F32,
         Type::F64 => types::F64,
         Type::Bool | Type::Unit | Type::Error => types::I8,
-        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) => ptr_ty,
-        Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
+        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) | Type::FnPtr { .. } => ptr_ty,
+        Type::Struct(_)
+        | Type::Enum(_)
+        | Type::Str
+        | Type::Array { .. }
+        | Type::Simd { .. } => ptr_ty,
     }
 }
 
@@ -456,8 +460,8 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 let (dst_addr, dst_ty) = self.lower_place_addr(place);
                 self.lower_rvalue_into(dst_addr, &dst_ty, rval);
             }
-            MirStmt::SimdStore { .. } => {
-                unreachable!("SIMD rejected by check_cranelift_supported");
+            MirStmt::CallIndirect { .. } | MirStmt::SimdStore { .. } => {
+                unreachable!("CallIndirect/SIMD routed to C/LLVM backend");
             }
         }
     }
@@ -981,7 +985,9 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 self.builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
                 Type::Bool,
             ),
-            Operand::Unit => (self.builder.ins().iconst(types::I8, 0), Type::Unit),
+            Operand::Unit | Operand::ConstStr(_) | Operand::FnAddr(_) => {
+                (self.builder.ins().iconst(types::I8, 0), Type::Unit)
+            }
             Operand::Copy(place) => {
                 let (addr, ty) = self.lower_place_addr(place);
                 let cty = clif_scalar_type(&ty, self.ptr_ty);

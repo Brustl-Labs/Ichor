@@ -71,8 +71,11 @@ fn check_trait_inner(
         | Type::F32
         | Type::F64
         | Type::Bool
+        | Type::Str
         | Type::Unit
         | Type::Simd { .. }
+        | Type::FnPtr { .. }
+        | Type::Enum(_)
         | Type::Error => Ok(()),
 
         Type::RawPtr { .. } => Err(TraitViolation {

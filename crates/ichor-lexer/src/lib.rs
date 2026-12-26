@@ -7,6 +7,14 @@ pub enum TokenKind {
     Async,
     Await,
     Struct,
+    Enum,
+    Match,
+    Trait,
+    Impl,
+    For,
+    Mod,
+    Pub,
+    Use,
     Import,
     Let,
     Mut,
@@ -55,7 +63,9 @@ pub enum TokenKind {
     MinusEq,
     StarEq,
     SlashEq,
-    Arrow, // ->
+    Arrow,    // ->
+    FatArrow, // =>
+    Question, // ?
 
     // Delimiters & Punctuation
     LParen,
@@ -181,6 +191,10 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 tokens.push(Token { kind: TokenKind::Hash, span: Span::new(pos, pos + 1) });
                 pos += 1;
             }
+            b'?' => {
+                tokens.push(Token { kind: TokenKind::Question, span: Span::new(pos, pos + 1) });
+                pos += 1;
+            }
             b'@' => {
                 tokens.push(Token { kind: TokenKind::At, span: Span::new(pos, pos + 1) });
                 pos += 1;
@@ -235,6 +249,9 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             b'=' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
                     tokens.push(Token { kind: TokenKind::EqEq, span: Span::new(pos, pos + 2) });
+                    pos += 2;
+                } else if pos + 1 < len && bytes[pos + 1] == b'>' {
+                    tokens.push(Token { kind: TokenKind::FatArrow, span: Span::new(pos, pos + 2) });
                     pos += 2;
                 } else {
                     tokens.push(Token { kind: TokenKind::Eq, span: Span::new(pos, pos + 1) });
@@ -416,6 +433,14 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "async" => TokenKind::Async,
                     "await" => TokenKind::Await,
                     "struct" => TokenKind::Struct,
+                    "enum" => TokenKind::Enum,
+                    "match" => TokenKind::Match,
+                    "trait" => TokenKind::Trait,
+                    "impl" => TokenKind::Impl,
+                    "for" => TokenKind::For,
+                    "mod" => TokenKind::Mod,
+                    "pub" => TokenKind::Pub,
+                    "use" => TokenKind::Use,
                     "import" => TokenKind::Import,
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,

@@ -207,7 +207,11 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                 });
             }
             Item::TraitImpl(ti) => sig.trait_impls.push(ti.clone()),
-            Item::Import(_) => {}
+            Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Mod(_)
+            | Item::Import(_) => {}
         }
     }
 
@@ -223,10 +227,12 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     h.write_usize(sig.fn_sigs.len());
     for f in &sig.fn_sigs {
         let dummy_fn = FnDef {
+            visibility: Visibility::Private,
             attrs: f.attrs.clone(),
             is_unsafe: f.is_unsafe,
             is_async: f.is_async,
             name: f.name.clone(),
+            type_params: Vec::new(),
             params: f.params.clone(),
             return_type: f.return_type.clone(),
             body: Block {
@@ -245,6 +251,7 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     h.write_usize(sig.statics.len());
     for st in &sig.statics {
         let dummy_st = StaticDef {
+            visibility: Visibility::Private,
             name: st.name.clone(),
             mutable: st.mutable,
             ty: st.ty.clone(),
@@ -693,10 +700,13 @@ fn resolve_symbols_from_signatures(
     (
         TypedProgram {
             structs,
+            enums: HashMap::new(),
             functions,
             statics,
             trait_impls,
             expr_types: HashMap::new(),
+            method_resolutions: HashMap::new(),
+            lowered_program: None,
         },
         errors,
     )

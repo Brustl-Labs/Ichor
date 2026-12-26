@@ -350,7 +350,29 @@ pub fn handle_document_symbol(
                     children: None,
                 });
             }
-            Item::TraitImpl(_) => {}
+            Item::Enum(e) => {
+                let r = doc.line_index.span_to_range(&doc.text, e.span);
+                symbols.push(DocumentSymbol {
+                    name: e.name.clone(),
+                    detail: Some("enum".to_string()),
+                    kind: SYMBOL_KIND_STRUCT,
+                    range: r,
+                    selection_range: r,
+                    children: None,
+                });
+            }
+            Item::Trait(t) => {
+                let r = doc.line_index.span_to_range(&doc.text, t.span);
+                symbols.push(DocumentSymbol {
+                    name: t.name.clone(),
+                    detail: Some("trait".to_string()),
+                    kind: SYMBOL_KIND_STRUCT,
+                    range: r,
+                    selection_range: r,
+                    children: None,
+                });
+            }
+            Item::Impl(_) | Item::Mod(_) | Item::TraitImpl(_) => {}
         }
     }
 

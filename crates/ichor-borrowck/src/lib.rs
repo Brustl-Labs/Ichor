@@ -50,6 +50,11 @@ fn check_borrows_impl(
     typed: &TypedProgram,
     item_mask: Option<&[bool]>,
 ) -> Result<(), Vec<Diagnostic>> {
+    let program = if item_mask.is_none() {
+        typed.lowered_program.as_ref().unwrap_or(program)
+    } else {
+        program
+    };
     let fns: Vec<&FnDef> = program
         .items
         .iter()
@@ -729,7 +734,7 @@ impl<'a> BorrowChecker<'a> {
                 .map(|(_, info)| info.origins.clone())
                 .unwrap_or_default(),
             ExprKind::Cast { expr: inner, .. } => self.infer_expr_origins(inner),
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 let mut out = BTreeSet::new();
                 if let Some(sig) = self.typed.functions.get(callee) {
                     if matches!(sig.return_type, Type::Ref { .. }) {
@@ -937,7 +942,7 @@ impl<'a> BorrowChecker<'a> {
                     BTreeSet::new()
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 self.check_call_with_holder(callee, args, holder)
             }
             _ => {
@@ -1341,6 +1346,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::StringLit(_)
             | ExprKind::UnitLit
             | ExprKind::Error => {}
             ExprKind::Ident(name) => {
@@ -1432,7 +1438,8 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. }
-            | ExprKind::Await(inner) => {
+            | ExprKind::Await(inner)
+            | ExprKind::Try(inner) => {
                 self.check_expr(inner, false);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -1486,7 +1493,7 @@ impl<'a> BorrowChecker<'a> {
                 }
                 self.check_expr(inner, true);
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 self.check_call_with_holder(callee, args, None);
             }
             ExprKind::SimdAssociatedCall { args, .. } => {
@@ -1565,8 +1572,196 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(base, true);
                 self.check_expr(index, false);
             }
-            ExprKind::UnsafeBlock(block) => {
+            ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) => {
                 self.check_block(block, false);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.check_expr(cond, false);
+                let saved_scopes = self.scopes.clone();
+                self.check_block(then_block, false);
+                let after_then = self.scopes.clone();
+                let then_diverges = block_diverges(then_block);
+                if let Some(eb) = else_block {
+                    self.scopes = saved_scopes.clone();
+                    self.check_block(eb, false);
+                    let after_else = self.scopes.clone();
+                    let else_diverges = block_diverges(eb);
+                    self.scopes = match (then_diverges, else_diverges) {
+                        (true, true) => saved_scopes,
+                        (true, false) => after_else,
+                        (false, true) => after_then,
+                        (false, false) => merge_branch_states(after_then, after_else),
+                    };
+                } else if then_diverges {
+                    self.scopes = saved_scopes;
+                } else {
+                    self.scopes = merge_branch_states(after_then, saved_scopes);
+                }
+            }
+            ExprKind::EnumVariant { fields, .. } => match fields {
+                EnumVariantInit::Unit => {}
+                EnumVariantInit::Tuple(exprs) => {
+                    for e in exprs {
+                        self.check_expr(e, false);
+                    }
+                }
+                EnumVariantInit::Struct(sfields) => {
+                    for (_, e) in sfields {
+                        self.check_expr(e, false);
+                    }
+                }
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                let scrut_ty = self
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                // If any arm binds non-Copy payload or scrutinee is non-Copy, checking scrutinee
+                // handles move/borrow semantics cleanly.
+                self.check_expr(scrutinee, false);
+                let saved_scopes = self.scopes.clone();
+                let mut merged: Option<Vec<HashMap<String, VarInfo>>> = None;
+                for arm in arms {
+                    self.scopes = saved_scopes.clone();
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern_vars(&arm.pattern, &scrut_ty);
+                    if let Some(guard) = &arm.guard {
+                        self.check_expr(guard, false);
+                    }
+                    self.check_expr(&arm.body, false);
+                    let scope_vars: Vec<String> = self
+                        .scopes
+                        .last()
+                        .map(|s| s.keys().cloned().collect())
+                        .unwrap_or_default();
+                    self.scopes.pop();
+                    for name in scope_vars {
+                        self.release_borrows_held_by(&name);
+                    }
+                    merged = Some(match merged {
+                        None => self.scopes.clone(),
+                        Some(prev) => merge_branch_states(prev, self.scopes.clone()),
+                    });
+                }
+                if let Some(m) = merged {
+                    self.scopes = m;
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                let autoref = self
+                    .typed
+                    .method_resolutions
+                    .get(&expr.id)
+                    .and_then(|(_, ar)| *ar);
+                let mut temp_holder = None;
+                if let Some(is_mut) = autoref {
+                    if let Some(name) = root_place_name(receiver) {
+                        let h = format!("__method_borrow_{}", expr.id);
+                        self.record_borrow(
+                            &name,
+                            if is_mut {
+                                BorrowKind::Mut
+                            } else {
+                                BorrowKind::Shared
+                            },
+                            Some(h.clone()),
+                            receiver.span,
+                        );
+                        temp_holder = Some(h);
+                    } else {
+                        self.check_expr(receiver, false);
+                    }
+                } else {
+                    self.check_expr(receiver, false);
+                }
+                for a in args {
+                    self.check_expr(a, false);
+                }
+                if let Some(h) = temp_holder {
+                    self.release_borrows_held_by(&h);
+                }
+            }
+            ExprKind::CallExpr { callee, args } => {
+                self.check_expr(callee, false);
+                for a in args {
+                    self.check_expr(a, false);
+                }
+            }
+            ExprKind::PathCall { args, .. } => {
+                for a in args {
+                    self.check_expr(a, false);
+                }
+            }
+            ExprKind::Closure { body, .. } => {
+                self.check_expr(body, false);
+            }
+        }
+    }
+
+    fn bind_pattern_vars(&mut self, pat: &Pattern, scrut_ty: &Type) {
+        let scope_depth = self.scopes.len().saturating_sub(1);
+        match pat {
+            Pattern::Wildcard(_)
+            | Pattern::IntLit(_, _)
+            | Pattern::BoolLit(_, _)
+            | Pattern::StringLit(_, _) => {}
+            Pattern::Ident {
+                name,
+                mutable,
+                span,
+            } => {
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if einfo
+                            .variants
+                            .iter()
+                            .any(|v| v.name == *name && v.fields.is_empty())
+                        {
+                            return;
+                        }
+                    }
+                }
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name.clone(),
+                        VarInfo {
+                            mutable: *mutable,
+                            ty: scrut_ty.clone(),
+                            state: VarState::Initialized,
+                            borrows: Vec::new(),
+                            origins: BTreeSet::new(),
+                            scope_depth,
+                            is_local: true,
+                            is_arena: is_arena_type(scrut_ty),
+                            decl_span: *span,
+                        },
+                    );
+                }
+            }
+            Pattern::Or(pats, _) => {
+                if let Some(first) = pats.first() {
+                    self.bind_pattern_vars(first, scrut_ty);
+                }
+            }
+            Pattern::Variant {
+                variant,
+                subpatterns,
+                ..
+            } => {
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if let Some(vinfo) = einfo.variants.iter().find(|v| v.name == *variant) {
+                            for (sp, (_, fty)) in subpatterns.iter().zip(vinfo.fields.iter()) {
+                                self.bind_pattern_vars(sp, fty);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1703,15 +1898,30 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::Await(e)
+        | ExprKind::Try(e)
         | ExprKind::FieldAccess { base: e, .. }
-        | ExprKind::ArrayRepeat { value: e, .. } => collect_expr_uses(e, out),
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Closure { body: e, .. } => collect_expr_uses(e, out),
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_expr_uses(lhs, out);
             collect_expr_uses(rhs, out);
         }
         ExprKind::Call { args, .. }
+        | ExprKind::PathCall { args, .. }
         | ExprKind::SimdAssociatedCall { args, .. }
         | ExprKind::ArrayLit(args) => {
+            for a in args {
+                collect_expr_uses(a, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_uses(receiver, out);
+            for a in args {
+                collect_expr_uses(a, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_uses(callee, out);
             for a in args {
                 collect_expr_uses(a, out);
             }
@@ -1721,12 +1931,45 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
                 collect_expr_uses(e, out);
             }
         }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(exprs) => {
+                for e in exprs {
+                    collect_expr_uses(e, out);
+                }
+            }
+            EnumVariantInit::Struct(sfields) => {
+                for (_, e) in sfields {
+                    collect_expr_uses(e, out);
+                }
+            }
+        },
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_uses(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_uses(g, out);
+                }
+                collect_expr_uses(&arm.body, out);
+            }
+        }
         ExprKind::Index { base, index } => {
             collect_expr_uses(base, out);
             collect_expr_uses(index, out);
         }
-        ExprKind::UnsafeBlock(block) => {
+        ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) => {
             collect_block_uses(block, out);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_expr_uses(cond, out);
+            collect_block_uses(then_block, out);
+            if let Some(eb) = else_block {
+                collect_block_uses(eb, out);
+            }
         }
         _ => {}
     }

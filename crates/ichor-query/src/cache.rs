@@ -253,6 +253,22 @@ impl BinWriter {
                 self.write_usize(*lanes);
                 self.write_type_expr(elem);
             }
+            TypeExprKind::Generic { name, args } => {
+                self.write_u8(8);
+                self.write_str(name);
+                self.write_u32(args.len() as u32);
+                for a in args {
+                    self.write_type_expr(a);
+                }
+            }
+            TypeExprKind::FnPtr { params, ret } => {
+                self.write_u8(9);
+                self.write_u32(params.len() as u32);
+                for p in params {
+                    self.write_type_expr(p);
+                }
+                self.write_type_expr(ret);
+            }
             TypeExprKind::Error => self.write_u8(7),
         }
     }
@@ -582,6 +598,24 @@ impl<'a> BinReader<'a> {
                 TypeExprKind::Simd { elem, lanes }
             }
             7 => TypeExprKind::Error,
+            8 => {
+                let name = self.read_str()?;
+                let n = self.read_u32()? as usize;
+                let mut args = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    args.push(self.read_type_expr(depth + 1)?);
+                }
+                TypeExprKind::Generic { name, args }
+            }
+            9 => {
+                let n = self.read_u32()? as usize;
+                let mut params = Vec::with_capacity(n.min(64));
+                for _ in 0..n {
+                    params.push(self.read_type_expr(depth + 1)?);
+                }
+                let ret = Box::new(self.read_type_expr(depth + 1)?);
+                TypeExprKind::FnPtr { params, ret }
+            }
             other => {
                 return Err(CacheLoadError::CorruptData(format!(
                     "invalid TypeExprKind tag {}",
@@ -661,6 +695,7 @@ impl<'a> BinReader<'a> {
                 let fty = self.read_type_expr(0)?;
                 let fspan = self.read_span()?;
                 fields.push(FieldDef {
+                    visibility: Visibility::Private,
                     name: fname,
                     ty: fty,
                     span: fspan,
@@ -668,7 +703,9 @@ impl<'a> BinReader<'a> {
             }
             let span = self.read_span()?;
             structs.push(StructDef {
+                visibility: Visibility::Private,
                 name,
+                type_params: Vec::new(),
                 attrs: StructAttrs {
                     repr,
                     align,

@@ -351,7 +351,20 @@ impl<'a> ItemCapChecker<'a> {
                     );
                 }
             }
-            Item::Struct(_) | Item::Import(_) => {}
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if m.is_unsafe {
+                        // SAFETY-REVIEW: diagnostic message denying `unsafe fn` declarations in impl blocks
+                        self.emit_unsafe_denied(&format!("declare `unsafe fn {}`", m.name), m.span);
+                    }
+                    self.check_block(&m.body);
+                }
+            }
+            Item::Struct(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Mod(_)
+            | Item::Import(_) => {}
         }
     }
 
@@ -405,7 +418,7 @@ impl<'a> ItemCapChecker<'a> {
                 self.emit_unsafe_denied("use an `unsafe` block", expr.span);
                 self.check_block(block);
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 if self.extern_fn_names.contains(callee) {
                     self.emit_ffi_denied(&format!("call extern FFI function `{}`", callee), expr.span);
                 }
@@ -453,10 +466,63 @@ impl<'a> ItemCapChecker<'a> {
                     self.check_expr(a);
                 }
             }
-            ExprKind::Await(inner) => self.check_expr(inner),
+            ExprKind::Await(inner) | ExprKind::Try(inner) => self.check_expr(inner),
+            ExprKind::CallExpr { callee, args } => {
+                self.check_expr(callee);
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.check_expr(receiver);
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::PathCall { args, .. } => {
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::EnumVariant { fields, .. } => match fields {
+                ichor_ast::EnumVariantInit::Unit => {}
+                ichor_ast::EnumVariantInit::Tuple(es) => {
+                    for e in es {
+                        self.check_expr(e);
+                    }
+                }
+                ichor_ast::EnumVariantInit::Struct(fs) => {
+                    for (_, e) in fs {
+                        self.check_expr(e);
+                    }
+                }
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_expr(scrutinee);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g);
+                    }
+                    self.check_expr(&arm.body);
+                }
+            }
+            ExprKind::Closure { body, .. } => self.check_expr(body),
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                self.check_expr(cond);
+                self.check_block(then_block);
+                if let Some(eb) = else_block {
+                    self.check_block(eb);
+                }
+            }
+            ExprKind::BlockExpr(b) => self.check_block(b),
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::StringLit(_)
             | ExprKind::UnitLit
             | ExprKind::Ident(_)
             | ExprKind::Error => {}

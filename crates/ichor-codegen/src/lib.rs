@@ -2,6 +2,7 @@ pub mod c_backend;
 pub mod cranelift_backend;
 pub mod linker;
 pub mod llvm_backend;
+pub mod std_runtime_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
@@ -315,27 +316,57 @@ pub fn compile_to_executable(
     }
 }
 
+fn type_needs_c_backend(ty: &ichor_typeck::Type) -> bool {
+    match ty {
+        ichor_typeck::Type::RawPtr { .. }
+        | ichor_typeck::Type::Str
+        | ichor_typeck::Type::FnPtr { .. } => true,
+        ichor_typeck::Type::Ref { inner, .. }
+        | ichor_typeck::Type::Box(inner)
+        | ichor_typeck::Type::Array { elem: inner, .. } => type_needs_c_backend(inner),
+        _ => false,
+    }
+}
+
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
     if !mir.extern_fns.is_empty() || !mir.statics.is_empty() {
         return true;
     }
+    for s in &mir.structs {
+        for (_, fty) in &s.fields {
+            if type_needs_c_backend(fty) {
+                return true;
+            }
+        }
+    }
     for func in &mir.functions {
+        if type_needs_c_backend(&func.return_type) {
+            return true;
+        }
         for l in &func.locals {
-            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. }) {
+            if type_needs_c_backend(&l.ty) {
                 return true;
             }
         }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
-                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("mem_")
-                        || callee.starts_with("sys_")
-                        || callee.starts_with("sync_")
-                        || callee.starts_with("task_rt_")
-                        || callee.starts_with("__ichor_fn_addr_")
-                    {
-                        return true;
+                match stmt {
+                    ichor_mir::MirStmt::CallIndirect { .. } => return true,
+                    ichor_mir::MirStmt::Call { callee, .. } => {
+                        if callee.starts_with("mem_")
+                            || callee.starts_with("sys_")
+                            || callee.starts_with("sync_")
+                            || callee.starts_with("task_rt_")
+                            || callee.starts_with("__ichor_fn_addr_")
+                            || callee.starts_with("rt_")
+                            || callee.starts_with("str_")
+                            || callee == "print_str"
+                            || callee == "println_str"
+                        {
+                            return true;
+                        }
                     }
+                    _ => {}
                 }
             }
         }

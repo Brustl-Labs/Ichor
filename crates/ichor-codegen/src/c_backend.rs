@@ -40,21 +40,49 @@ fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
+fn program_uses_std_rt_intrinsics(mir: &MirProgram) -> bool {
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    if callee.starts_with("rt_env_")
+                        || callee.starts_with("rt_fs_")
+                        || callee.starts_with("rt_proc_")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
-    let mut out = String::with_capacity(if needs_sys || needs_sync { 32768 } else { 8192 });
+    let needs_std_rt = program_uses_std_rt_intrinsics(mir);
+    let mut out = String::with_capacity(if needs_sys || needs_sync || needs_std_rt {
+        32768
+    } else {
+        8192
+    });
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    }
+    if needs_std_rt {
+        out.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
     out.push_str("#include <string.h>\n\n");
+    out.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
+    out.push('\n');
 
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
@@ -200,6 +228,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
         out.push('\n');
     }
+    if needs_std_rt {
+        out.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
+        out.push('\n');
+    }
 
     // Emit static globals
     for st in &mir.statics {
@@ -297,7 +329,13 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        out.push_str("int main(void) {\n");
+        if needs_std_rt {
+            out.push_str("int main(int argc, char** argv) {\n");
+            out.push_str("    ichor_rt_g_argc = argc;\n");
+            out.push_str("    ichor_rt_g_argv = argv;\n");
+        } else {
+            out.push_str("int main(void) {\n");
+        }
         match main_fn.return_type {
             Type::Unit => {
                 out.push_str("    ichor_fn_main();\n    return 0;\n");
@@ -398,8 +436,11 @@ fn mangle_type(ty: &Type) -> String {
         Type::F32 => "f32".into(),
         Type::F64 => "f64".into(),
         Type::Bool => "bool".into(),
+        Type::Str => "str".into(),
         Type::Unit | Type::Error => "unit".into(),
         Type::Struct(s) => format!("S_{}", s),
+        Type::Enum(e) => format!("E_{}", e),
+        Type::FnPtr { .. } => "fnptr".into(),
         Type::Ref { mutable: false, inner } => format!("R_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
         Type::RawPtr { mutable: false, inner } => format!("P_{}", mangle_type(inner)),
@@ -427,8 +468,10 @@ fn c_type(ty: &Type) -> String {
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
         Type::Bool => "bool".into(),
+        Type::Str => "ichor_str_t".into(),
         Type::Unit | Type::Error => "uint8_t".into(),
-        Type::Struct(s) => format!("ichor_struct_{}", s),
+        Type::Struct(s) | Type::Enum(s) => format!("ichor_struct_{}", s),
+        Type::FnPtr { .. } => "uintptr_t".into(),
         Type::Ref { mutable: false, inner } => format!("const {}*", c_type(inner)),
         Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
         Type::RawPtr { mutable: false, inner } => format!("const {}*", c_type(inner)),
@@ -673,7 +716,18 @@ fn emit_stmt(
                 other
                     if other.starts_with("sys_")
                         || other.starts_with("sync_")
-                        || other.starts_with("task_rt_") =>
+                        || other.starts_with("task_rt_")
+                        || other.starts_with("rt_")
+                        || matches!(
+                            other,
+                            "str_len"
+                                | "str_ptr"
+                                | "str_from_raw"
+                                | "str_eq"
+                                | "str_byte_at"
+                                | "print_str"
+                                | "println_str"
+                        ) =>
                 {
                     format!("ichor_{}", other)
                 }
@@ -685,6 +739,54 @@ fn emit_stmt(
                 let _ = writeln!(out, "    _l{} = {}({});", d, cname, arg_str.join(", "));
             } else {
                 let _ = writeln!(out, "    {}({});", cname, arg_str.join(", "));
+            }
+        }
+        MirStmt::CallIndirect { dest, callee, args } => {
+            let ret_c = match dest {
+                Some(d) if func.locals.get(*d).map(|l| l.ty != Type::Unit).unwrap_or(false) => {
+                    c_type(&func.locals[*d].ty)
+                }
+                _ => "void".to_string(),
+            };
+            let fn_ptr_params: Option<Vec<String>> = match callee {
+                Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
+                    match func.locals.get(*lid).map(|l| &l.ty) {
+                        Some(Type::FnPtr { params, .. }) => {
+                            Some(params.iter().map(c_type).collect())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let param_cs: Vec<String> = if let Some(ps) = fn_ptr_params {
+                ps
+            } else {
+                args.iter()
+                    .map(|a| c_type(&infer_operand_type(a, func)))
+                    .collect()
+            };
+            let params_sig = if param_cs.is_empty() {
+                "void".to_string()
+            } else {
+                param_cs.join(", ")
+            };
+            let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
+            let call_expr = format!(
+                "(({} (*)({}))({}))({})",
+                ret_c,
+                params_sig,
+                emit_operand(callee),
+                arg_str.join(", ")
+            );
+            if let Some(d) = dest {
+                if ret_c == "void" {
+                    let _ = writeln!(out, "    {};", call_expr);
+                } else {
+                    let _ = writeln!(out, "    _l{} = {};", d, call_expr);
+                }
+            } else {
+                let _ = writeln!(out, "    {};", call_expr);
             }
         }
         MirStmt::Assign(place, rval) => {
@@ -825,9 +927,46 @@ fn emit_operand(op: &Operand) -> String {
         Operand::ConstFloat(f, Type::F32) => format!("((float){:.9e})", *f as f32),
         Operand::ConstFloat(f, _) => format!("{:.17e}", f),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
+        Operand::ConstStr(s) => {
+            let mut esc = String::with_capacity(s.len() + 8);
+            for b in s.as_bytes() {
+                match *b {
+                    b'\\' => esc.push_str("\\\\"),
+                    b'"' => esc.push_str("\\\""),
+                    b'\n' => esc.push_str("\\n"),
+                    b'\r' => esc.push_str("\\r"),
+                    b'\t' => esc.push_str("\\t"),
+                    0x20..=0x7e => esc.push(*b as char),
+                    other => {
+                        let _ = write!(esc, "\\x{:02x}", other);
+                    }
+                }
+            }
+            format!("((ichor_str_t){{ \"{}\", {}LL }})", esc, s.len())
+        }
+        Operand::FnAddr(name) => format!("((uintptr_t)&ichor_fn_{})", name),
         Operand::Unit => "0".to_string(),
         Operand::Copy(p) => emit_place(p),
         Operand::Move(lid) => format!("_l{}", lid),
+    }
+}
+
+fn infer_operand_type(op: &Operand, func: &MirFunction) -> Type {
+    match op {
+        Operand::ConstInt(_, ty) | Operand::ConstFloat(_, ty) => ty.clone(),
+        Operand::ConstBool(_) => Type::Bool,
+        Operand::ConstStr(_) => Type::Str,
+        Operand::FnAddr(_) => Type::FnPtr {
+            params: Vec::new(),
+            ret: Box::new(Type::Unit),
+        },
+        Operand::Unit => Type::Unit,
+        Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => func
+            .locals
+            .get(*lid)
+            .map(|l| l.ty.clone())
+            .unwrap_or(Type::I64),
+        Operand::Copy(_) => Type::I64,
     }
 }
 

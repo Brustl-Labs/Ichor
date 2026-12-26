@@ -714,6 +714,64 @@ fn transform_async_fn(
                     }
                     poll_blocks[cur_bb_id].stmts.extend(out_stmts);
                 }
+                MirStmt::CallIndirect {
+                    dest,
+                    callee,
+                    args,
+                } => {
+                    let mut out_stmts = Vec::new();
+                    let new_callee = rewrite_operand(
+                        callee,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut out_stmts,
+                    );
+                    let new_args: Vec<Operand> = args
+                        .iter()
+                        .map(|a| {
+                            rewrite_operand(
+                                a,
+                                &frame_name,
+                                &orig.locals,
+                                &local_is_unit,
+                                &mut poll_locals,
+                                &mut out_stmts,
+                            )
+                        })
+                        .collect();
+                    if let Some(dest_lid) = dest {
+                        if local_is_unit[*dest_lid] {
+                            out_stmts.push(MirStmt::CallIndirect {
+                                dest: None,
+                                callee: new_callee,
+                                args: new_args,
+                            });
+                        } else {
+                            let tmp = alloc_poll_temp(
+                                &mut poll_locals,
+                                orig.locals[*dest_lid].ty.clone(),
+                            );
+                            out_stmts.push(MirStmt::CallIndirect {
+                                dest: Some(tmp),
+                                callee: new_callee,
+                                args: new_args,
+                            });
+                            out_stmts.push(MirStmt::Assign(
+                                frame_field(&format!("__l{}", dest_lid)),
+                                Rvalue::Use(Operand::Copy(Place::Local(tmp))),
+                            ));
+                        }
+                    } else {
+                        out_stmts.push(MirStmt::CallIndirect {
+                            dest: None,
+                            callee: new_callee,
+                            args: new_args,
+                        });
+                    }
+                    poll_blocks[cur_bb_id].stmts.extend(out_stmts);
+                }
                 MirStmt::Drop(lid) => {
                     if !local_is_unit[*lid] {
                         let tmp = alloc_poll_temp(&mut poll_locals, orig.locals[*lid].ty.clone());

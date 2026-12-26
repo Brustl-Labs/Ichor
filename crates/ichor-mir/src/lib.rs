@@ -110,6 +110,11 @@ pub enum MirStmt {
         callee: String,
         args: Vec<Operand>,
     },
+    CallIndirect {
+        dest: Option<LocalId>,
+        callee: Operand,
+        args: Vec<Operand>,
+    },
     SimdStore {
         base_ptr: Operand,
         offset: Operand,
@@ -145,6 +150,8 @@ pub enum Operand {
     ConstInt(i64, Type),
     ConstFloat(f64, Type),
     ConstBool(bool),
+    ConstStr(String),
+    FnAddr(String),
     Unit,
     Copy(Place),
     Move(LocalId),
@@ -300,7 +307,9 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         | Type::F64
         | Type::Ref { .. }
         | Type::RawPtr { .. }
-        | Type::Box(_) => TypeLayout { size: 8, align: 8 },
+        | Type::Box(_)
+        | Type::FnPtr { .. } => TypeLayout { size: 8, align: 8 },
+        Type::Str => TypeLayout { size: 16, align: 8 },
         Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
         Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => {
@@ -312,7 +321,7 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
             let align = total.next_power_of_two().min(32);
             TypeLayout { size: total, align }
         }
-        Type::Struct(name) => structs
+        Type::Struct(name) | Type::Enum(name) => structs
             .get(name)
             .map(|s| TypeLayout {
                 size: s.size,
@@ -327,6 +336,36 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
                 align: elem_l.align,
             }
         }
+    }
+}
+
+/// Normalizes `Type::Enum(name)` into `Type::Struct(name)` so all backends lower tagged enums
+/// through the existing uniform struct layout & codegen path.
+pub fn normalize_mir_type(ty: &Type) -> Type {
+    match ty {
+        Type::Enum(name) => Type::Struct(name.clone()),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(normalize_mir_type(inner)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(normalize_mir_type(inner)),
+        },
+        Type::Box(inner) => Type::Box(Box::new(normalize_mir_type(inner))),
+        Type::Array { elem, len } => Type::Array {
+            elem: Box::new(normalize_mir_type(elem)),
+            len: *len,
+        },
+        Type::Simd { elem, lanes } => Type::Simd {
+            elem: Box::new(normalize_mir_type(elem)),
+            lanes: *lanes,
+        },
+        Type::FnPtr { params, ret } => Type::FnPtr {
+            params: params.iter().map(normalize_mir_type).collect(),
+            ret: Box::new(normalize_mir_type(ret)),
+        },
+        other => other.clone(),
     }
 }
 
@@ -496,7 +535,36 @@ fn alias_meta_for_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Al
 }
 
 pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
-    let mut structs: Vec<StructInfo> = typed.structs.values().cloned().collect();
+    let program = typed.lowered_program.as_ref().unwrap_or(program);
+    let mut structs: Vec<StructInfo> = typed
+        .structs
+        .values()
+        .map(|s| {
+            let mut s2 = s.clone();
+            s2.fields = s2
+                .fields
+                .into_iter()
+                .map(|(n, t)| (n, normalize_mir_type(&t)))
+                .collect();
+            s2
+        })
+        .collect();
+    // Synthesize tagged struct representations for every enum
+    for einfo in typed.enums.values() {
+        let mut fields = vec![("_tag".to_string(), Type::I64)];
+        for vinfo in &einfo.variants {
+            for (fi, (_, fty)) in vinfo.fields.iter().enumerate() {
+                fields.push((format!("_v{}_{}", vinfo.tag, fi), normalize_mir_type(fty)));
+            }
+        }
+        structs.push(StructInfo {
+            name: einfo.name.clone(),
+            attrs: StructAttrs::default(),
+            fields,
+            field_spans: HashMap::new(),
+            span: einfo.span,
+        });
+    }
     structs.sort_by(|a, b| a.name.cmp(&b.name));
     let mut layouts = compute_struct_layouts(&structs);
 
@@ -509,8 +577,12 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
                     extern_fns.push(MirExternFn {
                         abi: ef.abi.clone(),
                         name: ef.name.clone(),
-                        params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
-                        return_type: sig.return_type.clone(),
+                        params: sig
+                            .params
+                            .iter()
+                            .map(|(_, _, t)| normalize_mir_type(t))
+                            .collect(),
+                        return_type: normalize_mir_type(&sig.return_type),
                     });
                 }
             }
@@ -520,7 +592,7 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
                     statics.push(MirStatic {
                         name: st.name.clone(),
                         mutable: st.mutable,
-                        ty: info.ty.clone(),
+                        ty: normalize_mir_type(&info.ty),
                         init_int,
                         init_float,
                         init_bool,
@@ -608,6 +680,7 @@ struct LoopTargets {
 struct MirBuilder<'a> {
     typed: &'a TypedProgram,
     layouts: &'a HashMap<String, StructLayout>,
+    return_type: Type,
     locals: Vec<LocalDecl>,
     blocks: Vec<BasicBlock>,
     current_bb: BlockId,
@@ -631,6 +704,7 @@ fn lower_fn(
     let mut b = MirBuilder {
         typed,
         layouts,
+        return_type: sig.return_type.clone(),
         locals: Vec::new(),
         blocks: Vec::new(),
         current_bb: 0,
@@ -644,7 +718,7 @@ fn lower_fn(
 
     let mut params = Vec::new();
     for (pname, _, pty) in &sig.params {
-        let lid = b.alloc_local(pname.clone(), pty.clone());
+        let lid = b.alloc_local(pname.clone(), normalize_mir_type(pty));
         params.push(lid);
         b.scopes[0].insert(pname.clone(), lid);
         if pty.needs_drop(&typed.structs) {
@@ -668,7 +742,7 @@ fn lower_fn(
     MirFunction {
         name: f.name.clone(),
         params,
-        return_type: sig.return_type.clone(),
+        return_type: normalize_mir_type(&sig.return_type),
         multiversion: sig.multiversion.clone(),
         fast_math: sig.fast_math,
         locals: b.locals,
@@ -678,6 +752,7 @@ fn lower_fn(
 
 impl<'a> MirBuilder<'a> {
     fn alloc_local(&mut self, name: String, ty: Type) -> LocalId {
+        let ty = normalize_mir_type(&ty);
         let id = self.locals.len();
         let alias = alias_meta_for_type(&ty, self.layouts);
         self.locals.push(LocalDecl {
@@ -690,6 +765,7 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn alloc_temp(&mut self, ty: Type) -> LocalId {
+        let ty = normalize_mir_type(&ty);
         let id = self.locals.len();
         let alias = alias_meta_for_type(&ty, self.layouts);
         self.locals.push(LocalDecl {
@@ -1078,6 +1154,7 @@ impl<'a> MirBuilder<'a> {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
             ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
+            ExprKind::StringLit(s) => Operand::ConstStr(s.clone()),
             ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
                 if let Some(lid) = self.lookup_var(name) {
@@ -1088,6 +1165,13 @@ impl<'a> MirBuilder<'a> {
                         self.live_drops.insert(lid, false);
                         Operand::Move(lid)
                     }
+                } else if name == "None" {
+                    if let Type::Enum(en) = &ty {
+                        return self.build_enum_value(en, "None", Vec::new());
+                    }
+                    Operand::Unit
+                } else if self.typed.functions.contains_key(name) {
+                    Operand::FnAddr(name.clone())
                 } else {
                     Operand::Copy(Place::Static(name.clone()))
                 }
@@ -1133,7 +1217,7 @@ impl<'a> MirBuilder<'a> {
                 ));
                 Operand::Copy(Place::Local(tmp))
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 if callee == "size_of" || callee == "align_of" {
                     let type_name = match &args[0].kind {
                         ExprKind::Ident(n) => n.as_str(),
@@ -1413,6 +1497,70 @@ impl<'a> MirBuilder<'a> {
                     return self.lower_simd_call(callee, args, ty);
                 }
                 let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
+                if let Some(fn_local) = self.lookup_var(callee) {
+                    let local_ty = self.locals[fn_local].ty.clone();
+                    if matches!(local_ty, Type::FnPtr { .. }) {
+                        if ty == Type::Unit {
+                            self.push_stmt(MirStmt::CallIndirect {
+                                dest: None,
+                                callee: Operand::Copy(Place::Local(fn_local)),
+                                args: lowered_args,
+                            });
+                            return Operand::Unit;
+                        } else {
+                            let is_copy = ty.is_copy();
+                            let tmp = self.alloc_temp(ty);
+                            self.push_stmt(MirStmt::CallIndirect {
+                                dest: Some(tmp),
+                                callee: Operand::Copy(Place::Local(fn_local)),
+                                args: lowered_args,
+                            });
+                            return if is_copy {
+                                Operand::Copy(Place::Local(tmp))
+                            } else {
+                                Operand::Move(tmp)
+                            };
+                        }
+                    } else if let Type::Struct(ref env_name) = local_ty {
+                        if env_name.starts_with("__closure_env_") {
+                            let env_ref = self.alloc_temp(Type::Ref {
+                                mutable: false,
+                                inner: Box::new(local_ty.clone()),
+                            });
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(env_ref),
+                                Rvalue::Ref {
+                                    mutable: false,
+                                    place: Place::Local(fn_local),
+                                },
+                            ));
+                            let mut call_args = vec![Operand::Copy(Place::Local(env_ref))];
+                            call_args.extend(lowered_args);
+                            let call_fn = format!("{}__call", env_name);
+                            if ty == Type::Unit {
+                                self.push_stmt(MirStmt::Call {
+                                    dest: None,
+                                    callee: call_fn,
+                                    args: call_args,
+                                });
+                                return Operand::Unit;
+                            } else {
+                                let is_copy = ty.is_copy();
+                                let tmp = self.alloc_temp(ty);
+                                self.push_stmt(MirStmt::Call {
+                                    dest: Some(tmp),
+                                    callee: call_fn,
+                                    args: call_args,
+                                });
+                                return if is_copy {
+                                    Operand::Copy(Place::Local(tmp))
+                                } else {
+                                    Operand::Move(tmp)
+                                };
+                            }
+                        }
+                    }
+                }
                 if ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
                         dest: None,
@@ -1445,7 +1593,7 @@ impl<'a> MirBuilder<'a> {
                 };
                 self.lower_simd_call(callee, args, ty)
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit { name, fields, .. } => {
                 let lowered_fields: Vec<(String, Operand)> = fields
                     .iter()
                     .map(|(k, v)| (k.clone(), self.lower_expr(v)))
@@ -1508,9 +1656,230 @@ impl<'a> MirBuilder<'a> {
                 self.push_stmt(MirStmt::Assign(Place::Local(tmp), Rvalue::Cast(val, ty)));
                 Operand::Copy(Place::Local(tmp))
             }
-            ExprKind::UnsafeBlock(block) => {
+            ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) => {
                 self.lower_block(block).unwrap_or(Operand::Unit)
             }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let cond_op = self.lower_expr(cond);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                let res_local = if ty != Type::Unit {
+                    Some(self.alloc_temp(ty.clone()))
+                } else {
+                    None
+                };
+
+                self.terminate(Terminator::Branch {
+                    cond: cond_op,
+                    then_bb,
+                    else_bb,
+                });
+
+                let saved_live = self.live_drops.clone();
+                self.current_bb = then_bb;
+                let then_val = self.lower_block(then_block);
+                if !self.is_current_terminated() {
+                    if let (Some(rl), Some(tv)) = (res_local, then_val) {
+                        self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(tv)));
+                    }
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+                let then_live = self.live_drops.clone();
+
+                self.current_bb = else_bb;
+                self.live_drops = saved_live;
+                if let Some(eb) = else_block {
+                    let else_val = self.lower_block(eb);
+                    if !self.is_current_terminated() {
+                        if let (Some(rl), Some(ev)) = (res_local, else_val) {
+                            self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(ev)));
+                        }
+                        self.terminate(Terminator::Goto(join_bb));
+                    }
+                } else if !self.is_current_terminated() {
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+
+                for (k, v) in then_live {
+                    if !v {
+                        self.live_drops.insert(k, false);
+                    }
+                }
+                self.current_bb = join_bb;
+                match res_local {
+                    Some(rl) => Operand::Copy(Place::Local(rl)),
+                    None => Operand::Unit,
+                }
+            }
+            ExprKind::EnumVariant {
+                variant, fields, ..
+            } => {
+                let en = match &ty {
+                    Type::Enum(n) | Type::Struct(n) => n.clone(),
+                    _ => return Operand::Unit,
+                };
+                let payload_ops: Vec<Operand> = match fields {
+                    EnumVariantInit::Unit => Vec::new(),
+                    EnumVariantInit::Tuple(exprs) => {
+                        exprs.iter().map(|e| self.lower_expr(e)).collect()
+                    }
+                    EnumVariantInit::Struct(sfields) => {
+                        if let Some(einfo) = self.typed.enums.get(&en) {
+                            if let Some(vinfo) = einfo.variants.iter().find(|v| v.name == *variant) {
+                                vinfo
+                                    .fields
+                                    .iter()
+                                    .map(|(fname, _)| {
+                                        sfields
+                                            .iter()
+                                            .find(|(k, _)| k == fname)
+                                            .map(|(_, e)| self.lower_expr(e))
+                                            .unwrap_or(Operand::Unit)
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                self.build_enum_value(&en, variant, payload_ops)
+            }
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, &ty),
+            ExprKind::Try(inner) => self.lower_try(inner, &ty),
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                ..
+            } => {
+                let Some((callee, autoref)) = self.typed.method_resolutions.get(&expr.id).cloned()
+                else {
+                    return Operand::Unit;
+                };
+                let recv_op = if let Some(is_mut) = autoref {
+                    let place = self.lower_place(receiver);
+                    let recv_ty = self
+                        .typed
+                        .expr_types
+                        .get(&receiver.id)
+                        .cloned()
+                        .unwrap_or(Type::I64);
+                    let ref_tmp = self.alloc_temp(Type::Ref {
+                        mutable: is_mut,
+                        inner: Box::new(recv_ty),
+                    });
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(ref_tmp),
+                        Rvalue::Ref {
+                            mutable: is_mut,
+                            place,
+                        },
+                    ));
+                    Operand::Copy(Place::Local(ref_tmp))
+                } else {
+                    self.lower_expr(receiver)
+                };
+                let mut lowered_args = vec![recv_op];
+                for a in args {
+                    lowered_args.push(self.lower_expr(a));
+                }
+                if ty == Type::Unit {
+                    self.push_stmt(MirStmt::Call {
+                        dest: None,
+                        callee,
+                        args: lowered_args,
+                    });
+                    Operand::Unit
+                } else {
+                    let is_copy = ty.is_copy();
+                    let tmp = self.alloc_temp(ty);
+                    self.push_stmt(MirStmt::Call {
+                        dest: Some(tmp),
+                        callee,
+                        args: lowered_args,
+                    });
+                    if is_copy {
+                        Operand::Copy(Place::Local(tmp))
+                    } else {
+                        Operand::Move(tmp)
+                    }
+                }
+            }
+            ExprKind::CallExpr { callee, args } => {
+                if let Some((call_fn, autoref)) =
+                    self.typed.method_resolutions.get(&expr.id).cloned()
+                {
+                    let recv_op = if let Some(is_mut) = autoref {
+                        let place = self.lower_place(callee);
+                        let recv_ty = self
+                            .typed
+                            .expr_types
+                            .get(&callee.id)
+                            .cloned()
+                            .unwrap_or(Type::I64);
+                        let ref_tmp = self.alloc_temp(Type::Ref {
+                            mutable: is_mut,
+                            inner: Box::new(recv_ty),
+                        });
+                        self.push_stmt(MirStmt::Assign(
+                            Place::Local(ref_tmp),
+                            Rvalue::Ref {
+                                mutable: is_mut,
+                                place,
+                            },
+                        ));
+                        Operand::Copy(Place::Local(ref_tmp))
+                    } else {
+                        self.lower_expr(callee)
+                    };
+                    let mut lowered_args = vec![recv_op];
+                    for a in args {
+                        lowered_args.push(self.lower_expr(a));
+                    }
+                    if ty == Type::Unit {
+                        self.push_stmt(MirStmt::Call {
+                            dest: None,
+                            callee: call_fn,
+                            args: lowered_args,
+                        });
+                        return Operand::Unit;
+                    } else {
+                        let tmp = self.alloc_temp(ty);
+                        self.push_stmt(MirStmt::Call {
+                            dest: Some(tmp),
+                            callee: call_fn,
+                            args: lowered_args,
+                        });
+                        return Operand::Copy(Place::Local(tmp));
+                    }
+                }
+                let callee_op = self.lower_expr(callee);
+                let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
+                if ty == Type::Unit {
+                    self.push_stmt(MirStmt::CallIndirect {
+                        dest: None,
+                        callee: callee_op,
+                        args: lowered_args,
+                    });
+                    Operand::Unit
+                } else {
+                    let tmp = self.alloc_temp(ty);
+                    self.push_stmt(MirStmt::CallIndirect {
+                        dest: Some(tmp),
+                        callee: callee_op,
+                        args: lowered_args,
+                    });
+                    Operand::Copy(Place::Local(tmp))
+                }
+            }
+            ExprKind::PathCall { .. } | ExprKind::Closure { .. } => Operand::Unit,
             ExprKind::Await(inner) => {
                 let fut_ty = self
                     .typed
@@ -1795,6 +2164,466 @@ impl<'a> MirBuilder<'a> {
         let tmp = self.alloc_temp(ty);
         self.push_stmt(MirStmt::Assign(Place::Local(tmp), Rvalue::SimdOp(op)));
         Operand::Copy(Place::Local(tmp))
+    }
+
+    fn zero_operand_for_type(&mut self, ty: &Type) -> Operand {
+        let norm = normalize_mir_type(ty);
+        match norm {
+            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32 | Type::I64
+            | Type::U64 => Operand::ConstInt(0, norm),
+            Type::F32 | Type::F64 => Operand::ConstFloat(0.0, norm),
+            Type::Bool => Operand::ConstBool(false),
+            Type::Str => Operand::ConstStr(String::new()),
+            Type::Unit | Type::Error => Operand::Unit,
+            Type::Struct(ref sname) => {
+                let fields_spec: Vec<(String, Type)> = self
+                    .layouts
+                    .get(sname)
+                    .map(|sl| sl.fields.iter().map(|f| (f.name.clone(), f.ty.clone())).collect())
+                    .unwrap_or_default();
+                let mut init_fields = Vec::with_capacity(fields_spec.len());
+                for (fname, fty) in fields_spec {
+                    let z = self.zero_operand_for_type(&fty);
+                    init_fields.push((fname, z));
+                }
+                let tmp = self.alloc_temp(Type::Struct(sname.clone()));
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(tmp),
+                    Rvalue::StructInit {
+                        name: sname.clone(),
+                        fields: init_fields,
+                    },
+                ));
+                Operand::Move(tmp)
+            }
+            Type::Array { ref elem, len } => {
+                let z = self.zero_operand_for_type(elem);
+                let tmp = self.alloc_temp(norm.clone());
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(tmp),
+                    Rvalue::ArrayRepeat {
+                        value: z,
+                        len,
+                        elem_ty: (**elem).clone(),
+                    },
+                ));
+                Operand::Copy(Place::Local(tmp))
+            }
+            _ => Operand::ConstInt(0, Type::U64),
+        }
+    }
+
+    fn build_enum_value(&mut self, enum_name: &str, variant: &str, payload_ops: Vec<Operand>) -> Operand {
+        let Some(einfo) = self.typed.enums.get(enum_name) else {
+            return Operand::Unit;
+        };
+        let Some(vinfo) = einfo.variants.iter().find(|v| v.name == variant) else {
+            return Operand::Unit;
+        };
+        let active_tag = vinfo.tag;
+        let mut struct_fields = vec![("_tag".to_string(), Operand::ConstInt(active_tag, Type::I64))];
+        for v in &einfo.variants {
+            for (fi, (_, fty)) in v.fields.iter().enumerate() {
+                let fname = format!("_v{}_{}", v.tag, fi);
+                let op = if v.tag == active_tag {
+                    payload_ops
+                        .get(fi)
+                        .cloned()
+                        .unwrap_or_else(|| self.zero_operand_for_type(fty))
+                } else {
+                    self.zero_operand_for_type(fty)
+                };
+                struct_fields.push((fname, op));
+            }
+        }
+        let tmp = self.alloc_temp(Type::Struct(enum_name.to_string()));
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(tmp),
+            Rvalue::StructInit {
+                name: enum_name.to_string(),
+                fields: struct_fields,
+            },
+        ));
+        Operand::Move(tmp)
+    }
+
+    fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], result_ty: &Type) -> Operand {
+        let scrut_ty = self
+            .typed
+            .expr_types
+            .get(&scrutinee.id)
+            .cloned()
+            .unwrap_or(Type::Unit);
+        let scrut_op = self.lower_expr(scrutinee);
+        let scrut_lid = self.alloc_temp(scrut_ty.clone());
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(scrut_lid),
+            Rvalue::Use(scrut_op),
+        ));
+
+        let res_local = if *result_ty != Type::Unit {
+            Some(self.alloc_temp(result_ty.clone()))
+        } else {
+            None
+        };
+        let join_bb = self.new_block();
+        let saved_live = self.live_drops.clone();
+        let mut merged_live: Option<HashMap<LocalId, bool>> = None;
+
+        for arm in arms {
+            let body_bb = self.new_block();
+            let next_bb = self.new_block();
+
+            let cond_op = self.lower_pattern_cond(&arm.pattern, scrut_lid, &scrut_ty);
+            if let Some(guard) = &arm.guard {
+                let guard_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: cond_op,
+                    then_bb: guard_bb,
+                    else_bb: next_bb,
+                });
+                self.current_bb = guard_bb;
+                self.scopes.push(HashMap::new());
+                self.scope_drops.push(Vec::new());
+                self.bind_pattern_locals(&arm.pattern, scrut_lid, &scrut_ty);
+                let g_op = self.lower_expr(guard);
+                self.terminate(Terminator::Branch {
+                    cond: g_op,
+                    then_bb: body_bb,
+                    else_bb: next_bb,
+                });
+                // Body executes in the same scope with bound pattern vars
+                self.current_bb = body_bb;
+                self.live_drops = saved_live.clone();
+                let arm_val = self.lower_expr(&arm.body);
+                if !self.is_current_terminated() {
+                    if let Some(rl) = res_local {
+                        self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(arm_val)));
+                    }
+                    self.emit_drops_for_top_scope();
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+                self.scopes.pop();
+                self.scope_drops.pop();
+            } else {
+                self.terminate(Terminator::Branch {
+                    cond: cond_op,
+                    then_bb: body_bb,
+                    else_bb: next_bb,
+                });
+                self.current_bb = body_bb;
+                self.live_drops = saved_live.clone();
+                self.scopes.push(HashMap::new());
+                self.scope_drops.push(Vec::new());
+                self.bind_pattern_locals(&arm.pattern, scrut_lid, &scrut_ty);
+                let arm_val = self.lower_expr(&arm.body);
+                if !self.is_current_terminated() {
+                    if let Some(rl) = res_local {
+                        self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(arm_val)));
+                    }
+                    self.emit_drops_for_top_scope();
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+                self.scopes.pop();
+                self.scope_drops.pop();
+            }
+
+            let arm_live = self.live_drops.clone();
+            merged_live = Some(match merged_live {
+                None => arm_live,
+                Some(mut prev) => {
+                    for (k, v) in arm_live {
+                        if !v {
+                            prev.insert(k, false);
+                        }
+                    }
+                    prev
+                }
+            });
+            self.current_bb = next_bb;
+        }
+
+        if !self.is_current_terminated() {
+            self.terminate(Terminator::Goto(join_bb));
+        }
+        if let Some(ml) = merged_live {
+            self.live_drops = ml;
+        }
+        self.current_bb = join_bb;
+        match res_local {
+            Some(rl) => Operand::Copy(Place::Local(rl)),
+            None => Operand::Unit,
+        }
+    }
+
+    fn lower_pattern_cond(&mut self, pat: &Pattern, scrut_lid: LocalId, scrut_ty: &Type) -> Operand {
+        match pat {
+            Pattern::Wildcard(_) => Operand::ConstBool(true),
+            Pattern::Ident { name, .. } => {
+                // Check if `name` is a unit variant of the scrutinee enum (e.g. `None`)
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if let Some(vinfo) = einfo
+                            .variants
+                            .iter()
+                            .find(|v| v.name == *name && v.fields.is_empty())
+                        {
+                            return self.emit_tag_eq(scrut_lid, en, vinfo.tag);
+                        }
+                    }
+                }
+                Operand::ConstBool(true)
+            }
+            Pattern::IntLit(v, _) => {
+                let cmp = self.alloc_temp(Type::Bool);
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(cmp),
+                    Rvalue::Binary(
+                        BinaryOp::Eq,
+                        Operand::Copy(Place::Local(scrut_lid)),
+                        Operand::ConstInt(*v, normalize_mir_type(scrut_ty)),
+                    ),
+                ));
+                Operand::Copy(Place::Local(cmp))
+            }
+            Pattern::BoolLit(b, _) => {
+                let cmp = self.alloc_temp(Type::Bool);
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(cmp),
+                    Rvalue::Binary(
+                        BinaryOp::Eq,
+                        Operand::Copy(Place::Local(scrut_lid)),
+                        Operand::ConstBool(*b),
+                    ),
+                ));
+                Operand::Copy(Place::Local(cmp))
+            }
+            Pattern::StringLit(s, _) => {
+                let cmp = self.alloc_temp(Type::Bool);
+                self.push_stmt(MirStmt::Call {
+                    dest: Some(cmp),
+                    callee: "str_eq".to_string(),
+                    args: vec![
+                        Operand::Copy(Place::Local(scrut_lid)),
+                        Operand::ConstStr(s.clone()),
+                    ],
+                });
+                Operand::Copy(Place::Local(cmp))
+            }
+            Pattern::Variant { variant, .. } => {
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if let Some(vinfo) = einfo.variants.iter().find(|v| v.name == *variant) {
+                            return self.emit_tag_eq(scrut_lid, en, vinfo.tag);
+                        }
+                    }
+                }
+                Operand::ConstBool(false)
+            }
+            Pattern::Or(pats, _) => {
+                let mut acc: Option<Operand> = None;
+                for p in pats {
+                    let c = self.lower_pattern_cond(p, scrut_lid, scrut_ty);
+                    acc = Some(match acc {
+                        None => c,
+                        Some(prev) => {
+                            let tmp = self.alloc_temp(Type::Bool);
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(tmp),
+                                Rvalue::Binary(BinaryOp::Or, prev, c),
+                            ));
+                            Operand::Copy(Place::Local(tmp))
+                        }
+                    });
+                }
+                acc.unwrap_or(Operand::ConstBool(false))
+            }
+        }
+    }
+
+    fn emit_tag_eq(&mut self, scrut_lid: LocalId, enum_name: &str, tag: i64) -> Operand {
+        let tag_tmp = self.alloc_temp(Type::I64);
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(tag_tmp),
+            Rvalue::Use(Operand::Copy(Place::Field {
+                base: Box::new(Place::Local(scrut_lid)),
+                struct_name: enum_name.to_string(),
+                field: "_tag".to_string(),
+                through_ptr: false,
+            })),
+        ));
+        let cmp = self.alloc_temp(Type::Bool);
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(cmp),
+            Rvalue::Binary(
+                BinaryOp::Eq,
+                Operand::Copy(Place::Local(tag_tmp)),
+                Operand::ConstInt(tag, Type::I64),
+            ),
+        ));
+        Operand::Copy(Place::Local(cmp))
+    }
+
+    fn bind_pattern_locals(&mut self, pat: &Pattern, scrut_lid: LocalId, scrut_ty: &Type) {
+        match pat {
+            Pattern::Wildcard(_)
+            | Pattern::IntLit(_, _)
+            | Pattern::BoolLit(_, _)
+            | Pattern::StringLit(_, _) => {}
+            Pattern::Ident { name, .. } => {
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if einfo
+                            .variants
+                            .iter()
+                            .any(|v| v.name == *name && v.fields.is_empty())
+                        {
+                            return;
+                        }
+                    }
+                }
+                let lid = self.alloc_local(name.clone(), scrut_ty.clone());
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(lid),
+                    Rvalue::Use(Operand::Copy(Place::Local(scrut_lid))),
+                ));
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), lid);
+                }
+            }
+            Pattern::Or(pats, _) => {
+                if let Some(first) = pats.first() {
+                    self.bind_pattern_locals(first, scrut_lid, scrut_ty);
+                }
+            }
+            Pattern::Variant {
+                variant,
+                subpatterns,
+                ..
+            } => {
+                if let Type::Enum(en) = scrut_ty {
+                    if let Some(einfo) = self.typed.enums.get(en) {
+                        if let Some(vinfo) = einfo.variants.iter().find(|v| v.name == *variant) {
+                            let tag = vinfo.tag;
+                            let fields: Vec<Type> =
+                                vinfo.fields.iter().map(|(_, t)| t.clone()).collect();
+                            for (fi, (sp, fty)) in subpatterns.iter().zip(fields.iter()).enumerate()
+                            {
+                                let field_tmp = self.alloc_temp(fty.clone());
+                                self.push_stmt(MirStmt::Assign(
+                                    Place::Local(field_tmp),
+                                    Rvalue::Use(Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(scrut_lid)),
+                                        struct_name: en.clone(),
+                                        field: format!("_v{}_{}", tag, fi),
+                                        through_ptr: false,
+                                    })),
+                                ));
+                                self.bind_pattern_locals(sp, field_tmp, fty);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_try(&mut self, inner: &Expr, unwrapped_ty: &Type) -> Operand {
+        let inner_ty = self
+            .typed
+            .expr_types
+            .get(&inner.id)
+            .cloned()
+            .unwrap_or(Type::Unit);
+        let val_op = self.lower_expr(inner);
+        let Type::Enum(ref inner_en) = inner_ty else {
+            return Operand::Unit;
+        };
+        let Some(inner_info) = self.typed.enums.get(inner_en) else {
+            return Operand::Unit;
+        };
+        let is_result = inner_info.variants.iter().any(|v| v.name == "Ok")
+            && inner_info.variants.iter().any(|v| v.name == "Err");
+        let (ok_variant_name, err_variant_name) = if is_result {
+            ("Ok", "Err")
+        } else {
+            ("Some", "None")
+        };
+        let ok_tag = inner_info
+            .variants
+            .iter()
+            .find(|v| v.name == ok_variant_name)
+            .map(|v| v.tag)
+            .unwrap_or(0);
+        let err_tag = inner_info
+            .variants
+            .iter()
+            .find(|v| v.name == err_variant_name)
+            .map(|v| v.tag)
+            .unwrap_or(1);
+        let err_field_ty = inner_info
+            .variants
+            .iter()
+            .find(|v| v.name == err_variant_name)
+            .and_then(|v| v.fields.first())
+            .map(|(_, t)| t.clone());
+
+        let val_lid = self.alloc_temp(inner_ty.clone());
+        self.push_stmt(MirStmt::Assign(
+            Place::Local(val_lid),
+            Rvalue::Use(val_op),
+        ));
+
+        let is_ok = self.emit_tag_eq(val_lid, inner_en, ok_tag);
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: is_ok,
+            then_bb: ok_bb,
+            else_bb: err_bb,
+        });
+
+        // Early-return error branch
+        self.current_bb = err_bb;
+        let ret_en = match &self.return_type {
+            Type::Enum(en) | Type::Struct(en) => en.clone(),
+            _ => inner_en.clone(),
+        };
+        let err_ret_op = if let Some(ety) = err_field_ty {
+            let err_val = self.alloc_temp(ety);
+            self.push_stmt(MirStmt::Assign(
+                Place::Local(err_val),
+                Rvalue::Use(Operand::Copy(Place::Field {
+                    base: Box::new(Place::Local(val_lid)),
+                    struct_name: inner_en.clone(),
+                    field: format!("_v{}_0", err_tag),
+                    through_ptr: false,
+                })),
+            ));
+            self.build_enum_value(&ret_en, err_variant_name, vec![Operand::Copy(Place::Local(err_val))])
+        } else {
+            self.build_enum_value(&ret_en, err_variant_name, Vec::new())
+        };
+        self.emit_drops_from_depth(0);
+        self.terminate(Terminator::Return(Some(err_ret_op)));
+
+        // Unwrapped success branch
+        self.current_bb = ok_bb;
+        if *unwrapped_ty == Type::Unit {
+            Operand::Unit
+        } else {
+            let out_tmp = self.alloc_temp(unwrapped_ty.clone());
+            self.push_stmt(MirStmt::Assign(
+                Place::Local(out_tmp),
+                Rvalue::Use(Operand::Copy(Place::Field {
+                    base: Box::new(Place::Local(val_lid)),
+                    struct_name: inner_en.clone(),
+                    field: format!("_v{}_0", ok_tag),
+                    through_ptr: false,
+                })),
+            ));
+            Operand::Copy(Place::Local(out_tmp))
+        }
     }
 }
 

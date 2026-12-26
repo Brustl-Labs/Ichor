@@ -1,5 +1,12 @@
 use ichor_span::Span;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Private,
+    Public,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -11,7 +18,11 @@ pub enum Item {
     ExternFn(ExternFnDecl),
     Static(StaticDef),
     Struct(StructDef),
+    Enum(EnumDef),
+    Trait(TraitDef),
+    Impl(ImplDef),
     TraitImpl(TraitImplDef),
+    Mod(ModDecl),
     Import(ImportDecl),
 }
 
@@ -40,6 +51,65 @@ pub struct TraitImplDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ModDecl {
+    pub visibility: Visibility,
+    pub name: String,
+    /// `None` for out-of-line `mod foo;`, `Some(items)` for inline `mod foo { ... }`.
+    pub items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<EnumVariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub fields: EnumVariantFields,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariantFields {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<FieldDef>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<TraitMethodDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodDef {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub default_body: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDef {
+    pub type_params: Vec<String>,
+    pub trait_name: Option<String>,
+    pub target_type: TypeExpr,
+    pub methods: Vec<FnDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExternFnDecl {
     pub abi: String,
     pub name: String,
@@ -50,6 +120,7 @@ pub struct ExternFnDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaticDef {
+    pub visibility: Visibility,
     pub name: String,
     pub mutable: bool,
     pub ty: TypeExpr,
@@ -60,6 +131,8 @@ pub struct StaticDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: Vec<String>,
+    /// Optional explicit symbol list for `use a::b::{x, y};`
+    pub symbols: Vec<String>,
     pub span: Span,
 }
 
@@ -83,7 +156,9 @@ pub struct StructAttrs {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
+    pub visibility: Visibility,
     pub name: String,
+    pub type_params: Vec<String>,
     pub attrs: StructAttrs,
     pub fields: Vec<FieldDef>,
     pub span: Span,
@@ -91,6 +166,7 @@ pub struct StructDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef {
+    pub visibility: Visibility,
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,
@@ -104,11 +180,19 @@ pub struct Attribute {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct GenericParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub visibility: Visibility,
     pub attrs: Vec<Attribute>,
     pub is_unsafe: bool,
     pub is_async: bool,
     pub name: String,
+    pub type_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub body: Block,
@@ -132,12 +216,14 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExprKind {
     Named(String),
+    Generic { name: String, args: Vec<TypeExpr> },
     Unit,
     Ref { mutable: bool, inner: Box<TypeExpr> },
     RawPtr { mutable: bool, inner: Box<TypeExpr> },
     Box(Box<TypeExpr>),
     Array { elem: Box<TypeExpr>, len: usize },
     Simd { elem: Box<TypeExpr>, lanes: usize },
+    FnPtr { params: Vec<TypeExpr>, ret: Box<TypeExpr> },
     /// Poisoned type node emitted during parser error recovery.
     Error,
 }
@@ -195,10 +281,53 @@ pub struct Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariantInit {
+    Unit,
+    Tuple(Vec<Expr>),
+    Struct(Vec<(String, Expr)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Ident {
+        name: String,
+        mutable: bool,
+        span: Span,
+    },
+    IntLit(i64, Span),
+    BoolLit(bool, Span),
+    StringLit(String, Span),
+    Variant {
+        enum_name: Option<String>,
+        variant: String,
+        subpatterns: Vec<Pattern>,
+        span: Span,
+    },
+    Or(Vec<Pattern>, Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     IntLit(i64),
     FloatLit(f64),
     BoolLit(bool),
+    StringLit(String),
     UnitLit,
     Ident(String),
     Unary {
@@ -217,6 +346,20 @@ pub enum ExprKind {
     Deref(Box<Expr>),
     Call {
         callee: String,
+        type_args: Vec<TypeExpr>,
+        args: Vec<Expr>,
+    },
+    CallExpr {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    PathCall {
+        path: Vec<String>,
         args: Vec<Expr>,
     },
     SimdAssociatedCall {
@@ -226,7 +369,29 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr)>,
+    },
+    EnumVariant {
+        enum_name: Option<String>,
+        variant: String,
+        fields: EnumVariantInit,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    Try(Box<Expr>),
+    Closure {
+        params: Vec<ClosureParam>,
+        return_type: Option<TypeExpr>,
+        body: Box<Expr>,
+    },
+    BlockExpr(Block),
+    IfExpr {
+        cond: Box<Expr>,
+        then_block: Block,
+        else_block: Option<Block>,
     },
     FieldAccess {
         base: Box<Expr>,

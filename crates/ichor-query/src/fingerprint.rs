@@ -149,6 +149,22 @@ pub fn hash_type_expr(h: &mut Hasher128, ty: &TypeExpr) {
             h.write_usize(*lanes);
             hash_type_expr(h, elem);
         }
+        TypeExprKind::Generic { name, args } => {
+            h.write_u8(9);
+            h.write_str(name);
+            h.write_usize(args.len());
+            for a in args {
+                hash_type_expr(h, a);
+            }
+        }
+        TypeExprKind::FnPtr { params, ret } => {
+            h.write_u8(10);
+            h.write_usize(params.len());
+            for p in params {
+                hash_type_expr(h, p);
+            }
+            hash_type_expr(h, ret);
+        }
         TypeExprKind::Error => h.write_u8(8),
     }
 }
@@ -400,9 +416,17 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             h.write_u8(9);
             hash_expr_semantic(h, inner);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             h.write_u8(10);
             h.write_str(callee);
+            h.write_usize(type_args.len());
+            for ta in type_args {
+                hash_type_expr(h, ta);
+            }
             h.write_usize(args.len());
             for a in args {
                 hash_expr_semantic(h, a);
@@ -417,9 +441,17 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
                 hash_expr_semantic(h, a);
             }
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            type_args,
+            fields,
+        } => {
             h.write_u8(12);
             h.write_str(name);
+            h.write_usize(type_args.len());
+            for ta in type_args {
+                hash_type_expr(h, ta);
+            }
             h.write_usize(fields.len());
             for (fname, fexpr) in fields {
                 h.write_str(fname);
@@ -455,6 +487,111 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
         }
         ExprKind::UnsafeBlock(b) => {
             h.write_u8(18);
+            hash_block_semantic(h, b);
+        }
+        ExprKind::StringLit(s) => {
+            h.write_u8(21);
+            h.write_str(s);
+        }
+        ExprKind::CallExpr { callee, args } => {
+            h.write_u8(22);
+            hash_expr_semantic(h, callee);
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            h.write_u8(23);
+            hash_expr_semantic(h, receiver);
+            h.write_str(method);
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::PathCall { path, args } => {
+            h.write_u8(24);
+            h.write_usize(path.len());
+            for p in path {
+                h.write_str(p);
+            }
+            h.write_usize(args.len());
+            for a in args {
+                hash_expr_semantic(h, a);
+            }
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            h.write_u8(25);
+            if let Some(e) = enum_name {
+                h.write_str(e);
+            }
+            h.write_str(variant);
+            match fields {
+                EnumVariantInit::Unit => h.write_u8(0),
+                EnumVariantInit::Tuple(es) => {
+                    h.write_u8(1);
+                    h.write_usize(es.len());
+                    for f in es {
+                        hash_expr_semantic(h, f);
+                    }
+                }
+                EnumVariantInit::Struct(fs) => {
+                    h.write_u8(2);
+                    h.write_usize(fs.len());
+                    for (k, f) in fs {
+                        h.write_str(k);
+                        hash_expr_semantic(h, f);
+                    }
+                }
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            h.write_u8(26);
+            hash_expr_semantic(h, scrutinee);
+            h.write_usize(arms.len());
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    hash_expr_semantic(h, g);
+                }
+                hash_expr_semantic(h, &arm.body);
+            }
+        }
+        ExprKind::Try(inner) => {
+            h.write_u8(27);
+            hash_expr_semantic(h, inner);
+        }
+        ExprKind::Closure { params, body, .. } => {
+            h.write_u8(28);
+            h.write_usize(params.len());
+            for p in params {
+                h.write_str(&p.name);
+            }
+            hash_expr_semantic(h, body);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            h.write_u8(29);
+            hash_expr_semantic(h, cond);
+            hash_block_semantic(h, then_block);
+            if let Some(eb) = else_block {
+                hash_block_semantic(h, eb);
+            }
+        }
+        ExprKind::BlockExpr(b) => {
+            h.write_u8(30);
             hash_block_semantic(h, b);
         }
         ExprKind::Await(inner) => {

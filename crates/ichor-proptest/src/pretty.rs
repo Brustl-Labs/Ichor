@@ -72,6 +72,12 @@ pub fn pretty_print_program(program: &Program) -> String {
                 out.push_str(&imp.path.join("::"));
                 out.push(';');
             }
+            Item::Mod(m) => {
+                out.push_str("mod ");
+                out.push_str(&m.name);
+                out.push(';');
+            }
+            Item::Enum(_) | Item::Trait(_) | Item::Impl(_) => {}
         }
     }
     out.push('\n');
@@ -146,6 +152,28 @@ fn write_fn(f: &FnDef, out: &mut String) {
 pub fn write_type(ty: &TypeExpr, out: &mut String) {
     match &ty.kind {
         TypeExprKind::Named(name) => out.push_str(name),
+        TypeExprKind::Generic { name, args } => {
+            out.push_str(name);
+            out.push('<');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_type(a, out);
+            }
+            out.push('>');
+        }
+        TypeExprKind::FnPtr { params, ret } => {
+            out.push_str("fn(");
+            for (i, p) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_type(p, out);
+            }
+            out.push_str(") -> ");
+            write_type(ret, out);
+        }
         TypeExprKind::Unit => out.push_str("()"),
         TypeExprKind::Ref { mutable, inner } => {
             if *mutable {
@@ -350,7 +378,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             write_expr_atom(inner, out);
             out.push(')');
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             out.push_str(callee);
             out.push('(');
             for (i, a) in args.iter().enumerate() {
@@ -374,7 +402,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             }
             out.push(')');
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit { name, fields, .. } => {
             out.push_str(name);
             out.push_str(" { ");
             for (i, (fname, fval)) in fields.iter().enumerate() {
@@ -431,6 +459,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             write_expr(inner, out);
             out.push(')');
         }
+        _ => out.push_str("()"),
     }
 }
 
@@ -667,10 +696,12 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
             ExprKind::Call {
                 callee: cx,
                 args: ax,
+                ..
             },
             ExprKind::Call {
                 callee: cy,
                 args: ay,
+                ..
             },
         ) => cx == cy && ax.len() == ay.len() && ax.iter().zip(ay).all(|(x, y)| expr_eq(x, y)),
         (
@@ -694,10 +725,12 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
             ExprKind::StructLit {
                 name: nx,
                 fields: fx,
+                ..
             },
             ExprKind::StructLit {
                 name: ny,
                 fields: fy,
+                ..
             },
         ) => {
             nx == ny

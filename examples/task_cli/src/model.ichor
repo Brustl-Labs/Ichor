@@ -1,0 +1,39 @@
+/// Task domain model demonstrating tagged enums, structs, traits, and impls.
+pub enum Priority {
+    Low,
+    Medium,
+    High(i64),
+}
+
+pub struct Task {
+    pub id: i64,
+    pub title: str,
+    pub priority: Priority,
+    pub done: bool,
+}
+
+pub trait Scoreable {
+    fn weight(self) -> i64;
+}
+
+impl Scoreable for Task {
+    fn weight(self) -> i64 {
+        if self.done {
+            return 0;
+        }
+        match self.priority {
+            Priority::Low => 1,
+            Priority::Medium => 5,
+            Priority::High(urgency) => 10 + urgency,
+        }
+    }
+}
+
+pub fn make_task(id: i64, title: str, priority: Priority) -> Task {
+    Task {
+        id: id,
+        title: title,
+        priority: priority,
+        done: false,
+    }
+}
