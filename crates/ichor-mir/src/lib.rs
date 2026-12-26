@@ -2444,7 +2444,10 @@ impl<'a> MirBuilder<'a> {
                 self.lower_expr(end);
                 Operand::Unit
             }
-            ExprKind::Closure { .. } => Operand::ConstInt(0, ty),
+            ExprKind::Closure { .. } => unreachable!(
+                "internal compiler error: unlowered ExprKind::Closure reached MIR lowering at {:?} (expected high-level lowering to desugar closures)",
+                expr.span
+            ),
             ExprKind::LoopExpr(block) => {
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
