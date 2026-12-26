@@ -1,0 +1,95 @@
+// Domain 1: Data structures & aggregation (1BRC-style open-addressing hash table + sort)
+// Deterministic dataset: stations_1brc_v1 (seed=1001, num_records=200000, num_stations=256)
+
+fn hash_insert(
+    keys: &mut [i64; 512],
+    counts: &mut [i64; 512],
+    sums: &mut [i64; 512],
+    mins: &mut [i64; 512],
+    maxs: &mut [i64; 512],
+    station: i64,
+    temp: i64,
+) {
+    let mut slot: i64 = ((station * 2654435761) >> 23) & 511;
+    let mut done: i64 = 0;
+    while done == 0 {
+        let cur = keys[slot];
+        if cur == -1 {
+            keys[slot] = station;
+            counts[slot] = 1;
+            sums[slot] = temp;
+            mins[slot] = temp;
+            maxs[slot] = temp;
+            done = 1;
+        } else {
+            if cur == station {
+                counts[slot] = counts[slot] + 1;
+                sums[slot] = sums[slot] + temp;
+                if temp < mins[slot] {
+                    mins[slot] = temp;
+                }
+                if temp > maxs[slot] {
+                    maxs[slot] = temp;
+                }
+                done = 1;
+            } else {
+                slot = (slot + 1) & 511;
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut keys: [i64; 512] = [-1; 512];
+    let mut counts: [i64; 512] = [0; 512];
+    let mut sums: [i64; 512] = [0; 512];
+    let mut mins: [i64; 512] = [0; 512];
+    let mut maxs: [i64; 512] = [0; 512];
+
+    let mut state: i64 = 1001;
+    let mut i: i64 = 0;
+    while i < 200000 {
+        state = (state * 1103515245 + 12345) & 2147483647;
+        let station = state % 256;
+        state = (state * 1103515245 + 12345) & 2147483647;
+        let temp = (state % 1000) - 500;
+        hash_insert(&mut keys, &mut counts, &mut sums, &mut mins, &mut maxs, station, temp);
+        i += 1;
+    }
+
+    // Compact occupied slots into sorted order by station id (insertion sort)
+    let mut s_keys: [i64; 256] = [0; 256];
+    let mut s_idx: [i64; 256] = [0; 256];
+    let mut n: i64 = 0;
+    let mut slot: i64 = 0;
+    while slot < 512 {
+        if keys[slot] != -1 {
+            let k = keys[slot];
+            let mut pos = n;
+            while pos > 0 {
+                if s_keys[pos - 1] > k {
+                    s_keys[pos] = s_keys[pos - 1];
+                    s_idx[pos] = s_idx[pos - 1];
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            s_keys[pos] = k;
+            s_idx[pos] = slot;
+            n += 1;
+        }
+        slot += 1;
+    }
+
+    let mut checksum: i64 = 0;
+    let mut j: i64 = 0;
+    while j < n {
+        let idx = s_idx[j];
+        let entry_val = (s_keys[j] * 31 + counts[idx] * 17 + (mins[idx] + 500) * 13 + (maxs[idx] + 500) * 7 + (sums[idx] & 65535)) & 2147483647;
+        checksum = ((checksum * 33) + entry_val) & 2147483647;
+        j += 1;
+    }
+    println_i64(n);
+    println_i64(checksum);
+}

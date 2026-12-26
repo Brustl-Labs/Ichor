@@ -1,0 +1,32 @@
+// Domain 3: Lightweight concurrency & async scheduler
+// Blood reference workload matching task_graph_v1 (seed=3003).
+
+namespace bench
+
+fn run_task(work_iters: i64, task_seed: i64) -> i64 {
+    let s: i64 = task_seed
+    let i: i64 = 0
+    while i < work_iters {
+        s = (s * 1103515245 + 12345) & 2147483647
+        i += 1
+    }
+    s
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state: i64 = 3003
+    let xor_acc: i64 = 0
+    let sum_acc: i64 = 0
+    let task_id: i64 = 0
+    while task_id < 2048 {
+        state = (state * 1103515245 + 12345) & 2147483647
+        let work: i64 = 200 + (state % 1001)
+        state = (state * 1103515245 + 12345) & 2147483647
+        let tseed: i64 = state
+        let res: i64 = run_task(work, tseed)
+        xor_acc = xor_acc ^ res
+        sum_acc = (sum_acc + (res & 65535)) & 2147483647
+        task_id += 1
+    }
+    std.sys.Stdio.write_out("${xor_acc}\n${sum_acc}\n")?
+}

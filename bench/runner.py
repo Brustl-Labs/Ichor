@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""Manifest-driven ABBA benchmark runner with mandatory SHA-256/CRC-32 parity gate.
+
+Features:
+  - Declarative suite discovery & schema validation from bench/manifest.json
+  - Offline deterministic dataset generation (fixed seeds, SHA-256 verified)
+  - Warmup rounds + ABBA alternating execution order (A, B, B, A blocks)
+  - Linux CPU core pinning via `taskset -c <core>` with graceful warning fallback on non-Linux
+  - Mandatory SHA-256 / CRC-32 output parity gate (non-zero exit & no passing report on failure)
+  - Toolchain version locking & hardware/kernel/toolchain metadata in JSON reports
+  - Statistical analysis: median, p95, 95% bootstrap CI, speedup ratio, winner, regression gate
+  - Explicit support for `pending` and `skipped` suites/targets
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# Ensure repo root is importable when invoked as `python3 bench/runner.py`
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from bench.datasets import ensure_dataset
+from bench.parity import ParityGateError, ParityResult, verify_parity
+from bench.schema import SchemaValidationError, load_and_validate_manifest
+from bench.stats import (
+    compare_against_competitor,
+    evaluate_regression_gate,
+    summarize_samples,
+)
+
+
+def generate_abba_schedule(blocks: int) -> List[str]:
+    """Return an ABBA alternating schedule of length 4 * blocks."""
+    if blocks < 1:
+        raise ValueError("blocks must be >= 1")
+    schedule: List[str] = []
+    for _ in range(blocks):
+        schedule.extend(("A", "B", "B", "A"))
+    return schedule
+
+
+def build_pinned_command(
+    cmd: Sequence[str],
+    cpu_core: Optional[int],
+    platform_name: Optional[str] = None,
+    taskset_path: Optional[str] = None,
+) -> Tuple[List[str], bool, Optional[str]]:
+    """Wrap command with `taskset -c <core>` on Linux; warn and fall back elsewhere."""
+    cmd_list = [str(c) for c in cmd]
+    if cpu_core is None:
+        return cmd_list, False, None
+
+    plat = sys.platform if platform_name is None else platform_name
+    if not plat.startswith("linux"):
+        return (
+            cmd_list,
+            False,
+            f"CPU pinning via taskset and full ABBA isolation are only supported on Linux "
+            f"(detected platform: {plat}); falling back without taskset.",
+        )
+
+    ts_bin = shutil.which("taskset") if taskset_path is None else taskset_path
+    if not ts_bin:
+        return (
+            cmd_list,
+            False,
+            "taskset binary not found in PATH; falling back without CPU pinning.",
+        )
+
+    return [ts_bin, "-c", str(cpu_core), *cmd_list], True, None
+
+
+def detect_binary(explicit: Optional[str], env_var: Optional[str], default_names: Sequence[str]) -> Optional[str]:
+    """Locate a compiler binary via explicit CLI path, env var, or default candidates."""
+    if explicit:
+        p = Path(explicit)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p.resolve())
+        found = shutil.which(explicit)
+        return found
+    if env_var and os.environ.get(env_var):
+        val = os.environ[env_var]
+        p = Path(val)
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p.resolve())
+        found = shutil.which(val)
+        if found:
+            return found
+    for cand in default_names:
+        p = Path(cand).expanduser()
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p.resolve())
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def inspect_toolchains(
+    tc_lock: Dict[str, Any],
+    bins: Dict[str, Optional[str]],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Detect toolchain versions and compare against bench/toolchains.json locks."""
+    results: Dict[str, Any] = {}
+    strict_failures: List[str] = []
+
+    for name, cfg in tc_lock.get("toolchains", {}).items():
+        bin_path = bins.get(name)
+        locked = cfg["locked_version"]
+        enforcement = cfg.get("enforcement", "warn")
+        entry: Dict[str, Any] = {
+            "binary": bin_path,
+            "available": bin_path is not None,
+            "locked_version": locked,
+            "detected_version": None,
+            "raw_version": None,
+            "lock_matched": False,
+            "enforcement": enforcement,
+        }
+        if bin_path is not None:
+            fmt_vars = {
+                "ichor_bin": bins.get("ichor") or "",
+                "rustc_bin": bins.get("rust") or "",
+                "blood_bin": bins.get("blood") or "",
+            }
+            cmd = [arg.format(**fmt_vars) for arg in cfg["version_cmd"]]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                raw = (proc.stdout.strip() or proc.stderr.strip()).splitlines()
+                first_line = raw[0] if raw else ""
+                entry["raw_version"] = first_line
+                m = re.search(cfg["version_regex"], first_line)
+                if m:
+                    detected = m.group(1)
+                    entry["detected_version"] = detected
+                    entry["lock_matched"] = detected == locked or detected.startswith(
+                        locked
+                    )
+            except Exception as exc:
+                entry["raw_version"] = f"error: {exc}"
+
+        if entry["available"] and not entry["lock_matched"] and enforcement == "strict":
+            strict_failures.append(
+                f"{name}: locked={locked}, detected={entry['detected_version']}"
+            )
+        results[name] = entry
+
+    return results, strict_failures
+
+
+def collect_hardware_metadata() -> Dict[str, Any]:
+    """Collect hardware, OS, and kernel metadata for the JSON report."""
+    cpu_model = platform.processor() or "unknown"
+    mem_total_kb: Optional[int] = None
+
+    if sys.platform.startswith("linux"):
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.is_file():
+            for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name"):
+                    parts = line.split(":", 1)
+                    if len(parts) == 2 and parts[1].strip():
+                        cpu_model = parts[1].strip()
+                        break
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        mem_total_kb = int(parts[1])
+                        break
+
+    return {
+        "os": platform.system(),
+        "platform": platform.platform(),
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "cpu_model": cpu_model,
+        "cpu_count": os.cpu_count(),
+        "memory_total_kb": mem_total_kb,
+        "python_version": platform.python_version(),
+    }
+
+
+def _format_cmd(template: Sequence[str], ctx: Dict[str, str]) -> List[str]:
+    return [arg.format(**ctx) for arg in template]
+
+
+def _run_once(
+    cmd: Sequence[str],
+    cwd: Path,
+) -> Tuple[float, int, bytes, bytes]:
+    t0 = time.perf_counter_ns()
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True)
+    wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+    return wall_ms, proc.returncode, proc.stdout, proc.stderr
+
+
+def _build_target(
+    suite_id: str,
+    target_name: str,
+    target_cfg: Dict[str, Any],
+    ctx: Dict[str, str],
+    repo_root: Path,
+) -> Path:
+    build_cmd = _format_cmd(target_cfg["build_cmd"], ctx)
+    proc = subprocess.run(build_cmd, cwd=str(repo_root), capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Build failed for {suite_id}/{target_name}: cmd={build_cmd}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    bin_path = Path(ctx["bin"])
+    if not bin_path.is_file():
+        raise RuntimeError(
+            f"Build succeeded for {suite_id}/{target_name} but binary not found at {bin_path}"
+        )
+    return bin_path
+
+
+def _load_baseline_medians(baseline_path: Optional[Path]) -> Dict[str, float]:
+    if baseline_path is None:
+        return {}
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    medians: Dict[str, float] = {}
+    for s in data.get("suites", []):
+        sid = s.get("id")
+        ichor_stats = (s.get("targets") or {}).get("ichor", {}).get("runtime")
+        if sid and isinstance(ichor_stats, dict) and "median_ms" in ichor_stats:
+            medians[sid] = float(ichor_stats["median_ms"])
+    return medians
+
+
+def render_markdown_report(report: Dict[str, Any]) -> str:
+    """Render a concise Markdown summary table from the JSON report."""
+    lines = [
+        "# Ichor Manifest ABBA Benchmark Report",
+        "",
+        f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`",
+        f"- **Platform / Kernel**: `{report['hardware']['platform']}` (kernel `{report['hardware']['kernel']}`)",
+        f"- **CPU**: `{report['hardware']['cpu_model']}` ({report['hardware']['cpu_count']} cores)",
+        f"- **CPU Pinning**: `taskset_used={report['cpu_pinning']['taskset_used']}`, `core={report['cpu_pinning']['requested_core']}`",
+        "",
+        "| Suite | Domain | Status | Parity | Ichor Median (ms) | Competitor | Comp Median (ms) | Speedup [95% CI] | Winner | Regression Gate |",
+        "|---|---|---|---|---:|---|---:|---|---|---|",
+    ]
+    for s in report["suites"]:
+        sid = s["id"]
+        dom = s["domain"]
+        st = s["status"]
+        if st != "ready":
+            lines.append(
+                f"| `{sid}` | `{dom}` | `{st}` | - | - | - | - | - | - | - |"
+            )
+            continue
+        parity_str = f"{s['parity']['method']}: PASS"
+        ichor_med = s["targets"]["ichor"]["runtime"]["median_ms"]
+        reg_status = s["regression_gate"]["status"]
+        comps = s.get("comparisons", [])
+        if not comps:
+            lines.append(
+                f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ichor_med:.3f} | - | - | - | - | `{reg_status}` |"
+            )
+        else:
+            for c in comps:
+                ci = c["speedup_ci95"]
+                lines.append(
+                    f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ichor_med:.3f} | "
+                    f"`{c['competitor']}` | {c['competitor_median_ms']:.3f} | "
+                    f"**{c['speedup_ratio']:.2f}x** [{ci[0]:.2f}x, {ci[1]:.2f}x] | "
+                    f"`{c['winner']}` | `{reg_status}` |"
+                )
+    return "\n".join(lines) + "\n"
+
+
+def run_benchmark_manifest(
+    manifest_path: Path,
+    repo_root: Optional[Path] = None,
+    suite_filter: Optional[Sequence[str]] = None,
+    domain_filter: Optional[Sequence[str]] = None,
+    competitors: Sequence[str] = ("rust", "blood"),
+    warmup_iters: Optional[int] = None,
+    abba_blocks: Optional[int] = None,
+    cpu_core: Optional[int] = None,
+    disable_taskset: bool = False,
+    ichor_bin: Optional[str] = None,
+    rustc_bin: Optional[str] = None,
+    blood_bin: Optional[str] = None,
+    require_blood: bool = False,
+    strict_toolchains: bool = False,
+    baseline_path: Optional[Path] = None,
+    bootstrap_resamples: Optional[int] = None,
+    bootstrap_seed: Optional[int] = None,
+    platform_override: Optional[str] = None,
+    taskset_override: Optional[str] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """Execute the manifest-driven ABBA benchmark suite and return (report_dict, exit_code)."""
+    root = repo_root if repo_root is not None else manifest_path.resolve().parent.parent
+    manifest, tc_lock = load_and_validate_manifest(
+        manifest_path, repo_root=root, check_files_exist=True
+    )
+
+    defaults = manifest["runner_defaults"]
+    eff_warmup = defaults["warmup_iters"] if warmup_iters is None else warmup_iters
+    eff_blocks = defaults["abba_blocks"] if abba_blocks is None else abba_blocks
+    eff_core = None if disable_taskset else (defaults["cpu_core"] if cpu_core is None else cpu_core)
+    eff_resamples = (
+        defaults["bootstrap_resamples"]
+        if bootstrap_resamples is None
+        else bootstrap_resamples
+    )
+    eff_seed = defaults["bootstrap_seed"] if bootstrap_seed is None else bootstrap_seed
+
+    bins = {
+        "ichor": detect_binary(
+            ichor_bin,
+            "ICHOR_BIN",
+            [str(root / "target" / "release" / "ichor"), str(root / "target" / "debug" / "ichor"), "ichor"],
+        ),
+        "rust": detect_binary(rustc_bin, "RUSTC_BIN", ["rustc"]),
+        "blood": detect_binary(blood_bin, "BLOOD_BIN", ["blood", "~/.blood/bin/blood"]),
+    }
+
+    if bins["ichor"] is None:
+        raise RuntimeError(
+            "Ichor binary not found. Build it first with `cargo build --release -p ichor-cli` "
+            "or pass --ichor-bin."
+        )
+    if "rust" in competitors and bins["rust"] is None:
+        raise RuntimeError("rustc not found in PATH; pass --rustc-bin or exclude rust.")
+    if require_blood and bins["blood"] is None:
+        raise RuntimeError("blood binary not found and --require-blood was specified.")
+
+    toolchain_report, strict_failures = inspect_toolchains(tc_lock, bins)
+    if strict_toolchains:
+        for name, info in toolchain_report.items():
+            if info["available"] and not info["lock_matched"]:
+                msg = f"{name}: locked={info['locked_version']}, detected={info['detected_version']}"
+                if msg not in strict_failures:
+                    strict_failures.append(msg)
+    if strict_failures:
+        raise RuntimeError(
+            "Toolchain version lock mismatch:\n  - " + "\n  - ".join(strict_failures)
+        )
+
+    # Probe taskset pinning once for global report metadata
+    _, taskset_used, pin_warning = build_pinned_command(
+        ["true"],
+        eff_core,
+        platform_name=platform_override,
+        taskset_path=taskset_override,
+    )
+    warnings: List[str] = []
+    if pin_warning:
+        warnings.append(pin_warning)
+        print(f"WARNING: {pin_warning}", file=sys.stderr)
+
+    baseline_medians = _load_baseline_medians(baseline_path)
+    selected_suites = list(manifest["suites"])
+    if suite_filter:
+        wanted = set(suite_filter)
+        selected_suites = [s for s in selected_suites if s["id"] in wanted]
+    if domain_filter:
+        wanted_doms = set(domain_filter)
+        selected_suites = [s for s in selected_suites if s["domain"] in wanted_doms]
+
+    abba_schedule = generate_abba_schedule(eff_blocks)
+    suite_reports: List[Dict[str, Any]] = []
+    any_regression_failed = False
+
+    with tempfile.TemporaryDirectory(prefix="ichor_bench_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+
+        for suite in selected_suites:
+            sid = suite["id"]
+            status = suite["status"]
+            ds_id = suite["dataset_id"]
+            ds_cfg = manifest["datasets"][ds_id]
+
+            if status in ("pending", "skipped"):
+                suite_reports.append(
+                    {
+                        "id": sid,
+                        "name": suite["name"],
+                        "domain": suite["domain"],
+                        "status": status,
+                        "status_reason": suite.get("status_reason"),
+                        "dataset_id": ds_id,
+                        "targets": {
+                            t: {"status": cfg["status"], "source": cfg["source"]}
+                            for t, cfg in suite["targets"].items()
+                        },
+                    }
+                )
+                continue
+
+            # Ensure deterministic offline dataset exists and matches expected SHA-256
+            ds_path, ds_sha = ensure_dataset(ds_id, ds_cfg, root)
+
+            parity_cfg = suite["parity"]
+            parity_method = parity_cfg["method"]
+            parity_source = parity_cfg["source"]
+            parity_expected = parity_cfg["expected"]
+            parity_file_rel = parity_cfg.get("output_file")
+
+            # Determine active targets for this suite
+            targets_cfg = suite["targets"]
+            ichor_cfg = targets_cfg["ichor"]
+            if ichor_cfg["status"] != "ready":
+                suite_reports.append(
+                    {
+                        "id": sid,
+                        "name": suite["name"],
+                        "domain": suite["domain"],
+                        "status": ichor_cfg["status"],
+                        "status_reason": f"ichor target status is {ichor_cfg['status']}",
+                        "dataset_id": ds_id,
+                    }
+                )
+                continue
+
+            active_competitors: List[str] = []
+            skipped_targets: Dict[str, str] = {}
+            for comp in competitors:
+                if comp not in targets_cfg:
+                    continue
+                c_cfg = targets_cfg[comp]
+                if c_cfg["status"] != "ready":
+                    skipped_targets[comp] = f"target status is {c_cfg['status']}"
+                elif bins.get(comp) is None:
+                    skipped_targets[comp] = f"{comp} binary unavailable"
+                else:
+                    active_competitors.append(comp)
+
+            # Build all active targets (ichor + active competitors)
+            built_run_cmds: Dict[str, List[str]] = {}
+            built_out_files: Dict[str, Optional[Path]] = {}
+            for t_name in ["ichor", *active_competitors]:
+                t_cfg = targets_cfg[t_name]
+                t_dir = tmp_root / sid / t_name
+                t_dir.mkdir(parents=True, exist_ok=True)
+                bin_path = t_dir / f"{sid}_{t_name}"
+                ctx = {
+                    "root": str(root),
+                    "ichor_bin": bins["ichor"] or "",
+                    "rustc_bin": bins["rust"] or "",
+                    "blood_bin": bins["blood"] or "",
+                    "source": str(root / t_cfg["source"]),
+                    "bin": str(bin_path),
+                    "dataset": str(ds_path),
+                    "build_dir": str(t_dir),
+                }
+                _build_target(sid, t_name, t_cfg, ctx, root)
+                raw_run_cmd = _format_cmd(t_cfg["run_cmd"], ctx)
+                pinned_cmd, _, _ = build_pinned_command(
+                    raw_run_cmd,
+                    eff_core,
+                    platform_name=platform_override,
+                    taskset_path=taskset_override,
+                )
+                built_run_cmds[t_name] = pinned_cmd
+                built_out_files[t_name] = (
+                    (t_dir / parity_file_rel) if parity_file_rel else None
+                )
+
+            def _exec_and_gate(target_name: str) -> Tuple[float, ParityResult]:
+                out_f = built_out_files[target_name]
+                if out_f is not None and out_f.exists():
+                    out_f.unlink()
+                run_cwd = (
+                    out_f.parent if out_f is not None else (tmp_root / sid / target_name)
+                )
+                wall_ms, rc, stdout_b, _stderr_b = _run_once(
+                    built_run_cmds[target_name], cwd=run_cwd
+                )
+                p_res = verify_parity(
+                    suite_id=sid,
+                    target=target_name,
+                    method=parity_method,
+                    source=parity_source,
+                    expected_digest=parity_expected,
+                    returncode=rc,
+                    stdout_bytes=stdout_b,
+                    output_file=out_f,
+                )
+                return wall_ms, p_res
+
+            # Mandatory pre-timing parity gate on every active target
+            parity_results: Dict[str, Dict[str, Any]] = {}
+            for t_name in ["ichor", *active_competitors]:
+                _, p_res = _exec_and_gate(t_name)
+                parity_results[t_name] = p_res.to_dict()
+
+            # Execute warmup + ABBA blocks for each competitor (or standalone if no competitors)
+            target_samples: Dict[str, List[float]] = {"ichor": []}
+            comparisons: List[Dict[str, Any]] = []
+            abba_runs: Dict[str, List[str]] = {}
+
+            if not active_competitors:
+                for _ in range(eff_warmup):
+                    _exec_and_gate("ichor")
+                for _ in range(eff_blocks * 2):
+                    ms, _ = _exec_and_gate("ichor")
+                    target_samples["ichor"].append(ms)
+            else:
+                for comp in active_competitors:
+                    # Warmup alternating A, B
+                    for _ in range(eff_warmup):
+                        _exec_and_gate("ichor")
+                        _exec_and_gate(comp)
+
+                    pair_a: List[float] = []
+                    pair_b: List[float] = []
+                    executed_seq: List[str] = []
+                    for slot in abba_schedule:
+                        if slot == "A":
+                            ms, _ = _exec_and_gate("ichor")
+                            pair_a.append(ms)
+                            executed_seq.append("ichor")
+                        else:
+                            ms, _ = _exec_and_gate(comp)
+                            pair_b.append(ms)
+                            executed_seq.append(comp)
+
+                    target_samples["ichor"].extend(pair_a)
+                    target_samples[comp] = pair_b
+                    abba_runs[comp] = executed_seq
+                    comp_res = compare_against_competitor(
+                        ichor_samples=pair_a,
+                        competitor_samples=pair_b,
+                        competitor_name=comp,
+                        resamples=eff_resamples,
+                        seed=eff_seed,
+                    )
+                    comparisons.append(comp_res.to_dict())
+
+            # Summaries per target
+            target_summaries: Dict[str, Any] = {}
+            for t_name, samples in target_samples.items():
+                summary = summarize_samples(
+                    samples, resamples=eff_resamples, seed=eff_seed
+                )
+                target_summaries[t_name] = {
+                    "status": "ready",
+                    "source": targets_cfg[t_name]["source"],
+                    "runtime": summary.to_dict(),
+                    "samples_ms": [round(x, 4) for x in samples],
+                    "parity": parity_results[t_name],
+                }
+            for t_name, reason in skipped_targets.items():
+                target_summaries[t_name] = {
+                    "status": "skipped",
+                    "reason": reason,
+                    "source": targets_cfg[t_name]["source"],
+                }
+
+            ichor_median = target_summaries["ichor"]["runtime"]["median_ms"]
+            reg_gate = evaluate_regression_gate(
+                ichor_median_ms=ichor_median,
+                max_regression_pct=float(suite["max_regression_pct"]),
+                baseline_median_ms=baseline_medians.get(sid),
+            )
+            if not reg_gate["passed"]:
+                any_regression_failed = True
+
+            suite_reports.append(
+                {
+                    "id": sid,
+                    "name": suite["name"],
+                    "domain": suite["domain"],
+                    "status": "ready",
+                    "dataset": {
+                        "id": ds_id,
+                        "path": str(ds_path.relative_to(root)),
+                        "seed": ds_cfg["seed"],
+                        "sha256": ds_sha,
+                    },
+                    "parity": {
+                        "method": parity_method,
+                        "source": parity_source,
+                        "expected_digest": parity_expected,
+                        "all_passed": True,
+                    },
+                    "abba_schedule": abba_schedule,
+                    "abba_sequences": abba_runs,
+                    "targets": target_summaries,
+                    "comparisons": comparisons,
+                    "regression_gate": reg_gate,
+                }
+            )
+
+    report = {
+        "schema_version": manifest["schema_version"],
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "manifest_path": str(manifest_path),
+        "hardware": collect_hardware_metadata(),
+        "cpu_pinning": {
+            "requested_core": eff_core,
+            "taskset_used": taskset_used,
+            "warnings": warnings,
+        },
+        "config": {
+            "warmup_iters": eff_warmup,
+            "abba_blocks": eff_blocks,
+            "bootstrap_resamples": eff_resamples,
+            "bootstrap_seed": eff_seed,
+            "competitors": list(competitors),
+        },
+        "toolchains": toolchain_report,
+        "suites": suite_reports,
+        "overall_regression_passed": not any_regression_failed,
+    }
+
+    exit_code = 3 if any_regression_failed else 0
+    return report, exit_code
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Manifest-driven ABBA benchmark runner with SHA-256/CRC-32 parity gate"
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path(__file__).resolve().parent / "manifest.json",
+        help="Path to bench/manifest.json",
+    )
+    parser.add_argument("--suite", action="append", help="Filter by suite ID (repeatable)")
+    parser.add_argument("--domain", action="append", help="Filter by domain (repeatable)")
+    parser.add_argument(
+        "--competitors",
+        default="rust,blood",
+        help="Comma-separated competitor targets (default: rust,blood)",
+    )
+    parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations")
+    parser.add_argument("--blocks", type=int, default=None, help="Number of ABBA blocks")
+    parser.add_argument("--cpu-core", type=int, default=None, help="CPU core for taskset -c")
+    parser.add_argument("--no-taskset", action="store_true", help="Disable taskset pinning")
+    parser.add_argument("--ichor-bin", default=None, help="Path to ichor binary")
+    parser.add_argument("--rustc-bin", default=None, help="Path to rustc binary")
+    parser.add_argument("--blood-bin", default=None, help="Path to blood binary")
+    parser.add_argument("--require-blood", action="store_true", help="Fail if blood is unavailable")
+    parser.add_argument(
+        "--strict-toolchains",
+        action="store_true",
+        help="Fail if any available toolchain mismatches bench/toolchains.json",
+    )
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Previous JSON report for regression gate comparison",
+    )
+    parser.add_argument("--json-out", type=Path, default=None, help="Write JSON report to file")
+    parser.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
+    args = parser.parse_args(argv)
+
+    comps = [c.strip() for c in args.competitors.split(",") if c.strip()]
+
+    try:
+        report, exit_code = run_benchmark_manifest(
+            manifest_path=args.manifest,
+            suite_filter=args.suite,
+            domain_filter=args.domain,
+            competitors=comps,
+            warmup_iters=args.warmup,
+            abba_blocks=args.blocks,
+            cpu_core=args.cpu_core,
+            disable_taskset=args.no_taskset,
+            ichor_bin=args.ichor_bin,
+            rustc_bin=args.rustc_bin,
+            blood_bin=args.blood_bin,
+            require_blood=args.require_blood,
+            strict_toolchains=args.strict_toolchains,
+            baseline_path=args.baseline,
+        )
+    except ParityGateError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except SchemaValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    md = render_markdown_report(report)
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md, encoding="utf-8")
+
+    print(md)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
