@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: `view` remains reserved in type expressions and requires an inner type.
+
+fn bad_view_type(x: view) -> i64 {
+    0
+}

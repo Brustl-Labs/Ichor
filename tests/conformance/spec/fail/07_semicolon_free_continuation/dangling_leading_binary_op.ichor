@@ -1,0 +1,8 @@
+// expect-error: parse
+// Negative fixture: leading unary `+` without a left-hand operand is a syntax error.
+
+fn bad_leading_plus() -> i64 {
+    let x =
+        + 1
+    x
+}

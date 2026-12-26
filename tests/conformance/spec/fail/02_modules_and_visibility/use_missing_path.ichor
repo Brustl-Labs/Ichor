@@ -1,0 +1,4 @@
+// expect-error: parse
+// Negative fixture: `use` import missing module path.
+
+use ;
