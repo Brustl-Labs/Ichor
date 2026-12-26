@@ -1,0 +1,23 @@
+fn collatz_steps(n: i64) -> i64 {
+    let mut x = n;
+    let mut steps = 0;
+    while x > 1 {
+        if (x & 1) == 0 {
+            x = x / 2;
+        } else {
+            x = 3 * x + 1;
+        }
+        steps += 1;
+    }
+    return steps;
+}
+
+fn main() {
+    let mut total = 0;
+    let mut n = 1;
+    while n <= 200000 {
+        total += collatz_steps(n);
+        n += 1;
+    }
+    println_i64(total);
+}
