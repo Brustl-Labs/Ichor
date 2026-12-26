@@ -1,0 +1,6 @@
+error[E0305]: cannot borrow `x` as mutable because it is already borrowed
+ --> $TESTS/compile-fail/mutable_aliasing.ichor:5:14
+   |
+ 5 |     let r2 = &mut x; //~ ERROR: cannot borrow `x` as mutable more than once
+   |              ^^^^^^
+   = note: previous borrow occurs here ($TESTS/compile-fail/mutable_aliasing.ichor:4:14)

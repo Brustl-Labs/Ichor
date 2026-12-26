@@ -106,6 +106,48 @@ Ichor includes a zero-dependency host-language property testing harness (`crates
 
 ## Benchmarks
 
+### Rust Runtime Benchmark Runner (Ichor vs Rust & Blood)
+
+Run the self-contained Rust CLI benchmark runner (`benchmarks/runner`) to compile and time paired `.ichor`, Rust (`-C opt-level=3 -C target-cpu=native`), and `anomalyco/blood` workloads under `benchmarks/workloads/`, verify deterministic stdout checksum parity, print a comparison table, and export a versioned JSON report:
+
+```bash
+# Build the Ichor compiler in release mode first
+cargo build --release -p ichor-cli
+
+# Run paired local comparison (auto-detects ichor, rustc, and optional blood; marks blood skipped if absent)
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --warmup 2 \
+  --samples 7 \
+  --output-json artifacts/runtime-benchmark-report.json
+
+# Compare the current run against the saved baseline with configurable threshold + noise margin
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --baseline benchmarks/baseline.json \
+  --threshold-pct 10 \
+  --noise-margin-pct 5 \
+  --fail-on-regression
+
+# Compare two existing JSON reports standalone
+cargo run --release -p ichor-bench-runner -- compare \
+  --baseline benchmarks/baseline.json \
+  --current artifacts/runtime-benchmark-report.json \
+  --threshold-pct 10 \
+  --noise-margin-pct 5
+
+# Update the saved baseline JSON after intentional performance changes
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --warmup 2 \
+  --samples 7 \
+  --update-baseline benchmarks/baseline.json
+```
+
+CI automatically enforces the runtime regression gate on every pull request via `.github/workflows/runtime-benchmark.yml` (supporting `BENCHMARK_RUNNER_LABEL`, `BENCHMARK_THRESHOLD_PCT`, and `BENCHMARK_NOISE_MARGIN_PCT` repository variables).
+
+### Legacy Python & Compile-Speed Benchmark Suites
+
 Run the automated compile-time and runtime benchmark suite comparing Ichor against `rustc -O` and `clang -O3`:
 
 ```bash
@@ -148,7 +190,29 @@ See [docs/compile-speed-benchmarks.md](docs/compile-speed-benchmarks.md) for tem
 | `sum_loop` (50M LCG) | `rustc -O` | 148.64 | **81.90** |
 | `sum_loop` (50M LCG) | `clang -O3` | 136.46 | 102.94 |
 
+## Self-Hosting Compiler & Native Platform Interop
+
+Ichor features a **Blood-inspired staged self-hosting compiler (`compiler/*.ichor`)** built on top of a **pragmatic C ABI / native platform interop layer** (`runtime/ichor_rt.c` + `std/sys/ffi.ichor`, `std/mem.ichor`, `std/io/stdio.ichor`, `std/fs/file.ichor`, `std/env.ichor`, `std/process.ichor`):
+
+- **Stage 0 (`crates/*`)**: Rust seed compiler (`ichor`).
+- **Stage 1 (`target/bootstrap/stage1/ichorc`)**: Self-hosted `.ichor` compiler compiled by Stage 0.
+- **Stage 2 (`target/bootstrap/stage2/ichorc`)**: Self-hosted `.ichor` compiler self-compiled by Stage 1, with **bit-for-bit deterministic fixed-point verification** (`stage1 --emit=c` == `stage2 --emit=c`).
+
+```bash
+# Run the full Stage 0 -> Stage 1 -> Stage 2 fixed-point bootstrap & example verification
+make bootstrap
+# Or directly:
+./scripts/bootstrap.sh
+
+# Run the native C ABI & platform interop example
+./target/release/ichor run compiler/examples/ffi_platform.ichor
+```
+
+See [docs/self-hosting.md](docs/self-hosting.md) for the full ecosystem layout, bootstrap stages, and native/platform API interop boundary.
+
 ## Architecture & Normative Specifications
+
+- See [docs/self-hosting.md](docs/self-hosting.md) for the self-hosting compiler architecture (`compiler/`), Stage 0 -> Stage 1 -> Stage 2 bootstrap pipeline, and pragmatic C ABI / platform interop layer (`runtime/`, `std/`).
 
 - See [docs/language-spec.md](docs/language-spec.md) for the normative `.ichor` language specification (lexical structure, semicolon-free continuation, lifetime-free ownership modes, typed `fails` errors, algebraic `needs`/`provide` effects, unambiguous header closures, private-by-default visibility, and borrow-by-default collections).
 - See [docs/grammar/ichor.ebnf](docs/grammar/ichor.ebnf) for the machine-readable LALR(1) formal grammar (verified zero shift-reduce / zero reduce-reduce conflicts via `python3 tools/spec_check.py` against `tests/conformance/spec/`).

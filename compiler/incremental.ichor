@@ -1,0 +1,179 @@
+// compiler/incremental.ichor
+// Incremental content/dependency fingerprinting, disk cache, and affected-test
+// selection for the self-hosted Ichor compiler.
+
+import std::sys::ffi;
+import std::mem;
+import std::io::stdio;
+import std::fs::file;
+import std::process;
+import compiler::buf;
+import compiler::ast;
+import compiler::loader;
+
+fn inc_push_hex_nibble(b: &mut ByteBuf, nib: i64) {
+    if nib < 10 {
+        bb_push_byte(&mut *b, 48 + nib);
+    } else {
+        bb_push_byte(&mut *b, 87 + nib);
+    }
+}
+
+fn inc_push_hex_i64(b: &mut ByteBuf, val: i64) {
+    let v = val as u64;
+    let mut shift = 60;
+    while shift >= 0 {
+        let nib = ((v >> (shift as u64)) & (15 as u64)) as i64;
+        inc_push_hex_nibble(&mut *b, nib);
+        shift -= 4;
+    }
+}
+
+fn inc_make_cache_path(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> ByteBuf {
+    let mut out = bb_new();
+    bb_push_buf(&mut out, cache_dir);
+    bb_push_cstr(&mut out, "/entry_");
+    let eh = loader_hash_bytes(entry_path.ptr, entry_path.len);
+    inc_push_hex_i64(&mut out, eh);
+    bb_push_cstr(&mut out, "_");
+    bb_push_cstr(&mut out, tag);
+    bb_push_cstr(&mut out, ".db");
+    return out;
+}
+
+fn inc_ensure_cache_dir(cache_dir: &ByteBuf) {
+    let mut cmd = bb_new();
+    bb_push_cstr(&mut cmd, "mkdir -p \"");
+    bb_push_buf(&mut cmd, cache_dir);
+    bb_push_cstr(&mut cmd, "\"");
+    process_exec(cmd.ptr, cmd.len);
+    bb_free(cmd);
+}
+
+// Writes `<path>\t<hex_hash>\n` for every loaded module in `loader`.
+fn inc_write_manifest(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8, loader: &Loader) -> i64 {
+    inc_ensure_cache_dir(cache_dir);
+    let cpath = inc_make_cache_path(cache_dir, entry_path, tag);
+    let mut data = bb_with_cap(512);
+    let mut i = 0;
+    while i < loader.visited_count {
+        let off = ib_get(&loader.visited_offs, i);
+        let len = ib_get(&loader.visited_lens, i);
+        let h = ib_get(&loader.visited_hashes, i);
+        bb_push_slice(&mut data, &loader.visited_pool, off, len);
+        bb_push_byte(&mut data, 9); // '\t'
+        inc_push_hex_i64(&mut data, h);
+        bb_push_byte(&mut data, 10); // '\n'
+        i += 1;
+    }
+    let werr = fs_write_file(cpath.ptr, cpath.len, data.ptr, data.len);
+    bb_free(data);
+    bb_free(cpath);
+    return werr;
+}
+
+// Verifies whether all modules recorded in the manifest are unchanged on disk.
+// Returns module count (> 0) on cache hit, or 0 on cache miss.
+fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> i64 {
+    let cpath = inc_make_cache_path(cache_dir, entry_path, tag);
+    if !fs_exists(cpath.ptr, cpath.len) {
+        bb_free(cpath);
+        return 0;
+    }
+    let fb = fs_read_file(cpath.ptr, cpath.len);
+    bb_free(cpath);
+    if fb.err != 0 || fb.len <= 0 {
+        fs_free_file_bytes(fb);
+        return 0;
+    }
+
+    let mut pos = 0;
+    let mut mod_count = 0;
+    let mut all_match = true;
+    while pos < fb.len && all_match {
+        let line_start = pos;
+        let mut tab_pos = -1;
+        while pos < fb.len {
+            let ch = mem_rt_read_u8(fb.ptr, pos);
+            if ch == 10 {
+                break;
+            }
+            if ch == 9 && tab_pos < 0 {
+                tab_pos = pos;
+            }
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < fb.len {
+            if mem_rt_read_u8(fb.ptr, pos) == 10 {
+                pos += 1;
+            }
+        }
+        if tab_pos < 0 || tab_pos <= line_start {
+            all_match = false;
+            break;
+        }
+        let path_len = tab_pos - line_start;
+        let hash_start = tab_pos + 1;
+        let hash_len = line_end - hash_start;
+        if hash_len != 16 {
+            all_match = false;
+            break;
+        }
+
+        let mfb = fs_read_file(fb.ptr + (line_start as u64), path_len);
+        if mfb.err != 0 {
+            fs_free_file_bytes(mfb);
+            all_match = false;
+            break;
+        }
+        let cur_h = loader_hash_bytes(mfb.ptr, mfb.len);
+        fs_free_file_bytes(mfb);
+
+        let mut cur_hex = bb_with_cap(20);
+        inc_push_hex_i64(&mut cur_hex, cur_h);
+        let eq = bytes_eq_raw(cur_hex.ptr, cur_hex.len, fb.ptr + (hash_start as u64), hash_len);
+        bb_free(cur_hex);
+        if !eq {
+            all_match = false;
+            break;
+        }
+        mod_count += 1;
+    }
+
+    fs_free_file_bytes(fb);
+    if all_match && mod_count > 0 {
+        return mod_count;
+    }
+    return 0;
+}
+
+// Evaluates a single candidate test `.ichor` file against the incremental cache.
+// Prints `AFFECTED: <path>` (and updates its dependency cache) or `SKIPPED: <path>`.
+// Returns 0 on success, non-zero on error.
+fn inc_check_affected_test(cache_dir: &ByteBuf, test_path: &ByteBuf) -> i64 {
+    let hit = inc_check_manifest_hit(cache_dir, test_path, "test");
+    if hit > 0 {
+        stdout_write_cstr("SKIPPED: ");
+        stdout_write(test_path.ptr, test_path.len);
+        stdout_write_cstr("\n");
+        return 0;
+    }
+
+    let mut ast = ast_new();
+    let mut loader = loader_new();
+    let lerr = load_file_recursive(&mut loader, test_path, &mut ast);
+    if lerr != 0 {
+        loader_free(loader);
+        ast_free(ast);
+        return 1;
+    }
+    inc_write_manifest(cache_dir, test_path, "test", &loader);
+    loader_free(loader);
+    ast_free(ast);
+
+    stdout_write_cstr("AFFECTED: ");
+    stdout_write(test_path.ptr, test_path.len);
+    stdout_write_cstr("\n");
+    return 0;
+}

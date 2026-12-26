@@ -22,9 +22,10 @@ fn test_arena_alloc_and_reset() -> i64 {
         }
         if i == 0 {
             first = r.handle;
-        }
-        if i == 29 {
-            last = r.handle;
+        } else {
+            if i == 29 {
+                last = r.handle;
+            }
         }
         i += 1;
     }

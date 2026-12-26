@@ -1,0 +1,4 @@
+// Runnable failure fixture verifying failed assert() exits non-zero.
+fn main() {
+    assert(1 == 2);
+}

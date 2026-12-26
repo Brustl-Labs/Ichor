@@ -10,6 +10,13 @@ struct Mutex {
 unsafe impl Send for Mutex {}
 unsafe impl Sync for Mutex {}
 
+struct MutexGuard {
+    handle: u64,
+}
+
+impl !Send for MutexGuard {}
+impl !Sync for MutexGuard {}
+
 fn mutex_new(init: i64) -> Mutex {
     return Mutex { handle: sync_mutex_create(init) };
 }
@@ -18,8 +25,9 @@ fn mutex_raw(m: &Mutex) -> u64 {
     return m.handle;
 }
 
-fn mutex_lock(m: &Mutex) {
+fn mutex_lock(m: &Mutex) -> MutexGuard {
     sync_mutex_lock(m.handle);
+    return MutexGuard { handle: m.handle };
 }
 
 fn mutex_try_lock(m: &Mutex) -> bool {
@@ -30,12 +38,20 @@ fn mutex_unlock(m: &Mutex) {
     sync_mutex_unlock(m.handle);
 }
 
-fn mutex_get_locked(m: &Mutex) -> i64 {
-    return sync_mutex_get(m.handle);
+fn mutex_guard_get(g: &MutexGuard) -> i64 {
+    // SAFETY: Caller holds a live `&MutexGuard`, proving this thread holds the mutex lock.
+    return unsafe { sync_mutex_get(g.handle) };
 }
 
-fn mutex_set_locked(m: &Mutex, val: i64) {
-    sync_mutex_set(m.handle, val);
+fn mutex_guard_set(g: &mut MutexGuard, val: i64) {
+    // SAFETY: Caller holds an exclusive `&mut MutexGuard`, proving this thread holds the mutex lock.
+    unsafe {
+        sync_mutex_set(g.handle, val);
+    }
+}
+
+fn mutex_guard_unlock(g: MutexGuard) {
+    // Ownership of `g` moves into this function and releases the mutex automatically on scope exit.
 }
 
 fn mutex_free(m: Mutex) {

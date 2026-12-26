@@ -1,0 +1,10 @@
+// Memory-safety regression: returning a reference to a local variable.
+fn bad_ref() -> &i64 {
+    let local: i64 = 99;
+    return &local; //~ ERROR: cannot return reference to local variable `local`
+}
+
+fn main() {
+    let r = bad_ref();
+    println_i64(*r);
+}

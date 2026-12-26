@@ -22,13 +22,22 @@ pub(crate) fn is_aggregate(ty: &Type) -> bool {
 }
 
 pub fn generate_llvm_ir(mir: &MirProgram) -> String {
-    generate_llvm_ir_with_target(mir, &TargetConfig::default())
+    generate_llvm_ir_with_options(mir, &TargetConfig::default(), false)
+}
+
+pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+    generate_llvm_ir_with_options(mir, target, false)
 }
 
 /// Emits valid textual LLVM 18 IR (opaque pointers) with `noalias`, `noundef`,
 /// `dereferenceable`, `inbounds`, native vector IR for `Simd<T, N>`, loop vectorization
-/// metadata, and optional runtime multiversioning with startup CPUID dispatch.
-pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+/// metadata, optional runtime multiversioning with startup CPUID dispatch, and optional
+/// debug overflow-checked arithmetic traps.
+pub fn generate_llvm_ir_with_options(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+) -> String {
     let mut out = String::with_capacity(24576);
     let mut fn_buf = String::with_capacity(16384);
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
@@ -109,6 +118,8 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
 
     // External libc and base LLVM intrinsic declarations
     out.push_str("declare i32 @printf(ptr noundef, ...)\n");
+    out.push_str("declare i64 @write(i32 noundef, ptr noundef, i64 noundef)\n");
+    out.push_str("declare void @exit(i32 noundef) noreturn\n");
     out.push_str("declare noalias ptr @malloc(i64 noundef)\n");
     out.push_str("declare void @free(ptr noundef)\n");
     out.push_str("declare ptr @getenv(ptr noundef)\n");
@@ -124,6 +135,9 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
     out.push_str("@.fmt_str_ln = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1\n");
     out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
     out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
+    out.push_str("@.msg_assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\0A\", align 1\n");
+    out.push_str("@.msg_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: left != right\\0A\", align 1\n");
+    out.push_str("@.msg_panic = private unnamed_addr constant [15 x i8] c\"explicit panic\\0A\", align 1\n");
     if need_cpu_init {
         out.push_str(
             "@.env_disable_avx2 = private unnamed_addr constant [19 x i8] c\"ICHOR_DISABLE_AVX2\\00\", align 1\n",
@@ -187,6 +201,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.baseline", func.name), "#1", true);
@@ -200,6 +215,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.sse4_2", func.name), "#2", true);
@@ -213,6 +229,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.avx2", func.name), "#3", true);
@@ -229,6 +246,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                 fn_sigs: &fn_sigs,
                 intrinsics: &mut intrinsics,
                 target,
+                overflow_checks,
                 next_reg: 0,
             };
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
@@ -558,6 +576,34 @@ fn emit_print_helpers(out: &mut String) {
          \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %d)\n\
          \x20\x20ret void\n\
          }\n\n\
+         define internal void @ichor_assert(i8 noundef %cond) nounwind {\n\
+         entry:\n\
+         \x20\x20%ok = icmp ne i8 %cond, 0\n\
+         \x20\x20br i1 %ok, label %pass, label %fail\n\
+         pass:\n\
+         \x20\x20ret void\n\
+         fail:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert, i64 noundef 17)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
+         }\n\n\
+         define internal void @ichor_assert_eq(i64 noundef %a, i64 noundef %b) nounwind {\n\
+         entry:\n\
+         \x20\x20%ok = icmp eq i64 %a, %b\n\
+         \x20\x20br i1 %ok, label %pass, label %fail\n\
+         pass:\n\
+         \x20\x20ret void\n\
+         fail:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert_eq, i64 noundef 32)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
+         }\n\n\
+         define internal void @ichor_panic() nounwind {\n\
+         entry:\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic, i64 noundef 15)\n\
+         \x20\x20call void @exit(i32 noundef 101)\n\
+         \x20\x20unreachable\n\
+         }\n\n\
          define internal void @ichor_print_bool(i8 noundef %v) nounwind inlinehint {\n\
          entry:\n\
          \x20\x20%c = icmp ne i8 %v, 0\n\
@@ -629,6 +675,7 @@ struct FnEmitter<'a> {
     fn_sigs: &'a HashMap<String, (&'a [LocalId], &'a Type, Vec<Type>)>,
     intrinsics: &'a mut BTreeSet<String>,
     target: &'a TargetConfig,
+    overflow_checks: bool,
     next_reg: usize,
 }
 
@@ -873,10 +920,13 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_stmt(&mut self, stmt: &MirStmt) {
         match stmt {
-            MirStmt::Drop(lid) => {
-                let ty = self.func.locals[*lid].ty.clone();
-                let ptr = format!("%_l{}", lid);
-                self.emit_drop_ptr(&ptr, &ty);
+            MirStmt::Drop { place, ty, shallow } => {
+                let (ptr, _) = self.emit_place_ptr(place);
+                if *shallow {
+                    self.emit_shallow_box_drop_ptr(&ptr);
+                } else {
+                    self.emit_drop_ptr(&ptr, ty);
+                }
             }
             MirStmt::Call { dest, callee, args } => {
                 self.emit_call(*dest, callee, args);
@@ -890,6 +940,10 @@ impl<'a> FnEmitter<'a> {
                 vec_ty,
             } => {
                 self.emit_simd_store(base_ptr, offset, mask.as_ref(), value, *arr_len, vec_ty);
+            }
+            MirStmt::BoundsCheck { index, len } => {
+                let idx_i64 = self.emit_offset_as_i64(index);
+                self.emit_index_bounds_check(&idx_i64, *len);
             }
             MirStmt::Assign(place, rval) => {
                 let (dst_ptr, dst_ty) = self.emit_place_ptr(place);
@@ -913,6 +967,53 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "{}:", trap_bb);
         self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
         let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
+    fn emit_index_bounds_check(&mut self, idx_i64: &str, len: usize) {
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("idx_oob_{}", uid);
+        let ok_bb = format!("idx_ok_{}", uid);
+        let oob = self.fresh();
+        let _ = writeln!(self.out, "  {} = icmp uge i64 {}, {}", oob, idx_i64, len);
+        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", oob, trap_bb, ok_bb);
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
+    fn emit_checked_int_op(
+        &mut self,
+        op_prefix: &str,
+        ty: &Type,
+        lv: &str,
+        rv: &str,
+    ) -> String {
+        let ll_ty = llvm_type(ty);
+        let intr_name = format!("@llvm.{}.with.overflow.{}", op_prefix, ll_ty);
+        self.intrinsics.insert(format!(
+            "declare {{ {}, i1 }} {}({}, {})",
+            ll_ty, intr_name, ll_ty, ll_ty
+        ));
+        let pair = self.fresh();
+        let val = self.fresh();
+        let ovf = self.fresh();
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("ovf_trap_{}", uid);
+        let ok_bb = format!("ovf_ok_{}", uid);
+        let _ = writeln!(
+            self.out,
+            "  {} = call {{ {}, i1 }} {}({} {}, {} {})",
+            pair, ll_ty, intr_name, ll_ty, lv, ll_ty, rv
+        );
+        let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 0", val, ll_ty, pair);
+        let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 1", ovf, ll_ty, pair);
+        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, trap_bb, ok_bb);
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+        val
     }
 
     fn emit_offset_as_i64(&mut self, offset: &Operand) -> String {
@@ -1432,6 +1533,16 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_shallow_box_drop_ptr(&mut self, slot_ptr: &str) {
+        let heap_ptr = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {} = load ptr, ptr {}, align 8",
+            heap_ptr, slot_ptr
+        );
+        let _ = writeln!(self.out, "  call void @free(ptr noundef {})", heap_ptr);
+    }
+
     fn emit_drop_ptr(&mut self, slot_ptr: &str, ty: &Type) {
         match ty {
             Type::Box(inner) => {
@@ -1461,11 +1572,45 @@ impl<'a> FnEmitter<'a> {
                     }
                 }
             }
+            Type::Array { elem, len } => {
+                if elem.needs_drop(self.structs) {
+                    let arr_ll_ty = llvm_type(ty);
+                    for i in 0..*len {
+                        let eptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = getelementptr inbounds {}, ptr {}, i64 0, i64 {}",
+                            eptr, arr_ll_ty, slot_ptr, i
+                        );
+                        self.emit_drop_ptr(&eptr, elem);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     fn emit_call(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) {
+        if callee == "assert" {
+            let (v, _) = self.emit_scalar_operand(&args[0]);
+            let _ = writeln!(self.out, "  call void @ichor_assert(i8 noundef {})", v);
+            return;
+        }
+        if callee == "assert_eq" {
+            let (a, _) = self.emit_scalar_operand(&args[0]);
+            let (b, _) = self.emit_scalar_operand(&args[1]);
+            let _ = writeln!(
+                self.out,
+                "  call void @ichor_assert_eq(i64 noundef {}, i64 noundef {})",
+                a, b
+            );
+            return;
+        }
+        if callee == "panic" {
+            let _ = writeln!(self.out, "  call void @ichor_panic()");
+            return;
+        }
+
         // Built-in print intrinsics
         let builtin = match callee {
             "print_i64" => Some(("@ichor_print_i64", "i64")),
@@ -1589,24 +1734,33 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Unary(op, inner) => {
                 let (v, ty) = self.emit_value_operand(inner);
-                let res = self.fresh();
                 let ll = llvm_type(&ty);
                 let fmf = self.fmf();
-                match op {
+                let res = match op {
                     UnaryOp::Neg => {
                         if ty.is_float()
                             || matches!(&ty, Type::Simd { elem, .. } if elem.is_float())
                         {
-                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", res, fmf, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", r, fmf, ll, v);
+                            r
                         } else if matches!(&ty, Type::Simd { .. }) {
-                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", res, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", r, ll, v);
+                            r
+                        } else if self.overflow_checks && ty.is_integer() {
+                            let prefix = if ty.is_unsigned() { "usub" } else { "ssub" };
+                            self.emit_checked_int_op(prefix, &ty, "0", &v)
                         } else {
-                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", res, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", r, ll, v);
+                            r
                         }
                     }
                     UnaryOp::Not => {
+                        let r = self.fresh();
                         if ty == Type::Bool {
-                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", res, v);
+                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", r, v);
                         } else if let Type::Simd { elem, lanes } = &ty {
                             let c = if **elem == Type::Bool { "1" } else { "-1" };
                             let elem_ll = llvm_type(elem);
@@ -1615,16 +1769,17 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(
                                 self.out,
                                 "  {} = xor {} {}, <{}>",
-                                res,
+                                r,
                                 ll,
                                 v,
                                 items.join(", ")
                             );
                         } else {
-                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", res, ll, v);
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
                         }
+                        r
                     }
-                }
+                };
                 let l = self.layout(dst_ty);
                 let _ = writeln!(
                     self.out,
@@ -1874,6 +2029,35 @@ impl<'a> FnEmitter<'a> {
 
         let is_unsigned =
             ty.is_unsigned() || matches!(ty, Type::Simd { elem, .. } if elem.is_unsigned());
+        if self.overflow_checks && ty.is_integer() {
+            match op {
+                BinaryOp::Add => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "uadd" } else { "sadd" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                BinaryOp::Sub => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "usub" } else { "ssub" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                BinaryOp::Mul => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "umul" } else { "smul" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                _ => {}
+            }
+        }
         match op {
             BinaryOp::Add => {
                 let _ = writeln!(self.out, "  {} = add {} {}, {}", res, ll_ty, lv, rv);
@@ -2133,6 +2317,13 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::ConstFloat(f, ty) => (format_llvm_float(*f, ty), ty.clone()),
             Operand::ConstBool(b) => ((if *b { "1" } else { "0" }).to_string(), Type::Bool),
+            Operand::ConstStr(_) => (
+                "null".to_string(),
+                Type::RawPtr {
+                    mutable: false,
+                    inner: Box::new(Type::U8),
+                },
+            ),
             Operand::Unit => ("0".to_string(), Type::Unit),
             Operand::Copy(place) => {
                 let (ptr, ty) = self.emit_place_ptr(place);
@@ -2173,13 +2364,14 @@ pub fn compile_via_llvm(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    overflow_checks: bool,
     lto: LtoMode,
     pgo: &PgoMode,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
-    let ll_ir = generate_llvm_ir_with_target(mir, target);
+    let ll_ir = generate_llvm_ir_with_options(mir, target, overflow_checks);
     let tmp_ll = output_path.with_extension("ichor.ll");
     let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_ll, &ll_ir).map_err(|e| {

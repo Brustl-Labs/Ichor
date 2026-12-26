@@ -1,0 +1,31 @@
+namespace bench
+
+struct Node {
+    key: i64,
+    val: i64,
+    tag: i64,
+}
+
+fn update_node(n: Node, step: i64) -> Node {
+    Node {
+        key: (n.key + step * 3) & 2147483647,
+        val: (n.val ^ (step * 7 + 13)) & 2147483647,
+        tag: (n.tag + 1) & 1023,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let acc: i64 = 0
+    let i: i64 = 0
+    while i < 3000000 {
+        let node = Node {
+            key: i,
+            val: acc & 65535,
+            tag: i & 255,
+        }
+        let updated = update_node(node, i)
+        acc = (acc + updated.key + updated.val + updated.tag) & 2147483647
+        i += 1
+    }
+    std.sys.Stdio.write_out("${acc}\n")?
+}

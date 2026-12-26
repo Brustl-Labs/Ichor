@@ -269,6 +269,8 @@ def validate_manifest(
                 errors.append(f"{prefix}.targets.ichor is required")
             if "rust" not in targets:
                 errors.append(f"{prefix}.targets.rust is required")
+            ready_with_dataset: List[str] = []
+            ready_without_dataset: List[str] = []
             for t_name, t_cfg in targets.items():
                 t_prefix = f"{prefix}.targets.{t_name}"
                 if t_name not in ALLOWED_TARGETS:
@@ -299,9 +301,32 @@ def validate_manifest(
                     _check_cmd_list(
                         t_cfg.get("build_cmd"), f"{t_prefix}.build_cmd", errors
                     )
-                    _check_cmd_list(
-                        t_cfg.get("run_cmd"), f"{t_prefix}.run_cmd", errors
-                    )
+                    run_cmd = t_cfg.get("run_cmd")
+                    _check_cmd_list(run_cmd, f"{t_prefix}.run_cmd", errors)
+                    if isinstance(run_cmd, list) and all(
+                        isinstance(arg, str) and arg for arg in run_cmd
+                    ):
+                        if any("{dataset}" in arg for arg in run_cmd):
+                            ready_with_dataset.append(t_name)
+                        else:
+                            ready_without_dataset.append(t_name)
+
+            if ready_with_dataset and ready_without_dataset:
+                errors.append(
+                    f"{prefix}.targets: asymmetric {{dataset}} usage in run_cmd across ready targets "
+                    f"(with {{dataset}}: {sorted(ready_with_dataset)}, "
+                    f"without {{dataset}}: {sorted(ready_without_dataset)})"
+                )
+            elif (
+                status == "ready"
+                and isinstance(ds_id, str)
+                and ds_id in dataset_ids
+                and ready_without_dataset
+            ):
+                errors.append(
+                    f"{prefix}.targets: ready suite with dataset_id {ds_id!r} requires {{dataset}} "
+                    f"in run_cmd for all ready targets (missing on: {sorted(ready_without_dataset)})"
+                )
 
     missing_domains = sorted(ALLOWED_DOMAINS - covered_domains)
     if missing_domains:

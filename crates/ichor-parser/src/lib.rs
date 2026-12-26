@@ -152,11 +152,18 @@ impl<'a> Parser<'a> {
                             } else {
                                 self.sync_item_after(prev_pos);
                             }
+                        } else if self.check(&TokenKind::Import) {
+                            if let Ok(mut imp) = self.parse_import() {
+                                imp.attrs = attrs;
+                                items.push(Item::Import(imp));
+                            } else {
+                                self.sync_item_after(prev_pos);
+                            }
                         } else {
                             let tok = self.peek().clone();
                             self.errors.push(Diagnostic::error(
                                 "E0112",
-                                format!("attributes are only supported on `fn` items, found `{:?}`", tok.kind),
+                                format!("attributes are only supported on `fn` and `import` items, found `{:?}`", tok.kind),
                                 tok.span,
                             ));
                             self.sync_item_after(prev_pos);
@@ -316,13 +323,68 @@ impl<'a> Parser<'a> {
             let mut args = Vec::new();
             if self.eat(&TokenKind::LParen) {
                 while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    let (arg, _) = self.expect_ident()?;
-                    args.push(arg);
+                    let tok = self.peek().clone();
+                    match tok.kind {
+                        TokenKind::Ident(arg) => {
+                            self.bump();
+                            if self.eat(&TokenKind::Eq) {
+                                let val_tok = self.peek().clone();
+                                match val_tok.kind {
+                                    TokenKind::StringLit(s) => {
+                                        self.bump();
+                                        args.push(format!("{}={}", arg, s));
+                                    }
+                                    TokenKind::Ident(v) => {
+                                        self.bump();
+                                        args.push(format!("{}={}", arg, v));
+                                    }
+                                    _ => {
+                                        self.errors.push(Diagnostic::error(
+                                            "E0110",
+                                            format!("expected attribute value after `=`, found `{:?}`", val_tok.kind),
+                                            val_tok.span,
+                                        ));
+                                        return Err(());
+                                    }
+                                }
+                            } else {
+                                args.push(arg);
+                            }
+                        }
+                        TokenKind::StringLit(s) => {
+                            self.bump();
+                            args.push(s);
+                        }
+                        _ => {
+                            self.errors.push(Diagnostic::error(
+                                "E0111",
+                                format!("expected identifier or string in attribute argument, found `{:?}`", tok.kind),
+                                tok.span,
+                            ));
+                            return Err(());
+                        }
+                    }
                     if !self.eat(&TokenKind::Comma) {
                         break;
                     }
                 }
                 self.expect(&TokenKind::RParen, "`)`")?;
+            } else if self.eat(&TokenKind::Eq) {
+                let val_tok = self.peek().clone();
+                match val_tok.kind {
+                    TokenKind::StringLit(s) => {
+                        self.bump();
+                        args.push(s);
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0110",
+                            format!("expected string literal after `=`, found `{:?}`", val_tok.kind),
+                            val_tok.span,
+                        ));
+                        return Err(());
+                    }
+                }
             }
             let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
             attrs.push(Attribute {
@@ -345,6 +407,7 @@ impl<'a> Parser<'a> {
         }
         let end = self.expect(&TokenKind::Semi, "`;`")?.span;
         Ok(ImportDecl {
+            attrs: Vec::new(),
             path,
             span: start.merge(end),
         })
@@ -1016,6 +1079,7 @@ impl<'a> Parser<'a> {
             ExprKind::IntLit(v) => ExprKind::IntLit(*v),
             ExprKind::FloatLit(v) => ExprKind::FloatLit(*v),
             ExprKind::BoolLit(v) => ExprKind::BoolLit(*v),
+            ExprKind::StringLit(s) => ExprKind::StringLit(s.clone()),
             ExprKind::UnitLit => ExprKind::UnitLit,
             ExprKind::Ident(s) => ExprKind::Ident(s.clone()),
             ExprKind::Unary { op, expr } => ExprKind::Unary {
@@ -1511,6 +1575,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr { id, kind: ExprKind::BoolLit(false), span: tok.span })
+            }
+            TokenKind::StringLit(s) => {
+                self.bump();
+                let id = self.alloc_id();
+                Ok(Expr { id, kind: ExprKind::StringLit(s), span: tok.span })
             }
             TokenKind::Unsafe => self.parse_unsafe_block(),
             TokenKind::LParen => {

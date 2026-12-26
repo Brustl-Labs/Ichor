@@ -1,7 +1,9 @@
 pub mod c_backend;
 pub mod cranelift_backend;
+pub mod ecosystem_runtime_c;
 pub mod linker;
 pub mod llvm_backend;
+pub mod rt_bridge_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
@@ -12,6 +14,9 @@ use std::time::Instant;
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
 
+pub use cranelift_backend::{
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
@@ -182,18 +187,28 @@ pub struct CodegenOptions {
     pub linker: Option<String>,
     /// Optional C-backend sanitizer instrumentation profile (ASan, UBSan, ASan+UBSan, TSan).
     pub sanitizer: SanitizerMode,
+    /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
+    pub overflow_checks: Option<bool>,
+}
+
+impl CodegenOptions {
+    /// Returns `true` when integer arithmetic overflow traps are active.
+    pub fn overflow_checks_enabled(&self) -> bool {
+        self.overflow_checks.unwrap_or(self.opt_level == 0)
+    }
 }
 
 impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
             sanitizer: SanitizerMode::None,
+            overflow_checks: None,
         }
     }
 }
@@ -213,6 +228,10 @@ pub fn emit_c_source(mir: &MirProgram) -> String {
     c_backend::generate_c(mir)
 }
 
+pub fn emit_c_source_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
+    c_backend::generate_c_with_options(mir, overflow_checks)
+}
+
 pub fn emit_llvm_ir(mir: &MirProgram) -> String {
     llvm_backend::generate_llvm_ir_with_target(mir, &TargetConfig::default())
 }
@@ -221,8 +240,24 @@ pub fn emit_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> Stri
     llvm_backend::generate_llvm_ir_with_target(mir, target)
 }
 
+pub fn emit_llvm_ir_with_options(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+) -> String {
+    llvm_backend::generate_llvm_ir_with_options(mir, target, overflow_checks)
+}
+
 pub fn emit_clif_ir(mir: &MirProgram, opt_level: u8) -> Result<String, Diagnostic> {
     cranelift_backend::emit_clif_ir(mir, opt_level)
+}
+
+pub fn emit_clif_ir_with_options(
+    mir: &MirProgram,
+    opt_level: u8,
+    overflow_checks: bool,
+) -> Result<String, Diagnostic> {
+    cranelift_backend::emit_clif_ir_with_options(mir, opt_level, overflow_checks)
 }
 
 fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
@@ -323,10 +358,12 @@ pub fn compile_to_executable(
         }
     };
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     match chosen {
         Backend::Native => {
             let t = Instant::now();
-            x86_64_backend::compile_elf64(mir, output_path)?;
+            x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
             Ok(CodegenResult {
                 backend: Backend::Native,
                 codegen_us: t.elapsed().as_micros(),
@@ -345,6 +382,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 &resolved,
             )?;
             Ok(CodegenResult {
@@ -365,6 +403,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 options.lto,
                 &options.pgo,
                 &options.target,
@@ -388,6 +427,7 @@ pub fn compile_to_executable(
                 mir,
                 output_path,
                 options.opt_level,
+                overflow_checks,
                 &options.target,
                 &resolved,
                 options.sanitizer,
@@ -408,30 +448,57 @@ pub fn compile_to_executable(
     }
 }
 
+/// Returns `true` if `mir` requires C runtime intrinsics (`extern`, `static`, `RawPtr`, `mem_*`, `sys_*`, etc.).
+pub fn mir_uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    uses_c_runtime_intrinsics(mir)
+}
+
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
     if !mir.extern_fns.is_empty() || !mir.statics.is_empty() {
         return true;
     }
     for func in &mir.functions {
         for l in &func.locals {
-            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. }) {
+            if matches!(l.ty, ichor_typeck::Type::RawPtr { .. })
+                || matches!(&l.ty, ichor_typeck::Type::Struct(n) if ichor_typeck::Type::is_lock_guard_struct(n))
+            {
                 return true;
             }
         }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
-                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("mem_")
-                        || callee.starts_with("sys_")
-                        || callee.starts_with("sync_")
-                        || callee.starts_with("task_rt_")
-                        || callee.starts_with("__ichor_fn_addr_")
-                    {
+                match stmt {
+                    ichor_mir::MirStmt::Call { callee, args, .. } => {
+                        if callee.starts_with("mem_")
+                            || callee.starts_with("sys_")
+                            || callee.starts_with("sync_")
+                            || callee.starts_with("task_rt_")
+                            || callee.starts_with("eco_")
+                            || callee.starts_with("__ichor_fn_addr_")
+                            || args.iter().any(|a| matches!(a, ichor_mir::Operand::ConstStr(_)))
+                        {
+                            return true;
+                        }
+                    }
+                    ichor_mir::MirStmt::Assign(_, ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstStr(_))) => {
                         return true;
                     }
+                    _ => {}
                 }
             }
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codegen_options_default_uses_opt0_and_auto_backend() {
+        let opts = CodegenOptions::default();
+        assert_eq!(opts.backend, Backend::Auto);
+        assert_eq!(opts.opt_level, 0);
+    }
 }

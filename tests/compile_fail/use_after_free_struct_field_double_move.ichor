@@ -1,0 +1,16 @@
+// category: use-after-free
+// description: Moving a non-Copy Box<i64> field out of an owned struct twice
+// expect-error: E0301
+// expect-pattern: use of moved value `p\.a`
+
+struct Pair {
+    a: Box<i64>,
+    b: Box<i64>,
+}
+
+fn main() {
+    let p = Pair { a: box_new(1), b: box_new(2) };
+    let x = p.a;
+    let y = p.a;
+    println_i64(*x + *y);
+}

@@ -1,0 +1,25 @@
+// category: data-race
+// description: Spawning an async fn future that captures a !Send local across threads
+// expect-error: E0601
+// expect-substring: Send
+
+struct NotSend {
+    val: i64,
+}
+
+impl !Send for NotSend {}
+
+async fn bad_async() -> i64 {
+    let ns = NotSend { val: 42 };
+    await yield_now();
+    return ns.val;
+}
+
+fn worker(f: i64) -> i64 {
+    return f;
+}
+
+fn main() {
+    let fut = bad_async();
+    spawn_detached(worker, fut);
+}

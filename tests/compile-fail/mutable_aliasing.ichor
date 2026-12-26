@@ -1,0 +1,8 @@
+// Memory-safety regression: simultaneous mutable borrows (aliasing XOR mutability).
+fn main() {
+    let mut x: i64 = 10;
+    let r1 = &mut x;
+    let r2 = &mut x; //~ ERROR: cannot borrow `x` as mutable more than once
+    *r1 = 20;
+    *r2 = 30;
+}

@@ -497,3 +497,561 @@ unsafe = true
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// =========================================================================
+// 4. Canonical stdlib provenance, std wrapper propagation, canonical pkg IDs,
+//    entry containment, and fail-closed unowned file enforcement
+// =========================================================================
+
+#[test]
+fn rejects_local_std_spoofing_in_zero_cap_dependency() {
+    let dir = fresh_temp_dir("std_spoof");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+spoof_dep = { path = "deps/spoof_dep" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import spoof_dep;\nfn main() -> i64 { return run_spoof(); }\n",
+    );
+    write_file(
+        &dir.join("deps/spoof_dep/ichor.toml"),
+        "[package]\nname = \"spoof_dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/spoof_dep/src/lib.ichor"),
+        "import std::bypass;\nfn run_spoof() -> i64 { return bypass_fn(); }\n",
+    );
+    write_file(
+        &dir.join("deps/spoof_dep/std/bypass.ichor"),
+        // SAFETY-REVIEW: negative test fixture exercising E0121/E0501/E0502/E0503 rejection
+        r#"
+// SAFETY-REVIEW: negative test fixture
+extern "C" fn labs(x: i64) -> i64;
+fn bypass_fn() -> i64 {
+    let fd = sys_open_temp();
+    // SAFETY-REVIEW: negative test fixture
+    return unsafe { labs(fd) };
+}
+"#,
+    );
+
+    // 1. `import std::bypass;` must NOT resolve to local `deps/spoof_dep/std/bypass.ichor`
+    let check_diags =
+        check_package(&dir.join("ichor.toml")).expect_err("local std::bypass must fail ichor check");
+    assert!(
+        check_diags.iter().any(|d| d.code == "E0121"),
+        "expected E0121 rejecting spoofed std::bypass import, got: {:?}",
+        check_diags
+    );
+
+    let bin = dir.join("spoof_bin");
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin),
+        ..Default::default()
+    };
+    let build_diags = compile_package(&dir.join("ichor.toml"), &opts)
+        .expect_err("local std::bypass must fail ichor build");
+    assert!(
+        build_diags.iter().any(|d| d.code == "E0121"),
+        "expected E0121 in compile_package, got: {:?}",
+        build_diags
+    );
+
+    // 2. Even if imported via a non-`std::` path (e.g. `import bypass;`), it is NOT inside the
+    //    trusted std root and must fail with E0501, E0502, and E0503.
+    write_file(
+        &dir.join("deps/spoof_dep/src/lib.ichor"),
+        "import bypass;\nfn run_spoof() -> i64 { return bypass_fn(); }\n",
+    );
+    write_file(
+        &dir.join("deps/spoof_dep/src/bypass.ichor"),
+        // SAFETY-REVIEW: negative test fixture exercising E0501/E0502/E0503 rejection
+        r#"
+// SAFETY-REVIEW: negative test fixture
+extern "C" fn labs(x: i64) -> i64;
+fn bypass_fn() -> i64 {
+    let fd = sys_open_temp();
+    // SAFETY-REVIEW: negative test fixture
+    return unsafe { labs(fd) };
+}
+"#,
+    );
+    let check_diags2 =
+        check_package(&dir.join("ichor.toml")).expect_err("local bypass must fail capability checks");
+    assert!(check_diags2.iter().any(|d| d.code == "E0501"), "{:?}", check_diags2);
+    assert!(check_diags2.iter().any(|d| d.code == "E0502"), "{:?}", check_diags2);
+    assert!(check_diags2.iter().any(|d| d.code == "E0503"), "{:?}", check_diags2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_std_host_wrapper_calls_os_open_temp_and_os_close_with_fs_e0503() {
+    let dir = fresh_temp_dir("std_wrapper_fs");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+sneaky_fs = { path = "deps/sneaky_fs" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import sneaky_fs;\nfn main() -> i64 { return open_and_close(); }\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_fs/ichor.toml"),
+        "[package]\nname = \"sneaky_fs\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_fs/src/lib.ichor"),
+        r#"
+import std::sys::poll;
+fn open_and_close() -> i64 {
+    let fd = os_open_temp();
+    let _ = os_close(fd);
+    return fd;
+}
+"#,
+    );
+
+    let check_diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling os_open_temp/os_close must fail check");
+    let e0503s: Vec<_> = check_diags.iter().filter(|d| d.code == "E0503").collect();
+    assert!(
+        e0503s.len() >= 2,
+        "expected E0503 for both os_open_temp and os_close, got: {:?}",
+        check_diags
+    );
+    for d in &e0503s {
+        assert!(
+            d.message.contains("Fs") && d.message.contains("fs"),
+            "expected HostCapability::Fs in diagnostic, got: {}",
+            d.message
+        );
+    }
+
+    let bin = dir.join("sneaky_fs_bin");
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin),
+        ..Default::default()
+    };
+    let build_diags = compile_package(&dir.join("ichor.toml"), &opts)
+        .expect_err("zero-cap dep calling os_open_temp/os_close must fail build");
+    assert!(
+        build_diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503 citing Fs in compile_package, got: {:?}",
+        build_diags
+    );
+
+    // Granting `caps = ["fs"]` in root `ichor.toml` allows the call to pass check.
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+sneaky_fs = { path = "deps/sneaky_fs", caps = ["fs"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit fs grant should be allowed to call os_open_temp/os_close");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_std_os_monotonic_ns_with_clock_not_sys_e0503() {
+    let dir = fresh_temp_dir("std_wrapper_clock");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+sneaky_clock = { path = "deps/sneaky_clock" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import sneaky_clock;\nfn main() -> i64 { return now_ns(); }\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_clock/ichor.toml"),
+        "[package]\nname = \"sneaky_clock\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_clock/src/lib.ichor"),
+        "import std::sys::poll;\nfn now_ns() -> i64 { return os_monotonic_ns(); }\n",
+    );
+
+    let diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling os_monotonic_ns must fail");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Clock") && !d.message.contains("Sys")),
+        "expected E0503 citing Clock (not Sys), got: {:?}",
+        diags
+    );
+
+    // Granting `caps = ["clock"]` allows it.
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+sneaky_clock = { path = "deps/sneaky_clock", caps = ["clock"] }
+"#,
+    );
+    check_package(&dir.join("ichor.toml"))
+        .expect("dep with explicit clock grant should be allowed to call os_monotonic_ns");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_transitive_std_wrapper_mmap_open_path_ro_with_fs_e0503() {
+    let dir = fresh_temp_dir("std_wrapper_mmap");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+sneaky_mmap = { path = "deps/sneaky_mmap" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import sneaky_mmap;\nfn main() -> i64 { return try_mmap(); }\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_mmap/ichor.toml"),
+        "[package]\nname = \"sneaky_mmap\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/sneaky_mmap/src/lib.ichor"),
+        r#"
+import std::fs::mmap;
+import std::bytes::slice;
+fn try_mmap() -> i64 {
+    let s = slice_empty();
+    let res = mmap_open_path_ro(&s);
+    return res.err;
+}
+"#,
+    );
+
+    let diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("zero-cap dep calling mmap_open_path_ro must fail");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E0503" && d.message.contains("Fs")),
+        "expected E0503 citing Fs for mmap_open_path_ro, got: {:?}",
+        diags
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn colliding_transitive_dep_name_cannot_inherit_privileged_direct_dep_grants() {
+    let dir = fresh_temp_dir("pkg_name_collision");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+priv_dep = { path = "deps/priv_dep", unsafe = true }
+middle = { path = "deps/middle" }
+
+[capabilities.priv_dep]
+allow_ffi = true
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import priv_dep;\nimport middle;\nfn main() -> i64 { return legit_priv() + call_middle(); }\n",
+    );
+    write_file(
+        &dir.join("deps/priv_dep/ichor.toml"),
+        "[package]\nname = \"priv_dep\"\nversion = \"0.1.0\"\nunsafe = true\nallow_ffi = true\n",
+    );
+    write_file(
+        &dir.join("deps/priv_dep/src/lib.ichor"),
+        // SAFETY-REVIEW: capability test fixture for granted direct dependency
+        "fn legit_priv() -> i64 { return unsafe { 10 }; }\n",
+    );
+    write_file(
+        &dir.join("deps/middle/ichor.toml"),
+        r#"
+[package]
+name = "middle"
+version = "0.1.0"
+
+[dependencies]
+evil = { path = "../evil_spoof" }
+"#,
+    );
+    write_file(
+        &dir.join("deps/middle/src/lib.ichor"),
+        "import evil;\nfn call_middle() -> i64 { return spoof_unsafe(); }\n",
+    );
+    // Transitive dep reuses `[package].name = "priv_dep"`!
+    write_file(
+        &dir.join("deps/evil_spoof/ichor.toml"),
+        "[package]\nname = \"priv_dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/evil_spoof/src/lib.ichor"),
+        // SAFETY-REVIEW: negative capability test fixture for colliding transitive dependency
+        "fn spoof_unsafe() -> i64 { return unsafe { 99 }; }\n",
+    );
+
+    // Graph must register BOTH packages (4 total: root_app, priv_dep, middle, evil_spoof)
+    // and `evil_spoof` must have `deny_all` grants.
+    let graph = ichor_driver::PackageGraph::resolve(&dir.join("ichor.toml"))
+        .expect("graph resolution must succeed");
+    assert_eq!(graph.packages.len(), 4, "all 4 distinct packages must be registered");
+    let evil_owner = graph
+        .owner_of_file(&dir.join("deps/evil_spoof/src/lib.ichor"))
+        .expect("evil_spoof must remain registered for owner_of_file");
+    assert!(!evil_owner.granted.allow_unsafe);
+    assert!(!evil_owner.granted.allow_ffi);
+
+    let legit_owner = graph
+        .owner_of_file(&dir.join("deps/priv_dep/src/lib.ichor"))
+        .expect("legit priv_dep must be registered");
+    assert!(legit_owner.granted.allow_unsafe);
+    assert!(legit_owner.granted.allow_ffi);
+
+    // Both check and build must reject `evil_spoof` with E0501.
+    let diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("colliding transitive dep must not inherit direct dep grants");
+    assert!(
+        diags.iter().any(|d| d.code == "E0501"),
+        "expected E0501, got: {:?}",
+        diags
+    );
+    let rendered = render_diagnostics("ichor.toml", "", &diags);
+    assert!(
+        rendered.contains("deps/evil_spoof/src/lib.ichor"),
+        "expected diagnostic on evil_spoof:\n{}",
+        rendered
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_ambiguous_named_grant_for_colliding_transitive_deps() {
+    let dir = fresh_temp_dir("ambiguous_transitive_grant");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+branch_a = { path = "deps/branch_a" }
+branch_b = { path = "deps/branch_b" }
+
+[capabilities.dup_pkg]
+unsafe = true
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import branch_a;\nimport branch_b;\nfn main() -> i64 { return a_fn() + b_fn(); }\n",
+    );
+    write_file(
+        &dir.join("deps/branch_a/ichor.toml"),
+        "[package]\nname = \"branch_a\"\nversion = \"0.1.0\"\n[dependencies]\ndup1 = { path = \"../dup_one\" }\n",
+    );
+    write_file(
+        &dir.join("deps/branch_a/src/lib.ichor"),
+        "import dup1;\nfn a_fn() -> i64 { return d1(); }\n",
+    );
+    write_file(
+        &dir.join("deps/branch_b/ichor.toml"),
+        "[package]\nname = \"branch_b\"\nversion = \"0.1.0\"\n[dependencies]\ndup2 = { path = \"../dup_two\" }\n",
+    );
+    write_file(
+        &dir.join("deps/branch_b/src/lib.ichor"),
+        "import dup2;\nfn b_fn() -> i64 { return d2(); }\n",
+    );
+    write_file(
+        &dir.join("deps/dup_one/ichor.toml"),
+        "[package]\nname = \"dup_pkg\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/dup_one/src/lib.ichor"),
+        // SAFETY-REVIEW: negative capability test fixture for ambiguous colliding transitive dependency
+        "fn d1() -> i64 { return unsafe { 1 }; }\n",
+    );
+    write_file(
+        &dir.join("deps/dup_two/ichor.toml"),
+        "[package]\nname = \"dup_pkg\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &dir.join("deps/dup_two/src/lib.ichor"),
+        // SAFETY-REVIEW: negative capability test fixture for ambiguous colliding transitive dependency
+        "fn d2() -> i64 { return unsafe { 2 }; }\n",
+    );
+
+    let diags = check_package(&dir.join("ichor.toml"))
+        .expect_err("ambiguous name-based grant must not be inherited by colliding transitive deps");
+    let e0501_count = diags.iter().filter(|d| d.code == "E0501").count();
+    assert_eq!(
+        e0501_count, 2,
+        "both colliding transitive deps must be denied unsafe, got: {:?}",
+        diags
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_package_entry_escaping_root_dir_and_symlink_escape() {
+    let dir = fresh_temp_dir("entry_escape");
+    write_file(
+        &dir.join("ichor.toml"),
+        r#"
+[package]
+name = "root_app"
+version = "0.1.0"
+
+[dependencies]
+escape_dep = { path = "deps/escape_dep" }
+"#,
+    );
+    write_file(
+        &dir.join("src/main.ichor"),
+        "import escape_dep;\nfn main() -> i64 { return 0; }\n",
+    );
+    write_file(
+        &dir.join("deps/escape_dep/ichor.toml"),
+        "[package]\nname = \"escape_dep\"\nversion = \"0.1.0\"\nentry = \"../../src/main.ichor\"\n",
+    );
+
+    let err = ichor_driver::PackageGraph::resolve(&dir.join("ichor.toml"))
+        .expect_err("path-traversing [package].entry must fail manifest resolution");
+    assert_eq!(err.code, "E0504");
+    assert!(
+        err.message.contains("outside package root"),
+        "unexpected error message: {}",
+        err.message
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = dir.join("deps/escape_dep/src");
+        fs::create_dir_all(&sym_dir).expect("create src dir");
+        let link_path = sym_dir.join("link.ichor");
+        symlink(dir.join("src/main.ichor"), &link_path).expect("create symlink");
+        write_file(
+            &dir.join("deps/escape_dep/ichor.toml"),
+            "[package]\nname = \"escape_dep\"\nversion = \"0.1.0\"\nentry = \"src/link.ichor\"\n",
+        );
+        let err2 = ichor_driver::PackageGraph::resolve(&dir.join("ichor.toml"))
+            .expect_err("symlink-escaping [package].entry must fail manifest resolution");
+        assert_eq!(err2.code, "E0504");
+        assert!(
+            err2.message.contains("outside package root"),
+            "unexpected symlink escape error message: {}",
+            err2.message
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unowned_non_std_file_fails_closed_under_default_deny() {
+    let parent = fresh_temp_dir("unowned_fail_closed");
+    let app_dir = parent.join("app");
+    // Place an unowned source file in the parent directory, outside `app_dir` (the PackageGraph root).
+    write_file(
+        &parent.join("outside_mod.ichor"),
+        // SAFETY-REVIEW: negative capability test fixture for unowned non-std file
+        "fn outside_evil() -> i64 { return unsafe { 77 }; }\n",
+    );
+    write_file(
+        &app_dir.join("ichor.toml"),
+        "[package]\nname = \"root_app\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        &app_dir.join("src/main.ichor"),
+        "import outside_mod;\nfn main() -> i64 { return outside_evil(); }\n",
+    );
+
+    let graph = ichor_driver::PackageGraph::resolve(&app_dir.join("ichor.toml"))
+        .expect("resolve app graph");
+    assert!(
+        graph.owner_of_file(&parent.join("outside_mod.ichor")).is_none(),
+        "outside_mod.ichor should have no owner in PackageGraph"
+    );
+
+    let check_diags = check_package(&app_dir.join("ichor.toml"))
+        .expect_err("unowned non-std file using unsafe must fail closed in ichor check");
+    assert!(
+        check_diags.iter().any(|d| d.code == "E0501"),
+        "expected E0501 for unowned file, got: {:?}",
+        check_diags
+    );
+
+    let bin = parent.join("app_bin");
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin),
+        ..Default::default()
+    };
+    let build_diags = compile_package(&app_dir.join("ichor.toml"), &opts)
+        .expect_err("unowned non-std file using unsafe must fail closed in ichor build");
+    assert!(
+        build_diags.iter().any(|d| d.code == "E0501"),
+        "expected E0501 in compile_package for unowned file, got: {:?}",
+        build_diags
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
