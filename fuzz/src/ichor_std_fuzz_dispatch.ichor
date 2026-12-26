@@ -1,0 +1,204 @@
+// fuzz/src/ichor_std_fuzz_dispatch.ichor
+// Bytecode-driven fuzz dispatcher exercising compiled Ichor standard library
+// containers (`Vec`, `HashMap`, `BTreeMap`, `SlotMap`, `Arena`, `SoA`, `BytesMut`/`Bytes`)
+// under ASan, UBSan, and sanitizer coverage instrumentation.
+//
+// No `main` function is defined so `ichor-codegen` emits the C-ABI entry point
+// `int64_t ichor_fn_ichor_std_fuzz_dispatch(uint64_t data_ptr, int64_t len)`
+// directly linkable into libFuzzer, AFL++, and replay harnesses.
+
+import std::alloc::allocator;
+import std::collections::vec;
+import std::collections::hash_map;
+import std::collections::btree_map;
+import std::collections::slot_map;
+import std::collections::arena;
+import std::collections::soa;
+import std::bytes::bytes;
+
+fn ichor_std_fuzz_dispatch(data_ptr: u64, len: i64) -> i64 {
+    if data_ptr == (0 as u64) || len <= 0 {
+        return 0;
+    }
+
+    let mut v = vec_new_in(allocator_tracking());
+    let mut hm = hash_map_new_in(allocator_tracking());
+    let mut bt = btree_map_new_in(allocator_tracking());
+    let mut sm = slot_map_new_in(allocator_tracking());
+    let mut ar = arena_new_in(allocator_tracking());
+    let mut soa = soa_new_in(allocator_tracking());
+    let mut bm = bytes_mut_new_in(allocator_tracking());
+
+    let mut slot_idx: [i64; 32] = [-1; 32];
+    let mut slot_gen: [i64; 32] = [0; 32];
+    let mut slot_count: i64 = 0;
+
+    let mut pos: i64 = 0;
+    let mut ops: i64 = 0;
+    // Cap operations per fuzz input to keep per-input latency bounded and deterministic.
+    while pos + 2 < len && ops < 256 {
+        let op = buf_read_u8(data_ptr, pos);
+        let a = buf_read_u8(data_ptr, pos + 1);
+        let b = buf_read_u8(data_ptr, pos + 2);
+        pos += 3;
+        ops += 1;
+
+        let kind = op % 24;
+        if kind == 0 {
+            // Vec push
+            if vec_len(&v) < 64 {
+                let _ = vec_try_push(&mut v, a - 128);
+            }
+        } else if kind == 1 {
+            // Vec pop
+            let _ = vec_pop(&mut v);
+        } else if kind == 2 {
+            // Vec set & get
+            let idx = a % 70;
+            let _ = vec_set(&mut v, idx, b - 128);
+            let _ = vec_get(&v, idx);
+        } else if kind == 3 {
+            // Vec swap_remove
+            let _ = vec_swap_remove(&mut v, a % 70);
+        } else if kind == 4 {
+            // Vec truncate / shrink_to_fit
+            vec_truncate(&mut v, a % 32);
+            let _ = vec_try_shrink_to_fit(&mut v);
+        } else if kind == 5 {
+            // Vec clear
+            vec_clear(&mut v);
+        } else if kind == 6 {
+            // HashMap insert
+            let k = a % 48;
+            if hash_map_len(&hm) < 64 || hash_map_contains_key(&hm, k) {
+                let _ = hash_map_try_insert(&mut hm, k, b - 128);
+            }
+        } else if kind == 7 {
+            // HashMap get & remove
+            let k = a % 48;
+            let _ = hash_map_get(&hm, k);
+            let _ = hash_map_remove(&mut hm, k);
+        } else if kind == 8 {
+            // HashMap clear
+            hash_map_clear(&mut hm);
+        } else if kind == 9 {
+            // BTreeMap insert
+            let k = a % 48;
+            if btree_map_len(&bt) < 64 || btree_map_contains_key(&bt, k) {
+                let _ = btree_map_try_insert(&mut bt, k, b - 128);
+            }
+        } else if kind == 10 {
+            // BTreeMap get & remove
+            let k = a % 48;
+            let _ = btree_map_get(&bt, k);
+            let _ = btree_map_remove(&mut bt, k);
+        } else if kind == 11 {
+            // BTreeMap bounded range iteration
+            let lo = a % 48;
+            let hi = lo + (b % 24);
+            let mut it = btree_map_range(&bt, lo, hi);
+            let mut steps = 0;
+            while steps < 64 {
+                let e = btree_range_next(&bt, &mut it);
+                if !e.found {
+                    break;
+                }
+                steps += 1;
+            }
+        } else if kind == 12 {
+            // SlotMap insert
+            if slot_map_len(&sm) < 32 {
+                let r = slot_map_try_insert(&mut sm, a - 128);
+                if r.err == 0 && slot_count < 32 {
+                    slot_idx[slot_count] = r.key.index;
+                    slot_gen[slot_count] = r.key.generation;
+                    slot_count += 1;
+                }
+            }
+        } else if kind == 13 {
+            // SlotMap get & set (including potentially stale keys)
+            if slot_count > 0 {
+                let hi = a % slot_count;
+                let key = SlotKey { index: slot_idx[hi], generation: slot_gen[hi] };
+                let _ = slot_map_get(&sm, &key);
+                let _ = slot_map_set(&mut sm, &key, b - 128);
+            }
+        } else if kind == 14 {
+            // SlotMap remove
+            if slot_count > 0 {
+                let hi = a % slot_count;
+                let key = SlotKey { index: slot_idx[hi], generation: slot_gen[hi] };
+                let _ = slot_map_remove(&mut sm, &key);
+            }
+        } else if kind == 15 {
+            // SlotMap clear
+            slot_map_clear(&mut sm);
+        } else if kind == 16 {
+            // Arena alloc & read/write
+            if arena_chunk_count(&ar) < 4 {
+                let r = arena_try_alloc_i64(&mut ar, a - 128);
+                if r.err == 0 {
+                    let _ = arena_set_i64(&mut ar, &r.handle, 0, b - 128);
+                    let _ = arena_get_i64(&ar, &r.handle, 0);
+                }
+            }
+        } else if kind == 17 {
+            // Arena reset
+            arena_reset(&mut ar);
+        } else if kind == 18 {
+            // SoA push
+            if soa_len(&soa) < 64 {
+                let _ = soa_try_push(&mut soa, a, b, a + b, a - b);
+            }
+        } else if kind == 19 {
+            // SoA get / swap_remove / sum
+            let _ = soa_get_row(&soa, a % 70);
+            let _ = soa_swap_remove(&mut soa, b % 70);
+            let _ = soa_sum_col0(&soa);
+        } else if kind == 20 {
+            // SoA clear
+            soa_clear(&mut soa);
+        } else if kind == 21 {
+            // BytesMut put_u8 & put_u16_be
+            if bytes_mut_len(&bm) < 128 {
+                let _ = bytes_mut_put_u8(&mut bm, a);
+                let _ = bytes_mut_put_u16_be(&mut bm, a * 256 + b);
+            }
+        } else if kind == 22 {
+            // BytesMut zero-copy split_to + clone + drop
+            if bytes_mut_len(&bm) > 1 {
+                let split_at = 1 + (a % bytes_mut_len(&bm));
+                let head = bytes_mut_split_to(&mut bm, split_at);
+                let cloned = bytes_clone(&head);
+                let _ = bytes_get(&cloned, 0);
+                bytes_drop(cloned, &mut bm.alloc);
+                bytes_drop(head, &mut bm.alloc);
+            }
+        } else {
+            // BytesMut freeze -> inspect -> drop -> recreate
+            let fr = bytes_mut_freeze(bm);
+            let mut tmp_alloc = fr.alloc;
+            let _ = bytes_get(&fr.bytes, a % 16);
+            bytes_drop(fr.bytes, &mut tmp_alloc);
+            bm = bytes_mut_new_in(tmp_alloc);
+        }
+    }
+
+    // Deterministically free every container and verify zero leaked bytes across all 7 allocators
+    let a_v = vec_free(v);
+    let a_hm = hash_map_free(hm);
+    let a_bt = btree_map_free(bt);
+    let a_sm = slot_map_free(sm);
+    let a_ar = arena_free(ar);
+    let a_soa = soa_free(soa);
+    let a_bm = bytes_mut_free(bm);
+
+    let leaked = a_v.live_bytes
+        + a_hm.live_bytes
+        + a_bt.live_bytes
+        + a_sm.live_bytes
+        + a_ar.live_bytes
+        + a_soa.live_bytes
+        + a_bm.live_bytes;
+    return leaked;
+}

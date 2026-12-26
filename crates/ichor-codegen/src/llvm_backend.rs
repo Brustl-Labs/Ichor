@@ -25,13 +25,22 @@ pub(crate) fn is_aggregate(ty: &Type) -> bool {
 }
 
 pub fn generate_llvm_ir(mir: &MirProgram) -> String {
-    generate_llvm_ir_with_target(mir, &TargetConfig::default())
+    generate_llvm_ir_with_options(mir, &TargetConfig::default(), false)
+}
+
+pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+    generate_llvm_ir_with_options(mir, target, false)
 }
 
 /// Emits valid textual LLVM 18 IR (opaque pointers) with `noalias`, `noundef`,
 /// `dereferenceable`, `inbounds`, native vector IR for `Simd<T, N>`, loop vectorization
-/// metadata, and optional runtime multiversioning with startup CPUID dispatch.
-pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> String {
+/// metadata, optional runtime multiversioning with startup CPUID dispatch, and optional
+/// debug overflow-checked arithmetic traps.
+pub fn generate_llvm_ir_with_options(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+) -> String {
     let mut out = String::with_capacity(24576);
     let mut fn_buf = String::with_capacity(16384);
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
@@ -195,6 +204,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.baseline", func.name), "#1", true);
@@ -208,6 +218,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.sse4_2", func.name), "#2", true);
@@ -221,6 +232,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                     fn_sigs: &fn_sigs,
                     intrinsics: &mut intrinsics,
                     target,
+                    overflow_checks,
                     next_reg: 0,
                 };
                 emitter.emit_function_named(&format!("ichor_fn_{}.avx2", func.name), "#3", true);
@@ -237,6 +249,7 @@ pub fn generate_llvm_ir_with_target(mir: &MirProgram, target: &TargetConfig) -> 
                 fn_sigs: &fn_sigs,
                 intrinsics: &mut intrinsics,
                 target,
+                overflow_checks,
                 next_reg: 0,
             };
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
@@ -666,6 +679,7 @@ struct FnEmitter<'a> {
     fn_sigs: &'a HashMap<String, (&'a [LocalId], &'a Type, Vec<Type>)>,
     intrinsics: &'a mut BTreeSet<String>,
     target: &'a TargetConfig,
+    overflow_checks: bool,
     next_reg: usize,
 }
 
@@ -932,6 +946,10 @@ impl<'a> FnEmitter<'a> {
             } => {
                 self.emit_simd_store(base_ptr, offset, mask.as_ref(), value, *arr_len, vec_ty);
             }
+            MirStmt::BoundsCheck { index, len } => {
+                let idx_i64 = self.emit_offset_as_i64(index);
+                self.emit_index_bounds_check(&idx_i64, *len);
+            }
             MirStmt::Assign(place, rval) => {
                 let (dst_ptr, dst_ty) = self.emit_place_ptr(place);
                 self.emit_rvalue_into(&dst_ptr, &dst_ty, rval);
@@ -954,6 +972,53 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "{}:", trap_bb);
         self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
         let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
+    fn emit_index_bounds_check(&mut self, idx_i64: &str, len: usize) {
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("idx_oob_{}", uid);
+        let ok_bb = format!("idx_ok_{}", uid);
+        let oob = self.fresh();
+        let _ = writeln!(self.out, "  {} = icmp uge i64 {}, {}", oob, idx_i64, len);
+        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", oob, trap_bb, ok_bb);
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
+    fn emit_checked_int_op(
+        &mut self,
+        op_prefix: &str,
+        ty: &Type,
+        lv: &str,
+        rv: &str,
+    ) -> String {
+        let ll_ty = llvm_type(ty);
+        let intr_name = format!("@llvm.{}.with.overflow.{}", op_prefix, ll_ty);
+        self.intrinsics.insert(format!(
+            "declare {{ {}, i1 }} {}({}, {})",
+            ll_ty, intr_name, ll_ty, ll_ty
+        ));
+        let pair = self.fresh();
+        let val = self.fresh();
+        let ovf = self.fresh();
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("ovf_trap_{}", uid);
+        let ok_bb = format!("ovf_ok_{}", uid);
+        let _ = writeln!(
+            self.out,
+            "  {} = call {{ {}, i1 }} {}({} {}, {} {})",
+            pair, ll_ty, intr_name, ll_ty, lv, ll_ty, rv
+        );
+        let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 0", val, ll_ty, pair);
+        let _ = writeln!(self.out, "  {} = extractvalue {{ {}, i1 }} {}, 1", ovf, ll_ty, pair);
+        let _ = writeln!(self.out, "  br i1 {}, label %{}, label %{}", ovf, trap_bb, ok_bb);
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+        val
     }
 
     fn emit_offset_as_i64(&mut self, offset: &Operand) -> String {
@@ -1674,24 +1739,33 @@ impl<'a> FnEmitter<'a> {
             }
             Rvalue::Unary(op, inner) => {
                 let (v, ty) = self.emit_value_operand(inner);
-                let res = self.fresh();
                 let ll = llvm_type(&ty);
                 let fmf = self.fmf();
-                match op {
+                let res = match op {
                     UnaryOp::Neg => {
                         if ty.is_float()
                             || matches!(&ty, Type::Simd { elem, .. } if elem.is_float())
                         {
-                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", res, fmf, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", r, fmf, ll, v);
+                            r
                         } else if matches!(&ty, Type::Simd { .. }) {
-                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", res, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", r, ll, v);
+                            r
+                        } else if self.overflow_checks && ty.is_integer() {
+                            let prefix = if ty.is_unsigned() { "usub" } else { "ssub" };
+                            self.emit_checked_int_op(prefix, &ty, "0", &v)
                         } else {
-                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", res, ll, v);
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", r, ll, v);
+                            r
                         }
                     }
                     UnaryOp::Not => {
+                        let r = self.fresh();
                         if ty == Type::Bool {
-                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", res, v);
+                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", r, v);
                         } else if let Type::Simd { elem, lanes } = &ty {
                             let c = if **elem == Type::Bool { "1" } else { "-1" };
                             let elem_ll = llvm_type(elem);
@@ -1700,16 +1774,17 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(
                                 self.out,
                                 "  {} = xor {} {}, <{}>",
-                                res,
+                                r,
                                 ll,
                                 v,
                                 items.join(", ")
                             );
                         } else {
-                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", res, ll, v);
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
                         }
+                        r
                     }
-                }
+                };
                 let l = self.layout(dst_ty);
                 let _ = writeln!(
                     self.out,
@@ -1959,6 +2034,35 @@ impl<'a> FnEmitter<'a> {
 
         let is_unsigned =
             ty.is_unsigned() || matches!(ty, Type::Simd { elem, .. } if elem.is_unsigned());
+        if self.overflow_checks && ty.is_integer() {
+            match op {
+                BinaryOp::Add => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "uadd" } else { "sadd" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                BinaryOp::Sub => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "usub" } else { "ssub" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                BinaryOp::Mul => {
+                    return self.emit_checked_int_op(
+                        if is_unsigned { "umul" } else { "smul" },
+                        ty,
+                        lv,
+                        rv,
+                    );
+                }
+                _ => {}
+            }
+        }
         match op {
             BinaryOp::Add => {
                 let _ = writeln!(self.out, "  {} = add {} {}, {}", res, ll_ty, lv, rv);
@@ -2267,13 +2371,14 @@ pub fn compile_via_llvm(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    overflow_checks: bool,
     lto: LtoMode,
     pgo: &PgoMode,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
-    let ll_ir = generate_llvm_ir_with_target(mir, target);
+    let ll_ir = generate_llvm_ir_with_options(mir, target, overflow_checks);
     let tmp_ll = output_path.with_extension("ichor.ll");
     let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_ll, &ll_ir).map_err(|e| {

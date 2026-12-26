@@ -8,7 +8,7 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
-use crate::{parse_target_feature, TargetConfig};
+use crate::{parse_target_feature, SanitizerMode, TargetConfig};
 
 fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
@@ -84,6 +84,12 @@ fn program_uses_eco_intrinsics(mir: &MirProgram) -> bool {
 
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
 pub fn generate_c(mir: &MirProgram) -> String {
+    generate_c_with_options(mir, false)
+}
+
+/// Generates strict C11 source code from Ichor MIR, optionally emitting
+/// overflow-checked integer arithmetic traps.
+pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
     let needs_std_rt = program_uses_std_rt_intrinsics(mir);
@@ -368,7 +374,14 @@ pub fn generate_c(mir: &MirProgram) -> String {
 
     // Emit function bodies
     for func in &mir.functions {
-        emit_fn_body(&mut out, func, &struct_map, &extern_names, &fn_param_tys);
+        emit_fn_body(
+            &mut out,
+            func,
+            &struct_map,
+            &extern_names,
+            &fn_param_tys,
+            overflow_checks,
+        );
     }
 
     // Emit C main entry point calling ichor_fn_main
@@ -569,6 +582,7 @@ fn emit_fn_body(
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
     fn_param_tys: &HashMap<String, Type>,
+    overflow_checks: bool,
 ) {
     emit_fn_sig(out, func);
     out.push_str(" {\n");
@@ -588,7 +602,15 @@ fn emit_fn_body(
     for bb in &func.blocks {
         let _ = writeln!(out, "bb{}:;", bb.id);
         for stmt in &bb.stmts {
-            emit_stmt(out, stmt, func, structs, extern_names, fn_param_tys);
+            emit_stmt(
+                out,
+                stmt,
+                func,
+                structs,
+                extern_names,
+                fn_param_tys,
+                overflow_checks,
+            );
         }
         match &bb.terminator {
             Terminator::Goto(target) => {
@@ -661,6 +683,65 @@ fn emit_drop_code(out: &mut String, expr: &str, ty: &Type, structs: &HashMap<Str
     }
 }
 
+fn place_type(
+    place: &Place,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) -> Option<Type> {
+    match place {
+        Place::Local(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+        Place::Static(_) => Some(Type::I64),
+        Place::Deref(lid) => func.locals.get(*lid).map(|l| match &l.ty {
+            Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => {
+                (**inner).clone()
+            }
+            other => other.clone(),
+        }),
+        Place::Field {
+            struct_name, field, ..
+        } => structs.get(struct_name).and_then(|s| {
+            s.fields
+                .iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, ty)| ty.clone())
+        }),
+        Place::Index { base, .. } => place_type(base, func, structs).map(|t| {
+            let inner = match t {
+                Type::Ref { inner, .. } | Type::RawPtr { inner, .. } | Type::Box(inner) => *inner,
+                other => other,
+            };
+            match inner {
+                Type::Array { elem, .. } => *elem,
+                other => other,
+            }
+        }),
+    }
+}
+
+fn operand_type(
+    op: &Operand,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) -> Option<Type> {
+    match op {
+        Operand::ConstInt(_, ty) => Some(ty.clone()),
+        Operand::ConstFloat(_, ty) => Some(ty.clone()),
+        Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::ConstStr(_) => Some(Type::Str),
+        Operand::ConstCStr(_) => Some(Type::RawPtr {
+            mutable: false,
+            inner: Box::new(Type::U8),
+        }),
+        Operand::FnAddr(_) => Some(Type::FnPtr {
+            params: Vec::new(),
+            ret: Box::new(Type::Unit),
+        }),
+        Operand::Unit => Some(Type::Unit),
+        Operand::Copy(p) => place_type(p, func, structs),
+        Operand::Move(lid) => func.locals.get(*lid).map(|l| l.ty.clone()),
+    }
+}
+
 fn emit_stmt(
     out: &mut String,
     stmt: &MirStmt,
@@ -668,6 +749,7 @@ fn emit_stmt(
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
     fn_param_tys: &HashMap<String, Type>,
+    overflow_checks: bool,
 ) {
     match stmt {
         MirStmt::Drop { place, ty, shallow } => {
@@ -676,6 +758,25 @@ fn emit_stmt(
                 let _ = writeln!(out, "    free({});", expr);
             } else {
                 emit_drop_code(out, &expr, ty, structs);
+            }
+        }
+        MirStmt::BoundsCheck { index, len } => {
+            let idx_expr = emit_operand(index);
+            let is_unsigned = operand_type(index, func, structs)
+                .map(|t| t.is_unsigned())
+                .unwrap_or(false);
+            if is_unsigned {
+                let _ = writeln!(
+                    out,
+                    "    if ((uint64_t)({}) >= (uint64_t){}ULL) {{ __builtin_trap(); }}",
+                    idx_expr, len
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    if ((uint64_t)(int64_t)({}) >= (uint64_t){}ULL) {{ __builtin_trap(); }}",
+                    idx_expr, len
+                );
             }
         }
         MirStmt::Call { dest, callee, args } => {
@@ -868,6 +969,23 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = {};", lhs, emit_operand(op));
                 }
                 Rvalue::Unary(op, inner) => {
+                    if overflow_checks && matches!(op, UnaryOp::Neg) {
+                        if let Some(ty) = operand_type(inner, func, structs) {
+                            if ty.is_integer() {
+                                let cty = c_type(&ty);
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ {} __ov_res; if (__builtin_sub_overflow(({})0, ({})({}), &__ov_res)) {{ __builtin_trap(); }} {} = __ov_res; }}",
+                                    cty,
+                                    cty,
+                                    cty,
+                                    emit_operand(inner),
+                                    lhs
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let op_s = match op {
                         UnaryOp::Neg => "-",
                         UnaryOp::Not => "!",
@@ -875,6 +993,33 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));
                 }
                 Rvalue::Binary(op, l, r) => {
+                    if overflow_checks
+                        && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
+                    {
+                        if let Some(ty) = operand_type(l, func, structs) {
+                            if ty.is_integer() {
+                                let cty = c_type(&ty);
+                                let builtin = match op {
+                                    BinaryOp::Add => "__builtin_add_overflow",
+                                    BinaryOp::Sub => "__builtin_sub_overflow",
+                                    BinaryOp::Mul => "__builtin_mul_overflow",
+                                    _ => unreachable!(),
+                                };
+                                let _ = writeln!(
+                                    out,
+                                    "    {{ {} __ov_res; if ({}(({})({}), ({})({}), &__ov_res)) {{ __builtin_trap(); }} {} = __ov_res; }}",
+                                    cty,
+                                    builtin,
+                                    cty,
+                                    emit_operand(l),
+                                    cty,
+                                    emit_operand(r),
+                                    lhs
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let op_s = match op {
                         BinaryOp::Add => "+",
                         BinaryOp::Sub => "-",
@@ -1085,12 +1230,98 @@ fn infer_operand_type(op: &Operand, func: &MirFunction) -> Type {
     }
 }
 
+fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
+    if crate::linker::find_in_path(driver).is_none() {
+        return false;
+    }
+    let tmp_bin = std::env::temp_dir().join(format!(
+        "ichor_san_probe_{}_{}_{}",
+        std::process::id(),
+        driver,
+        sanitizer.as_str()
+    ));
+    let mut cmd = Command::new(driver);
+    cmd.arg("-std=c11");
+    for flag in sanitizer.compiler_flags() {
+        cmd.arg(flag);
+    }
+    for flag in sanitizer.link_flags() {
+        cmd.arg(flag);
+    }
+    if sanitizer == SanitizerMode::Thread {
+        cmd.arg("-pthread");
+    }
+    cmd.args(["-x", "c", "-", "-o"]).arg(&tmp_bin);
+    let compiled_ok = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"int main(void) { return 0; }\n");
+            }
+            child.wait()
+        })
+        .map(|st| st.success())
+        .unwrap_or(false);
+    let ok = if compiled_ok {
+        Command::new(&tmp_bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1")
+            .env("TSAN_OPTIONS", "halt_on_error=1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&tmp_bin);
+    ok
+}
+
+fn find_sanitizer_c_driver(sanitizer: SanitizerMode) -> &'static str {
+    use std::sync::OnceLock;
+    fn detect(sanitizer: SanitizerMode) -> &'static str {
+        for candidate in ["clang", "gcc", "cc"] {
+            if probe_sanitizer_driver(candidate, sanitizer) {
+                return candidate;
+            }
+        }
+        crate::linker::find_c_driver()
+    }
+    match sanitizer {
+        SanitizerMode::None => crate::linker::find_c_driver(),
+        SanitizerMode::Address => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Address))
+        }
+        SanitizerMode::Undefined => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Undefined))
+        }
+        SanitizerMode::AddressAndUndefined => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::AddressAndUndefined))
+        }
+        SanitizerMode::Thread => {
+            static DRIVER: OnceLock<&'static str> = OnceLock::new();
+            DRIVER.get_or_init(|| detect(SanitizerMode::Thread))
+        }
+    }
+}
+
 pub fn compile_via_c(
     mir: &MirProgram,
     output_path: &Path,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
+    sanitizer: SanitizerMode,
 ) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
@@ -1105,7 +1336,7 @@ pub fn compile_via_c(
         }
     }
     let codegen_start = std::time::Instant::now();
-    let c_src = generate_c(mir);
+    let c_src = generate_c_with_options(mir, overflow_checks);
     let tmp_c = output_path.with_extension("ichor.c");
     let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_c, &c_src).map_err(|e| {
@@ -1125,9 +1356,13 @@ pub fn compile_via_c(
 
     let uses_sync = program_uses_sync_intrinsics(mir);
     let uses_eco = program_uses_eco_intrinsics(mir);
-    let compiler = crate::linker::find_c_driver();
+    let compiler = if sanitizer.is_enabled() {
+        find_sanitizer_c_driver(sanitizer)
+    } else {
+        crate::linker::find_c_driver()
+    };
     let mut compile_cmd = Command::new(compiler);
-    compile_cmd.arg("-std=c11").arg(opt_flag);
+    compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
     if let Some(cpu) = &target.target_cpu {
         compile_cmd.arg(format!("-march={}", cpu));
     }
@@ -1145,8 +1380,11 @@ pub fn compile_via_c(
     } else {
         compile_cmd.arg("-ffp-contract=off");
     }
-    if uses_sync {
+    if uses_sync || sanitizer == SanitizerMode::Thread {
         compile_cmd.arg("-pthread");
+    }
+    for flag in sanitizer.compiler_flags() {
+        compile_cmd.arg(flag);
     }
     let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
     let _ = std::fs::remove_file(&tmp_c);
@@ -1177,19 +1415,33 @@ pub fn compile_via_c(
     }
 
     let link_start = std::time::Instant::now();
-    let link_driver = crate::linker::find_link_driver(resolved_linker);
-    let link_args =
-        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
+    // When a sanitizer is enabled, use the same C compiler driver (and its
+    // native default linker, matching `probe_sanitizer_driver`) for both
+    // compilation and linking so the sanitizer runtime libraries match.
+    let link_driver = if sanitizer.is_enabled() {
+        compiler
+    } else {
+        crate::linker::find_link_driver(resolved_linker)
+    };
     let mut link_cmd = Command::new(link_driver);
-    for arg in &link_args {
-        link_cmd.arg(arg);
+    if !sanitizer.is_enabled() {
+        let link_args = resolved_linker
+            .build_driver_link_args(link_driver, crate::linker::default_link_threads());
+        for arg in &link_args {
+            link_cmd.arg(arg);
+        }
+    }
+    for flag in sanitizer.link_flags() {
+        link_cmd.arg(flag);
     }
     link_cmd.arg(&tmp_o);
-    if uses_sync {
+    if uses_sync || sanitizer == SanitizerMode::Thread {
         link_cmd.arg("-pthread");
     }
     if uses_eco {
         link_cmd.arg("-ldl").arg("-lm");
+    } else if sanitizer.is_enabled() {
+        link_cmd.arg("-lm");
     }
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();

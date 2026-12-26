@@ -7,17 +7,21 @@ use crate::{BasicBlock, BlockId, LocalDecl, LocalId, MirFunction, MirProgram, Mi
 
 /// Performs MIR-level optimizations: constant folding, algebraic simplification,
 /// intra-block constant/copy propagation, temporary coalescing, dead-store elimination,
-/// CFG jump threading, and bounded small-function inlining.
+/// range-check elimination, CFG jump threading, and bounded small-function inlining.
 pub fn optimize_mir(mir: &mut MirProgram) {
+    optimize_mir_with_options(mir, false);
+}
+
+pub fn optimize_mir_with_options(mir: &mut MirProgram, overflow_checks: bool) {
     for func in &mut mir.functions {
-        optimize_function(func);
+        optimize_function(func, overflow_checks);
     }
 
     // Run up to 2 rounds of bounded inlining (handles small helper chains like a -> b -> c)
     for _ in 0..2 {
         if inline_small_functions(mir) {
             for func in &mut mir.functions {
-                optimize_function(func);
+                optimize_function(func, overflow_checks);
             }
         } else {
             break;
@@ -25,7 +29,7 @@ pub fn optimize_mir(mir: &mut MirProgram) {
     }
 }
 
-fn optimize_function(func: &mut MirFunction) {
+fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
     for _pass in 0..4 {
         let mut changed = false;
 
@@ -35,7 +39,7 @@ fn optimize_function(func: &mut MirFunction) {
         for bb in &mut func.blocks {
             for stmt in &mut bb.stmts {
                 if let MirStmt::Assign(_, rval) = stmt {
-                    if fold_and_simplify_rvalue(rval, &func.locals) {
+                    if fold_and_simplify_rvalue(rval, &func.locals, overflow_checks) {
                         changed = true;
                     }
                 }
@@ -51,7 +55,7 @@ fn optimize_function(func: &mut MirFunction) {
         for bb in &mut func.blocks {
             for stmt in &mut bb.stmts {
                 if let MirStmt::Assign(_, rval) = stmt {
-                    if fold_and_simplify_rvalue(rval, &func.locals) {
+                    if fold_and_simplify_rvalue(rval, &func.locals, overflow_checks) {
                         changed = true;
                     }
                 }
@@ -63,12 +67,17 @@ fn optimize_function(func: &mut MirFunction) {
             changed = true;
         }
 
-        // 5. Dead store elimination
-        if eliminate_dead_stores(func, &addr_taken) {
+        // 5. Range-check elimination (constant in-bounds + provably bounded loop induction vars)
+        if eliminate_bounds_checks(func, &addr_taken) {
             changed = true;
         }
 
-        // 6. CFG simplification (constant branches + jump threading)
+        // 6. Dead store elimination
+        if eliminate_dead_stores(func, &addr_taken, overflow_checks) {
+            changed = true;
+        }
+
+        // 7. CFG simplification (constant branches + jump threading)
         if simplify_cfg(func) {
             changed = true;
         }
@@ -119,9 +128,63 @@ fn operand_type(op: &Operand, locals: &[LocalDecl]) -> Option<Type> {
     }
 }
 
-fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
+fn checked_neg_int(v: i64, ty: &Type) -> Option<i64> {
+    match ty {
+        Type::I8 => (v as i8).checked_neg().map(|r| r as i64),
+        Type::I16 => (v as i16).checked_neg().map(|r| r as i64),
+        Type::I32 => (v as i32).checked_neg().map(|r| r as i64),
+        Type::I64 => v.checked_neg(),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+            if v == 0 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        _ => v.checked_neg(),
+    }
+}
+
+fn checked_binop_int(op: BinaryOp, a: i64, b: i64, ty: &Type) -> Option<i64> {
+    match (op, ty) {
+        (BinaryOp::Add, Type::I8) => (a as i8).checked_add(b as i8).map(|r| r as i64),
+        (BinaryOp::Sub, Type::I8) => (a as i8).checked_sub(b as i8).map(|r| r as i64),
+        (BinaryOp::Mul, Type::I8) => (a as i8).checked_mul(b as i8).map(|r| r as i64),
+        (BinaryOp::Add, Type::U8) => (a as u8).checked_add(b as u8).map(|r| r as i64),
+        (BinaryOp::Sub, Type::U8) => (a as u8).checked_sub(b as u8).map(|r| r as i64),
+        (BinaryOp::Mul, Type::U8) => (a as u8).checked_mul(b as u8).map(|r| r as i64),
+        (BinaryOp::Add, Type::I16) => (a as i16).checked_add(b as i16).map(|r| r as i64),
+        (BinaryOp::Sub, Type::I16) => (a as i16).checked_sub(b as i16).map(|r| r as i64),
+        (BinaryOp::Mul, Type::I16) => (a as i16).checked_mul(b as i16).map(|r| r as i64),
+        (BinaryOp::Add, Type::U16) => (a as u16).checked_add(b as u16).map(|r| r as i64),
+        (BinaryOp::Sub, Type::U16) => (a as u16).checked_sub(b as u16).map(|r| r as i64),
+        (BinaryOp::Mul, Type::U16) => (a as u16).checked_mul(b as u16).map(|r| r as i64),
+        (BinaryOp::Add, Type::I32) => (a as i32).checked_add(b as i32).map(|r| r as i64),
+        (BinaryOp::Sub, Type::I32) => (a as i32).checked_sub(b as i32).map(|r| r as i64),
+        (BinaryOp::Mul, Type::I32) => (a as i32).checked_mul(b as i32).map(|r| r as i64),
+        (BinaryOp::Add, Type::U32) => (a as u32).checked_add(b as u32).map(|r| r as i64),
+        (BinaryOp::Sub, Type::U32) => (a as u32).checked_sub(b as u32).map(|r| r as i64),
+        (BinaryOp::Mul, Type::U32) => (a as u32).checked_mul(b as u32).map(|r| r as i64),
+        (BinaryOp::Add, Type::U64) => (a as u64).checked_add(b as u64).map(|r| r as i64),
+        (BinaryOp::Sub, Type::U64) => (a as u64).checked_sub(b as u64).map(|r| r as i64),
+        (BinaryOp::Mul, Type::U64) => (a as u64).checked_mul(b as u64).map(|r| r as i64),
+        (BinaryOp::Add, _) => a.checked_add(b),
+        (BinaryOp::Sub, _) => a.checked_sub(b),
+        (BinaryOp::Mul, _) => a.checked_mul(b),
+        _ => None,
+    }
+}
+
+fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_checks: bool) -> bool {
     match rval {
         Rvalue::Unary(UnaryOp::Neg, Operand::ConstInt(v, ty)) => {
+            if overflow_checks {
+                if let Some(res) = checked_neg_int(*v, ty) {
+                    *rval = Rvalue::Use(Operand::ConstInt(res, ty.clone()));
+                    return true;
+                }
+                return false;
+            }
             *rval = Rvalue::Use(Operand::ConstInt(v.wrapping_neg(), ty.clone()));
             return true;
         }
@@ -134,11 +197,22 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
             return true;
         }
         Rvalue::Binary(op, Operand::ConstInt(a, ty), Operand::ConstInt(b, _)) => {
-            let is_unsigned = matches!(ty, Type::U64);
+            let is_unsigned = ty.is_unsigned();
             let folded = match op {
-                BinaryOp::Add => Some(Operand::ConstInt(a.wrapping_add(*b), ty.clone())),
-                BinaryOp::Sub => Some(Operand::ConstInt(a.wrapping_sub(*b), ty.clone())),
-                BinaryOp::Mul => Some(Operand::ConstInt(a.wrapping_mul(*b), ty.clone())),
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                    if overflow_checks {
+                        checked_binop_int(*op, *a, *b, ty)
+                            .map(|res| Operand::ConstInt(res, ty.clone()))
+                    } else {
+                        let res = match op {
+                            BinaryOp::Add => a.wrapping_add(*b),
+                            BinaryOp::Sub => a.wrapping_sub(*b),
+                            BinaryOp::Mul => a.wrapping_mul(*b),
+                            _ => unreachable!(),
+                        };
+                        Some(Operand::ConstInt(res, ty.clone()))
+                    }
+                }
                 BinaryOp::Div if *b != 0 => {
                     if is_unsigned {
                         Some(Operand::ConstInt(((*a as u64) / (*b as u64)) as i64, ty.clone()))
@@ -233,7 +307,7 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
                         *rval = Rvalue::Use(Operand::ConstInt(0, ty));
                         return true;
                     }
-                    BinaryOp::Mul if v > 1 && (v as u64).is_power_of_two() => {
+                    BinaryOp::Mul if !overflow_checks && v > 1 && (v as u64).is_power_of_two() => {
                         let shift = v.trailing_zeros() as i64;
                         *rval = Rvalue::Binary(
                             BinaryOp::Shl,
@@ -262,7 +336,7 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl]) -> bool {
                         *rval = Rvalue::Use(Operand::ConstInt(0, ty));
                         return true;
                     }
-                    BinaryOp::Mul if v > 1 && (v as u64).is_power_of_two() => {
+                    BinaryOp::Mul if !overflow_checks && v > 1 && (v as u64).is_power_of_two() => {
                         let shift = v.trailing_zeros() as i64;
                         *rval = Rvalue::Binary(
                             BinaryOp::Shl,
@@ -417,6 +491,11 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
                     }
                     if let Some(d) = *dest {
                         invalidate_local(&mut env, d);
+                    }
+                }
+                MirStmt::BoundsCheck { index, .. } => {
+                    if subst_operand(index, &env, locals) {
+                        changed = true;
                     }
                 }
                 MirStmt::SimdStore {
@@ -614,6 +693,9 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
                         visit_operand_reads(a, &mut reads);
                     }
                 }
+                MirStmt::BoundsCheck { index, .. } => {
+                    visit_operand_reads(index, &mut reads);
+                }
                 MirStmt::SimdStore {
                     base_ptr,
                     offset,
@@ -724,16 +806,22 @@ fn coalesce_temps(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
     changed
 }
 
-fn is_pure_rvalue(rval: &Rvalue) -> bool {
+fn is_pure_rvalue(rval: &Rvalue, overflow_checks: bool, locals: &[LocalDecl]) -> bool {
     match rval {
         Rvalue::BoxNew { .. } => false,
         Rvalue::Binary(BinaryOp::Div | BinaryOp::Rem, _, _) => false,
+        Rvalue::Binary(BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul, lhs, _) if overflow_checks => {
+            !matches!(operand_type(lhs, locals), Some(Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32 | Type::I64 | Type::U64) | None)
+        }
+        Rvalue::Unary(UnaryOp::Neg, inner) if overflow_checks => {
+            !matches!(operand_type(inner, locals), Some(Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32 | Type::I64 | Type::U64) | None)
+        }
         Rvalue::SimdOp(SimdOp::Load { .. } | SimdOp::MaskedLoad { .. }) => false,
         _ => true,
     }
 }
 
-fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
+fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool], overflow_checks: bool) -> bool {
     let reads = count_local_reads(func);
     let mut changed = false;
 
@@ -741,7 +829,10 @@ fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
         let before = bb.stmts.len();
         bb.stmts.retain(|stmt| match stmt {
             MirStmt::Assign(Place::Local(lid), rval) => {
-                if reads[*lid] == 0 && !addr_taken[*lid] && is_pure_rvalue(rval) {
+                if reads[*lid] == 0
+                    && !addr_taken[*lid]
+                    && is_pure_rvalue(rval, overflow_checks, &func.locals)
+                {
                     false
                 } else {
                     true
@@ -752,6 +843,429 @@ fn eliminate_dead_stores(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
         if bb.stmts.len() != before {
             changed = true;
         }
+    }
+
+    changed
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RangeFact {
+    /// Provably `>= 0` (always true for unsigned integers).
+    nonneg: bool,
+    /// Provably `< upper_excl` (as unsigned value when `nonneg == true`, or signed upper bound).
+    upper_excl: Option<u64>,
+}
+
+impl RangeFact {
+    fn unknown(is_unsigned: bool) -> Self {
+        Self {
+            nonneg: is_unsigned,
+            upper_excl: None,
+        }
+    }
+
+    fn join(a: Self, b: Self) -> Self {
+        let nonneg = a.nonneg && b.nonneg;
+        let upper_excl = match (a.upper_excl, b.upper_excl) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            _ => None,
+        };
+        Self { nonneg, upper_excl }
+    }
+
+    fn meet_widen(existing: Self, incoming: Self) -> Self {
+        let nonneg = existing.nonneg && incoming.nonneg;
+        // Widen immediately if upper bound grows on a back-edge so loops converge in O(1) passes.
+        let upper_excl = match (existing.upper_excl, incoming.upper_excl) {
+            (Some(a), Some(b)) if b <= a => Some(a),
+            _ => None,
+        };
+        Self { nonneg, upper_excl }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CmpInfo {
+    var: LocalId,
+    op: BinaryOp,
+    val: i64,
+    is_unsigned: bool,
+}
+
+fn flip_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Le => BinaryOp::Ge,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Ge => BinaryOp::Le,
+        other => other,
+    }
+}
+
+fn negate_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Ge,
+        BinaryOp::Le => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Le,
+        BinaryOp::Ge => BinaryOp::Lt,
+        other => other,
+    }
+}
+
+fn refine_fact(fact: &mut RangeFact, op: BinaryOp, val: i64, is_unsigned: bool) {
+    match op {
+        BinaryOp::Lt => {
+            if is_unsigned {
+                let bound = val as u64;
+                fact.upper_excl = Some(fact.upper_excl.map_or(bound, |u| u.min(bound)));
+            } else if val >= 0 {
+                let bound = val as u64;
+                fact.upper_excl = Some(fact.upper_excl.map_or(bound, |u| u.min(bound)));
+            }
+        }
+        BinaryOp::Le => {
+            if is_unsigned {
+                if let Some(bound) = (val as u64).checked_add(1) {
+                    fact.upper_excl = Some(fact.upper_excl.map_or(bound, |u| u.min(bound)));
+                }
+            } else if val >= 0 {
+                if let Some(bound) = (val as u64).checked_add(1) {
+                    fact.upper_excl = Some(fact.upper_excl.map_or(bound, |u| u.min(bound)));
+                }
+            }
+        }
+        BinaryOp::Ge => {
+            if !is_unsigned && val >= 0 {
+                fact.nonneg = true;
+            }
+        }
+        BinaryOp::Gt => {
+            if !is_unsigned && val >= -1 {
+                fact.nonneg = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_range_stmt(
+    stmt: &MirStmt,
+    state: &mut [RangeFact],
+    cmp_env: &mut HashMap<LocalId, CmpInfo>,
+    locals: &[LocalDecl],
+    addr_taken: &[bool],
+) {
+    match stmt {
+        MirStmt::Assign(Place::Local(lid), rval) => {
+            let lid = *lid;
+            cmp_env.remove(&lid);
+            cmp_env.retain(|_, info| info.var != lid);
+
+            let is_unsigned = locals.get(lid).map(|d| d.ty.is_unsigned()).unwrap_or(false);
+            if addr_taken.get(lid).copied().unwrap_or(true) {
+                state[lid] = RangeFact::unknown(is_unsigned);
+                return;
+            }
+
+            match rval {
+                Rvalue::Use(Operand::ConstInt(c, ty)) => {
+                    if ty.is_unsigned() {
+                        state[lid] = RangeFact {
+                            nonneg: true,
+                            upper_excl: (*c as u64).checked_add(1),
+                        };
+                    } else if *c >= 0 {
+                        state[lid] = RangeFact {
+                            nonneg: true,
+                            upper_excl: (*c as u64).checked_add(1),
+                        };
+                    } else {
+                        state[lid] = RangeFact::unknown(is_unsigned);
+                    }
+                }
+                Rvalue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(src)) => {
+                    let src_unsigned = locals.get(*src).map(|d| d.ty.is_unsigned()).unwrap_or(false);
+                    if src_unsigned == is_unsigned {
+                        state[lid] = state[*src];
+                    } else {
+                        state[lid] = RangeFact::unknown(is_unsigned);
+                    }
+                }
+                Rvalue::Binary(BinaryOp::Add, lhs, rhs) => {
+                    let (src_opt, k_opt) = match (lhs, rhs) {
+                        (
+                            Operand::Copy(Place::Local(src)) | Operand::Move(src),
+                            Operand::ConstInt(k, _),
+                        )
+                        | (
+                            Operand::ConstInt(k, _),
+                            Operand::Copy(Place::Local(src)) | Operand::Move(src),
+                        ) => (Some(*src), Some(*k)),
+                        _ => (None, None),
+                    };
+                    if let (Some(src), Some(k)) = (src_opt, k_opt) {
+                        let src_unsigned =
+                            locals.get(src).map(|d| d.ty.is_unsigned()).unwrap_or(false);
+                        let src_fact = state[src];
+                        let k_nonneg = if is_unsigned { true } else { k >= 0 };
+                        let max_no_wrap = match locals.get(lid).map(|d| &d.ty) {
+                            Some(Type::I8) => i8::MAX as u64,
+                            Some(Type::U8) => u8::MAX as u64,
+                            Some(Type::I16) => i16::MAX as u64,
+                            Some(Type::U16) => u16::MAX as u64,
+                            Some(Type::I32) => i32::MAX as u64,
+                            Some(Type::U32) => u32::MAX as u64,
+                            Some(Type::U64) => u64::MAX,
+                            _ => i64::MAX as u64,
+                        };
+                        if src_unsigned == is_unsigned && k_nonneg && src_fact.nonneg {
+                            if let Some(u) = src_fact.upper_excl {
+                                let k_u64 = k as u64;
+                                if u > 0
+                                    && (u - 1)
+                                        .checked_add(k_u64)
+                                        .map_or(false, |m| m <= max_no_wrap)
+                                {
+                                    state[lid] = RangeFact {
+                                        nonneg: true,
+                                        upper_excl: u.checked_add(k_u64),
+                                    };
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    state[lid] = RangeFact::unknown(is_unsigned);
+                }
+                Rvalue::Binary(
+                    op @ (BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge),
+                    lhs,
+                    rhs,
+                ) => {
+                    match (lhs, rhs) {
+                        (
+                            Operand::Copy(Place::Local(var)) | Operand::Move(var),
+                            Operand::ConstInt(val, ty),
+                        ) if !addr_taken.get(*var).copied().unwrap_or(true) => {
+                            cmp_env.insert(
+                                lid,
+                                CmpInfo {
+                                    var: *var,
+                                    op: *op,
+                                    val: *val,
+                                    is_unsigned: ty.is_unsigned(),
+                                },
+                            );
+                        }
+                        (
+                            Operand::ConstInt(val, ty),
+                            Operand::Copy(Place::Local(var)) | Operand::Move(var),
+                        ) if !addr_taken.get(*var).copied().unwrap_or(true) => {
+                            cmp_env.insert(
+                                lid,
+                                CmpInfo {
+                                    var: *var,
+                                    op: flip_cmp(*op),
+                                    val: *val,
+                                    is_unsigned: ty.is_unsigned(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                    state[lid] = RangeFact::unknown(is_unsigned);
+                }
+                _ => {
+                    state[lid] = RangeFact::unknown(is_unsigned);
+                }
+            }
+        }
+        MirStmt::Call { dest: Some(d), .. } => {
+            let d = *d;
+            cmp_env.remove(&d);
+            cmp_env.retain(|_, info| info.var != d);
+            let is_unsigned = locals.get(d).map(|l| l.ty.is_unsigned()).unwrap_or(false);
+            state[d] = RangeFact::unknown(is_unsigned);
+        }
+        _ => {}
+    }
+}
+
+fn bounds_check_provably_safe(index: &Operand, len: usize, state: &[RangeFact]) -> bool {
+    match index {
+        Operand::ConstInt(v, ty) => {
+            if ty.is_unsigned() {
+                (*v as u64) < (len as u64)
+            } else {
+                *v >= 0 && (*v as u64) < (len as u64)
+            }
+        }
+        Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
+            if let Some(fact) = state.get(*lid) {
+                fact.nonneg && fact.upper_excl.map_or(false, |u| u <= len as u64)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Sound MIR range-check elimination pass.
+/// Removes `MirStmt::BoundsCheck` statements only when `0 <= index < len` holds
+/// on every execution path reaching the check (constant in-bounds indices and
+/// provably bounded loop induction variables / guarded locals).
+fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let has_any_check = func.blocks.iter().any(|bb| {
+        bb.stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::BoundsCheck { .. }))
+    });
+    if !has_any_check {
+        return false;
+    }
+
+    let num_blocks = func.blocks.len();
+    let initial_state: Vec<RangeFact> = func
+        .locals
+        .iter()
+        .map(|l| RangeFact::unknown(l.ty.is_unsigned()))
+        .collect();
+
+    let mut block_in: Vec<Option<Vec<RangeFact>>> = vec![None; num_blocks];
+    block_in[0] = Some(initial_state);
+    // Per-target map of incoming predecessor states so forward-edge refinements
+    // replace stale predecessor values without false widening.
+    let mut pred_facts: Vec<HashMap<BlockId, Vec<RangeFact>>> = vec![HashMap::new(); num_blocks];
+
+    let merge_into = |block_in: &mut Vec<Option<Vec<RangeFact>>>,
+                      pred_facts: &mut Vec<HashMap<BlockId, Vec<RangeFact>>>,
+                      from_bb: BlockId,
+                      target: BlockId,
+                      incoming: &[RangeFact]|
+     -> bool {
+        if target >= block_in.len() {
+            return false;
+        }
+        let is_back_edge = from_bb >= target;
+        if is_back_edge {
+            match &mut block_in[target] {
+                None => {
+                    pred_facts[target].insert(from_bb, incoming.to_vec());
+                    block_in[target] = Some(incoming.to_vec());
+                    true
+                }
+                Some(existing) => {
+                    let mut diff = false;
+                    let mut widened = Vec::with_capacity(existing.len());
+                    for (&e, &inc) in existing.iter().zip(incoming.iter()) {
+                        let merged = RangeFact::meet_widen(e, inc);
+                        if merged != e {
+                            diff = true;
+                        }
+                        widened.push(merged);
+                    }
+                    pred_facts[target].insert(from_bb, widened.clone());
+                    if diff {
+                        *existing = widened;
+                    }
+                    diff
+                }
+            }
+        } else {
+            pred_facts[target].insert(from_bb, incoming.to_vec());
+            let mut iter = pred_facts[target].values();
+            let mut joined = iter.next().cloned().unwrap_or_default();
+            for st in iter {
+                for (j, &inc) in joined.iter_mut().zip(st.iter()) {
+                    *j = RangeFact::join(*j, inc);
+                }
+            }
+            if block_in[target].as_ref() != Some(&joined) {
+                block_in[target] = Some(joined);
+                true
+            } else {
+                false
+            }
+        }
+    };
+
+    // Fixed-point forward dataflow analysis
+    for _ in 0..32 {
+        let mut any_change = false;
+        for bb_idx in 0..num_blocks {
+            let Some(mut state) = block_in[bb_idx].clone() else {
+                continue;
+            };
+            let mut cmp_env: HashMap<LocalId, CmpInfo> = HashMap::new();
+            for stmt in &func.blocks[bb_idx].stmts {
+                step_range_stmt(stmt, &mut state, &mut cmp_env, &func.locals, addr_taken);
+            }
+            match &func.blocks[bb_idx].terminator {
+                Terminator::Goto(target) => {
+                    if merge_into(&mut block_in, &mut pred_facts, bb_idx, *target, &state) {
+                        any_change = true;
+                    }
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let mut then_state = state.clone();
+                    let mut else_state = state;
+                    if let Operand::Copy(Place::Local(clid)) | Operand::Move(clid) = cond {
+                        if let Some(info) = cmp_env.get(clid) {
+                            refine_fact(&mut then_state[info.var], info.op, info.val, info.is_unsigned);
+                            refine_fact(
+                                &mut else_state[info.var],
+                                negate_cmp(info.op),
+                                info.val,
+                                info.is_unsigned,
+                            );
+                        }
+                    }
+                    if merge_into(&mut block_in, &mut pred_facts, bb_idx, *then_bb, &then_state) {
+                        any_change = true;
+                    }
+                    if merge_into(&mut block_in, &mut pred_facts, bb_idx, *else_bb, &else_state) {
+                        any_change = true;
+                    }
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        if !any_change {
+            break;
+        }
+    }
+
+    // Eliminate provably safe BoundsCheck statements
+    let mut changed = false;
+    for bb_idx in 0..num_blocks {
+        let Some(mut state) = block_in[bb_idx].clone() else {
+            continue;
+        };
+        let mut cmp_env: HashMap<LocalId, CmpInfo> = HashMap::new();
+        let before = func.blocks[bb_idx].stmts.len();
+        let mut new_stmts = Vec::with_capacity(before);
+        let old_stmts = std::mem::take(&mut func.blocks[bb_idx].stmts);
+        for stmt in old_stmts {
+            if let MirStmt::BoundsCheck { ref index, len } = stmt {
+                if bounds_check_provably_safe(index, len, &state) {
+                    continue;
+                }
+            }
+            step_range_stmt(&stmt, &mut state, &mut cmp_env, &func.locals, addr_taken);
+            new_stmts.push(stmt);
+        }
+        if new_stmts.len() != before {
+            changed = true;
+        }
+        func.blocks[bb_idx].stmts = new_stmts;
     }
 
     changed
@@ -1313,11 +1827,20 @@ fn inline_small_functions(mir: &mut MirProgram) -> bool {
                     ));
                 }
                 for cstmt in &cf.blocks[0].stmts {
-                    if let MirStmt::Assign(p, r) = cstmt {
-                        replacement.push(MirStmt::Assign(
-                            remap_place(p, local_base),
-                            remap_rvalue(r, local_base),
-                        ));
+                    match cstmt {
+                        MirStmt::Assign(p, r) => {
+                            replacement.push(MirStmt::Assign(
+                                remap_place(p, local_base),
+                                remap_rvalue(r, local_base),
+                            ));
+                        }
+                        MirStmt::BoundsCheck { index, len } => {
+                            replacement.push(MirStmt::BoundsCheck {
+                                index: remap_operand(index, local_base),
+                                len: *len,
+                            });
+                        }
+                        _ => {}
                     }
                 }
                 if let (Some(d), Terminator::Return(Some(ret_op))) =
@@ -1353,11 +1876,20 @@ fn inline_small_functions(mir: &mut MirProgram) -> bool {
                 for cbb in &cf.blocks {
                     let mut stmts = Vec::with_capacity(cbb.stmts.len() + 1);
                     for cstmt in &cbb.stmts {
-                        if let MirStmt::Assign(p, r) = cstmt {
-                            stmts.push(MirStmt::Assign(
-                                remap_place(p, local_base),
-                                remap_rvalue(r, local_base),
-                            ));
+                        match cstmt {
+                            MirStmt::Assign(p, r) => {
+                                stmts.push(MirStmt::Assign(
+                                    remap_place(p, local_base),
+                                    remap_rvalue(r, local_base),
+                                ));
+                            }
+                            MirStmt::BoundsCheck { index, len } => {
+                                stmts.push(MirStmt::BoundsCheck {
+                                    index: remap_operand(index, local_base),
+                                    len: *len,
+                                });
+                            }
+                            _ => {}
                         }
                     }
                     let term = match &cbb.terminator {

@@ -65,6 +65,11 @@ pub const ALL_TARGETS: &[TargetDescriptor] = &[
         run: targets::std_collections::StdCollectionsTarget::run,
     },
     TargetDescriptor {
+        name: targets::std_ichor::StdIchorTarget::NAME,
+        structure_aware: targets::std_ichor::StdIchorTarget::STRUCTURE_AWARE,
+        run: targets::std_ichor::StdIchorTarget::run,
+    },
+    TargetDescriptor {
         name: targets::typeck_grammar::TypeckGrammarTarget::NAME,
         structure_aware: targets::typeck_grammar::TypeckGrammarTarget::STRUCTURE_AWARE,
         run: targets::typeck_grammar::TypeckGrammarTarget::run,
@@ -126,6 +131,7 @@ export_c_target!(ichor_fuzz_target_fuzz_std_utf8, targets::std_utf8::StdUtf8Targ
 export_c_target!(ichor_fuzz_target_fuzz_std_numeric, targets::std_numeric::StdNumericTarget);
 export_c_target!(ichor_fuzz_target_fuzz_std_format, targets::std_format::StdFormatTarget);
 export_c_target!(ichor_fuzz_target_fuzz_std_collections, targets::std_collections::StdCollectionsTarget);
+export_c_target!(ichor_fuzz_target_fuzz_std_ichor, targets::std_ichor::StdIchorTarget);
 export_c_target!(ichor_fuzz_target_fuzz_typeck_grammar, targets::typeck_grammar::TypeckGrammarTarget);
 export_c_target!(ichor_fuzz_target_fuzz_borrowck_grammar, targets::borrowck_grammar::BorrowckGrammarTarget);
 export_c_target!(ichor_fuzz_target_fuzz_codegen_grammar, targets::codegen_grammar::CodegenGrammarTarget);
