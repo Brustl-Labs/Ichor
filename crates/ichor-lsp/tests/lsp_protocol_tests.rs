@@ -1,6 +1,35 @@
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Guards process-wide `ICHOR_STD_PATH` mutations so tests relying on trusted `std/`
+/// discovery do not race with tests that temporarily override `ICHOR_STD_PATH`.
+static ICHOR_STD_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct StdPathEnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl StdPathEnvGuard {
+    fn set(path: &Path) -> Self {
+        let lock = ICHOR_STD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("ICHOR_STD_PATH");
+        std::env::set_var("ICHOR_STD_PATH", path);
+        Self { _lock: lock, prev }
+    }
+}
+
+impl Drop for StdPathEnvGuard {
+    fn drop(&mut self) {
+        if let Some(ref val) = self.prev {
+            std::env::set_var("ICHOR_STD_PATH", val);
+        } else {
+            std::env::remove_var("ICHOR_STD_PATH");
+        }
+    }
+}
 
 use ichor_lsp::protocol::*;
 use ichor_lsp::text::path_to_uri;
@@ -469,7 +498,7 @@ fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     let main_uri = path_to_uri(&main_path);
 
     // Point ICHOR_STD_PATH to ext_dir so `import ext_mod;` resolves outside workspace root
-    std::env::set_var("ICHOR_STD_PATH", &ext_dir);
+    let _std_guard = StdPathEnvGuard::set(&ext_dir);
 
     let mut server = LspServer::new();
     unwrap_ok(server.handle_message(req(1, "initialize", json!({ "rootUri": path_to_uri(&ws_dir) }))));
@@ -525,7 +554,7 @@ fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     )));
     assert_eq!(kw_err.code, ERR_INVALID_PARAMS);
 
-    std::env::remove_var("ICHOR_STD_PATH");
+    drop(_std_guard);
     let _ = std::fs::remove_dir_all(&ws_dir);
     let _ = std::fs::remove_dir_all(&ext_dir);
 }
@@ -589,6 +618,7 @@ fn main() {
 
 #[test]
 fn completion_supports_import_paths_and_scope_suggestions() {
+    let _env_guard = ICHOR_STD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = make_temp_dir("import_comp");
     let sub = dir.join("utils");
     std::fs::create_dir_all(&sub).unwrap();
@@ -756,6 +786,7 @@ fn document_formatting_provider_formats_document_idempotently() {
 
 #[test]
 fn task_cli_opens_cleanly_and_supports_document_symbols_hover_and_definition() {
+    let _env_guard = ICHOR_STD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
