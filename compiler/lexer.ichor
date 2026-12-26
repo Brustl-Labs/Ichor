@@ -185,50 +185,58 @@ fn lex_source(src_ptr: u64, src_len: i64) -> TokStream {
             continue;
         }
 
-        // Line comment //
-        // SAFETY: `pos + 1 < src_len` is checked before reading `pos + 1`.
-        if ch == 47 && pos + 1 < src_len && unsafe { mem_rt_read_u8(src_ptr, pos + 1) } == 47 {
-            pos += 2;
-            // SAFETY: `pos < src_len` is checked before reading `pos`.
-            while pos < src_len && unsafe { mem_rt_read_u8(src_ptr, pos) } != 10 {
-                pos += 1;
-            }
-            continue;
-        }
-
-        // Block comment /* ... */
-        // SAFETY: `pos + 1 < src_len` is checked before reading `pos + 1`.
-        if ch == 47 && pos + 1 < src_len && unsafe { mem_rt_read_u8(src_ptr, pos + 1) } == 42 {
-            pos += 2;
-            let mut closed = false;
-            while pos + 1 < src_len {
-                // SAFETY: `pos + 1 < src_len`, so both `pos` and `pos + 1` are in-bounds.
-                let c0 = unsafe { mem_rt_read_u8(src_ptr, pos) };
-                // SAFETY: `pos + 1 < src_len`, so `pos + 1` is in-bounds.
-                let c1 = unsafe { mem_rt_read_u8(src_ptr, pos + 1) };
-                if c0 == 10 {
-                    line += 1;
+        // Line comment // and block comment /* ... */
+        if ch == 47 && pos + 1 < src_len {
+            // SAFETY: `pos + 1 < src_len` is checked before reading `pos + 1`.
+            let next_ch = unsafe { mem_rt_read_u8(src_ptr, pos + 1) };
+            if next_ch == 47 {
+                pos += 2;
+                while pos < src_len {
+                    // SAFETY: `0 <= pos < src_len` within the lexer input buffer.
+                    let lc = unsafe { mem_rt_read_u8(src_ptr, pos) };
+                    if lc == 10 {
+                        break;
+                    }
+                    pos += 1;
                 }
-                if c0 == 42 && c1 == 47 {
-                    pos += 2;
-                    closed = true;
+                continue;
+            }
+            if next_ch == 42 {
+                pos += 2;
+                let mut closed = false;
+                while pos + 1 < src_len {
+                    // SAFETY: `pos + 1 < src_len`, so both `pos` and `pos + 1` are in-bounds.
+                    let c0 = unsafe { mem_rt_read_u8(src_ptr, pos) };
+                    // SAFETY: `pos + 1 < src_len`, so `pos + 1` is in-bounds.
+                    let c1 = unsafe { mem_rt_read_u8(src_ptr, pos + 1) };
+                    if c0 == 10 {
+                        line += 1;
+                    }
+                    if c0 == 42 && c1 == 47 {
+                        pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    ts.err = 1;
                     break;
                 }
-                pos += 1;
+                continue;
             }
-            if !closed {
-                ts.err = 1;
-                break;
-            }
-            continue;
         }
 
         // Identifiers & keywords
         if is_alpha(ch) {
             let start = pos;
             pos += 1;
-            // SAFETY: `pos < src_len` is checked before reading `pos`.
-            while pos < src_len && is_alnum(unsafe { mem_rt_read_u8(src_ptr, pos) }) {
+            while pos < src_len {
+                // SAFETY: `0 <= pos < src_len` within the lexer input buffer.
+                let id_ch = unsafe { mem_rt_read_u8(src_ptr, pos) };
+                if !is_alnum(id_ch) {
+                    break;
+                }
                 pos += 1;
             }
             let len = pos - start;
@@ -252,10 +260,15 @@ fn lex_source(src_ptr: u64, src_len: i64) -> TokStream {
                     pos += 1;
                 } else if c == 95 {
                     pos += 1;
-                // SAFETY: `pos + 1 < src_len` is checked before reading `pos + 1`.
-                } else if c == 46 && !is_float && pos + 1 < src_len && is_digit(unsafe { mem_rt_read_u8(src_ptr, pos + 1) }) {
-                    is_float = true;
-                    pos += 1;
+                } else if c == 46 && !is_float && pos + 1 < src_len {
+                    // SAFETY: `pos + 1 < src_len` is checked before reading `pos + 1`.
+                    let frac_ch = unsafe { mem_rt_read_u8(src_ptr, pos + 1) };
+                    if is_digit(frac_ch) {
+                        is_float = true;
+                        pos += 1;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }

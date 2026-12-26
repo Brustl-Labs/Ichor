@@ -43,7 +43,8 @@ fn loader_hash_bytes(ptr: u64, len: i64) -> i64 {
     let mut i = 0;
     while i < len {
         // SAFETY: `0 <= i < len` within the loaded source buffer.
-        let b = unsafe { mem_rt_read_u8(ptr, i) } as u64;
+        let byte = unsafe { mem_rt_read_u8(ptr, i) };
+        let b = byte as u64;
         h = (h ^ b) * prime;
         i += 1;
     }

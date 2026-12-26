@@ -107,7 +107,8 @@ fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const
         let line_end = pos;
         if pos < fb.len {
             // SAFETY: `0 <= pos < fb.len` within the loaded manifest buffer.
-            if unsafe { mem_rt_read_u8(fb.ptr, pos) } == 10 {
+            let nl = unsafe { mem_rt_read_u8(fb.ptr, pos) };
+            if nl == 10 {
                 pos += 1;
             }
         }
