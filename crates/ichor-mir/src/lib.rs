@@ -1,6 +1,10 @@
 pub mod async_lower;
+mod dom;
+mod gvn;
 mod match_tree;
 pub mod opt;
+mod sccp;
+mod ssa;
 
 use std::collections::HashMap;
 use std::fmt;

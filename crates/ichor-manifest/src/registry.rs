@@ -1,14 +1,31 @@
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use ichor_span::{Diagnostic, Span};
+use tar::{Archive, EntryType};
 
 use crate::semver::{Version, VersionReq};
 use crate::sha256::sha256_hex;
 use crate::{MANIFEST_FILENAME, Manifest};
+
+/// Maximum total uncompressed bytes allowed when unpacking a package archive (100 MiB).
+pub const MAX_UNPACK_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum number of tar entries allowed when unpacking a package archive.
+pub const MAX_UNPACK_ENTRIES: usize = 10_000;
+/// Maximum HTTP/HTTPS response size allowed in bytes (100 MiB).
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 100 * 1024 * 1024;
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CURL_CONNECT_TIMEOUT_SECS: &str = "15";
+const CURL_MAX_TIME_SECS: &str = "120";
+const CURL_MAX_FILESIZE_BYTES: &str = "104857600";
 
 /// Returns the Ichor home directory (`$ICHOR_HOME` or `$HOME/.ichor` or `/tmp/.ichor`).
 pub fn ichor_home() -> PathBuf {
@@ -74,17 +91,150 @@ pub struct IndexConfig {
     pub api: Option<String>,
 }
 
-/// Computes the standard Cargo-style sparse index relative path for `pkg_name`.
-pub fn sparse_index_rel_path(pkg_name: &str) -> String {
+/// Validates a package name (`[A-Za-z0-9_-]+`, starting with an ASCII alphanumeric).
+pub fn validate_package_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("package name cannot be empty".to_string());
+    };
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid package name `{}`: must start with an ASCII alphanumeric character",
+            name
+        ));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!(
+            "invalid package name `{}`: only ASCII alphanumerics, `_`, and `-` are allowed",
+            name
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sha256_token(sha: &str) -> Result<&str, String> {
+    let bare = sha.strip_prefix("sha256:").unwrap_or(sha);
+    if bare.is_empty() || !bare.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid SHA-256 checksum `{}`", sha));
+    }
+    Ok(bare)
+}
+
+fn is_local_git_repo(path: &Path) -> bool {
+    path.join(".git").exists() || (path.join("HEAD").is_file() && path.join("objects").is_dir())
+}
+
+/// Validates a Git dependency URL against an allowlist of `https://`, `ssh://`,
+/// SCP-style `git@host:path`, or an existing local Git repository directory.
+/// Rejects leading `-`, control characters, whitespace, and `ext::` helpers.
+pub fn validate_git_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("git URL cannot be empty".to_string());
+    }
+    if url.starts_with('-') {
+        return Err(format!(
+            "invalid git URL `{}`: leading `-` is not allowed",
+            url
+        ));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "invalid git URL `{}`: control characters and whitespace are not allowed",
+            url
+        ));
+    }
+    if url.to_ascii_lowercase().contains("ext::") || url.contains("::") {
+        return Err(format!(
+            "invalid git URL `{}`: git remote helper syntax (`ext::`/`::`) is forbidden",
+            url
+        ));
+    }
+    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("ssh://")) {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || host.starts_with('-') {
+            return Err(format!("invalid git URL `{}`: missing or invalid host", url));
+        }
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("git@") {
+        if let Some((host, path)) = rest.split_once(':') {
+            if !host.is_empty()
+                && !host.starts_with('-')
+                && !host.contains('/')
+                && !host.contains('@')
+                && !path.is_empty()
+                && !path.starts_with('-')
+            {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "invalid SCP-style git URL `{}`: expected `git@host:path`",
+            url
+        ));
+    }
+    // Allow existing local Git repository directories (no URL scheme) for offline/local workflows.
+    if !url.contains("://") && is_local_git_repo(Path::new(url)) {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported git URL `{}`: only `https://`, `ssh://`, and `git@host:path` are allowed",
+        url
+    ))
+}
+
+/// Validates a Git rev/tag/branch reference before passing it to `git checkout`.
+pub fn validate_git_ref(git_ref: &str) -> Result<(), String> {
+    if git_ref.is_empty() {
+        return Err("git ref cannot be empty".to_string());
+    }
+    if git_ref.starts_with('-') {
+        return Err(format!(
+            "invalid git ref `{}`: leading `-` is not allowed",
+            git_ref
+        ));
+    }
+    if git_ref.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "invalid git ref `{}`: control characters and whitespace are not allowed",
+            git_ref
+        ));
+    }
+    if git_ref.contains("..") || git_ref.contains("@{") {
+        return Err(format!(
+            "invalid git ref `{}`: `..` and `@{{` sequences are not allowed",
+            git_ref
+        ));
+    }
+    Ok(())
+}
+
+/// Computes the standard Cargo-style sparse index relative path for `pkg_name` after validating it.
+pub fn try_sparse_index_rel_path(pkg_name: &str) -> Result<String, String> {
+    validate_package_name(pkg_name)?;
     let lower = pkg_name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    match bytes.len() {
-        0 => lower,
+    Ok(match bytes.len() {
         1 => format!("1/{}", lower),
         2 => format!("2/{}", lower),
         3 => format!("3/{}/{}", &lower[..1], lower),
         _ => format!("{}/{}/{}", &lower[..2], &lower[2..4], lower),
-    }
+    })
+}
+
+/// Computes the standard Cargo-style sparse index relative path for `pkg_name`.
+/// Panics if `pkg_name` fails `validate_package_name`.
+pub fn sparse_index_rel_path(pkg_name: &str) -> String {
+    try_sparse_index_rel_path(pkg_name).unwrap_or_else(|e| panic!("{}", e))
+}
+
+fn hardened_git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg("protocol.ext.allow=never")
+        .arg("-c")
+        .arg("core.symlinks=false");
+    cmd
 }
 
 /// Fetches a Git dependency pinned by `rev`, `tag`, or `branch` into the local cache.
@@ -98,6 +248,25 @@ pub fn fetch_git_dependency(
     manifest_file: &str,
     span: Span,
 ) -> Result<FetchedGit, Diagnostic> {
+    validate_git_url(url).map_err(|e| {
+        reg_err(
+            manifest_file,
+            format!("invalid git dependency `{}`: {}", dep_name, e),
+            "use an `https://`, `ssh://`, or `git@host:path` Git URL without leading `-` or control characters",
+            span,
+        )
+    })?;
+    for r in [rev, tag, branch].into_iter().flatten() {
+        validate_git_ref(r).map_err(|e| {
+            reg_err(
+                manifest_file,
+                format!("invalid git ref for dependency `{}`: {}", dep_name, e),
+                "ensure `rev`, `tag`, and `branch` do not start with `-` or contain control characters",
+                span,
+            )
+        })?;
+    }
+
     let git_cache = cache_dir().join("git");
     std::fs::create_dir_all(&git_cache).map_err(|e| {
         reg_err(
@@ -122,7 +291,7 @@ pub fn fetch_git_dependency(
         .collect();
     let repo_dir = git_cache.join(format!("{}-{}", safe_name, cache_key));
 
-    let is_local_fs = Path::new(url).exists() || url.starts_with("file://");
+    let is_local_fs = !url.contains("://") && is_local_git_repo(Path::new(url));
 
     if !repo_dir.join(".git").exists() {
         if offline && !is_local_fs {
@@ -141,9 +310,10 @@ pub fn fetch_git_dependency(
                 span,
             ));
         }
-        let clone_out = Command::new("git")
+        let clone_out = hardened_git_command()
             .arg("clone")
             .arg("--quiet")
+            .arg("--")
             .arg(url)
             .arg(&repo_dir)
             .output()
@@ -173,7 +343,7 @@ pub fn fetch_git_dependency(
             ));
         }
     } else if !offline {
-        let _ = Command::new("git")
+        let _ = hardened_git_command()
             .arg("-C")
             .arg(&repo_dir)
             .arg("fetch")
@@ -186,12 +356,14 @@ pub fn fetch_git_dependency(
     // Checkout requested rev, tag, or branch.
     let target_ref = rev.or(tag).or(branch);
     if let Some(git_ref) = target_ref {
-        let co = Command::new("git")
+        let co = hardened_git_command()
             .arg("-C")
             .arg(&repo_dir)
             .arg("checkout")
             .arg("--quiet")
+            .arg("--end-of-options")
             .arg(git_ref)
+            .arg("--")
             .output()
             .map_err(|e| {
                 reg_err(
@@ -203,12 +375,14 @@ pub fn fetch_git_dependency(
             })?;
         if !co.status.success() {
             // Try origin/<branch> for remote branches
-            let co2 = Command::new("git")
+            let co2 = hardened_git_command()
                 .arg("-C")
                 .arg(&repo_dir)
                 .arg("checkout")
                 .arg("--quiet")
+                .arg("--end-of-options")
                 .arg(format!("origin/{}", git_ref))
+                .arg("--")
                 .output();
             if !co2.map(|o| o.status.success()).unwrap_or(false) {
                 let stderr = String::from_utf8_lossy(&co.stderr);
@@ -230,7 +404,7 @@ pub fn fetch_git_dependency(
         }
     }
 
-    let rev_out = Command::new("git")
+    let rev_out = hardened_git_command()
         .arg("-C")
         .arg(&repo_dir)
         .arg("rev-parse")
@@ -274,6 +448,35 @@ pub fn fetch_registry_dependency(
     manifest_file: &str,
     span: Span,
 ) -> Result<FetchedRegistry, Diagnostic> {
+    validate_package_name(dep_name).map_err(|e| {
+        reg_err(
+            manifest_file,
+            e,
+            "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+            span,
+        )
+    })?;
+    if let Some(pv) = pinned_version {
+        Version::parse(pv).map_err(|e| {
+            reg_err(
+                manifest_file,
+                format!("invalid pinned version `{}` for dependency `{}`: {}", pv, dep_name, e),
+                "check `ichor.lock` for corrupted version strings",
+                span,
+            )
+        })?;
+    }
+    if let Some(exp_sha) = expected_sha256 {
+        validate_sha256_token(exp_sha).map_err(|e| {
+            reg_err(
+                manifest_file,
+                format!("invalid pinned checksum for dependency `{}`: {}", dep_name, e),
+                "check `ichor.lock` for corrupted SHA-256 digests",
+                span,
+            )
+        })?;
+    }
+
     let req = VersionReq::parse(version_req_str).map_err(|e| {
         reg_err(
             manifest_file,
@@ -383,7 +586,14 @@ pub fn fetch_registry_dependency(
             let _ = std::fs::write(&config_cache_file, &cfg);
         }
 
-        let sparse_rel = sparse_index_rel_path(dep_name);
+        let sparse_rel = try_sparse_index_rel_path(dep_name).map_err(|e| {
+            reg_err(
+                manifest_file,
+                e,
+                "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+                span,
+            )
+        })?;
         let primary_url = format!("{}/{}", base_url, sparse_rel);
         let fallback_url = format!("{}/index/{}.json", base_url, dep_name);
         let raw_bytes = fetch_url_bytes(&primary_url)
@@ -462,7 +672,30 @@ pub fn fetch_registry_dependency(
         ));
     };
 
-    let expected_hex = record.cksum.strip_prefix("sha256:").unwrap_or(&record.cksum);
+    validate_package_name(&record.name).map_err(|e| {
+        reg_err(
+            manifest_file,
+            format!("invalid package name in registry index: {}", e),
+            "verify the registry index record contains a valid package name",
+            span,
+        )
+    })?;
+    Version::parse(&record.vers).map_err(|e| {
+        reg_err(
+            manifest_file,
+            format!("invalid version `{}` in registry index for `{}`: {}", record.vers, dep_name, e),
+            "verify the registry index record contains a valid SemVer version",
+            span,
+        )
+    })?;
+    let expected_hex = validate_sha256_token(&record.cksum).map_err(|e| {
+        reg_err(
+            manifest_file,
+            format!("invalid checksum in registry index for `{}` v{}: {}", dep_name, record.vers, e),
+            "verify the registry index record contains a valid SHA-256 hex digest",
+            span,
+        )
+    })?;
     let short_sha = &expected_hex[..expected_hex.len().min(12)];
     let archive_dir = reg_cache.join("archives").join(idx_hash);
     let archive_path = archive_dir.join(format!("{}-{}.tar.gz", dep_name, record.vers));
@@ -493,7 +726,17 @@ pub fn fetch_registry_dependency(
                 span,
             ));
         }
-        let dl_url = resolve_download_url(base_url, &index_cfg, record);
+        let dl_url = resolve_download_url(base_url, &index_cfg, record).map_err(|e| {
+            reg_err(
+                manifest_file,
+                format!(
+                    "rejected unsafe download URL for `{}` v{}: {}",
+                    dep_name, record.vers, e
+                ),
+                "remote `https://` registries may only download from `https://` URLs",
+                span,
+            )
+        })?;
         let bytes = fetch_url_bytes(&dl_url).map_err(|e| {
             reg_err(
                 manifest_file,
@@ -587,30 +830,66 @@ fn resolve_download_url(
     base_url: &str,
     cfg: &IndexConfig,
     rec: &IndexVersionRecord,
-) -> String {
-    if let Some(direct) = &rec.dl {
-        if direct.starts_with("http://")
-            || direct.starts_with("https://")
-            || direct.starts_with("file://")
-        {
-            return direct.clone();
+) -> Result<String, String> {
+    let resolved = if let Some(direct) = &rec.dl {
+        if direct.contains("://") {
+            direct.clone()
+        } else {
+            format!("{}/{}", base_url, direct.trim_start_matches('/'))
         }
-        return format!("{}/{}", base_url, direct.trim_start_matches('/'));
-    }
-    if let Some(dl_tmpl) = &cfg.dl {
+    } else if let Some(dl_tmpl) = &cfg.dl {
         if dl_tmpl.contains("{crate}") || dl_tmpl.contains("{version}") {
-            return dl_tmpl
+            dl_tmpl
                 .replace("{crate}", &rec.name)
-                .replace("{version}", &rec.vers);
+                .replace("{version}", &rec.vers)
+        } else {
+            format!(
+                "{}/{}/{}/download",
+                dl_tmpl.trim_end_matches('/'),
+                rec.name,
+                rec.vers
+            )
         }
-        return format!(
-            "{}/{}/{}/download",
-            dl_tmpl.trim_end_matches('/'),
-            rec.name,
-            rec.vers
-        );
+    } else {
+        format!("{}/dl/{}/{}.tar.gz", base_url, rec.name, rec.vers)
+    };
+
+    if resolved.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "download URL `{}` contains forbidden control or whitespace characters",
+            resolved
+        ));
     }
-    format!("{}/dl/{}/{}.tar.gz", base_url, rec.name, rec.vers)
+
+    if base_url.starts_with("https://") {
+        if !resolved.starts_with("https://") {
+            return Err(format!(
+                "refusing scheme downgrade/redirect from `https://` registry to `{}`",
+                resolved
+            ));
+        }
+        return Ok(resolved);
+    }
+    if base_url.starts_with("http://") {
+        if !resolved.starts_with("http://") && !resolved.starts_with("https://") {
+            return Err(format!(
+                "refusing redirect from `http://` registry to non-HTTP URL `{}`",
+                resolved
+            ));
+        }
+        return Ok(resolved);
+    }
+    if base_url.starts_with("file://") {
+        if !resolved.starts_with("file://") && !resolved.starts_with("https://") {
+            return Err(format!(
+                "unsupported download URL `{}` for `file://` registry",
+                resolved
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    Err(format!("unsupported registry base URL scheme `{}`", base_url))
 }
 
 /// Packs a package directory into a `.tar.gz` archive and returns its bytes and SHA-256 hex.
@@ -651,6 +930,205 @@ fn unpack_tar_archive(
     manifest_file: &str,
     span: Span,
 ) -> Result<(), Diagnostic> {
+    unpack_tar_archive_with_limits(
+        archive_path,
+        extract_dir,
+        dep_name,
+        manifest_file,
+        span,
+        MAX_UNPACK_BYTES,
+        MAX_UNPACK_ENTRIES,
+    )
+}
+
+fn sanitize_tar_entry_path(raw_bytes: &[u8], path: &Path) -> Result<PathBuf, String> {
+    if raw_bytes.is_empty() {
+        return Err("archive entry has an empty path".to_string());
+    }
+    if raw_bytes.contains(&0) {
+        return Err("archive entry path contains NUL byte".to_string());
+    }
+    if raw_bytes.contains(&b'\\') {
+        return Err(format!(
+            "archive entry `{}` contains forbidden backslash `\\`",
+            path.display()
+        ));
+    }
+    if raw_bytes.starts_with(b"/") {
+        return Err(format!(
+            "archive entry `{}` uses an absolute path",
+            path.display()
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => clean.push(seg),
+            Component::ParentDir => {
+                return Err(format!(
+                    "archive entry `{}` contains forbidden `..` path traversal segment",
+                    path.display()
+                ));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "archive entry `{}` uses an absolute or prefixed path",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn extract_tar_stream<R: Read>(
+    reader: R,
+    tmp_dir: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    // Bound the total decompressed tar stream to stop decompression bombs before header scanning.
+    let stream_limit = max_bytes.saturating_add((max_entries as u64 + 4).saturating_mul(2048));
+    let limited_reader = reader.take(stream_limit);
+    let mut archive = Archive::new(limited_reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("failed to read tar archive entries: {}", e))?;
+
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+
+    for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!(
+                "archive exceeds maximum entry count limit ({} entries)",
+                max_entries
+            ));
+        }
+
+        let mut entry = entry_res.map_err(|e| format!("invalid tar entry: {}", e))?;
+        let entry_type = entry.header().entry_type();
+        let mode = entry.header().mode().unwrap_or(0);
+        let declared_size = entry.header().size().unwrap_or(0);
+
+        if (mode & 0o6000) != 0 {
+            return Err(format!(
+                "archive entry has forbidden setuid/setgid mode bits (0o{:o})",
+                mode
+            ));
+        }
+
+        match entry_type {
+            EntryType::Symlink => {
+                return Err("archive contains forbidden symlink entry".to_string());
+            }
+            EntryType::Link => {
+                return Err("archive contains forbidden hardlink entry".to_string());
+            }
+            EntryType::Char | EntryType::Block => {
+                return Err("archive contains forbidden device node entry".to_string());
+            }
+            EntryType::Fifo => {
+                return Err("archive contains forbidden FIFO entry".to_string());
+            }
+            EntryType::Directory | EntryType::Regular => {}
+            other => {
+                return Err(format!(
+                    "archive contains unsupported entry type `{:?}`",
+                    other
+                ));
+            }
+        }
+
+        let raw_bytes = entry.path_bytes().into_owned();
+        let path = entry
+            .path()
+            .map_err(|e| format!("invalid archive entry path: {}", e))?
+            .into_owned();
+        let clean_rel = sanitize_tar_entry_path(&raw_bytes, &path)?;
+
+        if clean_rel.as_os_str().is_empty() {
+            if entry_type == EntryType::Directory {
+                continue;
+            }
+            return Err(format!(
+                "archive regular file entry `{}` resolves to an empty path",
+                path.display()
+            ));
+        }
+
+        let dest = tmp_dir.join(&clean_rel);
+        match entry_type {
+            EntryType::Directory => {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|e| format!("failed to create directory `{}`: {}", dest.display(), e))?;
+            }
+            EntryType::Regular => {
+                if total_bytes.saturating_add(declared_size) > max_bytes {
+                    return Err(format!(
+                        "archive exceeds maximum uncompressed size limit ({} bytes)",
+                        max_bytes
+                    ));
+                }
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("failed to create parent directory `{}`: {}", parent.display(), e)
+                    })?;
+                }
+                let mut out_file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&dest)
+                    .map_err(|e| format!("failed to create file `{}`: {}", dest.display(), e))?;
+                loop {
+                    let n = entry
+                        .read(&mut buf)
+                        .map_err(|e| format!("failed to read archive entry `{}`: {}", path.display(), e))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                    if total_bytes > max_bytes {
+                        return Err(format!(
+                            "archive exceeds maximum uncompressed size limit ({} bytes)",
+                            max_bytes
+                        ));
+                    }
+                    out_file
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("failed to write file `{}`: {}", dest.display(), e))?;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = if (mode & 0o111) != 0 {
+                        (mode & 0o0777) | 0o600
+                    } else {
+                        0o644
+                    };
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(safe_mode));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    Ok(())
+}
+
+fn unpack_tar_archive_with_limits(
+    archive_path: &Path,
+    extract_dir: &Path,
+    dep_name: &str,
+    manifest_file: &str,
+    span: Span,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), Diagnostic> {
     let tmp_dir = extract_dir.with_extension("tmp_unpack");
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| {
@@ -662,42 +1140,37 @@ fn unpack_tar_archive(
         )
     })?;
 
-    // Try gzipped tar first, then plain tar
-    let out = Command::new("tar")
-        .arg("-xzf")
-        .arg(archive_path)
-        .arg("-C")
-        .arg(&tmp_dir)
-        .output()
-        .map_err(|e| {
-            reg_err(
-                manifest_file,
-                format!("failed to invoke `tar` to unpack `{}`: {}", dep_name, e),
-                "ensure `tar` is installed on PATH",
-                span,
-            )
-        })?;
+    let mut probe = [0u8; 2];
+    let is_gzip = File::open(archive_path)
+        .and_then(|mut f| f.read_exact(&mut probe))
+        .map(|_| probe == [0x1f, 0x8b])
+        .unwrap_or(false);
 
-    if !out.status.success() {
-        let out_plain = Command::new("tar")
-            .arg("-xf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(&tmp_dir)
-            .output();
-        if !out_plain.map(|o| o.status.success()).unwrap_or(false) {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(reg_err(
-                manifest_file,
-                format!(
-                    "failed to unpack archive for `{}`: {}",
-                    dep_name,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                "verify the registry serves a valid `.tar.gz` or `.tar` package archive",
-                span,
-            ));
-        }
+    let file = File::open(archive_path).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        reg_err(
+            manifest_file,
+            format!("failed to open archive `{}` for `{}`: {}", archive_path.display(), dep_name, e),
+            "verify the downloaded archive exists and is readable",
+            span,
+        )
+    })?;
+
+    let unpack_res = if is_gzip {
+        let gz = GzDecoder::new(file);
+        extract_tar_stream(gz, &tmp_dir, max_bytes, max_entries)
+    } else {
+        extract_tar_stream(file, &tmp_dir, max_bytes, max_entries)
+    };
+
+    if let Err(err_msg) = unpack_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(reg_err(
+            manifest_file,
+            format!("failed to unpack archive for `{}`: {}", dep_name, err_msg),
+            "verify the registry serves a valid, safe `.tar.gz` or `.tar` package archive",
+            span,
+        ));
     }
 
     // If archive extracted into a single nested directory containing ichor.toml, flatten it.
@@ -721,6 +1194,7 @@ fn unpack_tar_archive(
     }
     let _ = std::fs::remove_dir_all(extract_dir);
     std::fs::rename(&actual_root, extract_dir).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         reg_err(
             manifest_file,
             format!(
@@ -737,12 +1211,63 @@ fn unpack_tar_archive(
     Ok(())
 }
 
-/// Publishes a package to a `file://` local sparse registry, HTTP sparse registry, or dry-run output.
+fn env_allow_insecure_http() -> bool {
+    std::env::var("ICHOR_ALLOW_INSECURE_HTTP")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((ipv6, _)) => ipv6,
+            None => return false,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip4) = host.parse::<Ipv4Addr>() {
+        return ip4.is_loopback();
+    }
+    if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+        return ip6.is_loopback();
+    }
+    false
+}
+
+/// Publishes a package to a `file://` local sparse registry, HTTPS/loopback-HTTP sparse registry, or dry-run output.
 pub fn publish_to_registry(
     manifest: &Manifest,
     registry_url: Option<&str>,
     dry_run: bool,
     out_dir: Option<&Path>,
+) -> Result<String, Diagnostic> {
+    publish_to_registry_with_http_policy(
+        manifest,
+        registry_url,
+        dry_run,
+        out_dir,
+        env_allow_insecure_http(),
+    )
+}
+
+/// Publishes a package to a sparse registry with explicit control over allowing insecure non-loopback HTTP.
+pub fn publish_to_registry_with_http_policy(
+    manifest: &Manifest,
+    registry_url: Option<&str>,
+    dry_run: bool,
+    out_dir: Option<&Path>,
+    allow_insecure_http: bool,
 ) -> Result<String, Diagnostic> {
     let file_str = manifest.manifest_path.display().to_string();
     let Some(pkg) = &manifest.package else {
@@ -753,6 +1278,23 @@ pub fn publish_to_registry(
             Span::dummy(),
         ));
     };
+
+    validate_package_name(&pkg.name).map_err(|e| {
+        reg_err(
+            &file_str,
+            e,
+            "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+            Span::dummy(),
+        )
+    })?;
+    Version::parse(&pkg.version).map_err(|e| {
+        reg_err(
+            &file_str,
+            format!("invalid package version `{}`: {}", pkg.version, e),
+            "use a valid SemVer version such as `0.1.0` in `[package].version`",
+            Span::dummy(),
+        )
+    })?;
 
     let target_dir = out_dir
         .map(Path::to_path_buf)
@@ -838,7 +1380,14 @@ pub fn publish_to_registry(
                 Span::dummy(),
             )
         })?;
-        let rel_idx = sparse_index_rel_path(&pkg.name);
+        let rel_idx = try_sparse_index_rel_path(&pkg.name).map_err(|e| {
+            reg_err(
+                &file_str,
+                e,
+                "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+                Span::dummy(),
+            )
+        })?;
         let idx_path = reg_root.join(&rel_idx);
         if let Some(p) = idx_path.parent() {
             std::fs::create_dir_all(p).map_err(|e| {
@@ -870,7 +1419,42 @@ pub fn publish_to_registry(
         ));
     }
 
+    if reg_url.starts_with("https://") {
+        let publish_url = format!(
+            "{}/api/v1/packages/{}/{}/publish",
+            reg_url.trim_end_matches('/'),
+            pkg.name,
+            pkg.version
+        );
+        https_put_bytes(&publish_url, &bytes, &index_line).map_err(|e| {
+            reg_err(
+                &file_str,
+                format!(
+                    "failed to publish `{}` v{} to `{}`: {}",
+                    pkg.name, pkg.version, publish_url, e
+                ),
+                "verify the HTTPS registry server accepts `PUT /api/v1/packages/<name>/<ver>/publish` or use `--dry-run`",
+                Span::dummy(),
+            )
+        })?;
+        return Ok(format!(
+            "Published `{}` v{} to `{}`\n  sha256: sha256:{}\n",
+            pkg.name, pkg.version, reg_url, sha
+        ));
+    }
+
     if reg_url.starts_with("http://") {
+        if !allow_insecure_http && !is_loopback_http_url(reg_url) {
+            return Err(reg_err(
+                &file_str,
+                format!(
+                    "refusing to publish `{}` v{} over plaintext HTTP to non-loopback registry `{}`",
+                    pkg.name, pkg.version, reg_url
+                ),
+                "use an `https://` registry URL (or set `ICHOR_ALLOW_INSECURE_HTTP=1` for local testing)",
+                Span::dummy(),
+            ));
+        }
         let publish_url = format!(
             "{}/api/v1/packages/{}/{}/publish",
             reg_url.trim_end_matches('/'),
@@ -897,13 +1481,16 @@ pub fn publish_to_registry(
     Err(reg_err(
         &file_str,
         format!("unsupported registry URL scheme `{}` for publish", reg_url),
-        "use `http://...`, `file://...`, or `--dry-run`",
+        "use `https://...`, `file://...`, or `--dry-run`",
         Span::dummy(),
     ))
 }
 
-/// Fetches raw bytes from `file://`, `http://`, or `https://` (via `curl` fallback).
+/// Fetches raw bytes from `file://`, `http://`, or `https://` (via hardened `curl`).
 pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if url.chars().any(|c| c.is_control()) {
+        return Err(format!("URL `{}` contains forbidden control characters", url));
+    }
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read(path)
             .map_err(|e| format!("failed to read `{}`: {}", path, e));
@@ -914,6 +1501,17 @@ pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     if url.starts_with("https://") {
         let out = Command::new("curl")
             .arg("-fsSL")
+            .arg("--proto")
+            .arg("=https")
+            .arg("--proto-redir")
+            .arg("=https")
+            .arg("--max-filesize")
+            .arg(CURL_MAX_FILESIZE_BYTES)
+            .arg("--connect-timeout")
+            .arg(CURL_CONNECT_TIMEOUT_SECS)
+            .arg("--max-time")
+            .arg(CURL_MAX_TIME_SECS)
+            .arg("--")
             .arg(url)
             .output()
             .map_err(|e| format!("failed to invoke `curl` for `{}`: {}", url, e))?;
@@ -924,28 +1522,147 @@ pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
+        if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTPS response from `{}` exceeded maximum size limit of {} bytes",
+                url, MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
         return Ok(out.stdout);
     }
     Err(format!("unsupported URL scheme `{}`", url))
 }
 
-fn parse_http_host_path(rest: &str) -> (&str, String, &str) {
+fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("expected https:// URL, got `{}`", url));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "HTTPS publish URL `{}` contains forbidden control or whitespace characters",
+            url
+        ));
+    }
+    if metadata_header.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+        return Err("HTTP metadata header contains forbidden control/CRLF characters".to_string());
+    }
+    let mut child = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("PUT")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
+        .arg("--max-filesize")
+        .arg(CURL_MAX_FILESIZE_BYTES)
+        .arg("--connect-timeout")
+        .arg(CURL_CONNECT_TIMEOUT_SECS)
+        .arg("--max-time")
+        .arg(CURL_MAX_TIME_SECS)
+        .arg("-H")
+        .arg("Content-Type: application/gzip")
+        .arg("-H")
+        .arg(format!("X-Ichor-Metadata: {}", metadata_header))
+        .arg("--data-binary")
+        .arg("@-")
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to invoke `curl` for HTTPS PUT `{}`: {}", url, e))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(body)
+            .map_err(|e| format!("failed to write request body to `curl`: {}", e))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for `curl` HTTPS PUT `{}`: {}", url, e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl HTTPS PUT failed for `{}`: {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTPS PUT response from `{}` exceeded maximum size limit of {} bytes",
+            url, MAX_HTTP_RESPONSE_BYTES
+        ));
+    }
+    Ok(out.stdout)
+}
+
+fn parse_http_host_path(rest: &str) -> Result<(&str, String, &str), String> {
+    if rest.chars().any(|c| c == '\r' || c == '\n' || c.is_control() || c.is_whitespace()) {
+        return Err("HTTP URL contains forbidden control, CRLF, or whitespace characters".to_string());
+    }
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let addr = if host_port.contains(':') {
+    if host_port.is_empty() {
+        return Err("HTTP URL is missing host".to_string());
+    }
+    let has_port = if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
+    };
+    let addr = if has_port {
         host_port.to_string()
     } else {
         format!("{}:80", host_port)
     };
-    (host_port, addr, path)
+    Ok((host_port, addr, path))
+}
+
+fn connect_http_stream(addr: &str) -> Result<TcpStream, String> {
+    let mut addrs = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve `{}`: {}", addr, e))?;
+    let sock_addr = addrs
+        .next()
+        .ok_or_else(|| format!("no socket address resolved for `{}`", addr))?;
+    let stream = TcpStream::connect_timeout(&sock_addr, HTTP_CONNECT_TIMEOUT)
+        .map_err(|e| format!("failed to connect to `{}`: {}", addr, e))?;
+    stream
+        .set_read_timeout(Some(HTTP_IO_TIMEOUT))
+        .map_err(|e| format!("failed to set socket read timeout: {}", e))?;
+    stream
+        .set_write_timeout(Some(HTTP_IO_TIMEOUT))
+        .map_err(|e| format!("failed to set socket write timeout: {}", e))?;
+    Ok(stream)
+}
+
+fn read_http_response_capped(stream: &mut TcpStream, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    stream
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read HTTP response: {}", e))?;
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "HTTP response exceeded maximum size limit of {} bytes",
+            max_bytes
+        ));
+    }
+    parse_http_response(&raw)
 }
 
 fn http_get_bytes(rest: &str) -> Result<Vec<u8>, String> {
-    let (host_header, addr, path) = parse_http_host_path(rest);
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("failed to connect to `{}`: {}", addr, e))?;
+    http_get_bytes_capped(rest, MAX_HTTP_RESPONSE_BYTES)
+}
+
+fn http_get_bytes_capped(rest: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let (host_header, addr, path) = parse_http_host_path(rest)?;
+    let mut stream = connect_http_stream(&addr)?;
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\nConnection: close\r\n\r\n",
         path, host_header
@@ -953,20 +1670,30 @@ fn http_get_bytes(rest: &str) -> Result<Vec<u8>, String> {
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("failed to write HTTP request: {}", e))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed to read HTTP response: {}", e))?;
-    parse_http_response(&raw)
+    read_http_response_capped(&mut stream, max_bytes)
 }
 
 fn http_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<u8>, String> {
+    http_put_bytes_capped(url, body, metadata_header, MAX_HTTP_RESPONSE_BYTES)
+}
+
+fn http_put_bytes_capped(
+    url: &str,
+    body: &[u8],
+    metadata_header: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if metadata_header
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control())
+    {
+        return Err("HTTP metadata header contains forbidden control or CRLF characters".to_string());
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("expected http:// URL, got `{}`", url))?;
-    let (host_header, addr, path) = parse_http_host_path(rest);
-    let mut stream = TcpStream::connect(&addr)
-        .map_err(|e| format!("failed to connect to `{}`: {}", addr, e))?;
+    let (host_header, addr, path) = parse_http_host_path(rest)?;
+    let mut stream = connect_http_stream(&addr)?;
     let header = format!(
         "PUT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\nContent-Type: application/gzip\r\nX-Ichor-Metadata: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         path,
@@ -978,11 +1705,7 @@ fn http_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<u
         .write_all(header.as_bytes())
         .and_then(|_| stream.write_all(body))
         .map_err(|e| format!("failed to send HTTP PUT request: {}", e))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("failed to read HTTP PUT response: {}", e))?;
-    parse_http_response(&raw)
+    read_http_response_capped(&mut stream, max_bytes)
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -1357,4 +2080,635 @@ fn parse_index_records(
 
 fn escape_json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    static SEC_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = SEC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_manifest_sec_{}_{}_{}",
+            label,
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes a raw 512-byte USTAR tar header + padded payload (bypassing tar::Builder path checks
+    /// so tests can construct malicious `../escape`, `/etc/passwd`, symlinks, hardlinks, setuid, etc.).
+    fn append_raw_tar_entry(
+        out: &mut Vec<u8>,
+        name: &str,
+        mode: u32,
+        typeflag: u8,
+        linkname: &str,
+        data: &[u8],
+    ) {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len().min(100)].copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+        write!(&mut header[100..108], "{:07o}\0", mode).unwrap();
+        write!(&mut header[108..116], "{:07o}\0", 0u32).unwrap();
+        write!(&mut header[116..124], "{:07o}\0", 0u32).unwrap();
+        write!(&mut header[124..136], "{:011o}\0", data.len()).unwrap();
+        write!(&mut header[136..148], "{:011o}\0", 0u64).unwrap();
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        let link_bytes = linkname.as_bytes();
+        header[157..157 + link_bytes.len().min(100)]
+            .copy_from_slice(&link_bytes[..link_bytes.len().min(100)]);
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+
+        let chksum: u32 = header.iter().map(|&b| b as u32).sum();
+        write!(&mut header[148..156], "{:06o}\0 ", chksum).unwrap();
+
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.extend(std::iter::repeat(0u8).take(512 - rem));
+        }
+    }
+
+    fn finish_tar(mut out: Vec<u8>) -> Vec<u8> {
+        out.extend(std::iter::repeat(0u8).take(1024));
+        out
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn git_url_and_ref_validation_blocks_injection() {
+        assert!(validate_git_url("https://github.com/Brustl-Labs/Ichor.git").is_ok());
+        assert!(validate_git_url("ssh://git@github.com/Brustl-Labs/Ichor.git").is_ok());
+        assert!(validate_git_url("git@github.com:Brustl-Labs/Ichor.git").is_ok());
+
+        let root = temp_dir("git_inject");
+        let pwn_marker = root.join("pwned_marker");
+
+        let bad_urls = [
+            format!("--upload-pack=touch {}", pwn_marker.display()),
+            "--upload-pack=sh".to_string(),
+            "-uorigin".to_string(),
+            format!("ext::sh -c touch\\ {}", pwn_marker.display()),
+            "EXT::sh -c id".to_string(),
+            "fd::17/foo".to_string(),
+            "http://example.com/repo.git".to_string(),
+            "git://example.com/repo.git".to_string(),
+            "file:///etc/passwd".to_string(),
+            "https://example.com/repo\n.git".to_string(),
+            "git@host:-badpath".to_string(),
+            "".to_string(),
+        ];
+        for url in &bad_urls {
+            let err = fetch_git_dependency(
+                "evil",
+                url,
+                None,
+                None,
+                None,
+                false,
+                "ichor.toml",
+                Span::dummy(),
+            )
+            .expect_err(&format!("expected git URL `{}` to fail", url));
+            assert_eq!(err.code, "E0504");
+        }
+        assert!(!pwn_marker.exists(), "command must never have executed");
+
+        let bad_refs = [
+            "--force",
+            "--upload-pack=id",
+            "-b",
+            "main\n--flag",
+            "main..HEAD",
+            "HEAD@{0}",
+            "",
+        ];
+        for r in bad_refs {
+            let err = fetch_git_dependency(
+                "evil",
+                "https://github.com/Brustl-Labs/Ichor.git",
+                Some(r),
+                None,
+                None,
+                true,
+                "ichor.toml",
+                Span::dummy(),
+            )
+            .expect_err(&format!("expected git ref `{}` to fail", r));
+            assert_eq!(err.code, "E0504");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpack_tar_rejects_traversal_absolute_links_specials_setuid_and_bombs() {
+        let root = temp_dir("tar_sec");
+        let escape_target = root.join("escape.txt");
+
+        // 1. Path traversal `../escape.txt` (both .tar and .tar.gz)
+        let mut raw = Vec::new();
+        append_raw_tar_entry(&mut raw, "../escape.txt", 0o644, b'0', "", b"pwned");
+        let tar_bytes = finish_tar(raw);
+        for (ext, bytes) in [("tar", tar_bytes.clone()), ("tar.gz", gzip_bytes(&tar_bytes))] {
+            let arch = root.join(format!("trav.{}", ext));
+            let dest = root.join(format!("extract_trav_{}", ext));
+            std::fs::write(&arch, &bytes).unwrap();
+            let err = unpack_tar_archive(&arch, &dest, "evil", "ichor.toml", Span::dummy())
+                .expect_err("must reject ../escape.txt");
+            assert_eq!(err.code, "E0504");
+            assert!(!escape_target.exists(), "must not create file outside tmp_dir");
+            assert!(!dest.with_extension("tmp_unpack").exists());
+        }
+
+        // 2. Absolute path `/etc/passwd`
+        let mut raw = Vec::new();
+        append_raw_tar_entry(&mut raw, "/etc/passwd", 0o644, b'0', "", b"root:x:0:0");
+        let arch = root.join("abs.tar.gz");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        let err = unpack_tar_archive(&arch, &root.join("ex_abs"), "evil", "ichor.toml", Span::dummy())
+            .expect_err("must reject /etc/passwd");
+        assert_eq!(err.code, "E0504");
+
+        // 3. Symlink entry
+        let mut raw = Vec::new();
+        append_raw_tar_entry(&mut raw, "link", 0o777, b'2', "/etc/passwd", b"");
+        let arch = root.join("sym.tar.gz");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        let err = unpack_tar_archive(&arch, &root.join("ex_sym"), "evil", "ichor.toml", Span::dummy())
+            .expect_err("must reject symlink");
+        assert_eq!(err.code, "E0504");
+
+        // 4. Hardlink entry
+        let mut raw = Vec::new();
+        append_raw_tar_entry(&mut raw, "hlink", 0o644, b'1', "ichor.toml", b"");
+        let arch = root.join("hlink.tar.gz");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        let err = unpack_tar_archive(&arch, &root.join("ex_hlink"), "evil", "ichor.toml", Span::dummy())
+            .expect_err("must reject hardlink");
+        assert_eq!(err.code, "E0504");
+
+        // 5. Setuid and setgid bits
+        for mode in [0o4755u32, 0o2755u32] {
+            let mut raw = Vec::new();
+            append_raw_tar_entry(&mut raw, "bin/tool", mode, b'0', "", b"#!/bin/sh");
+            let arch = root.join(format!("suid_{:o}.tar.gz", mode));
+            std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+            let err = unpack_tar_archive(&arch, &root.join("ex_suid"), "evil", "ichor.toml", Span::dummy())
+                .expect_err("must reject setuid/setgid");
+            assert_eq!(err.code, "E0504");
+        }
+
+        // 6. FIFO and device node
+        for (label, tf) in [("fifo", b'6'), ("char", b'3'), ("block", b'4')] {
+            let mut raw = Vec::new();
+            append_raw_tar_entry(&mut raw, label, 0o644, tf, "", b"");
+            let arch = root.join(format!("{}.tar", label));
+            std::fs::write(&arch, finish_tar(raw)).unwrap();
+            let err = unpack_tar_archive(&arch, &root.join("ex_dev"), "evil", "ichor.toml", Span::dummy())
+                .expect_err("must reject special file");
+            assert_eq!(err.code, "E0504");
+        }
+
+        // 7. Uncompressed size cap (decompression bomb)
+        let mut raw = Vec::new();
+        let big = vec![b'A'; 4096];
+        append_raw_tar_entry(&mut raw, "big.bin", 0o644, b'0', "", &big);
+        let arch = root.join("bomb_size.tar.gz");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        let err = unpack_tar_archive_with_limits(
+            &arch,
+            &root.join("ex_size"),
+            "evil",
+            "ichor.toml",
+            Span::dummy(),
+            1024,
+            100,
+        )
+        .expect_err("must reject archive exceeding byte limit");
+        assert_eq!(err.code, "E0504");
+
+        // 8. Entry count cap
+        let mut raw = Vec::new();
+        for i in 0..10 {
+            append_raw_tar_entry(&mut raw, &format!("f{}.txt", i), 0o644, b'0', "", b"ok");
+        }
+        let arch = root.join("bomb_count.tar.gz");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        let err = unpack_tar_archive_with_limits(
+            &arch,
+            &root.join("ex_count"),
+            "evil",
+            "ichor.toml",
+            Span::dummy(),
+            1024 * 1024,
+            5,
+        )
+        .expect_err("must reject archive exceeding entry count limit");
+        assert_eq!(err.code, "E0504");
+
+        // 9. Valid .tar.gz with nested root flattens cleanly
+        let mut raw = Vec::new();
+        append_raw_tar_entry(&mut raw, "pkg-1.0.0/", 0o755, b'5', "", b"");
+        append_raw_tar_entry(
+            &mut raw,
+            "pkg-1.0.0/ichor.toml",
+            0o644,
+            b'0',
+            "",
+            b"[package]\nname = \"pkg\"\nversion = \"1.0.0\"\n",
+        );
+        let arch = root.join("good.tar.gz");
+        let dest = root.join("ex_good");
+        std::fs::write(&arch, gzip_bytes(&finish_tar(raw))).unwrap();
+        unpack_tar_archive(&arch, &dest, "pkg", "ichor.toml", Span::dummy())
+            .expect("valid archive must unpack");
+        assert!(dest.join(MANIFEST_FILENAME).is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_name_validation_blocks_traversal() {
+        for ok in ["a", "ab", "abc", "http-client", "my_lib", "Pkg123"] {
+            assert!(validate_package_name(ok).is_ok(), "expected `{}` valid", ok);
+            assert!(try_sparse_index_rel_path(ok).is_ok());
+        }
+        for bad in ["", "../evil", "a/b", "a\\b", "-evil", "_evil", "pkg..name", "a b"] {
+            assert!(validate_package_name(bad).is_err(), "expected `{}` invalid", bad);
+            assert!(try_sparse_index_rel_path(bad).is_err());
+
+            let err = fetch_registry_dependency(
+                bad,
+                "^1.0",
+                "https://registry.example.com",
+                None,
+                None,
+                true,
+                "ichor.toml",
+                Span::dummy(),
+            )
+            .expect_err("fetch_registry_dependency must reject invalid package name");
+            assert_eq!(err.code, "E0504");
+        }
+
+        // Also reject malicious pinned_version in fetch_registry_dependency
+        let err = fetch_registry_dependency(
+            "good-pkg",
+            "^1.0",
+            "https://registry.example.com",
+            Some("1.0.0-../../pwn"),
+            None,
+            true,
+            "ichor.toml",
+            Span::dummy(),
+        )
+        .expect_err("must reject traversal in pinned_version");
+        assert_eq!(err.code, "E0504");
+    }
+
+    #[test]
+    fn resolve_download_url_enforces_scheme_preservation() {
+        let base_rec = |dl: Option<&str>| IndexVersionRecord {
+            name: "demo".to_string(),
+            vers: "1.0.0".to_string(),
+            cksum: "0".repeat(64),
+            caps: vec![],
+            test_caps: vec![],
+            dl: dl.map(str::to_string),
+            yanked: false,
+        };
+
+        // Remote https:// index rejects http:// and file:// in rec.dl and cfg.dl
+        let empty_cfg = IndexConfig::default();
+        assert!(resolve_download_url(
+            "https://reg.example.com",
+            &empty_cfg,
+            &base_rec(Some("http://evil.example.com/pkg.tar.gz"))
+        )
+        .is_err());
+        assert!(resolve_download_url(
+            "https://reg.example.com",
+            &empty_cfg,
+            &base_rec(Some("file:///etc/passwd"))
+        )
+        .is_err());
+        assert!(resolve_download_url(
+            "https://reg.example.com",
+            &IndexConfig {
+                dl: Some("http://evil.example.com/{crate}/{version}".into()),
+                api: None,
+            },
+            &base_rec(None)
+        )
+        .is_err());
+        assert!(resolve_download_url(
+            "https://reg.example.com",
+            &IndexConfig {
+                dl: Some("file:///tmp/{crate}-{version}.tar.gz".into()),
+                api: None,
+            },
+            &base_rec(None)
+        )
+        .is_err());
+
+        // Remote https:// index accepts https:// and relative paths
+        assert_eq!(
+            resolve_download_url(
+                "https://reg.example.com",
+                &empty_cfg,
+                &base_rec(Some("https://cdn.example.com/demo-1.0.0.tar.gz"))
+            )
+            .unwrap(),
+            "https://cdn.example.com/demo-1.0.0.tar.gz"
+        );
+        assert_eq!(
+            resolve_download_url(
+                "https://reg.example.com",
+                &empty_cfg,
+                &base_rec(Some("/dl/demo/1.0.0.tar.gz"))
+            )
+            .unwrap(),
+            "https://reg.example.com/dl/demo/1.0.0.tar.gz"
+        );
+
+        // Remote http:// index rejects file://
+        assert!(resolve_download_url(
+            "http://127.0.0.1:8080",
+            &empty_cfg,
+            &base_rec(Some("file:///etc/passwd"))
+        )
+        .is_err());
+
+        // Local file:// index supports file://
+        assert_eq!(
+            resolve_download_url(
+                "file:///tmp/reg",
+                &empty_cfg,
+                &base_rec(Some("file:///tmp/reg/dl/demo/1.0.0.tar.gz"))
+            )
+            .unwrap(),
+            "file:///tmp/reg/dl/demo/1.0.0.tar.gz"
+        );
+    }
+
+    #[test]
+    fn publish_rejects_remote_http_and_bad_names_and_supports_https() {
+        let root = temp_dir("publish_sec");
+        let pkg_dir = root.join("demo_pkg");
+        std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        std::fs::write(pkg_dir.join("src/lib.ichor"), "fn ok() -> i64 { return 0; }\n").unwrap();
+        let manifest_path = pkg_dir.join(MANIFEST_FILENAME);
+        std::fs::write(
+            &manifest_path,
+            "[package]\nname = \"demo_pkg\"\nversion = \"0.1.0\"\nentry = \"src/lib.ichor\"\n",
+        )
+        .unwrap();
+        let manifest = Manifest::from_path(&manifest_path).unwrap();
+
+        // 1. Rejects non-loopback http:// by default
+        let err = publish_to_registry_with_http_policy(
+            &manifest,
+            Some("http://registry.example.com"),
+            false,
+            Some(&root.join("out")),
+            false,
+        )
+        .expect_err("must reject non-loopback http:// by default");
+        assert_eq!(err.code, "E0504");
+        assert!(err.message.contains("plaintext HTTP"));
+
+        // 2. Rejects malicious package name / version in manifest before path joins
+        let mut bad_name_manifest = manifest.clone();
+        bad_name_manifest.package.as_mut().unwrap().name = "../evil".to_string();
+        let err = publish_to_registry(&bad_name_manifest, None, true, Some(&root.join("out")))
+            .expect_err("must reject traversal package name");
+        assert_eq!(err.code, "E0504");
+
+        let mut bad_ver_manifest = manifest.clone();
+        bad_ver_manifest.package.as_mut().unwrap().version = "0.1.0-../../pwn".to_string();
+        let err = publish_to_registry(&bad_ver_manifest, None, true, Some(&root.join("out")))
+            .expect_err("must reject traversal package version");
+        assert_eq!(err.code, "E0504");
+
+        // 3. Supports loopback http://127.0.0.1:<port>
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_full_http_request(&mut stream);
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            req
+        });
+        let ok_loopback = publish_to_registry_with_http_policy(
+            &manifest,
+            Some(&format!("http://127.0.0.1:{}", port)),
+            false,
+            Some(&root.join("out_loopback")),
+            false,
+        )
+        .expect("loopback http:// publish should succeed");
+        assert!(ok_loopback.contains("Published `demo_pkg` v0.1.0"));
+        let req_text = handle.join().unwrap();
+        assert!(req_text.starts_with("PUT /api/v1/packages/demo_pkg/0.1.0/publish HTTP/1.1"));
+
+        // 4. Supports real https:// endpoint via hardened curl -X PUT (when openssl & python3 are available)
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        let gen = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ])
+            .output();
+        if let Ok(g) = gen {
+            if g.status.success() {
+                let port_file = root.join("https_port.txt");
+                let py_script = format!(
+                    r#"
+import http.server, ssl, sys
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_PUT(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        body = self.rfile.read(length)
+        meta = self.headers.get('X-Ichor-Metadata', '')
+        if self.path == '/api/v1/packages/demo_pkg/0.1.0/publish' and len(body) > 0 and 'demo_pkg' in meta:
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'ok')
+        else:
+            self.send_response(400)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile={cert:?}, keyfile={key:?})
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open({port_file:?}, 'w') as f:
+    f.write(str(srv.server_address[1]))
+srv.handle_request()
+"#,
+                    cert = cert_path.to_str().unwrap(),
+                    key = key_path.to_str().unwrap(),
+                    port_file = port_file.to_str().unwrap(),
+                );
+                let mut py = Command::new("python3")
+                    .arg("-c")
+                    .arg(&py_script)
+                    .spawn()
+                    .expect("spawn python3 https mock server");
+                let mut https_port = None;
+                for _ in 0..50 {
+                    if let Ok(s) = std::fs::read_to_string(&port_file) {
+                        if let Ok(p) = s.trim().parse::<u16>() {
+                            https_port = Some(p);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let https_port = https_port.expect("https server should bind port");
+                let prev_ca = std::env::var_os("CURL_CA_BUNDLE");
+                std::env::set_var("CURL_CA_BUNDLE", &cert_path);
+                let pub_res = publish_to_registry(
+                    &manifest,
+                    Some(&format!("https://127.0.0.1:{}", https_port)),
+                    false,
+                    Some(&root.join("out_https")),
+                );
+                match prev_ca {
+                    Some(v) => std::env::set_var("CURL_CA_BUNDLE", v),
+                    None => std::env::remove_var("CURL_CA_BUNDLE"),
+                }
+                let _ = py.wait();
+                let ok_https = pub_res.expect("https:// publish via hardened curl should succeed");
+                assert!(ok_https.contains("Published `demo_pkg` v0.1.0"));
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_full_http_request(stream: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in header_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            content_length = len;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let end = header_end.unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..end]).to_string()
+    }
+
+    #[test]
+    fn http_helpers_reject_crlf_and_enforce_response_size_cap() {
+        // 1. CRLF injection rejected in host, path, and metadata header
+        assert!(http_get_bytes("127.0.0.1:80/a\r\nX-Injected: 1").is_err());
+        assert!(http_get_bytes("127.0.0.1:80/a\nX-Injected: 1").is_err());
+        assert!(http_get_bytes("127.0.0.1\r\n:80/").is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a\r\n", b"body", "{}").is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\r\nX-Evil: 1").is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\nX-Evil: 1").is_err());
+
+        // 2. Oversized HTTP response aborted by byte cap
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_full_http_request(&mut stream);
+                    let body = vec![b'X'; 4096];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let get_err = http_get_bytes_capped(&format!("127.0.0.1:{}/big", port), 512)
+            .expect_err("http_get_bytes must abort oversized response");
+        assert!(get_err.contains("maximum size limit"));
+
+        let put_err = http_put_bytes_capped(
+            &format!("http://127.0.0.1:{}/big", port),
+            b"payload",
+            "{\"name\":\"x\"}",
+            512,
+        )
+        .expect_err("http_put_bytes must abort oversized response");
+        assert!(put_err.contains("maximum size limit"));
+
+        let _ = server.join();
+    }
 }

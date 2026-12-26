@@ -54,8 +54,12 @@ effect    else      enum      extern    fails     false     fn
 for       if        impl      import    in        let       loop
 match     mod       move      mut       needs     pkg       provide
 pub       return    Simd      static    struct    super     trait
-true      try       type      unsafe    view      where     while
+true      try       type      unsafe    use       view      where
+while
 ```
+
+- **Contextual `view` identifier**: `view` is reserved in type expressions (`view T`, `mut view T`) and casts (`as view T`), but is accepted as an identifier in non-type value, field, parameter, and pattern positions (e.g., `let view: view i64 = ...`, `mmap.view`).
+- **Contextual `scope` block**: `scope` is NOT a reserved keyword; it may be used freely as an identifier and introduces a structured concurrency `scope { ... }` block only when immediately followed by `{` (see Section 2.8).
 
 ### 2.4 Literals
 - **Integer literals**: Decimal (`42`, `1_000_000`), hexadecimal (`0xFF_00`), binary (`0b1010_0110`), octal (`0o755`). Underscores `_` may separate digits; empty radix prefixes (`0x`, `0b`, `0o`) are lexical errors (`E0103`).
@@ -80,14 +84,15 @@ let msg = "user {user.name} has {count + 1} items (ratio: {ratio:.2})"
 ### 2.6 Semicolon-Free Statement Termination (`STMT_END`)
 Ichor is **semicolon-free by default** while permitting explicit `;` terminators. The lexer inserts a virtual `STMT_END` token at a newline `\n` if and only if **all three** conditions hold:
 
-1. **Previous token can terminate a statement**: The immediately preceding token is one of `IDENT`, `INT_LIT`, `FLOAT_LIT`, `CHAR_LIT`, `STRING_LIT`, `INTERP_END`, `true`, `false`, `return`, `break`, `continue`, `await`, `)`, `]`, `}`, `>`, `?`, or `*` (for glob imports `import foo::*`).
+1. **Previous token can terminate a statement**: The immediately preceding token is one of `IDENT`, `view` (contextual identifier), `INT_LIT`, `FLOAT_LIT`, `CHAR_LIT`, `STRING_LIT`, `INTERP_END`, `true`, `false`, `return`, `break`, `continue`, `await`, `)`, `]`, `}`, `>`, `?`, or `*` (for glob imports `import foo::*`, including at EOF).
 2. **Not inside grouping delimiters**: Parenthesis `(...)` and bracket `[...]` nesting depth is `0`.
-3. **Next token is not a continuation token**: The next non-whitespace/non-comment token is NOT one of `.`, `else`, `where`, `fails`, `needs`, `catch`, `{`, `CLOSURE_OPEN`, `=>`, `}`, `,`, `)`, `]`, or `;`.
+3. **Next token is not a continuation token**: The next non-whitespace/non-comment token is NOT one of `.`, `else`, `where`, `fails`, `needs`, `catch`, `{`, `CLOSURE_OPEN`, `=>`, `||`, `&&`, `+`, `|`, `}`, `,`, `)`, `]`, or `;`.
 
 Consecutive `STMT_END` tokens (e.g., `let x = 1;\n`) coalesce into a single `STMT_END`.
 
 **Line Continuation Rules (Deterministic):**
 - **Trailing operator continuation**: Binary operators (`+`, `-`, `*`, `/`, `&&`, `||`, `==`, `=`, etc.) are NOT in the statement-ending set, so breaking a line *after* an operator always continues the expression.
+- **Leading binary operator continuation**: `||`, `&&`, `+`, and bitwise `|` are in the continuation set, so multi-line boolean, additive, and bitmask expressions broken *before* `||`, `&&`, `+`, or `|` continue without inserting `STMT_END`. (A standalone inline closure starting a new statement after a semicolon-free statement can be separated with `;` or parenthesized.)
 - **Leading dot continuation**: `.` is in the continuation set, so fluent method chains broken *before* `.` always continue:
   ```ichor
   let total = items.iter()
@@ -104,6 +109,11 @@ When the lexer encounters `{`, it peeks past horizontal whitespace (` `, `\t`, `
 - Otherwise, the lexer emits **`LBRACE`**.
 
 Because `CLOSURE_OPEN` and `LBRACE` are disjoint terminals, trailing closures (`items.any { |x| x > 0 }`) and control-flow bodies (`{ ... }`) are **100% unambiguous under single-pass LALR(1) lookahead** in every context, including `if`, `while`, `for`, `match`, and `provide` headers.
+
+### 2.8 Single-Pass `SCOPE_OPEN` Disambiguation
+Structured concurrency blocks (`scope { ... }`; see [`docs/concurrency-spec.md`](concurrency-spec.md)) avoid reserving `scope` as a hard keyword via single-pass lexical disambiguation:
+- When the lexer scans identifier `scope` immediately followed (skipping whitespace and comments) by `{` (non-closure `LBRACE`) and not immediately preceded by a declaration, header, or path-segment token (`if`, `while`, `match`, `in`, `struct`, `enum`, `trait`, `impl`, `mod`, `effect`, `.`, `::`), it emits **`SCOPE_OPEN`**.
+- In all other positions (e.g., `let scope = ...`, `fn f(scope: i64)`), `scope` lexes as a normal `IDENT`.
 
 ---
 
@@ -131,8 +141,8 @@ pub mod api {
 }
 ```
 
-### 3.3 Imports (`import`)
-Imports bring items into lexical scope and support paths, aliases (`as`), grouped lists, and globs (`*`):
+### 3.3 Imports (`import` / `use`)
+Imports bring items into lexical scope using either `import` or its alias `use`, supporting paths, aliases (`as`), grouped lists, and globs (`*`):
 
 ```ichor
 import std::collections::Vec
@@ -191,7 +201,7 @@ Normatively specified in [`docs/layout-and-ir-aliasing.md`](layout-and-ir-aliasi
 ### 5.3 User-Defined Types and Generics
 - **Structs**: Named-field structs (`struct Point { x: f64, y: f64 }`), tuple structs (`struct Meters(f64)`), and unit structs (`struct Marker`).
 - **Enums (Tagged Unions)**: Unit, tuple, and struct variants (`enum Option<T> { Some(T), None }`).
-- **Traits & Impls**: `trait Display { fn fmt(self, mut buf: Buffer) }`, inherent `impl Vec<T> { ... }`, and trait `impl Display for Point { ... }`.
+- **Traits & Impls**: `trait Display { fn fmt(self, mut buf: Buffer) }`, inherent `impl Vec<T> { ... }`, trait `impl Display for Point { ... }`, audited marker overrides `unsafe impl Send for Mutex {}`, and negative marker opt-outs `impl !Sync for Cell {}`.
 - **Type Aliases**: `type Result<T, E> = ...`.
 - **Generics & `where` Clauses**: Type parameters `<T: Ord, U>` and const generics `<const N: usize>` with full monomorphization by default.
 
@@ -210,7 +220,7 @@ Every function parameter uses one of three explicit ownership modes—never requ
 | `mut x: T` | **Mutable borrow** | Exclusive mutable borrow (`mut view T`). Enforces aliasing XOR mutability (`OWN-08`). | Caller marks exclusive borrow (`foo(mut x)` or `&mut x`). |
 | `move x: T` | **Ownership transfer** | Consumes ownership of `T`. Source becomes `Moved` (`OWN-02`). | Caller transfers ownership (`foo(move x)` or owned rvalue). |
 
-> **Compatibility note**: Explicit `view T` / `mut view T` and `&T` / `&mut T` parameter annotations remain fully supported for return types, local bindings, and kickoff-scaffold compatibility. Combining `mut` and `move` on the same parameter (`mut move x: T`) is a syntax error.
+> **Compatibility note**: Method receivers support `self`, `mut self`, `move self`, `&self`, and `&mut self` shorthands (equivalent to `self: Self`, `mut self: Self`, `move self: Self`, `self: &Self`, and `self: &mut Self`). Explicit `view T` / `mut view T` and `&T` / `&mut T` parameter annotations remain fully supported for return types, local bindings, and kickoff-scaffold compatibility. Combining `mut` and `move` on the same parameter (`mut move x: T`) is a syntax error.
 
 ```ichor
 // Borrow-by-default: `account` is immutably borrowed with no lifetime annotations
@@ -297,7 +307,7 @@ pub fn run_app() {
 
 ### 8.1 Expression Categories
 To ensure zero ambiguity in semicolon-free blocks, expressions divide cleanly into:
-- **Block expressions (`expr_with_block`)**: `if`, `match`, `loop`, `unsafe { ... }`, `provide ... { ... }`, `try { ... } catch (p) { ... }`, and standalone `{ ... }`. These do not require a trailing `STMT_END` when used as statements.
+- **Block expressions (`expr_with_block`)**: `if`, `match`, `loop`, `unsafe { ... }`, `scope { ... }`, `provide ... { ... }`, `try { ... } catch (p) { ... }`, and standalone `{ ... }`. These do not require a trailing `STMT_END` when used as statements.
 - **Non-block expressions (`expr_without_block`)**: assignments, ranges, binary/unary operators, casts, postfix chains, literals, paths, struct literals, and inline closures.
 
 ### 8.2 Operator Precedence (Highest to Lowest)
@@ -412,13 +422,14 @@ The checker parses `docs/grammar/ichor.ebnf`, lowers EBNF to BNF, verifies reach
 - **0 reduce-reduce conflicts**
 - **100% pass rate** on `tests/conformance/spec/pass/**/*.ichor`
 - **100% expected rejection rate** on `tests/conformance/spec/fail/**/*.ichor`
-- **100% backward compatibility** with existing `.ichor` files in `examples/`, `tests/conformance/ownership/pass/`, `tests/conformance/layout/`, `tests/conformance/security/unsafe_valid_exec.ichor`, `std/collections/`, and `std/simd.ichor`.
+- **100% pass rate** across all valid non-failing `.ichor` files in the repository (`std/`, `compiler/`, `examples/`, `bench/`, `benchmarks/`, `fuzz/`, and `tests/`)
+- **100% pass rate** across all fenced `.ichor` code blocks in `docs/language-spec.md`, `docs/concurrency-spec.md`, and `docs/ownership-spec.md`.
 
 ---
 
 ## Chapter 12: Conformance Suite & Downstream Tooling Contract
 
-The executable conformance corpus in [`tests/conformance/spec/`](../tests/conformance/spec/) is organized into 10 chapter-aligned categories, each containing both positive (`pass/`) and negative (`fail/`) `.ichor` fixtures.
+The executable conformance corpus in [`tests/conformance/spec/`](../tests/conformance/spec/) is organized into 11 chapter-aligned categories, each containing both positive (`pass/`) and negative (`fail/`) `.ichor` fixtures.
 
 Downstream teams targeting `.ichor` MUST validate against this corpus:
 - **Parser & Error Recovery (`ichor-parser`)**: Must accept all `pass/` fixtures and emit structured diagnostics without panicking on all `fail/` fixtures.
