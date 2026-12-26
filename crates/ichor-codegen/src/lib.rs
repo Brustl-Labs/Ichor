@@ -18,6 +18,11 @@ use ichor_span::{Diagnostic, Span};
 pub use cranelift_backend::{
     compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
 };
+pub use x86_64_backend::{
+    compile_module_artifact, link_module_artifacts, link_module_artifacts_to_file,
+    supports_program as native_supports_mir, NativeModuleArtifact, NATIVE_MODULE_MAGIC,
+    NATIVE_MODULE_VERSION,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,

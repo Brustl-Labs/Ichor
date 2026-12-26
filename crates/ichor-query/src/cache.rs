@@ -11,7 +11,7 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 pub const CACHE_FILENAME: &str = "query-cache.bin";
 
 /// Exported function signature (without body) cached per module.
@@ -56,6 +56,7 @@ pub struct DiskCacheData {
     pub module_signatures: HashMap<ModuleId, CachedModuleSignature>,
     pub module_fn_names: HashMap<ModuleId, Vec<String>>,
     pub module_has_statics: HashMap<ModuleId, bool>,
+    pub module_uses_normative: HashMap<ModuleId, bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -892,6 +893,15 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
         w.write_bool(*flag);
     }
 
+    // Module uses_normative flags
+    let mut uses_normative: Vec<(&ModuleId, &bool)> = data.module_uses_normative.iter().collect();
+    uses_normative.sort_by_key(|(id, _)| **id);
+    w.write_u32(uses_normative.len() as u32);
+    for (m, flag) in uses_normative {
+        w.write_u32(m.0);
+        w.write_bool(*flag);
+    }
+
     // Append integrity checksum over all preceding bytes
     let checksum = fnv1a_64(&w.buf);
     w.write_u64(checksum);
@@ -1030,6 +1040,14 @@ pub fn load_disk_cache(
         module_has_statics.insert(id, flag);
     }
 
+    let norm_mod_count = r.read_u32()? as usize;
+    let mut module_uses_normative = HashMap::with_capacity(norm_mod_count.min(4096));
+    for _ in 0..norm_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let flag = r.read_bool()?;
+        module_uses_normative.insert(id, flag);
+    }
+
     if r.pos != payload_len {
         return Err(CacheLoadError::CorruptData(
             "trailing unconsumed bytes in cache payload".into(),
@@ -1045,5 +1063,6 @@ pub fn load_disk_cache(
         module_signatures,
         module_fn_names,
         module_has_statics,
+        module_uses_normative,
     })
 }

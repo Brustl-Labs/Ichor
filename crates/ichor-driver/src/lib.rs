@@ -33,11 +33,12 @@ pub use test_runner::{
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
-    compile_module_to_object, cranelift_supports_mir, default_link_threads,
-    discover_linker_with_lookup, emit_fallback_warning_once, link_objects_via_cranelift,
-    mir_uses_c_runtime_intrinsics, parse_target_feature, resolve_linker, Backend, CodegenOptions,
-    CodegenResult, ExternalFnSig, LinkerKind, LtoMode, PgoMode, ResolvedLinker, SanitizerMode,
-    TargetConfig, TargetPlatform, LINKER_ENV_VAR,
+    compile_module_artifact, compile_module_to_object, cranelift_supports_mir,
+    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once,
+    link_module_artifacts_to_file, link_objects_via_cranelift, mir_uses_c_runtime_intrinsics,
+    native_supports_mir, parse_target_feature, resolve_linker, Backend, CodegenOptions,
+    CodegenResult, ExternalFnSig, LinkerKind, LtoMode, NativeModuleArtifact, PgoMode,
+    ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
@@ -2021,22 +2022,46 @@ pub(crate) fn compile_file_with_graph(
 
     let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
 
-    // Module-level incremental MIR & Cranelift `.o` cache path for `--dev --cache`
-    // (`--dev` defaults to `Backend::Auto` + `opt_level == 0`, and explicit `--backend=cranelift` is also supported).
-    let use_incremental_cranelift = options.emit == EmitKind::Binary
+    // Always validate an explicit linker override upfront so invalid `--linker`,
+    // `ICHOR_LINKER`, or `[build].linker` values consistently fail with E0436.
+    if options.emit == EmitKind::Binary {
+        if let Some(ref spec) = effective_linker {
+            resolve_linker(Some(spec.as_str())).map_err(|d| vec![d])?;
+        }
+    }
+
+    // Module-level incremental cache path for `--dev --cache`:
+    // Prefer incremental `native-elf64` (in-process linking, 0ms link) on Linux x86_64
+    // when no explicit linker override is set, falling back cleanly to incremental Cranelift `.o`.
+    let can_try_incremental_native = cfg!(all(target_arch = "x86_64", target_os = "linux"))
+        && options.emit == EmitKind::Binary
         && options.cache_dir.is_some()
         && !options.test_mode
+        && !options.sanitizer.is_enabled()
+        && effective_linker.is_none()
+        && options.target.target_cpu.is_none()
+        && options.target.target_features.is_empty()
+        && (options.backend == Backend::Native
+            || (options.backend == Backend::Auto && options.opt_level == 0));
+
+    let can_try_incremental_cranelift = options.emit == EmitKind::Binary
+        && options.cache_dir.is_some()
+        && !options.test_mode
+        && !options.sanitizer.is_enabled()
         && (options.backend == Backend::Cranelift
             || (options.backend == Backend::Auto
                 && options.opt_level == 0
                 && options.target.target_cpu.is_none()
                 && options.target.target_features.is_empty()));
-    if use_incremental_cranelift {
-        if let Some(res) = try_compile_incremental_cranelift(
+
+    if can_try_incremental_native || can_try_incremental_cranelift {
+        if let Some(res) = try_compile_incremental_dev(
             path,
             options,
             graph,
             effective_linker.as_deref(),
+            can_try_incremental_native,
+            can_try_incremental_cranelift,
             total_start,
         )? {
             return Ok(res);
@@ -2259,6 +2284,37 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+/// Hard-links `src` to `dst` (unlinking any existing `dst` first so shared inodes are never
+/// mutated in place), falling back to an atomic copy across filesystems (`EXDEV`).
+fn link_or_copy_binary(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    if src == dst {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let _ = std::fs::remove_file(dst);
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let bytes = std::fs::read(src)?;
+            write_file_atomic(dst, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(src) {
+                    let _ = std::fs::set_permissions(dst, meta.permissions());
+                } else {
+                    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn hash_backend_opt_target(
     h: &mut Hasher128,
     backend: Backend,
@@ -2360,6 +2416,23 @@ fn compute_module_object_key(
     h.write_fingerprint(source_fp);
     h.write_fingerprint(global_sig_fp);
     hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
+    h.finish()
+}
+
+fn compute_native_module_key(
+    compiler_version: &str,
+    module_path: &str,
+    source_fp: Fingerprint,
+    global_sig_fp: Fingerprint,
+    overflow_checks: bool,
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-native-obj-v1");
+    h.write_str(compiler_version);
+    h.write_str(module_path);
+    h.write_fingerprint(source_fp);
+    h.write_fingerprint(global_sig_fp);
+    h.write_bool(overflow_checks);
     h.finish()
 }
 
@@ -2538,20 +2611,345 @@ fn compile_dirty_module_objects(
     Ok(all_supported)
 }
 
-/// Attempts module-level incremental MIR lowering and per-module Cranelift `.o` caching
-/// backed by `ichor-query`. Returns `Ok(None)` to fall back cleanly to the whole-program
-/// pipeline when C runtime intrinsics, `extern`/`static`, `async fn`, or SIMD features require it.
-fn try_compile_incremental_cranelift(
+#[derive(Debug)]
+enum NativeModuleCompileResult {
+    Compiled(NativeModuleArtifact),
+    UnsupportedByNative,
+    NeedsWholeProgram,
+}
+
+fn compile_single_module_native(
+    frontend: &IncrementalFrontend,
+    mid: ModuleId,
+    art_path: &Path,
+    typed_skeleton: &ichor_typeck::TypedProgram,
+    overflow_checks: bool,
+    mir_us: &AtomicU64,
+    codegen_us: &AtomicU64,
+) -> Result<NativeModuleCompileResult, Diagnostic> {
+    let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) else {
+        return Ok(NativeModuleCompileResult::NeedsWholeProgram);
+    };
+    let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+    let mod_typed = ichor_typeck::TypedProgram {
+        structs: typed_skeleton.structs.clone(),
+        enums: typed_skeleton.enums.clone(),
+        functions: typed_skeleton.functions.clone(),
+        statics: typed_skeleton.statics.clone(),
+        trait_impls: typed_skeleton.trait_impls.clone(),
+        expr_types,
+        method_resolutions: typed_skeleton.method_resolutions.clone(),
+        lowered_program: None,
+    };
+
+    let t_mir = Instant::now();
+    let mir = ichor_mir::lower_program(&ast, &mod_typed);
+    mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    if mir_uses_c_runtime_intrinsics(&mir) {
+        return Ok(NativeModuleCompileResult::NeedsWholeProgram);
+    }
+    if !native_supports_mir(&mir) {
+        return Ok(NativeModuleCompileResult::UnsupportedByNative);
+    }
+
+    let t_cg = Instant::now();
+    let artifact = compile_module_artifact(&mir, overflow_checks)?;
+    let bytes = artifact.to_bytes();
+    write_file_atomic(art_path, &bytes).map_err(|e| {
+        Diagnostic::error(
+            "E0413",
+            format!("failed to write cached native module artifact: {}", e),
+            Span::dummy(),
+        )
+    })?;
+    codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    Ok(NativeModuleCompileResult::Compiled(artifact))
+}
+
+#[derive(Debug)]
+enum NativeBatchOutcome {
+    Ready(Vec<(usize, NativeModuleArtifact)>),
+    UnsupportedByNative,
+    NeedsWholeProgram,
+}
+
+fn compile_dirty_module_native_artifacts(
+    frontend: &IncrementalFrontend,
+    dirty: &[(usize, ModuleId, PathBuf)],
+    typed_skeleton: &ichor_typeck::TypedProgram,
+    overflow_checks: bool,
+    mir_us: &AtomicU64,
+    codegen_us: &AtomicU64,
+) -> Result<NativeBatchOutcome, Vec<Diagnostic>> {
+    if dirty.is_empty() {
+        return Ok(NativeBatchOutcome::Ready(Vec::new()));
+    }
+    if dirty.len() == 1 {
+        let (slot, mid, ref art_path) = dirty[0];
+        return match compile_single_module_native(
+            frontend,
+            mid,
+            art_path,
+            typed_skeleton,
+            overflow_checks,
+            mir_us,
+            codegen_us,
+        )
+        .map_err(|d| vec![d])?
+        {
+            NativeModuleCompileResult::Compiled(art) => {
+                Ok(NativeBatchOutcome::Ready(vec![(slot, art)]))
+            }
+            NativeModuleCompileResult::UnsupportedByNative => {
+                Ok(NativeBatchOutcome::UnsupportedByNative)
+            }
+            NativeModuleCompileResult::NeedsWholeProgram => {
+                Ok(NativeBatchOutcome::NeedsWholeProgram)
+            }
+        };
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(dirty.len());
+    let chunk_size = (dirty.len() + num_threads - 1) / num_threads;
+
+    let results: Vec<(usize, Result<NativeModuleCompileResult, Diagnostic>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in dirty.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut chunk_res = Vec::with_capacity(chunk.len());
+                    for (slot, mid, art_path) in chunk {
+                        chunk_res.push((
+                            *slot,
+                            compile_single_module_native(
+                                frontend,
+                                *mid,
+                                art_path,
+                                typed_skeleton,
+                                overflow_checks,
+                                mir_us,
+                                codegen_us,
+                            ),
+                        ));
+                    }
+                    chunk_res
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+
+    let mut compiled = Vec::with_capacity(dirty.len());
+    let mut unsupported_by_native = false;
+    let mut needs_whole_program = false;
+    for (slot, r) in results {
+        match r {
+            Ok(NativeModuleCompileResult::Compiled(art)) => compiled.push((slot, art)),
+            Ok(NativeModuleCompileResult::UnsupportedByNative) => unsupported_by_native = true,
+            Ok(NativeModuleCompileResult::NeedsWholeProgram) => needs_whole_program = true,
+            Err(d) => return Err(vec![d]),
+        }
+    }
+    if needs_whole_program {
+        return Ok(NativeBatchOutcome::NeedsWholeProgram);
+    }
+    if unsupported_by_native {
+        return Ok(NativeBatchOutcome::UnsupportedByNative);
+    }
+    Ok(NativeBatchOutcome::Ready(compiled))
+}
+
+enum IncrementalNativeAttempt {
+    Compiled(CompileResult),
+    FallbackToCranelift,
+    FallbackToWholeProgram,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_compile_incremental_native_with_frontend(
+    frontend: &IncrementalFrontend,
+    check_out: &ichor_query::FrontendCheckOutput,
+    cache_dir: &Path,
+    out_path: &Path,
+    cached_bin: &Path,
+    compiler_version: &str,
+    overflow_checks: bool,
+    total_start: Instant,
+) -> Result<IncrementalNativeAttempt, Vec<Diagnostic>> {
+    let native_dir = cache_dir.join("native-objects");
+    let _ = std::fs::create_dir_all(&native_dir);
+
+    let global_sig_fp =
+        compute_global_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
+
+    let mod_count = check_out.topo_order.len();
+    let mut all_modules: Vec<(usize, ModuleId, PathBuf)> = Vec::with_capacity(mod_count);
+    let mut dirty_modules: Vec<(usize, ModuleId, PathBuf)> = Vec::new();
+    let mut cached_art_paths: Vec<PathBuf> = Vec::new();
+    let mut artifacts: Vec<Option<NativeModuleArtifact>> = vec![None; mod_count];
+
+    for (slot, &mid) in check_out.topo_order.iter().enumerate() {
+        let mod_path = frontend.module_path_str(mid).unwrap_or_default();
+        let src_fp = frontend
+            .module_source_fingerprint(mid)
+            .unwrap_or(Fingerprint::ZERO);
+        let art_key = compute_native_module_key(
+            compiler_version,
+            &mod_path,
+            src_fp,
+            global_sig_fp,
+            overflow_checks,
+        );
+        let art_path = native_dir.join(format!("{:016x}{:016x}.nat", art_key.0, art_key.1));
+        if let Ok(bytes) = std::fs::read(&art_path) {
+            if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
+                artifacts[slot] = Some(art);
+                cached_art_paths.push(art_path.clone());
+                all_modules.push((slot, mid, art_path));
+                continue;
+            }
+            // Corrupted or truncated cached blob: remove and recompile transparently.
+            let _ = std::fs::remove_file(&art_path);
+        }
+        dirty_modules.push((slot, mid, art_path.clone()));
+        all_modules.push((slot, mid, art_path));
+    }
+
+    let mut modules_cached = cached_art_paths.len();
+    let mut modules_recompiled = dirty_modules.len();
+
+    let mir_us = AtomicU64::new(0);
+    let codegen_us = AtomicU64::new(0);
+
+    let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
+
+    if !dirty_modules.is_empty() {
+        let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
+        match compile_dirty_module_native_artifacts(
+            frontend,
+            &dirty_modules,
+            &typed_skeleton,
+            overflow_checks,
+            &mir_us,
+            &codegen_us,
+        )? {
+            NativeBatchOutcome::Ready(compiled) => {
+                for (slot, art) in compiled {
+                    artifacts[slot] = Some(art);
+                }
+            }
+            NativeBatchOutcome::UnsupportedByNative => {
+                return Ok(IncrementalNativeAttempt::FallbackToCranelift);
+            }
+            NativeBatchOutcome::NeedsWholeProgram => {
+                return Ok(IncrementalNativeAttempt::FallbackToWholeProgram);
+            }
+        }
+        typed_skeleton_opt = Some(typed_skeleton);
+    }
+
+    let final_artifacts: Vec<NativeModuleArtifact> = artifacts
+        .into_iter()
+        .map(|opt| opt.expect("every module slot populated"))
+        .collect();
+
+    let t_link = Instant::now();
+    match link_module_artifacts_to_file(&final_artifacts, out_path) {
+        Ok(()) => {
+            codegen_us.fetch_add(t_link.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        Err(first_err) if modules_cached > 0 => {
+            // Safe recovery if a cached native blob was somehow inconsistent:
+            // invalidate cached blobs, recompile all modules cleanly, and retry linking once.
+            for p in &cached_art_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            let typed_skeleton = typed_skeleton_opt
+                .unwrap_or_else(|| frontend.build_resolved_symbols(&check_out.topo_order));
+            let mut rebuilt: Vec<Option<NativeModuleArtifact>> = vec![None; mod_count];
+            match compile_dirty_module_native_artifacts(
+                frontend,
+                &all_modules,
+                &typed_skeleton,
+                overflow_checks,
+                &mir_us,
+                &codegen_us,
+            )? {
+                NativeBatchOutcome::Ready(compiled) => {
+                    for (slot, art) in compiled {
+                        rebuilt[slot] = Some(art);
+                    }
+                }
+                NativeBatchOutcome::UnsupportedByNative => {
+                    return Ok(IncrementalNativeAttempt::FallbackToCranelift);
+                }
+                NativeBatchOutcome::NeedsWholeProgram => {
+                    return Ok(IncrementalNativeAttempt::FallbackToWholeProgram);
+                }
+            }
+            let rebuilt_artifacts: Vec<NativeModuleArtifact> = rebuilt
+                .into_iter()
+                .map(|opt| opt.expect("every module slot populated"))
+                .collect();
+            modules_cached = 0;
+            modules_recompiled = all_modules.len();
+            let t_retry = Instant::now();
+            link_module_artifacts_to_file(&rebuilt_artifacts, out_path)
+                .map_err(|_| vec![first_err])?;
+            codegen_us.fetch_add(t_retry.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        Err(e) => return Err(vec![e]),
+    }
+
+    // Persist full-binary cache via hard_link (fallback to copy) and save query-cache.bin if dirty
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let _ = link_or_copy_binary(out_path, cached_bin);
+        let _ = frontend.save_to_dir(cache_dir);
+    }
+
+    let timings = PhaseTimings {
+        lex_us: check_out.timings.lex_us,
+        parse_us: check_out.timings.parse_us,
+        typeck_us: check_out.timings.typeck_us,
+        borrowck_us: check_out.timings.borrowck_us,
+        mir_us: mir_us.load(Ordering::Relaxed) as u128,
+        codegen_us: codegen_us.load(Ordering::Relaxed) as u128,
+        link_us: 0,
+        linker_used: Some("native-elf64".to_string()),
+        total_us: total_start.elapsed().as_micros(),
+        cache_hit: false,
+        modules_cached,
+        modules_recompiled,
+    };
+
+    Ok(IncrementalNativeAttempt::Compiled(CompileResult {
+        emitted_text: None,
+        output_binary: Some(out_path.to_path_buf()),
+        backend_used: Some(Backend::Native),
+        timings,
+    }))
+}
+
+/// Orchestrates module-level incremental `--dev --cache` compilation backed by `ichor-query`:
+/// runs the incremental frontend once, checks the full-binary cache, attempts incremental
+/// `native-elf64` (in-process linking) when eligible, and falls back cleanly to incremental
+/// Cranelift `.o` caching or the whole-program pipeline as needed.
+fn try_compile_incremental_dev(
     path: &Path,
     options: &CompileOptions,
     graph: Option<&PackageGraph>,
     effective_linker: Option<&str>,
+    can_try_native: bool,
+    can_try_cranelift: bool,
     total_start: Instant,
 ) -> Result<Option<CompileResult>, Vec<Diagnostic>> {
-    // Validate linker override upfront so invalid linkers consistently fail with E0436.
-    let resolved_linker = resolve_linker(effective_linker).map_err(|d| vec![d])?;
-    emit_fallback_warning_once(&resolved_linker);
-
     let cache_dir = options.cache_dir.as_ref().expect("cache_dir checked");
     let out_path = options
         .output_path
@@ -2593,7 +2991,7 @@ fn try_compile_incremental_cranelift(
 
     let overflow_checks = options.overflow_checks_enabled();
 
-    // Preserve zero-change full-binary cache fast path
+    // Preserve zero-change full-binary cache fast path (hard_link with copy fallback)
     let full_bin_key = compute_incremental_full_bin_key(
         &frontend,
         &check_out.topo_order,
@@ -2605,31 +3003,98 @@ fn try_compile_incremental_cranelift(
         effective_linker,
     );
     let cached_bin = cache_dir.join(format!("{:016x}.bin", full_bin_key));
-    if cached_bin.exists() && std::fs::copy(&cached_bin, &out_path).is_ok() {
+    if cached_bin.exists() && link_or_copy_binary(&cached_bin, &out_path).is_ok() {
         let _ = frontend.save_to_dir(cache_dir);
         let timings = PhaseTimings {
             cache_hit: true,
             total_us: total_start.elapsed().as_micros(),
             ..Default::default()
         };
+        let backend_used = if can_try_native {
+            Backend::Native
+        } else {
+            Backend::Cranelift
+        };
         return Ok(Some(CompileResult {
             emitted_text: None,
             output_binary: Some(out_path),
-            backend_used: Some(Backend::Cranelift),
+            backend_used: Some(backend_used),
             timings,
         }));
     }
 
-    // Fall back cleanly if any module declares externs, statics, or async functions
-    if frontend.has_non_cranelift_signatures(&check_out.topo_order) {
+    // Fall back cleanly to whole-program pipeline if any module declares externs, statics,
+    // async functions, or normative language features.
+    if frontend.has_non_cranelift_signatures(&check_out.topo_order)
+        || frontend.any_module_uses_normative(&check_out.topo_order)
+    {
         return Ok(None);
     }
+
+    if can_try_native {
+        match try_compile_incremental_native_with_frontend(
+            &frontend,
+            &check_out,
+            cache_dir,
+            &out_path,
+            &cached_bin,
+            &compiler_version,
+            overflow_checks,
+            total_start,
+        )? {
+            IncrementalNativeAttempt::Compiled(res) => return Ok(Some(res)),
+            IncrementalNativeAttempt::FallbackToWholeProgram => return Ok(None),
+            IncrementalNativeAttempt::FallbackToCranelift => {
+                if !can_try_cranelift {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if can_try_cranelift {
+        return try_compile_incremental_cranelift(
+            &frontend,
+            &check_out,
+            options,
+            effective_linker,
+            cache_dir,
+            &out_path,
+            &cached_bin,
+            &compiler_version,
+            overflow_checks,
+            total_start,
+        );
+    }
+
+    Ok(None)
+}
+
+/// Attempts module-level incremental MIR lowering and per-module Cranelift `.o` caching
+/// backed by `ichor-query`. Returns `Ok(None)` to fall back cleanly to the whole-program
+/// pipeline when C runtime intrinsics or unsupported MIR features require it.
+#[allow(clippy::too_many_arguments)]
+fn try_compile_incremental_cranelift(
+    frontend: &IncrementalFrontend,
+    check_out: &ichor_query::FrontendCheckOutput,
+    options: &CompileOptions,
+    effective_linker: Option<&str>,
+    cache_dir: &Path,
+    out_path: &Path,
+    cached_bin: &Path,
+    compiler_version: &str,
+    overflow_checks: bool,
+    total_start: Instant,
+) -> Result<Option<CompileResult>, Vec<Diagnostic>> {
+    // Validate linker override upfront so invalid linkers consistently fail with E0436.
+    let resolved_linker = resolve_linker(effective_linker).map_err(|d| vec![d])?;
+    emit_fallback_warning_once(&resolved_linker);
 
     let objects_dir = cache_dir.join("objects");
     let _ = std::fs::create_dir_all(&objects_dir);
 
     let global_sig_fp =
-        compute_global_sig_fingerprint(&frontend, check_out.entry_id, &check_out.topo_order);
+        compute_global_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
 
     let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
     let mut dirty_modules: Vec<(ModuleId, PathBuf)> = Vec::new();
@@ -2641,7 +3106,7 @@ fn try_compile_incremental_cranelift(
             .module_source_fingerprint(mid)
             .unwrap_or(Fingerprint::ZERO);
         let obj_key = compute_module_object_key(
-            &compiler_version,
+            compiler_version,
             &mod_path,
             src_fp,
             global_sig_fp,
@@ -2681,7 +3146,7 @@ fn try_compile_incremental_cranelift(
             .collect();
 
         let supported = compile_dirty_module_objects(
-            &frontend,
+            frontend,
             &dirty_modules,
             &typed_skeleton,
             &external_fns,
@@ -2698,8 +3163,12 @@ fn try_compile_incremental_cranelift(
         external_fns_opt = Some(external_fns);
     }
 
+    // Unlink any existing output binary before external linking so we never overwrite a
+    // previously hard-linked `cached_bin` inode in place.
+    let _ = std::fs::remove_file(out_path);
+
     let all_obj_paths: Vec<PathBuf> = all_modules.iter().map(|(_, p)| p.clone()).collect();
-    let link_us = match link_objects_via_cranelift(&all_obj_paths, &out_path, &resolved_linker) {
+    let link_us = match link_objects_via_cranelift(&all_obj_paths, out_path, &resolved_linker) {
         Ok(us) => us,
         Err(first_err) if modules_cached > 0 => {
             // Safe recovery if a cached `.o` was corrupted on disk despite header validation:
@@ -2721,7 +3190,7 @@ fn try_compile_incremental_cranelift(
                     .collect()
             });
             let supported = compile_dirty_module_objects(
-                &frontend,
+                frontend,
                 &all_modules,
                 &typed_skeleton,
                 &external_fns,
@@ -2735,15 +3204,16 @@ fn try_compile_incremental_cranelift(
             }
             modules_cached = 0;
             modules_recompiled = all_modules.len();
-            link_objects_via_cranelift(&all_obj_paths, &out_path, &resolved_linker)
+            let _ = std::fs::remove_file(out_path);
+            link_objects_via_cranelift(&all_obj_paths, out_path, &resolved_linker)
                 .map_err(|_| vec![first_err])?
         }
         Err(e) => return Err(vec![e]),
     };
 
-    // Persist full-binary cache and query-cache.bin
+    // Persist full-binary cache via hard_link (fallback to copy) and save query-cache.bin if dirty
     if std::fs::create_dir_all(cache_dir).is_ok() {
-        let _ = std::fs::copy(&out_path, &cached_bin);
+        let _ = link_or_copy_binary(out_path, cached_bin);
         let _ = frontend.save_to_dir(cache_dir);
     }
 
@@ -2764,7 +3234,7 @@ fn try_compile_incremental_cranelift(
 
     Ok(Some(CompileResult {
         emitted_text: None,
-        output_binary: Some(out_path),
+        output_binary: Some(out_path.to_path_buf()),
         backend_used: Some(Backend::Cranelift),
         timings,
     }))

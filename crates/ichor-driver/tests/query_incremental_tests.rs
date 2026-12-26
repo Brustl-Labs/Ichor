@@ -581,3 +581,318 @@ fn incremental_dev_build_preserves_manifest_capability_enforcement() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn incremental_native_elf64_auto_dev_build_hardlink_skip_write_and_corruption_recovery() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = make_temp_dir("inc_native_10m");
+    let (main_path, mod_0_path) = generate_10m_200f_project(&dir);
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_native_inc");
+    let clean_bin = dir.join("app_native_clean");
+
+    let auto_opts = |out: PathBuf| CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // 1. Cold build populates .ichor-cache/native-objects/ and uses native-elf64 with link_us == 0
+    let res1 = compile_file(&main_path, &auto_opts(out_bin.clone()))
+        .expect("initial native cached build should succeed");
+    assert_eq!(res1.backend_used, Some(Backend::Native));
+    assert_eq!(res1.timings.link_us, 0);
+    assert_eq!(res1.timings.linker_used.as_deref(), Some("native-elf64"));
+    assert_eq!(res1.timings.modules_cached, 0);
+    assert_eq!(res1.timings.modules_recompiled, 11);
+    let nat_count = std::fs::read_dir(cache_dir.join("native-objects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("nat"))
+        .count();
+    assert_eq!(nat_count, 11);
+    let stdout1 = run_binary_stdout(&out_bin);
+    assert_eq!(stdout1, "34727");
+
+    // Verify full-binary cache was hard-linked (same inode as out_bin)
+    let out_ino = std::fs::metadata(&out_bin).unwrap().ino();
+    let cached_bin_inos: Vec<u64> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("bin")
+                && p.file_name().and_then(|s| s.to_str()) != Some(CACHE_FILENAME)
+        })
+        .map(|p| std::fs::metadata(p).unwrap().ino())
+        .collect();
+    assert!(
+        cached_bin_inos.contains(&out_ino),
+        "expected cached_bin to share inode with out_bin via hard_link"
+    );
+
+    // 2. Zero-change rebuild hits full-binary cache and skips rewriting query-cache.bin
+    let qcache_path = cache_dir.join(CACHE_FILENAME);
+    let mtime_before = std::fs::metadata(&qcache_path).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let res_noop = compile_file(&main_path, &auto_opts(out_bin.clone()))
+        .expect("zero-change native cached build should succeed");
+    assert!(res_noop.timings.cache_hit);
+    let mtime_after = std::fs::metadata(&qcache_path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "query-cache.bin should not be rewritten when no query memos changed"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "34727");
+
+    // 3. Single-function body edit recompiles only 1 of 11 modules via native-elf64 (link_us == 0)
+    let mod_0_src = std::fs::read_to_string(&mod_0_path).unwrap();
+    let edited = mod_0_src.replacen("let mut acc = x + 1;", "let mut acc = x + 101;", 1);
+    assert_ne!(mod_0_src, edited);
+    std::fs::write(&mod_0_path, edited).unwrap();
+
+    let res2 = compile_file(&main_path, &auto_opts(out_bin.clone()))
+        .expect("incremental native rebuild should succeed");
+    assert_eq!(res2.backend_used, Some(Backend::Native));
+    assert_eq!(res2.timings.link_us, 0);
+    assert_eq!(res2.timings.linker_used.as_deref(), Some("native-elf64"));
+    assert_eq!(res2.timings.modules_cached, 10);
+    assert_eq!(res2.timings.modules_recompiled, 1);
+    let stdout2 = run_binary_stdout(&out_bin);
+    assert_ne!(stdout2, stdout1);
+
+    // Verify exact parity with a clean non-cached build
+    let clean_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(clean_bin.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+    compile_file(&main_path, &clean_opts).expect("clean build should succeed");
+    assert_eq!(stdout2, run_binary_stdout(&clean_bin));
+
+    // 4. Corrupt and truncate cached blobs in .ichor-cache/native-objects/ -> transparent recovery
+    let mut nat_files: Vec<PathBuf> = std::fs::read_dir(cache_dir.join("native-objects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("nat"))
+        .collect();
+    nat_files.sort();
+    assert!(nat_files.len() >= 2);
+    // Flip bytes in first cached blob (checksum mismatch)
+    let mut bytes0 = std::fs::read(&nat_files[0]).unwrap();
+    bytes0[16] ^= 0xFF;
+    std::fs::write(&nat_files[0], &bytes0).unwrap();
+    // Truncate second cached blob
+    std::fs::write(&nat_files[1], b"ICHORNAT_TRUNC").unwrap();
+    // Remove full-binary caches so recovery exercises native-objects loading
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) == Some("bin")
+            && p.file_name().and_then(|s| s.to_str()) != Some(CACHE_FILENAME)
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    let res_recover = compile_file(&main_path, &auto_opts(out_bin.clone()))
+        .expect("corrupted native-objects blobs must recover transparently");
+    assert_eq!(res_recover.backend_used, Some(Backend::Native));
+    assert_eq!(res_recover.timings.link_us, 0);
+    assert!(
+        res_recover.timings.modules_recompiled >= 1,
+        "at least the corrupted module blobs must be recompiled"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), stdout2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_project_does_not_parse_green_modules_on_40m_body_only_edit() {
+    use ichor_query::IncrementalFrontend;
+
+    let dir = make_temp_dir("green_no_parse_40m");
+    let num_modules = 40usize;
+    let fns_per_mod = 20usize;
+    let mut imports = Vec::new();
+    let mut calls = Vec::new();
+
+    for m in 0..num_modules {
+        let mut lines = Vec::new();
+        for f in 0..fns_per_mod {
+            let idx = m * fns_per_mod + f;
+            let a = (idx % 17) + 1;
+            lines.push(format!(
+                "fn m40_{m}_f_{f}(x: i64) -> i64 {{\n    return x + {a};\n}}\n"
+            ));
+            calls.push(format!("    total += m40_{m}_f_{f}(1);"));
+        }
+        std::fs::write(dir.join(format!("mod_{m}.ichor")), lines.join("\n")).unwrap();
+        imports.push(format!("import mod_{m};"));
+    }
+    let main_path = dir.join("main.ichor");
+    std::fs::write(
+        &main_path,
+        format!(
+            "{}\nfn main() {{\n    let mut total = 0;\n{}\n    println_i64(total);\n}}\n",
+            imports.join("\n"),
+            calls.join("\n")
+        ),
+    )
+    .unwrap();
+
+    let cache_dir = dir.join(".ichor-cache");
+    let opts = FrontendCheckOptions {
+        cache_dir: Some(cache_dir.clone()),
+        compiler_version: "test-ver".to_string(),
+        ..Default::default()
+    };
+
+    // 1. Prime cache
+    let fe1 = IncrementalFrontend::load_or_new(&cache_dir, "test-ver");
+    let out1 = fe1.check_project(&main_path, &default_resolve_import, &opts);
+    assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+    fe1.save_to_dir(&cache_dir).unwrap();
+
+    // 2. Edit ONLY one function body in mod_0.ichor
+    let mod_0_path = dir.join("mod_0.ichor");
+    let mod_0_src = std::fs::read_to_string(&mod_0_path).unwrap();
+    let edited = mod_0_src.replacen("return x + 1;", "return x + 77;", 1);
+    std::fs::write(&mod_0_path, edited).unwrap();
+
+    // 3. Reload from disk cache and run check_project
+    let fe2 = IncrementalFrontend::load_or_new(&cache_dir, "test-ver");
+    let out2 = fe2.check_project(&main_path, &default_resolve_import, &opts);
+    assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+
+    let mod_0_canon = std::fs::canonicalize(&mod_0_path).unwrap();
+    let mod_0_id = out2.module_ids[&mod_0_canon];
+    assert_eq!(
+        fe2.parsed_module_ids(),
+        vec![mod_0_id],
+        "green modules must not call ensure_parsed_ast during check_project"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn incremental_native_supports_cross_module_heap_and_falls_back_for_unsupported_features() {
+    let dir = make_temp_dir("inc_native_fallbacks");
+
+    // 1. Cross-module Box heap allocation works natively with Backend::Auto + cache
+    let heap_dir = dir.join("heap_proj");
+    std::fs::create_dir_all(&heap_dir).unwrap();
+    std::fs::write(
+        heap_dir.join("alloc_mod.ichor"),
+        "fn make_val(x: i64) -> i64 {\n    let b = box_new(x + 10);\n    return *b;\n}\n",
+    )
+    .unwrap();
+    let heap_main = heap_dir.join("main.ichor");
+    std::fs::write(
+        &heap_main,
+        "import alloc_mod;\nfn main() {\n    println_i64(make_val(32));\n}\n",
+    )
+    .unwrap();
+    let heap_bin = heap_dir.join("heap_bin");
+    let heap_cache = heap_dir.join(".ichor-cache");
+    let res_heap = compile_file(
+        &heap_main,
+        &CompileOptions {
+            backend: Backend::Auto,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(heap_bin.clone()),
+            cache_dir: Some(heap_cache),
+            ..Default::default()
+        },
+    )
+    .expect("cross-module Box should compile via native-elf64 incremental cache");
+    assert_eq!(res_heap.backend_used, Some(Backend::Native));
+    assert_eq!(res_heap.timings.link_us, 0);
+    assert_eq!(run_binary_stdout(&heap_bin), "42");
+
+    // 2. f64 program falls back cleanly to Cranelift incremental cache
+    let f64_dir = dir.join("f64_proj");
+    std::fs::create_dir_all(&f64_dir).unwrap();
+    std::fs::write(
+        f64_dir.join("math.ichor"),
+        "fn add_f64(a: f64, b: f64) -> f64 {\n    return a + b;\n}\n",
+    )
+    .unwrap();
+    let f64_main = f64_dir.join("main.ichor");
+    std::fs::write(
+        &f64_main,
+        "import math;\nfn main() {\n    let v = add_f64(1.5, 2.5);\n    println_f64(v);\n}\n",
+    )
+    .unwrap();
+    let f64_bin = f64_dir.join("f64_bin");
+    let f64_cache = f64_dir.join(".ichor-cache");
+    let res_f64 = compile_file(
+        &f64_main,
+        &CompileOptions {
+            backend: Backend::Auto,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(f64_bin.clone()),
+            cache_dir: Some(f64_cache),
+            ..Default::default()
+        },
+    )
+    .expect("f64 program should fall back cleanly from native-elf64 to Cranelift");
+    assert_eq!(res_f64.backend_used, Some(Backend::Cranelift));
+    assert!(run_binary_stdout(&f64_bin).starts_with("4"));
+
+    // 3. static program falls back cleanly to whole-program path
+    let static_dir = dir.join("static_proj");
+    std::fs::create_dir_all(&static_dir).unwrap();
+    let static_main = static_dir.join("main.ichor");
+    std::fs::write(
+        &static_main,
+        "static COUNTER: i64 = 42;\nfn main() {\n    println_i64(COUNTER);\n}\n",
+    )
+    .unwrap();
+    let static_bin = static_dir.join("static_bin");
+    let static_cache = static_dir.join(".ichor-cache");
+    compile_file(
+        &static_main,
+        &CompileOptions {
+            backend: Backend::Auto,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(static_bin.clone()),
+            cache_dir: Some(static_cache),
+            ..Default::default()
+        },
+    )
+    .expect("static program should fall back cleanly to whole-program path");
+    assert_eq!(run_binary_stdout(&static_bin), "42");
+
+    // 4. Invalid explicit --linker with Backend::Auto + cache still fails upfront with E0436
+    let bad_linker_diags = compile_file(
+        &heap_main,
+        &CompileOptions {
+            backend: Backend::Auto,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(dir.join("never_created")),
+            cache_dir: Some(dir.join(".bad_linker_cache")),
+            linker: Some("/nonexistent/ichor/invalid-ld".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(bad_linker_diags[0].code, "E0436");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
