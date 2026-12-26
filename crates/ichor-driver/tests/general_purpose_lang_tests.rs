@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use ichor_driver::{
     check_file, check_source, compile_file, compile_source, render_diagnostics, Backend,
-    CompileOptions, EmitKind,
+    CompileOptions, EmitKind, ExecCommandExt,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -44,21 +44,9 @@ fn temp_bin_path(prefix: &str) -> PathBuf {
 }
 
 fn execute_binary(bin: &Path) -> Output {
-    const MAX_ATTEMPTS: usize = 50;
-    for attempt in 0..MAX_ATTEMPTS {
-        match Command::new(bin).output() {
-            Ok(out) => return out,
-            Err(err)
-                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    || err.raw_os_error() == Some(26))
-                    && attempt + 1 < MAX_ATTEMPTS =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
-        }
-    }
-    unreachable!()
+    Command::new(bin)
+        .output_retry()
+        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
 }
 
 fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, String) {
@@ -161,7 +149,7 @@ fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
     Command::new(ichor_bin())
         .args(args)
         .current_dir(cwd)
-        .output()
+        .output_retry()
         .expect("execute ichor")
 }
 

@@ -12,9 +12,9 @@ use ichor_driver::{
     render_show_text, render_test_report_json, render_test_report_pretty, run_tests,
     scaffold_new_project, show_symbol, test_single_file, toolchain_install, toolchain_pin,
     toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions,
-    ColorMode, CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat, PgoMode,
-    PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat, TestRunError,
-    TestRunOptions, TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    ColorMode, CompileOptions, EmitKind, ExecCommandExt, LtoMode, NewProjectOptions, OutputFormat,
+    PgoMode, PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat,
+    TestRunError, TestRunOptions, TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn run_test_command(args: &[String]) -> ExitCode {
@@ -2224,7 +2224,7 @@ fn main() -> ExitCode {
                             return ExitCode::SUCCESS;
                         }
                         let bin = res.output_binary.expect("binary output");
-                        let status = Command::new(&bin).status();
+                        let status = Command::new(&bin).status_retry();
                         let _ = std::fs::remove_file(&bin);
                         match status {
                             Ok(st) => {
@@ -2341,7 +2341,7 @@ fn main() -> ExitCode {
             }
             if is_run {
                 let bin = res.output_binary.expect("binary output");
-                let status = Command::new(&bin).status();
+                let status = Command::new(&bin).status_retry();
                 let _ = std::fs::remove_file(&bin);
                 match status {
                     Ok(st) => {

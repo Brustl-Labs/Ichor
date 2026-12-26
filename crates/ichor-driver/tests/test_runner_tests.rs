@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ichor_driver::{compile_file, Backend, CompileOptions, EmitKind};
+use ichor_driver::{compile_file, Backend, CompileOptions, EmitKind, ExecCommandExt};
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -47,7 +47,7 @@ fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
     Command::new(ichor_bin())
         .current_dir(cwd)
         .args(args)
-        .output()
+        .output_retry()
         .expect("failed to run ichor CLI")
 }
 

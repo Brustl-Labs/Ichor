@@ -1,6 +1,10 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ELF_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use ichor_ast::{BinaryOp, UnaryOp};
 use ichor_mir::*;
@@ -432,27 +436,84 @@ pub fn compile_elf64(mir: &MirProgram, output_path: &Path) -> Result<(), Diagnos
     compile_elf64_with_options(mir, output_path, false)
 }
 
+fn write_elf64_atomic(output_path: &Path, elf_bytes: &[u8]) -> Result<(), Diagnostic> {
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Diagnostic::error(
+                    "E0413",
+                    format!("failed to create output directory: {}", e),
+                    Span::dummy(),
+                )
+            })?;
+        }
+    }
+
+    let pid = std::process::id();
+    let seq = ELF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("a.out");
+    let tmp_path = output_path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, seq));
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                Diagnostic::error(
+                    "E0413",
+                    format!("failed to create temporary ELF64 binary: {}", e),
+                    Span::dummy(),
+                )
+            })?;
+        if let Err(e) = file.write_all(elf_bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Diagnostic::error(
+                "E0413",
+                format!("failed to write ELF64 binary: {}", e),
+                Span::dummy(),
+            ));
+        }
+        let mut perms = match file.metadata() {
+            Ok(meta) => meta.permissions(),
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(Diagnostic::error("E0413", e.to_string(), Span::dummy()));
+            }
+        };
+        perms.set_mode(0o755);
+        if let Err(e) = file.set_permissions(perms) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Diagnostic::error("E0413", e.to_string(), Span::dummy()));
+        }
+        // `file` is dropped here so the write file descriptor is closed before rename.
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "E0413",
+            format!("failed to commit ELF64 binary: {}", e),
+            Span::dummy(),
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn compile_elf64_with_options(
     mir: &MirProgram,
     output_path: &Path,
     overflow_checks: bool,
 ) -> Result<(), Diagnostic> {
     let elf_bytes = emit_elf64_bytes_with_options(mir, overflow_checks)?;
-    std::fs::write(output_path, &elf_bytes).map_err(|e| {
-        Diagnostic::error(
-            "E0413",
-            format!("failed to write ELF64 binary: {}", e),
-            Span::dummy(),
-        )
-    })?;
-    let mut perms = std::fs::metadata(output_path)
-        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(output_path, perms)
-        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?;
-
-    Ok(())
+    write_elf64_atomic(output_path, &elf_bytes)
 }
 
 /// Compiles a single module's MIR into a relocatable x86_64 `NativeModuleArtifact`
@@ -622,50 +683,7 @@ pub fn link_module_artifacts_to_file(
     output_path: &Path,
 ) -> Result<(), Diagnostic> {
     let elf_bytes = link_module_artifacts(artifacts)?;
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Diagnostic::error(
-                    "E0413",
-                    format!("failed to create output directory: {}", e),
-                    Span::dummy(),
-                )
-            })?;
-        }
-    }
-    let pid = std::process::id();
-    let tid = format!("{:?}", std::thread::current().id())
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let file_name = output_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("a.out");
-    let tmp_path = output_path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, tid));
-
-    std::fs::write(&tmp_path, &elf_bytes).map_err(|e| {
-        Diagnostic::error(
-            "E0413",
-            format!("failed to write ELF64 binary: {}", e),
-            Span::dummy(),
-        )
-    })?;
-    let mut perms = std::fs::metadata(&tmp_path)
-        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&tmp_path, perms)
-        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?;
-    if let Err(e) = std::fs::rename(&tmp_path, output_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Diagnostic::error(
-            "E0413",
-            format!("failed to commit ELF64 binary: {}", e),
-            Span::dummy(),
-        ));
-    }
-    Ok(())
+    write_elf64_atomic(output_path, &elf_bytes)
 }
 
 fn type_size_bytes(ty: &Type, structs: &HashMap<String, StructInfo>) -> usize {
@@ -3361,5 +3379,55 @@ mod tests {
         let csum = native_fnv1a_64(&bad_ver[..payload_len]);
         bad_ver[payload_len..].copy_from_slice(&csum.to_le_bytes());
         assert!(NativeModuleArtifact::from_bytes(&bad_ver).is_err());
+    }
+
+    #[test]
+    fn write_elf64_atomic_sets_mode_and_cleans_up_temp_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_atomic_elf_test_{}_{}",
+            std::process::id(),
+            ELF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let out_bin = dir.join("prog");
+        write_elf64_atomic(&out_bin, b"\x7fELFtest").expect("atomic write should succeed");
+
+        let data = std::fs::read(&out_bin).expect("read output");
+        assert_eq!(data, b"\x7fELFtest");
+        let mode = std::fs::metadata(&out_bin)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "output binary must have mode 0o755");
+
+        // Ensure no leftover .tmp files exist in parent directory.
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "unexpected temp files: {:?}", leftover);
+
+        // Renaming onto an existing directory must fail and clean up the sibling temp file.
+        let target_dir = dir.join("existing_dir");
+        std::fs::create_dir_all(&target_dir).expect("create target dir");
+        let err = write_elf64_atomic(&target_dir, b"\x7fELFfail")
+            .expect_err("renaming onto directory must fail");
+        assert_eq!(err.code, "E0413");
+
+        let leftover_after_err: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "temp file was not cleaned up on rename error: {:?}",
+            leftover_after_err
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

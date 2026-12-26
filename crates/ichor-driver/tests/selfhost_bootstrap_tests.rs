@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ichor_driver::{compile_file, render_diagnostics, Backend, CompileOptions, EmitKind};
+use ichor_driver::{
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+};
 
 static BOOTSTRAP_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -144,7 +146,7 @@ fn main() -> i64 {{
     let out = Command::new(&bin_path)
         .arg("ichor-arg-ok")
         .env("ICHOR_INTEROP_TEST_VAR", "platform-bridge-42")
-        .output()
+        .output_retry()
         .expect("run ffi_interop_bin");
 
     let _ = fs::remove_dir_all(&dir);
@@ -173,7 +175,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
 
     let v1 = Command::new(&stage1)
         .arg("version")
-        .output()
+        .output_retry()
         .expect("run stage1 version");
     assert!(v1.status.success());
     assert!(String::from_utf8_lossy(&v1.stdout).contains("ichorc"));
@@ -183,7 +185,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
         .current_dir(&root)
         .args(["build", "compiler/main.ichor", "--opt=1", "-o"])
         .arg(&stage2)
-        .output()
+        .output_retry()
         .expect("stage1 build stage2");
     assert!(
         s1_build.status.success(),
@@ -197,7 +199,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
         .current_dir(&root)
         .args(["build", "compiler/main.ichor", "--emit=c", "-o"])
         .arg(&stage1_c)
-        .output()
+        .output_retry()
         .expect("stage1 emit-c");
     assert!(s1_emit.status.success());
 
@@ -205,7 +207,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
         .current_dir(&root)
         .args(["build", "compiler/main.ichor", "--emit=c", "-o"])
         .arg(&stage2_c)
-        .output()
+        .output_retry()
         .expect("stage2 emit-c");
     assert!(s2_emit.status.success());
 
@@ -231,7 +233,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
             .current_dir(&root)
             .args(["build", example, "--opt=1", "-o"])
             .arg(&bin)
-            .output()
+            .output_retry()
             .expect("stage2 build example");
         assert!(
             b.status.success(),
@@ -239,7 +241,9 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
             example,
             String::from_utf8_lossy(&b.stderr)
         );
-        let r = Command::new(&bin).output().expect("run stage2 example");
+        let r = Command::new(&bin)
+            .output_retry()
+            .expect("run stage2 example");
         assert!(r.status.success(), "Stage 2 example {} failed", example);
         assert_eq!(
             String::from_utf8_lossy(&r.stdout).trim(),
@@ -255,7 +259,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
     let bad_res = Command::new(&stage2)
         .args(["check"])
         .arg(&bad_ext)
-        .output()
+        .output_retry()
         .expect("run stage2 check on .rs");
     assert!(
         !bad_res.status.success(),
@@ -277,7 +281,7 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
     let bad_ffi_res = Command::new(&stage2)
         .args(["check"])
         .arg(&bad_ffi)
-        .output()
+        .output_retry()
         .expect("run stage2 check on bad_ffi.ichor");
     assert!(
         !bad_ffi_res.status.success(),
@@ -302,7 +306,7 @@ fn build_stage2_in(dir: &Path) -> PathBuf {
         .current_dir(&root)
         .args(["build", "compiler/main.ichor", "--opt=1", "-o"])
         .arg(&stage2)
-        .output()
+        .output_retry()
         .expect("stage1 build stage2");
     assert!(
         s1_build.status.success(),
@@ -325,7 +329,7 @@ fn test_stage2_direct_native_elf64_and_wasm_emission() {
             .current_dir(&root)
             .args(["build", "examples/hello.ichor", "--backend=native", "-o"])
             .arg(&hello_elf)
-            .output()
+            .output_retry()
             .expect("stage2 build --backend=native");
         assert!(
             b.status.success(),
@@ -334,7 +338,9 @@ fn test_stage2_direct_native_elf64_and_wasm_emission() {
         );
         let bytes = fs::read(&hello_elf).expect("read hello_native");
         assert!(bytes.len() > 120 && &bytes[0..4] == b"\x7fELF", "expected valid ELF64 header");
-        let run = Command::new(&hello_elf).output().expect("run hello_native");
+        let run = Command::new(&hello_elf)
+            .output_retry()
+            .expect("run hello_native");
         assert!(run.status.success(), "hello_native exited with {:?}", run.status.code());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "55");
 
@@ -371,10 +377,12 @@ fn main() -> i64 {
             .arg(&loop_src)
             .args(["--emit=elf", "-o"])
             .arg(&loop_elf)
-            .output()
+            .output_retry()
             .expect("stage2 build --emit=elf");
         assert!(b2.status.success(), "loop_native build failed: {}", String::from_utf8_lossy(&b2.stderr));
-        let r2 = Command::new(&loop_elf).output().expect("run loop_native");
+        let r2 = Command::new(&loop_elf)
+            .output_retry()
+            .expect("run loop_native");
         assert!(r2.status.success());
         assert_eq!(String::from_utf8_lossy(&r2.stdout).trim(), "30");
     }
@@ -408,7 +416,7 @@ fn sum_to(n: i64) -> i64 {
         .arg(&wasm_src)
         .args(["--emit=wasm", "-o"])
         .arg(&wasm_out)
-        .output()
+        .output_retry()
         .expect("stage2 build --emit=wasm");
     assert!(
         wb.status.success(),
@@ -489,7 +497,7 @@ fn test_stage2_selfhosted_borrowck_diagnostics() {
         let out = Command::new(&stage2)
             .args(["check"])
             .arg(&p)
-            .output()
+            .output_retry()
             .expect("run stage2 check");
         assert!(
             !out.status.success(),
@@ -533,7 +541,7 @@ fn test_stage2_incremental_cache_and_affected_tests() {
         .args(["check"])
         .arg(&test_a)
         .args(["--incremental", &cache_arg])
-        .output()
+        .output_retry()
         .expect("check 1");
     assert!(c1.status.success(), "check 1 failed: {}", String::from_utf8_lossy(&c1.stderr));
     assert!(!String::from_utf8_lossy(&c1.stdout).contains("incremental cache hit"));
@@ -542,7 +550,7 @@ fn test_stage2_incremental_cache_and_affected_tests() {
         .args(["check"])
         .arg(&test_a)
         .args(["--incremental", &cache_arg])
-        .output()
+        .output_retry()
         .expect("check 2");
     assert!(c2.status.success());
     assert!(
@@ -556,7 +564,7 @@ fn test_stage2_incremental_cache_and_affected_tests() {
         .args(["affected-tests", &cache_arg])
         .arg(&test_a)
         .arg(&test_b)
-        .output()
+        .output_retry()
         .expect("affected 1");
     assert!(a1.status.success());
     let a1_out = String::from_utf8_lossy(&a1.stdout);
@@ -566,7 +574,7 @@ fn test_stage2_incremental_cache_and_affected_tests() {
         .args(["affected-tests", &cache_arg])
         .arg(&test_a)
         .arg(&test_b)
-        .output()
+        .output_retry()
         .expect("affected 2");
     assert!(a2.status.success());
     let a2_out = String::from_utf8_lossy(&a2.stdout);
@@ -578,7 +586,7 @@ fn test_stage2_incremental_cache_and_affected_tests() {
         .args(["affected-tests", &cache_arg])
         .arg(&test_a)
         .arg(&test_b)
-        .output()
+        .output_retry()
         .expect("affected 3");
     assert!(a3.status.success());
     let a3_out = String::from_utf8_lossy(&a3.stdout);
@@ -660,14 +668,16 @@ fn main() {
         .arg(&ok_src)
         .args(["--opt=1", "-o"])
         .arg(&ok_bin)
-        .output()
+        .output_retry()
         .expect("build features_ok");
     assert!(
         build.status.success(),
         "Stage 2 failed to build high-level features program:\n{}",
         String::from_utf8_lossy(&build.stderr)
     );
-    let run = Command::new(&ok_bin).output().expect("run features_ok_bin");
+    let run = Command::new(&ok_bin)
+        .output_retry()
+        .expect("run features_ok_bin");
     assert!(run.status.success(), "features_ok_bin failed");
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "84");
 
@@ -678,7 +688,11 @@ fn main() {
         "effect Clock { fn now() -> i64; }\nfn tick() -> i64 needs Clock { return 1; }\nfn main() { tick(); }\n",
     )
     .expect("write bad_effect");
-    let eff_res = Command::new(&stage2).args(["check"]).arg(&bad_eff).output().expect("check bad_effect");
+    let eff_res = Command::new(&stage2)
+        .args(["check"])
+        .arg(&bad_eff)
+        .output_retry()
+        .expect("check bad_effect");
     assert!(!eff_res.status.success());
     assert!(
         String::from_utf8_lossy(&eff_res.stderr).contains("E0701"),
@@ -693,7 +707,11 @@ fn main() {
         "fn main() { let mut x = 0; race { { x += 1; }, { x += 2; }, } }\n",
     )
     .expect("write bad_race");
-    let race_res = Command::new(&stage2).args(["check"]).arg(&bad_race).output().expect("check bad_race");
+    let race_res = Command::new(&stage2)
+        .args(["check"])
+        .arg(&bad_race)
+        .output_retry()
+        .expect("check bad_race");
     assert!(!race_res.status.success());
     assert!(
         String::from_utf8_lossy(&race_res.stderr).contains("E0305"),
@@ -708,7 +726,11 @@ fn main() {
         "@derive(BogusTrait)\nstruct Foo { x: i64 }\nfn main() {}\n",
     )
     .expect("write bad_derive");
-    let drv_res = Command::new(&stage2).args(["check"]).arg(&bad_derive).output().expect("check bad_derive");
+    let drv_res = Command::new(&stage2)
+        .args(["check"])
+        .arg(&bad_derive)
+        .output_retry()
+        .expect("check bad_derive");
     assert!(!drv_res.status.success());
     assert!(
         String::from_utf8_lossy(&drv_res.stderr).contains("E0209"),
@@ -753,14 +775,16 @@ fn main() -> i64 {
         .arg(&eff_op_src)
         .args(["-o"])
         .arg(&eff_op_c_bin)
-        .output()
+        .output_retry()
         .expect("stage2 build effect_op_call C");
     assert!(
         c_build.status.success(),
         "Stage 2 C build failed:\n{}",
         String::from_utf8_lossy(&c_build.stderr)
     );
-    let c_run = Command::new(&eff_op_c_bin).output().expect("run effect_op_call C");
+    let c_run = Command::new(&eff_op_c_bin)
+        .output_retry()
+        .expect("run effect_op_call C");
     assert!(c_run.status.success());
     assert_eq!(String::from_utf8_lossy(&c_run.stdout).trim(), "42");
 
@@ -769,14 +793,16 @@ fn main() -> i64 {
         .arg(&eff_op_src)
         .args(["-o"])
         .arg(&eff_op_elf_bin)
-        .output()
+        .output_retry()
         .expect("stage2 build effect_op_call ELF");
     assert!(
         elf_build.status.success(),
         "Stage 2 ELF64 build failed:\n{}",
         String::from_utf8_lossy(&elf_build.stderr)
     );
-    let elf_run = Command::new(&eff_op_elf_bin).output().expect("run effect_op_call ELF");
+    let elf_run = Command::new(&eff_op_elf_bin)
+        .output_retry()
+        .expect("run effect_op_call ELF");
     assert!(elf_run.status.success());
     assert_eq!(String::from_utf8_lossy(&elf_run.stdout).trim(), "42");
 
@@ -785,7 +811,7 @@ fn main() -> i64 {
         .arg(&eff_op_src)
         .args(["-o"])
         .arg(&eff_op_wasm)
-        .output()
+        .output_retry()
         .expect("stage2 build effect_op_call WASM");
     assert!(
         wasm_build.status.success(),

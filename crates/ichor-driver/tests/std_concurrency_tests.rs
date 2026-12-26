@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
-    EmitKind, SanitizerMode,
+    EmitKind, ExecCommandExt, SanitizerMode,
 };
 
 static CONC_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -59,7 +59,7 @@ fn run_ichor_test_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
     let output = Command::new(&bin)
         .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-        .output()
+        .output_retry()
         .expect("failed to run compiled concurrency test binary");
     let _ = std::fs::remove_file(&bin);
 
@@ -168,7 +168,7 @@ fn main() {
     let out = Command::new(&bin)
         .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
         .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-        .output()
+        .output_retry()
         .expect("run binary");
     let _ = std::fs::remove_file(&bin);
     assert_eq!(out.status.code(), Some(0));
@@ -266,7 +266,7 @@ fn find_tsan_c_compiler() -> &'static str {
                 .env("TSAN_OPTIONS", "halt_on_error=1")
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status()
+                .status_retry()
                 .map(|st| st.success())
                 .unwrap_or(false);
         let _ = std::fs::remove_file(&tmp_bin);
@@ -330,7 +330,7 @@ fn compile_and_run_c_runtime_under_tsan(test_name: &str, c_preamble: &str, c_mai
 
     let run_out = Command::new(&bin_path)
         .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
-        .output()
+        .output_retry()
         .expect("run TSan C harness");
     let _ = std::fs::remove_file(&bin_path);
 

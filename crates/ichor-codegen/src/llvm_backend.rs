@@ -4506,8 +4506,7 @@ mod tests {
             None,
         );
         assert!(result.is_ok(), "multi-CGU LLVM compile failed: {:?}", result.err());
-        let status = Command::new(&out_bin)
-            .status()
+        let status = crate::command_status(&mut Command::new(&out_bin))
             .expect("run multi-CGU LLVM executable");
         assert_eq!(status.code(), Some(42));
         let _ = std::fs::remove_file(&out_bin);
