@@ -12,6 +12,7 @@ members = [
     "crates/ichor-driver",
     "crates/ichor-cli",
     "crates/ichor-std",
+    "crates/ichor-proptest",
 ]
 exclude = ["fuzz"]
 
