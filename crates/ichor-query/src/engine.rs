@@ -1,11 +1,23 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
+pub use ichor_ast::ModuleId;
 use ichor_span::Diagnostic;
 
 use crate::fingerprint::Fingerprint;
+
+const MEMO_SHARDS: usize = 64;
+const STATS_SHARDS: usize = 16;
+
+#[inline]
+fn query_key_hash(key: &QueryKey) -> usize {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish() as usize
+}
 
 /// Monotonically increasing revision number for the red-green query database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -18,10 +30,6 @@ impl Revision {
         Revision(self.0.saturating_add(1))
     }
 }
-
-/// Stable identifier for a `.ichor` module within a query session / disk cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ModuleId(pub u32);
 
 /// Every pure frontend compilation stage modeled as an addressable query.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,14 +132,68 @@ impl Drop for FrameGuard {
     }
 }
 
+struct AtomicQueryStats {
+    executed: AtomicUsize,
+    green_hits: AtomicUsize,
+    early_cutoffs: AtomicUsize,
+    disk_cache_loaded: AtomicBool,
+    disk_cache_fallback: AtomicBool,
+    reexecuted_shards: [Mutex<Vec<QueryKey>>; STATS_SHARDS],
+}
+
+impl AtomicQueryStats {
+    fn new(disk_cache_loaded: bool, disk_cache_fallback: bool) -> Self {
+        Self {
+            executed: AtomicUsize::new(0),
+            green_hits: AtomicUsize::new(0),
+            early_cutoffs: AtomicUsize::new(0),
+            disk_cache_loaded: AtomicBool::new(disk_cache_loaded),
+            disk_cache_fallback: AtomicBool::new(disk_cache_fallback),
+            reexecuted_shards: std::array::from_fn(|_| Mutex::new(Vec::new())),
+        }
+    }
+
+    fn reset_counters(&self) {
+        self.executed.store(0, Ordering::Relaxed);
+        self.green_hits.store(0, Ordering::Relaxed);
+        self.early_cutoffs.store(0, Ordering::Relaxed);
+        for shard in &self.reexecuted_shards {
+            shard.lock().unwrap().clear();
+        }
+    }
+
+    #[inline]
+    fn push_reexecuted(&self, hash: usize, key: QueryKey) {
+        let shard = &self.reexecuted_shards[hash & (STATS_SHARDS - 1)];
+        shard.lock().unwrap().push(key);
+    }
+
+    fn snapshot(&self) -> QueryStats {
+        let mut reexecuted_queries = Vec::new();
+        for shard in &self.reexecuted_shards {
+            reexecuted_queries.extend(shard.lock().unwrap().iter().cloned());
+        }
+        reexecuted_queries.sort();
+        QueryStats {
+            executed: self.executed.load(Ordering::Relaxed),
+            green_hits: self.green_hits.load(Ordering::Relaxed),
+            early_cutoffs: self.early_cutoffs.load(Ordering::Relaxed),
+            disk_cache_loaded: self.disk_cache_loaded.load(Ordering::Relaxed),
+            disk_cache_fallback: self.disk_cache_fallback.load(Ordering::Relaxed),
+            reexecuted_queries,
+        }
+    }
+}
+
 /// Thread-safe red-green query runtime.
 ///
-/// Tracks query memos, dependency edges, revisions, early cutoffs, and per-thread active stacks
-/// for cycle detection and dependency recording across parallel worker threads.
+/// Tracks query memos (sharded across 64 buckets), dependency edges, revisions, early cutoffs,
+/// atomic execution counters, and per-thread active stacks for cycle detection and dependency
+/// recording across parallel worker threads.
 pub struct QueryRuntime {
-    revision: RwLock<Revision>,
-    memos: RwLock<HashMap<QueryKey, MemoMeta>>,
-    stats: Mutex<QueryStats>,
+    revision: AtomicU64,
+    memos: [RwLock<HashMap<QueryKey, MemoMeta>>; MEMO_SHARDS],
+    stats: AtomicQueryStats,
     dirty: AtomicBool,
 }
 
@@ -144,9 +206,9 @@ impl Default for QueryRuntime {
 impl QueryRuntime {
     pub fn new(initial_revision: Revision) -> Self {
         Self {
-            revision: RwLock::new(initial_revision),
-            memos: RwLock::new(HashMap::new()),
-            stats: Mutex::new(QueryStats::default()),
+            revision: AtomicU64::new(initial_revision.0),
+            memos: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            stats: AtomicQueryStats::new(false, false),
             dirty: AtomicBool::new(true),
         }
     }
@@ -157,15 +219,23 @@ impl QueryRuntime {
         disk_cache_loaded: bool,
         disk_cache_fallback: bool,
     ) -> Self {
-        let mut stats = QueryStats::default();
-        stats.disk_cache_loaded = disk_cache_loaded;
-        stats.disk_cache_fallback = disk_cache_fallback;
+        let mut buckets: [HashMap<QueryKey, MemoMeta>; MEMO_SHARDS] =
+            std::array::from_fn(|_| HashMap::new());
+        for (k, v) in memos {
+            let idx = query_key_hash(&k) & (MEMO_SHARDS - 1);
+            buckets[idx].insert(k, v);
+        }
         Self {
-            revision: RwLock::new(revision),
-            memos: RwLock::new(memos),
-            stats: Mutex::new(stats),
+            revision: AtomicU64::new(revision.0),
+            memos: buckets.map(RwLock::new),
+            stats: AtomicQueryStats::new(disk_cache_loaded, disk_cache_fallback),
             dirty: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn memo_shard(&self, hash: usize) -> &RwLock<HashMap<QueryKey, MemoMeta>> {
+        &self.memos[hash & (MEMO_SHARDS - 1)]
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -181,38 +251,37 @@ impl QueryRuntime {
     }
 
     pub fn current_revision(&self) -> Revision {
-        *self.revision.read().unwrap()
+        Revision(self.revision.load(Ordering::Acquire))
     }
 
     pub fn bump_revision(&self) -> Revision {
-        let mut rev = self.revision.write().unwrap();
-        *rev = rev.next();
-        let next = *rev;
-        let mut st = self.stats.lock().unwrap();
-        st.executed = 0;
-        st.green_hits = 0;
-        st.early_cutoffs = 0;
-        st.reexecuted_queries.clear();
-        next
+        let next = self.revision.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        self.stats.reset_counters();
+        Revision(next)
     }
 
     pub fn get_memo(&self, key: &QueryKey) -> Option<MemoMeta> {
-        self.memos.read().unwrap().get(key).cloned()
+        let h = query_key_hash(key);
+        self.memo_shard(h).read().unwrap().get(key).cloned()
     }
 
     pub fn snapshot_memos(&self) -> HashMap<QueryKey, MemoMeta> {
-        self.memos.read().unwrap().clone()
+        let mut all = HashMap::new();
+        for shard in &self.memos {
+            let guard = shard.read().unwrap();
+            all.extend(guard.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        all
     }
 
     pub fn snapshot_stats(&self) -> QueryStats {
-        let mut st = self.stats.lock().unwrap().clone();
-        st.reexecuted_queries.sort();
-        st
+        self.stats.snapshot()
     }
 
     pub fn mark_disk_cache_fallback(&self) {
-        let mut st = self.stats.lock().unwrap();
-        st.disk_cache_fallback = true;
+        self.stats
+            .disk_cache_fallback
+            .store(true, Ordering::Relaxed);
     }
 
     /// Records a dependency edge from the currently executing query (on this thread) to `dep`.
@@ -275,8 +344,9 @@ impl QueryRuntime {
         F: Fn(&QueryKey) -> Result<Revision, QueryCycleError>,
     {
         let cur_rev = self.current_revision();
+        let h = query_key_hash(key);
         let memo = {
-            let guard = self.memos.read().unwrap();
+            let guard = self.memo_shard(h).read().unwrap();
             match guard.get(key) {
                 Some(m) => m.clone(),
                 None => return Ok(None),
@@ -304,15 +374,12 @@ impl QueryRuntime {
 
         // All dependencies are unchanged since `memo.verified_at` -> mark GREEN!
         {
-            let mut guard = self.memos.write().unwrap();
+            let mut guard = self.memo_shard(h).write().unwrap();
             if let Some(m) = guard.get_mut(key) {
                 m.verified_at = cur_rev;
             }
         }
-        {
-            let mut st = self.stats.lock().unwrap();
-            st.green_hits += 1;
-        }
+        self.stats.green_hits.fetch_add(1, Ordering::Relaxed);
         Self::record_dependency(key.clone());
         Ok(Some(memo.changed_at))
     }
@@ -329,7 +396,8 @@ impl QueryRuntime {
         extra_span_start: usize,
     ) -> (Revision, bool) {
         let cur_rev = self.current_revision();
-        let mut guard = self.memos.write().unwrap();
+        let h = query_key_hash(&key);
+        let mut guard = self.memo_shard(h).write().unwrap();
 
         let (changed_at, early_cutoff) = if let Some(prev) = guard.get(&key) {
             if prev.value_fingerprint == value_fingerprint
@@ -364,14 +432,11 @@ impl QueryRuntime {
         drop(guard);
         self.dirty.store(true, Ordering::Relaxed);
 
-        {
-            let mut st = self.stats.lock().unwrap();
-            st.executed += 1;
-            if early_cutoff {
-                st.early_cutoffs += 1;
-            }
-            st.reexecuted_queries.push(key.clone());
+        self.stats.executed.fetch_add(1, Ordering::Relaxed);
+        if early_cutoff {
+            self.stats.early_cutoffs.fetch_add(1, Ordering::Relaxed);
         }
+        self.stats.push_reexecuted(h, key.clone());
         Self::record_dependency(key);
         (changed_at, early_cutoff)
     }
@@ -386,7 +451,8 @@ impl QueryRuntime {
     ) -> (Revision, bool) {
         let key = QueryKey::FileSource(module_id);
         let cur_rev = self.current_revision();
-        let mut guard = self.memos.write().unwrap();
+        let h = query_key_hash(&key);
+        let mut guard = self.memo_shard(h).write().unwrap();
 
         let (changed_at, unchanged) = if let Some(prev) = guard.get(&key) {
             if prev.value_fingerprint == content_fp && prev.diagnostics == diagnostics {
@@ -414,16 +480,49 @@ impl QueryRuntime {
             self.dirty.store(true, Ordering::Relaxed);
         }
 
-        {
-            let mut st = self.stats.lock().unwrap();
-            if unchanged {
-                st.green_hits += 1;
-            } else {
-                st.executed += 1;
-                st.reexecuted_queries.push(key.clone());
-            }
+        if unchanged {
+            self.stats.green_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.stats.executed.fetch_add(1, Ordering::Relaxed);
+            self.stats.push_reexecuted(h, key.clone());
         }
         Self::record_dependency(key);
         (changed_at, unchanged)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn sharded_query_runtime_concurrent_writes_and_reads_are_exact() {
+        let rt = Arc::new(QueryRuntime::new(Revision(1)));
+        let threads = 8u32;
+        let per_thread = 100u32;
+
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let rt = Arc::clone(&rt);
+                s.spawn(move || {
+                    for i in 0..per_thread {
+                        let mid = ModuleId(t * 1000 + i);
+                        let key = QueryKey::ParseModule(mid);
+                        let fp = Fingerprint(mid.0 as u64 + 1, 0);
+                        rt.record_execution(key.clone(), fp, Vec::new(), Vec::new(), i as usize);
+                        let memo = rt.get_memo(&key).expect("memo must exist");
+                        assert_eq!(memo.value_fingerprint, fp);
+                        assert_eq!(memo.extra_span_start, i as usize);
+                    }
+                });
+            }
+        });
+
+        let stats = rt.snapshot_stats();
+        assert_eq!(stats.executed, (threads * per_thread) as usize);
+        assert_eq!(stats.reexecuted_queries.len(), (threads * per_thread) as usize);
+        assert_eq!(rt.snapshot_memos().len(), (threads * per_thread) as usize);
+    }
+}
+

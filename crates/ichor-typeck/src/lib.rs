@@ -331,9 +331,9 @@ pub struct TypedProgram {
     pub functions: HashMap<String, FnSig>,
     pub statics: HashMap<String, StaticInfo>,
     pub trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo>,
-    pub expr_types: HashMap<usize, Type>,
+    pub expr_types: HashMap<(ModuleId, LocalExprId), Type>,
     pub pattern_binding_types: HashMap<(Span, String), Type>,
-    pub method_resolutions: HashMap<usize, (String, Option<bool>)>,
+    pub method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
     pub warnings: Vec<Diagnostic>,
     pub lowered_program: Option<Program>,
     pub effects: HashMap<String, EffectInfo>,
@@ -406,7 +406,7 @@ pub fn check_single_fn(
     functions: &HashMap<String, FnSig>,
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     let mut checker = FnChecker::new(
         structs,
         functions,
@@ -428,7 +428,7 @@ pub fn check_single_fn_with_env(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     let mut checker = FnChecker::new_with_env(
         structs,
         functions,
@@ -449,7 +449,7 @@ pub fn check_single_static(
     functions: &HashMap<String, FnSig>,
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     check_single_static_inner(st, structs, functions, statics, trait_impls, None)
 }
 
@@ -461,7 +461,7 @@ pub fn check_single_static_with_env(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     check_single_static_inner(st, structs, functions, statics, trait_impls, Some(env))
 }
 
@@ -472,7 +472,7 @@ fn check_single_static_inner(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: Option<&TypeEnv>,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     let Some(info) = statics.get(&st.name) else {
         return (HashMap::new(), Vec::new());
     };
@@ -510,7 +510,7 @@ pub fn check_single_const_with_env(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
-) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
     let Some(info) = statics.get(&c.name) else {
         return (HashMap::new(), Vec::new());
     };
@@ -2065,10 +2065,28 @@ fn check_program_impl(
         structs.insert(frame_name, sinfo);
     }
 
-    // Pass 2: check static/const initializers, impl methods, and function bodies
-    let mut expr_types = HashMap::new();
+    // Pass 2: check static/const initializers, and package impl methods + free functions
+    // into a unified parallel work queue.
+    let mut expr_types: HashMap<(ModuleId, LocalExprId), Type> = HashMap::new();
     let mut pattern_binding_types = HashMap::new();
+    let mut method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)> =
+        HashMap::new();
     let mut warnings = Vec::new();
+
+    struct ImplMethodCtx {
+        self_ty: Type,
+        target_name: String,
+        impl_tparams: Vec<String>,
+        assoc_map: HashMap<String, Type>,
+    }
+    enum BodyWorkItem<'a> {
+        Function(&'a FnDef),
+        ImplMethod { method: &'a FnDef, ctx_idx: usize },
+    }
+
+    let mut impl_contexts: Vec<ImplMethodCtx> = Vec::new();
+    let mut work_items: Vec<BodyWorkItem<'_>> = Vec::new();
+
     for &(idx, item) in &flat_items {
         if let Item::Static(st) = item {
             if should_report(idx) {
@@ -2105,6 +2123,7 @@ fn check_program_impl(
                     }
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
+                    method_resolutions.extend(checker.method_resolutions);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
@@ -2134,12 +2153,13 @@ fn check_program_impl(
                     }
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
+                    method_resolutions.extend(checker.method_resolutions);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
             }
         } else if let Item::Impl(imp) = item {
-            if should_report(idx) {
+            if should_report(idx) && !imp.methods.is_empty() {
                 let impl_tparams: Vec<String> = imp.generics.iter().map(generic_param_name).collect();
                 let self_ty = resolve_type_in_ctx(&imp.target_type, &structs, &env, &impl_tparams, None, None)
                     .unwrap_or(Type::Error);
@@ -2152,98 +2172,139 @@ fn check_program_impl(
                         assoc_map.insert(ta.name.clone(), resolved);
                     }
                 }
+                let ctx_idx = impl_contexts.len();
+                impl_contexts.push(ImplMethodCtx {
+                    self_ty,
+                    target_name,
+                    impl_tparams,
+                    assoc_map,
+                });
                 for m in &imp.methods {
-                    let mut checker = FnChecker::new_with_env(
-                        &structs,
-                        &functions,
-                        &statics,
-                        &trait_impls,
-                        Some(&env),
-                        &m.name,
-                        m.is_unsafe,
-                    );
-                    // Seed method available effects strictly from `m.needs` (not top-level `env.fn_needs`)
-                    checker.available_effects = m
-                        .needs
-                        .iter()
-                        .filter_map(|p| p.last().cloned())
-                        .collect();
-                    checker.self_type = Some(self_ty.clone());
-                    checker.assoc_types = assoc_map.clone();
-                    for g in &impl_tparams {
-                        checker.type_params.push(g.clone());
-                    }
-                    for g in &m.generics {
-                        let gname = generic_param_name(g);
-                        if !checker.type_params.contains(&gname) {
-                            checker.type_params.push(gname);
-                        }
-                    }
-                    if let Some(sig) = env.impl_methods.get(&(target_name.clone(), m.name.clone())) {
-                        checker.expected_return = sig.return_type.clone();
-                        checker.in_async_fn = sig.is_async;
-                        checker.check_method(m, sig);
-                    }
-                    expr_types.extend(checker.expr_types);
-                    pattern_binding_types.extend(checker.pattern_binding_types);
-                    warnings.extend(checker.warnings);
-                    errors.extend(checker.errors);
+                    work_items.push(BodyWorkItem::ImplMethod { method: m, ctx_idx });
                 }
+            }
+        } else if let Item::Function(f) = item {
+            if should_report(idx) {
+                work_items.push(BodyWorkItem::Function(f));
             }
         }
     }
 
-    let mut method_resolutions = HashMap::new();
-    let fns: Vec<&FnDef> = flat_items
-        .iter()
-        .filter_map(|&(idx, it)| match it {
-            Item::Function(f) if should_report(idx) => Some(f),
-            _ => None,
-        })
-        .collect();
+    let check_work_item = |item: &BodyWorkItem<'_>,
+                           impl_ctxs: &[ImplMethodCtx],
+                           structs_ref: &HashMap<String, StructInfo>,
+                           funcs_ref: &HashMap<String, FnSig>,
+                           statics_ref: &HashMap<String, StaticInfo>,
+                           impls_ref: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+                           env_ref: &TypeEnv,
+                           local_types: &mut HashMap<(ModuleId, LocalExprId), Type>,
+                           local_pat_types: &mut HashMap<(Span, String), Type>,
+                           local_methods: &mut HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+                           local_warnings: &mut Vec<Diagnostic>,
+                           local_errs: &mut Vec<Diagnostic>| {
+        match item {
+            BodyWorkItem::Function(f) => {
+                let mut checker = FnChecker::new_with_env(
+                    structs_ref,
+                    funcs_ref,
+                    statics_ref,
+                    impls_ref,
+                    Some(env_ref),
+                    &f.name,
+                    f.is_unsafe,
+                );
+                checker.check_fn(f);
+                local_types.extend(checker.expr_types);
+                local_pat_types.extend(checker.pattern_binding_types);
+                local_methods.extend(checker.method_resolutions);
+                local_warnings.extend(checker.warnings);
+                local_errs.extend(checker.errors);
+            }
+            BodyWorkItem::ImplMethod { method: m, ctx_idx } => {
+                let ctx = &impl_ctxs[*ctx_idx];
+                let mut checker = FnChecker::new_with_env(
+                    structs_ref,
+                    funcs_ref,
+                    statics_ref,
+                    impls_ref,
+                    Some(env_ref),
+                    &m.name,
+                    m.is_unsafe,
+                );
+                // Seed method available effects strictly from `m.needs` (not top-level `env.fn_needs`)
+                checker.available_effects = m
+                    .needs
+                    .iter()
+                    .filter_map(|p| p.last().cloned())
+                    .collect();
+                checker.self_type = Some(ctx.self_ty.clone());
+                checker.assoc_types = ctx.assoc_map.clone();
+                for g in &ctx.impl_tparams {
+                    checker.type_params.push(g.clone());
+                }
+                for g in &m.generics {
+                    let gname = generic_param_name(g);
+                    if !checker.type_params.contains(&gname) {
+                        checker.type_params.push(gname);
+                    }
+                }
+                if let Some(sig) = env_ref.impl_methods.get(&(ctx.target_name.clone(), m.name.clone())) {
+                    checker.expected_return = sig.return_type.clone();
+                    checker.in_async_fn = sig.is_async;
+                    checker.check_method(m, sig);
+                }
+                local_types.extend(checker.expr_types);
+                local_pat_types.extend(checker.pattern_binding_types);
+                local_methods.extend(checker.method_resolutions);
+                local_warnings.extend(checker.warnings);
+                local_errs.extend(checker.errors);
+            }
+        }
+    };
 
-    if fns.len() >= 32 {
+    if work_items.len() >= 32 {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(fns.len());
-        let chunk_size = (fns.len() + num_threads - 1) / num_threads;
+            .min(work_items.len());
+        let chunk_size = (work_items.len() + num_threads - 1) / num_threads;
         let results: Vec<(
-            HashMap<usize, Type>,
+            HashMap<(ModuleId, LocalExprId), Type>,
             HashMap<(Span, String), Type>,
-            HashMap<usize, (String, Option<bool>)>,
+            HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
             Vec<Diagnostic>,
             Vec<Diagnostic>,
         )> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for chunk in fns.chunks(chunk_size) {
+            for chunk in work_items.chunks(chunk_size) {
+                let impl_ctxs_ref = &impl_contexts;
                 let structs_ref = &structs;
                 let funcs_ref = &functions;
                 let statics_ref = &statics;
                 let impls_ref = &trait_impls;
                 let env_ref = &env;
+                let check_fn_ref = &check_work_item;
                 handles.push(scope.spawn(move || {
                     let mut local_types = HashMap::new();
                     let mut local_pat_types = HashMap::new();
                     let mut local_methods = HashMap::new();
                     let mut local_warnings = Vec::new();
                     let mut local_errs = Vec::new();
-                    for f in chunk {
-                        let mut checker = FnChecker::new_with_env(
+                    for item in chunk {
+                        check_fn_ref(
+                            item,
+                            impl_ctxs_ref,
                             structs_ref,
                             funcs_ref,
                             statics_ref,
                             impls_ref,
-                            Some(env_ref),
-                            &f.name,
-                            f.is_unsafe,
+                            env_ref,
+                            &mut local_types,
+                            &mut local_pat_types,
+                            &mut local_methods,
+                            &mut local_warnings,
+                            &mut local_errs,
                         );
-                        checker.check_fn(f);
-                        local_types.extend(checker.expr_types);
-                        local_pat_types.extend(checker.pattern_binding_types);
-                        local_methods.extend(checker.method_resolutions);
-                        local_warnings.extend(checker.warnings);
-                        local_errs.extend(checker.errors);
                     }
                     (local_types, local_pat_types, local_methods, local_warnings, local_errs)
                 }));
@@ -2258,22 +2319,21 @@ fn check_program_impl(
             errors.extend(le);
         }
     } else {
-        for f in fns {
-            let mut checker = FnChecker::new_with_env(
+        for item in &work_items {
+            check_work_item(
+                item,
+                &impl_contexts,
                 &structs,
                 &functions,
                 &statics,
                 &trait_impls,
-                Some(&env),
-                &f.name,
-                f.is_unsafe,
+                &env,
+                &mut expr_types,
+                &mut pattern_binding_types,
+                &mut method_resolutions,
+                &mut warnings,
+                &mut errors,
             );
-            checker.check_fn(f);
-            expr_types.extend(checker.expr_types);
-            pattern_binding_types.extend(checker.pattern_binding_types);
-            method_resolutions.extend(checker.method_resolutions);
-            warnings.extend(checker.warnings);
-            errors.extend(checker.errors);
         }
     }
 
@@ -2305,7 +2365,7 @@ const MAX_EFFECT_MONO_DEPTH: usize = 32;
 
 fn check_effect_mono_recursion_depth(
     program: &Program,
-    expr_types: &HashMap<usize, Type>,
+    expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     env: &TypeEnv,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -2323,7 +2383,7 @@ fn check_effect_mono_recursion_depth(
         handlers: &HashMap<String, String>,
         depth: usize,
         fn_defs: &HashMap<&'a str, &'a FnDef>,
-        expr_types: &HashMap<usize, Type>,
+        expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
         env: &TypeEnv,
         visited: &mut HashSet<(String, Vec<(String, String)>)>,
         errors: &mut Vec<Diagnostic>,
@@ -2379,7 +2439,7 @@ fn check_effect_mono_recursion_depth(
         handlers: &HashMap<String, String>,
         depth: usize,
         fn_defs: &HashMap<&'a str, &'a FnDef>,
-        expr_types: &HashMap<usize, Type>,
+        expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
         env: &TypeEnv,
         visited: &mut HashSet<(String, Vec<(String, String)>)>,
         errors: &mut Vec<Diagnostic>,
@@ -2391,7 +2451,7 @@ fn check_effect_mono_recursion_depth(
                     walk_expr(be, handlers, depth, fn_defs, expr_types, env, visited, errors);
                     if let Some(ename) = eff_path.last() {
                         if let Some(htype) =
-                            expr_types.get(&be.id).and_then(extract_handler_type_name)
+                            expr_types.get(&be.key()).and_then(extract_handler_type_name)
                         {
                             inner.insert(ename.clone(), htype);
                         }
@@ -2873,9 +2933,9 @@ struct FnChecker<'a> {
     in_async_fn: bool,
     return_type_span: Option<Span>,
     scopes: Vec<HashMap<String, Type>>,
-    expr_types: HashMap<usize, Type>,
+    expr_types: HashMap<(ModuleId, LocalExprId), Type>,
     pattern_binding_types: HashMap<(Span, String), Type>,
-    method_resolutions: HashMap<usize, (String, Option<bool>)>,
+    method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
     warnings: Vec<Diagnostic>,
     errors: Vec<Diagnostic>,
     loop_depth: usize,
@@ -3054,7 +3114,7 @@ impl<'a> FnChecker<'a> {
                     diverges = true;
                 }
                 StmtKind::Expr(e) => {
-                    if self.expr_types.get(&e.id) == Some(&Type::Never) {
+                    if self.expr_types.get(&e.key()) == Some(&Type::Never) {
                         diverges = true;
                     }
                 }
@@ -4281,7 +4341,7 @@ impl<'a> FnChecker<'a> {
                 if let Some(ref mut captured) = self.async_frame_locals {
                     if !matches!(&fut_ty, Type::Struct(s) if s == "__YieldNow") {
                         captured.push((
-                            format!("__await_{}", inner.id),
+                            format!("__await_{}_{}", inner.module_id.0, inner.id.0),
                             fut_ty.clone(),
                             inner.span,
                         ));
@@ -4421,7 +4481,7 @@ impl<'a> FnChecker<'a> {
                 receiver,
                 method,
                 args,
-            } => self.check_method_call(expr.id, receiver, method, args, expected, expr.span),
+            } => self.check_method_call(expr.key(), receiver, method, args, expected, expr.span),
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
@@ -4800,7 +4860,7 @@ impl<'a> FnChecker<'a> {
                 body_ty
             }
         };
-        self.expr_types.insert(expr.id, ty.clone());
+        self.expr_types.insert(expr.key(), ty.clone());
         ty
     }
 
@@ -7059,7 +7119,7 @@ impl<'a> FnChecker<'a> {
 
     fn check_method_call(
         &mut self,
-        expr_id: usize,
+        expr_id: (ModuleId, LocalExprId),
         receiver: &Expr,
         method: &str,
         args: &[Expr],

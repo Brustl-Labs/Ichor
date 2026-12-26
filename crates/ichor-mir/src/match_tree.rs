@@ -57,7 +57,7 @@ impl<'a> MirBuilder<'a> {
         let scrut_ty = self
             .typed
             .expr_types
-            .get(&scrutinee.id)
+            .get(&scrutinee.key())
             .cloned()
             .unwrap_or(Type::Unit);
         let scrut_op = self.lower_expr(scrutinee);
@@ -1276,6 +1276,7 @@ enum ScalarRel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ichor_ast::{LocalExprId, ModuleId};
     use ichor_ast::{
         Block, ExprKind, FnDef, Item, Param, ParamMode, Program, Stmt, StmtKind, Visibility,
     };
@@ -1340,10 +1341,10 @@ mod tests {
         );
 
         let mut expr_types = HashMap::new();
-        expr_types.insert(1, Type::Enum("E".to_string())); // scrutinee `x`
-        expr_types.insert(2, Type::I64); // arm 0 body `v`
-        expr_types.insert(3, Type::I64); // arm 1 body `0`
-        expr_types.insert(4, Type::I64); // match expr
+        expr_types.insert((ModuleId::ROOT, LocalExprId(1)), Type::Enum("E".to_string())); // scrutinee `x`
+        expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::I64); // arm 0 body `v`
+        expr_types.insert((ModuleId::ROOT, LocalExprId(3)), Type::I64); // arm 1 body `0`
+        expr_types.insert((ModuleId::ROOT, LocalExprId(4)), Type::I64); // match expr
 
         let typed = TypedProgram {
             structs: HashMap::new(),
@@ -1362,10 +1363,12 @@ mod tests {
         };
 
         let match_expr = Expr {
-            id: 4,
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(4),
             kind: ExprKind::Match {
                 scrutinee: Box::new(Expr {
-                    id: 1,
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(1),
                     kind: ExprKind::Ident("x".to_string()),
                     span: Default::default(),
                 }),
@@ -1404,7 +1407,8 @@ mod tests {
                         },
                         guard: None,
                         body: Expr {
-                            id: 2,
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(2),
                             kind: ExprKind::Ident("v".to_string()),
                             span: Default::default(),
                         },
@@ -1417,7 +1421,8 @@ mod tests {
                         },
                         guard: None,
                         body: Expr {
-                            id: 3,
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(3),
                             kind: ExprKind::IntLit(0),
                             span: Default::default(),
                         },

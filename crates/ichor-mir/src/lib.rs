@@ -1185,7 +1185,7 @@ impl<'a> MirBuilder<'a> {
         match &expr.kind {
             ExprKind::Ident(name) => Some((name.clone(), Vec::new())),
             ExprKind::Deref(inner) => {
-                let inner_ty = self.typed.expr_types.get(&inner.id)?;
+                let inner_ty = self.typed.expr_types.get(&inner.key())?;
                 if matches!(inner_ty, Type::Box(_)) {
                     let (root, mut path) = self.extract_owned_place_path(inner)?;
                     path.push(MirPlaceProj::Deref);
@@ -1195,7 +1195,7 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ExprKind::FieldAccess { base, field } => {
-                let base_ty = self.typed.expr_types.get(&base.id)?;
+                let base_ty = self.typed.expr_types.get(&base.key())?;
                 match base_ty {
                     Type::Struct(_) => {
                         let (root, mut path) = self.extract_owned_place_path(base)?;
@@ -1403,7 +1403,7 @@ impl<'a> MirBuilder<'a> {
                 let ty = self
                     .typed
                     .expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let val = self.lower_expr(init);
@@ -1421,7 +1421,7 @@ impl<'a> MirBuilder<'a> {
                 let target_ty = self
                     .typed
                     .expr_types
-                    .get(&target.id)
+                    .get(&target.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 // If reassigning a droppable owned place, drop its currently live parts first
@@ -1446,7 +1446,7 @@ impl<'a> MirBuilder<'a> {
                 let ty = self
                     .typed
                     .expr_types
-                    .get(&e.id)
+                    .get(&e.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if ty.needs_drop(&self.typed.structs) {
@@ -1580,7 +1580,7 @@ impl<'a> MirBuilder<'a> {
                 let ty = self
                     .typed
                     .expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let val = self.lower_expr(init);
@@ -1663,7 +1663,7 @@ impl<'a> MirBuilder<'a> {
                         let ty = self
                             .typed
                             .expr_types
-                            .get(&inner.id)
+                            .get(&inner.key())
                             .cloned()
                             .unwrap_or(Type::I64);
                         let tmp = self.alloc_temp(ty);
@@ -1676,7 +1676,7 @@ impl<'a> MirBuilder<'a> {
                 let base_ty = self
                     .typed
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let (struct_name, through_ptr) = match &base_ty {
@@ -1701,7 +1701,7 @@ impl<'a> MirBuilder<'a> {
                 let base_ty = self
                     .typed
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let through_ptr =
@@ -1737,7 +1737,7 @@ impl<'a> MirBuilder<'a> {
                 let ty = self
                     .typed
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::I64);
                 let val = self.lower_expr(expr);
@@ -1760,7 +1760,7 @@ impl<'a> MirBuilder<'a> {
                 let ty = self
                     .typed
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::I64);
                 let place = self.lower_place(expr);
@@ -1779,7 +1779,7 @@ impl<'a> MirBuilder<'a> {
         let ty = self
             .typed
             .expr_types
-            .get(&expr.id)
+            .get(&expr.key())
             .cloned()
             .unwrap_or(Type::Unit);
 
@@ -1932,7 +1932,7 @@ impl<'a> MirBuilder<'a> {
                     let fut_ty = self
                         .typed
                         .expr_types
-                        .get(&args[0].id)
+                        .get(&args[0].key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let fut_op = self.lower_expr(&args[0]);
@@ -2033,7 +2033,7 @@ impl<'a> MirBuilder<'a> {
                         let ch_ty = self
                             .typed
                             .expr_types
-                            .get(&ch_arg.id)
+                            .get(&ch_arg.key())
                             .cloned()
                             .unwrap_or(Type::U64);
                         let ch_op = self.lower_expr(ch_arg);
@@ -2093,7 +2093,7 @@ impl<'a> MirBuilder<'a> {
                         let val_ty = self
                             .typed
                             .expr_types
-                            .get(&val_arg.id)
+                            .get(&val_arg.key())
                             .cloned()
                             .unwrap_or(Type::I64);
                         let val_op = self.lower_expr(val_arg);
@@ -2154,7 +2154,7 @@ impl<'a> MirBuilder<'a> {
                     .enumerate()
                     .map(|(idx, a)| {
                         let op = self.lower_expr(a);
-                        let arg_ty = self.typed.expr_types.get(&a.id);
+                        let arg_ty = self.typed.expr_types.get(&a.key());
                         if matches!(arg_ty, Some(Type::Str))
                             && matches!(
                                 param_tys.get(idx),
@@ -2461,7 +2461,7 @@ impl<'a> MirBuilder<'a> {
                 args,
                 ..
             } => {
-                let Some((callee, autoref)) = self.typed.method_resolutions.get(&expr.id).cloned()
+                let Some((callee, autoref)) = self.typed.method_resolutions.get(&expr.key()).cloned()
                 else {
                     return Operand::Unit;
                 };
@@ -2470,7 +2470,7 @@ impl<'a> MirBuilder<'a> {
                     let recv_ty = self
                         .typed
                         .expr_types
-                        .get(&receiver.id)
+                        .get(&receiver.key())
                         .cloned()
                         .unwrap_or(Type::I64);
                     let ref_tmp = self.alloc_temp(Type::Ref {
@@ -2518,14 +2518,14 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::CallExpr { callee, args } => {
                 if let Some((call_fn, autoref)) =
-                    self.typed.method_resolutions.get(&expr.id).cloned()
+                    self.typed.method_resolutions.get(&expr.key()).cloned()
                 {
                     let recv_op = if let Some(is_mut) = autoref {
                         let place = self.lower_place(callee);
                         let recv_ty = self
                             .typed
                             .expr_types
-                            .get(&callee.id)
+                            .get(&callee.key())
                             .cloned()
                             .unwrap_or(Type::I64);
                         let ref_tmp = self.alloc_temp(Type::Ref {
@@ -2587,7 +2587,7 @@ impl<'a> MirBuilder<'a> {
                 let fut_ty = self
                     .typed
                     .expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let fut_op = self.lower_expr(inner);
@@ -2827,7 +2827,7 @@ impl<'a> MirBuilder<'a> {
                     let binding_ty = self
                         .typed
                         .expr_types
-                        .get(&binding_expr.id)
+                        .get(&binding_expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let is_ref = matches!(binding_ty, Type::Ref { .. });
@@ -2892,7 +2892,7 @@ impl<'a> MirBuilder<'a> {
         }
 
         let arr_len_from_ref = |expr: &Expr| -> usize {
-            match self.typed.expr_types.get(&expr.id) {
+            match self.typed.expr_types.get(&expr.key()) {
                 Some(Type::Ref { inner, .. }) => match inner.as_ref() {
                     Type::Array { len, .. } => *len,
                     _ => 0,
@@ -2920,7 +2920,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[2].id)
+                    .get(&args[2].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let base_ptr = self.lower_expr(&args[0]);
@@ -2941,7 +2941,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[3].id)
+                    .get(&args[3].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let base_ptr = self.lower_expr(&args[0]);
@@ -2974,7 +2974,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[0].id)
+                    .get(&args[0].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 SimdOp::ToArray {
@@ -2986,7 +2986,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[0].id)
+                    .get(&args[0].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 SimdOp::Extract {
@@ -3020,7 +3020,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[0].id)
+                    .get(&args[0].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 SimdOp::Cmp {
@@ -3037,7 +3037,7 @@ impl<'a> MirBuilder<'a> {
                 vec_ty: ty.clone(),
             },
             "simd_any" | "simd_all" | "simd_bitmask" => {
-                let lanes = match self.typed.expr_types.get(&args[0].id) {
+                let lanes = match self.typed.expr_types.get(&args[0].key()) {
                     Some(Type::Simd { lanes, .. }) => *lanes,
                     _ => 4,
                 };
@@ -3067,7 +3067,7 @@ impl<'a> MirBuilder<'a> {
                 let vec_ty = self
                     .typed
                     .expr_types
-                    .get(&args[0].id)
+                    .get(&args[0].key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 SimdOp::Reduce {
@@ -3232,7 +3232,7 @@ impl<'a> MirBuilder<'a> {
         let inner_ty = self
             .typed
             .expr_types
-            .get(&inner.id)
+            .get(&inner.key())
             .cloned()
             .unwrap_or(Type::Unit);
         let val_op = self.lower_expr(inner);

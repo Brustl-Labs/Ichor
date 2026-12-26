@@ -1293,3 +1293,170 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn manifest_and_external_mod_projects_route_through_query_frontend_with_caps_and_visibility() {
+    let dir = make_temp_dir("manifest_and_mod_query_route");
+    let src_dir = dir.join("src");
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    // Manifest with a third-party dependency granted `unsafe = true` but NOT `ffi`
+    let dep_src_dir = dir.join("deps/ffi_dep/src");
+    std::fs::create_dir_all(&dep_src_dir).unwrap();
+    std::fs::write(
+        dir.join("ichor.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nffi_dep = { path = \"deps/ffi_dep\", unsafe = true }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deps/ffi_dep/ichor.toml"),
+        "[package]\nname = \"ffi_dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep_src_dir.join("lib.ichor"),
+        "extern \"C\" fn labs(x: i64) -> i64;\npub fn get_abs(x: i64) -> i64 { return unsafe { labs(x) }; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("helper.ichor"),
+        "pub fn public_add(a: i64, b: i64) -> i64 { a + b }\nfn secret_fn() -> i64 { 42 }\n",
+    )
+    .unwrap();
+    let main_f = src_dir.join("main.ichor");
+    std::fs::write(
+        &main_f,
+        "mod helper;\nfn main() -> i64 { public_add(1, 2) }\n",
+    )
+    .unwrap();
+
+    // Cold run: must route through ichor-query (non-zero executed queries) and pass
+    let (_t1, stats1) = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect("valid manifest + external mod project should pass");
+    assert!(
+        stats1.executed > 0,
+        "manifest + external mod project must execute through ichor-query, got {:?}",
+        stats1
+    );
+
+    // Warm run: must load disk cache and hit green queries
+    let (_t2, stats2) = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect("warm manifest + external mod project should pass");
+    assert!(stats2.disk_cache_loaded, "expected warm disk cache load");
+    assert!(
+        stats2.green_hits > 0,
+        "expected green query hits on warm run, got {:?}",
+        stats2
+    );
+
+    // External `mod` private item access must still emit E0265 on both cold & warm cache
+    std::fs::write(
+        &main_f,
+        "mod helper;\nfn main() -> i64 { secret_fn() }\n",
+    )
+    .unwrap();
+    let vis_err_1 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect_err("private item in external mod must fail with E0265");
+    assert!(
+        vis_err_1.iter().any(|d| d.code == "E0265"),
+        "expected E0265, got {:?}",
+        vis_err_1
+    );
+    let vis_err_2 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect_err("warm check must still emit E0265 for private external mod item");
+    assert!(
+        vis_err_2.iter().any(|d| d.code == "E0265"),
+        "expected E0265 on warm run, got {:?}",
+        vis_err_2
+    );
+
+    // Manifest PackageGraph import + capability violation (ungranted FFI in dependency) must emit E0502
+    std::fs::write(
+        &main_f,
+        "import ffi_dep;\nmod helper;\nfn main() -> i64 { get_abs(-5) + public_add(1, 2) }\n",
+    )
+    .unwrap();
+    let cap_err_1 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect_err("ungranted FFI capability in dependency must fail with E0502");
+    assert!(
+        cap_err_1.iter().any(|d| d.code == "E0502"),
+        "expected capability diagnostic E0502, got {:?}",
+        cap_err_1
+    );
+    let cap_err_2 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect_err("warm check must still enforce capability rules");
+    assert!(
+        cap_err_2.iter().any(|d| d.code == "E0502"),
+        "expected capability diagnostic E0502 on warm run, got {:?}",
+        cap_err_2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_impl_method_typechecking_is_deterministic_across_100_methods() {
+    let mut src = String::from("struct Counter { val: i64 }\nimpl Counter {\n");
+    for i in 0..100 {
+        if i % 25 == 0 {
+            // Intentional type mismatch (returns bool instead of i64)
+            src.push_str(&format!("    fn m{}(&self) -> i64 {{ true }}\n", i));
+        } else {
+            src.push_str(&format!(
+                "    fn m{}(&self, x: i64) -> i64 {{ self.val + x + {} }}\n",
+                i, i
+            ));
+        }
+    }
+    src.push_str("}\nfn main() -> i64 { 0 }\n");
+
+    let tokens = ichor_lexer::lex(&src).expect("lex");
+    let prog = ichor_parser::parse_with_module_id(&tokens, ichor_ast::ModuleId(7)).expect("parse");
+
+    let (typed1, diags1) = ichor_typeck::check_program_lossy(&prog);
+    let (typed2, diags2) = ichor_typeck::check_program_lossy(&prog);
+
+    assert_eq!(diags1.len(), 4, "expected 4 deterministic errors: {:?}", diags1);
+    assert_eq!(diags1, diags2, "parallel impl method diagnostics must be deterministic");
+    // Verify monotonic span ordering across parallel chunks
+    for pair in diags1.windows(2) {
+        assert!(
+            pair[0].span.start < pair[1].span.start,
+            "diagnostics not in deterministic source order: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(
+        !typed1.expr_types.is_empty(),
+        "expected expr_types populated for parallel impl methods"
+    );
+    assert!(
+        typed1
+            .expr_types
+            .keys()
+            .all(|(mid, _)| *mid == ichor_ast::ModuleId(7) || *mid == ichor_ast::ModuleId::SYNTHETIC),
+        "all expr_types keys must carry ModuleId(7) or ModuleId::SYNTHETIC"
+    );
+    assert_eq!(typed1.expr_types.len(), typed2.expr_types.len());
+
+    // Also verify two separately parsed modules keep distinct ModuleId keys with overlapping LocalExprId(0..)
+    let t_a = ichor_lexer::lex("fn helper(x: i64) -> i64 { x + 1 }").expect("lex a");
+    let t_b = ichor_lexer::lex("fn main() -> i64 { helper(41) }").expect("lex b");
+    let p_a = ichor_parser::parse_with_module_id(&t_a, ichor_ast::ModuleId(7)).expect("parse a");
+    let p_b = ichor_parser::parse_with_module_id(&t_b, ichor_ast::ModuleId(8)).expect("parse b");
+    let mut combined = ichor_ast::Program { items: p_a.items };
+    combined.items.extend(p_b.items);
+    let (typed_ab, diags_ab) = ichor_typeck::check_program_lossy(&combined);
+    assert!(diags_ab.is_empty(), "unexpected errors: {:?}", diags_ab);
+    assert!(typed_ab
+        .expr_types
+        .keys()
+        .any(|(mid, _)| *mid == ichor_ast::ModuleId(7)));
+    assert!(typed_ab
+        .expr_types
+        .keys()
+        .any(|(mid, _)| *mid == ichor_ast::ModuleId(8)));
+}
+
