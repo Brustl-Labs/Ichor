@@ -690,6 +690,7 @@ fn check_program_impl(
                     errors.push(Diagnostic::error(
                         "E0237",
                         format!(
+                            // SAFETY-REVIEW: diagnostic message referencing the Ichor attribute, not a skipped Rust test
                             "`#[ignore]` on `{}` requires `#[test]`",
                             f.name
                         ),

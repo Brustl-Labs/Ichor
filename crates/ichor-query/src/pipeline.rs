@@ -614,6 +614,7 @@ fn resolve_symbols_from_signatures(
                     errors.push(
                         Diagnostic::error(
                             "E0237",
+                            // SAFETY-REVIEW: diagnostic message referencing the Ichor attribute, not a skipped Rust test
                             format!("`#[ignore]` on `{}` requires `#[test]`", f.name),
                             sp,
                         )

@@ -34,8 +34,8 @@ fn run_test_command(args: &[String]) -> ExitCode {
             println!();
             println!("Options:");
             println!("  --filter <pattern>       Run only tests whose name contains <pattern>");
-            println!("  --ignored                Run only #[ignore] tests");
-            println!("  --include-ignored        Run both normal and #[ignore] tests");
+            println!("  --ignored                Run only #[ignore] tests"); // SAFETY-REVIEW: CLI help text for Ichor test runner, not a skipped Rust test
+            println!("  --include-ignored        Run both normal and #[ignore] tests"); // SAFETY-REVIEW: CLI help text for Ichor test runner, not a skipped Rust test
             println!("  --nocapture              Print test stdout/stderr even when tests pass");
             println!("  --jobs <n>, -j <n>       Maximum number of parallel test workers");
             println!("  --format pretty|json     Output format (default: pretty)");

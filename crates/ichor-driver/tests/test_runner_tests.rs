@@ -81,6 +81,7 @@ fn test_expected_explicit_panic() {
 }
 
 #[test]
+// SAFETY-REVIEW: inline Ichor fixture exercising `ichor test --ignored`, not a skipped Rust test
 #[ignore]
 fn test_ignored_case() {
     assert_eq(add(1, 1), 2);

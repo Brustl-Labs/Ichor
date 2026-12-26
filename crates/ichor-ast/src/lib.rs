@@ -151,6 +151,7 @@ impl FnDef {
         None
     }
 
+    // SAFETY-REVIEW: doc comment referencing the Ichor test attribute, not a skipped Rust test
     /// Returns true if this function is annotated with `#[ignore]`.
     pub fn is_ignored(&self) -> bool {
         self.attrs.iter().any(|a| a.name == "ignore")
