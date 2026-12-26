@@ -190,6 +190,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0433", 433, "cranelift_obj_write_error", "Failed to write Cranelift object file", DiagnosticCategory::Codegen),
     err("E0434", 434, "cranelift_link_failed", "Failed to link Cranelift object file", DiagnosticCategory::Codegen),
     err("E0435", 435, "cranelift_link_invoke_error", "Failed to invoke linker for Cranelift object file", DiagnosticCategory::Codegen),
+    err("E0436", 436, "invalid_linker_override", "Specified linker override was not found or is not executable", DiagnosticCategory::Codegen),
 
     // --- Effect System (E0500..E0509) ---
     err("E0500", 500, "unhandled_effect", "Effect performed without a matching handler in scope", DiagnosticCategory::Effect),

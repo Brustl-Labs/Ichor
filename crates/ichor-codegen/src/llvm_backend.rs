@@ -2176,9 +2176,12 @@ pub fn compile_via_llvm(
     lto: LtoMode,
     pgo: &PgoMode,
     target: &TargetConfig,
-) -> Result<(), Diagnostic> {
+    resolved_linker: &crate::linker::ResolvedLinker,
+) -> Result<(u128, u128), Diagnostic> {
+    let codegen_start = std::time::Instant::now();
     let ll_ir = generate_llvm_ir_with_target(mir, target);
     let tmp_ll = output_path.with_extension("ichor.ll");
+    let tmp_o = output_path.with_extension("ichor.o");
     std::fs::write(&tmp_ll, &ll_ir).map_err(|e| {
         Diagnostic::error(
             "E0410",
@@ -2196,14 +2199,14 @@ pub fn compile_via_llvm(
 
     let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
 
-    let mut cmd = Command::new("clang");
-    cmd.arg("-Wno-override-module").arg(opt_flag);
+    let mut compile_cmd = Command::new("clang");
+    compile_cmd.arg("-Wno-override-module").arg(opt_flag);
 
     // Static target-cpu selection
     if let Some(cpu) = &target.target_cpu {
-        cmd.arg(format!("-march={}", cpu));
+        compile_cmd.arg(format!("-march={}", cpu));
     } else if opt_level >= 3 && !has_multiversion && target.target_features.is_empty() {
-        cmd.arg("-march=native");
+        compile_cmd.arg("-march=native");
     }
 
     // Static target-feature flags
@@ -2211,9 +2214,9 @@ pub fn compile_via_llvm(
         match parse_target_feature(raw) {
             Ok((enabled, _, clang_name)) => {
                 if enabled {
-                    cmd.arg(format!("-m{}", clang_name));
+                    compile_cmd.arg(format!("-m{}", clang_name));
                 } else {
-                    cmd.arg(format!("-mno-{}", clang_name));
+                    compile_cmd.arg(format!("-mno-{}", clang_name));
                 }
             }
             Err(msg) => {
@@ -2225,46 +2228,97 @@ pub fn compile_via_llvm(
 
     // Deterministic floating-point by default; only enable FP contraction on explicit opt-in
     if target.fast_math {
-        cmd.arg("-ffp-contract=fast");
+        compile_cmd.arg("-ffp-contract=fast");
     } else {
-        cmd.arg("-ffp-contract=off");
+        compile_cmd.arg("-ffp-contract=off");
     }
 
     if lto == LtoMode::Thin {
-        cmd.arg("-flto=thin");
+        compile_cmd.arg("-flto=thin");
     }
 
     match pgo {
         PgoMode::None => {}
         PgoMode::Generate(dir) => {
-            cmd.arg(format!("-fprofile-generate={}", dir.display()));
+            compile_cmd.arg(format!("-fprofile-generate={}", dir.display()));
         }
         PgoMode::Use(path) => {
-            cmd.arg(format!("-fprofile-use={}", path.display()));
+            compile_cmd.arg(format!("-fprofile-use={}", path.display()));
         }
     }
 
-    let status = cmd
+    let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_ll).output();
+    let _ = std::fs::remove_file(&tmp_ll);
+    let codegen_us = codegen_start.elapsed().as_micros();
+
+    match compile_status {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let _ = std::fs::remove_file(&tmp_o);
+            return Err(Diagnostic::error(
+                "E0411",
+                format!(
+                    "LLVM backend compilation failed (clang): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Span::dummy(),
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_o);
+            return Err(Diagnostic::error(
+                "E0412",
+                format!("failed to invoke `clang` for LLVM IR backend: {}", e),
+                Span::dummy(),
+            ));
+        }
+    }
+
+    let link_start = std::time::Instant::now();
+    let link_driver = if lto == LtoMode::None && !matches!(pgo, PgoMode::Generate(_)) {
+        crate::linker::find_link_driver(resolved_linker)
+    } else {
+        "clang"
+    };
+    let link_args =
+        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
+    let mut link_cmd = Command::new(link_driver);
+    if lto == LtoMode::Thin {
+        link_cmd.arg("-flto=thin");
+    }
+    if let PgoMode::Generate(dir) = pgo {
+        link_cmd.arg(format!("-fprofile-generate={}", dir.display()));
+    }
+    for arg in &link_args {
+        link_cmd.arg(arg);
+    }
+    let link_status = link_cmd
+        .arg(&tmp_o)
+        .arg("-lm")
         .arg("-o")
         .arg(output_path)
-        .arg(&tmp_ll)
-        .arg("-lm")
         .output();
-    let _ = std::fs::remove_file(&tmp_ll);
+    let link_us = link_start.elapsed().as_micros();
+    let _ = std::fs::remove_file(&tmp_o);
 
-    match status {
-        Ok(out) if out.status.success() => Ok(()),
+    match link_status {
+        Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
         Ok(out) => Err(Diagnostic::error(
             "E0411",
             format!(
-                "LLVM backend compilation failed (clang): {}",
+                "LLVM backend linking failed ({} with {}): {}",
+                link_driver,
+                resolved_linker.display_name,
                 String::from_utf8_lossy(&out.stderr)
             ),
             Span::dummy(),
         )),
         Err(e) => Err(Diagnostic::error(
             "E0412",
-            format!("failed to invoke `clang` for LLVM IR backend: {}", e),
+            format!(
+                "failed to invoke `{}` for LLVM IR linking: {}",
+                link_driver, e
+            ),
             Span::dummy(),
         )),
     }

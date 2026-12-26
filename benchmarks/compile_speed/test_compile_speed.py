@@ -122,6 +122,18 @@ class TestStatsAndParsing(unittest.TestCase):
         self.assertAlmostEqual(parsed["total_ms"], 241.847)
         self.assertFalse(parsed["cache_hit"])
 
+        with_link_line = (
+            "timings: lex=0.545ms parse=1.244ms typeck=2.137ms "
+            "borrowck=0.911ms mir=1.090ms codegen=150.000ms "
+            "link=12.500ms (linker=mold) total=168.427ms"
+        )
+        parsed_link = parse_ichor_timings(with_link_line)
+        self.assertIsNotNone(parsed_link)
+        assert parsed_link is not None
+        self.assertAlmostEqual(parsed_link["link_ms"], 12.5)
+        self.assertEqual(parsed_link["linker"], "mold")
+        self.assertAlmostEqual(parsed_link["total_ms"], 168.427)
+
         hit_line = "timings: total=1.234ms (incremental cache hit)"
         parsed_hit = parse_ichor_timings(hit_line)
         self.assertIsNotNone(parsed_hit)

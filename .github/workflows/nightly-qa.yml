@@ -1,0 +1,179 @@
+name: Nightly QA (Sanitizers & Extended Fuzzing)
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_duration_seconds:
+        description: 'Extended fuzzing duration per target in seconds'
+        required: false
+        default: '300'
+        type: string
+      fuzz_backend:
+        description: 'Fuzzing backend to run (both, libfuzzer, or afl)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - libfuzzer
+          - afl
+
+permissions:
+  contents: read
+
+jobs:
+  sanitize-asan-ubsan:
+    name: Sanitizers (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run ASan + UBSan verification
+        env:
+          CC: clang
+        run: ./scripts/verify.sh sanitize --mode=asan+ubsan --artifact-dir=artifacts/sanitize
+
+      - name: Upload sanitizer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-qa-asan-ubsan-logs
+          path: artifacts/sanitize
+          retention-days: 30
+          if-no-files-found: warn
+
+  sanitize-miri:
+    name: Sanitizers (Miri)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Run Miri verification
+        run: ./scripts/verify.sh sanitize --mode=miri --artifact-dir=artifacts/miri
+
+      - name: Upload Miri logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-qa-miri-logs
+          path: artifacts/miri
+          retention-days: 30
+          if-no-files-found: warn
+
+  fuzz-libfuzzer:
+    name: Nightly libFuzzer (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.fuzz_backend == 'both' || inputs.fuzz_backend == 'libfuzzer' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_lexer
+          - fuzz_parser
+          - fuzz_std_utf8
+          - fuzz_std_numeric
+          - fuzz_std_format
+          - fuzz_std_collections
+          - fuzz_typeck_grammar
+          - fuzz_borrowck_grammar
+          - fuzz_codegen_grammar
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache fuzz Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+
+      - name: Run extended libFuzzer session (ASan + UBSan)
+        env:
+          CC: clang
+          DURATION: ${{ inputs.fuzz_duration_seconds || '300' }}
+        run: |
+          ./scripts/verify.sh fuzz-nightly \
+            --backend=libfuzzer \
+            --target="${{ matrix.target }}" \
+            --duration="$DURATION" \
+            --sanitizer=asan+ubsan \
+            --artifact-dir="artifacts/fuzz-libfuzzer/${{ matrix.target }}"
+
+      - name: Upload libFuzzer crash inputs and sanitizer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-qa-libfuzzer-crash-${{ matrix.target }}
+          path: artifacts/fuzz-libfuzzer/${{ matrix.target }}
+          retention-days: 30
+          if-no-files-found: warn
+
+  fuzz-afl:
+    name: Nightly AFL++ (${{ matrix.target }})
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.fuzz_backend == 'both' || inputs.fuzz_backend == 'afl' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_lexer
+          - fuzz_parser
+          - fuzz_std_utf8
+          - fuzz_std_numeric
+          - fuzz_std_format
+          - fuzz_std_collections
+          - fuzz_typeck_grammar
+          - fuzz_borrowck_grammar
+          - fuzz_codegen_grammar
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++
+
+      - name: Run extended AFL++ session (ASan)
+        env:
+          DURATION: ${{ inputs.fuzz_duration_seconds || '300' }}
+        run: |
+          ./scripts/verify.sh fuzz-nightly \
+            --backend=afl \
+            --target="${{ matrix.target }}" \
+            --duration="$DURATION" \
+            --sanitizer=asan \
+            --artifact-dir="artifacts/fuzz-afl/${{ matrix.target }}"
+
+      - name: Upload AFL++ crash inputs and sanitizer logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-qa-afl-crash-${{ matrix.target }}
+          path: artifacts/fuzz-afl/${{ matrix.target }}
+          retention-days: 30
+          if-no-files-found: warn
