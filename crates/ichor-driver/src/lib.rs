@@ -1,6 +1,25 @@
+pub mod guide;
+pub mod inspect;
+pub mod scaffold;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+pub use guide::{
+    find_guide, list_guides, parse_guide_sections, render_guide_json, render_guide_list_json,
+    render_guide_list_text, render_guide_text, unknown_guide_error, GuideSection, GuideTopic,
+    EMBEDDED_GUIDES,
+};
+pub use inspect::{
+    extract_leading_doc_comment, locate_std_dir, map_target, render_map_json, render_map_text,
+    render_show_json, render_show_text, show_symbol, MapReport, ModuleMapEntry, ShowReport,
+    SymbolInfo, SymbolKind, SymbolSpanInfo,
+};
+pub use scaffold::{
+    format_new_project_summary, scaffold_new_project, NewProjectOptions, NewProjectResult,
+    ScaffoldMode,
+};
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
@@ -884,6 +903,94 @@ pub fn compile_package(
         .entry_file
         .clone();
     compile_file_with_graph(&entry, options, Some(&graph))
+}
+
+/// Resolves and compiles a runnable binary package from `manifest_path` (`ichor.toml`),
+/// supporting both single binary packages and workspaces with a binary member.
+pub fn compile_package_for_run(
+    manifest_path: &Path,
+    options: &CompileOptions,
+    resolve_opts: &ResolveOptions,
+) -> Result<(PathBuf, CompileResult), Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
+        .map_err(|d| vec![d])?;
+    let file_str = manifest_path.display().to_string();
+
+    let entry = if graph.is_workspace {
+        let mut bins: Vec<(String, PathBuf)> = Vec::new();
+        for name in &graph.workspace_members {
+            if let Some(pkg) = graph.packages.get(name) {
+                if pkg.entry_file.is_file() {
+                    let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
+                    if src.contains("fn main(") || src.contains("fn main (") {
+                        bins.push((pkg.name.clone(), pkg.entry_file.clone()));
+                    }
+                }
+            }
+        }
+        match bins.len() {
+            0 => {
+                return Err(vec![Diagnostic::error(
+                    "E0504",
+                    "workspace has no runnable binary member containing `fn main`",
+                    Span::dummy(),
+                )
+                .with_file(&file_str)
+                .with_note("run `ichor test --workspace` or pass a `.ichor` file directly", None)]);
+            }
+            1 => bins.remove(0).1,
+            _ => {
+                let names: Vec<String> = bins.iter().map(|(n, _)| n.clone()).collect();
+                return Err(vec![Diagnostic::error(
+                    "E0504",
+                    format!(
+                        "workspace has multiple binary members ({}); specify which `.ichor` entry file to run",
+                        names.join(", ")
+                    ),
+                    Span::dummy(),
+                )
+                .with_file(&file_str)]);
+            }
+        }
+    } else {
+        let pkg = graph.root_package().ok_or_else(|| {
+            vec![Diagnostic::error(
+                "E0504",
+                "manifest has no `[package]` table",
+                Span::dummy(),
+            )
+            .with_file(&file_str)]
+        })?;
+        if !pkg.entry_file.is_file() {
+            return Err(vec![Diagnostic::error(
+                "E0504",
+                format!(
+                    "package entry file `{}` does not exist",
+                    pkg.entry_file.display()
+                ),
+                Span::dummy(),
+            )
+            .with_file(&file_str)]);
+        }
+        let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
+        if !src.contains("fn main(") && !src.contains("fn main (") {
+            return Err(vec![Diagnostic::error(
+                "E0504",
+                format!(
+                    "package `{}` (`{}`) is a library with no `fn main` entry point",
+                    pkg.name,
+                    pkg.entry_file.display()
+                ),
+                Span::dummy(),
+            )
+            .with_file(&file_str)
+            .with_note("run `ichor test` or `ichor check` for library packages", None)]);
+        }
+        pkg.entry_file.clone()
+    };
+
+    let res = compile_file_with_graph(&entry, options, Some(&graph))?;
+    Ok((entry, res))
 }
 
 /// Audits a package rooted at `manifest_path` (`ichor.toml`), returning the resolved

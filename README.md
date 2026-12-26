@@ -25,8 +25,29 @@
 cargo build --release -p ichor-cli
 ```
 
-### Run an Ichor Program
+### Bootstrap a New Project & Discover APIs
 Ichor source files use the `.ichor` file extension.
+
+```bash
+# Scaffold, test, and run a new binary project in one flow
+./target/release/ichor new hello && cd hello
+../target/release/ichor test
+../target/release/ichor run
+
+# Scaffold a library or multi-package workspace
+./target/release/ichor new --lib mylib
+./target/release/ichor new --workspace myws
+
+# Read offline, version-matched language & CLI guides
+./target/release/ichor guide list
+./target/release/ichor guide ownership --json
+
+# Inspect live project & standard library APIs via the compiler frontend
+./target/release/ichor map --sig --json
+./target/release/ichor show vec_new --docs --source --json
+```
+
+### Run an Ichor Program
 
 ```bash
 # Fast Cranelift dev build (~40ms) with full ownership & RAII support
@@ -44,9 +65,14 @@ Ichor source files use the `.ichor` file extension.
 
 ### CLI Options
 ```text
-ichor build <file.ichor> [-o <out>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--lto=none|thin] [--pgo-generate[=<dir>]|--pgo-use=<path>] [--emit=tokens|ast|mir|layout|c|llvm-ir|clif] [--cache] [--timings]
-ichor run   <file.ichor> [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--timings]
-ichor check <file.ichor> [--timings]
+ichor new   <path> [--bin|--lib|--workspace] [--name <pkg>] [--force] [--no-agents]
+ichor guide [topic|list] [--json]
+ichor map   [path|std] [--sig] [--json]
+ichor show  <symbol> [--docs] [--source] [--path <dir|file>] [--json]
+ichor build [file.ichor | --workspace | --manifest-path <ichor.toml>] [-o <out>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--lto=none|thin] [--pgo-generate[=<dir>]|--pgo-use=<path>] [--emit=tokens|ast|mir|layout|c|llvm-ir|clif] [--cache] [--timings]
+ichor run   [file.ichor | --manifest-path <ichor.toml>] [--release|--dev] [--backend=auto|native|cranelift|llvm|c] [--opt=0|1|2|3] [--timings]
+ichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [--timings]
+ichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]
 ichor audit [path/to/ichor.toml] [--write-lock]
 ```
 

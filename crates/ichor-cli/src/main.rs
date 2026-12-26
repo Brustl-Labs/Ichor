@@ -3,12 +3,16 @@ use std::process::{Command, ExitCode};
 
 use ichor_driver::{
     audit_package, build_workspace, check_file_with_options, check_package,
-    check_package_with_options, collect_and_sort, compile_file, default_output_path,
-    discover_manifest, load_source_file, parse_target_feature, pkg_add, pkg_audit, pkg_fetch,
-    pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
-    render_diagnostics_formatted, test_workspace, toolchain_install, toolchain_pin, toolchain_show,
-    toolchain_verify, AddOptions, Backend, CheckOptions, ColorMode, CompileOptions, EmitKind,
-    LtoMode, OutputFormat, PgoMode, PublishOptions, RenderOptions, ResolveOptions,
+    check_package_with_options, collect_and_sort, compile_file, compile_package_for_run,
+    default_output_path, discover_manifest, find_guide, format_new_project_summary,
+    load_source_file, map_target, parse_target_feature, pkg_add, pkg_audit, pkg_fetch, pkg_info,
+    pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
+    render_diagnostics_formatted, render_guide_json, render_guide_list_json,
+    render_guide_list_text, render_guide_text, render_map_json, render_map_text, render_show_json,
+    render_show_text, scaffold_new_project, show_symbol, test_workspace, toolchain_install,
+    toolchain_pin, toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend,
+    CheckOptions, ColorMode, CompileOptions, EmitKind, LtoMode, NewProjectOptions, OutputFormat,
+    PgoMode, PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode,
     DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
@@ -53,8 +57,12 @@ fn print_usage() {
     eprintln!(
         "Ichor Compiler v0.1.0 — Fast, memory-safe systems programming language\n\n\
          USAGE:\n\
+         \tichor new   <path> [--bin|--lib|--workspace] [--name <pkg>] [--force] [--no-agents]\n\
+         \tichor guide [topic|list] [--json]\n\
+         \tichor map   [path|std] [--sig] [--json]\n\
+         \tichor show  <symbol> [--docs] [--source] [--path <dir|file>] [--json]\n\
          \tichor build [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
-         \tichor run   <file.ichor> [OPTIONS]\n\
+         \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
@@ -812,6 +820,294 @@ fn run_toolchain_command(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_new_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor new <path> [OPTIONS]\n\n\
+             OPTIONS:\n\
+             \t--bin           Create a binary project (default)\n\
+             \t--lib           Create a library project\n\
+             \t--workspace     Create a multi-package workspace layout\n\
+             \t--name <pkg>    Set the package name (default: target directory name)\n\
+             \t--force         Allow scaffolding into an existing non-empty directory\n\
+             \t--no-agents     Skip generating starter AGENTS.md instructions"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut dir: Option<PathBuf> = None;
+    let mut mode: Option<ScaffoldMode> = None;
+    let mut name: Option<String> = None;
+    let mut force = false;
+    let mut include_agents = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--bin" => {
+                if let Some(prev) = mode {
+                    if prev != ScaffoldMode::Bin {
+                        eprintln!("error: cannot combine `--bin` with `--lib` or `--workspace`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                mode = Some(ScaffoldMode::Bin);
+            }
+            "--lib" => {
+                if let Some(prev) = mode {
+                    if prev != ScaffoldMode::Lib {
+                        eprintln!("error: cannot combine `--lib` with `--bin` or `--workspace`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                mode = Some(ScaffoldMode::Lib);
+            }
+            "--workspace" => {
+                if let Some(prev) = mode {
+                    if prev != ScaffoldMode::Workspace {
+                        eprintln!("error: cannot combine `--workspace` with `--bin` or `--lib`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                mode = Some(ScaffoldMode::Workspace);
+            }
+            "--name" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--name` requires a package name (e.g. `ichor new hello --name my_app`)");
+                    return ExitCode::FAILURE;
+                }
+                name = Some(args[i + 1].clone());
+                i += 1;
+            }
+            a if a.starts_with("--name=") => {
+                name = Some(a.trim_start_matches("--name=").to_string());
+            }
+            "--force" => force = true,
+            "--agents" => include_agents = true,
+            "--no-agents" => include_agents = false,
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor new`", a);
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if dir.is_none() {
+                    dir = Some(PathBuf::from(pos));
+                } else {
+                    eprintln!("error: unexpected positional argument `{}` for `ichor new`", pos);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(target_dir) = dir else {
+        eprintln!(
+            "error: missing target directory for `ichor new`\n  hint: run `ichor new <path> [--bin|--lib|--workspace] [--name <pkg>]`"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut opts = NewProjectOptions::new(target_dir);
+    opts.mode = mode.unwrap_or(ScaffoldMode::Bin);
+    opts.name = name;
+    opts.force = force;
+    opts.include_agents = include_agents;
+
+    match scaffold_new_project(&opts) {
+        Ok(res) => {
+            print!("{}", format_new_project_summary(&res));
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_guide_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor guide [topic|list] [--json]\n\n\
+             OPTIONS:\n\
+             \t--json    Emit structured JSON metadata and sections"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut topic: Option<String> = None;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor guide`", a);
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if topic.is_none() {
+                    topic = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument `{}` for `ichor guide`", pos);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    match topic.as_deref() {
+        None | Some("list") => {
+            if json {
+                print!("{}", render_guide_list_json());
+            } else {
+                print!("{}", render_guide_list_text());
+            }
+            ExitCode::SUCCESS
+        }
+        Some(t) => match find_guide(t) {
+            Some(guide) => {
+                if json {
+                    print!("{}", render_guide_json(guide));
+                } else {
+                    print!("{}", render_guide_text(guide));
+                }
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("error: {}", unknown_guide_error(t));
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn run_map_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor map [path|std] [OPTIONS]\n\n\
+             OPTIONS:\n\
+             \t--sig     Include full compiler-resolved type signatures\n\
+             \t--json    Emit structured JSON module and symbol records"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut target: Option<String> = None;
+    let mut show_sig = false;
+    let mut json = false;
+    for arg in args {
+        match arg.as_str() {
+            "--sig" => show_sig = true,
+            "--json" => json = true,
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor map`", a);
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if target.is_none() {
+                    target = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument `{}` for `ichor map`", pos);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    match map_target(target.as_deref()) {
+        Ok(report) => {
+            if json {
+                print!("{}", render_map_json(&report));
+            } else {
+                print!("{}", render_map_text(&report, show_sig));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_show_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor show <symbol> [OPTIONS]\n\n\
+             OPTIONS:\n\
+             \t--docs            Display attached doc comments\n\
+             \t--source          Include symbol definition source code\n\
+             \t--path <dir|file> Search a specific project directory or `.ichor` file\n\
+             \t--json            Emit structured JSON symbol records"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut symbol: Option<String> = None;
+    let mut search_path: Option<PathBuf> = None;
+    let mut show_docs = false;
+    let mut show_source = false;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--docs" => show_docs = true,
+            "--source" => show_source = true,
+            "--json" => json = true,
+            "--path" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--path` requires a file or directory path");
+                    return ExitCode::FAILURE;
+                }
+                search_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            a if a.starts_with("--path=") => {
+                search_path = Some(PathBuf::from(a.trim_start_matches("--path=")));
+            }
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor show`", a);
+                return ExitCode::FAILURE;
+            }
+            pos => {
+                if symbol.is_none() {
+                    symbol = Some(pos.to_string());
+                } else {
+                    eprintln!("error: unexpected argument `{}` for `ichor show`", pos);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let Some(query) = symbol else {
+        eprintln!(
+            "error: missing symbol name for `ichor show`\n  hint: run `ichor show <symbol> [--docs] [--source] [--json]`"
+        );
+        return ExitCode::FAILURE;
+    };
+
+    match show_symbol(&query, search_path.as_deref(), show_source) {
+        Ok(report) => {
+            if json {
+                print!("{}", render_show_json(&report));
+            } else {
+                print!("{}", render_show_text(&report, show_docs, show_source));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -824,6 +1120,18 @@ fn main() -> ExitCode {
     }
 
     let subcmd = args[0].as_str();
+    if subcmd == "new" {
+        return run_new_command(&args[1..]);
+    }
+    if subcmd == "guide" {
+        return run_guide_command(&args[1..]);
+    }
+    if subcmd == "map" {
+        return run_map_command(&args[1..]);
+    }
+    if subcmd == "show" {
+        return run_show_command(&args[1..]);
+    }
     if subcmd == "lsp" {
         if let Err(e) = ichor_lsp::run_stdio() {
             eprintln!("error: ichor lsp failed: {}", e);
@@ -1105,12 +1413,12 @@ fn main() -> ExitCode {
         || workspace_mode
         || manifest_path_opt.is_some()
         || is_manifest_input
-        || (input_path.is_none() && matches!(subcmd, "build" | "check"))
+        || (input_path.is_none() && matches!(subcmd, "build" | "check" | "run"))
     {
         let mp = resolve_manifest_arg(manifest_path_opt.or(input_path));
         if !mp.is_file() {
             eprintln!(
-                "error: missing input `.ichor` file or `{}` at `{}`\n  hint: pass a `.ichor` file or run `ichor pkg init` to create `ichor.toml`",
+                "error: missing input `.ichor` file or `{}` at `{}`\n  hint: pass a `.ichor` file or run `ichor new <name>` to create a project",
                 MANIFEST_FILENAME,
                 mp.display()
             );
@@ -1160,10 +1468,44 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
-            _ => {
-                eprintln!("error: `ichor run` requires a `.ichor` source file");
-                ExitCode::FAILURE
+            "run" => {
+                if options.output_path.is_none() {
+                    let pid = std::process::id();
+                    options.output_path =
+                        Some(std::env::temp_dir().join(format!("ichor_run_{}", pid)));
+                }
+                match compile_package_for_run(&mp, &options, &resolve_opts) {
+                    Ok((_entry, res)) => {
+                        if show_timings {
+                            eprintln!("{}", res.timings.format_summary());
+                        }
+                        if let Some(text) = res.emitted_text {
+                            println!("{}", text);
+                            return ExitCode::SUCCESS;
+                        }
+                        let bin = res.output_binary.expect("binary output");
+                        let status = Command::new(&bin).status();
+                        let _ = std::fs::remove_file(&bin);
+                        match status {
+                            Ok(st) => {
+                                if let Some(code) = st.code() {
+                                    return ExitCode::from(code as u8);
+                                }
+                                ExitCode::FAILURE
+                            }
+                            Err(e) => {
+                                eprintln!("error: failed to execute `{}`: {}", bin.display(), e);
+                                ExitCode::FAILURE
+                            }
+                        }
+                    }
+                    Err(diags) => {
+                        print_manifest_diags(&mp, &diags);
+                        ExitCode::FAILURE
+                    }
+                }
             }
+            _ => unreachable!(),
         };
     }
 
