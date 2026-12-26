@@ -716,7 +716,7 @@ int main(void) {
         ichor_sync_scope_spawn_poll(
             sc,
             (uint64_t)(uintptr_t)poll_ready_zero,
-            (uint64_t)(uintptr_t)pf
+            (void*)pf
         );
     }
     ichor_sync_scope_join(sc);
