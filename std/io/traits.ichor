@@ -423,3 +423,207 @@ fn io_peek_cqe(e: &mut IoEngine) -> IoCompletion {
     let c = poll_engine_peek_cqe(&mut e.poll);
     return IoCompletion { user_data: c.user_data, res: c.res, flags: c.flags, valid: c.valid };
 }
+
+fn io_peek_batch_cqe(e: &mut IoEngine, out_buf: u64, max_count: i64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_peek_batch_cqe(&mut e.uring, out_buf, max_count);
+    }
+    let mut n = 0;
+    while n < max_count {
+        let c = poll_engine_peek_cqe(&mut e.poll);
+        if !c.valid {
+            break;
+        }
+        let base = n * 3;
+        buf_write_i64(out_buf, base + 0, c.user_data as i64);
+        buf_write_i64(out_buf, base + 1, c.res);
+        buf_write_i64(out_buf, base + 2, c.flags);
+        n += 1;
+    }
+    return n;
+}
+
+fn io_cqe_batch_get(out_buf: u64, idx: i64) -> IoCompletion {
+    let base = idx * 3;
+    return IoCompletion {
+        user_data: buf_read_i64(out_buf, base + 0) as u64,
+        res: buf_read_i64(out_buf, base + 1),
+        flags: buf_read_i64(out_buf, base + 2),
+        valid: true,
+    };
+}
+
+// ============================================================================
+// Fixed-File Registration & Async Network / Lifecycle Contracts
+// ============================================================================
+
+fn io_register_files(e: &mut IoEngine, fds_arr: u64, count: i64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_register_files(&e.uring, fds_arr, count);
+    }
+    return io_err_unsupported();
+}
+
+fn io_unregister_files(e: &mut IoEngine) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_unregister_files(&e.uring);
+    }
+    return io_err_unsupported();
+}
+
+fn io_register_files_update(e: &mut IoEngine, offset: i64, fds_arr: u64, count: i64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_register_files_update(&e.uring, offset, fds_arr, count);
+    }
+    return io_err_unsupported();
+}
+
+fn io_set_next_sqe_flags(e: &mut IoEngine, sqe_flags: i64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_set_next_sqe_flags(&mut e.uring, sqe_flags);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_accept(e: &mut IoEngine, fd: i64, flags: i64, sqe_flags: i64, user_data: u64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_accept(&mut e.uring, fd, flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_accept_multishot(e: &mut IoEngine, fd: i64, flags: i64, sqe_flags: i64, user_data: u64) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_accept_multishot(&mut e.uring, fd, flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_connect(
+    e: &mut IoEngine,
+    fd: i64,
+    addr_ptr: u64,
+    addr_len: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_connect(&mut e.uring, fd, addr_ptr, addr_len, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_recv(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_recv(&mut e.uring, fd, buf_ptr, len, msg_flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_recv_multishot(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_group: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_recv_multishot(&mut e.uring, fd, buf_group, msg_flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_send(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_send(&mut e.uring, fd, buf_ptr, len, msg_flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_send_zc(
+    e: &mut IoEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    zc_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_send_zc(&mut e.uring, fd, buf_ptr, len, msg_flags, zc_flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_poll_add(
+    e: &mut IoEngine,
+    fd: i64,
+    poll_mask: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_poll_add(&mut e.uring, fd, poll_mask, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_timeout(
+    e: &mut IoEngine,
+    timeout_ns: i64,
+    count: i64,
+    flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_timeout(&mut e.uring, timeout_ns, count, flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_splice(
+    e: &mut IoEngine,
+    fd_in: i64,
+    off_in: i64,
+    fd_out: i64,
+    off_out: i64,
+    nbytes: i64,
+    splice_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_splice(&mut e.uring, fd_in, off_in, fd_out, off_out, nbytes, splice_flags, sqe_flags, user_data);
+    }
+    return io_err_unsupported();
+}
+
+fn io_prep_async_cancel(
+    e: &mut IoEngine,
+    target_user_data: u64,
+    flags: i64,
+    user_data: u64,
+) -> i64 {
+    if e.backend == io_backend_uring() {
+        return uring_prep_async_cancel(&mut e.uring, target_user_data, flags, user_data);
+    }
+    return io_err_unsupported();
+}
