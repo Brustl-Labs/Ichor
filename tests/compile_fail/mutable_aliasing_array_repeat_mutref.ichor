@@ -1,0 +1,11 @@
+// category: mutable-aliasing
+// description: Repeating a non-Copy mutable view in an array repeat expression
+// expect-error: E0228
+// expect-substring: cannot repeat non-Copy value
+
+fn main() {
+    let mut x: i64 = 10;
+    let arr: [&mut i64; 2] = [&mut x; 2];
+    *arr[0] = 20;
+    *arr[1] = 30;
+}
