@@ -12,7 +12,8 @@ fn print_usage() {
          USAGE:\n\
          \tichor build <file.ichor> [OPTIONS]\n\
          \tichor run   <file.ichor> [OPTIONS]\n\
-         \tichor check <file.ichor> [--timings]\n\n\
+         \tichor check <file.ichor> [--timings]\n\
+         \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
@@ -41,6 +42,13 @@ fn main() -> ExitCode {
     }
 
     let subcmd = args[0].as_str();
+    if subcmd == "lsp" {
+        if let Err(e) = ichor_lsp::run_stdio() {
+            eprintln!("error: ichor lsp failed: {}", e);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if !matches!(subcmd, "build" | "run" | "check") {
         eprintln!("error: unknown subcommand `{}`", subcmd);
         print_usage();

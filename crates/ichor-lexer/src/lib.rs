@@ -74,6 +74,16 @@ pub struct Token {
 
 /// Fast single-pass byte-slice lexer.
 pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    let (tokens, errors) = lex_lossy(source);
+    if errors.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Error-recovering single-pass lexer that always returns all valid tokens alongside any diagnostics.
+pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -374,11 +384,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
     tokens.push(Token { kind: TokenKind::Eof, span: Span::new(len, len) });
 
-    if errors.is_empty() {
-        Ok(tokens)
-    } else {
-        Err(errors)
-    }
+    (tokens, errors)
 }
 
 #[cfg(test)]

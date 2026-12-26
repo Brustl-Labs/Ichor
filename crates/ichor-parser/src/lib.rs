@@ -15,6 +15,7 @@ pub fn parse_with_id_offset(
         pos: 0,
         next_expr_id: start_expr_id,
         errors: Vec::new(),
+        recover_stmts: false,
     };
     let prog = parser.parse_program();
     if parser.errors.is_empty() {
@@ -24,11 +25,34 @@ pub fn parse_with_id_offset(
     }
 }
 
+/// Error-recovering parse that always returns the best-effort partial AST alongside diagnostics.
+pub fn parse_lossy(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
+    let (prog, _, errors) = parse_lossy_with_id_offset(tokens, 0);
+    (prog, errors)
+}
+
+/// Error-recovering parse with explicit expression-ID offset, returning `(Program, next_expr_id, diagnostics)`.
+pub fn parse_lossy_with_id_offset(
+    tokens: &[Token],
+    start_expr_id: usize,
+) -> (Program, usize, Vec<Diagnostic>) {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        next_expr_id: start_expr_id,
+        errors: Vec::new(),
+        recover_stmts: true,
+    };
+    let prog = parser.parse_program();
+    (prog, parser.next_expr_id, parser.errors)
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     next_expr_id: usize,
     errors: Vec<Diagnostic>,
+    recover_stmts: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -302,34 +326,61 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn sync_stmt(&mut self) {
+        while !self.check(&TokenKind::Eof) {
+            match self.peek().kind {
+                TokenKind::Semi => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::RBrace
+                | TokenKind::Let
+                | TokenKind::If
+                | TokenKind::While
+                | TokenKind::Return
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Fn
+                | TokenKind::Struct
+                | TokenKind::Import => break,
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
     fn parse_block(&mut self) -> Result<Block, ()> {
         let start = self.expect(&TokenKind::LBrace, "`{`")?.span;
         let mut stmts = Vec::new();
         let mut tail_expr = None;
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            match self.peek().kind {
-                TokenKind::Let => stmts.push(self.parse_let_stmt()?),
-                TokenKind::If => stmts.push(self.parse_if_stmt()?),
-                TokenKind::While => stmts.push(self.parse_while_stmt()?),
-                TokenKind::Return => stmts.push(self.parse_return_stmt()?),
+            let prev_pos = self.pos;
+            let stmt_res: Result<Option<Stmt>, ()> = match self.peek().kind {
+                TokenKind::Let => self.parse_let_stmt().map(Some),
+                TokenKind::If => self.parse_if_stmt().map(Some),
+                TokenKind::While => self.parse_while_stmt().map(Some),
+                TokenKind::Return => self.parse_return_stmt().map(Some),
                 TokenKind::Break => {
                     let s = self.bump().span;
-                    let e = self.expect(&TokenKind::Semi, "`;`")?.span;
-                    stmts.push(Stmt {
-                        kind: StmtKind::Break,
-                        span: s.merge(e),
-                    });
+                    self.expect(&TokenKind::Semi, "`;`").map(|e| {
+                        Some(Stmt {
+                            kind: StmtKind::Break,
+                            span: s.merge(e.span),
+                        })
+                    })
                 }
                 TokenKind::Continue => {
                     let s = self.bump().span;
-                    let e = self.expect(&TokenKind::Semi, "`;`")?.span;
-                    stmts.push(Stmt {
-                        kind: StmtKind::Continue,
-                        span: s.merge(e),
-                    });
+                    self.expect(&TokenKind::Semi, "`;`").map(|e| {
+                        Some(Stmt {
+                            kind: StmtKind::Continue,
+                            span: s.merge(e.span),
+                        })
+                    })
                 }
-                _ => {
+                _ => (|| -> Result<Option<Stmt>, ()> {
                     let expr = self.parse_expr(0)?;
                     let assign_op = match self.peek().kind {
                         TokenKind::Eq => Some(None),
@@ -359,22 +410,22 @@ impl<'a> Parser<'a> {
                         } else {
                             rhs
                         };
-                        stmts.push(Stmt {
+                        Ok(Some(Stmt {
                             kind: StmtKind::Assign {
                                 target: expr,
                                 value,
                             },
                             span,
-                        });
+                        }))
                     } else if self.eat(&TokenKind::Semi) {
                         let span = expr.span;
-                        stmts.push(Stmt {
+                        Ok(Some(Stmt {
                             kind: StmtKind::Expr(expr),
                             span,
-                        });
+                        }))
                     } else if self.check(&TokenKind::RBrace) {
                         tail_expr = Some(Box::new(expr));
-                        break;
+                        Ok(None)
                     } else {
                         let tok = self.peek().clone();
                         self.errors.push(Diagnostic::error(
@@ -382,13 +433,38 @@ impl<'a> Parser<'a> {
                             format!("expected `;` after expression, found `{:?}`", tok.kind),
                             tok.span,
                         ));
+                        Err(())
+                    }
+                })(),
+            };
+
+            match stmt_res {
+                Ok(Some(stmt)) => stmts.push(stmt),
+                Ok(None) => break,
+                Err(()) => {
+                    if self.recover_stmts {
+                        if self.pos == prev_pos {
+                            self.bump();
+                        }
+                        self.sync_stmt();
+                    } else {
                         return Err(());
                     }
                 }
             }
         }
 
-        let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+        let end = if self.recover_stmts && !self.check(&TokenKind::RBrace) {
+            let tok = self.peek().clone();
+            self.errors.push(Diagnostic::error(
+                "E0110",
+                format!("expected `}}`, found `{:?}`", tok.kind),
+                tok.span,
+            ));
+            tok.span
+        } else {
+            self.expect(&TokenKind::RBrace, "`}`")?.span
+        };
         Ok(Block {
             stmts,
             tail_expr,

@@ -1,0 +1,16 @@
+[package]
+name = "ichor-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ichor-span = { path = "../ichor-span" }
+ichor-lexer = { path = "../ichor-lexer" }
+ichor-ast = { path = "../ichor-ast" }
+ichor-parser = { path = "../ichor-parser" }
+ichor-typeck = { path = "../ichor-typeck" }
+ichor-borrowck = { path = "../ichor-borrowck" }
+ichor-driver = { path = "../ichor-driver" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

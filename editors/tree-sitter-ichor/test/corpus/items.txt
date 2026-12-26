@@ -1,0 +1,74 @@
+==================
+Imports and structs
+==================
+
+import std::alloc::allocator;
+
+struct Account {
+    id: i64,
+    balance: Box<i64>,
+}
+
+---
+
+(source_file
+  (import_declaration
+    path: (module_path
+      (identifier)
+      (identifier)
+      (identifier)))
+  (struct_definition
+    name: (identifier)
+    (field_definition
+      name: (identifier)
+      type: (primitive_type))
+    (field_definition
+      name: (identifier)
+      type: (box_type
+        inner: (primitive_type)))))
+
+==================
+Function with mutable borrow and return type
+==================
+
+fn deposit(acc: &mut Account, amount: i64) -> i64 {
+    let b = &mut acc.balance;
+    **b = **b + amount;
+    return **b;
+}
+
+---
+
+(source_file
+  (function_definition
+    name: (identifier)
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          inner: (type_identifier
+            (identifier))))
+      (parameter
+        name: (identifier)
+        type: (primitive_type)))
+    return_type: (primitive_type)
+    body: (block
+      (let_statement
+        name: (identifier)
+        value: (borrow_expression
+          operand: (field_expression
+            value: (identifier)
+            field: (identifier))))
+      (assignment_statement
+        left: (deref_expression
+          operand: (deref_expression
+            operand: (identifier)))
+        right: (binary_expression
+          left: (deref_expression
+            operand: (deref_expression
+              operand: (identifier)))
+          right: (identifier)))
+      (return_statement
+        (deref_expression
+          operand: (deref_expression
+            operand: (identifier)))))))

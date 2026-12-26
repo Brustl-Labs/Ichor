@@ -10,11 +10,12 @@ members = [
     "crates/ichor-mir",
     "crates/ichor-codegen",
     "crates/ichor-driver",
+    "crates/ichor-lsp",
     "crates/ichor-cli",
     "crates/ichor-std",
     "crates/ichor-proptest",
 ]
-exclude = ["fuzz"]
+exclude = ["fuzz", "editors/zed"]
 
 [workspace.package]
 version = "0.1.0"
