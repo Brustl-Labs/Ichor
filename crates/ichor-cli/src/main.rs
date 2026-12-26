@@ -41,9 +41,15 @@ fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), St
     } else if flag == "fast-math=false" {
         options.target.fast_math = false;
         Ok(())
+    } else if let Some(linker) = flag.strip_prefix("linker=") {
+        if linker.trim().is_empty() {
+            return Err("`-C linker=` requires a linker name or path (e.g. `mold`, `lld`, `/usr/bin/ld.lld`)".into());
+        }
+        options.linker = Some(linker.to_string());
+        Ok(())
     } else {
         Err(format!(
-            "unknown `-C` codegen option `{}` (supported: target-cpu=<cpu>, target-feature=<list>, fast-math)",
+            "unknown `-C` codegen option `{}` (supported: target-cpu=<cpu>, target-feature=<list>, fast-math, linker=<name|path>)",
             flag
         ))
     }
@@ -73,6 +79,7 @@ fn print_usage() {
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
          \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
+         \t--linker=<name|path>                      Override linker (mold|lld|ld.gold|ld.bfd|/path; env: ICHOR_LINKER)\n\
          \t--opt=0|1|2|3                             Optimization level (default: 2)\n\
          \t-C target-cpu=<cpu>                       Static target CPU (e.g. native, x86-64)\n\
          \t-C target-feature=<features>              Static ISA features (+sse4_2,+avx,+avx2,+fma,+bmi1,+bmi2)\n\
@@ -1038,6 +1045,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+        } else if arg == "--linker" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--linker` requires a linker name or path argument");
+                return ExitCode::FAILURE;
+            }
+            options.linker = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--linker=") {
+            options.linker = Some(val.to_string());
         } else if let Some(val) = arg.strip_prefix("--opt=") {
             explicit_opt = true;
             match val.parse::<u8>() {

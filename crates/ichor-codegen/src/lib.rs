@@ -1,14 +1,22 @@
 pub mod c_backend;
 pub mod cranelift_backend;
+pub mod linker;
 pub mod llvm_backend;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
+
+pub use linker::{
+    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
+    find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
+    TargetPlatform, LINKER_ENV_VAR,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -93,6 +101,8 @@ pub struct CodegenOptions {
     pub lto: LtoMode,
     pub pgo: PgoMode,
     pub target: TargetConfig,
+    /// Optional explicit linker override (`--linker=<name|path>`, `ICHOR_LINKER`, or `ichor.toml`).
+    pub linker: Option<String>,
 }
 
 impl Default for CodegenOptions {
@@ -103,8 +113,20 @@ impl Default for CodegenOptions {
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
+            linker: None,
         }
     }
+}
+
+/// Output metadata from compiling MIR to a native executable, including separate
+/// codegen and link-phase timings and the resolved linker name.
+#[derive(Debug, Clone)]
+pub struct CodegenResult {
+    pub backend: Backend,
+    pub codegen_us: u128,
+    pub link_us: u128,
+    pub linker_used: Option<String>,
+    pub linker_warning: Option<String>,
 }
 
 pub fn emit_c_source(mir: &MirProgram) -> String {
@@ -164,7 +186,15 @@ pub fn compile_to_executable(
     mir: &MirProgram,
     output_path: &Path,
     options: CodegenOptions,
-) -> Result<Backend, Diagnostic> {
+) -> Result<CodegenResult, Diagnostic> {
+    // Always validate an explicit linker override upfront (even if Backend::Native is selected)
+    // so invalid `--linker` or `ICHOR_LINKER` values consistently fail with E0436.
+    let explicit_resolved = if let Some(ref spec) = options.linker {
+        Some(resolve_linker(Some(spec.as_str()))?)
+    } else {
+        None
+    };
+
     let chosen = match options.backend {
         Backend::Native => Backend::Native,
         Backend::Cranelift => {
@@ -203,27 +233,79 @@ pub fn compile_to_executable(
 
     match chosen {
         Backend::Native => {
+            let t = Instant::now();
             x86_64_backend::compile_elf64(mir, output_path)?;
-            Ok(Backend::Native)
+            Ok(CodegenResult {
+                backend: Backend::Native,
+                codegen_us: t.elapsed().as_micros(),
+                link_us: 0,
+                linker_used: Some("native-elf64".to_string()),
+                linker_warning: None,
+            })
         }
         Backend::Cranelift => {
-            cranelift_backend::compile_via_cranelift(mir, output_path, options.opt_level)?;
-            Ok(Backend::Cranelift)
+            let resolved = match explicit_resolved {
+                Some(r) => r,
+                None => resolve_linker(None)?,
+            };
+            emit_fallback_warning_once(&resolved);
+            let (codegen_us, link_us) = cranelift_backend::compile_via_cranelift(
+                mir,
+                output_path,
+                options.opt_level,
+                &resolved,
+            )?;
+            Ok(CodegenResult {
+                backend: Backend::Cranelift,
+                codegen_us,
+                link_us,
+                linker_used: Some(resolved.display_name),
+                linker_warning: resolved.fallback_warning,
+            })
         }
         Backend::Llvm => {
-            llvm_backend::compile_via_llvm(
+            let resolved = match explicit_resolved {
+                Some(r) => r,
+                None => resolve_linker(None)?,
+            };
+            emit_fallback_warning_once(&resolved);
+            let (codegen_us, link_us) = llvm_backend::compile_via_llvm(
                 mir,
                 output_path,
                 options.opt_level,
                 options.lto,
                 &options.pgo,
                 &options.target,
+                &resolved,
             )?;
-            Ok(Backend::Llvm)
+            Ok(CodegenResult {
+                backend: Backend::Llvm,
+                codegen_us,
+                link_us,
+                linker_used: Some(resolved.display_name),
+                linker_warning: resolved.fallback_warning,
+            })
         }
         Backend::C => {
-            c_backend::compile_via_c(mir, output_path, options.opt_level, &options.target)?;
-            Ok(Backend::C)
+            let resolved = match explicit_resolved {
+                Some(r) => r,
+                None => resolve_linker(None)?,
+            };
+            emit_fallback_warning_once(&resolved);
+            let (codegen_us, link_us) = c_backend::compile_via_c(
+                mir,
+                output_path,
+                options.opt_level,
+                &options.target,
+                &resolved,
+            )?;
+            Ok(CodegenResult {
+                backend: Backend::C,
+                codegen_us,
+                link_us,
+                linker_used: Some(resolved.display_name),
+                linker_warning: resolved.fallback_warning,
+            })
         }
         Backend::Auto => Err(Diagnostic::error(
             "E0400",

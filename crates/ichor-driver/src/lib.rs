@@ -4,14 +4,16 @@ use std::time::Instant;
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
-    parse_target_feature, Backend, CodegenOptions, LtoMode, PgoMode, TargetConfig,
+    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once,
+    parse_target_feature, resolve_linker, Backend, CodegenOptions, CodegenResult, LinkerKind,
+    LtoMode, PgoMode, ResolvedLinker, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
     pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why,
-    toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions, CapabilitySet,
-    HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions, ResolveOptions,
-    ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+    toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions, BuildSection,
+    CapabilitySet, HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions,
+    ResolveOptions, ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
@@ -113,6 +115,9 @@ pub struct CompileOptions {
     pub lto: LtoMode,
     pub pgo: PgoMode,
     pub target: TargetConfig,
+    /// Optional explicit linker override (`--linker=<name|path>`).
+    /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
+    pub linker: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -126,6 +131,7 @@ impl Default for CompileOptions {
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
+            linker: None,
         }
     }
 }
@@ -138,6 +144,8 @@ pub struct PhaseTimings {
     pub borrowck_us: u128,
     pub mir_us: u128,
     pub codegen_us: u128,
+    pub link_us: u128,
+    pub linker_used: Option<String>,
     pub total_us: u128,
     pub cache_hit: bool,
 }
@@ -148,6 +156,20 @@ impl PhaseTimings {
             return format!(
                 "timings: total={:.3}ms (incremental cache hit)",
                 self.total_us as f64 / 1000.0
+            );
+        }
+        if let Some(ref linker) = self.linker_used {
+            return format!(
+                "timings: lex={:.3}ms parse={:.3}ms typeck={:.3}ms borrowck={:.3}ms mir={:.3}ms codegen={:.3}ms link={:.3}ms (linker={}) total={:.3}ms",
+                self.lex_us as f64 / 1000.0,
+                self.parse_us as f64 / 1000.0,
+                self.typeck_us as f64 / 1000.0,
+                self.borrowck_us as f64 / 1000.0,
+                self.mir_us as f64 / 1000.0,
+                self.codegen_us as f64 / 1000.0,
+                self.link_us as f64 / 1000.0,
+                linker,
+                self.total_us as f64 / 1000.0,
             );
         }
         format!(
@@ -1005,9 +1027,17 @@ fn compile_file_with_graph(
         check_program_capabilities(&ast, &origins, g)?;
     }
 
+    let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
+
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(&combined_source, options.backend, options.opt_level, &options.target);
+            let key = content_hash(
+                &combined_source,
+                options.backend,
+                options.opt_level,
+                &options.target,
+                effective_linker.as_deref(),
+            );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
                 timings.cache_hit = true;
@@ -1111,8 +1141,7 @@ fn compile_file_with_graph(
         .clone()
         .unwrap_or_else(|| PathBuf::from("a.out"));
 
-    let t = Instant::now();
-    let backend_used = ichor_codegen::compile_to_executable(
+    let cg_res = ichor_codegen::compile_to_executable(
         &mir,
         &out_path,
         CodegenOptions {
@@ -1121,14 +1150,23 @@ fn compile_file_with_graph(
             lto: options.lto,
             pgo: options.pgo.clone(),
             target: options.target.clone(),
+            linker: effective_linker.clone(),
         },
     )
     .map_err(|d| vec![d])?;
-    timings.codegen_us = t.elapsed().as_micros();
+    timings.codegen_us = cg_res.codegen_us;
+    timings.link_us = cg_res.link_us;
+    timings.linker_used = cg_res.linker_used;
 
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(&combined_source, options.backend, options.opt_level, &options.target);
+            let key = content_hash(
+                &combined_source,
+                options.backend,
+                options.opt_level,
+                &options.target,
+                effective_linker.as_deref(),
+            );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
         }
@@ -1138,7 +1176,7 @@ fn compile_file_with_graph(
     Ok(CompileResult {
         emitted_text: None,
         output_binary: Some(out_path),
-        backend_used: Some(backend_used),
+        backend_used: Some(cg_res.backend),
         timings,
     })
 }
@@ -1220,10 +1258,18 @@ pub fn compile_source(
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
 
+    let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), None);
+
     // Check content-addressed incremental binary cache if configured
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(source, options.backend, options.opt_level, &options.target);
+            let key = content_hash(
+                source,
+                options.backend,
+                options.opt_level,
+                &options.target,
+                effective_linker.as_deref(),
+            );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
                 timings.cache_hit = true;
@@ -1343,8 +1389,7 @@ pub fn compile_source(
         .clone()
         .unwrap_or_else(|| PathBuf::from("a.out"));
 
-    let t = Instant::now();
-    let backend_used = ichor_codegen::compile_to_executable(
+    let cg_res = ichor_codegen::compile_to_executable(
         &mir,
         &out_path,
         CodegenOptions {
@@ -1353,15 +1398,24 @@ pub fn compile_source(
             lto: options.lto,
             pgo: options.pgo.clone(),
             target: options.target.clone(),
+            linker: effective_linker.clone(),
         },
     )
     .map_err(|d| vec![d])?;
-    timings.codegen_us = t.elapsed().as_micros();
+    timings.codegen_us = cg_res.codegen_us;
+    timings.link_us = cg_res.link_us;
+    timings.linker_used = cg_res.linker_used;
 
     // Populate incremental cache
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(source, options.backend, options.opt_level, &options.target);
+            let key = content_hash(
+                source,
+                options.backend,
+                options.opt_level,
+                &options.target,
+                effective_linker.as_deref(),
+            );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = std::fs::copy(&out_path, cached);
         }
@@ -1371,7 +1425,7 @@ pub fn compile_source(
     Ok(CompileResult {
         emitted_text: None,
         output_binary: Some(out_path),
-        backend_used: Some(backend_used),
+        backend_used: Some(cg_res.backend),
         timings,
     })
 }
@@ -1419,7 +1473,35 @@ pub fn default_output_path(input: &Path) -> PathBuf {
     input.with_file_name(stem)
 }
 
-fn content_hash(source: &str, backend: Backend, opt_level: u8, target: &TargetConfig) -> u64 {
+fn resolve_effective_linker_override(
+    cli_linker: Option<&str>,
+    graph: Option<&PackageGraph>,
+) -> Option<String> {
+    if let Some(l) = cli_linker {
+        return Some(l.to_string());
+    }
+    if let Ok(env_val) = std::env::var(LINKER_ENV_VAR) {
+        if !env_val.trim().is_empty() {
+            return Some(env_val);
+        }
+    }
+    if let Some(g) = graph {
+        if let Some(l) = &g.build_linker {
+            if !l.trim().is_empty() {
+                return Some(l.clone());
+            }
+        }
+    }
+    None
+}
+
+fn content_hash(
+    source: &str,
+    backend: Backend,
+    opt_level: u8,
+    target: &TargetConfig,
+    linker: Option<&str>,
+) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in source.as_bytes() {
         h ^= b as u64;
@@ -1450,5 +1532,11 @@ fn content_hash(source: &str, backend: Backend, opt_level: u8, target: &TargetCo
     }
     h ^= target.fast_math as u64;
     h = h.wrapping_mul(0x100000001b3);
+    if let Some(l) = linker {
+        for &b in l.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
     h
 }
