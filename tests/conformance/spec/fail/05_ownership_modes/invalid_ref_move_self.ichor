@@ -1,0 +1,12 @@
+// expect-error: parse
+// Negative fixture: `&move self` is not a valid receiver shorthand.
+
+struct Counter {
+    val: i64,
+}
+
+impl Counter {
+    fn bad(&move self) -> i64 {
+        self.val
+    }
+}
