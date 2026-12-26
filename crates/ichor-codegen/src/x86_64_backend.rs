@@ -258,19 +258,18 @@ pub fn supports_program(mir: &MirProgram) -> bool {
 
 fn supports_type(ty: &Type) -> bool {
     match ty {
-        Type::I64 | Type::I32 | Type::U64 | Type::Bool | Type::Unit => true,
+        Type::I64 | Type::I32 | Type::U64 | Type::U32 | Type::Bool | Type::Unit => true,
         Type::Ref { inner, .. } => supports_type(inner),
         Type::Box(inner) => supports_type(inner),
         Type::Array { elem, .. } => matches!(
             elem.as_ref(),
-            Type::I64 | Type::I32 | Type::U64 | Type::Bool
+            Type::I64 | Type::I32 | Type::U64 | Type::U32 | Type::Bool
         ),
         Type::Struct(_) | Type::Enum(_) => true,
         Type::I8
         | Type::U8
         | Type::I16
         | Type::U16
-        | Type::U32
         | Type::F32
         | Type::F64
         | Type::Str
@@ -1674,7 +1673,15 @@ fn emit_function(
                 emit_epilogue(asm, &layout);
             }
             Terminator::Unreachable => {
-                emit_epilogue(asm, &layout);
+                if func.return_type == Type::Unit {
+                    asm.emit_xor_r32_r32(Reg::Rax, Reg::Rax);
+                    emit_epilogue(asm, &layout);
+                } else {
+                    asm.emit_ud2();
+                }
+            }
+            Terminator::Trap => {
+                asm.emit_ud2();
             }
         }
     }
@@ -1717,14 +1724,20 @@ fn cmp_op_to_jcc(op: BinaryOp, unsigned: bool) -> u8 {
     }
 }
 
-fn is_unsigned_operand(op: &Operand, func: &MirFunction) -> bool {
+fn operand_type(op: &Operand, func: &MirFunction) -> Option<Type> {
     match op {
-        Operand::ConstInt(_, Type::U64) => true,
+        Operand::ConstInt(_, ty) | Operand::ConstFloat(_, ty) => Some(ty.clone()),
+        Operand::ConstBool(_) => Some(Type::Bool),
+        Operand::Unit => Some(Type::Unit),
         Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
-            matches!(func.locals[*lid].ty, Type::U64)
+            func.locals.get(*lid).map(|l| l.ty.clone())
         }
-        _ => false,
+        _ => None,
     }
+}
+
+fn is_unsigned_operand(op: &Operand, func: &MirFunction) -> bool {
+    operand_type(op, func).is_some_and(|ty| ty.is_unsigned())
 }
 
 fn emit_cmp_operands(
@@ -2123,8 +2136,16 @@ fn emit_rvalue_into(
     overflow_checks: bool,
 ) {
     match rval {
-        Rvalue::Use(op) | Rvalue::Cast(op, _) => {
+        Rvalue::Use(op) => {
             emit_load_operand_into(asm, op, dst, layout, structs);
+        }
+        Rvalue::Cast(op, target_ty) => {
+            emit_load_operand_into(asm, op, dst, layout, structs);
+            match target_ty {
+                Type::I32 => asm.emit_movsxd_rr(dst, dst),
+                Type::U32 => asm.emit_mov_r32_r32(dst, dst),
+                _ => {}
+            }
         }
         Rvalue::Unary(op, inner) => {
             emit_load_operand_into(asm, inner, dst, layout, structs);
@@ -2274,6 +2295,7 @@ fn emit_binary_into(
 
     // Special case: Shifts
     if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+        let is_32bit = matches!(operand_type(lhs, func), Some(Type::I32 | Type::U32));
         let ext = match (op, is_unsigned) {
             (BinaryOp::Shl, _) => 4,       // shl
             (BinaryOp::Shr, true) => 5,    // shr
@@ -2282,7 +2304,21 @@ fn emit_binary_into(
         };
         if let Operand::ConstInt(sh, _) = rhs {
             emit_load_operand_into(asm, lhs, dst, layout, structs);
-            asm.emit_shift_ri(ext, dst, (*sh as u8) & 63);
+            if is_32bit {
+                let sh32 = (*sh as u8) & 31;
+                if sh32 != 0 {
+                    asm.emit_shift_ri32(ext, dst, sh32);
+                }
+                if is_unsigned {
+                    if sh32 == 0 {
+                        asm.emit_mov_r32_r32(dst, dst);
+                    }
+                } else {
+                    asm.emit_movsxd_rr(dst, dst);
+                }
+            } else {
+                asm.emit_shift_ri(ext, dst, (*sh as u8) & 63);
+            }
             return;
         }
         // Variable shift: load rhs into Rcx first if dst might alias rhs
@@ -2294,7 +2330,17 @@ fn emit_binary_into(
             emit_load_operand_into(asm, lhs, tmp_dst, layout, structs);
             emit_load_operand_into(asm, rhs, Reg::Rcx, layout, structs);
         }
-        asm.emit_shift_rcl(ext, tmp_dst);
+        if is_32bit {
+            asm.emit_shift_rcl32(ext, tmp_dst);
+            if is_unsigned {
+                // Ensure upper 32 bits are cleared even when (cl & 31) == 0.
+                asm.emit_mov_r32_r32(tmp_dst, tmp_dst);
+            } else {
+                asm.emit_movsxd_rr(tmp_dst, tmp_dst);
+            }
+        } else {
+            asm.emit_shift_rcl(ext, tmp_dst);
+        }
         asm.emit_mov_rr(dst, tmp_dst);
         return;
     }
@@ -2765,8 +2811,9 @@ fn emit_rt_free(asm: &mut X64Emitter, state_fixups: &mut Vec<usize>) {
     asm.emit(&[0xC3]); // ret
 }
 
-/// Emits an inline x86_64 routine that prints signed i64 in `rdi` to stdout via Linux sys_write.
-fn emit_rt_print_i64(asm: &mut X64Emitter, newline: bool) {
+/// Emits an inline x86_64 sequence that formats signed i64 in `rdi` as decimal
+/// and writes it to `fd` via Linux sys_write. Preserves `rbp` and `rsp`.
+fn emit_rt_write_i64_fd(asm: &mut X64Emitter, fd: u64, newline: bool) {
     // push rbp; mov rbp, rsp; sub rsp, 48
     asm.emit(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30]);
     // rsi = rbp - 1 (end of buffer, building digits backwards)
@@ -2820,17 +2867,24 @@ fn emit_rt_print_i64(asm: &mut X64Emitter, newline: bool) {
 
     // inc rsi (point to first byte)
     asm.emit(&[0x48, 0xFF, 0xC6]);
-    // sys_write(1, rsi, r8)
-    asm.emit(&[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]); // mov rax, 1
-    asm.emit(&[0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00]); // mov rdi, 1
+    // sys_write(fd, rsi, r8)
+    asm.emit_mov_r_imm64(Reg::Rax, 1);
+    asm.emit_mov_r_imm64(Reg::Rdi, fd);
     asm.emit(&[0x4C, 0x89, 0xC2]); // mov rdx, r8
     asm.emit(&[0x0F, 0x05]); // syscall
 
-    // epilogue
-    asm.emit(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+    // restore rbp/rsp
+    asm.emit(&[0x48, 0x89, 0xEC, 0x5D]);
 }
 
-fn emit_rt_panic(asm: &mut X64Emitter, msg: &[u8]) {
+/// Emits an inline x86_64 routine that prints signed i64 in `rdi` to stdout via Linux sys_write.
+fn emit_rt_print_i64(asm: &mut X64Emitter, newline: bool) {
+    emit_rt_write_i64_fd(asm, 1, newline);
+    asm.emit(&[0xC3]); // ret
+}
+
+fn emit_rt_write_bytes_fd(asm: &mut X64Emitter, fd: u64, msg: &[u8]) {
+    debug_assert!(msg.len() <= 48);
     // push rbp; mov rbp, rsp; sub rsp, 48
     asm.emit(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30]);
     for (i, &b) in msg.iter().enumerate() {
@@ -2839,11 +2893,17 @@ fn emit_rt_panic(asm: &mut X64Emitter, msg: &[u8]) {
     }
     // lea rsi, [rbp - 48]
     asm.emit(&[0x48, 0x8D, 0x75, 0xD0]);
-    // sys_write(2, rsi, msg.len())
+    // sys_write(fd, rsi, msg.len())
     asm.emit_mov_r_imm64(Reg::Rax, 1);
-    asm.emit_mov_r_imm64(Reg::Rdi, 2);
+    asm.emit_mov_r_imm64(Reg::Rdi, fd);
     asm.emit_mov_r_imm64(Reg::Rdx, msg.len() as u64);
     asm.emit(&[0x0F, 0x05]);
+    // restore rbp/rsp
+    asm.emit(&[0x48, 0x89, 0xEC, 0x5D]);
+}
+
+fn emit_rt_panic(asm: &mut X64Emitter, msg: &[u8]) {
+    emit_rt_write_bytes_fd(asm, 2, msg);
     // sys_exit(101)
     asm.emit_mov_r_imm64(Reg::Rax, 60);
     asm.emit_mov_r_imm64(Reg::Rdi, 101);
@@ -2864,7 +2924,21 @@ fn emit_rt_assert_eq(asm: &mut X64Emitter) {
     // cmp rdi, rsi; je .ok
     asm.emit(&[0x48, 0x39, 0xF7]);
     let je_ok = asm.emit_jcc_placeholder(0x84);
-    emit_rt_panic(asm, b"assertion failed: left != right\n");
+    // Save a (rdi) and b (rsi) across sys_write calls
+    // push rbp; mov rbp, rsp; sub rsp, 16
+    asm.emit(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x10]);
+    asm.emit(&[0x48, 0x89, 0x7D, 0xF8]); // mov [rbp - 8], rdi (a)
+    asm.emit(&[0x48, 0x89, 0x75, 0xF0]); // mov [rbp - 16], rsi (b)
+    emit_rt_write_bytes_fd(asm, 2, b"assertion failed: ");
+    asm.emit(&[0x48, 0x8B, 0x7D, 0xF8]); // mov rdi, [rbp - 8] (a)
+    emit_rt_write_i64_fd(asm, 2, false);
+    emit_rt_write_bytes_fd(asm, 2, b" != ");
+    asm.emit(&[0x48, 0x8B, 0x7D, 0xF0]); // mov rdi, [rbp - 16] (b)
+    emit_rt_write_i64_fd(asm, 2, true);
+    // sys_exit(101)
+    asm.emit_mov_r_imm64(Reg::Rax, 60);
+    asm.emit_mov_r_imm64(Reg::Rdi, 101);
+    asm.emit(&[0x0F, 0x05]);
     let ok_pos = asm.pos();
     asm.patch_rel32(je_ok, ok_pos);
     asm.emit(&[0xC3]); // ret
@@ -3113,12 +3187,45 @@ impl X64Emitter {
         ]);
     }
 
+    fn emit_shift_ri32(&mut self, ext: u8, dst: Reg, imm8: u8) {
+        let sh = imm8 & 31;
+        if sh == 0 {
+            return;
+        }
+        if dst.hi() != 0 {
+            self.emit(&[rex(false, 0, 0, dst.hi())]);
+        }
+        self.emit(&[0xC1, 0xC0 | (ext << 3) | dst.lo(), sh]);
+    }
+
     fn emit_shift_rcl(&mut self, ext: u8, dst: Reg) {
         self.emit(&[
             rex(true, 0, 0, dst.hi()),
             0xD3,
             0xC0 | (ext << 3) | dst.lo(),
         ]);
+    }
+
+    fn emit_shift_rcl32(&mut self, ext: u8, dst: Reg) {
+        if dst.hi() != 0 {
+            self.emit(&[rex(false, 0, 0, dst.hi())]);
+        }
+        self.emit(&[0xD3, 0xC0 | (ext << 3) | dst.lo()]);
+    }
+
+    fn emit_movsxd_rr(&mut self, dst: Reg, src: Reg) {
+        self.emit(&[
+            rex(true, dst.hi(), 0, src.hi()),
+            0x63,
+            0xC0 | (dst.lo() << 3) | src.lo(),
+        ]);
+    }
+
+    fn emit_mov_r32_r32(&mut self, dst: Reg, src: Reg) {
+        if dst.hi() != 0 || src.hi() != 0 {
+            self.emit(&[rex(false, src.hi(), 0, dst.hi())]);
+        }
+        self.emit(&[0x89, 0xC0 | (src.lo() << 3) | dst.lo()]);
     }
 
     fn emit_neg_r(&mut self, dst: Reg) {

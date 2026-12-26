@@ -391,6 +391,7 @@ fn generate_llvm_ir_for_cgu(
 
     // External libc and base LLVM intrinsic declarations
     out.push_str("declare i32 @printf(ptr noundef, ...)\n");
+    out.push_str("declare i32 @snprintf(ptr noundef, i64 noundef, ptr noundef, ...)\n");
     out.push_str("declare i64 @write(i32 noundef, ptr noundef, i64 noundef)\n");
     out.push_str("declare void @exit(i32 noundef) noreturn\n");
     out.push_str("declare noalias ptr @malloc(i64 noundef)\n");
@@ -402,7 +403,7 @@ fn generate_llvm_ir_for_cgu(
     out.push_str("declare void @llvm.trap()\n\n");
 
     let mut declared_externs: HashSet<String> = [
-        "printf", "write", "exit", "malloc", "realloc", "free", "getenv", "memcmp",
+        "printf", "snprintf", "write", "exit", "malloc", "realloc", "free", "getenv", "memcmp",
     ]
     .into_iter()
     .map(String::from)
@@ -475,7 +476,7 @@ fn generate_llvm_ir_for_cgu(
     out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
     out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
     out.push_str("@.msg_assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\0A\", align 1\n");
-    out.push_str("@.msg_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: left != right\\0A\", align 1\n");
+    out.push_str("@.fmt_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: %lld != %lld\\0A\\00\", align 1\n");
     out.push_str("@.msg_panic = private unnamed_addr constant [15 x i8] c\"explicit panic\\0A\", align 1\n");
     out.push_str("@.msg_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \", align 1\n");
     out.push_str("@.msg_newline = private unnamed_addr constant [1 x i8] c\"\\0A\", align 1\n");
@@ -1095,7 +1096,10 @@ fn emit_print_helpers(out: &mut String) {
          pass:\n\
          \x20\x20ret void\n\
          fail:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert_eq, i64 noundef 32)\n\
+         \x20\x20%buf = alloca [96 x i8], align 1\n\
+         \x20\x20%n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr noundef %buf, i64 noundef 96, ptr noundef @.fmt_assert_eq, i64 noundef %a, i64 noundef %b)\n\
+         \x20\x20%n64 = sext i32 %n to i64\n\
+         \x20\x20call i64 @write(i32 noundef 2, ptr noundef %buf, i64 noundef %n64)\n\
          \x20\x20call void @exit(i32 noundef 101)\n\
          \x20\x20unreachable\n\
          }\n\n\
@@ -1674,8 +1678,13 @@ impl<'a> FnEmitter<'a> {
                 if self.func.return_type == Type::Unit {
                     self.out.push_str("  ret void\n");
                 } else {
+                    self.out.push_str("  call void @llvm.trap()\n");
                     self.out.push_str("  unreachable\n");
                 }
+            }
+            Terminator::Trap => {
+                self.out.push_str("  call void @llvm.trap()\n");
+                self.out.push_str("  unreachable\n");
             }
         }
     }

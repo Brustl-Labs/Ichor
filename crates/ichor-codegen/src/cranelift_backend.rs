@@ -525,6 +525,11 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                         .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
             }
+            Terminator::Trap => {
+                self.builder
+                    .ins()
+                    .trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+            }
         }
     }
 
