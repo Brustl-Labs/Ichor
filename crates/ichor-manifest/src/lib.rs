@@ -232,6 +232,12 @@ pub struct ToolchainSection {
     pub components: Vec<String>,
 }
 
+/// Parsed `[build]` section of `ichor.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildSection {
+    pub linker: Option<String>,
+}
+
 /// Dependency source kind: local path, Git repository, or sparse registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DependencySource {
@@ -269,6 +275,7 @@ pub struct Manifest {
     pub package: Option<PackageSection>,
     pub workspace: Option<WorkspaceSection>,
     pub toolchain: Option<ToolchainSection>,
+    pub build: Option<BuildSection>,
     pub registries: BTreeMap<String, String>,
     pub dependencies: BTreeMap<String, DependencySpec>,
     pub dev_dependencies: BTreeMap<String, DependencySpec>,
@@ -690,6 +697,7 @@ impl Manifest {
                     | "capabilities"
                     | "grants"
                     | "toolchain"
+                    | "build"
                     | "registries"
                     | "registry"
             ) || table_name.starts_with("dependencies.")
@@ -1030,6 +1038,32 @@ impl Manifest {
             None
         };
 
+        // Parse `[build]`
+        let build = if let Some(build_tbl) = doc.tables.get("build") {
+            validate_allowed_keys(
+                build_tbl,
+                "build",
+                &["linker"],
+                &doc.key_spans,
+                &file_str,
+            )?;
+            let linker = if let Some(val) = build_tbl.get("linker") {
+                let Some(s) = val.as_str() else {
+                    return Err(manifest_err(
+                        &file_str,
+                        "`linker` in `[build]` must be a string (e.g. `linker = \"mold\"` or `linker = \"/usr/bin/ld.lld\"`)",
+                        val.span(),
+                    ));
+                };
+                Some(s.to_string())
+            } else {
+                None
+            };
+            Some(BuildSection { linker })
+        } else {
+            None
+        };
+
         // Parse `[registries]` and `[registry]`
         let mut registries: BTreeMap<String, String> = BTreeMap::new();
         if let Some(reg_tbl) = doc.tables.get("registries") {
@@ -1277,6 +1311,7 @@ impl Manifest {
             package,
             workspace,
             toolchain,
+            build,
             registries,
             dependencies,
             dev_dependencies,
@@ -1572,6 +1607,7 @@ pub struct PackageGraph {
     pub is_workspace: bool,
     pub workspace_members: Vec<String>,
     pub toolchain_version: Option<String>,
+    pub build_linker: Option<String>,
     pub packages: BTreeMap<String, ResolvedPackage>,
 }
 
@@ -1593,6 +1629,10 @@ impl PackageGraph {
         let root_dir = root_manifest.root_dir.clone();
         let is_workspace = root_manifest.is_workspace();
         let toolchain_version = root_manifest.toolchain.as_ref().map(|t| t.version.clone());
+        let build_linker = root_manifest
+            .build
+            .as_ref()
+            .and_then(|b| b.linker.clone());
 
         // Load existing lockfile if present (for pinned versions/checksums when resolving registry deps)
         let lock_path = root_dir.join(LOCKFILE_FILENAME);
@@ -2000,6 +2040,7 @@ impl PackageGraph {
             is_workspace,
             workspace_members,
             toolchain_version,
+            build_linker,
             packages,
         })
     }

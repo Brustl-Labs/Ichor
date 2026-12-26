@@ -17,6 +17,12 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install fast linkers (mold / lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold lld
+          command -v mold || command -v ld.lld
+
       - name: Build ichor-cli (release)
         run: cargo build --release -p ichor-cli
 

@@ -27,6 +27,15 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install fast linkers (mold / lld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold lld
+          command -v mold || command -v ld.lld
+          echo "Detected fast linkers:"
+          command -v mold && mold --version || true
+          command -v ld.lld && ld.lld --version || true
+
       - name: Build workspace
         run: ./scripts/verify.sh build
 
@@ -45,6 +54,18 @@ jobs:
           ./target/release/ichor run examples/sieve.ichor --backend=native --opt=0 --timings
           ./target/release/ichor run benchmarks/workloads/vec_fma.ichor --backend=cranelift --opt=0 --timings
           ./target/release/ichor run benchmarks/workloads/vec_fma.ichor --release --timings
+
+      - name: Verify fast linker selection (no ld.bfd fallback)
+        run: |
+          TIMINGS_OUT="$(./target/release/ichor build examples/ownership.ichor --backend=cranelift --opt=0 -o /tmp/ichor_fast_link_check --timings 2>&1)"
+          echo "$TIMINGS_OUT"
+          echo "$TIMINGS_OUT" | grep -E "linker=(mold|lld)"
+          if echo "$TIMINGS_OUT" | grep -q "linker=ld\.bfd"; then
+            echo "error: unexpectedly fell back to ld.bfd in CI" >&2
+            exit 1
+          fi
+          /tmp/ichor_fast_link_check
+          rm -f /tmp/ichor_fast_link_check
 
       - name: Run benchmark smoke test
         run: python3 benchmarks/run_benchmarks.py --quick
