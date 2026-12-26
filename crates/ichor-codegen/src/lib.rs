@@ -4,6 +4,7 @@ pub mod ecosystem_runtime_c;
 pub mod linker;
 pub mod llvm_backend;
 pub mod std_runtime_c;
+pub mod rt_bridge_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
@@ -14,6 +15,9 @@ use std::time::Instant;
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
 
+pub use cranelift_backend::{
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
@@ -322,11 +326,17 @@ fn type_needs_c_backend(ty: &ichor_typeck::Type) -> bool {
         ichor_typeck::Type::RawPtr { .. }
         | ichor_typeck::Type::Str
         | ichor_typeck::Type::FnPtr { .. } => true,
+        ichor_typeck::Type::Struct(n) if ichor_typeck::Type::is_lock_guard_struct(n) => true,
         ichor_typeck::Type::Ref { inner, .. }
         | ichor_typeck::Type::Box(inner)
         | ichor_typeck::Type::Array { elem: inner, .. } => type_needs_c_backend(inner),
         _ => false,
     }
+}
+
+/// Returns `true` if `mir` requires C runtime intrinsics (`extern`, `static`, `RawPtr`, `mem_*`, `sys_*`, etc.).
+pub fn mir_uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    uses_c_runtime_intrinsics(mir)
 }
 
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
@@ -353,7 +363,7 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
             for stmt in &bb.stmts {
                 match stmt {
                     ichor_mir::MirStmt::CallIndirect { .. } => return true,
-                    ichor_mir::MirStmt::Call { callee, .. } => {
+                    ichor_mir::MirStmt::Call { callee, args, .. } => {
                         if callee.starts_with("mem_")
                             || callee.starts_with("sys_")
                             || callee.starts_with("sync_")
@@ -364,9 +374,24 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
                             || callee.starts_with("str_")
                             || callee == "print_str"
                             || callee == "println_str"
+                            || args.iter().any(|a| {
+                                matches!(
+                                    a,
+                                    ichor_mir::Operand::ConstStr(_)
+                                        | ichor_mir::Operand::ConstCStr(_)
+                                )
+                            })
                         {
                             return true;
                         }
+                    }
+                    ichor_mir::MirStmt::Assign(
+                        _,
+                        ichor_mir::Rvalue::Use(
+                            ichor_mir::Operand::ConstStr(_) | ichor_mir::Operand::ConstCStr(_),
+                        ),
+                    ) => {
+                        return true;
                     }
                     _ => {}
                 }

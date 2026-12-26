@@ -116,7 +116,7 @@ fn program_uses_heap(mir: &MirProgram) -> bool {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 match stmt {
-                    MirStmt::Drop(_) => return true,
+                    MirStmt::Drop { .. } => return true,
                     MirStmt::Assign(_, Rvalue::BoxNew { .. }) => return true,
                     _ => {}
                 }
@@ -478,16 +478,25 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
         let w = block_weight[bb.id];
         for stmt in &bb.stmts {
             match stmt {
-                MirStmt::Drop(lid) => {
+                MirStmt::Drop { place, ty, .. } => {
                     is_leaf = false;
                     max_call_args = max_call_args.max(1);
-                    weights[*lid] = weights[*lid].saturating_add(w);
-                    local_reads[*lid] += 1;
-                    local_blocks[*lid] = match local_blocks[*lid] {
-                        None => Some(Some(bb.id)),
-                        Some(Some(prev)) if prev == bb.id => Some(Some(bb.id)),
-                        _ => Some(None),
-                    };
+                    if !matches!(place, Place::Local(_))
+                        || matches!(ty, Type::Struct(_) | Type::Array { .. })
+                    {
+                        if let Some(root_lid) = direct_addr_taken_local(place) {
+                            addr_taken[root_lid] = true;
+                        }
+                    }
+                    bump_place(
+                        place,
+                        w,
+                        bb.id,
+                        &mut weights,
+                        &mut local_reads,
+                        &mut local_blocks,
+                        false,
+                    );
                 }
                 MirStmt::Call { dest, args, .. } => {
                     is_leaf = false;
@@ -686,6 +695,7 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                 let mut first_pos: Option<usize> = None;
                 let mut last_pos: Option<usize> = None;
                 let mut call_positions: Vec<usize> = Vec::new();
+                let mut read_after_alloc = false;
                 for (idx, stmt) in bb.stmts.iter().enumerate() {
                     let touches = stmt_mentions_local(stmt, lid);
                     if touches {
@@ -694,10 +704,17 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                         }
                         last_pos = Some(idx);
                     }
+                    if let MirStmt::Assign(_, Rvalue::BoxNew { value, .. }) = stmt {
+                        if operand_mentions_local(value, lid) {
+                            // `BoxNew` calls `__ichor_alloc` BEFORE reading `value`,
+                            // so `value` must survive across the allocation call.
+                            read_after_alloc = true;
+                        }
+                    }
                     if matches!(
                         stmt,
                         MirStmt::Call { .. }
-                            | MirStmt::Drop(_)
+                            | MirStmt::Drop { .. }
                             | MirStmt::Assign(_, Rvalue::BoxNew { .. })
                     ) {
                         call_positions.push(idx);
@@ -713,9 +730,9 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                 }
                 if let (Some(f), Some(l)) = (first_pos, last_pos) {
                     // A call at `c == f` defines `lid` (dest of Call), and a call at `c == l`
-                    // consumes `lid` as an argument; neither requires `lid` to survive ACROSS `c`!
-                    // Only a call strictly between `f` and `l` (f < c < l) requires callee-saved!
-                    let crosses = call_positions.iter().any(|&c| c > f && c < l);
+                    // consumes `lid` as an argument; neither requires `lid` to survive ACROSS `c`
+                    // (except `BoxNew`, which evaluates `value` AFTER calling `__ichor_alloc`).
+                    let crosses = read_after_alloc || call_positions.iter().any(|&c| c > f && c < l);
                     if !crosses {
                         live_across_call[lid] = false;
                     }
@@ -871,7 +888,7 @@ fn operand_mentions_local(op: &Operand, lid: LocalId) -> bool {
 
 fn stmt_mentions_local(stmt: &MirStmt, lid: LocalId) -> bool {
     match stmt {
-        MirStmt::Drop(l) => *l == lid,
+        MirStmt::Drop { place, .. } => place_mentions_local(place, lid),
         MirStmt::Call { dest, args, .. } => {
             *dest == Some(lid) || args.iter().any(|a| operand_mentions_local(a, lid))
         }
@@ -1328,10 +1345,30 @@ fn emit_stmt(
     call_fixups: &mut Vec<(usize, String)>,
 ) -> Result<(), Diagnostic> {
     match stmt {
-        MirStmt::Drop(lid) => {
-            let ty = &func.locals[*lid].ty;
-            emit_drop_local(asm, *lid, ty, layout, structs, call_fixups);
-        }
+        MirStmt::Drop { place, ty, shallow } => match place {
+            Place::Local(lid) => {
+                if *shallow {
+                    match layout.locs[*lid] {
+                        Loc::Reg(r) => asm.emit_mov_rr(Reg::Rdi, r),
+                        Loc::Stack(off) => asm.emit_mov_r_mem(Reg::Rdi, Reg::Rbp, off),
+                    }
+                    let fp = asm.emit_call_placeholder();
+                    call_fixups.push((fp, "__ichor_free".into()));
+                } else {
+                    emit_drop_local(asm, *lid, ty, layout, structs, call_fixups);
+                }
+            }
+            _ => {
+                emit_place_addr_into(asm, place, Reg::Rax, layout, structs);
+                if *shallow {
+                    asm.emit_mov_r_mem(Reg::Rdi, Reg::Rax, 0);
+                    let fp = asm.emit_call_placeholder();
+                    call_fixups.push((fp, "__ichor_free".into()));
+                } else {
+                    emit_drop_ptr_value(asm, Reg::Rax, ty, structs, call_fixups);
+                }
+            }
+        },
         MirStmt::SimdStore { .. } | MirStmt::CallIndirect { .. } => {}
         MirStmt::Call { dest, callee, args } => {
             let extra_stack = args.len().saturating_sub(6);
@@ -1529,6 +1566,18 @@ fn emit_drop_local(
                 }
             }
         }
+        Type::Array { elem, len } => {
+            if elem.needs_drop(structs) {
+                if let Loc::Stack(base_off) = layout.locs[lid] {
+                    let elem_sz = type_size_bytes(elem, structs) as i32;
+                    for i in 0..*len {
+                        let eoff = (i as i32) * elem_sz;
+                        asm.emit_lea_r_mem(Reg::Rax, Reg::Rbp, base_off + eoff);
+                        emit_drop_ptr_value(asm, Reg::Rax, elem, structs, call_fixups);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1570,6 +1619,24 @@ fn emit_drop_ptr_value(
                         asm.emit_alu_ri(0, Reg::Rsp, 8);
                         asm.emit_pop(addr_reg);
                     }
+                }
+            }
+        }
+        Type::Array { elem, len } => {
+            if elem.needs_drop(structs) {
+                let elem_sz = type_size_bytes(elem, structs) as i32;
+                for i in 0..*len {
+                    let eoff = (i as i32) * elem_sz;
+                    asm.emit_push(addr_reg);
+                    asm.emit_alu_ri(5, Reg::Rsp, 8);
+                    if eoff > 0 {
+                        asm.emit_lea_r_mem(Reg::Rax, addr_reg, eoff);
+                    } else {
+                        asm.emit_mov_rr(Reg::Rax, addr_reg);
+                    }
+                    emit_drop_ptr_value(asm, Reg::Rax, elem, structs, call_fixups);
+                    asm.emit_alu_ri(0, Reg::Rsp, 8);
+                    asm.emit_pop(addr_reg);
                 }
             }
         }
@@ -2000,6 +2067,7 @@ fn emit_load_operand_into(
         Operand::Unit
         | Operand::ConstFloat(_, _)
         | Operand::ConstStr(_)
+        | Operand::ConstCStr(_)
         | Operand::FnAddr(_) => asm.emit_xor_r32_r32(dst, dst),
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),

@@ -1,0 +1,669 @@
+// compiler/borrowck.ichor
+// Ownership & Borrow Checker for the self-hosted Ichor compiler.
+// Enforces Ichor's core memory-safety invariants with Stage 0-aligned error codes:
+//   E0301: use or borrow of moved value
+//   E0302: cannot assign to immutable variable
+//   E0303: cannot borrow immutable variable as mutable
+//   E0304: cannot assign to variable because it is borrowed
+//   E0305: cannot borrow as mutable because it is already borrowed (aliasing XOR mutability / race)
+//   E0306: cannot borrow as immutable because it is also borrowed as mutable
+
+import std::sys::ffi;
+import std::io::stdio;
+import compiler::buf;
+import compiler::ast;
+import compiler::sema;
+
+// Variable state constants
+fn bc_state_init() -> i64 { return 0; }
+fn bc_state_moved() -> i64 { return 1; }
+
+// Borrow kind constants
+fn bc_borrow_shared() -> i64 { return 1; }
+fn bc_borrow_mut() -> i64 { return 2; }
+
+struct BorrowCk {
+    // Scoped local variables: parallel arrays
+    v_offs: I64Buf,
+    v_lens: I64Buf,
+    v_tys: I64Buf,
+    v_muts: I64Buf,     // 1 if declared `mut`
+    v_states: I64Buf,   // 0 = Initialized, 1 = Moved
+    v_count: i64,
+
+    // Active named borrows: parallel arrays
+    // (target_var_idx, holder_var_idx, kind: 1=shared, 2=mut)
+    b_targets: I64Buf,
+    b_holders: I64Buf,
+    b_kinds: I64Buf,
+    b_count: i64,
+
+    errors: i64,
+}
+
+fn bc_new() -> BorrowCk {
+    return BorrowCk {
+        v_offs: ib_new(),
+        v_lens: ib_new(),
+        v_tys: ib_new(),
+        v_muts: ib_new(),
+        v_states: ib_new(),
+        v_count: 0,
+        b_targets: ib_new(),
+        b_holders: ib_new(),
+        b_kinds: ib_new(),
+        b_count: 0,
+        errors: 0,
+    };
+}
+
+fn bc_free(bc: BorrowCk) {
+    ib_free(bc.v_offs);
+    ib_free(bc.v_lens);
+    ib_free(bc.v_tys);
+    ib_free(bc.v_muts);
+    ib_free(bc.v_states);
+    ib_free(bc.b_targets);
+    ib_free(bc.b_holders);
+    ib_free(bc.b_kinds);
+}
+
+fn bc_push_var(bc: &mut BorrowCk, off: i64, len: i64, ty_id: i64, is_mut: i64) -> i64 {
+    let idx = bc.v_count;
+    ib_push(&mut bc.v_offs, off);
+    ib_push(&mut bc.v_lens, len);
+    ib_push(&mut bc.v_tys, ty_id);
+    ib_push(&mut bc.v_muts, is_mut);
+    ib_push(&mut bc.v_states, bc_state_init());
+    bc.v_count += 1;
+    return idx;
+}
+
+fn bc_pop_to(bc: &mut BorrowCk, v_mark: i64, b_mark: i64) {
+    ib_truncate(&mut bc.v_offs, v_mark);
+    ib_truncate(&mut bc.v_lens, v_mark);
+    ib_truncate(&mut bc.v_tys, v_mark);
+    ib_truncate(&mut bc.v_muts, v_mark);
+    ib_truncate(&mut bc.v_states, v_mark);
+    bc.v_count = v_mark;
+
+    ib_truncate(&mut bc.b_targets, b_mark);
+    ib_truncate(&mut bc.b_holders, b_mark);
+    ib_truncate(&mut bc.b_kinds, b_mark);
+    bc.b_count = b_mark;
+}
+
+fn bc_lookup_var(bc: &BorrowCk, ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = bc.v_count - 1;
+    while i >= 0 {
+        let vo = ib_get(&bc.v_offs, i);
+        let vl = ib_get(&bc.v_lens, i);
+        if bb_slice_eq(&ast.pool, vo, vl, &ast.pool, off, len) {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn bc_is_copy_type(ast: &Ast, ty_id: i64) -> bool {
+    if ty_id < 0 {
+        return true;
+    }
+    let k = ast_ty_kind(ast, ty_id);
+    if k == ty_unit() || k == ty_raw_ptr() {
+        return true;
+    }
+    if k == ty_ref() {
+        // &T is Copy, &mut T is affine (move-only)
+        return ast_ty_b(ast, ty_id) == 0;
+    }
+    if k == ty_box() {
+        return false;
+    }
+    if k == ty_array() {
+        return bc_is_copy_type(ast, ast_ty_a(ast, ty_id));
+    }
+    if k == ty_named() {
+        let off = ast_ty_a(ast, ty_id);
+        let len = ast_ty_b(ast, ty_id);
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i8")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "u8")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "i16")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "u16")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "i32")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "u32")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "i64")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "u64")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "f32")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "f64")
+            || bb_slice_eq_cstr(&ast.pool, off, len, "bool")
+        {
+            return true;
+        }
+        let sidx = sema_find_struct(ast, off, len);
+        if sidx >= 0 {
+            return sema_struct_has_derive(ast, sidx, "Copy");
+        }
+        return true;
+    }
+    return true;
+}
+
+fn bc_is_mut_ref_ty(ast: &Ast, ty_id: i64) -> bool {
+    if ty_id < 0 {
+        return false;
+    }
+    return ast_ty_kind(ast, ty_id) == ty_ref() && ast_ty_b(ast, ty_id) != 0;
+}
+
+// Extract root variable index for a place expression (`x`, `x.f`, `x[i]`, `*x`).
+// Returns -1 if not rooted at a local variable.
+fn bc_place_root_var(bc: &BorrowCk, ast: &Ast, ex_id: i64) -> i64 {
+    if ex_id < 0 {
+        return -1;
+    }
+    let k = ast_ex_kind(ast, ex_id);
+    if k == ex_ident() {
+        return bc_lookup_var(bc, ast, ast_ex_a(ast, ex_id), ast_ex_b(ast, ex_id));
+    }
+    if k == ex_field() || k == ex_index() || k == ex_deref() {
+        return bc_place_root_var(bc, ast, ast_ex_a(ast, ex_id));
+    }
+    return -1;
+}
+
+fn bc_has_any_borrow(bc: &BorrowCk, var_idx: i64) -> bool {
+    let mut i = 0;
+    while i < bc.b_count {
+        if ib_get(&bc.b_targets, i) == var_idx {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn bc_has_mut_borrow(bc: &BorrowCk, var_idx: i64) -> bool {
+    let mut i = 0;
+    while i < bc.b_count {
+        if ib_get(&bc.b_targets, i) == var_idx && ib_get(&bc.b_kinds, i) == bc_borrow_mut() {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn bc_add_borrow(bc: &mut BorrowCk, target: i64, holder: i64, kind: i64) {
+    ib_push(&mut bc.b_targets, target);
+    ib_push(&mut bc.b_holders, holder);
+    ib_push(&mut bc.b_kinds, kind);
+    bc.b_count += 1;
+}
+
+fn bc_emit_var_err(bc: &mut BorrowCk, ast: &Ast, code: *const u8, msg_pre: *const u8, var_idx: i64, msg_post: *const u8) {
+    stderr_write_cstr("ichorc: error[");
+    stderr_write_cstr(code);
+    stderr_write_cstr("]: ");
+    stderr_write_cstr(msg_pre);
+    let vo = ib_get(&bc.v_offs, var_idx);
+    let vl = ib_get(&bc.v_lens, var_idx);
+    stderr_write(ast.pool.ptr + (vo as u64), vl);
+    stderr_writeln_cstr(msg_post);
+    bc.errors += 1;
+}
+
+fn bc_check_borrow_place(bc: &mut BorrowCk, ast: &Ast, place_ex: i64, is_mut: i64) -> i64 {
+    let var_idx = bc_place_root_var(&*bc, ast, place_ex);
+    if var_idx < 0 {
+        return -1;
+    }
+    let st = ib_get(&bc.v_states, var_idx);
+    if st == bc_state_moved() {
+        bc_emit_var_err(&mut *bc, ast, "E0301", "borrow of moved value `", var_idx, "`");
+        return -1;
+    }
+    let vty = ib_get(&bc.v_tys, var_idx);
+    let can_mut = ib_get(&bc.v_muts, var_idx) != 0 || bc_is_mut_ref_ty(ast, vty);
+    if is_mut != 0 {
+        if !can_mut {
+            bc_emit_var_err(&mut *bc, ast, "E0303", "cannot borrow `", var_idx, "` as mutable, as it is not declared as mutable");
+            return -1;
+        }
+        if bc_has_any_borrow(&*bc, var_idx) {
+            bc_emit_var_err(&mut *bc, ast, "E0305", "cannot borrow `", var_idx, "` as mutable because it is already borrowed");
+            return -1;
+        }
+    } else {
+        if bc_has_mut_borrow(&*bc, var_idx) {
+            bc_emit_var_err(&mut *bc, ast, "E0306", "cannot borrow `", var_idx, "` as immutable because it is also borrowed as mutable");
+            return -1;
+        }
+    }
+    return var_idx;
+}
+
+fn bc_block_diverges(ast: &Ast, blk_id: i64) -> bool {
+    if blk_id < 0 {
+        return false;
+    }
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        if sk == st_return() || sk == st_break() || sk == st_continue() {
+            return true;
+        }
+        if sk == st_if() {
+            let then_b = ast_st_b(ast, sid);
+            let else_b = ast_st_c(ast, sid);
+            if else_b >= 0 {
+                if bc_block_diverges(ast, then_b) {
+                    if bc_block_diverges(ast, else_b) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Collect direct borrows inside a block for `race` conflict checking.
+fn bc_collect_expr_borrows(bc: &BorrowCk, ast: &Ast, ex_id: i64, vars_out: &mut I64Buf, kinds_out: &mut I64Buf) {
+    if ex_id < 0 {
+        return;
+    }
+    let k = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b = ast_ex_b(ast, ex_id);
+    let c = ast_ex_c(ast, ex_id);
+    let d = ast_ex_d(ast, ex_id);
+
+    if k == ex_borrow() {
+        let vidx = bc_place_root_var(bc, ast, b);
+        if vidx >= 0 {
+            ib_push(&mut *vars_out, vidx);
+            if a != 0 {
+                ib_push(&mut *kinds_out, bc_borrow_mut());
+            } else {
+                ib_push(&mut *kinds_out, bc_borrow_shared());
+            }
+        }
+        return;
+    }
+    if k == ex_unary() || k == ex_deref() || k == ex_cast() || k == ex_field() {
+        bc_collect_expr_borrows(bc, ast, a, &mut *vars_out, &mut *kinds_out);
+        if k == ex_unary() {
+            bc_collect_expr_borrows(bc, ast, b, &mut *vars_out, &mut *kinds_out);
+        }
+    } else if k == ex_binary() {
+        bc_collect_expr_borrows(bc, ast, b, &mut *vars_out, &mut *kinds_out);
+        bc_collect_expr_borrows(bc, ast, c, &mut *vars_out, &mut *kinds_out);
+    } else if k == ex_index() {
+        bc_collect_expr_borrows(bc, ast, a, &mut *vars_out, &mut *kinds_out);
+        bc_collect_expr_borrows(bc, ast, b, &mut *vars_out, &mut *kinds_out);
+    } else if k == ex_call() {
+        let mut i = 0;
+        while i < d {
+            bc_collect_expr_borrows(bc, ast, ib_get(&ast.idx_list, c + i), &mut *vars_out, &mut *kinds_out);
+            i += 1;
+        }
+    }
+}
+
+fn bc_collect_block_borrows(bc: &BorrowCk, ast: &Ast, blk_id: i64, vars_out: &mut I64Buf, kinds_out: &mut I64Buf) {
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let tail = ast_blk_tail(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sd = ast_st_d(ast, sid);
+        if sk == st_let() {
+            bc_collect_expr_borrows(bc, ast, sd, &mut *vars_out, &mut *kinds_out);
+        } else if sk == st_assign() {
+            let vidx = bc_place_root_var(bc, ast, sa);
+            if vidx >= 0 {
+                ib_push(&mut *vars_out, vidx);
+                ib_push(&mut *kinds_out, bc_borrow_mut());
+            }
+            bc_collect_expr_borrows(bc, ast, sb, &mut *vars_out, &mut *kinds_out);
+        } else if sk == st_expr() {
+            bc_collect_expr_borrows(bc, ast, sa, &mut *vars_out, &mut *kinds_out);
+        } else if sk == st_return() && sa >= 0 {
+            bc_collect_expr_borrows(bc, ast, sa, &mut *vars_out, &mut *kinds_out);
+        }
+        i += 1;
+    }
+    if tail >= 0 {
+        bc_collect_expr_borrows(bc, ast, tail, &mut *vars_out, &mut *kinds_out);
+    }
+}
+
+// `consume` = 1 when the expression's value is moved (e.g. `let y = x`, `f(x)`, `return x`),
+// `consume` = 0 when only reading/projecting (e.g. `x.field`, `x[i]`, `*x`).
+fn bc_check_expr(bc: &mut BorrowCk, ast: &Ast, ex_id: i64, consume: i64) {
+    if ex_id < 0 {
+        return;
+    }
+    let kind = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b = ast_ex_b(ast, ex_id);
+    let c = ast_ex_c(ast, ex_id);
+    let d = ast_ex_d(ast, ex_id);
+
+    if kind == ex_ident() {
+        let vidx = bc_lookup_var(&*bc, ast, a, b);
+        if vidx >= 0 {
+            if ib_get(&bc.v_states, vidx) == bc_state_moved() {
+                bc_emit_var_err(&mut *bc, ast, "E0301", "use of moved value `", vidx, "`");
+                return;
+            }
+            let vty = ib_get(&bc.v_tys, vidx);
+            if consume != 0 && !bc_is_copy_type(ast, vty) {
+                if bc_has_any_borrow(&*bc, vidx) {
+                    bc_emit_var_err(&mut *bc, ast, "E0305", "cannot move out of `", vidx, "` because it is borrowed");
+                    return;
+                }
+                ib_set(&mut bc.v_states, vidx, bc_state_moved());
+            }
+        }
+    } else if kind == ex_unary() {
+        bc_check_expr(&mut *bc, ast, b, 0);
+    } else if kind == ex_binary() {
+        bc_check_expr(&mut *bc, ast, b, 0);
+        bc_check_expr(&mut *bc, ast, c, 0);
+    } else if kind == ex_borrow() {
+        // Check nested non-root subexpressions (e.g. index in `&arr[i]`)
+        if ast_ex_kind(ast, b) == ex_index() {
+            bc_check_expr(&mut *bc, ast, ast_ex_b(ast, b), 0);
+        }
+        bc_check_borrow_place(&mut *bc, ast, b, a);
+    } else if kind == ex_deref() {
+        bc_check_expr(&mut *bc, ast, a, 0);
+    } else if kind == ex_cast() {
+        bc_check_expr(&mut *bc, ast, a, 0);
+    } else if kind == ex_field() {
+        bc_check_expr(&mut *bc, ast, a, 0);
+    } else if kind == ex_index() {
+        bc_check_expr(&mut *bc, ast, a, 0);
+        bc_check_expr(&mut *bc, ast, b, 0);
+    } else if kind == ex_struct_lit() {
+        let mut i = 0;
+        while i < d {
+            let val_ex = ib_get(&ast.init_fields, (c + i) * 3 + 2);
+            bc_check_expr(&mut *bc, ast, val_ex, 1);
+            i += 1;
+        }
+    } else if kind == ex_array_rep() {
+        bc_check_expr(&mut *bc, ast, a, 0);
+    } else if kind == ex_array_lit() {
+        let mut i = 0;
+        while i < b {
+            bc_check_expr(&mut *bc, ast, ib_get(&ast.idx_list, a + i), 1);
+            i += 1;
+        }
+    } else if kind == ex_unsafe() || kind == ex_verify() {
+        bc_check_block(&mut *bc, ast, a);
+    } else if kind == ex_provide() {
+        let mut bi = 0;
+        while bi < b {
+            let hex = ib_get(&ast.provide_binds, (a + bi) * 3 + 2);
+            bc_check_expr(&mut *bc, ast, hex, 1);
+            bi += 1;
+        }
+        bc_check_block(&mut *bc, ast, c);
+    } else if kind == ex_race() {
+        // Check for conflicting borrows across concurrent `race` arms
+        let mut prev_vars = ib_new();
+        let mut prev_kinds = ib_new();
+        let mut ri = 0;
+        while ri < b {
+            let ablk = ib_get(&ast.idx_list, a + ri);
+            let mut cur_vars = ib_new();
+            let mut cur_kinds = ib_new();
+            bc_collect_block_borrows(&*bc, ast, ablk, &mut cur_vars, &mut cur_kinds);
+
+            let mut ci = 0;
+            while ci < cur_vars.len {
+                let cv = ib_get(&cur_vars, ci);
+                let ck = ib_get(&cur_kinds, ci);
+                let mut pi = 0;
+                while pi < prev_vars.len {
+                    let pv = ib_get(&prev_vars, pi);
+                    let pk = ib_get(&prev_kinds, pi);
+                    if cv == pv && (ck == bc_borrow_mut() || pk == bc_borrow_mut()) {
+                        if ck == bc_borrow_mut() {
+                            bc_emit_var_err(&mut *bc, ast, "E0305", "cannot borrow `", cv, "` as mutable in `race` because another arm already borrows it");
+                        } else {
+                            bc_emit_var_err(&mut *bc, ast, "E0306", "cannot borrow `", cv, "` as immutable in `race` because another arm borrows it as mutable");
+                        }
+                        break;
+                    }
+                    pi += 1;
+                }
+                ci += 1;
+            }
+
+            let mut ai = 0;
+            while ai < cur_vars.len {
+                ib_push(&mut prev_vars, ib_get(&cur_vars, ai));
+                ib_push(&mut prev_kinds, ib_get(&cur_kinds, ai));
+                ai += 1;
+            }
+            ib_free(cur_vars);
+            ib_free(cur_kinds);
+
+            bc_check_block(&mut *bc, ast, ablk);
+            ri += 1;
+        }
+        ib_free(prev_vars);
+        ib_free(prev_kinds);
+    } else if kind == ex_call() {
+        // Track temporary argument-scoped borrows to catch `f(&mut x, &mut x)` and `f(&mut x, &x)`
+        let b_mark = bc.b_count;
+        let mut i = 0;
+        while i < d {
+            let arg_ex = ib_get(&ast.idx_list, c + i);
+            if ast_ex_kind(ast, arg_ex) == ex_borrow() {
+                let is_m = ast_ex_a(ast, arg_ex);
+                let target_ex = ast_ex_b(ast, arg_ex);
+                if ast_ex_kind(ast, target_ex) == ex_index() {
+                    bc_check_expr(&mut *bc, ast, ast_ex_b(ast, target_ex), 0);
+                }
+                let vidx = bc_check_borrow_place(&mut *bc, ast, target_ex, is_m);
+                if vidx >= 0 {
+                    let mut bk = bc_borrow_shared();
+                    if is_m != 0 {
+                        bk = bc_borrow_mut();
+                    }
+                    bc_add_borrow(&mut *bc, vidx, -1, bk);
+                }
+            } else {
+                bc_check_expr(&mut *bc, ast, arg_ex, 1);
+            }
+            i += 1;
+        }
+        // End temporary call-argument borrows after call returns
+        ib_truncate(&mut bc.b_targets, b_mark);
+        ib_truncate(&mut bc.b_holders, b_mark);
+        ib_truncate(&mut bc.b_kinds, b_mark);
+        bc.b_count = b_mark;
+    }
+}
+
+fn bc_snapshot_states(bc: &BorrowCk) -> I64Buf {
+    let mut snap = ib_new();
+    let mut i = 0;
+    while i < bc.v_count {
+        ib_push(&mut snap, ib_get(&bc.v_states, i));
+        i += 1;
+    }
+    return snap;
+}
+
+fn bc_restore_states(bc: &mut BorrowCk, snap: &I64Buf) {
+    let mut i = 0;
+    while i < snap.len && i < bc.v_count {
+        ib_set(&mut bc.v_states, i, ib_get(snap, i));
+        i += 1;
+    }
+}
+
+fn bc_check_block(bc: &mut BorrowCk, ast: &Ast, blk_id: i64) {
+    let v_mark = bc.v_count;
+    let b_mark = bc.b_count;
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let tail = ast_blk_tail(ast, blk_id);
+
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        let sd = ast_st_d(ast, sid);
+        let se = ast_st_e(ast, sid);
+
+        if sk == st_let() {
+            let mut borrow_target = -1;
+            let mut borrow_kind = 0;
+            if ast_ex_kind(ast, sd) == ex_borrow() {
+                let is_m = ast_ex_a(ast, sd);
+                let target_ex = ast_ex_b(ast, sd);
+                if ast_ex_kind(ast, target_ex) == ex_index() {
+                    bc_check_expr(&mut *bc, ast, ast_ex_b(ast, target_ex), 0);
+                }
+                borrow_target = bc_check_borrow_place(&mut *bc, ast, target_ex, is_m);
+                if is_m != 0 {
+                    borrow_kind = bc_borrow_mut();
+                } else {
+                    borrow_kind = bc_borrow_shared();
+                }
+            } else {
+                bc_check_expr(&mut *bc, ast, sd, 1);
+            }
+            let hidx = bc_push_var(&mut *bc, sa, sb, sc, se);
+            if borrow_target >= 0 {
+                bc_add_borrow(&mut *bc, borrow_target, hidx, borrow_kind);
+            }
+        } else if sk == st_assign() {
+            // Check RHS first (allows `x = f(x)` or `x = bb_new()` after `bb_free(x)`)
+            bc_check_expr(&mut *bc, ast, sb, 1);
+
+            let tk = ast_ex_kind(ast, sa);
+            let root = bc_place_root_var(&*bc, ast, sa);
+            if root >= 0 {
+                let vty = ib_get(&bc.v_tys, root);
+                let can_mut = ib_get(&bc.v_muts, root) != 0 || bc_is_mut_ref_ty(ast, vty);
+                if !can_mut {
+                    bc_emit_var_err(&mut *bc, ast, "E0302", "cannot assign to immutable variable `", root, "`");
+                } else if bc_has_any_borrow(&*bc, root) {
+                    bc_emit_var_err(&mut *bc, ast, "E0304", "cannot assign to `", root, "` because it is borrowed");
+                } else if tk == ex_ident() && sc == 0 {
+                    // Direct `x = val;` re-initializes `x`
+                    ib_set(&mut bc.v_states, root, bc_state_init());
+                } else if ib_get(&bc.v_states, root) == bc_state_moved() {
+                    bc_emit_var_err(&mut *bc, ast, "E0301", "use of moved value `", root, "`");
+                }
+            }
+            if tk == ex_index() {
+                bc_check_expr(&mut *bc, ast, ast_ex_b(ast, sa), 0);
+            }
+        } else if sk == st_expr() {
+            bc_check_expr(&mut *bc, ast, sa, 0);
+        } else if sk == st_if() {
+            bc_check_expr(&mut *bc, ast, sa, 0);
+            let pre_snap = bc_snapshot_states(&*bc);
+            let then_div = bc_block_diverges(ast, sb);
+            bc_check_block(&mut *bc, ast, sb);
+            let then_snap = bc_snapshot_states(&*bc);
+
+            if sc >= 0 {
+                let else_div = bc_block_diverges(ast, sc);
+                bc_restore_states(&mut *bc, &pre_snap);
+                bc_check_block(&mut *bc, ast, sc);
+                if then_div && !else_div {
+                    // Keep else state
+                } else if !then_div && else_div {
+                    bc_restore_states(&mut *bc, &then_snap);
+                } else {
+                    // Merge: if moved in either branch, conservatively mark moved
+                    let mut mi = 0;
+                    while mi < then_snap.len && mi < bc.v_count {
+                        if ib_get(&then_snap, mi) == bc_state_moved() {
+                            ib_set(&mut bc.v_states, mi, bc_state_moved());
+                        }
+                        mi += 1;
+                    }
+                }
+            } else if then_div {
+                bc_restore_states(&mut *bc, &pre_snap);
+            }
+            ib_free(pre_snap);
+            ib_free(then_snap);
+        } else if sk == st_while() {
+            bc_check_expr(&mut *bc, ast, sa, 0);
+            bc_check_block(&mut *bc, ast, sb);
+        } else if sk == st_return() {
+            if sa >= 0 {
+                bc_check_expr(&mut *bc, ast, sa, 1);
+            }
+        }
+        i += 1;
+    }
+
+    if tail >= 0 {
+        bc_check_expr(&mut *bc, ast, tail, 1);
+    }
+
+    bc_pop_to(&mut *bc, v_mark, b_mark);
+}
+
+fn borrowck_check_program(ast: &Ast) -> i64 {
+    let mut bc = bc_new();
+
+    let mut i = 0;
+    while i < ast.fn_count {
+        let p_start = ib_get(&ast.fns, i * 7 + 2);
+        let p_count = ib_get(&ast.fns, i * 7 + 3);
+        let body_blk = ib_get(&ast.fns, i * 7 + 5);
+
+        let v_mark = bc.v_count;
+        let b_mark = bc.b_count;
+        let mut p = 0;
+        while p < p_count {
+            let pidx = p_start + p;
+            let poff = ib_get(&ast.fn_params, pidx * 4);
+            let plen = ib_get(&ast.fn_params, pidx * 4 + 1);
+            let pty = ib_get(&ast.fn_params, pidx * 4 + 2);
+            let pmut = ib_get(&ast.fn_params, pidx * 4 + 3);
+            bc_push_var(&mut bc, poff, plen, pty, pmut);
+            p += 1;
+        }
+        bc_check_block(&mut bc, ast, body_blk);
+        bc_pop_to(&mut bc, v_mark, b_mark);
+        i += 1;
+    }
+
+    let mut vi = 0;
+    while vi < ast.verify_block_count {
+        let vblk = ib_get(&ast.verify_blocks, vi * 3 + 2);
+        bc_check_block(&mut bc, ast, vblk);
+        vi += 1;
+    }
+
+    let errs = bc.errors;
+    bc_free(bc);
+    return errs;
+}

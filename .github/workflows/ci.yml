@@ -51,9 +51,13 @@ jobs:
           ./target/release/ichor run examples/ownership.ichor --backend=cranelift --opt=0 --timings
           ./target/release/ichor run examples/ownership.ichor --release --timings
           ./target/release/ichor run examples/ownership.ichor --backend=c --opt=2 --timings
+          ./target/release/ichor run compiler/examples/ffi_platform.ichor --backend=c --opt=2 --timings
           ./target/release/ichor run examples/sieve.ichor --backend=native --opt=0 --timings
           ./target/release/ichor run benchmarks/workloads/vec_fma.ichor --backend=cranelift --opt=0 --timings
           ./target/release/ichor run benchmarks/workloads/vec_fma.ichor --release --timings
+
+      - name: Run self-hosting bootstrap verification (Stage 0 -> Stage 1 -> Stage 2)
+        run: ./scripts/bootstrap.sh
 
       - name: Verify fast linker selection (no ld.bfd fallback)
         run: |

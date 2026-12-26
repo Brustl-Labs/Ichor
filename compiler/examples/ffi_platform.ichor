@@ -1,0 +1,59 @@
+// examples/ffi_platform.ichor
+// Demonstrates pragmatic native C ABI (`extern "C"`) and platform API interop
+// (`std::sys::ffi`, `std::mem`, `std::io::stdio`, `std::fs::file`, `std::env`, `std::process`).
+
+import std::sys::ffi;
+import std::mem;
+import std::io::stdio;
+import std::fs::file;
+import std::env::raw;
+import std::process::raw;
+
+// SAFETY: Standard C library `labs(long)` matches `(i64) -> i64` on LP64 targets.
+extern "C" fn labs(x: i64) -> i64;
+
+fn main() -> i64 {
+    // 1. Direct C ABI FFI call inside explicit `unsafe`
+    // SAFETY: `labs(-42)` is pure and cannot overflow.
+    let abs_val = unsafe { labs(-42) };
+    if abs_val != 42 {
+        stderr_writeln_cstr("error: labs(-42) != 42");
+        return 1;
+    }
+
+    // 2. Process & environment interop
+    let argc = env_args_count();
+    let pid = process_pid();
+    if argc < 1 || pid <= 0 {
+        stderr_writeln_cstr("error: invalid argc or pid");
+        return 2;
+    }
+
+    // 3. Filesystem round-trip via std::fs::file
+    let path = "/tmp/ichor_ffi_platform_demo.txt";
+    let payload = "hello from ichor native interop";
+    let werr = fs_write_file_cstr(path, cstr_ptr_u64(payload), cstr_len(payload));
+    if werr != 0 {
+        stderr_writeln_cstr("error: failed to write temp file");
+        return 3;
+    }
+    if !fs_exists_cstr(path) {
+        stderr_writeln_cstr("error: temp file missing");
+        return 4;
+    }
+    let fb = fs_read_file_cstr(path);
+    if fb.err != 0 {
+        stderr_writeln_cstr("error: failed to read temp file");
+        return 5;
+    }
+    let ok = bytes_eq_cstr(fb.ptr, fb.len, payload);
+    fs_free_file_bytes(fb);
+    fs_remove_cstr(path);
+    if !ok {
+        stderr_writeln_cstr("error: file contents mismatch");
+        return 6;
+    }
+
+    stdout_writeln_cstr("ichor-ffi-platform-ok");
+    return 0;
+}

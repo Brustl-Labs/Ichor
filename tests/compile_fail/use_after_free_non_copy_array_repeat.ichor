@@ -1,0 +1,10 @@
+// category: use-after-free
+// description: Repeating a non-Copy Box<i64> value in an array repeat expression
+// expect-error: E0228
+// expect-pattern: cannot repeat non-Copy value of type `Box<i64>`
+
+fn main() {
+    let b = box_new(7);
+    let arr: [Box<i64>; 2] = [b; 2];
+    println_i64(*arr[0]);
+}

@@ -1,8 +1,6 @@
 /// Process environment variables, CLI arguments, and working directory utilities.
 
-pub fn env_args_count() -> i64 {
-    rt_env_argc()
-}
+import std::env::raw;
 
 pub fn env_arg(index: i64) -> Option<str> {
     if index < 0 || index >= rt_env_argc() {

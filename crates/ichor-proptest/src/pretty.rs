@@ -368,6 +368,21 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             }
         }
         ExprKind::BoolLit(b) => out.push_str(if *b { "true" } else { "false" }),
+        ExprKind::StringLit(s) => {
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\0' => out.push_str("\\0"),
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+        }
         ExprKind::UnitLit => out.push_str("()"),
         ExprKind::Error => out.push_str("/*error*/"),
         ExprKind::Ident(s) => out.push_str(s),
@@ -507,7 +522,9 @@ fn write_expr_atom(expr: &Expr, out: &mut String) {
     match &expr.kind {
         ExprKind::IntLit(v) if *v >= 0 => out.push_str(&v.to_string()),
         ExprKind::FloatLit(v) if *v >= 0.0 => out.push_str(&format_float_literal(*v)),
-        ExprKind::BoolLit(_) | ExprKind::UnitLit | ExprKind::Ident(_) => write_expr(expr, out),
+        ExprKind::BoolLit(_) | ExprKind::StringLit(_) | ExprKind::UnitLit | ExprKind::Ident(_) => {
+            write_expr(expr, out)
+        }
         ExprKind::Call { .. }
         | ExprKind::ArrayLit(_)
         | ExprKind::ArrayRepeat { .. }
@@ -750,6 +767,7 @@ fn expr_eq(a: &Expr, b: &Expr) -> bool {
         (ExprKind::IntLit(x), ExprKind::IntLit(y)) => x == y,
         (ExprKind::FloatLit(x), ExprKind::FloatLit(y)) => x.to_bits() == y.to_bits(),
         (ExprKind::BoolLit(x), ExprKind::BoolLit(y)) => x == y,
+        (ExprKind::StringLit(x), ExprKind::StringLit(y)) => x == y,
         (ExprKind::UnitLit, ExprKind::UnitLit) => true,
         (ExprKind::Ident(x), ExprKind::Ident(y)) => x == y,
         (

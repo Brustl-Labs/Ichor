@@ -910,10 +910,13 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_stmt(&mut self, stmt: &MirStmt) {
         match stmt {
-            MirStmt::Drop(lid) => {
-                let ty = self.func.locals[*lid].ty.clone();
-                let ptr = format!("%_l{}", lid);
-                self.emit_drop_ptr(&ptr, &ty);
+            MirStmt::Drop { place, ty, shallow } => {
+                let (ptr, _) = self.emit_place_ptr(place);
+                if *shallow {
+                    self.emit_shallow_box_drop_ptr(&ptr);
+                } else {
+                    self.emit_drop_ptr(&ptr, ty);
+                }
             }
             MirStmt::Call { dest, callee, args } => {
                 self.emit_call(*dest, callee, args);
@@ -1470,6 +1473,16 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_shallow_box_drop_ptr(&mut self, slot_ptr: &str) {
+        let heap_ptr = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {} = load ptr, ptr {}, align 8",
+            heap_ptr, slot_ptr
+        );
+        let _ = writeln!(self.out, "  call void @free(ptr noundef {})", heap_ptr);
+    }
+
     fn emit_drop_ptr(&mut self, slot_ptr: &str, ty: &Type) {
         match ty {
             Type::Box(inner) => {
@@ -1496,6 +1509,20 @@ impl<'a> FnEmitter<'a> {
                             );
                             self.emit_drop_ptr(&fptr, &field.ty);
                         }
+                    }
+                }
+            }
+            Type::Array { elem, len } => {
+                if elem.needs_drop(self.structs) {
+                    let arr_ll_ty = llvm_type(ty);
+                    for i in 0..*len {
+                        let eptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = getelementptr inbounds {}, ptr {}, i64 0, i64 {}",
+                            eptr, arr_ll_ty, slot_ptr, i
+                        );
+                        self.emit_drop_ptr(&eptr, elem);
                     }
                 }
             }
@@ -2191,6 +2218,13 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::ConstFloat(f, ty) => (format_llvm_float(*f, ty), ty.clone()),
             Operand::ConstBool(b) => ((if *b { "1" } else { "0" }).to_string(), Type::Bool),
+            Operand::ConstCStr(_) => (
+                "null".to_string(),
+                Type::RawPtr {
+                    mutable: false,
+                    inner: Box::new(Type::U8),
+                },
+            ),
             Operand::Unit | Operand::ConstStr(_) | Operand::FnAddr(_) => {
                 ("0".to_string(), Type::Unit)
             }

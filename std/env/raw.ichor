@@ -1,0 +1,42 @@
+// std/env/raw.ichor
+// Low-level CLI arguments, environment variables, and current working directory built on `std::sys::ffi`.
+
+import std::sys::ffi;
+
+pub fn env_args_count() -> i64 {
+    // SAFETY: Reads `argc` saved at process startup in `runtime/ichor_rt.c`.
+    return unsafe { ichor_rt_argc() };
+}
+
+pub fn env_arg_len(idx: i64) -> i64 {
+    // SAFETY: `ichor_rt_argv_len` bounds-checks `idx` against `argc`.
+    return unsafe { ichor_rt_argv_len(idx) };
+}
+
+pub fn env_arg_copy(idx: i64, dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_argv_copy` bounds-checks `idx` and clamps copy to `cap`.
+    return unsafe { ichor_rt_argv_copy(idx, dst, cap) };
+}
+
+pub fn env_get_len(name_ptr: u64, name_len: i64) -> i64 {
+    // SAFETY: `ichor_rt_getenv_len` validates `name_len` and queries `getenv(3)`.
+    return unsafe { ichor_rt_getenv_len(name_ptr, name_len) };
+}
+
+pub fn env_get_copy(name_ptr: u64, name_len: i64, dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_getenv_copy` validates `name_len` and clamps copy to `cap`.
+    return unsafe { ichor_rt_getenv_copy(name_ptr, name_len, dst, cap) };
+}
+
+pub fn env_get_cstr_len(name: *const u8) -> i64 {
+    return env_get_len(cstr_ptr_u64(name), cstr_len(name));
+}
+
+pub fn env_get_cstr_copy(name: *const u8, dst: u64, cap: i64) -> i64 {
+    return env_get_copy(cstr_ptr_u64(name), cstr_len(name), dst, cap);
+}
+
+pub fn env_cwd_copy(dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_getcwd` checks `dst`/`cap` and delegates to POSIX `getcwd(3)`.
+    return unsafe { ichor_rt_getcwd(dst, cap) };
+}

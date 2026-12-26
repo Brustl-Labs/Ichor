@@ -17,7 +17,8 @@ use crate::sha256::sha256_directory;
 use crate::toml_parser::{parse_toml, TomlValue};
 
 pub use checker::{
-    check_item_capabilities, check_manifest_capability_grants, intrinsic_required_capability,
+    build_std_capability_summary, check_item_capabilities, check_item_capabilities_with_summary,
+    check_manifest_capability_grants, intrinsic_required_capability,
 };
 pub use pkg_ops::{
     pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove,
@@ -1555,6 +1556,8 @@ pub struct ResolveOptions {
 /// A resolved package node in the workspace/dependency graph.
 #[derive(Debug, Clone)]
 pub struct ResolvedPackage {
+    /// Canonical package identity key in `PackageGraph.packages` (`<name>@<canonical_root_dir>`).
+    pub id: String,
     pub name: String,
     pub version: String,
     pub root_dir: PathBuf,
@@ -1568,7 +1571,7 @@ pub struct ResolvedPackage {
     pub checksum: String,
     /// `None` for root or direct dependencies; chain of parent package names for transitive deps.
     pub parent_chain: Vec<String>,
-    /// Names of direct dependencies of this package (`alias -> package_name`).
+    /// Direct dependencies of this package (`alias -> canonical_package_id`).
     pub direct_deps: BTreeMap<String, String>,
     /// Capabilities requested in this package's own `[package]` / `[capabilities]` section.
     pub requested: CapabilitySet,
@@ -1577,6 +1580,31 @@ pub struct ResolvedPackage {
 }
 
 impl ResolvedPackage {
+    /// Constructs a synthetic default-deny package descriptor for unowned non-`std` source files
+    /// so capability enforcement fails closed when `owner_of_file` returns `None`.
+    pub fn unowned_default_deny(file_path: &Path) -> Self {
+        let root_dir = file_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        ResolvedPackage {
+            id: format!("<unowned>@{}", file_path.display()),
+            name: "<unowned>".to_string(),
+            version: "0.0.0".to_string(),
+            root_dir,
+            manifest_path: PathBuf::new(),
+            entry_file: file_path.to_path_buf(),
+            is_root: false,
+            is_workspace_member: false,
+            source_id: "<unowned>".to_string(),
+            checksum: String::new(),
+            parent_chain: Vec::new(),
+            direct_deps: BTreeMap::new(),
+            requested: CapabilitySet::deny_all(),
+            granted: CapabilitySet::deny_all(),
+        }
+    }
+
     pub fn is_transitive(&self) -> bool {
         self.parent_chain.len() > 1
     }
@@ -1661,23 +1689,12 @@ impl PackageGraph {
             }
         }
 
-        // Collect ALL grants declared by the ROOT manifest (both `[dependencies.<pkg>]`,
-        // `[capabilities.<pkg>]`, and `[grants]` / `[grants.<pkg>]`).
-        let mut root_dep_grants: BTreeMap<String, CapabilitySet> = BTreeMap::new();
-        for (dep_name, spec) in &root_manifest.dependencies {
-            root_dep_grants
-                .entry(dep_name.clone())
-                .or_default()
-                .union_with(&spec.grants);
-        }
-        for (dep_name, spec) in &root_manifest.dev_dependencies {
-            root_dep_grants
-                .entry(dep_name.clone())
-                .or_default()
-                .union_with(&spec.grants);
-        }
+        // Collect named grants declared by the ROOT manifest (`[capabilities.<pkg>]` and `[grants]` / `[grants.<pkg>]`).
+        // Inline grants on `[dependencies]` / `[dev-dependencies]` are bound directly to each
+        // resolved direct dependency's canonical package identity during traversal.
+        let mut root_named_grants: BTreeMap<String, CapabilitySet> = BTreeMap::new();
         for (pkg_name, grants) in &root_manifest.capability_grants {
-            root_dep_grants
+            root_named_grants
                 .entry(pkg_name.clone())
                 .or_default()
                 .union_with(grants);
@@ -1688,7 +1705,7 @@ impl PackageGraph {
             if let Some(ws_manifest_path) = discover_enclosing_workspace(&root_dir) {
                 if let Ok(ws_manifest) = Manifest::from_path(&ws_manifest_path) {
                     for (pkg_name, grants) in &ws_manifest.capability_grants {
-                        root_dep_grants
+                        root_named_grants
                             .entry(pkg_name.clone())
                             .or_default()
                             .union_with(grants);
@@ -1700,12 +1717,13 @@ impl PackageGraph {
         let mut packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
         let mut active: BTreeSet<PathBuf> = BTreeSet::new();
         let mut workspace_members: Vec<String> = Vec::new();
+        let mut direct_root_dep_grants: BTreeMap<String, CapabilitySet> = BTreeMap::new();
+        let mut direct_root_dep_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         struct ResolveCtx<'a> {
             root_manifest: &'a Manifest,
             root_dir: &'a Path,
             root_granted: &'a CapabilitySet,
-            root_dep_grants: &'a BTreeMap<String, CapabilitySet>,
             existing_lock: Option<&'a Lockfile>,
             options: &'a ResolveOptions,
         }
@@ -1714,15 +1732,113 @@ impl PackageGraph {
             root_manifest: &root_manifest,
             root_dir: &root_dir,
             root_granted: &root_granted,
-            root_dep_grants: &root_dep_grants,
             existing_lock: existing_lock.as_ref(),
             options,
         };
 
-        fn default_entry_file(manifest: &Manifest, is_root: bool) -> PathBuf {
+        fn canonical_package_id(pkg_name: &str, canonical_dir: &Path) -> String {
+            format!("{}@{}", pkg_name, canonical_dir.display())
+        }
+
+        fn normalize_lexical_path(path: &Path) -> PathBuf {
+            use std::path::Component;
+            let mut normalized = PathBuf::new();
+            for comp in path.components() {
+                match comp {
+                    Component::Prefix(p) => normalized.push(p.as_os_str()),
+                    Component::RootDir => normalized.push(comp.as_os_str()),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !normalized.pop() {
+                            normalized.push(comp.as_os_str());
+                        }
+                    }
+                    Component::Normal(c) => normalized.push(c),
+                }
+            }
+            normalized
+        }
+
+        fn validate_entry_within_root(
+            manifest: &Manifest,
+            entry: &Path,
+        ) -> Result<PathBuf, Diagnostic> {
+            let canonical_root = std::fs::canonicalize(&manifest.root_dir)
+                .unwrap_or_else(|_| normalize_lexical_path(&manifest.root_dir));
+            let joined = canonical_root.join(entry);
+            let normalized = normalize_lexical_path(&joined);
+            let manifest_file_str = manifest.manifest_path.display().to_string();
+
+            if !normalized.starts_with(&canonical_root) {
+                return Err(manifest_err(
+                    &manifest_file_str,
+                    format!(
+                        "`[package].entry` path `{}` resolves outside package root `{}`",
+                        entry.display(),
+                        canonical_root.display()
+                    ),
+                    Span::dummy(),
+                )
+                .with_note(
+                    "entry paths must remain inside the package's root directory",
+                    None,
+                ));
+            }
+
+            if let Ok(canon_entry) = std::fs::canonicalize(&joined) {
+                if !canon_entry.starts_with(&canonical_root) {
+                    return Err(manifest_err(
+                        &manifest_file_str,
+                        format!(
+                            "`[package].entry` path `{}` resolves via symlink to `{}`, outside package root `{}`",
+                            entry.display(),
+                            canon_entry.display(),
+                            canonical_root.display()
+                        ),
+                        Span::dummy(),
+                    )
+                    .with_note(
+                        "entry paths must remain inside the package's root directory after symlink canonicalization",
+                        None,
+                    ));
+                }
+                return Ok(canon_entry);
+            }
+
+            // Entry file does not exist yet: verify the deepest existing ancestor does not escape via symlink.
+            let mut ancestor_opt = joined.parent();
+            while let Some(anc) = ancestor_opt {
+                if anc.exists() {
+                    if let Ok(canon_anc) = std::fs::canonicalize(anc) {
+                        if !canon_anc.starts_with(&canonical_root) {
+                            return Err(manifest_err(
+                                &manifest_file_str,
+                                format!(
+                                    "`[package].entry` path `{}` traverses outside package root `{}` via `{}`",
+                                    entry.display(),
+                                    canonical_root.display(),
+                                    canon_anc.display()
+                                ),
+                                Span::dummy(),
+                            )
+                            .with_note(
+                                "entry paths must remain inside the package's root directory",
+                                None,
+                            ));
+                        }
+                    }
+                    break;
+                }
+                ancestor_opt = anc.parent();
+            }
+
+            Ok(normalized)
+        }
+
+        fn default_entry_file(manifest: &Manifest, is_root: bool) -> Result<PathBuf, Diagnostic> {
             if let Some(pkg) = &manifest.package {
                 if let Some(entry) = &pkg.entry {
-                    return manifest.root_dir.join(entry);
+                    return validate_entry_within_root(manifest, entry);
                 }
             }
             let candidates: &[&str] = if is_root {
@@ -1733,14 +1849,14 @@ impl PackageGraph {
             for c in candidates {
                 let p = manifest.root_dir.join(c);
                 if p.is_file() {
-                    return p;
+                    return Ok(p);
                 }
             }
-            manifest.root_dir.join(if is_root {
+            Ok(manifest.root_dir.join(if is_root {
                 "src/main.ichor"
             } else {
                 "src/lib.ichor"
-            })
+            }))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1754,6 +1870,8 @@ impl PackageGraph {
             ctx: &ResolveCtx<'_>,
             packages: &mut BTreeMap<String, ResolvedPackage>,
             active: &mut BTreeSet<PathBuf>,
+            direct_root_dep_grants: &mut BTreeMap<String, CapabilitySet>,
+            direct_root_dep_aliases: &mut BTreeMap<String, BTreeSet<String>>,
         ) -> Result<String, Diagnostic> {
             let canonical_dir = std::fs::canonicalize(&manifest.root_dir)
                 .unwrap_or_else(|_| manifest.root_dir.clone());
@@ -1774,6 +1892,7 @@ impl PackageGraph {
             active.insert(canonical_dir.clone());
 
             let pkg_name = manifest.package_name();
+            let pkg_id = canonical_package_id(&pkg_name, &canonical_dir);
             let pkg_version = manifest
                 .package
                 .as_ref()
@@ -1890,9 +2009,10 @@ impl PackageGraph {
                     ));
                 }
                 let dep_manifest = Manifest::from_path(&dep_manifest_path)?;
+                let dep_declared_name = dep_manifest.package_name();
                 let mut child_chain = parent_chain.clone();
                 child_chain.push(pkg_name.clone());
-                let resolved_child_name = visit_pkg(
+                let resolved_child_id = visit_pkg(
                     dep_manifest,
                     false,
                     false,
@@ -1902,46 +2022,51 @@ impl PackageGraph {
                     ctx,
                     packages,
                     active,
+                    direct_root_dep_grants,
+                    direct_root_dep_aliases,
                 )?;
-                direct_deps.insert(dep_alias.clone(), resolved_child_name);
+                if is_root {
+                    direct_root_dep_grants
+                        .entry(resolved_child_id.clone())
+                        .or_default()
+                        .union_with(&dep_spec.grants);
+                    direct_root_dep_aliases
+                        .entry(dep_alias.clone())
+                        .or_default()
+                        .insert(resolved_child_id.clone());
+                    direct_root_dep_aliases
+                        .entry(dep_declared_name)
+                        .or_default()
+                        .insert(resolved_child_id.clone());
+                }
+                direct_deps.insert(dep_alias.clone(), resolved_child_id);
             }
 
-            let granted = if is_root || is_workspace_member {
-                // Root package or workspace member defaults to allowed unless restricted in its own manifest.
-                let mut g = if is_root {
-                    ctx.root_granted.clone()
-                } else {
-                    let mut mg = CapabilitySet::allow_all();
-                    if let Some(pkg) = &manifest.package {
-                        if let Some((b, _)) = pkg.explicit_unsafe {
-                            mg.allow_unsafe = b;
-                        }
-                        if let Some((b, _)) = pkg.explicit_ffi {
-                            mg.allow_ffi = b;
-                        }
-                        if let Some((caps, _)) = &pkg.explicit_caps {
-                            mg.caps = caps.clone();
-                        }
-                        if let Some((tcaps, _)) = &pkg.explicit_test_caps {
-                            mg.test_caps = tcaps.clone();
-                        }
+            let granted = if is_root {
+                ctx.root_granted.clone()
+            } else if is_workspace_member {
+                let mut mg = CapabilitySet::allow_all();
+                if let Some(pkg) = &manifest.package {
+                    if let Some((b, _)) = pkg.explicit_unsafe {
+                        mg.allow_unsafe = b;
                     }
-                    mg
-                };
-                if let Some(extra) = ctx.root_dep_grants.get(&pkg_name) {
-                    g.union_with(extra);
+                    if let Some((b, _)) = pkg.explicit_ffi {
+                        mg.allow_ffi = b;
+                    }
+                    if let Some((caps, _)) = &pkg.explicit_caps {
+                        mg.caps = caps.clone();
+                    }
+                    if let Some((tcaps, _)) = &pkg.explicit_test_caps {
+                        mg.test_caps = tcaps.clone();
+                    }
                 }
-                g
+                mg
             } else {
-                // Default-deny: ONLY grants from the ROOT manifest apply.
-                // Grants in intermediate parent manifests are NEVER inherited.
-                ctx.root_dep_grants
-                    .get(&pkg_name)
-                    .cloned()
-                    .unwrap_or_else(CapabilitySet::deny_all)
+                // Default-deny; explicit root grants are bound by canonical identity in Phase 2.
+                CapabilitySet::deny_all()
             };
 
-            let raw_entry = default_entry_file(&manifest, is_root || is_workspace_member);
+            let raw_entry = default_entry_file(&manifest, is_root || is_workspace_member)?;
             let entry_file = std::fs::canonicalize(&raw_entry).unwrap_or(raw_entry);
             let requested = manifest.requested_capabilities();
 
@@ -1964,15 +2089,23 @@ impl PackageGraph {
                     .unwrap_or_else(|_| "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string())
             });
 
-            if let Some(existing) = packages.get_mut(&pkg_name) {
-                if is_workspace_member {
+            if let Some(existing) = packages.get_mut(&pkg_id) {
+                if is_root {
+                    existing.is_root = true;
+                    existing.granted = granted;
+                } else if is_workspace_member && !existing.is_workspace_member {
                     existing.is_workspace_member = true;
+                    existing.granted = granted;
+                }
+                if parent_chain.len() < existing.parent_chain.len() {
+                    existing.parent_chain = parent_chain;
                 }
             } else {
                 packages.insert(
-                    pkg_name.clone(),
+                    pkg_id.clone(),
                     ResolvedPackage {
-                        name: pkg_name.clone(),
+                        id: pkg_id.clone(),
+                        name: pkg_name,
                         version: pkg_version,
                         root_dir: canonical_dir.clone(),
                         manifest_path: manifest.manifest_path.clone(),
@@ -1990,12 +2123,12 @@ impl PackageGraph {
             }
 
             active.remove(&canonical_dir);
-            Ok(pkg_name)
+            Ok(pkg_id)
         }
 
         // If root has `[package]`, visit root package.
         if root_manifest.package.is_some() {
-            visit_pkg(
+            let root_id = visit_pkg(
                 root_manifest.clone(),
                 true,
                 is_workspace,
@@ -2005,9 +2138,11 @@ impl PackageGraph {
                 &ctx,
                 &mut packages,
                 &mut active,
+                &mut direct_root_dep_grants,
+                &mut direct_root_dep_aliases,
             )?;
             if is_workspace {
-                workspace_members.push(root_name.clone());
+                workspace_members.push(root_id);
             }
         }
 
@@ -2016,7 +2151,7 @@ impl PackageGraph {
             let member_manifests = root_manifest.expand_workspace_members()?;
             for member_mp in member_manifests {
                 let member_manifest = Manifest::from_path(&member_mp)?;
-                let member_name = visit_pkg(
+                let member_id = visit_pkg(
                     member_manifest,
                     false,
                     true,
@@ -2026,9 +2161,52 @@ impl PackageGraph {
                     &ctx,
                     &mut packages,
                     &mut active,
+                    &mut direct_root_dep_grants,
+                    &mut direct_root_dep_aliases,
                 )?;
-                if !workspace_members.contains(&member_name) {
-                    workspace_members.push(member_name);
+                if !workspace_members.contains(&member_id) {
+                    workspace_members.push(member_id);
+                }
+            }
+        }
+
+        // Phase 2: Bind explicit root capability grants by canonical package identity.
+        // 1. Direct root `[dependencies]` / `[dev-dependencies]` inline grants apply strictly
+        //    to the exact resolved direct dependency package.
+        for (dep_id, grants) in &direct_root_dep_grants {
+            if let Some(pkg) = packages.get_mut(dep_id) {
+                pkg.granted.union_with(grants);
+            }
+        }
+
+        // 2. Named root `[capabilities.<pkg>]` and `[grants.<pkg>]` grants:
+        //    - If `<pkg>` unambiguously identifies a direct root dependency (by alias or name),
+        //      bind ONLY to that direct dependency so colliding transitive deps never inherit it.
+        //    - Otherwise, if `<pkg>` unambiguously identifies a single package in the graph,
+        //      bind to that unique package.
+        //    - If `<pkg>` is ambiguous across multiple colliding packages, refuse grant inheritance.
+        for (grant_name, grants) in &root_named_grants {
+            if let Some(direct_ids) = direct_root_dep_aliases.get(grant_name) {
+                if direct_ids.len() == 1 {
+                    if let Some(only_id) = direct_ids.iter().next() {
+                        if let Some(pkg) = packages.get_mut(only_id) {
+                            pkg.granted.union_with(grants);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let matching_ids: Vec<String> = packages
+                .iter()
+                .filter(|(id, pkg)| {
+                    *id == grant_name || pkg.name == *grant_name || pkg.source_id == *grant_name
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if matching_ids.len() == 1 {
+                if let Some(pkg) = packages.get_mut(&matching_ids[0]) {
+                    pkg.granted.union_with(grants);
                 }
             }
         }
@@ -2046,7 +2224,26 @@ impl PackageGraph {
     }
 
     pub fn root_package(&self) -> Option<&ResolvedPackage> {
-        self.packages.get(&self.root_name)
+        self.packages.values().find(|p| p.is_root)
+    }
+
+    /// Looks up a package by canonical package ID first, falling back to an unambiguous
+    /// declared package name match (preferring root/direct packages if a unique match exists).
+    pub fn get_package(&self, id_or_name: &str) -> Option<&ResolvedPackage> {
+        if let Some(pkg) = self.packages.get(id_or_name) {
+            return Some(pkg);
+        }
+        let matches: Vec<&ResolvedPackage> = self
+            .packages
+            .values()
+            .filter(|p| p.name == id_or_name)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+        matches
+            .into_iter()
+            .find(|p| p.is_root || p.is_workspace_member || !p.is_transitive())
     }
 
     /// Finds which resolved package owns `file_path` (by longest canonical directory prefix match).
@@ -2091,11 +2288,19 @@ impl PackageGraph {
             rel.set_extension("ichor");
             let in_src = dep_pkg.root_dir.join("src").join(&rel);
             if in_src.is_file() {
-                return Some(in_src);
+                if let Ok(canon) = std::fs::canonicalize(&in_src) {
+                    if canon.starts_with(&dep_pkg.root_dir) {
+                        return Some(canon);
+                    }
+                }
             }
             let in_root = dep_pkg.root_dir.join(&rel);
             if in_root.is_file() {
-                return Some(in_root);
+                if let Ok(canon) = std::fs::canonicalize(&in_root) {
+                    if canon.starts_with(&dep_pkg.root_dir) {
+                        return Some(canon);
+                    }
+                }
             }
         }
         None
@@ -2166,7 +2371,17 @@ impl Lockfile {
     pub fn from_graph(graph: &PackageGraph) -> Self {
         let mut packages = Vec::new();
         for pkg in graph.packages.values() {
-            let mut deps: Vec<String> = pkg.direct_deps.values().cloned().collect();
+            let mut deps: Vec<String> = pkg
+                .direct_deps
+                .values()
+                .map(|dep_id| {
+                    graph
+                        .packages
+                        .get(dep_id)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| dep_id.clone())
+                })
+                .collect();
             deps.sort();
             deps.dedup();
             packages.push(LockPackage {
@@ -2340,19 +2555,19 @@ impl Lockfile {
         let current = Lockfile::from_graph(graph);
         let mut diags = Vec::new();
 
-        let locked_map: BTreeMap<&str, &LockPackage> = self
+        let locked_map: BTreeMap<(&str, &str), &LockPackage> = self
             .packages
             .iter()
-            .map(|p| (p.name.as_str(), p))
+            .map(|p| ((p.name.as_str(), p.source.as_str()), p))
             .collect();
-        let current_map: BTreeMap<&str, &LockPackage> = current
+        let current_map: BTreeMap<(&str, &str), &LockPackage> = current
             .packages
             .iter()
-            .map(|p| (p.name.as_str(), p))
+            .map(|p| ((p.name.as_str(), p.source.as_str()), p))
             .collect();
 
-        for (name, cur) in &current_map {
-            match locked_map.get(name) {
+        for (key, cur) in &current_map {
+            match locked_map.get(key) {
                 None => {
                     diags.push(
                         manifest_err(
@@ -2445,8 +2660,8 @@ impl Lockfile {
             }
         }
 
-        for name in locked_map.keys() {
-            if !current_map.contains_key(name) {
+        for (name, _source) in locked_map.keys() {
+            if !current_map.contains_key(&(*name, *_source)) {
                 diags.push(
                     manifest_err(
                         &file_str,
@@ -2682,5 +2897,50 @@ caps = ["telepathy"]
         let rendered = lock.to_toml_string();
         let parsed = Lockfile::parse(&rendered, Path::new("ichor.lock")).expect("parse lockfile");
         assert_eq!(parsed, lock);
+    }
+
+    #[test]
+    fn intrinsic_required_capability_maps_real_sys_intrinsics_accurately() {
+        for fs_intrinsic in [
+            "sys_open",
+            "sys_open_bytes",
+            "sys_open_temp",
+            "sys_unlink_bytes",
+            "sys_close",
+            "sys_file_size",
+            "sys_ftruncate",
+            "sys_pread",
+            "sys_pwrite",
+            "sys_read",
+            "sys_write",
+            "sys_readv",
+            "sys_writev",
+            "sys_mmap_ro",
+            "sys_munmap",
+        ] {
+            assert_eq!(
+                intrinsic_required_capability(fs_intrinsic),
+                Some(HostCapability::Fs),
+                "expected Fs for {}",
+                fs_intrinsic
+            );
+        }
+        assert_eq!(
+            intrinsic_required_capability("sys_monotonic_ns"),
+            Some(HostCapability::Clock)
+        );
+        assert_eq!(
+            intrinsic_required_capability("sys_pipe_create"),
+            Some(HostCapability::Io)
+        );
+        assert_eq!(
+            intrinsic_required_capability("sys_splice"),
+            Some(HostCapability::Io)
+        );
+        assert_eq!(
+            intrinsic_required_capability("sys_socketpair_create"),
+            Some(HostCapability::Net)
+        );
+        assert_eq!(intrinsic_required_capability("mem_alloc"), None);
     }
 }

@@ -1,0 +1,534 @@
+// compiler/codegen_wasm.ichor
+// Direct WebAssembly 1.0 (`.wasm`) binary code generator for the self-hosted Ichor compiler.
+// Emits standalone `.wasm` modules directly from `Ast` with zero external toolchain dependencies.
+
+import std::sys::ffi;
+import std::io::stdio;
+import compiler::buf;
+import compiler::lexer;
+import compiler::ast;
+import compiler::sema;
+
+fn wasm_push_uleb(out: &mut ByteBuf, val: i64) {
+    let mut v = val as u64;
+    let mut done = false;
+    while !done {
+        let mut byte = (v & (127 as u64)) as i64;
+        v = v >> (7 as u64);
+        if v != (0 as u64) {
+            byte = byte | 128;
+        } else {
+            done = true;
+        }
+        bb_push_byte(&mut *out, byte);
+    }
+}
+
+fn wasm_push_sleb(out: &mut ByteBuf, val: i64) {
+    let mut v = val;
+    let mut more = true;
+    while more {
+        let mut byte = v & 127;
+        v = v >> 7;
+        let sign_bit = byte & 64;
+        if (v == 0 && sign_bit == 0) || (v == -1 && sign_bit != 0) {
+            more = false;
+        } else {
+            byte = byte | 128;
+        }
+        bb_push_byte(&mut *out, byte);
+    }
+}
+
+fn wasm_push_section(out: &mut ByteBuf, sec_id: i64, payload: &ByteBuf) {
+    bb_push_byte(&mut *out, sec_id);
+    wasm_push_uleb(&mut *out, payload.len);
+    bb_push_buf(&mut *out, payload);
+}
+
+struct WasmFnCtx {
+    loc_offs: I64Buf,
+    loc_lens: I64Buf,
+    loc_count: i64,
+    in_loop: i64,
+    break_depth: i64,
+    cont_depth: i64,
+}
+
+fn wctx_new() -> WasmFnCtx {
+    return WasmFnCtx {
+        loc_offs: ib_new(),
+        loc_lens: ib_new(),
+        loc_count: 0,
+        in_loop: 0,
+        break_depth: 0,
+        cont_depth: 0,
+    };
+}
+
+fn wctx_free(c: WasmFnCtx) {
+    ib_free(c.loc_offs);
+    ib_free(c.loc_lens);
+}
+
+fn wctx_add_local(c: &mut WasmFnCtx, off: i64, len: i64) -> i64 {
+    let idx = c.loc_count;
+    ib_push(&mut c.loc_offs, off);
+    ib_push(&mut c.loc_lens, len);
+    c.loc_count += 1;
+    return idx;
+}
+
+fn wctx_lookup_local(c: &WasmFnCtx, ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = c.loc_count - 1;
+    while i >= 0 {
+        if bb_slice_eq(&ast.pool, ib_get(&c.loc_offs, i), ib_get(&c.loc_lens, i), &ast.pool, off, len) {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn wasm_collect_locals_blk(c: &mut WasmFnCtx, ast: &Ast, blk_id: i64) {
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        if sk == st_let() {
+            if wctx_lookup_local(&*c, ast, sa, sb) < 0 {
+                wctx_add_local(&mut *c, sa, sb);
+            }
+        } else if sk == st_if() {
+            wasm_collect_locals_blk(&mut *c, ast, sb);
+            if sc >= 0 {
+                wasm_collect_locals_blk(&mut *c, ast, sc);
+            }
+        } else if sk == st_while() {
+            wasm_collect_locals_blk(&mut *c, ast, sb);
+        } else if sk == st_expr() {
+            let ek = ast_ex_kind(ast, sa);
+            if ek == ex_unsafe() || ek == ex_verify() {
+                wasm_collect_locals_blk(&mut *c, ast, ast_ex_a(ast, sa));
+            } else if ek == ex_provide() {
+                wasm_collect_locals_blk(&mut *c, ast, ast_ex_c(ast, sa));
+            } else if ek == ex_race() {
+                let a_start = ast_ex_a(ast, sa);
+                let a_count = ast_ex_b(ast, sa);
+                let mut ri = 0;
+                while ri < a_count {
+                    wasm_collect_locals_blk(&mut *c, ast, ib_get(&ast.idx_list, a_start + ri));
+                    ri += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn wasm_fn_is_void(ast: &Ast, fidx: i64) -> bool {
+    let rty = ib_get(&ast.fns, fidx * 7 + 4);
+    return rty < 0 || ast_ty_kind(ast, rty) == ty_unit();
+}
+
+// Emits expression leaving 1 `i64` value on the Wasm operand stack (unless `need_val == 0`).
+fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ast: &Ast, ex_id: i64, need_val: i64) {
+    if ex_id < 0 {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66); // i64.const
+            wasm_push_sleb(&mut *out, 0);
+        }
+        return;
+    }
+    let kind = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b = ast_ex_b(ast, ex_id);
+    let c_arg = ast_ex_c(ast, ex_id);
+    let d = ast_ex_d(ast, ex_id);
+
+    if kind == ex_int() {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66); // 0x42 i64.const
+            wasm_push_sleb(&mut *out, a);
+        }
+    } else if kind == ex_bool() {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66); // 0x42 i64.const
+            wasm_push_sleb(&mut *out, a);
+        }
+    } else if kind == ex_unit() {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, 0);
+        }
+    } else if kind == ex_ident() {
+        if need_val != 0 {
+            let lidx = wctx_lookup_local(&*c, ast, a, b);
+            if lidx >= 0 {
+                bb_push_byte(&mut *out, 32); // 0x20 local.get
+                wasm_push_uleb(&mut *out, lidx);
+            } else {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            }
+        }
+    } else if kind == ex_unary() {
+        if a == tk_minus() {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, 0);
+            wasm_emit_expr(&mut *out, &mut *c, ast, b, 1);
+            bb_push_byte(&mut *out, 125); // 0x7D i64.sub
+        } else {
+            wasm_emit_expr(&mut *out, &mut *c, ast, b, 1);
+            bb_push_byte(&mut *out, 80);  // 0x50 i64.eqz -> i32
+            bb_push_byte(&mut *out, 173); // 0xAD i64.extend_i32_u
+        }
+        if need_val == 0 {
+            bb_push_byte(&mut *out, 26); // 0x1A drop
+        }
+    } else if kind == ex_binary() {
+        wasm_emit_expr(&mut *out, &mut *c, ast, b, 1);
+        wasm_emit_expr(&mut *out, &mut *c, ast, c_arg, 1);
+        if a == tk_plus() { bb_push_byte(&mut *out, 124); }      // 0x7C i64.add
+        else if a == tk_minus() { bb_push_byte(&mut *out, 125); } // 0x7D i64.sub
+        else if a == tk_star() { bb_push_byte(&mut *out, 126); }  // 0x7E i64.mul
+        else if a == tk_slash() { bb_push_byte(&mut *out, 127); } // 0x7F i64.div_s
+        else if a == tk_percent() { bb_push_byte(&mut *out, 129); } // 0x81 i64.rem_s
+        else if a == tk_amp() || a == tk_ampamp() { bb_push_byte(&mut *out, 131); } // 0x83 i64.and
+        else if a == tk_pipe() || a == tk_pipepipe() { bb_push_byte(&mut *out, 132); } // 0x84 i64.or
+        else if a == tk_caret() { bb_push_byte(&mut *out, 133); } // 0x85 i64.xor
+        else if a == tk_shl() { bb_push_byte(&mut *out, 134); }   // 0x86 i64.shl
+        else if a == tk_shr() { bb_push_byte(&mut *out, 135); }   // 0x87 i64.shr_s
+        else if a == tk_eqeq() { bb_push_byte(&mut *out, 81); bb_push_byte(&mut *out, 173); }  // 0x51 i64.eq
+        else if a == tk_bangeq() { bb_push_byte(&mut *out, 82); bb_push_byte(&mut *out, 173); } // 0x52 i64.ne
+        else if a == tk_lt() { bb_push_byte(&mut *out, 83); bb_push_byte(&mut *out, 173); }     // 0x53 i64.lt_s
+        else if a == tk_gt() { bb_push_byte(&mut *out, 85); bb_push_byte(&mut *out, 173); }     // 0x55 i64.gt_s
+        else if a == tk_le() { bb_push_byte(&mut *out, 87); bb_push_byte(&mut *out, 173); }     // 0x57 i64.le_s
+        else if a == tk_ge() { bb_push_byte(&mut *out, 89); bb_push_byte(&mut *out, 173); }     // 0x59 i64.ge_s
+        else { bb_push_byte(&mut *out, 124); }
+        if need_val == 0 {
+            bb_push_byte(&mut *out, 26); // drop
+        }
+    } else if kind == ex_cast() {
+        wasm_emit_expr(&mut *out, &mut *c, ast, a, need_val);
+    } else if kind == ex_unsafe() || kind == ex_verify() {
+        wasm_emit_block(&mut *out, &mut *c, ast, a);
+        if need_val != 0 {
+            let tail = ast_blk_tail(ast, a);
+            if tail >= 0 {
+                wasm_emit_expr(&mut *out, &mut *c, ast, tail, 1);
+            } else {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            }
+        }
+    } else if kind == ex_provide() {
+        let mut bi = 0;
+        while bi < b {
+            let hex = ib_get(&ast.provide_binds, (a + bi) * 3 + 2);
+            wasm_emit_expr(&mut *out, &mut *c, ast, hex, 0);
+            bi += 1;
+        }
+        wasm_emit_block(&mut *out, &mut *c, ast, c_arg);
+        if need_val != 0 {
+            let tail = ast_blk_tail(ast, c_arg);
+            if tail >= 0 {
+                wasm_emit_expr(&mut *out, &mut *c, ast, tail, 1);
+            } else {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            }
+        }
+    } else if kind == ex_race() {
+        if b > 0 {
+            let first_blk = ib_get(&ast.idx_list, a);
+            wasm_emit_block(&mut *out, &mut *c, ast, first_blk);
+            if need_val != 0 {
+                let tail = ast_blk_tail(ast, first_blk);
+                if tail >= 0 {
+                    wasm_emit_expr(&mut *out, &mut *c, ast, tail, 1);
+                } else {
+                    bb_push_byte(&mut *out, 66);
+                    wasm_push_sleb(&mut *out, 0);
+                }
+            }
+        } else if need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, 0);
+        }
+    } else if kind == ex_call() {
+        if bb_slice_eq_cstr(&ast.pool, a, b, "assert") && d >= 1 {
+            // If condition is 0, execute `unreachable` (0x00) trap!
+            wasm_emit_expr(&mut *out, &mut *c, ast, ib_get(&ast.idx_list, c_arg), 1);
+            bb_push_byte(&mut *out, 80); // i64.eqz -> i32
+            bb_push_byte(&mut *out, 4);  // 0x04 if
+            bb_push_byte(&mut *out, 64); // 0x40 void
+            bb_push_byte(&mut *out, 0);  // 0x00 unreachable
+            bb_push_byte(&mut *out, 11); // 0x0B end
+            if need_val != 0 {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            }
+            return;
+        }
+        let fidx = sema_find_fn(ast, a, b);
+        if fidx >= 0 {
+            let mut ai = 0;
+            while ai < d {
+                wasm_emit_expr(&mut *out, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai), 1);
+                ai += 1;
+            }
+            bb_push_byte(&mut *out, 16); // 0x10 call
+            wasm_push_uleb(&mut *out, fidx);
+            let is_v = wasm_fn_is_void(ast, fidx);
+            if is_v && need_val != 0 {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            } else if !is_v && need_val == 0 {
+                bb_push_byte(&mut *out, 26); // drop
+            }
+        } else {
+            // Builtins like println_i64 / assume: evaluate args and drop
+            let mut ai = 0;
+            while ai < d {
+                wasm_emit_expr(&mut *out, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai), 0);
+                ai += 1;
+            }
+            if need_val != 0 {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            }
+        }
+    } else if need_val != 0 {
+        bb_push_byte(&mut *out, 66);
+        wasm_push_sleb(&mut *out, 0);
+    }
+}
+
+fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ast: &Ast, blk_id: i64) {
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        let sd = ast_st_d(ast, sid);
+
+        if sk == st_let() {
+            let lidx = wctx_lookup_local(&*c, ast, sa, sb);
+            wasm_emit_expr(&mut *out, &mut *c, ast, sd, 1);
+            if lidx >= 0 {
+                bb_push_byte(&mut *out, 33); // 0x21 local.set
+                wasm_push_uleb(&mut *out, lidx);
+            } else {
+                bb_push_byte(&mut *out, 26); // drop
+            }
+        } else if sk == st_assign() {
+            if ast_ex_kind(ast, sa) == ex_ident() {
+                let lidx = wctx_lookup_local(&*c, ast, ast_ex_a(ast, sa), ast_ex_b(ast, sa));
+                if lidx >= 0 {
+                    if sc == 0 {
+                        wasm_emit_expr(&mut *out, &mut *c, ast, sb, 1);
+                    } else {
+                        bb_push_byte(&mut *out, 32); // local.get
+                        wasm_push_uleb(&mut *out, lidx);
+                        wasm_emit_expr(&mut *out, &mut *c, ast, sb, 1);
+                        if sc == tk_plus() { bb_push_byte(&mut *out, 124); }
+                        else if sc == tk_minus() { bb_push_byte(&mut *out, 125); }
+                        else if sc == tk_star() { bb_push_byte(&mut *out, 126); }
+                        else if sc == tk_slash() { bb_push_byte(&mut *out, 127); }
+                    }
+                    bb_push_byte(&mut *out, 33); // local.set
+                    wasm_push_uleb(&mut *out, lidx);
+                }
+            }
+        } else if sk == st_expr() {
+            wasm_emit_expr(&mut *out, &mut *c, ast, sa, 0);
+        } else if sk == st_if() {
+            wasm_emit_expr(&mut *out, &mut *c, ast, sa, 1);
+            bb_push_byte(&mut *out, 167); // 0xA7 i32.wrap_i64
+            bb_push_byte(&mut *out, 4);   // 0x04 if
+            bb_push_byte(&mut *out, 64);  // 0x40 void
+            c.break_depth += 1;
+            c.cont_depth += 1;
+            wasm_emit_block(&mut *out, &mut *c, ast, sb);
+            if sc >= 0 {
+                bb_push_byte(&mut *out, 5); // 0x05 else
+                wasm_emit_block(&mut *out, &mut *c, ast, sc);
+            }
+            c.break_depth -= 1;
+            c.cont_depth -= 1;
+            bb_push_byte(&mut *out, 11);  // 0x0B end
+        } else if sk == st_while() {
+            let prev_in = c.in_loop;
+            let prev_bd = c.break_depth;
+            let prev_cd = c.cont_depth;
+            c.in_loop = 1;
+            c.break_depth = 1;
+            c.cont_depth = 0;
+
+            bb_push_byte(&mut *out, 2);   // 0x02 block (void)
+            bb_push_byte(&mut *out, 64);
+            bb_push_byte(&mut *out, 3);   // 0x03 loop (void)
+            bb_push_byte(&mut *out, 64);
+
+            wasm_emit_expr(&mut *out, &mut *c, ast, sa, 1);
+            bb_push_byte(&mut *out, 80);  // 0x50 i64.eqz -> i32
+            bb_push_byte(&mut *out, 13);  // 0x0D br_if 1 (exit block)
+            wasm_push_uleb(&mut *out, 1);
+
+            wasm_emit_block(&mut *out, &mut *c, ast, sb);
+
+            bb_push_byte(&mut *out, 12);  // 0x0C br 0 (repeat loop)
+            wasm_push_uleb(&mut *out, 0);
+            bb_push_byte(&mut *out, 11);  // end loop
+            bb_push_byte(&mut *out, 11);  // end block
+
+            c.in_loop = prev_in;
+            c.break_depth = prev_bd;
+            c.cont_depth = prev_cd;
+        } else if sk == st_break() {
+            if c.in_loop != 0 {
+                bb_push_byte(&mut *out, 12); // br
+                wasm_push_uleb(&mut *out, c.break_depth);
+            }
+        } else if sk == st_continue() {
+            if c.in_loop != 0 {
+                bb_push_byte(&mut *out, 12); // br
+                wasm_push_uleb(&mut *out, c.cont_depth);
+            }
+        } else if sk == st_return() {
+            if sa >= 0 {
+                wasm_emit_expr(&mut *out, &mut *c, ast, sa, 1);
+            }
+            bb_push_byte(&mut *out, 15); // 0x0F return
+        }
+        i += 1;
+    }
+}
+
+fn codegen_emit_wasm(ast: &Ast) -> ByteBuf {
+    let mut out = bb_with_cap(4096);
+
+    // WebAssembly 1.0 binary magic (`\0asm`) and version (1)
+    bb_push_byte(&mut out, 0);
+    bb_push_byte(&mut out, 97);
+    bb_push_byte(&mut out, 115);
+    bb_push_byte(&mut out, 109);
+    bb_push_byte(&mut out, 1);
+    bb_push_byte(&mut out, 0);
+    bb_push_byte(&mut out, 0);
+    bb_push_byte(&mut out, 0);
+
+    // Section 1: Type section (1 signature per function)
+    let mut sec_type = bb_new();
+    wasm_push_uleb(&mut sec_type, ast.fn_count);
+    let mut f = 0;
+    while f < ast.fn_count {
+        let p_count = ib_get(&ast.fns, f * 7 + 3);
+        bb_push_byte(&mut sec_type, 96); // 0x60 func
+        wasm_push_uleb(&mut sec_type, p_count);
+        let mut p = 0;
+        while p < p_count {
+            bb_push_byte(&mut sec_type, 126); // 0x7E i64
+            p += 1;
+        }
+        if wasm_fn_is_void(ast, f) {
+            wasm_push_uleb(&mut sec_type, 0);
+        } else {
+            wasm_push_uleb(&mut sec_type, 1);
+            bb_push_byte(&mut sec_type, 126); // 0x7E i64
+        }
+        f += 1;
+    }
+    wasm_push_section(&mut out, 1, &sec_type);
+    bb_free(sec_type);
+
+    // Section 3: Function section
+    let mut sec_fn = bb_new();
+    wasm_push_uleb(&mut sec_fn, ast.fn_count);
+    let mut fi = 0;
+    while fi < ast.fn_count {
+        wasm_push_uleb(&mut sec_fn, fi);
+        fi += 1;
+    }
+    wasm_push_section(&mut out, 3, &sec_fn);
+    bb_free(sec_fn);
+
+    // Section 7: Export section (export every function by name)
+    let mut sec_exp = bb_new();
+    wasm_push_uleb(&mut sec_exp, ast.fn_count);
+    let mut ei = 0;
+    while ei < ast.fn_count {
+        let noff = ib_get(&ast.fns, ei * 7);
+        let nlen = ib_get(&ast.fns, ei * 7 + 1);
+        wasm_push_uleb(&mut sec_exp, nlen);
+        bb_push_slice(&mut sec_exp, &ast.pool, noff, nlen);
+        bb_push_byte(&mut sec_exp, 0); // export kind = func
+        wasm_push_uleb(&mut sec_exp, ei);
+        ei += 1;
+    }
+    wasm_push_section(&mut out, 7, &sec_exp);
+    bb_free(sec_exp);
+
+    // Section 10: Code section
+    let mut sec_code = bb_new();
+    wasm_push_uleb(&mut sec_code, ast.fn_count);
+    let mut ci = 0;
+    while ci < ast.fn_count {
+        let p_start = ib_get(&ast.fns, ci * 7 + 2);
+        let p_count = ib_get(&ast.fns, ci * 7 + 3);
+        let body_blk = ib_get(&ast.fns, ci * 7 + 5);
+
+        let mut ctx = wctx_new();
+        let mut p = 0;
+        while p < p_count {
+            let pidx = p_start + p;
+            wctx_add_local(&mut ctx, ib_get(&ast.fn_params, pidx * 4), ib_get(&ast.fn_params, pidx * 4 + 1));
+            p += 1;
+        }
+        wasm_collect_locals_blk(&mut ctx, ast, body_blk);
+        let extra_locals = ctx.loc_count - p_count;
+
+        let mut body = bb_new();
+        if extra_locals > 0 {
+            wasm_push_uleb(&mut body, 1);
+            wasm_push_uleb(&mut body, extra_locals);
+            bb_push_byte(&mut body, 126); // i64
+        } else {
+            wasm_push_uleb(&mut body, 0);
+        }
+
+        wasm_emit_block(&mut body, &mut ctx, ast, body_blk);
+        let tail = ast_blk_tail(ast, body_blk);
+        if !wasm_fn_is_void(ast, ci) {
+            if tail >= 0 {
+                wasm_emit_expr(&mut body, &mut ctx, ast, tail, 1);
+            } else {
+                bb_push_byte(&mut body, 66); // i64.const 0 fallback
+                wasm_push_sleb(&mut body, 0);
+            }
+        } else if tail >= 0 {
+            wasm_emit_expr(&mut body, &mut ctx, ast, tail, 0);
+        }
+        bb_push_byte(&mut body, 11); // 0x0B end
+
+        wasm_push_uleb(&mut sec_code, body.len);
+        bb_push_buf(&mut sec_code, &body);
+        bb_free(body);
+        wctx_free(ctx);
+        ci += 1;
+    }
+    wasm_push_section(&mut out, 10, &sec_code);
+    bb_free(sec_code);
+
+    return out;
+}

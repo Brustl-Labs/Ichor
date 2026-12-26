@@ -123,7 +123,11 @@ pub enum MirStmt {
         arr_len: usize,
         vec_ty: Type,
     },
-    Drop(LocalId),
+    Drop {
+        place: Place,
+        ty: Type,
+        shallow: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +155,7 @@ pub enum Operand {
     ConstFloat(f64, Type),
     ConstBool(bool),
     ConstStr(String),
+    ConstCStr(String),
     FnAddr(String),
     Unit,
     Copy(Place),
@@ -677,6 +682,28 @@ struct LoopTargets {
     scope_depth: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MirPlaceProj {
+    Field(String),
+    Deref,
+}
+
+#[derive(Debug, Clone)]
+enum DropNode {
+    /// Leaf droppable value (e.g. `Box<T>` where `T` does not need drop, or `[T; N]`).
+    Leaf { flag: LocalId },
+    /// `Box<T>` where `T` itself needs drop (`outer_flag` guards shallow `free(box)`).
+    Box {
+        outer_flag: LocalId,
+        inner: Box<DropNode>,
+    },
+    /// Struct with one or more droppable fields tracked independently.
+    Struct {
+        struct_name: String,
+        fields: Vec<(String, Type, DropNode)>,
+    },
+}
+
 struct MirBuilder<'a> {
     typed: &'a TypedProgram,
     layouts: &'a HashMap<String, StructLayout>,
@@ -688,8 +715,8 @@ struct MirBuilder<'a> {
     scopes: Vec<HashMap<String, LocalId>>,
     /// Locals in each scope that own heap resources and need RAII Drop on exit
     scope_drops: Vec<Vec<LocalId>>,
-    /// Tracks whether a droppable local is still live (not moved)
-    live_drops: HashMap<LocalId, bool>,
+    /// Explicit runtime drop-flag tree per droppable local
+    local_drops: HashMap<LocalId, DropNode>,
     loop_stack: Vec<LoopTargets>,
     /// Active structured concurrency scopes: `(scope_drop_depth, scope_handle_local)`.
     scope_joins: Vec<(usize, LocalId)>,
@@ -710,7 +737,7 @@ fn lower_fn(
         current_bb: 0,
         scopes: vec![HashMap::new()],
         scope_drops: vec![Vec::new()],
-        live_drops: HashMap::new(),
+        local_drops: HashMap::new(),
         loop_stack: Vec::new(),
         scope_joins: Vec::new(),
     };
@@ -721,10 +748,7 @@ fn lower_fn(
         let lid = b.alloc_local(pname.clone(), normalize_mir_type(pty));
         params.push(lid);
         b.scopes[0].insert(pname.clone(), lid);
-        if pty.needs_drop(&typed.structs) {
-            b.scope_drops[0].push(lid);
-            b.live_drops.insert(lid, true);
-        }
+        b.register_droppable_local(lid, pty, 0);
     }
 
     let tail_val = b.lower_block(&f.body);
@@ -813,13 +837,256 @@ impl<'a> MirBuilder<'a> {
         None
     }
 
+    fn alloc_drop_flag(&mut self) -> LocalId {
+        let id = self.locals.len();
+        let alias = alias_meta_for_type(&Type::Bool, self.layouts);
+        self.locals.push(LocalDecl {
+            id,
+            name: format!("_df{}", id),
+            ty: Type::Bool,
+            alias,
+        });
+        id
+    }
+
+    fn alloc_drop_node(&mut self, ty: &Type) -> Option<DropNode> {
+        if !ty.needs_drop(&self.typed.structs) {
+            return None;
+        }
+        match ty {
+            Type::Box(inner) => {
+                if let Some(inner_node) = self.alloc_drop_node(inner) {
+                    let outer_flag = self.alloc_drop_flag();
+                    Some(DropNode::Box {
+                        outer_flag,
+                        inner: Box::new(inner_node),
+                    })
+                } else {
+                    let flag = self.alloc_drop_flag();
+                    Some(DropNode::Leaf { flag })
+                }
+            }
+            Type::Struct(name) => {
+                if Type::is_lock_guard_struct(name) {
+                    let flag = self.alloc_drop_flag();
+                    return Some(DropNode::Leaf { flag });
+                }
+                let info = self.typed.structs.get(name)?;
+                let mut fields = Vec::new();
+                for (fname, fty) in &info.fields {
+                    if let Some(fnode) = self.alloc_drop_node(fty) {
+                        fields.push((fname.clone(), fty.clone(), fnode));
+                    }
+                }
+                if fields.is_empty() {
+                    None
+                } else {
+                    Some(DropNode::Struct {
+                        struct_name: name.clone(),
+                        fields,
+                    })
+                }
+            }
+            Type::Array { elem, .. } if elem.needs_drop(&self.typed.structs) => {
+                let flag = self.alloc_drop_flag();
+                Some(DropNode::Leaf { flag })
+            }
+            _ => None,
+        }
+    }
+
+    fn set_drop_node_flags(&mut self, node: &DropNode, val: bool) {
+        match node {
+            DropNode::Leaf { flag } => {
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(*flag),
+                    Rvalue::Use(Operand::ConstBool(val)),
+                ));
+            }
+            DropNode::Box { outer_flag, inner } => {
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(*outer_flag),
+                    Rvalue::Use(Operand::ConstBool(val)),
+                ));
+                self.set_drop_node_flags(inner, val);
+            }
+            DropNode::Struct { fields, .. } => {
+                for (_, _, fnode) in fields {
+                    self.set_drop_node_flags(fnode, val);
+                }
+            }
+        }
+    }
+
+    fn register_droppable_local(&mut self, lid: LocalId, ty: &Type, scope_idx: usize) {
+        if let Some(node) = self.alloc_drop_node(ty) {
+            self.set_drop_node_flags(&node, true);
+            self.local_drops.insert(lid, node);
+            if let Some(sd) = self.scope_drops.get_mut(scope_idx) {
+                sd.push(lid);
+            }
+        }
+    }
+
+    fn extract_owned_place_path(&self, expr: &Expr) -> Option<(String, Vec<MirPlaceProj>)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => Some((name.clone(), Vec::new())),
+            ExprKind::Deref(inner) => {
+                let inner_ty = self.typed.expr_types.get(&inner.id)?;
+                if matches!(inner_ty, Type::Box(_)) {
+                    let (root, mut path) = self.extract_owned_place_path(inner)?;
+                    path.push(MirPlaceProj::Deref);
+                    Some((root, path))
+                } else {
+                    None
+                }
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let base_ty = self.typed.expr_types.get(&base.id)?;
+                match base_ty {
+                    Type::Struct(_) => {
+                        let (root, mut path) = self.extract_owned_place_path(base)?;
+                        path.push(MirPlaceProj::Field(field.clone()));
+                        Some((root, path))
+                    }
+                    Type::Box(_) => {
+                        let (root, mut path) = self.extract_owned_place_path(base)?;
+                        path.push(MirPlaceProj::Deref);
+                        path.push(MirPlaceProj::Field(field.clone()));
+                        Some((root, path))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn find_drop_subnode<'b>(node: &'b DropNode, path: &[MirPlaceProj]) -> Option<&'b DropNode> {
+        if path.is_empty() {
+            return Some(node);
+        }
+        match (node, &path[0]) {
+            (DropNode::Box { inner, .. }, MirPlaceProj::Deref) => {
+                Self::find_drop_subnode(inner, &path[1..])
+            }
+            (DropNode::Struct { fields, .. }, MirPlaceProj::Field(fname)) => fields
+                .iter()
+                .find(|(f, _, _)| f == fname)
+                .and_then(|(_, _, fnode)| Self::find_drop_subnode(fnode, &path[1..])),
+            _ => None,
+        }
+    }
+
+    fn clear_moved_place_flags(&mut self, expr: &Expr) {
+        if let Some((root, path)) = self.extract_owned_place_path(expr) {
+            if let Some(lid) = self.lookup_var(&root) {
+                if let Some(subnode) = self
+                    .local_drops
+                    .get(&lid)
+                    .and_then(|n| Self::find_drop_subnode(n, &path))
+                    .cloned()
+                {
+                    self.set_drop_node_flags(&subnode, false);
+                }
+            }
+        }
+    }
+
+    fn emit_drop_node(&mut self, place: Place, ty: &Type, node: &DropNode) {
+        match node {
+            DropNode::Leaf { flag } => {
+                let drop_bb = self.new_block();
+                let after_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Copy(Place::Local(*flag)),
+                    then_bb: drop_bb,
+                    else_bb: after_bb,
+                });
+                self.current_bb = drop_bb;
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(*flag),
+                    Rvalue::Use(Operand::ConstBool(false)),
+                ));
+                self.push_stmt(MirStmt::Drop {
+                    place,
+                    ty: ty.clone(),
+                    shallow: false,
+                });
+                self.terminate(Terminator::Goto(after_bb));
+                self.current_bb = after_bb;
+            }
+            DropNode::Struct {
+                struct_name,
+                fields,
+            } => {
+                for (fname, fty, fnode) in fields {
+                    let field_place = match &place {
+                        Place::Deref(ptr_lid) => Place::Field {
+                            base: Box::new(Place::Local(*ptr_lid)),
+                            struct_name: struct_name.clone(),
+                            field: fname.clone(),
+                            through_ptr: true,
+                        },
+                        _ => Place::Field {
+                            base: Box::new(place.clone()),
+                            struct_name: struct_name.clone(),
+                            field: fname.clone(),
+                            through_ptr: false,
+                        },
+                    };
+                    self.emit_drop_node(field_place, fty, fnode);
+                }
+            }
+            DropNode::Box { outer_flag, inner } => {
+                let drop_bb = self.new_block();
+                let after_bb = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Copy(Place::Local(*outer_flag)),
+                    then_bb: drop_bb,
+                    else_bb: after_bb,
+                });
+                self.current_bb = drop_bb;
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(*outer_flag),
+                    Rvalue::Use(Operand::ConstBool(false)),
+                ));
+                let ptr_lid = match &place {
+                    Place::Local(lid) => *lid,
+                    _ => {
+                        let tmp = self.alloc_temp(ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            Place::Local(tmp),
+                            Rvalue::Use(Operand::Copy(place)),
+                        ));
+                        tmp
+                    }
+                };
+                if let Type::Box(inner_ty) = ty {
+                    self.emit_drop_node(Place::Deref(ptr_lid), inner_ty, inner);
+                }
+                self.push_stmt(MirStmt::Drop {
+                    place: Place::Local(ptr_lid),
+                    ty: ty.clone(),
+                    shallow: true,
+                });
+                self.terminate(Terminator::Goto(after_bb));
+                self.current_bb = after_bb;
+            }
+        }
+    }
+
+    fn emit_drop_for_local(&mut self, lid: LocalId) {
+        if let Some(node) = self.local_drops.get(&lid).cloned() {
+            let ty = self.locals[lid].ty.clone();
+            self.emit_drop_node(Place::Local(lid), &ty, &node);
+        }
+    }
+
     fn emit_drops_for_top_scope(&mut self) {
         if let Some(drops) = self.scope_drops.last().cloned() {
             for lid in drops.into_iter().rev() {
-                if self.live_drops.get(&lid).copied().unwrap_or(false) {
-                    self.push_stmt(MirStmt::Drop(lid));
-                    self.live_drops.insert(lid, false);
-                }
+                self.emit_drop_for_local(lid);
             }
         }
     }
@@ -846,9 +1113,7 @@ impl<'a> MirBuilder<'a> {
         for d in (min_depth..depth).rev() {
             let drops = self.scope_drops[d].clone();
             for lid in drops.into_iter().rev() {
-                if self.live_drops.get(&lid).copied().unwrap_or(false) {
-                    self.push_stmt(MirStmt::Drop(lid));
-                }
+                self.emit_drop_for_local(lid);
             }
         }
     }
@@ -894,31 +1159,54 @@ impl<'a> MirBuilder<'a> {
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name.clone(), lid);
                 }
-                if ty.needs_drop(&self.typed.structs) {
-                    if let Some(sd) = self.scope_drops.last_mut() {
-                        sd.push(lid);
-                    }
-                    self.live_drops.insert(lid, true);
-                }
+                let scope_idx = self.scope_drops.len().saturating_sub(1);
+                self.register_droppable_local(lid, &ty, scope_idx);
             }
             StmtKind::Assign { target, value } => {
                 let val = self.lower_expr(value);
-                // If reassigning a live droppable local, drop old value first
-                if let ExprKind::Ident(name) = &target.kind {
-                    if let Some(lid) = self.lookup_var(name) {
-                        if self.live_drops.get(&lid).copied().unwrap_or(false) {
-                            self.push_stmt(MirStmt::Drop(lid));
-                        }
-                        if self.locals[lid].ty.needs_drop(&self.typed.structs) {
-                            self.live_drops.insert(lid, true);
+                let place = self.lower_place(target);
+                let target_ty = self
+                    .typed
+                    .expr_types
+                    .get(&target.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                // If reassigning a droppable owned place, drop its currently live parts first
+                // (guarded by drop flags), then overwrite and re-initialize its drop flags.
+                let owned_subnode = self.extract_owned_place_path(target).and_then(|(root, path)| {
+                    let lid = self.lookup_var(&root)?;
+                    self.local_drops
+                        .get(&lid)
+                        .and_then(|n| Self::find_drop_subnode(n, &path))
+                        .cloned()
+                });
+                if let Some(ref subnode) = owned_subnode {
+                    self.emit_drop_node(place.clone(), &target_ty, subnode);
+                }
+                self.push_stmt(MirStmt::Assign(place, Rvalue::Use(val)));
+                if let Some(ref subnode) = owned_subnode {
+                    self.set_drop_node_flags(subnode, true);
+                }
+            }
+            StmtKind::Expr(e) => {
+                let val = self.lower_expr(e);
+                let ty = self
+                    .typed
+                    .expr_types
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                if ty.needs_drop(&self.typed.structs) {
+                    if let Operand::Copy(Place::Local(tmp)) | Operand::Move(tmp) = val {
+                        if !self.local_drops.contains_key(&tmp) {
+                            self.push_stmt(MirStmt::Drop {
+                                place: Place::Local(tmp),
+                                ty,
+                                shallow: false,
+                            });
                         }
                     }
                 }
-                let place = self.lower_place(target);
-                self.push_stmt(MirStmt::Assign(place, Rvalue::Use(val)));
-            }
-            StmtKind::Expr(e) => {
-                self.lower_expr(e);
             }
             StmtKind::If {
                 cond,
@@ -936,29 +1224,18 @@ impl<'a> MirBuilder<'a> {
                     else_bb,
                 });
 
-                let saved_live = self.live_drops.clone();
-
                 self.current_bb = then_bb;
                 self.lower_block(then_block);
                 if !self.is_current_terminated() {
                     self.terminate(Terminator::Goto(join_bb));
                 }
-                let then_live = self.live_drops.clone();
 
                 self.current_bb = else_bb;
-                self.live_drops = saved_live;
                 if let Some(eb) = else_block {
                     self.lower_block(eb);
                 }
                 if !self.is_current_terminated() {
                     self.terminate(Terminator::Goto(join_bb));
-                }
-
-                // Conservative merge for live_drops
-                for (k, v) in then_live {
-                    if !v {
-                        self.live_drops.insert(k, false);
-                    }
                 }
 
                 self.current_bb = join_bb;
@@ -1133,13 +1410,30 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn lower_expr_no_move(&mut self, expr: &Expr) -> Operand {
-        if let ExprKind::Ident(name) = &expr.kind {
-            if let Some(lid) = self.lookup_var(name) {
-                return Operand::Copy(Place::Local(lid));
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(lid) = self.lookup_var(name) {
+                    return Operand::Copy(Place::Local(lid));
+                }
+                Operand::Copy(Place::Static(name.clone()))
             }
-            return Operand::Copy(Place::Static(name.clone()));
+            ExprKind::FieldAccess { .. } | ExprKind::Deref(_) | ExprKind::Index { .. } => {
+                let ty = self
+                    .typed
+                    .expr_types
+                    .get(&expr.id)
+                    .cloned()
+                    .unwrap_or(Type::I64);
+                let place = self.lower_place(expr);
+                let tmp = self.alloc_temp(ty);
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(tmp),
+                    Rvalue::Use(Operand::Copy(place)),
+                ));
+                Operand::Copy(Place::Local(tmp))
+            }
+            _ => self.lower_expr(expr),
         }
-        self.lower_expr(expr)
     }
 
     fn lower_expr(&mut self, expr: &Expr) -> Operand {
@@ -1154,15 +1448,23 @@ impl<'a> MirBuilder<'a> {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
             ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
-            ExprKind::StringLit(s) => Operand::ConstStr(s.clone()),
+            ExprKind::StringLit(s) => {
+                if matches!(ty, Type::RawPtr { .. }) {
+                    Operand::ConstCStr(s.clone())
+                } else {
+                    Operand::ConstStr(s.clone())
+                }
+            }
             ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
                 if let Some(lid) = self.lookup_var(name) {
                     if self.locals[lid].ty.is_copy() {
                         Operand::Copy(Place::Local(lid))
                     } else {
-                        // Ownership transfers out; do not drop at original owner's scope exit
-                        self.live_drops.insert(lid, false);
+                        // Ownership transfers out; clear drop flags so original owner does not drop it
+                        if let Some(node) = self.local_drops.get(&lid).cloned() {
+                            self.set_drop_node_flags(&node, false);
+                        }
                         Operand::Move(lid)
                     }
                 } else if name == "None" {
@@ -1210,12 +1512,18 @@ impl<'a> MirBuilder<'a> {
             ExprKind::Deref(inner) => {
                 let place = self.lower_place(expr);
                 let _ = inner;
+                let is_copy = ty.is_copy();
                 let tmp = self.alloc_temp(ty);
                 self.push_stmt(MirStmt::Assign(
                     Place::Local(tmp),
                     Rvalue::Use(Operand::Copy(place)),
                 ));
-                Operand::Copy(Place::Local(tmp))
+                if !is_copy {
+                    self.clear_moved_place_flags(expr);
+                    Operand::Move(tmp)
+                } else {
+                    Operand::Copy(Place::Local(tmp))
+                }
             }
             ExprKind::Call { callee, args, .. } => {
                 if callee == "size_of" || callee == "align_of" {
@@ -1496,7 +1804,39 @@ impl<'a> MirBuilder<'a> {
                 {
                     return self.lower_simd_call(callee, args, ty);
                 }
-                let lowered_args: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
+                let param_tys: Vec<Type> = self
+                    .typed
+                    .functions
+                    .get(callee)
+                    .map(|sig| sig.params.iter().map(|(_, _, t)| t.clone()).collect())
+                    .unwrap_or_default();
+                let lowered_args: Vec<Operand> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        let op = self.lower_expr(a);
+                        let arg_ty = self.typed.expr_types.get(&a.id);
+                        if matches!(arg_ty, Some(Type::Str))
+                            && matches!(
+                                param_tys.get(idx),
+                                Some(Type::RawPtr { mutable: false, inner }) if **inner == Type::U8
+                            )
+                        {
+                            let ptr_ty = Type::RawPtr {
+                                mutable: false,
+                                inner: Box::new(Type::U8),
+                            };
+                            let tmp = self.alloc_temp(ptr_ty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(tmp),
+                                Rvalue::Cast(op, ptr_ty),
+                            ));
+                            Operand::Copy(Place::Local(tmp))
+                        } else {
+                            op
+                        }
+                    })
+                    .collect();
                 if let Some(fn_local) = self.lookup_var(callee) {
                     let local_ty = self.locals[fn_local].ty.clone();
                     if matches!(local_ty, Type::FnPtr { .. }) {
@@ -1610,12 +1950,18 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::FieldAccess { .. } | ExprKind::Index { .. } => {
                 let place = self.lower_place(expr);
+                let is_copy = ty.is_copy();
                 let tmp = self.alloc_temp(ty);
                 self.push_stmt(MirStmt::Assign(
                     Place::Local(tmp),
                     Rvalue::Use(Operand::Copy(place)),
                 ));
-                Operand::Copy(Place::Local(tmp))
+                if !is_copy && matches!(expr.kind, ExprKind::FieldAccess { .. }) {
+                    self.clear_moved_place_flags(expr);
+                    Operand::Move(tmp)
+                } else {
+                    Operand::Copy(Place::Local(tmp))
+                }
             }
             ExprKind::ArrayLit(elems) => {
                 let elem_ty = match &ty {
@@ -1680,7 +2026,6 @@ impl<'a> MirBuilder<'a> {
                     else_bb,
                 });
 
-                let saved_live = self.live_drops.clone();
                 self.current_bb = then_bb;
                 let then_val = self.lower_block(then_block);
                 if !self.is_current_terminated() {
@@ -1689,10 +2034,8 @@ impl<'a> MirBuilder<'a> {
                     }
                     self.terminate(Terminator::Goto(join_bb));
                 }
-                let then_live = self.live_drops.clone();
 
                 self.current_bb = else_bb;
-                self.live_drops = saved_live;
                 if let Some(eb) = else_block {
                     let else_val = self.lower_block(eb);
                     if !self.is_current_terminated() {
@@ -1705,11 +2048,6 @@ impl<'a> MirBuilder<'a> {
                     self.terminate(Terminator::Goto(join_bb));
                 }
 
-                for (k, v) in then_live {
-                    if !v {
-                        self.live_drops.insert(k, false);
-                    }
-                }
                 self.current_bb = join_bb;
                 match res_local {
                     Some(rl) => Operand::Copy(Place::Local(rl)),
@@ -2267,8 +2605,6 @@ impl<'a> MirBuilder<'a> {
             None
         };
         let join_bb = self.new_block();
-        let saved_live = self.live_drops.clone();
-        let mut merged_live: Option<HashMap<LocalId, bool>> = None;
 
         for arm in arms {
             let body_bb = self.new_block();
@@ -2294,7 +2630,6 @@ impl<'a> MirBuilder<'a> {
                 });
                 // Body executes in the same scope with bound pattern vars
                 self.current_bb = body_bb;
-                self.live_drops = saved_live.clone();
                 let arm_val = self.lower_expr(&arm.body);
                 if !self.is_current_terminated() {
                     if let Some(rl) = res_local {
@@ -2312,7 +2647,6 @@ impl<'a> MirBuilder<'a> {
                     else_bb: next_bb,
                 });
                 self.current_bb = body_bb;
-                self.live_drops = saved_live.clone();
                 self.scopes.push(HashMap::new());
                 self.scope_drops.push(Vec::new());
                 self.bind_pattern_locals(&arm.pattern, scrut_lid, &scrut_ty);
@@ -2328,26 +2662,11 @@ impl<'a> MirBuilder<'a> {
                 self.scope_drops.pop();
             }
 
-            let arm_live = self.live_drops.clone();
-            merged_live = Some(match merged_live {
-                None => arm_live,
-                Some(mut prev) => {
-                    for (k, v) in arm_live {
-                        if !v {
-                            prev.insert(k, false);
-                        }
-                    }
-                    prev
-                }
-            });
             self.current_bb = next_bb;
         }
 
         if !self.is_current_terminated() {
             self.terminate(Terminator::Goto(join_bb));
-        }
-        if let Some(ml) = merged_live {
-            self.live_drops = ml;
         }
         self.current_bb = join_bb;
         match res_local {
