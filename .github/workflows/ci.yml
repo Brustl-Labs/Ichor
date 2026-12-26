@@ -41,3 +41,6 @@ jobs:
 
       - name: Run Blood benchmark harness tests
         run: python3 -m unittest -v benchmarks/test_compare_blood.py
+
+      - name: Run compile-speed benchmark harness tests
+        run: python3 -m unittest -v benchmarks/compile_speed/test_compile_speed.py
