@@ -1,7 +1,8 @@
 // std/tasks/scope.ichor
-// Structured concurrency Scope:
-//   - Tracks all spawned child tasks and a shared CancelToken.
-//   - If any child returns an error (< 0), immediately cancels all sibling tasks.
+// Structured concurrency Scope backed by the unified work-stealing executor task group
+// (`ichor_scope_group_t`) and refcounted hierarchical CancelToken:
+//   - Tracks all spawned child tasks in the runtime task group (no duplicate polling loop).
+//   - If any child returns an error (< 0), immediately cancels all sibling tasks in the runtime.
 //   - Guarantees all child tasks complete or wind down before scope exit (zero orphan tasks).
 
 import std::tasks::future;
@@ -9,11 +10,7 @@ import std::tasks::cancel;
 import std::tasks::executor;
 
 struct Scope {
-    exec_handle: u64,
-    cancel: CancelToken,
-    handles_ptr: u64,
-    len: i64,
-    cap: i64,
+    handle: u64,
 }
 
 struct ScopeJoinResult {
@@ -25,139 +22,60 @@ struct ScopeJoinResult {
 }
 
 fn scope_new(exec: &Executor) -> Scope {
-    let init_cap = 16;
-    let ptr = mem_alloc(init_cap * 8, 8);
     return Scope {
-        exec_handle: exec.handle,
-        cancel: cancel_token_new(),
-        handles_ptr: ptr,
-        len: 0,
-        cap: init_cap,
+        handle: task_rt_scope_create(exec.handle, 0 as u64),
     };
 }
 
 fn scope_new_with_parent(exec: &Executor, parent: &CancelToken) -> Scope {
-    let init_cap = 16;
-    let ptr = mem_alloc(init_cap * 8, 8);
     return Scope {
-        exec_handle: exec.handle,
-        cancel: cancel_token_child(parent),
-        handles_ptr: ptr,
-        len: 0,
-        cap: init_cap,
+        handle: task_rt_scope_create(exec.handle, parent.handle),
     };
 }
 
-fn scope_push_handle(s: &mut Scope, h: u64) {
-    if s.len >= s.cap {
-        let new_cap = s.cap * 2;
-        let new_ptr = mem_realloc(s.handles_ptr, s.cap * 8, new_cap * 8, 8);
-        s.handles_ptr = new_ptr;
-        s.cap = new_cap;
-    }
-    mem_write_u64(s.handles_ptr, s.len, h);
-    s.len = s.len + 1;
-}
-
 fn scope_spawn(s: &mut Scope, task_fn: u64, arg: u64) {
-    let h = task_rt_spawn_with_cancel(s.exec_handle, task_fn, arg, s.cancel.handle);
-    scope_push_handle(s, h);
+    task_rt_scope_spawn(s.handle, task_fn, arg);
 }
 
 fn scope_spawn_future(s: &mut Scope, fut: Future) {
-    let h = task_rt_spawn_poll(s.exec_handle, fut.poll_fn, fut.state_ptr, s.cancel.handle);
-    scope_push_handle(s, h);
+    task_rt_scope_spawn_poll(s.handle, fut.poll_fn, fut.state_ptr);
 }
 
 fn scope_spawn_blocking(s: &mut Scope, task_fn: u64, arg: u64) {
-    let h = task_rt_spawn_blocking(s.exec_handle, task_fn, arg, s.cancel.handle);
-    scope_push_handle(s, h);
+    task_rt_scope_spawn_blocking(s.handle, task_fn, arg);
 }
 
 fn scope_cancel(s: &Scope) {
-    cancel_token_cancel(&s.cancel);
-    let mut i = 0;
-    while i < s.len {
-        let h = mem_read_u64(s.handles_ptr, i);
-        if h != (0 as u64) {
-            task_rt_cancel(h);
-        }
-        i += 1;
-    }
+    task_rt_scope_cancel(s.handle);
 }
 
 fn scope_is_cancelled(s: &Scope) -> bool {
-    return cancel_token_is_cancelled(&s.cancel);
+    return task_rt_scope_is_cancelled(s.handle);
 }
 
 fn scope_task_count(s: &Scope) -> i64 {
-    return s.len;
+    return task_rt_scope_task_count(s.handle);
 }
 
-// Joins all child tasks in the scope.
-// If any child fails (returns < 0), immediately cancels all siblings and awaits
-// their clean termination before freeing all scope resources.
-fn scope_join_all(mut s: Scope) -> ScopeJoinResult {
-    let mut ok = true;
-    let mut first_err = 0;
-    let mut completed = 0;
-    let mut cancelled = 0;
-    let mut sum = 0;
-
-    // Poll children in rounds so an early error from any child immediately cancels siblings
-    let done_flags = mem_alloc((s.len + 1) * 8, 8);
-    let mut k = 0;
-    while k < s.len {
-        mem_write_i64(done_flags, k, 0);
-        k += 1;
-    }
-
-    let out_slot = mem_alloc(8, 8);
-    let mut remaining = s.len;
-    while remaining > 0 {
-        let mut progressed = false;
-        let mut i = 0;
-        while i < s.len {
-            if mem_read_i64(done_flags, i) == 0 {
-                let h = mem_read_u64(s.handles_ptr, i);
-                let rc = task_rt_try_join(h, out_slot);
-                if rc == 0 {
-                    let res = mem_read_i64(out_slot, 0);
-                    mem_write_i64(done_flags, i, 1);
-                    remaining = remaining - 1;
-                    progressed = true;
-                    if res < 0 {
-                        if res == -125 {
-                            cancelled = cancelled + 1;
-                        }
-                        if ok {
-                            ok = false;
-                            first_err = res;
-                            // Cancel all sibling tasks immediately
-                            scope_cancel(&s);
-                        }
-                    } else {
-                        completed = completed + 1;
-                        sum = sum + res;
-                    }
-                    task_rt_handle_destroy(h);
-                    mem_write_u64(s.handles_ptr, i, 0 as u64);
-                }
-            }
-            i += 1;
-        }
-        if !progressed && remaining > 0 {
-            task_rt_yield_now();
-        }
-    }
-
-    mem_dealloc(out_slot, 8, 8);
-    mem_dealloc(done_flags, (s.len + 1) * 8, 8);
-    mem_dealloc(s.handles_ptr, s.cap * 8, 8);
-    cancel_token_free(s.cancel);
-
+// Joins all child tasks in the scope via park-and-wake (or worker-assisted join).
+// If any child fails (returns < 0), sibling tasks are immediately cancelled in the runtime
+// and awaited before freeing all scope resources.
+fn scope_join_all(s: Scope) -> ScopeJoinResult {
+    let stats = mem_alloc(5 * 8, 8);
+    mem_write_i64(stats, 0, 1);
+    mem_write_i64(stats, 1, 0);
+    mem_write_i64(stats, 2, 0);
+    mem_write_i64(stats, 3, 0);
+    mem_write_i64(stats, 4, 0);
+    task_rt_scope_join_all(s.handle, stats);
+    let ok_i = mem_read_i64(stats, 0);
+    let first_err = mem_read_i64(stats, 1);
+    let completed = mem_read_i64(stats, 2);
+    let cancelled = mem_read_i64(stats, 3);
+    let sum = mem_read_i64(stats, 4);
+    mem_dealloc(stats, 5 * 8, 8);
     return ScopeJoinResult {
-        ok: ok,
+        ok: ok_i != 0,
         first_err: first_err,
         completed: completed,
         cancelled: cancelled,

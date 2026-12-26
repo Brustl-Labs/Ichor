@@ -502,3 +502,450 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "115");
 }
 
+fn check_source_with_std(src: &str) -> Result<(), Vec<ichor_span::Diagnostic>> {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ichor_file = workspace_root()
+        .join("target")
+        .join(format!("ichor_check_std_{}_{}.ichor", std::process::id(), id));
+    std::fs::write(&ichor_file, src).expect("write temp ichor file");
+    let res = check_file(&ichor_file).map(|_| ());
+    let _ = std::fs::remove_file(&ichor_file);
+    res
+}
+
+#[test]
+fn test_async_fn_spawn_on_scope_and_ready_zero() {
+    let src = r#"
+import std::sync;
+
+async fn async_add_worker(acc: &AtomicI64) -> i64 {
+    await yield_now();
+    atomic_fetch_add(acc, 7, ordering_acq_rel());
+    await yield_now();
+    return 0;
+}
+
+async fn returns_zero() -> i64 {
+    await yield_now();
+    return 0;
+}
+
+async fn returns_nonzero(x: i64) -> i64 {
+    await yield_now();
+    return x + 1;
+}
+
+fn main() {
+    // 1. Ready(0) on block_on must complete cleanly without looping
+    let z = block_on(returns_zero());
+    let nz = block_on(returns_nonzero(41));
+
+    // 2. Baseline probe 11_async_fn_spawn_on_scope: spawn async fn workers in scope
+    let acc = atomic_new(0);
+    scope {
+        let mut i = 0;
+        while i < 10 {
+            spawn_scoped(async_add_worker, &acc);
+            i += 1;
+        }
+    }
+    let total = atomic_load(&acc, ordering_acquire());
+    atomic_free(acc);
+
+    // z == 0, nz == 42, total == 70 -> 112
+    println_i64(z + nz + total);
+}
+"#;
+    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ichor_file = workspace_root()
+        .join("target")
+        .join(format!("ichor_async_scope_test_{}_{}.ichor", std::process::id(), id));
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_async_scope_bin_{}_{}",
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&ichor_file, src).expect("write temp ichor file");
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 1,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let compile_res = compile_file(&ichor_file, &opts);
+    let _ = std::fs::remove_file(&ichor_file);
+    if let Err(diags) = compile_res {
+        panic!(
+            "async fn spawn_scoped + Ready(0) test failed to compile:\n{}",
+            render_diagnostics("async_scope_test.ichor", src, &diags)
+        );
+    }
+
+    let output = Command::new(&bin)
+        .output()
+        .expect("failed to execute async scope test binary");
+    let _ = std::fs::remove_file(&bin);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "112");
+}
+
+#[test]
+fn test_s6_spawn_worker_effects_unsafe_and_fails_rejected() {
+    // 1. S6_spawn_scoped_bypasses_needs_effect
+    let src_needs = r#"
+effect Logger {
+    fn log(msg: i64);
+}
+fn worker_needs(x: i64) -> i64 needs Logger {
+    Logger::log(x);
+    return x;
+}
+fn main() {
+    scope {
+        spawn_scoped(worker_needs, 1);
+    }
+}
+"#;
+    let diags = check_source(src_needs).expect_err("spawn_scoped bypassing needs must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0500"),
+        "expected E0500 for unhandled needs effect in spawn_scoped, got:\n{:?}",
+        diags
+    );
+
+    // 2. unsafe worker in spawn_scoped / spawn_detached
+    let src_unsafe = r#"
+// SAFETY: test fixture verifies E0402 rejection when spawning an unsafe worker.
+unsafe fn bad_unsafe_worker(x: i64) -> i64 { return x; }
+fn main() {
+    scope {
+        spawn_scoped(bad_unsafe_worker, 1);
+    }
+    spawn_detached(bad_unsafe_worker, 2);
+}
+"#;
+    let diags = check_source(src_unsafe).expect_err("unsafe worker in spawn must fail");
+    assert!(
+        diags.iter().filter(|d| d.code == "E0402").count() >= 2,
+        "expected at least 2 E0402 diagnostics for unsafe workers, got:\n{:?}",
+        diags
+    );
+
+    // 3. fails worker in spawn_scoped / spawn_detached
+    let src_fails = r#"
+enum MyErr { Boom }
+fn bad_fails_worker(x: i64) -> i64 fails MyErr { return x; }
+fn main() {
+    scope {
+        spawn_scoped(bad_fails_worker, 1);
+    }
+    spawn_detached(bad_fails_worker, 2);
+}
+"#;
+    let diags = check_source(src_fails).expect_err("fails worker in spawn must fail");
+    assert!(
+        diags.iter().filter(|d| d.code == "E0226").count() >= 2,
+        "expected at least 2 E0226 diagnostics for fails workers, got:\n{:?}",
+        diags
+    );
+}
+
+#[test]
+fn test_s7_non_send_enum_type_param_and_generic_struct_rejected() {
+    // 1. S7_non_send_enum_payload_in_spawn_detached
+    let src_enum = r#"
+enum Msg {
+    Num(i64),
+    Raw(*mut i64),
+}
+fn worker(m: Msg) -> i64 {
+    let _ = m;
+    return 0;
+}
+fn main() {
+    let m = Msg::Num(42);
+    spawn_detached(worker, m);
+}
+"#;
+    let diags = check_source(src_enum).expect_err("non-Send enum in spawn_detached must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601"),
+        "expected E0601 for non-Send enum payload, got:\n{:?}",
+        diags
+    );
+
+    // 2. Unbounded generic TypeParam rejected when sent across threads; bounded <T: Send> accepted
+    let src_unbounded = r#"
+fn bad_send<T>(v: T) {
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, v);
+    sync_chan_destroy(ch);
+}
+fn main() {
+    bad_send(1);
+}
+"#;
+    let diags = check_source(src_unbounded).expect_err("unbounded T in chan_send must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601"),
+        "expected E0601 for unbounded TypeParam T, got:\n{:?}",
+        diags
+    );
+
+    let src_bounded = r#"
+fn ok_send<T: Send>(v: T) {
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, v);
+    sync_chan_destroy(ch);
+}
+fn main() {
+    ok_send(1);
+}
+"#;
+    if let Err(diags) = check_source(src_bounded) {
+        panic!(
+            "bounded <T: Send> in chan_send must succeed, got:\n{}",
+            render_diagnostics("bounded_send.ichor", src_bounded, &diags)
+        );
+    }
+
+    // 3. Generic struct with negative !Send impl or non-Send base field rejected
+    let src_generic_neg = r#"
+struct Handle<T> {
+    val: T,
+    raw: *mut i64,
+}
+fn worker(h: Handle<i64>) -> i64 {
+    return h.val;
+}
+fn main() {
+    // SAFETY: test fixture constructs a null raw pointer to verify E0601 rejection.
+    let p: *mut i64 = unsafe { 0 as *mut i64 };
+    let h: Handle<i64> = Handle { val: 1, raw: p };
+    spawn_detached(worker, h);
+}
+"#;
+    let diags = check_source(src_generic_neg)
+        .expect_err("generic struct with non-Send base field must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601"),
+        "expected E0601 for generic struct with non-Send base field, got:\n{:?}",
+        diags
+    );
+}
+
+#[test]
+fn test_await_suspension_rejects_lock_guards_and_local_borrows() {
+    // 1. Holding MutexGuard across await -> E0601
+    let src_mutex_guard = r#"
+import std::sync;
+
+async fn bad_mutex_await(m: &Mutex) -> i64 {
+    let g = mutex_lock(m);
+    await yield_now();
+    let v = mutex_guard_get(&g);
+    mutex_guard_unlock(g);
+    return v;
+}
+fn main() {
+    let m = mutex_new(5);
+    let _ = block_on(bad_mutex_await(&m));
+    mutex_free(m);
+}
+"#;
+    let diags =
+        check_source_with_std(src_mutex_guard).expect_err("MutexGuard across await must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601"),
+        "expected E0601 for MutexGuard held across await, got:\n{:?}",
+        diags
+    );
+
+    // 2. Holding RwLockReadGuard and RwLockWriteGuard across await -> E0601
+    let src_rwlock_guard = r#"
+import std::sync;
+
+async fn bad_rw_read(rw: &RwLock) -> i64 {
+    let rg = rwlock_read_lock(rw);
+    await yield_now();
+    let v = rwlock_read_guard_get(&rg);
+    rwlock_read_guard_unlock(rg);
+    return v;
+}
+async fn bad_rw_write(rw: &RwLock) -> i64 {
+    let mut wg = rwlock_write_lock(rw);
+    await yield_now();
+    rwlock_write_guard_set(&mut wg, 1);
+    rwlock_write_guard_unlock(wg);
+    return 1;
+}
+fn main() {
+    let rw = rwlock_new(0);
+    let _ = block_on(bad_rw_read(&rw));
+    let _ = block_on(bad_rw_write(&rw));
+    rwlock_free(rw);
+}
+"#;
+    let diags =
+        check_source_with_std(src_rwlock_guard).expect_err("RwLock guards across await must fail");
+    assert!(
+        diags.iter().filter(|d| d.code == "E0601").count() >= 2,
+        "expected at least 2 E0601 diagnostics for RwLockReadGuard/RwLockWriteGuard across await, got:\n{:?}",
+        diags
+    );
+
+    // 3. Unlocking MutexGuard BEFORE await -> must succeed
+    let src_mutex_ok = r#"
+import std::sync;
+
+async fn ok_mutex_await(m: &Mutex) -> i64 {
+    let g = mutex_lock(m);
+    let v = mutex_guard_get(&g);
+    mutex_guard_unlock(g);
+    await yield_now();
+    return v;
+}
+fn main() {
+    let m = mutex_new(5);
+    let _ = block_on(ok_mutex_await(&m));
+    mutex_free(m);
+}
+"#;
+    if let Err(diags) = check_source_with_std(src_mutex_ok) {
+        panic!(
+            "unlocking MutexGuard before await must succeed, got:\n{}",
+            render_diagnostics("ok_mutex_await.ichor", src_mutex_ok, &diags)
+        );
+    }
+
+    // 4. Holding local borrow across await -> E0604
+    let src_local_ref = r#"
+async fn bad_local_borrow() -> i64 {
+    let x: i64 = 10;
+    let r = &x;
+    await yield_now();
+    return *r;
+}
+fn main() {
+    let _ = block_on(bad_local_borrow());
+}
+"#;
+    let diags = check_source(src_local_ref).expect_err("local borrow across await must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0604"),
+        "expected E0604 for local borrow held across await, got:\n{:?}",
+        diags
+    );
+}
+
+#[test]
+fn test_spawn_scoped_inner_block_local_borrow_and_nested_struct_rejected() {
+    // 1. Direct borrow of inner-block local passed to outer scope -> E0604
+    let src_direct = r#"
+fn reader(r: &i64) -> i64 { return *r; }
+fn main() {
+    scope {
+        {
+            let inner: i64 = 42;
+            spawn_scoped(reader, &inner);
+        }
+    }
+}
+"#;
+    let diags = check_source(src_direct).expect_err("inner-block local borrow in scope must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0604"),
+        "expected E0604 for inner-block local borrow in spawn_scoped, got:\n{:?}",
+        diags
+    );
+
+    // 2. Struct-wrapped borrow of inner-block local passed to outer scope -> E0604
+    let src_nested = r#"
+struct RefBox { r: &i64 }
+fn reader(b: RefBox) -> i64 { return *b.r; }
+fn main() {
+    scope {
+        {
+            let inner: i64 = 99;
+            let b = RefBox { r: &inner };
+            spawn_scoped(reader, b);
+        }
+    }
+}
+"#;
+    let diags =
+        check_source(src_nested).expect_err("struct-wrapped inner-block borrow in scope must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0604"),
+        "expected E0604 for struct-wrapped inner-block borrow in spawn_scoped, got:\n{:?}",
+        diags
+    );
+
+    // 3. Outer local outliving scope -> must succeed
+    let src_ok = r#"
+struct RefBox { r: &i64 }
+fn reader(b: RefBox) -> i64 { return *b.r; }
+fn main() {
+    let outer: i64 = 99;
+    scope {
+        let b = RefBox { r: &outer };
+        spawn_scoped(reader, b);
+    }
+}
+"#;
+    if let Err(diags) = check_source(src_ok) {
+        panic!(
+            "outer local outliving scope must succeed, got:\n{}",
+            render_diagnostics("outer_ok.ichor", src_ok, &diags)
+        );
+    }
+}
+
+#[test]
+fn test_lock_guard_lifetime_and_unsafe_raw_unlock() {
+    // 1. Raw mutex_unlock / rwlock_unlock require unsafe (E0402)
+    let src_raw_unlock = r#"
+import std::sync;
+
+fn main() {
+    let m = mutex_new(0);
+    mutex_unlock(&m);
+    mutex_free(m);
+
+    let rw = rwlock_new(0);
+    rwlock_unlock(&rw);
+    rwlock_free(rw);
+}
+"#;
+    let diags =
+        check_source_with_std(src_raw_unlock).expect_err("raw unlock without unsafe must fail");
+    assert!(
+        diags.iter().filter(|d| d.code == "E0402").count() >= 2,
+        "expected at least 2 E0402 diagnostics for raw mutex_unlock/rwlock_unlock, got:\n{:?}",
+        diags
+    );
+
+    // 2. Freeing Mutex while MutexGuard is still live must be rejected by borrowck
+    let src_uaf_guard = r#"
+import std::sync;
+
+fn main() {
+    let m = mutex_new(10);
+    let g = mutex_lock(&m);
+    mutex_free(m);
+    let _ = mutex_guard_get(&g);
+    mutex_guard_unlock(g);
+}
+"#;
+    let diags = check_source_with_std(src_uaf_guard)
+        .expect_err("mutex_free while MutexGuard borrows Mutex must fail");
+    assert!(
+        !diags.is_empty(),
+        "expected borrowck error when freeing Mutex while MutexGuard is live"
+    );
+}
+
+

@@ -1,0 +1,19 @@
+// category: data-race
+// description: Sending a non-Send enum payload via spawn_detached
+// expect-error: E0601
+// expect-substring: Send
+
+enum Msg {
+    Num(i64),
+    Raw(*mut i64),
+}
+
+fn worker(m: Msg) -> i64 {
+    let _ = m;
+    return 0;
+}
+
+fn main() {
+    let m = Msg::Num(42);
+    spawn_detached(worker, m);
+}
