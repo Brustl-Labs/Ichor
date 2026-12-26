@@ -93,8 +93,14 @@ fi
 
 # Emit and compile the `.ichor` standard library bytecode dispatcher with backend
 # sanitizer + coverage instrumentation so libichor_fuzz.a links cleanly against it.
-GEN_C="$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.c"
-ICHOR_STD_OBJ="$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.o"
+# Keep intermediate `.c`/`.o` files outside `$OUT_DIR/$BACKEND/$SANITIZER` so
+# replay loops over `$OUT_DIR/$BACKEND/$SANITIZER/*` only see executable targets.
+ICHOR_C_BUILD_DIR="$FUZZ_DIR/target/ichor-c-obj/$BACKEND/$SANITIZER"
+mkdir -p "$ICHOR_C_BUILD_DIR"
+GEN_C="$ICHOR_C_BUILD_DIR/ichor_std_fuzz_dispatch.c"
+ICHOR_STD_OBJ="$ICHOR_C_BUILD_DIR/ichor_std_fuzz_dispatch.o"
+rm -f "$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.c" \
+      "$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.o"
 echo "==> Emitting C source for compiled .ichor stdlib fuzz dispatcher -> $GEN_C"
 cargo run \
     --manifest-path "$FUZZ_DIR/Cargo.toml" \

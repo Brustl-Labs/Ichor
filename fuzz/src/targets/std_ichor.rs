@@ -17,6 +17,7 @@ use crate::FuzzTarget;
 pub struct StdIchorTarget;
 
 #[cfg(ichor_fuzz_external_c)]
+// SAFETY: Symbol `ichor_fn_ichor_std_fuzz_dispatch` is emitted by `ichor-driver` and linked by `build_fuzz.sh`.
 extern "C" {
     fn ichor_fn_ichor_std_fuzz_dispatch(data_ptr: u64, len: i64) -> i64;
 }
@@ -30,10 +31,12 @@ mod dynamic_loader {
 
     use ichor_driver::{compile_file, render_diagnostics, Backend, CompileOptions, EmitKind};
 
+    // SAFETY: Matches the C-ABI signature `int64_t ichor_fn_ichor_std_fuzz_dispatch(uint64_t, int64_t)`.
     pub type DispatchFn = unsafe extern "C" fn(u64, i64) -> i64;
 
     const RTLD_NOW: c_int = 2;
 
+    // SAFETY: Standard POSIX `dlfcn.h` dynamic loader symbols linked via `-ldl` / libc.
     extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -98,21 +101,23 @@ mod dynamic_loader {
 
             let c_path = CString::new(so_file.to_string_lossy().as_bytes()).unwrap();
             let sym_name = CString::new("ichor_fn_ichor_std_fuzz_dispatch").unwrap();
-            // SAFETY: `so_file` was just compiled as a valid ELF shared library exposing
-            // `int64_t ichor_fn_ichor_std_fuzz_dispatch(uint64_t, int64_t)`.
+            // SAFETY: `so_file` was just compiled as a valid ELF shared library exposing `ichor_fn_ichor_std_fuzz_dispatch`.
             let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
             let _ = std::fs::remove_file(&so_file);
             if handle.is_null() {
+                // SAFETY: `dlerror()` returns a static/thread-local NUL-terminated diagnostic or NULL.
                 let err = unsafe { dlerror() };
                 let msg = if err.is_null() {
                     "unknown dlopen error".to_string()
                 } else {
+                    // SAFETY: `err` is non-null and NUL-terminated as guaranteed by `dlerror()`.
                     unsafe { std::ffi::CStr::from_ptr(err) }
                         .to_string_lossy()
                         .into_owned()
                 };
                 panic!("dlopen failed for compiled .ichor fuzz dispatcher: {}", msg);
             }
+            // SAFETY: `handle` is a valid non-null `dlopen` handle and `sym_name` is NUL-terminated.
             let sym = unsafe { dlsym(handle, sym_name.as_ptr()) };
             assert!(
                 !sym.is_null(),
@@ -136,11 +141,13 @@ impl FuzzTarget for StdIchorTarget {
         let len = data.len() as i64;
 
         #[cfg(ichor_fuzz_external_c)]
+        // SAFETY: `data` is a valid readable slice of length `len` for the duration of the FFI call.
         let leaked = unsafe { ichor_fn_ichor_std_fuzz_dispatch(ptr, len) };
 
         #[cfg(not(ichor_fuzz_external_c))]
         let leaked = {
             let f = dynamic_loader::get_dispatch_fn();
+            // SAFETY: `f` is the resolved `ichor_fn_ichor_std_fuzz_dispatch` symbol and `data` is valid for `len` bytes.
             unsafe { f(ptr, len) }
         };
 

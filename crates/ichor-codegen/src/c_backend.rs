@@ -853,7 +853,7 @@ fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
         cmd.arg("-pthread");
     }
     cmd.args(["-x", "c", "-", "-o"]).arg(&tmp_bin);
-    let ok = cmd
+    let compiled_ok = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -867,6 +867,19 @@ fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
         })
         .map(|st| st.success())
         .unwrap_or(false);
+    let ok = if compiled_ok {
+        Command::new(&tmp_bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1")
+            .env("TSAN_OPTIONS", "halt_on_error=1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let _ = std::fs::remove_file(&tmp_bin);
     ok
 }
@@ -1001,18 +1014,21 @@ pub fn compile_via_c(
     }
 
     let link_start = std::time::Instant::now();
-    // When a sanitizer is enabled, use the same C compiler driver for both
+    // When a sanitizer is enabled, use the same C compiler driver (and its
+    // native default linker, matching `probe_sanitizer_driver`) for both
     // compilation and linking so the sanitizer runtime libraries match.
     let link_driver = if sanitizer.is_enabled() {
         compiler
     } else {
         crate::linker::find_link_driver(resolved_linker)
     };
-    let link_args =
-        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
     let mut link_cmd = Command::new(link_driver);
-    for arg in &link_args {
-        link_cmd.arg(arg);
+    if !sanitizer.is_enabled() {
+        let link_args = resolved_linker
+            .build_driver_link_args(link_driver, crate::linker::default_link_threads());
+        for arg in &link_args {
+            link_cmd.arg(arg);
+        }
     }
     for flag in sanitizer.link_flags() {
         link_cmd.arg(flag);

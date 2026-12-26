@@ -34,6 +34,7 @@ pub fn workspace_root() -> PathBuf {
 /// Protocol: whitespace-separated signed 64-bit decimal integers terminated by EOF.
 /// `read_i64()` sets the caller's sentinel or returns a `ReadI64Result { ok, val }`.
 pub const ICHOR_STDIN_READER: &str = r#"
+// SAFETY: Standard C libc `getchar()` reads the next byte or EOF from stdin.
 extern "C" fn getchar() -> i32;
 
 struct ReadI64 {
@@ -42,8 +43,10 @@ struct ReadI64 {
 }
 
 fn read_next_i64() -> ReadI64 {
+    // SAFETY: `getchar()` is a standard C library call with no pointer arguments.
     let mut c = unsafe { getchar() };
     while c == 32 || c == 10 || c == 13 || c == 9 {
+        // SAFETY: `getchar()` is a standard C library call with no pointer arguments.
         c = unsafe { getchar() };
     }
     if c < 0 {
@@ -52,6 +55,7 @@ fn read_next_i64() -> ReadI64 {
     let mut neg = false;
     if c == 45 {
         neg = true;
+        // SAFETY: `getchar()` is a standard C library call with no pointer arguments.
         c = unsafe { getchar() };
     }
     let mut acc: i64 = 0;
@@ -59,6 +63,7 @@ fn read_next_i64() -> ReadI64 {
     while c >= 48 && c <= 57 {
         has_digit = true;
         acc = acc * 10 + ((c - 48) as i64);
+        // SAFETY: `getchar()` is a standard C library call with no pointer arguments.
         c = unsafe { getchar() };
     }
     if !has_digit {
