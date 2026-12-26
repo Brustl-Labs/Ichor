@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ichor_driver::{
-    check_source, compile_file, discover_source_files, Backend, CompileOptions, EmitKind,
+    check_source, compile_file, compile_source, discover_source_files, Backend, CompileOptions,
+    EmitKind,
 };
 
 fn workspace_root() -> PathBuf {
@@ -209,4 +210,245 @@ fn security_policy_and_spec_references_exist() {
         "expected SECURITY.md soundness matrix to reference >= 36 pass/fail fixtures, found {}",
         checked
     );
+}
+
+fn compile_and_run_with_backend(src: &str, backend: Backend, opt_level: u8, tag: &str) -> String {
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_drop_flag_{}_{}_{:?}_o{}",
+        tag,
+        std::process::id(),
+        backend,
+        opt_level
+    ));
+    let _ = fs::remove_file(&bin);
+    compile_source(
+        src,
+        &CompileOptions {
+            backend,
+            opt_level,
+            output_path: Some(bin.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile failed for {tag} ({backend:?} -O{opt_level}): {e:?}"));
+
+    let out = Command::new(&bin)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {tag} ({backend:?} -O{opt_level}): {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(
+        out.status.success(),
+        "{tag} ({backend:?} -O{opt_level}) crashed with status {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn place_projection_moves_reject_all_five_double_free_patterns() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "struct_field_double_move",
+            "E0301",
+            r#"
+            struct Pair { a: Box<i64>, b: Box<i64> }
+            fn main() {
+                let p = Pair { a: box_new(1), b: box_new(2) };
+                let x = p.a;
+                let y = p.a;
+                println_i64(*x + *y);
+            }
+            "#,
+        ),
+        (
+            "whole_struct_use_after_partial_move",
+            "E0301",
+            r#"
+            struct Pair { a: Box<i64>, b: Box<i64> }
+            fn consume(p: Pair) { println_i64(*p.b); }
+            fn main() {
+                let p = Pair { a: box_new(1), b: box_new(2) };
+                let x = p.a;
+                consume(p);
+                println_i64(*x);
+            }
+            "#,
+        ),
+        (
+            "borrow_moved_field",
+            "E0301",
+            r#"
+            struct Pair { a: Box<i64>, b: Box<i64> }
+            fn main() {
+                let p = Pair { a: box_new(1), b: box_new(2) };
+                let x = p.a;
+                let r = &p.a;
+                println_i64(*x + **r);
+            }
+            "#,
+        ),
+        (
+            "owned_array_index_move",
+            "E0313",
+            r#"
+            fn main() {
+                let arr: [Box<i64>; 2] = [box_new(10), box_new(20)];
+                let x = arr[0];
+                println_i64(*x);
+            }
+            "#,
+        ),
+        (
+            "view_array_index_move",
+            "E0313",
+            r#"
+            fn take(v: &[Box<i64>; 2]) -> Box<i64> { return v[0]; }
+            fn main() {
+                let arr: [Box<i64>; 2] = [box_new(10), box_new(20)];
+                let x = take(&arr);
+                println_i64(*x);
+            }
+            "#,
+        ),
+        (
+            "box_deref_double_move",
+            "E0301",
+            r#"
+            fn main() {
+                let b = box_new(box_new(42));
+                let x = *b;
+                let y = *b;
+                println_i64(*x + *y);
+            }
+            "#,
+        ),
+        (
+            "non_copy_array_repeat",
+            "E0228",
+            r#"
+            fn main() {
+                let b = box_new(7);
+                let arr: [Box<i64>; 2] = [b; 2];
+                println_i64(*arr[0]);
+            }
+            "#,
+        ),
+        (
+            "while_loop_struct_field_move",
+            "E0301",
+            r#"
+            struct Pair { a: Box<i64>, b: Box<i64> }
+            fn main() {
+                let p = Pair { a: box_new(1), b: box_new(2) };
+                let mut i = 0;
+                while i < 2 {
+                    let x = p.a;
+                    println_i64(*x);
+                    i += 1;
+                }
+            }
+            "#,
+        ),
+    ];
+
+    for (name, expected_code, src) in cases {
+        let errs = check_source(src)
+            .expect_err(&format!("expected compile-time error {expected_code} for {name}"));
+        assert!(
+            errs.iter().any(|d| d.code == *expected_code),
+            "expected {expected_code} for {name}, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn mir_drop_flags_partial_conditional_and_shallow_box_all_backends() {
+    let src = r#"
+        struct Pair {
+            a: Box<i64>,
+            b: Box<i64>,
+        }
+
+        fn consume_box(x: Box<i64>) -> i64 {
+            return *x;
+        }
+
+        fn test_partial_struct_move() -> i64 {
+            let p = Pair { a: box_new(10), b: box_new(20) };
+            let moved_a = p.a;
+            let rb = &p.b;
+            let sum = *moved_a + **rb;
+            return sum;
+        }
+
+        fn test_field_reinit_after_move() -> i64 {
+            let mut p = Pair { a: box_new(1), b: box_new(2) };
+            let old_a = p.a;
+            let v1 = *old_a;
+            p.a = box_new(99);
+            let q = p;
+            let v2 = *q.a + *q.b;
+            return v1 + v2;
+        }
+
+        fn test_conditional_box_move(cond: bool) -> i64 {
+            let b = box_new(50);
+            let mut out = 0;
+            if cond {
+                out = consume_box(b);
+            } else {
+                out = 5;
+            }
+            return out;
+        }
+
+        fn test_conditional_field_move(cond: bool) -> i64 {
+            let p = Pair { a: box_new(7), b: box_new(8) };
+            let mut out = 0;
+            if cond {
+                let x = p.a;
+                out = *x + *p.b;
+            } else {
+                out = *p.b;
+            }
+            return out;
+        }
+
+        fn test_shallow_box_deref_move() -> i64 {
+            let outer = box_new(box_new(42));
+            let inner = *outer;
+            return *inner;
+        }
+
+        fn main() {
+            println_i64(test_partial_struct_move());
+            println_i64(test_field_reinit_after_move());
+            println_i64(test_conditional_box_move(true));
+            println_i64(test_conditional_box_move(false));
+            println_i64(test_conditional_field_move(true));
+            println_i64(test_conditional_field_move(false));
+            println_i64(test_shallow_box_deref_move());
+        }
+    "#;
+
+    let expected = "30\n102\n50\n5\n15\n8\n42\n";
+    let configs = [
+        (Backend::C, 0u8),
+        (Backend::C, 2u8),
+        (Backend::Cranelift, 0u8),
+        (Backend::Cranelift, 2u8),
+        (Backend::Llvm, 0u8),
+        (Backend::Llvm, 2u8),
+        (Backend::Native, 0u8),
+        (Backend::Native, 2u8),
+    ];
+
+    for (backend, opt) in configs {
+        let stdout = compile_and_run_with_backend(src, backend, opt, "all_cases");
+        assert_eq!(
+            stdout, expected,
+            "mismatch for {backend:?} -O{opt}"
+        );
+    }
 }

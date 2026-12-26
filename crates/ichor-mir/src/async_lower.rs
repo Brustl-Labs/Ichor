@@ -714,15 +714,22 @@ fn transform_async_fn(
                     }
                     poll_blocks[cur_bb_id].stmts.extend(out_stmts);
                 }
-                MirStmt::Drop(lid) => {
-                    if !local_is_unit[*lid] {
-                        let tmp = alloc_poll_temp(&mut poll_locals, orig.locals[*lid].ty.clone());
-                        poll_blocks[cur_bb_id].stmts.push(MirStmt::Assign(
-                            Place::Local(tmp),
-                            Rvalue::Use(Operand::Copy(frame_field(&format!("__l{}", lid)))),
-                        ));
-                        poll_blocks[cur_bb_id].stmts.push(MirStmt::Drop(tmp));
-                    }
+                MirStmt::Drop { place, ty, shallow } => {
+                    let mut drop_stmts = Vec::new();
+                    let new_place = rewrite_place(
+                        place,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut drop_stmts,
+                    );
+                    poll_blocks[cur_bb_id].stmts.extend(drop_stmts);
+                    poll_blocks[cur_bb_id].stmts.push(MirStmt::Drop {
+                        place: new_place,
+                        ty: ty.clone(),
+                        shallow: *shallow,
+                    });
                 }
                 MirStmt::SimdStore { .. } => {
                     poll_blocks[cur_bb_id].stmts.push(stmt.clone());

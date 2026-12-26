@@ -295,7 +295,7 @@ fn test_box_ownership_and_raii_drop() {
     )
     .unwrap();
     let mir_text = mir_res.emitted_text.unwrap();
-    assert!(mir_text.contains("Drop("), "expected RAII Drop in MIR:\n{}", mir_text);
+    assert!(mir_text.contains("Drop {"), "expected RAII Drop in MIR:\n{}", mir_text);
 
     let (code, stdout) = compile_and_run(src, Backend::C, 2);
     assert_eq!(code, 0);

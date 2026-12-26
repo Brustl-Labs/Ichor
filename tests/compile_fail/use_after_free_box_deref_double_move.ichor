@@ -1,0 +1,11 @@
+// category: use-after-free
+// description: Moving an owned Box<i64> out of a Box<Box<i64>> dereference twice
+// expect-error: E0301
+// expect-pattern: use of moved value `\*b`
+
+fn main() {
+    let b = box_new(box_new(42));
+    let x = *b;
+    let y = *b;
+    println_i64(*x + *y);
+}

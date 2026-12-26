@@ -1699,6 +1699,22 @@ impl<'a> FnChecker<'a> {
                     _ => None,
                 };
                 let elem_ty = self.check_expr(value, expected_elem);
+                if !elem_ty.is_error() && !elem_ty.is_copy() {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0228",
+                            format!(
+                                "cannot repeat non-Copy value of type `{}` in array repeat expression",
+                                elem_ty
+                            ),
+                            value.span,
+                        )
+                        .with_note(
+                            "array repeat `[val; N]` requires the element type to implement `Copy` so it can be duplicated safely",
+                            None,
+                        ),
+                    );
+                }
                 Type::Array {
                     elem: Box::new(elem_ty),
                     len: *len,
