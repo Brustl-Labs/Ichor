@@ -25,7 +25,8 @@ fn bb_with_cap(cap: i64) -> ByteBuf {
 
 fn bb_free(b: ByteBuf) {
     if b.ptr != (0 as u64) {
-        mem_rt_free(b.ptr);
+        // SAFETY: `b.ptr` was allocated by `mem_rt_alloc`/`mem_rt_realloc` and `b` is consumed by value.
+        unsafe { mem_rt_free(b.ptr); }
     }
 }
 
@@ -45,14 +46,16 @@ fn bb_reserve(b: &mut ByteBuf, extra: i64) {
     while new_cap < needed {
         new_cap = new_cap * 2;
     }
-    let new_ptr = mem_rt_realloc(b.ptr, new_cap);
+    // SAFETY: `b.ptr` is either 0 or a live runtime allocation; result replaces `b.ptr`.
+    let new_ptr = unsafe { mem_rt_realloc(b.ptr, new_cap) };
     b.ptr = new_ptr;
     b.cap = new_cap;
 }
 
 fn bb_push_byte(b: &mut ByteBuf, ch: i64) {
     bb_reserve(&mut *b, 1);
-    mem_rt_write_u8(b.ptr, b.len, ch);
+    // SAFETY: `bb_reserve` ensured `b.len < b.cap`.
+    unsafe { mem_rt_write_u8(b.ptr, b.len, ch); }
     b.len += 1;
 }
 
@@ -61,7 +64,8 @@ fn bb_push_bytes(b: &mut ByteBuf, src_ptr: u64, src_len: i64) {
         return;
     }
     bb_reserve(&mut *b, src_len);
-    mem_rt_copy(b.ptr + (b.len as u64), src_ptr, src_len);
+    // SAFETY: `bb_reserve` ensured `b.len + src_len <= b.cap` and `src_ptr` has `src_len` readable bytes.
+    unsafe { mem_rt_copy(b.ptr + (b.len as u64), src_ptr, src_len); }
     b.len += src_len;
 }
 
@@ -83,7 +87,8 @@ fn bb_push_slice(b: &mut ByteBuf, other: &ByteBuf, off: i64, len: i64) {
 }
 
 fn bb_byte_at(b: &ByteBuf, idx: i64) -> i64 {
-    return mem_rt_read_u8(b.ptr, idx);
+    // SAFETY: Caller passes an in-bounds index `0 <= idx < b.len`.
+    return unsafe { mem_rt_read_u8(b.ptr, idx) };
 }
 
 fn bb_push_i64(b: &mut ByteBuf, val: i64) {
@@ -118,7 +123,8 @@ fn bb_push_i64(b: &mut ByteBuf, val: i64) {
 fn bb_push_c_escaped(b: &mut ByteBuf, src_ptr: u64, src_len: i64) {
     let mut i = 0;
     while i < src_len {
-        let ch = mem_rt_read_u8(src_ptr, i);
+        // SAFETY: `0 <= i < src_len`, within the caller-provided readable byte span.
+        let ch = unsafe { mem_rt_read_u8(src_ptr, i) };
         if ch == 92 {
             bb_push_cstr(&mut *b, "\\\\");
         } else if ch == 34 {
@@ -182,7 +188,8 @@ fn ib_new() -> I64Buf {
 
 fn ib_free(v: I64Buf) {
     if v.ptr != (0 as u64) {
-        mem_rt_free(v.ptr);
+        // SAFETY: `v.ptr` was allocated by `mem_rt_realloc` and `v` is consumed by value.
+        unsafe { mem_rt_free(v.ptr); }
     }
 }
 
@@ -198,7 +205,8 @@ fn ib_reserve(v: &mut I64Buf, extra: i64) {
     while new_cap < needed {
         new_cap = new_cap * 2;
     }
-    let new_ptr = mem_rt_realloc(v.ptr, new_cap * 8);
+    // SAFETY: `v.ptr` is either 0 or a live runtime allocation; result replaces `v.ptr`.
+    let new_ptr = unsafe { mem_rt_realloc(v.ptr, new_cap * 8) };
     v.ptr = new_ptr;
     v.cap = new_cap;
 }
@@ -206,17 +214,20 @@ fn ib_reserve(v: &mut I64Buf, extra: i64) {
 fn ib_push(v: &mut I64Buf, val: i64) -> i64 {
     ib_reserve(&mut *v, 1);
     let idx = v.len;
-    mem_rt_write_i64(v.ptr, idx, val);
+    // SAFETY: `ib_reserve` ensured `idx < v.cap`.
+    unsafe { mem_rt_write_i64(v.ptr, idx, val); }
     v.len += 1;
     return idx;
 }
 
 fn ib_get(v: &I64Buf, idx: i64) -> i64 {
-    return mem_rt_read_i64(v.ptr, idx);
+    // SAFETY: Caller passes an in-bounds index `0 <= idx < v.len`.
+    return unsafe { mem_rt_read_i64(v.ptr, idx) };
 }
 
 fn ib_set(v: &mut I64Buf, idx: i64, val: i64) {
-    mem_rt_write_i64(v.ptr, idx, val);
+    // SAFETY: Caller passes an in-bounds index `0 <= idx < v.len`.
+    unsafe { mem_rt_write_i64(v.ptr, idx, val); }
 }
 
 fn ib_truncate(v: &mut I64Buf, new_len: i64) {

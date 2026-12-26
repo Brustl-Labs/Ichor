@@ -6,6 +6,7 @@
 import std::sys::ffi;
 import std::io::stdio;
 import std::fs::file;
+import std::env::raw;
 import std::process::raw;
 import compiler::buf;
 import compiler::lexer;
@@ -106,38 +107,119 @@ fn cg_emit_ret_type(out: &mut ByteBuf, ast: &Ast, ty_id: i64) {
     }
 }
 
+fn cg_try_rt_in_ancestors(base: &ByteBuf, out_path: &mut ByteBuf) -> bool {
+    let mut cur_len = base.len;
+    while cur_len >= 0 {
+        bb_clear(&mut *out_path);
+        if cur_len > 0 {
+            bb_push_bytes(&mut *out_path, base.ptr, cur_len);
+            bb_push_byte(&mut *out_path, 47);
+        }
+        bb_push_cstr(&mut *out_path, "runtime/ichor_rt.c");
+        if fs_exists(out_path.ptr, out_path.len) {
+            return true;
+        }
+        if cur_len == 0 {
+            break;
+        }
+        let mut slash = cur_len - 1;
+        while slash >= 0 && bb_byte_at(base, slash) != 47 {
+            slash -= 1;
+        }
+        if slash < 0 {
+            cur_len = 0;
+        } else {
+            cur_len = slash;
+        }
+    }
+    return false;
+}
+
+fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
+    // 1. Explicit override via ICHOR_RUNTIME_C
+    let env_rt_len = env_get_cstr_len("ICHOR_RUNTIME_C");
+    if env_rt_len > 0 {
+        bb_clear(&mut *out_path);
+        bb_reserve(&mut *out_path, env_rt_len + 1);
+        let n = env_get_cstr_copy("ICHOR_RUNTIME_C", out_path.ptr, env_rt_len);
+        if n > 0 {
+            out_path.len = n;
+            if fs_exists(out_path.ptr, out_path.len) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Direct relative path `runtime/ichor_rt.c`
+    bb_clear(&mut *out_path);
+    bb_push_cstr(&mut *out_path, "runtime/ichor_rt.c");
+    if fs_exists(out_path.ptr, out_path.len) {
+        return true;
+    }
+
+    // 3. Ancestors of ICHOR_STD_PATH
+    let std_len = env_get_cstr_len("ICHOR_STD_PATH");
+    if std_len > 0 {
+        let mut std_dir = bb_with_cap(std_len + 1);
+        let n = env_get_cstr_copy("ICHOR_STD_PATH", std_dir.ptr, std_len);
+        if n > 0 {
+            std_dir.len = n;
+            if cg_try_rt_in_ancestors(&std_dir, &mut *out_path) {
+                bb_free(std_dir);
+                return true;
+            }
+        }
+        bb_free(std_dir);
+    }
+
+    // 4. Ancestors of argv[0]
+    let arg0_len = env_arg_len(0);
+    if arg0_len > 0 {
+        let mut arg0 = bb_with_cap(arg0_len + 1);
+        let n = env_arg_copy(0, arg0.ptr, arg0_len);
+        if n > 0 {
+            arg0.len = n;
+            if cg_try_rt_in_ancestors(&arg0, &mut *out_path) {
+                bb_free(arg0);
+                return true;
+            }
+        }
+        bb_free(arg0);
+    }
+
+    // 5. Ancestors of current working directory
+    let mut cwd = bb_with_cap(4096);
+    let cwd_len = env_cwd_copy(cwd.ptr, 4096);
+    if cwd_len > 0 {
+        cwd.len = cwd_len;
+        if cg_try_rt_in_ancestors(&cwd, &mut *out_path) {
+            bb_free(cwd);
+            return true;
+        }
+    }
+    bb_free(cwd);
+    return false;
+}
+
 fn cg_emit_rt_bridge(out: &mut ByteBuf) {
-    bb_push_cstr(&mut *out, "#include <errno.h>\n#include <fcntl.h>\n#include <sys/stat.h>\n#include <sys/types.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\n");
-    bb_push_cstr(&mut *out, "static int ichor_rt_saved_argc = 0;\nstatic char** ichor_rt_saved_argv = NULL;\nstatic int64_t ichor_rt_saved_errno = 0;\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_init_args(int argc, char** argv) \{ ichor_rt_saved_argc = argc; ichor_rt_saved_argv = argv; \}\n");
-    bb_push_cstr(&mut *out, "uint64_t ichor_rt_alloc(int64_t size) \{ if (size <= 0) return 0; return (uint64_t)(uintptr_t)malloc((size_t)size); \}\n");
-    bb_push_cstr(&mut *out, "uint64_t ichor_rt_realloc(uint64_t ptr, int64_t new_size) \{ if (new_size <= 0) \{ if (ptr != 0) free((void*)(uintptr_t)ptr); return 0; \} return (uint64_t)(uintptr_t)realloc((void*)(uintptr_t)ptr, (size_t)new_size); \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_free(uint64_t ptr) \{ if (ptr != 0) free((void*)(uintptr_t)ptr); \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_read_u8(uint64_t ptr, int64_t idx) \{ return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx]; \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_write_u8(uint64_t ptr, int64_t idx, int64_t val) \{ ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx) \{ return ((const int64_t*)(uintptr_t)ptr)[idx]; \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val) \{ ((int64_t*)(uintptr_t)ptr)[idx] = val; \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len) \{ if (len > 0 && dst != 0 && src != 0) memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len); \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_memset(uint64_t dst, int64_t val, int64_t len) \{ if (len > 0 && dst != 0) memset((void*)(uintptr_t)dst, (int)(val & 0xFF), (size_t)len); \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_cstr_len(const uint8_t* s) \{ return s == NULL ? 0 : (int64_t)strlen((const char*)s); \}\n");
-    bb_push_cstr(&mut *out, "uint64_t ichor_rt_cstr_ptr(const uint8_t* s) \{ return (uint64_t)(uintptr_t)s; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_argc(void) \{ return (int64_t)ichor_rt_saved_argc; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_argv_len(int64_t idx) \{ if (idx < 0 || idx >= (int64_t)ichor_rt_saved_argc || ichor_rt_saved_argv == NULL) return -1; const char* a = ichor_rt_saved_argv[idx]; return a ? (int64_t)strlen(a) : -1; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_argv_copy(int64_t idx, uint64_t dst, int64_t cap) \{ if (idx < 0 || idx >= (int64_t)ichor_rt_saved_argc || ichor_rt_saved_argv == NULL) return -1; const char* a = ichor_rt_saved_argv[idx]; if (!a) return -1; int64_t n = (int64_t)strlen(a); if (n > cap) n = cap; if (n > 0 && dst != 0) memcpy((void*)(uintptr_t)dst, a, (size_t)n); return n; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_getenv_len(uint64_t np, int64_t nl) \{ if (np == 0 || nl <= 0 || nl >= 4096) return -1; char k[4096]; memcpy(k, (const void*)(uintptr_t)np, (size_t)nl); k[nl] = 0; const char* v = getenv(k); return v ? (int64_t)strlen(v) : -1; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_getenv_copy(uint64_t np, int64_t nl, uint64_t dst, int64_t cap) \{ if (np == 0 || nl <= 0 || nl >= 4096) return -1; char k[4096]; memcpy(k, (const void*)(uintptr_t)np, (size_t)nl); k[nl] = 0; const char* v = getenv(k); if (!v) return -1; int64_t n = (int64_t)strlen(v); if (n > cap) n = cap; if (n > 0 && dst != 0) memcpy((void*)(uintptr_t)dst, v, (size_t)n); return n; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_getcwd(uint64_t dst, int64_t cap) \{ if (dst == 0 || cap <= 1) return -1; char* r = getcwd((char*)(uintptr_t)dst, (size_t)cap); if (!r) \{ ichor_rt_saved_errno = errno; return -errno; \} return (int64_t)strlen(r); \}\n");
-    bb_push_cstr(&mut *out, "void ichor_rt_exit(int64_t code) \{ fflush(stdout); fflush(stderr); exit((int)code); \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_exec(uint64_t cp, int64_t cl) \{ if (cp == 0 || cl <= 0) return -1; char* b = (char*)malloc((size_t)cl + 1); if (!b) return -ENOMEM; memcpy(b, (const void*)(uintptr_t)cp, (size_t)cl); b[cl] = 0; int st = system(b); free(b); if (st == -1) \{ ichor_rt_saved_errno = errno; return -1; \} return WIFEXITED(st) ? (int64_t)WEXITSTATUS(st) : -1; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_pid(void) \{ return (int64_t)getpid(); \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_open(uint64_t pp, int64_t pl, int64_t flags, int64_t mode) \{ if (pp == 0 || pl <= 0 || pl >= 4096) \{ ichor_rt_saved_errno = EINVAL; return -EINVAL; \} char pb[4096]; memcpy(pb, (const void*)(uintptr_t)pp, (size_t)pl); pb[pl] = 0; int fl = 0; if ((flags & 3) == 0) fl |= O_RDONLY; else if ((flags & 3) == 1) fl |= O_WRONLY; else fl |= O_RDWR; if (flags & 4) fl |= O_CREAT; if (flags & 8) fl |= O_TRUNC; if (flags & 16) fl |= O_APPEND; int fd = open(pb, fl, (mode_t)(mode == 0 ? 0644 : mode)); if (fd < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return (int64_t)fd; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_close(int64_t fd) \{ if (fd < 0) return -EBADF; if (close((int)fd) < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return 0; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_read(int64_t fd, uint64_t bp, int64_t len) \{ if (len < 0) return -EINVAL; if (len == 0) return 0; ssize_t n; do \{ n = read((int)fd, (void*)(uintptr_t)bp, (size_t)len); \} while (n < 0 && errno == EINTR); if (n < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return (int64_t)n; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_write(int64_t fd, uint64_t bp, int64_t len) \{ if (len < 0) return -EINVAL; if (len == 0) return 0; ssize_t n; do \{ n = write((int)fd, (const void*)(uintptr_t)bp, (size_t)len); \} while (n < 0 && errno == EINTR); if (n < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return (int64_t)n; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_file_size(int64_t fd) \{ struct stat st; if (fstat((int)fd, &st) < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return (int64_t)st.st_size; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_file_exists(uint64_t pp, int64_t pl) \{ if (pp == 0 || pl <= 0 || pl >= 4096) return 0; char pb[4096]; memcpy(pb, (const void*)(uintptr_t)pp, (size_t)pl); pb[pl] = 0; struct stat st; return (stat(pb, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_unlink(uint64_t pp, int64_t pl) \{ if (pp == 0 || pl <= 0 || pl >= 4096) \{ ichor_rt_saved_errno = EINVAL; return -EINVAL; \} char pb[4096]; memcpy(pb, (const void*)(uintptr_t)pp, (size_t)pl); pb[pl] = 0; if (unlink(pb) < 0) \{ ichor_rt_saved_errno = errno; return -errno; \} return 0; \}\n");
-    bb_push_cstr(&mut *out, "int64_t ichor_rt_last_errno(void) \{ return ichor_rt_saved_errno; \}\n\n");
+    let mut rt_path = bb_new();
+    if !cg_resolve_rt_bridge_path(&mut rt_path) {
+        stderr_writeln_cstr("ichorc: error: could not locate single-source C runtime `runtime/ichor_rt.c` (set ICHOR_RUNTIME_C)");
+        bb_free(rt_path);
+        process_exit(1);
+        return;
+    }
+    let fb = fs_read_file(rt_path.ptr, rt_path.len);
+    bb_free(rt_path);
+    if fb.err != 0 {
+        stderr_writeln_cstr("ichorc: error: failed to read `runtime/ichor_rt.c`");
+        fs_free_file_bytes(fb);
+        process_exit(1);
+        return;
+    }
+    bb_push_bytes(&mut *out, fb.ptr, fb.len);
+    bb_push_cstr(&mut *out, "\n");
+    fs_free_file_bytes(fb);
 }
 
 fn cg_emit_struct_topo(out: &mut ByteBuf, ast: &Ast, sidx: i64, visited: &mut I64Buf) {
@@ -764,6 +846,9 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     let needs_rt = cg_uses_rt_bridge(ast);
 
     bb_push_cstr(&mut out, "/* Generated by ichorc (Self-Hosted Ichor Compiler) */\n");
+    if needs_rt {
+        bb_push_cstr(&mut out, "#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+    }
     bb_push_cstr(&mut out, "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\n");
 
     // Built-in print & verify helpers
