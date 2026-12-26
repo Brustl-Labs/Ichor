@@ -15,6 +15,24 @@ pub fn check_borrows(program: &Program, typed: &TypedProgram) -> Result<(), Vec<
     check_borrows_impl(program, typed, None)
 }
 
+/// Verifies ownership and borrows for a single function body against a pre-resolved `TypedProgram`.
+pub fn check_single_fn_borrows(fn_def: &FnDef, typed: &TypedProgram) -> Vec<Diagnostic> {
+    let mut checker = BorrowChecker::new(typed);
+    checker.check_fn(fn_def);
+    checker.errors
+}
+
+/// Zero-copy single-function borrow checker using an external per-function `expr_types` map.
+pub fn check_single_fn_borrows_with_expr_types(
+    fn_def: &FnDef,
+    typed: &TypedProgram,
+    expr_types: &HashMap<usize, Type>,
+) -> Vec<Diagnostic> {
+    let mut checker = BorrowChecker::with_expr_types(typed, expr_types);
+    checker.check_fn(fn_def);
+    checker.errors
+}
+
 /// Verifies ownership and borrows only for items where `item_mask[idx]` is `true`.
 pub fn check_borrows_filtered(
     program: &Program,
@@ -187,6 +205,7 @@ struct VarInfo {
 
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
+    expr_types: &'a HashMap<usize, Type>,
     scopes: Vec<HashMap<String, VarInfo>>,
     concurrency_scopes: Vec<String>,
     errors: Vec<Diagnostic>,
@@ -194,8 +213,13 @@ struct BorrowChecker<'a> {
 
 impl<'a> BorrowChecker<'a> {
     fn new(typed: &'a TypedProgram) -> Self {
+        Self::with_expr_types(typed, &typed.expr_types)
+    }
+
+    fn with_expr_types(typed: &'a TypedProgram, expr_types: &'a HashMap<usize, Type>) -> Self {
         Self {
             typed,
+            expr_types,
             scopes: vec![HashMap::new()],
             concurrency_scopes: Vec::new(),
             errors: Vec::new(),
@@ -385,9 +409,7 @@ impl<'a> BorrowChecker<'a> {
                 init,
                 ..
             } => {
-                let ty = self
-                    .typed
-                    .expr_types
+                let ty = self.expr_types
                     .get(&init.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -455,9 +477,7 @@ impl<'a> BorrowChecker<'a> {
                 // Check for borrowed reference escaping into a global `static` / `static mut`
                 if let ExprKind::Ident(target_name) = &target.kind {
                     if self.typed.statics.contains_key(target_name) {
-                        let val_ty = self
-                            .typed
-                            .expr_types
+                        let val_ty = self.expr_types
                             .get(&value.id)
                             .cloned()
                             .unwrap_or(Type::Unit);
@@ -637,9 +657,7 @@ impl<'a> BorrowChecker<'a> {
     }
 
     fn check_escaping_return(&mut self, expr: &Expr) {
-        let ty = self
-            .typed
-            .expr_types
+        let ty = self.expr_types
             .get(&expr.id)
             .cloned()
             .unwrap_or(Type::Unit);
@@ -760,9 +778,7 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             ExprKind::Deref(inner) => {
-                let inner_ty = self
-                    .typed
-                    .expr_types
+                let inner_ty = self.expr_types
                     .get(&inner.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -807,9 +823,7 @@ impl<'a> BorrowChecker<'a> {
                 if let ExprKind::Index { index, .. } = &target.kind {
                     self.check_expr(index, false);
                 }
-                let base_ty = self
-                    .typed
-                    .expr_types
+                let base_ty = self.expr_types
                     .get(&base.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -948,9 +962,7 @@ impl<'a> BorrowChecker<'a> {
         if callee == "spawn_scoped" {
             if let Some(arg) = args.get(1) {
                 let scope_holder = self.concurrency_scopes.last().cloned();
-                let arg_ty = self
-                    .typed
-                    .expr_types
+                let arg_ty = self.expr_types
                     .get(&arg.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -1051,9 +1063,7 @@ impl<'a> BorrowChecker<'a> {
         }
         if callee == "spawn_detached" {
             if let Some(arg) = args.get(1) {
-                let arg_ty = self
-                    .typed
-                    .expr_types
+                let arg_ty = self.expr_types
                     .get(&arg.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -1109,9 +1119,7 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             if let Some(val_arg) = args.get(1) {
-                let val_ty = self
-                    .typed
-                    .expr_types
+                let val_ty = self.expr_types
                     .get(&val_arg.id)
                     .cloned()
                     .unwrap_or(Type::Unit);
@@ -1322,9 +1330,7 @@ impl<'a> BorrowChecker<'a> {
 
     /// `in_place_ctx`: true when reading through a deref/field/index without moving the base.
     fn check_expr(&mut self, expr: &Expr, in_place_ctx: bool) {
-        if self
-            .typed
-            .expr_types
+        if self.expr_types
             .get(&expr.id)
             .map(|t| t.is_error())
             .unwrap_or(false)
@@ -1454,15 +1460,11 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Deref(inner) => {
                 if !in_place_ctx {
-                    let inner_ty = self
-                        .typed
-                        .expr_types
+                    let inner_ty = self.expr_types
                         .get(&inner.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
-                    let res_ty = self
-                        .typed
-                        .expr_types
+                    let res_ty = self.expr_types
                         .get(&expr.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
@@ -1525,15 +1527,11 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::FieldAccess { base, field } => {
                 if !in_place_ctx {
-                    let base_ty = self
-                        .typed
-                        .expr_types
+                    let base_ty = self.expr_types
                         .get(&base.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
-                    let field_ty = self
-                        .typed
-                        .expr_types
+                    let field_ty = self.expr_types
                         .get(&expr.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
