@@ -1,0 +1,16 @@
+// OWN-06: Multiple simultaneous immutable `view T` borrows without lifetime annotations
+struct Metrics {
+    hits: i64,
+    misses: i64,
+}
+
+fn sum_views(a: view Metrics, b: view Metrics) -> i64 {
+    return a.hits + b.misses;
+}
+
+fn main() {
+    let m = Metrics { hits: 100, misses: 23 };
+    let v1: view Metrics = &m;
+    let v2: view Metrics = &m;
+    println_i64(sum_views(v1, v2));
+}

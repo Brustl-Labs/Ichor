@@ -1,0 +1,9 @@
+// OWN-09: Mutation and move are allowed after NLL releases the previous view
+fn main() {
+    let mut x = 10;
+    let v: view i64 = &x;
+    println_i64(*v);
+    // `v` is no longer used -> borrow released
+    x = 25;
+    println_i64(x);
+}

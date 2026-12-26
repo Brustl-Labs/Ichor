@@ -1,0 +1,9 @@
+// expect-error: E0309
+// expect-substring: local_x
+// OWN-13: Returning a direct view of a local variable
+fn dangling() -> view i64 {
+    let local_x = 42;
+    return &local_x;
+}
+
+fn main() {}

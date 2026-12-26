@@ -1,0 +1,7 @@
+// expect-error: E0302
+// expect-substring: x
+// OWN-05: Mutating an immutable binding
+fn main() {
+    let x = 10;
+    x = 20;
+}

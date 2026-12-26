@@ -1,0 +1,15 @@
+// OWN-01: Single ownership & deterministic RAII drops
+struct Wallet {
+    id: i64,
+    balance: Box<i64>,
+}
+
+fn spend(w: Wallet) -> i64 {
+    return *w.balance;
+}
+
+fn main() {
+    let w = Wallet { id: 1, balance: box_new(500) };
+    let total = spend(w);
+    println_i64(total);
+}

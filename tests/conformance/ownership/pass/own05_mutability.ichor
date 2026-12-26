@@ -1,0 +1,9 @@
+// OWN-05: Immutability by default and explicit `let mut` mutation
+fn main() {
+    let fixed = 10;
+    let mut acc = fixed;
+    acc = acc + 5;
+    let mut boxed = box_new(20);
+    *boxed = *boxed + acc;
+    println_i64(*boxed);
+}

@@ -1,0 +1,21 @@
+// expect-error: E0311
+// expect-substring: inner_arena
+// OWN-15: Arena view escaping an inner arena's lexical scope into an outer view
+struct RegionArena {
+    cursor: i64,
+    slot: i64,
+}
+
+fn arena_slot(a: view RegionArena) -> view i64 {
+    return &a.slot;
+}
+
+fn main() {
+    let fallback = 0;
+    let mut r: view i64 = &fallback;
+    if true {
+        let inner_arena = RegionArena { cursor: 0, slot: 88 };
+        r = arena_slot(&inner_arena);
+    }
+    println_i64(*r);
+}

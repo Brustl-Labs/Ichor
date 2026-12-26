@@ -1,0 +1,9 @@
+// expect-error: E0307
+// expect-substring: x
+// OWN-09: Mutating owner while a `view T` is active
+fn main() {
+    let mut x = 10;
+    let v: view i64 = &x;
+    x = 20;
+    println_i64(*v);
+}
