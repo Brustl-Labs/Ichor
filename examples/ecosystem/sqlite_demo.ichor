@@ -1,0 +1,79 @@
+// examples/ecosystem/sqlite_demo.ichor
+// Demonstrates Ichor's built-in SQL / SQLite3 ecosystem (std/db/sql + std/db/sqlite).
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::db::sql;
+import std::db::sqlite;
+
+fn main() {
+    let mut conn = sqlite_open_memory();
+    if !sqlite_conn_is_open(&conn) {
+        println_i64(-1);
+        return;
+    }
+
+    // CREATE TABLE tasks(id INTEGER PRIMARY KEY, pts INTEGER)
+    let mut ddl = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut ddl.buf, 67, 82, 69, 65); // CREA
+    buf_put_ascii4(&mut ddl.buf, 84, 69, 32, 84); // TE T
+    buf_put_ascii4(&mut ddl.buf, 65, 66, 76, 69); // ABLE
+    buf_put_ascii4(&mut ddl.buf, 32, 116, 40, 105); //  t(i
+    buf_put_ascii4(&mut ddl.buf, 100, 32, 73, 78); // d IN
+    buf_put_ascii4(&mut ddl.buf, 84, 44, 32, 112); // T, p
+    buf_put_ascii4(&mut ddl.buf, 116, 115, 32, 73); // ts I
+    buf_put_ascii3(&mut ddl.buf, 78, 84, 41); // NT)
+    let ddl_s = bytes_mut_as_slice(&ddl.buf);
+    sqlite_exec(&conn, &ddl_s);
+
+    // INSERT INTO t VALUES(?, ?)
+    let mut ins = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut ins.buf, 73, 78, 83, 69); // INSE
+    buf_put_ascii4(&mut ins.buf, 82, 84, 32, 73); // RT I
+    buf_put_ascii4(&mut ins.buf, 78, 84, 79, 32); // NTO 
+    buf_put_ascii4(&mut ins.buf, 116, 32, 86, 65); // t VA
+    buf_put_ascii4(&mut ins.buf, 76, 85, 69, 83); // LUES
+    buf_put_ascii4(&mut ins.buf, 40, 63, 44, 32); // (?, 
+    buf_put_ascii2(&mut ins.buf, 63, 41);         // ?)
+    let ins_s = bytes_mut_as_slice(&ins.buf);
+    let mut stmt = sqlite_prepare(&conn, &ins_s);
+
+    let mut tx = sqlite_tx_begin(&conn);
+    let mut i = 1;
+    while i <= 5 {
+        sqlite_bind_i64(&stmt, 1, i);
+        sqlite_bind_i64(&stmt, 2, i * 10);
+        sqlite_step(&stmt);
+        sqlite_reset(&stmt);
+        i += 1;
+    }
+    sqlite_tx_commit(&mut tx);
+    sqlite_tx_finish(&mut tx);
+    sqlite_finalize(&mut stmt);
+
+    // SELECT SUM(pts) FROM t
+    let mut sel = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut sel.buf, 83, 69, 76, 69); // SELE
+    buf_put_ascii4(&mut sel.buf, 67, 84, 32, 83); // CT S
+    buf_put_ascii4(&mut sel.buf, 85, 77, 40, 112); // UM(p
+    buf_put_ascii4(&mut sel.buf, 116, 115, 41, 32); // ts) 
+    buf_put_ascii4(&mut sel.buf, 70, 82, 79, 77); // FROM
+    buf_put_ascii2(&mut sel.buf, 32, 116);         //  t
+    let sel_s = bytes_mut_as_slice(&sel.buf);
+    let mut q = sqlite_prepare(&conn, &sel_s);
+    let mut total = 0;
+    if sqlite_step(&q) == sql_row() {
+        total = sqlite_col_i64(&q, 0);
+    }
+    sqlite_finalize(&mut q);
+
+    bytes_mut_free(sel.buf);
+    bytes_mut_free(ins.buf);
+    bytes_mut_free(ddl.buf);
+    sqlite_close(&mut conn);
+
+    // Expected: 10 + 20 + 30 + 40 + 50 = 150
+    println_i64(total);
+}

@@ -16,6 +16,7 @@ members = [
     "crates/ichor-cli",
     "crates/ichor-std",
     "crates/ichor-proptest",
+    "benchmarks/runner",
 ]
 exclude = ["fuzz", "editors/zed"]
 

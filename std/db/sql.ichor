@@ -1,0 +1,76 @@
+// std/db/sql.ichor
+// Generic SQL database abstractions: typed values, status codes, and transaction states.
+
+import std::bytes::slice;
+
+// SQL column / value type constants (aligned with SQLite3 fundamental types)
+fn sql_type_integer() -> i64 { return 1; }
+fn sql_type_float() -> i64 { return 2; }
+fn sql_type_text() -> i64 { return 3; }
+fn sql_type_blob() -> i64 { return 4; }
+fn sql_type_null() -> i64 { return 5; }
+
+// SQL execution result codes
+fn sql_ok() -> i64 { return 0; }
+fn sql_row() -> i64 { return 100; }
+fn sql_done() -> i64 { return 101; }
+fn sql_err_unavailable() -> i64 { return -100; }
+
+// Transaction lifecycle state constants
+fn sql_tx_inactive() -> i64 { return 0; }
+fn sql_tx_active() -> i64 { return 1; }
+fn sql_tx_committed() -> i64 { return 2; }
+fn sql_tx_rolled_back() -> i64 { return 3; }
+
+// Tagged SQL parameter / value container (zero-copy for TEXT and BLOB via Slice)
+struct SqlValue {
+    kind: i64,
+    int_val: i64,
+    float_val: f64,
+    bytes_val: Slice,
+}
+
+fn sql_val_null() -> SqlValue {
+    return SqlValue {
+        kind: sql_type_null(),
+        int_val: 0,
+        float_val: 0.0,
+        bytes_val: slice_empty(),
+    };
+}
+
+fn sql_val_i64(v: i64) -> SqlValue {
+    return SqlValue {
+        kind: sql_type_integer(),
+        int_val: v,
+        float_val: 0.0,
+        bytes_val: slice_empty(),
+    };
+}
+
+fn sql_val_f64(v: f64) -> SqlValue {
+    return SqlValue {
+        kind: sql_type_float(),
+        int_val: 0,
+        float_val: v,
+        bytes_val: slice_empty(),
+    };
+}
+
+fn sql_val_text(s: Slice) -> SqlValue {
+    return SqlValue {
+        kind: sql_type_text(),
+        int_val: 0,
+        float_val: 0.0,
+        bytes_val: s,
+    };
+}
+
+fn sql_val_blob(s: Slice) -> SqlValue {
+    return SqlValue {
+        kind: sql_type_blob(),
+        int_val: 0,
+        float_val: 0.0,
+        bytes_val: s,
+    };
+}

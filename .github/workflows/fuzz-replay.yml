@@ -5,16 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-replay-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   corpus-replay:
     name: Replay Seed & Regression Corpora (ASan + UBSan)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache fuzz Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
 
       - name: Verify clang availability
         run: clang --version
@@ -31,7 +43,7 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=asan+ubsan --target=all
+          ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=asan+ubsan --profile=dev --target=all
           for bin in fuzz/out/replay/asan+ubsan/*; do
             target="$(basename "$bin")"
             echo "==> C-ABI ASan+UBSan replay: $target"
@@ -42,7 +54,6 @@ jobs:
         env:
           CC: clang
         run: |
-          ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=fuzz_lexer
-          ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=fuzz_borrowck_grammar
+          ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --profile=dev --target=fuzz_lexer,fuzz_borrowck_grammar
           ./fuzz/out/libfuzzer/asan+ubsan/fuzz_lexer -runs=0 fuzz/corpus/fuzz_lexer fuzz/regressions/fuzz_lexer
           ./fuzz/out/libfuzzer/asan+ubsan/fuzz_borrowck_grammar -runs=0 fuzz/corpus/fuzz_borrowck_grammar fuzz/regressions/fuzz_borrowck_grammar

@@ -1,0 +1,351 @@
+// std/ui/gpu.ichor
+// Window/surface lifecycle, GPU device, command buffer, render pass, and UI event abstractions
+// backed by the eco_gpu_* C ABI bridge (with CI-safe headless RGBA8 rasterizer fallback).
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+
+// GPU backend kind constants
+fn gpu_backend_headless() -> i64 { return 0; }
+fn gpu_backend_vulkan() -> i64 { return 1; }
+fn gpu_backend_metal() -> i64 { return 2; }
+fn gpu_backend_dx12() -> i64 { return 3; }
+
+// Command buffer opcodes
+fn gpu_op_clear() -> i64 { return 1; }
+fn gpu_op_fill_rect() -> i64 { return 2; }
+fn gpu_op_stroke_rect() -> i64 { return 3; }
+fn gpu_op_rounded_rect() -> i64 { return 4; }
+fn gpu_op_line() -> i64 { return 5; }
+fn gpu_op_text() -> i64 { return 6; }
+
+// UI Event kind constants
+fn ui_event_none() -> i64 { return 0; }
+fn ui_event_mouse_move() -> i64 { return 1; }
+fn ui_event_mouse_down() -> i64 { return 2; }
+fn ui_event_mouse_up() -> i64 { return 3; }
+fn ui_event_key_down() -> i64 { return 4; }
+fn ui_event_resize() -> i64 { return 5; }
+
+struct GpuColor {
+    r: i64,
+    g: i64,
+    b: i64,
+    a: i64,
+}
+
+fn gpu_rgba(r: i64, g: i64, b: i64, a: i64) -> GpuColor {
+    return GpuColor { r: r & 255, g: g & 255, b: b & 255, a: a & 255 };
+}
+
+fn gpu_rgb(r: i64, g: i64, b: i64) -> GpuColor {
+    return gpu_rgba(r, g, b, 255);
+}
+
+fn gpu_color_pack(c: &GpuColor) -> i64 {
+    return ((c.r & 255) << 24) | ((c.g & 255) << 16) | ((c.b & 255) << 8) | (c.a & 255);
+}
+
+struct GpuRect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+fn gpu_rect(x: i64, y: i64, w: i64, h: i64) -> GpuRect {
+    return GpuRect { x: x, y: y, w: w, h: h };
+}
+
+fn gpu_rect_contains(r: &GpuRect, px: i64, py: i64) -> bool {
+    return px >= r.x && px < (r.x + r.w) && py >= r.y && py < (r.y + r.h);
+}
+
+fn gpu_rect_inset(r: &GpuRect, pad: i64) -> GpuRect {
+    let mut nw = r.w - pad * 2;
+    let mut nh = r.h - pad * 2;
+    if nw < 0 { nw = 0; }
+    if nh < 0 { nh = 0; }
+    return GpuRect { x: r.x + pad, y: r.y + pad, w: nw, h: nh };
+}
+
+struct GpuWindowConfig {
+    width: i64,
+    height: i64,
+    headless: bool,
+    vsync: bool,
+}
+
+fn gpu_window_config_headless(width: i64, height: i64) -> GpuWindowConfig {
+    return GpuWindowConfig { width: width, height: height, headless: true, vsync: false };
+}
+
+struct GpuDevice {
+    backend_kind: i64,
+    active_surfaces: i64,
+}
+
+fn gpu_device_create() -> GpuDevice {
+    return GpuDevice {
+        backend_kind: eco_gpu_backend_kind(),
+        active_surfaces: 0,
+    };
+}
+
+struct GpuSurface {
+    handle: u64,
+    width: i64,
+    height: i64,
+    frames_presented: i64,
+    err: i64,
+}
+
+fn gpu_surface_create(dev: &mut GpuDevice, cfg: &GpuWindowConfig) -> GpuSurface {
+    let h = eco_gpu_surface_create(cfg.width, cfg.height);
+    if h == (0 as u64) {
+        return GpuSurface { handle: 0 as u64, width: 0, height: 0, frames_presented: 0, err: -1 };
+    }
+    dev.active_surfaces = dev.active_surfaces + 1;
+    return GpuSurface {
+        handle: h,
+        width: cfg.width,
+        height: cfg.height,
+        frames_presented: 0,
+        err: 0,
+    };
+}
+
+fn gpu_surface_is_valid(s: &GpuSurface) -> bool {
+    return s.err == 0 && s.handle != (0 as u64);
+}
+
+fn gpu_surface_resize(s: &mut GpuSurface, width: i64, height: i64) -> i64 {
+    if s.handle == (0 as u64) {
+        return -1;
+    }
+    let rc = eco_gpu_surface_resize(s.handle, width, height);
+    if rc == 0 {
+        s.width = width;
+        s.height = height;
+    }
+    return rc;
+}
+
+fn gpu_surface_read_pixel(s: &GpuSurface, x: i64, y: i64) -> i64 {
+    return eco_gpu_read_pixel(s.handle, x, y);
+}
+
+fn gpu_surface_present(s: &mut GpuSurface) -> i64 {
+    let fc = eco_gpu_present(s.handle);
+    if fc > 0 {
+        s.frames_presented = fc;
+    }
+    return fc;
+}
+
+fn gpu_surface_export_ppm(s: &GpuSurface, path: &Slice) -> i64 {
+    return eco_gpu_export_ppm(s.handle, path.ptr, path.len);
+}
+
+fn gpu_surface_destroy(dev: &mut GpuDevice, s: &mut GpuSurface) -> i64 {
+    if s.handle == (0 as u64) {
+        return 0;
+    }
+    let rc = eco_gpu_surface_destroy(s.handle);
+    s.handle = 0 as u64;
+    if dev.active_surfaces > 0 {
+        dev.active_surfaces = dev.active_surfaces - 1;
+    }
+    return rc;
+}
+
+// ============================================================================
+// GPU Command Buffer (Recorded Render Pass Commands -> Atomic Queue Submit)
+// ============================================================================
+
+struct GpuCommandBuffer {
+    stream: BytesMut,
+    cmd_count: i64,
+    err: i64,
+}
+
+fn gpu_cmd_buffer_new(cap: i64) -> GpuCommandBuffer {
+    let res = bytes_mut_with_capacity(cap);
+    return GpuCommandBuffer { stream: res.buf, cmd_count: 0, err: res.err };
+}
+
+fn gpu_cmd_buffer_new_in(cap: i64, alloc: Allocator) -> GpuCommandBuffer {
+    let res = bytes_mut_with_capacity_in(cap, alloc);
+    return GpuCommandBuffer { stream: res.buf, cmd_count: 0, err: res.err };
+}
+
+fn gpu_cmd_buffer_clear(cmd: &mut GpuCommandBuffer) {
+    bytes_mut_clear(&mut cmd.stream);
+    cmd.cmd_count = 0;
+}
+
+fn gpu_cmd_buffer_free(cmd: GpuCommandBuffer) -> Allocator {
+    return bytes_mut_free(cmd.stream);
+}
+
+fn gpu_cmd_clear(cmd: &mut GpuCommandBuffer, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_clear()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+fn gpu_cmd_fill_rect(cmd: &mut GpuCommandBuffer, r: &GpuRect, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_fill_rect()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.x) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.y) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.w) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.h) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+fn gpu_cmd_stroke_rect(cmd: &mut GpuCommandBuffer, r: &GpuRect, thickness: i64, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_stroke_rect()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.x) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.y) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.w) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.h) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, thickness) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+fn gpu_cmd_rounded_rect(cmd: &mut GpuCommandBuffer, r: &GpuRect, radius: i64, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_rounded_rect()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.x) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.y) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.w) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, r.h) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, radius) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+fn gpu_cmd_line(cmd: &mut GpuCommandBuffer, x0: i64, y0: i64, x1: i64, y1: i64, thickness: i64, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_line()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, x0) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, y0) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, x1) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, y1) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, thickness) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+fn gpu_cmd_text(cmd: &mut GpuCommandBuffer, x: i64, y: i64, text: &Slice, scale: i64, color: &GpuColor) -> i64 {
+    if bytes_mut_put_u8(&mut cmd.stream, gpu_op_text()) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, x) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, y) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, scale) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, gpu_color_pack(color)) != 0 { return -1; }
+    if bytes_mut_put_u32_be(&mut cmd.stream, text.len) != 0 { return -1; }
+    if bytes_mut_put_slice(&mut cmd.stream, text) != 0 { return -1; }
+    cmd.cmd_count += 1;
+    return 0;
+}
+
+// Executes all recorded draw commands against the target GPU surface.
+fn gpu_queue_submit(s: &GpuSurface, cmd: &GpuCommandBuffer) -> i64 {
+    if s.handle == (0 as u64) {
+        return -1;
+    }
+    let slice = bytes_mut_as_slice(&cmd.stream);
+    let mut cur = cursor_new(slice);
+    let mut executed = 0;
+    while cursor_has_remaining(&cur) {
+        let op_opt = cursor_get_u8(&mut cur);
+        if !op_opt.found { break; }
+        let op = op_opt.value;
+        if op == gpu_op_clear() {
+            let rgba = cursor_get_u32_be(&mut cur);
+            if !rgba.found { return -2; }
+            eco_gpu_clear(s.handle, rgba.value);
+        } else if op == gpu_op_fill_rect() {
+            let x = cursor_get_u32_be(&mut cur);
+            let y = cursor_get_u32_be(&mut cur);
+            let w = cursor_get_u32_be(&mut cur);
+            let h = cursor_get_u32_be(&mut cur);
+            let rgba = cursor_get_u32_be(&mut cur);
+            if !rgba.found { return -3; }
+            eco_gpu_fill_rect(s.handle, x.value, y.value, w.value, h.value, rgba.value);
+        } else if op == gpu_op_stroke_rect() {
+            let x = cursor_get_u32_be(&mut cur);
+            let y = cursor_get_u32_be(&mut cur);
+            let w = cursor_get_u32_be(&mut cur);
+            let h = cursor_get_u32_be(&mut cur);
+            let t = cursor_get_u32_be(&mut cur);
+            let rgba = cursor_get_u32_be(&mut cur);
+            if !rgba.found { return -4; }
+            eco_gpu_stroke_rect(s.handle, x.value, y.value, w.value, h.value, t.value, rgba.value);
+        } else if op == gpu_op_rounded_rect() {
+            let x = cursor_get_u32_be(&mut cur);
+            let y = cursor_get_u32_be(&mut cur);
+            let w = cursor_get_u32_be(&mut cur);
+            let h = cursor_get_u32_be(&mut cur);
+            let rad = cursor_get_u32_be(&mut cur);
+            let rgba = cursor_get_u32_be(&mut cur);
+            if !rgba.found { return -5; }
+            eco_gpu_fill_rounded_rect(s.handle, x.value, y.value, w.value, h.value, rad.value, rgba.value);
+        } else if op == gpu_op_line() {
+            let x0 = cursor_get_u32_be(&mut cur);
+            let y0 = cursor_get_u32_be(&mut cur);
+            let x1 = cursor_get_u32_be(&mut cur);
+            let y1 = cursor_get_u32_be(&mut cur);
+            let t = cursor_get_u32_be(&mut cur);
+            let rgba = cursor_get_u32_be(&mut cur);
+            if !rgba.found { return -6; }
+            eco_gpu_draw_line(s.handle, x0.value, y0.value, x1.value, y1.value, t.value, rgba.value);
+        } else if op == gpu_op_text() {
+            let x = cursor_get_u32_be(&mut cur);
+            let y = cursor_get_u32_be(&mut cur);
+            let sc = cursor_get_u32_be(&mut cur);
+            let rgba = cursor_get_u32_be(&mut cur);
+            let tlen = cursor_get_u32_be(&mut cur);
+            if !tlen.found || tlen.value > cursor_remaining(&cur) { return -7; }
+            let pos = cursor_position(&cur);
+            let txt = slice_subslice(&cur.slice, pos, pos + tlen.value);
+            cursor_advance(&mut cur, tlen.value);
+            eco_gpu_draw_text(s.handle, x.value, y.value, txt.ptr, txt.len, sc.value, rgba.value);
+        } else {
+            return -8;
+        }
+        executed += 1;
+    }
+    return executed;
+}
+
+// ============================================================================
+// UI Input Event Abstraction
+// ============================================================================
+
+struct UiEvent {
+    kind: i64,
+    x: i64,
+    y: i64,
+    button: i64,
+    key_code: i64,
+}
+
+fn ui_event_mouse_moved(x: i64, y: i64) -> UiEvent {
+    return UiEvent { kind: ui_event_mouse_move(), x: x, y: y, button: 0, key_code: 0 };
+}
+
+fn ui_event_mouse_pressed(x: i64, y: i64, button: i64) -> UiEvent {
+    return UiEvent { kind: ui_event_mouse_down(), x: x, y: y, button: button, key_code: 0 };
+}
+
+fn ui_event_mouse_released(x: i64, y: i64, button: i64) -> UiEvent {
+    return UiEvent { kind: ui_event_mouse_up(), x: x, y: y, button: button, key_code: 0 };
+}
