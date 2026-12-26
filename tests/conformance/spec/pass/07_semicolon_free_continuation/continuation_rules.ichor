@@ -1,0 +1,24 @@
+// Positive fixture: Chapter 2.6 & 8 — Semicolon-free blocks, line continuation, and optional `;` compatibility.
+
+fn compute_pipeline(items: Vec<i64>) -> i64 {
+    // Trailing binary operator continuation
+    let sum = 10 +
+        20 *
+        30
+
+    // Leading dot method-chain continuation
+    let filtered = items.iter()
+        .filter { |x| x > 0 }
+        .map { |x| x * 2 }
+        .sum()
+
+    // Multi-line parenthesized arguments (newline suppressed inside parens)
+    let combined = combine(
+        sum,
+        filtered,
+    )
+
+    // Optional explicit semicolon compatibility with kickoff scaffold
+    let legacy: i64 = combined + 1;
+    return legacy;
+}

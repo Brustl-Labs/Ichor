@@ -1,0 +1,7 @@
+// expect-error: lex
+// Negative fixture: Unmatched single `}` in string literal must be escaped as `}}`.
+
+fn bad_unmatched_brace() -> str {
+    let s = "broken }"
+    s
+}

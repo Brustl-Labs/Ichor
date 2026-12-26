@@ -1,0 +1,10 @@
+// expect-error: parse
+// Negative fixture: `try`/`catch` requires parenthesized catch pattern to prevent struct-pattern ambiguity.
+
+fn unparenthesized_catch() -> i64 {
+    try {
+        risky()?
+    } catch err {
+        0
+    }
+}

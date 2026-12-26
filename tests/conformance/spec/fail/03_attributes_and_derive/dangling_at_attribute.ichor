@@ -1,0 +1,7 @@
+// expect-error: parse
+// Negative fixture: Dangling `@` attribute without an attribute name is rejected.
+
+@
+struct BrokenAttr {
+    x: i64
+}

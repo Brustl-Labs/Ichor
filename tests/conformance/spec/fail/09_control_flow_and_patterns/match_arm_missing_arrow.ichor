@@ -1,0 +1,9 @@
+// expect-error: parse
+// Negative fixture: `match` arm missing `=>` separator is rejected.
+
+fn bad_match_arm(x: i64) -> i64 {
+    match x {
+        0 100
+        _ => 200
+    }
+}

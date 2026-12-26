@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: Dangling trailing dot at end of block is rejected.
+
+fn bad_iter_chain(users: Vec<i64>) -> i64 {
+    users.iter().
+}

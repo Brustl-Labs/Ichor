@@ -1,0 +1,6 @@
+// expect-error: parse
+// Negative fixture: Unparenthesized stacked `&mut mut view T` is rejected; requires explicit grouping `&(mut view T)`.
+
+fn stacked_unparenthesized_mut_view(x: &mut mut view i64) -> i64 {
+    0
+}

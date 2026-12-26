@@ -1,0 +1,7 @@
+// expect-error: parse
+// Negative fixture: Two statements on the same line without `;` or newline are rejected.
+
+fn missing_separator() -> i64 {
+    let a = 1 let b = 2
+    a + b
+}

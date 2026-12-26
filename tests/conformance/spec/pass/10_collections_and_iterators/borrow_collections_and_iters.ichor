@@ -1,0 +1,37 @@
+// Positive fixture: Chapter 10 — Borrow-by-default Vec/Map accessors, first-class Vec.iter()/Map.iter(),
+// in-place `retain`, and explicit opt-in `*_cloned` APIs (eliminating Blood's silent-clone & iterator traps).
+
+import std::collections::{Vec, Map}
+
+struct User {
+    id: i64,
+    active: bool,
+}
+
+fn collection_ergonomics(mut users: Vec<User>, by_id: Map<i64, User>) -> i64 {
+    // Borrow-by-default accessors: return Option<view T>, never silently clone
+    let first: Option<view User> = users.get(0)
+    let admin: Option<view User> = by_id.get(1)
+
+    // Explicit opt-in cloning when an owned copy is intentionally desired
+    let owned_first: Option<User> = users.get_cloned(0)
+    let owned_admin: Option<User> = by_id.get_cloned(1)
+    let active_clones: Vec<User> = users.filter_cloned { |u| u.active }
+
+    // First-class Vec.iter() and Map.iter() with lazy combinators
+    let active_vec_count = users.iter()
+        .filter { |u| u.active }
+        .count()
+
+    let mut map_sum = 0
+    for (k, v) in by_id.iter() {
+        if v.active {
+            map_sum += k
+        }
+    }
+
+    // In-place mutation without allocating a cloned copy
+    users.retain { |u| u.active }
+
+    active_vec_count + map_sum
+}
