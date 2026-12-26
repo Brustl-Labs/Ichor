@@ -1,0 +1,13 @@
+// expect-error: E0309
+// expect-substring: temp
+// OWN-13: Returning a view whose branch-merged origin set includes a local variable
+fn branch_dangling(p: view i64, cond: bool) -> view i64 {
+    let temp = 123;
+    let mut r: view i64 = p;
+    if cond {
+        r = &temp;
+    }
+    return r;
+}
+
+fn main() {}

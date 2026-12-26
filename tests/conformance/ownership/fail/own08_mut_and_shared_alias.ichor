@@ -1,0 +1,10 @@
+// expect-error: E0306
+// expect-substring: x
+// OWN-08: Simultaneous `view T` and `mut view T` of the same owner
+fn main() {
+    let mut x = 10;
+    let r1: mut view i64 = &mut x;
+    let r2: view i64 = &x;
+    println_i64(*r2);
+    *r1 = 20;
+}

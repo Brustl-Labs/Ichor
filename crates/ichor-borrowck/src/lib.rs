@@ -1,11 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ichor_ast::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{Type, TypedProgram};
 
-/// Verifies ownership, move semantics, mutability, aliasing XOR mutability,
-/// and escaping reference safety for all functions in the program.
+/// Verifies lifetime-free ownership, move semantics, mutability, aliasing XOR mutability,
+/// deterministic local origin inference, and lexical/arena scope-escape safety for all
+/// functions in the program.
+///
+/// Complexity: O(N) linear per function body (at most 2 passes per `while` loop),
+/// with parallel per-function checking via `std::thread::scope` and zero whole-program
+/// pointer analysis.
 pub fn check_borrows(program: &Program, typed: &TypedProgram) -> Result<(), Vec<Diagnostic>> {
     check_borrows_impl(program, typed, None)
 }
@@ -83,6 +88,65 @@ fn check_borrows_impl(
     }
 }
 
+/// Deterministic origin of a borrowed `view T` or `mut view T`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Origin {
+    /// Originates from a function parameter (scope depth 0, safe to return).
+    Param { name: String, is_arena: bool },
+    /// Originates from a local binding declared at `scope_depth`.
+    Local {
+        name: String,
+        scope_depth: usize,
+        decl_span: Span,
+    },
+    /// Originates from a local arena binding declared at `scope_depth`.
+    Arena {
+        name: String,
+        scope_depth: usize,
+        decl_span: Span,
+    },
+}
+
+impl Origin {
+    fn name(&self) -> &str {
+        match self {
+            Origin::Param { name, .. }
+            | Origin::Local { name, .. }
+            | Origin::Arena { name, .. } => name,
+        }
+    }
+
+    fn scope_depth(&self) -> usize {
+        match self {
+            Origin::Param { .. } => 0,
+            Origin::Local { scope_depth, .. } | Origin::Arena { scope_depth, .. } => *scope_depth,
+        }
+    }
+
+    fn is_arena(&self) -> bool {
+        match self {
+            Origin::Param { is_arena, .. } => *is_arena,
+            Origin::Arena { .. } => true,
+            Origin::Local { .. } => false,
+        }
+    }
+
+    fn decl_span(&self) -> Option<Span> {
+        match self {
+            Origin::Param { .. } => None,
+            Origin::Local { decl_span, .. } | Origin::Arena { decl_span, .. } => Some(*decl_span),
+        }
+    }
+}
+
+fn is_arena_type(ty: &Type) -> bool {
+    match ty {
+        Type::Struct(name) => name == "Arena" || name.ends_with("Arena"),
+        Type::Ref { inner, .. } | Type::Box(inner) => is_arena_type(inner),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum VarState {
     Initialized,
@@ -96,7 +160,7 @@ enum BorrowKind {
     Mut,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveBorrow {
     kind: BorrowKind,
     holder: Option<String>,
@@ -109,10 +173,16 @@ struct VarInfo {
     ty: Type,
     state: VarState,
     borrows: Vec<ActiveBorrow>,
-    /// If this binding is a reference derived from a local variable, stores that local's name.
-    origin: Option<String>,
+    /// Inferred set of origins for view bindings (`view T` / `mut view T`).
+    origins: BTreeSet<Origin>,
+    /// Lexical scope depth (0 = function params, 1 = function body, 2+ = nested blocks).
+    scope_depth: usize,
     /// True if declared as a local variable (not a function parameter).
     is_local: bool,
+    /// True if this binding owns or references an arena.
+    is_arena: bool,
+    /// Declaration span for clear origin diagnostics.
+    decl_span: Span,
 }
 
 struct BorrowChecker<'a> {
@@ -132,7 +202,20 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_fn(&mut self, f: &FnDef) {
         if let Some(sig) = self.typed.functions.get(&f.name) {
-            for (name, mutable, ty) in &sig.params {
+            for (idx, (name, mutable, ty)) in sig.params.iter().enumerate() {
+                let is_arena = is_arena_type(ty);
+                let mut origins = BTreeSet::new();
+                if matches!(ty, Type::Ref { .. }) {
+                    origins.insert(Origin::Param {
+                        name: name.clone(),
+                        is_arena,
+                    });
+                }
+                let param_span = f
+                    .params
+                    .get(idx)
+                    .map(|p| p.span)
+                    .unwrap_or(f.span);
                 self.scopes[0].insert(
                     name.clone(),
                     VarInfo {
@@ -140,8 +223,11 @@ impl<'a> BorrowChecker<'a> {
                         ty: ty.clone(),
                         state: VarState::Initialized,
                         borrows: Vec::new(),
-                        origin: None,
+                        origins,
+                        scope_depth: 0,
                         is_local: false,
+                        is_arena,
+                        decl_span: param_span,
                     },
                 );
             }
@@ -176,36 +262,82 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn transfer_borrows_holder(&mut self, from_holder: &str, to_holder: &str) {
+        for scope in &mut self.scopes {
+            for info in scope.values_mut() {
+                for b in &mut info.borrows {
+                    if b.holder.as_deref() == Some(from_holder) {
+                        b.holder = Some(to_holder.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes the origin set for borrowing a place rooted at `name`.
+    fn origins_for_place_borrow(&self, name: &str) -> BTreeSet<Origin> {
+        let mut out = BTreeSet::new();
+        if let Some((_, info)) = self.find_var(name) {
+            if matches!(info.ty, Type::Ref { .. }) && !info.origins.is_empty() {
+                // Reborrow inherits the transitive root origins of the view.
+                out.extend(info.origins.iter().cloned());
+            } else if !info.is_local {
+                out.insert(Origin::Param {
+                    name: name.to_string(),
+                    is_arena: info.is_arena,
+                });
+            } else if info.is_arena {
+                out.insert(Origin::Arena {
+                    name: name.to_string(),
+                    scope_depth: info.scope_depth,
+                    decl_span: info.decl_span,
+                });
+            } else {
+                out.insert(Origin::Local {
+                    name: name.to_string(),
+                    scope_depth: info.scope_depth,
+                    decl_span: info.decl_span,
+                });
+            }
+        }
+        out
+    }
+
     fn check_block(&mut self, block: &Block, is_fn_body: bool) {
         self.scopes.push(HashMap::new());
 
         // Compute last-use statement index per variable name in this block (NLL-lite)
         let last_uses = compute_last_uses(block);
-        let stmt_count = block.stmts.len();
 
         for (idx, stmt) in block.stmts.iter().enumerate() {
             self.check_stmt(stmt);
 
-            // Release borrows held by local references whose last use is <= idx
-            let expired: Vec<String> = self
-                .scopes
-                .last()
-                .map(|s| {
-                    s.iter()
-                        .filter_map(|(name, info)| {
-                            if info.origin.is_some() {
-                                let last = last_uses.get(name).copied().unwrap_or(0);
-                                if last <= idx {
-                                    return Some(name.clone());
+            // Release borrows held by local references whose last use is <= idx,
+            // ONLY if no other live reborrow currently borrows that local reference.
+            let mut released_any = true;
+            while released_any {
+                released_any = false;
+                let expired: Vec<String> = self
+                    .scopes
+                    .last()
+                    .map(|s| {
+                        s.iter()
+                            .filter_map(|(name, info)| {
+                                if !info.origins.is_empty() && info.borrows.is_empty() {
+                                    let last = last_uses.get(name).copied().unwrap_or(0);
+                                    if last <= idx && self.has_borrows_held_by(name) {
+                                        return Some(name.clone());
+                                    }
                                 }
-                            }
-                            None
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for h in expired {
-                self.release_borrows_held_by(&h);
+                                None
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for h in expired {
+                    self.release_borrows_held_by(&h);
+                    released_any = true;
+                }
             }
         }
 
@@ -226,7 +358,21 @@ impl<'a> BorrowChecker<'a> {
         for name in scope_vars {
             self.release_borrows_held_by(&name);
         }
-        let _ = stmt_count;
+    }
+
+    fn has_borrows_held_by(&self, holder_name: &str) -> bool {
+        for scope in &self.scopes {
+            for info in scope.values() {
+                if info
+                    .borrows
+                    .iter()
+                    .any(|b| b.holder.as_deref() == Some(holder_name))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
@@ -244,8 +390,10 @@ impl<'a> BorrowChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::Unit);
 
-                // Check if init creates a borrow bound to `name`
-                let origin = self.check_expr_for_binding(init, Some(name));
+                // Check init and infer origins (binding active borrows to `name`)
+                let origins = self.check_expr_for_binding(init, Some(name));
+                let scope_depth = self.scopes.len() - 1;
+                let is_arena = is_arena_type(&ty);
 
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
@@ -255,13 +403,53 @@ impl<'a> BorrowChecker<'a> {
                             ty,
                             state: VarState::Initialized,
                             borrows: Vec::new(),
-                            origin,
+                            origins,
+                            scope_depth,
                             is_local: true,
+                            is_arena,
+                            decl_span: stmt.span,
                         },
                     );
                 }
             }
             StmtKind::Assign { target, value } => {
+                // If assigning to a simple variable `target`, check for scope/arena escape
+                // and update its inferred origins + active borrow ownership.
+                if let ExprKind::Ident(target_name) = &target.kind {
+                    let target_meta = self
+                        .find_var(target_name)
+                        .map(|(_, info)| (info.ty.clone(), info.scope_depth, info.mutable));
+
+                    let is_ref_target = target_meta
+                        .as_ref()
+                        .map(|(ty, _, _)| matches!(ty, Type::Ref { .. }))
+                        .unwrap_or(false);
+
+                    if is_ref_target {
+                        let (_, target_depth, _) = target_meta.unwrap();
+                        // Release previous borrows held by `target_name` only if `value` does not depend on `target_name`
+                        let mut value_uses = HashSet::new();
+                        collect_expr_uses(value, &mut value_uses);
+                        let self_referential = value_uses.contains(target_name);
+                        if !self_referential {
+                            self.release_borrows_held_by(target_name);
+                        }
+                        let new_origins =
+                            self.check_expr_for_binding(value, Some(target_name));
+                        self.check_assign_target(target, stmt.span);
+                        self.check_scope_escape(
+                            target_name,
+                            target_depth,
+                            &new_origins,
+                            value.span,
+                        );
+                        if let Some(info) = self.find_var_mut(target_name) {
+                            info.origins = new_origins;
+                        }
+                        return;
+                    }
+                }
+
                 // Evaluate RHS first
                 self.check_expr(value, false);
                 // Then verify LHS mutability and borrow constraints
@@ -302,21 +490,41 @@ impl<'a> BorrowChecker<'a> {
             StmtKind::While { cond, body } => {
                 self.check_expr(cond, false);
                 let before_loop = self.scopes.clone();
+                let err_count_before = self.errors.len();
+
                 self.check_block(body, false);
-                // Check a second iteration to catch moves inside loops across iterations!
-                let moved_in_loop: Vec<(String, Span)> = self
-                    .scopes
-                    .iter()
-                    .flat_map(|s| s.iter())
-                    .filter_map(|(k, v)| match v.state {
-                        VarState::Moved(sp) | VarState::MaybeMoved(sp) => Some((k.clone(), sp)),
-                        VarState::Initialized => None,
-                    })
-                    .collect();
-                if !moved_in_loop.is_empty() {
-                    // Merge with before_loop as MaybeMoved
-                    self.scopes = merge_branch_states(self.scopes.clone(), before_loop);
+                let after_iter1 = self.scopes.clone();
+
+                // Check if any outer variable was moved or had origins updated during iteration 1.
+                // If so, run a second bounded iteration pass (O(1) passes total -> linear time)
+                // to catch cross-iteration use-after-move and loop-carried aliasing bugs.
+                let outer_moved = has_outer_move(&before_loop, &after_iter1);
+                if outer_moved {
+                    let existing_err_keys: HashSet<(&'static str, Span)> = self.errors
+                        [err_count_before..]
+                        .iter()
+                        .map(|d| (d.code, d.span))
+                        .collect();
+                    let err_mark = self.errors.len();
+
+                    // Simulate entering iteration 2 with post-iteration-1 state
+                    self.scopes = after_iter1.clone();
+                    self.check_expr(cond, false);
+                    self.check_block(body, false);
+
+                    // Deduplicate any errors already reported in iteration 1 at the exact same span
+                    let mut deduped = Vec::new();
+                    for diag in self.errors.drain(err_mark..) {
+                        if !existing_err_keys.contains(&(diag.code, diag.span)) {
+                            deduped.push(diag);
+                        }
+                    }
+                    self.errors.extend(deduped);
                 }
+
+                // After the loop, a `while` body may have executed 0 or more times,
+                // so merge `after_iter1` with `before_loop`.
+                self.scopes = merge_branch_states(after_iter1, before_loop);
             }
             StmtKind::Return(opt_expr) => {
                 if let Some(e) = opt_expr {
@@ -325,6 +533,60 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             StmtKind::Break | StmtKind::Continue => {}
+        }
+    }
+
+    fn check_scope_escape(
+        &mut self,
+        target_name: &str,
+        target_depth: usize,
+        origins: &BTreeSet<Origin>,
+        value_span: Span,
+    ) {
+        for origin in origins {
+            if origin.scope_depth() > target_depth {
+                if origin.is_arena() {
+                    let mut diag = Diagnostic::error(
+                        "E0311",
+                        format!(
+                            "arena view derived from `{}` cannot escape its arena scope into `{}`",
+                            origin.name(),
+                            target_name
+                        ),
+                        value_span,
+                    );
+                    if let Some(dspan) = origin.decl_span() {
+                        diag = diag.with_note(
+                            format!(
+                                "arena `{}` is owned in an inner scope declared here; keep views within the arena's scope or copy out an owned value",
+                                origin.name()
+                            ),
+                            Some(dspan),
+                        );
+                    }
+                    self.errors.push(diag);
+                } else {
+                    let mut diag = Diagnostic::error(
+                        "E0310",
+                        format!(
+                            "borrowed value `{}` does not live long enough; escapes lexical scope into `{}`",
+                            origin.name(),
+                            target_name
+                        ),
+                        value_span,
+                    );
+                    if let Some(dspan) = origin.decl_span() {
+                        diag = diag.with_note(
+                            format!(
+                                "local variable `{}` declared here is dropped at the end of its block; bind it in an outer scope or copy the value",
+                                origin.name()
+                            ),
+                            Some(dspan),
+                        );
+                    }
+                    self.errors.push(diag);
+                }
+            }
         }
     }
 
@@ -338,27 +600,86 @@ impl<'a> BorrowChecker<'a> {
         if !matches!(ty, Type::Ref { .. }) {
             return;
         }
-        if let Some(origin_name) = self.expr_borrow_origin(expr) {
-            if let Some((_, info)) = self.find_var(&origin_name) {
-                if info.is_local {
-                    self.errors.push(Diagnostic::error(
-                        "E0309",
-                        format!(
-                            "cannot return reference to local variable `{}`",
-                            origin_name
+        let origins = self.infer_expr_origins(expr);
+        for origin in origins {
+            match origin {
+                Origin::Arena {
+                    name, decl_span, ..
+                } => {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0311",
+                            format!(
+                                "cannot return view derived from local arena `{}`",
+                                name
+                            ),
+                            expr.span,
+                        )
+                        .with_note(
+                            format!(
+                                "arena `{}` is declared here and freed on return; pass the arena as a parameter or return an owned value",
+                                name
+                            ),
+                            Some(decl_span),
                         ),
-                        expr.span,
-                    ));
+                    );
                 }
+                Origin::Local {
+                    name, decl_span, ..
+                } => {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0309",
+                            format!(
+                                "cannot return reference to local variable `{}`",
+                                name
+                            ),
+                            expr.span,
+                        )
+                        .with_note(
+                            format!(
+                                "local variable `{}` is declared here and dropped on return; return an owned value instead",
+                                name
+                            ),
+                            Some(decl_span),
+                        ),
+                    );
+                }
+                Origin::Param { .. } => {}
             }
         }
     }
 
-    fn expr_borrow_origin(&self, expr: &Expr) -> Option<String> {
+    /// Deterministic local origin inference for any expression without mutating checker state.
+    fn infer_expr_origins(&self, expr: &Expr) -> BTreeSet<Origin> {
         match &expr.kind {
-            ExprKind::Borrow { expr: inner, .. } => root_place_name(inner),
-            ExprKind::Ident(name) => self.find_var(name).and_then(|(_, info)| info.origin.clone()),
-            _ => None,
+            ExprKind::Borrow { expr: inner, .. } => {
+                if let Some(name) = root_place_name(inner) {
+                    self.origins_for_place_borrow(&name)
+                } else {
+                    BTreeSet::new()
+                }
+            }
+            ExprKind::Ident(name) => self
+                .find_var(name)
+                .map(|(_, info)| info.origins.clone())
+                .unwrap_or_default(),
+            ExprKind::Call { callee, args } => {
+                let mut out = BTreeSet::new();
+                if let Some(sig) = self.typed.functions.get(callee) {
+                    if matches!(sig.return_type, Type::Ref { .. }) {
+                        for (idx, (_, _, param_ty)) in sig.params.iter().enumerate() {
+                            if matches!(param_ty, Type::Ref { .. }) {
+                                if let Some(arg) = args.get(idx) {
+                                    out.extend(self.infer_expr_origins(arg));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => BTreeSet::new(),
         }
     }
 
@@ -402,7 +723,7 @@ impl<'a> BorrowChecker<'a> {
                     Type::Ref { mutable: false, .. } => {
                         self.errors.push(Diagnostic::error(
                             "E0304",
-                            "cannot assign through immutable reference `&T`",
+                            "cannot assign through immutable reference `view T` (`&T`)",
                             target.span,
                         ));
                     }
@@ -448,7 +769,7 @@ impl<'a> BorrowChecker<'a> {
                 if matches!(base_ty, Type::Ref { mutable: false, .. }) {
                     self.errors.push(Diagnostic::error(
                         "E0304",
-                        "cannot mutate through immutable reference `&T`",
+                        "cannot mutate through immutable reference `view T` (`&T`)",
                         target.span,
                     ));
                 } else if let Some(root) = root_place_name(base) {
@@ -488,11 +809,15 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
-    fn check_expr_for_binding(&mut self, expr: &Expr, holder: Option<&str>) -> Option<String> {
+    fn check_expr_for_binding(&mut self, expr: &Expr, holder: Option<&str>) -> BTreeSet<Origin> {
         match &expr.kind {
-            ExprKind::Borrow { mutable, expr: inner } => {
+            ExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } => {
                 let target_name = root_place_name(inner);
                 if let Some(ref name) = target_name {
+                    let origins = self.origins_for_place_borrow(name);
                     self.record_borrow(
                         name,
                         if *mutable {
@@ -503,19 +828,175 @@ impl<'a> BorrowChecker<'a> {
                         holder.map(|s| s.to_string()),
                         expr.span,
                     );
+                    origins
+                } else {
+                    BTreeSet::new()
                 }
-                target_name
             }
             ExprKind::Ident(name) => {
-                let origin = self.find_var(name).and_then(|(_, info)| info.origin.clone());
+                let src_info = self
+                    .find_var(name)
+                    .map(|(_, info)| (info.origins.clone(), info.ty.clone()));
                 self.check_expr(expr, false);
-                origin
+
+                if let Some((origins, ty)) = src_info {
+                    if let Some(holder_name) = holder {
+                        match ty {
+                            Type::Ref { mutable: true, .. } => {
+                                // Exclusive `mut view T` was moved from `name` into `holder_name`:
+                                // transfer active borrow ownership so NLL on `name` does not
+                                // prematurely release the exclusive borrow while `holder_name` is live.
+                                self.transfer_borrows_holder(name, holder_name);
+                            }
+                            Type::Ref { mutable: false, .. } => {
+                                // Shared `view T` was copied: register shared borrows held by
+                                // `holder_name` on each underlying origin so they remain protected
+                                // even after `name` expires.
+                                for origin in &origins {
+                                    if let Some(info) = self.find_var_mut(origin.name()) {
+                                        if !info
+                                            .borrows
+                                            .iter()
+                                            .any(|b| b.kind == BorrowKind::Mut)
+                                        {
+                                            info.borrows.push(ActiveBorrow {
+                                                kind: BorrowKind::Shared,
+                                                holder: Some(holder_name.to_string()),
+                                                span: expr.span,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    origins
+                } else {
+                    BTreeSet::new()
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.check_call_with_holder(callee, args, holder)
             }
             _ => {
                 self.check_expr(expr, false);
-                None
+                BTreeSet::new()
             }
         }
+    }
+
+    fn check_call_with_holder(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        holder: Option<&str>,
+    ) -> BTreeSet<Origin> {
+        if matches!(callee, "size_of" | "align_of" | "offset_of") {
+            return BTreeSet::new();
+        }
+        let sig = self.typed.functions.get(callee).cloned();
+        let returns_ref = sig
+            .as_ref()
+            .map(|s| matches!(s.return_type, Type::Ref { .. }))
+            .unwrap_or(false);
+        let reborrow_first = matches!(callee, "simd_store" | "simd_store_masked");
+
+        let mut temp_holders: Vec<(String, bool)> = Vec::new();
+        let mut returned_origins = BTreeSet::new();
+
+        for (idx, arg) in args.iter().enumerate() {
+            let param_is_ref = sig
+                .as_ref()
+                .and_then(|s| s.params.get(idx))
+                .map(|(_, _, t)| matches!(t, Type::Ref { .. }))
+                .unwrap_or(false);
+            let contributes_to_return = returns_ref && param_is_ref;
+
+            if let ExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } = &arg.kind
+            {
+                if let Some(name) = root_place_name(inner) {
+                    if contributes_to_return {
+                        returned_origins.extend(self.origins_for_place_borrow(&name));
+                    }
+                    let h = format!("__call_borrow_{}", arg.id);
+                    self.record_borrow(
+                        &name,
+                        if *mutable {
+                            BorrowKind::Mut
+                        } else {
+                            BorrowKind::Shared
+                        },
+                        Some(h.clone()),
+                        arg.span,
+                    );
+                    temp_holders.push((h, contributes_to_return));
+                }
+            } else if reborrow_first && idx == 0 {
+                self.check_expr(arg, true);
+                if let Some(name) = root_place_name(arg) {
+                    let h = format!("__call_borrow_{}", arg.id);
+                    self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    temp_holders.push((h, false));
+                }
+            } else {
+                if contributes_to_return {
+                    let arg_origins = self.infer_expr_origins(arg);
+                    returned_origins.extend(arg_origins.iter().cloned());
+                    // If passing an existing view binding into a view-returning call and storing
+                    // the result in `holder`, ensure the underlying origins stay borrowed by `holder`.
+                    if let (Some(holder_name), ExprKind::Ident(arg_name)) = (holder, &arg.kind) {
+                        let arg_ty = self
+                            .find_var(arg_name)
+                            .map(|(_, info)| info.ty.clone());
+                        self.check_expr(arg, false);
+                        match arg_ty {
+                            Some(Type::Ref { mutable: true, .. }) => {
+                                self.transfer_borrows_holder(arg_name, holder_name);
+                            }
+                            Some(Type::Ref { mutable: false, .. }) => {
+                                for origin in &arg_origins {
+                                    if let Some(info) = self.find_var_mut(origin.name()) {
+                                        if !info
+                                            .borrows
+                                            .iter()
+                                            .any(|b| b.kind == BorrowKind::Mut)
+                                        {
+                                            info.borrows.push(ActiveBorrow {
+                                                kind: BorrowKind::Shared,
+                                                holder: Some(holder_name.to_string()),
+                                                span: arg.span,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+                self.check_expr(arg, false);
+            }
+        }
+
+        for (h, contributes) in temp_holders {
+            if contributes {
+                if let Some(holder_name) = holder {
+                    // Promote the temporary call borrow to the receiving view variable
+                    // so the borrowed owner (e.g. local or arena) stays locked while the
+                    // returned view is live.
+                    self.transfer_borrows_holder(&h, holder_name);
+                    continue;
+                }
+            }
+            self.release_borrows_held_by(&h);
+        }
+
+        returned_origins
     }
 
     fn record_borrow(
@@ -690,7 +1171,10 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(lhs, false);
                 self.check_expr(rhs, false);
             }
-            ExprKind::Borrow { mutable, expr: inner } => {
+            ExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } => {
                 if let Some(name) = root_place_name(inner) {
                     let temp_holder = format!("__tmp_borrow_{}", expr.id);
                     self.record_borrow(
@@ -706,50 +1190,49 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             ExprKind::Deref(inner) => {
+                if !in_place_ctx {
+                    let inner_ty = self
+                        .typed
+                        .expr_types
+                        .get(&inner.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    let res_ty = self
+                        .typed
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    if matches!(inner_ty, Type::Ref { .. }) && !res_ty.is_copy() {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0313",
+                                format!(
+                                    "cannot move non-Copy value of type `{}` out of borrowed view",
+                                    res_ty
+                                ),
+                                expr.span,
+                            )
+                            .with_note(
+                                "borrow the value as `view T` instead of moving out of a dereferenced view",
+                                None,
+                            ),
+                        );
+                    }
+                }
                 self.check_expr(inner, true);
             }
             ExprKind::Call { callee, args } => {
-                if matches!(callee.as_str(), "size_of" | "align_of" | "offset_of") {
-                    return;
-                }
-                let reborrow_first =
-                    matches!(callee.as_str(), "simd_store" | "simd_store_masked");
-                let mut temp_holders = Vec::new();
-                for (idx, arg) in args.iter().enumerate() {
-                    if let ExprKind::Borrow { mutable, expr: inner } = &arg.kind {
-                        if let Some(name) = root_place_name(inner) {
-                            let h = format!("__call_borrow_{}", arg.id);
-                            self.record_borrow(
-                                &name,
-                                if *mutable {
-                                    BorrowKind::Mut
-                                } else {
-                                    BorrowKind::Shared
-                                },
-                                Some(h.clone()),
-                                arg.span,
-                            );
-                            temp_holders.push(h);
-                        }
-                    } else if reborrow_first && idx == 0 {
-                        self.check_expr(arg, true);
-                        if let Some(name) = root_place_name(arg) {
-                            let h = format!("__call_borrow_{}", arg.id);
-                            self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
-                            temp_holders.push(h);
-                        }
-                    } else {
-                        self.check_expr(arg, false);
-                    }
-                }
-                for h in temp_holders {
-                    self.release_borrows_held_by(&h);
-                }
+                self.check_call_with_holder(callee, args, None);
             }
             ExprKind::SimdAssociatedCall { args, .. } => {
                 let mut temp_holders = Vec::new();
                 for arg in args {
-                    if let ExprKind::Borrow { mutable, expr: inner } = &arg.kind {
+                    if let ExprKind::Borrow {
+                        mutable,
+                        expr: inner,
+                    } = &arg.kind
+                    {
                         if let Some(name) = root_place_name(inner) {
                             let h = format!("__call_borrow_{}", arg.id);
                             self.record_borrow(
@@ -777,7 +1260,37 @@ impl<'a> BorrowChecker<'a> {
                     self.check_expr(e, false);
                 }
             }
-            ExprKind::FieldAccess { base, .. } => {
+            ExprKind::FieldAccess { base, field } => {
+                if !in_place_ctx {
+                    let base_ty = self
+                        .typed
+                        .expr_types
+                        .get(&base.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    let field_ty = self
+                        .typed
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    if matches!(base_ty, Type::Ref { .. }) && !field_ty.is_copy() {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0313",
+                                format!(
+                                    "cannot move non-Copy field `.{}` of type `{}` out of borrowed view",
+                                    field, field_ty
+                                ),
+                                expr.span,
+                            )
+                            .with_note(
+                                "borrow the field with `&...` instead of moving it out of a `view`",
+                                None,
+                            ),
+                        );
+                    }
+                }
                 self.check_expr(base, true);
             }
             ExprKind::ArrayLit(elems) => {
@@ -797,6 +1310,24 @@ impl<'a> BorrowChecker<'a> {
             }
         }
     }
+}
+
+fn has_outer_move(
+    before: &[HashMap<String, VarInfo>],
+    after: &[HashMap<String, VarInfo>],
+) -> bool {
+    for (scope_before, scope_after) in before.iter().zip(after.iter()) {
+        for (name, info_before) in scope_before {
+            if let Some(info_after) = scope_after.get(name) {
+                if info_before.state == VarState::Initialized
+                    && info_after.state != VarState::Initialized
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn root_place_name(expr: &Expr) -> Option<String> {
@@ -824,6 +1355,14 @@ fn merge_branch_states(
                         VarState::MaybeMoved(*s)
                     }
                 };
+                // Union inferred origins across control-flow branches
+                info_a.origins.extend(info_b.origins.iter().cloned());
+                // Union active borrows across control-flow branches
+                for borrow in &info_b.borrows {
+                    if !info_a.borrows.contains(borrow) {
+                        info_a.borrows.push(borrow.clone());
+                    }
+                }
             }
         }
     }

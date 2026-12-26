@@ -1,0 +1,13 @@
+// expect-error: E0313
+// expect-substring: payload
+// OWN-16: Moving a non-Copy field out of a borrowed `view T`
+struct Record {
+    id: i64,
+    payload: Box<i64>,
+}
+
+fn steal_payload(r: view Record) -> Box<i64> {
+    return r.payload;
+}
+
+fn main() {}

@@ -1,0 +1,12 @@
+// expect-error: E0301
+// expect-substring: b
+// OWN-04: Moving an outer owned variable inside a loop without re-initializing it
+fn main() {
+    let b = box_new(99);
+    let mut i = 0;
+    while i < 3 {
+        let moved = b;
+        println_i64(*moved);
+        i = i + 1;
+    }
+}

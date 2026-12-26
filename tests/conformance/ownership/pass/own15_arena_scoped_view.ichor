@@ -1,0 +1,22 @@
+// OWN-15: Arena-derived views stay within the arena's lexical scope and release before reset
+struct BumpArena {
+    cursor: i64,
+    slot: i64,
+}
+
+fn arena_view_slot(a: view BumpArena) -> view i64 {
+    return &a.slot;
+}
+
+fn arena_reset(a: mut view BumpArena) {
+    a.cursor = 0;
+}
+
+fn main() {
+    let mut arena = BumpArena { cursor: 8, slot: 42 };
+    let v: view i64 = arena_view_slot(&arena);
+    let copied = *v;
+    // `v` last used above -> arena borrow released before reset
+    arena_reset(&mut arena);
+    println_i64(copied + arena.cursor);
+}

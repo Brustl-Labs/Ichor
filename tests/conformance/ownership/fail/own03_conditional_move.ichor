@@ -1,0 +1,11 @@
+// expect-error: E0301
+// expect-substring: a
+// OWN-03: Conditional move in one branch leaves variable possibly moved
+fn main() {
+    let a = box_new(5);
+    if true {
+        let b = a;
+        println_i64(*b);
+    }
+    println_i64(*a);
+}

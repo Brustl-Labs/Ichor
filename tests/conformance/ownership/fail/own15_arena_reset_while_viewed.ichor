@@ -1,0 +1,22 @@
+// expect-error: E0305
+// expect-substring: arena
+// OWN-15: Resetting an arena while a view derived from it is still live
+struct BumpArena {
+    cursor: i64,
+    slot: i64,
+}
+
+fn arena_slot(a: view BumpArena) -> view i64 {
+    return &a.slot;
+}
+
+fn arena_reset(a: mut view BumpArena) {
+    a.cursor = 0;
+}
+
+fn main() {
+    let mut arena = BumpArena { cursor: 8, slot: 42 };
+    let v: view i64 = arena_slot(&arena);
+    arena_reset(&mut arena);
+    println_i64(*v);
+}
