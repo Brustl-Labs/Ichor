@@ -6,3 +6,5 @@ Cargo.lock
 *.c.tmp
 .ichor-cache/
 benchmarks/bin/
+fuzz/target/
+fuzz/out/

@@ -103,7 +103,10 @@ impl fmt::Display for Diagnostic {
 }
 
 pub fn line_col_info(source: &str, byte_offset: usize) -> (usize, usize, &str) {
-    let clamped = byte_offset.min(source.len());
+    let mut clamped = byte_offset.min(source.len());
+    while clamped > 0 && !source.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     let prefix = &source[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);

@@ -20,6 +20,24 @@ fn temp_bin_path(prefix: &str) -> PathBuf {
     ))
 }
 
+fn execute_compiled_binary(bin: &Path) -> std::process::Output {
+    const MAX_ATTEMPTS: usize = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        match Command::new(bin).output() {
+            Ok(output) => return output,
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(26))
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => panic!("failed to execute compiled binary: {:?}", err),
+        }
+    }
+    unreachable!()
+}
+
 fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, String) {
     let bin = temp_bin_path("run");
     let opts = CompileOptions {
@@ -37,9 +55,7 @@ fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, Strin
             render_diagnostics("test.ichor", source, &diags)
         );
     }
-    let output = Command::new(&bin)
-        .output()
-        .expect("failed to execute compiled binary");
+    let output = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

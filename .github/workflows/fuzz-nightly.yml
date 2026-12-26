@@ -1,0 +1,173 @@
+name: Nightly Continuous Fuzzing (libFuzzer + AFL++)
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: 'Fuzzing duration per target in seconds'
+        required: false
+        default: '60'
+        type: string
+
+jobs:
+  libfuzzer-nightly:
+    name: libFuzzer (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_lexer
+          - fuzz_parser
+          - fuzz_std_utf8
+          - fuzz_std_numeric
+          - fuzz_std_format
+          - fuzz_std_collections
+          - fuzz_typeck_grammar
+          - fuzz_borrowck_grammar
+          - fuzz_codegen_grammar
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build libFuzzer target (ASan + UBSan)
+        env:
+          CC: clang
+        run: ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=${{ matrix.target }}
+
+      - name: Run libFuzzer campaign and minimize crashes
+        id: fuzz
+        env:
+          DURATION: ${{ inputs.duration_seconds || '60' }}
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set +e
+          CRASH_DIR="fuzz/out/crashes/libfuzzer/${{ matrix.target }}"
+          MIN_DIR="fuzz/out/minimized/libfuzzer/${{ matrix.target }}"
+          mkdir -p "$CRASH_DIR" "$MIN_DIR"
+
+          "./fuzz/out/libfuzzer/asan+ubsan/${{ matrix.target }}" \
+            -max_total_time="$DURATION" \
+            -max_len=65536 \
+            -artifact_prefix="$CRASH_DIR/" \
+            "fuzz/corpus/${{ matrix.target }}" \
+            "fuzz/regressions/${{ matrix.target }}" \
+            2>&1 | tee "$MIN_DIR/fuzzer.log"
+          STATUS=${PIPESTATUS[0]}
+
+          if [[ "$STATUS" -ne 0 ]]; then
+            for crash in "$CRASH_DIR"/*; do
+              [[ -f "$crash" ]] || continue
+              base="$(basename "$crash")"
+              "./fuzz/out/libfuzzer/asan+ubsan/${{ matrix.target }}" \
+                -minimize_crash=1 \
+                -max_total_time=30 \
+                -exact_artifact_path="$MIN_DIR/min_$base" \
+                "$crash" || cp "$crash" "$MIN_DIR/$base"
+            done
+          fi
+          exit "$STATUS"
+
+      - name: Upload minimized libFuzzer crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfuzzer-crash-${{ matrix.target }}
+          path: fuzz/out/minimized/libfuzzer/${{ matrix.target }}
+          retention-days: 30
+
+  afl-nightly:
+    name: AFL++ (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_lexer
+          - fuzz_parser
+          - fuzz_std_utf8
+          - fuzz_std_numeric
+          - fuzz_std_format
+          - fuzz_std_collections
+          - fuzz_typeck_grammar
+          - fuzz_borrowck_grammar
+          - fuzz_codegen_grammar
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install AFL++
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y afl++
+
+      - name: Build AFL++ target (ASan)
+        run: ./fuzz/scripts/build_fuzz.sh --backend=afl --sanitizer=asan --target=${{ matrix.target }}
+
+      - name: Run AFL++ campaign and minimize crashes
+        env:
+          DURATION: ${{ inputs.duration_seconds || '60' }}
+          AFL_SKIP_CPUFREQ: "1"
+          AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
+          AFL_AUTORESUME: "0"
+          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:symbolize=1"
+        run: |
+          AFL_OUT="fuzz/out/afl/${{ matrix.target }}"
+          MIN_DIR="fuzz/out/minimized/afl/${{ matrix.target }}"
+          mkdir -p "$AFL_OUT" "$MIN_DIR"
+
+          afl-fuzz \
+            -V "$DURATION" \
+            -i "fuzz/corpus/${{ matrix.target }}" \
+            -o "$AFL_OUT" \
+            -- "./fuzz/out/afl/asan/${{ matrix.target }}"
+
+          CRASH_COUNT=0
+          if [[ -d "$AFL_OUT/default/crashes" ]]; then
+            for crash in "$AFL_OUT/default/crashes"/id:*; do
+              [[ -f "$crash" ]] || continue
+              CRASH_COUNT=$((CRASH_COUNT + 1))
+              base="$(basename "$crash")"
+              afl-tmin -i "$crash" -o "$MIN_DIR/min_$base" -- "./fuzz/out/afl/asan/${{ matrix.target }}" @@ || cp "$crash" "$MIN_DIR/$base"
+              "./fuzz/out/afl/asan/${{ matrix.target }}" "$MIN_DIR/min_$base" >"$MIN_DIR/trace_$base.log" 2>&1 || true
+            done
+          fi
+
+          if [[ "$CRASH_COUNT" -gt 0 ]]; then
+            echo "error: AFL++ found $CRASH_COUNT crash(es) for ${{ matrix.target }}"
+            exit 1
+          fi
+
+      - name: Upload minimized AFL++ crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: afl-crash-${{ matrix.target }}
+          path: fuzz/out/minimized/afl/${{ matrix.target }}
+          retention-days: 30
+
+  msan-nightly:
+    name: MemorySanitizer Corpus Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify MSan sanitizer profile and replay corpora
+        env:
+          CC: clang
+        run: |
+          ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=msan --target=fuzz_lexer
+          ./fuzz/out/replay/msan/fuzz_lexer fuzz/corpus/fuzz_lexer fuzz/regressions/fuzz_lexer
