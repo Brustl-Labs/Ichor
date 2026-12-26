@@ -1,0 +1,5 @@
+// Memory-safety regression: assigning to an immutable binding.
+fn main() {
+    let x: i64 = 1;
+    x = 2; //~ ERROR: cannot assign to immutable variable `x`
+}

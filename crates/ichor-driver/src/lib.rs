@@ -1,6 +1,7 @@
 pub mod guide;
 pub mod inspect;
 pub mod scaffold;
+pub mod test_runner;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -21,6 +22,10 @@ pub use inspect::{
 pub use scaffold::{
     format_new_project_summary, scaffold_new_project, NewProjectOptions, NewProjectResult,
     ScaffoldMode,
+};
+pub use test_runner::{
+    render_test_report_json, render_test_report_pretty, run_tests, TestCaseResult, TestCaseStatus,
+    TestOutputFormat, TestRunError, TestRunOptions, TestRunReport, TestRunSummary, TestTarget,
 };
 
 use ichor_ast::{Item, Program};
@@ -145,13 +150,16 @@ pub struct CompileOptions {
     /// Optional explicit linker override (`--linker=<name|path>`).
     /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
     pub linker: Option<String>,
+    /// When `false` (default for `ichor build`/`ichor run`), `#[test]` functions and
+    /// test-only imports (`#[cfg(test)]`/`#[test]`) are stripped from compiled outputs.
+    pub test_mode: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             emit: EmitKind::Binary,
             output_path: None,
             cache_dir: None,
@@ -159,6 +167,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            test_mode: false,
         }
     }
 }
@@ -234,9 +243,9 @@ pub struct CompileResult {
 
 /// Per-item provenance tracking for capability enforcement and multi-file diagnostics.
 #[derive(Debug, Clone)]
-struct ItemOrigin {
-    file_path: String,
-    is_std: bool,
+pub(crate) struct ItemOrigin {
+    pub(crate) file_path: String,
+    pub(crate) is_std: bool,
 }
 
 /// Resolves a module path like `["std", "alloc", "allocator"]` or `["dep_pkg", "sub"]`
@@ -343,9 +352,13 @@ fn resolve_import_path(
 
 /// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s,
 /// tracking per-item source file origin for capability checking.
-fn load_program_with_imports(
+///
+/// When `include_tests` is `false`, `#[test]` functions and test-only imports (`#[cfg(test)]` /
+/// `#[test]`) are stripped before returning so standard builds carry zero test overhead.
+pub(crate) fn load_program_with_imports(
     entry_path: &Path,
     graph: Option<&PackageGraph>,
+    include_tests: bool,
     timings: &mut PhaseTimings,
 ) -> Result<(Program, Vec<ItemOrigin>, String), Vec<Diagnostic>> {
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -359,6 +372,7 @@ fn load_program_with_imports(
     fn visit(
         file_path: &Path,
         is_std: bool,
+        include_tests: bool,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
@@ -414,6 +428,9 @@ fn load_program_with_imports(
         for item in prog.items {
             match item {
                 Item::Import(imp) => {
+                    if !include_tests && imp.is_test_only() {
+                        continue;
+                    }
                     let target_is_std =
                         is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
                     let target = resolve_import_path(file_path, &imp.path, imp.span, graph)
@@ -421,6 +438,7 @@ fn load_program_with_imports(
                     visit(
                         &target,
                         target_is_std,
+                        include_tests,
                         graph,
                         visited,
                         active_stack,
@@ -430,6 +448,12 @@ fn load_program_with_imports(
                         combined_source,
                         timings,
                     )?;
+                }
+                Item::Function(f) => {
+                    if !include_tests && f.is_test_only() {
+                        continue;
+                    }
+                    own_items.push(Item::Function(f));
                 }
                 other => own_items.push(other),
             }
@@ -450,6 +474,7 @@ fn load_program_with_imports(
     visit(
         entry_path,
         false,
+        include_tests,
         graph,
         &mut visited,
         &mut active_stack,
@@ -465,7 +490,7 @@ fn load_program_with_imports(
 
 /// Verifies manifest-level and AST-level capabilities for all loaded items against the
 /// resolved `PackageGraph`.
-fn check_program_capabilities(
+pub(crate) fn check_program_capabilities(
     ast: &Program,
     origins: &[ItemOrigin],
     graph: &PackageGraph,
@@ -1129,7 +1154,7 @@ pub fn check_file_incremental(
     check_project_incremental(path, &resolver, &query_opts)
 }
 
-fn check_file_with_graph_and_options(
+pub(crate) fn check_file_with_graph_and_options(
     path: &Path,
     graph: Option<&PackageGraph>,
     options: &CheckOptions,
@@ -1185,7 +1210,7 @@ pub fn compile_file(
     compile_file_with_graph(path, options, graph.as_ref())
 }
 
-fn compile_file_with_graph(
+pub(crate) fn compile_file_with_graph(
     path: &Path,
     options: &CompileOptions,
     graph: Option<&PackageGraph>,
@@ -1203,10 +1228,16 @@ fn compile_file_with_graph(
     let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
 
     // Module-level incremental MIR & Cranelift `.o` cache path for `--dev --cache`
-    if options.emit == EmitKind::Binary
-        && options.backend == Backend::Cranelift
+    // (`--dev` defaults to `Backend::Auto` + `opt_level == 0`, and explicit `--backend=cranelift` is also supported).
+    let use_incremental_cranelift = options.emit == EmitKind::Binary
         && options.cache_dir.is_some()
-    {
+        && !options.test_mode
+        && (options.backend == Backend::Cranelift
+            || (options.backend == Backend::Auto
+                && options.opt_level == 0
+                && options.target.target_cpu.is_none()
+                && options.target.target_features.is_empty()));
+    if use_incremental_cranelift {
         if let Some(res) = try_compile_incremental_cranelift(
             path,
             options,
@@ -1218,7 +1249,8 @@ fn compile_file_with_graph(
         }
     }
 
-    let (ast, origins, combined_source) = load_program_with_imports(path, graph, &mut timings)?;
+    let (ast, origins, combined_source) =
+        load_program_with_imports(path, graph, options.test_mode, &mut timings)?;
 
     if let Some(g) = graph {
         check_program_capabilities(&ast, &origins, g)?;
@@ -2033,7 +2065,14 @@ pub fn compile_source(
     }
 
     let t = Instant::now();
-    let ast = ichor_parser::parse(&tokens)?;
+    let mut ast = ichor_parser::parse(&tokens)?;
+    if !options.test_mode {
+        ast.items.retain(|item| match item {
+            Item::Function(f) => !f.is_test_only(),
+            Item::Import(imp) => !imp.is_test_only(),
+            _ => true,
+        });
+    }
     timings.parse_us = t.elapsed().as_micros();
     if options.emit == EmitKind::Ast {
         timings.total_us = total_start.elapsed().as_micros();

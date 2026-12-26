@@ -27,6 +27,34 @@ pub const SYS_RUNTIME_BODY: &str = r#"
 #endif
 
 static _Thread_local int64_t ichor_tls_last_errno = 0;
+static int ichor_saved_argc = 0;
+static char** ichor_saved_argv = NULL;
+
+static inline int64_t ichor_sys_args_count(void) {
+    return (int64_t)ichor_saved_argc;
+}
+
+static inline uint64_t ichor_sys_arg_ptr(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)ichor_saved_argc || ichor_saved_argv == NULL) {
+        return 0;
+    }
+    const char* s = ichor_saved_argv[idx];
+    if (s == NULL) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)s;
+}
+
+static inline int64_t ichor_sys_arg_len(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)ichor_saved_argc || ichor_saved_argv == NULL) {
+        return -1;
+    }
+    const char* s = ichor_saved_argv[idx];
+    if (s == NULL) {
+        return -1;
+    }
+    return (int64_t)strlen(s);
+}
 
 static inline int64_t ichor_sys_platform_id(void) {
 #if defined(__linux__)

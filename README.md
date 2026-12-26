@@ -106,6 +106,48 @@ Ichor includes a zero-dependency host-language property testing harness (`crates
 
 ## Benchmarks
 
+### Rust Runtime Benchmark Runner (Ichor vs Rust & Blood)
+
+Run the self-contained Rust CLI benchmark runner (`benchmarks/runner`) to compile and time paired `.ichor`, Rust (`-C opt-level=3 -C target-cpu=native`), and `anomalyco/blood` workloads under `benchmarks/workloads/`, verify deterministic stdout checksum parity, print a comparison table, and export a versioned JSON report:
+
+```bash
+# Build the Ichor compiler in release mode first
+cargo build --release -p ichor-cli
+
+# Run paired local comparison (auto-detects ichor, rustc, and optional blood; marks blood skipped if absent)
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --warmup 2 \
+  --samples 7 \
+  --output-json artifacts/runtime-benchmark-report.json
+
+# Compare the current run against the saved baseline with configurable threshold + noise margin
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --baseline benchmarks/baseline.json \
+  --threshold-pct 10 \
+  --noise-margin-pct 5 \
+  --fail-on-regression
+
+# Compare two existing JSON reports standalone
+cargo run --release -p ichor-bench-runner -- compare \
+  --baseline benchmarks/baseline.json \
+  --current artifacts/runtime-benchmark-report.json \
+  --threshold-pct 10 \
+  --noise-margin-pct 5
+
+# Update the saved baseline JSON after intentional performance changes
+cargo run --release -p ichor-bench-runner -- \
+  --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
+  --warmup 2 \
+  --samples 7 \
+  --update-baseline benchmarks/baseline.json
+```
+
+CI automatically enforces the runtime regression gate on every pull request via `.github/workflows/runtime-benchmark.yml` (supporting `BENCHMARK_RUNNER_LABEL`, `BENCHMARK_THRESHOLD_PCT`, and `BENCHMARK_NOISE_MARGIN_PCT` repository variables).
+
+### Legacy Python & Compile-Speed Benchmark Suites
+
 Run the automated compile-time and runtime benchmark suite comparing Ichor against `rustc -O` and `clang -O3`:
 
 ```bash

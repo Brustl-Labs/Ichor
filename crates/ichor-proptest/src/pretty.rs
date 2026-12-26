@@ -68,6 +68,16 @@ pub fn pretty_print_program(program: &Program) -> String {
                 out.push(';');
             }
             Item::Import(imp) => {
+                for attr in &imp.attrs {
+                    out.push_str("#[");
+                    out.push_str(&attr.name);
+                    if !attr.args.is_empty() {
+                        out.push('(');
+                        out.push_str(&attr.args.join(", "));
+                        out.push(')');
+                    }
+                    out.push_str("]\n");
+                }
                 out.push_str("import ");
                 out.push_str(&imp.path.join("::"));
                 out.push(';');

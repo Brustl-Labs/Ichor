@@ -1,0 +1,191 @@
+// std/ui/widgets.ichor
+// Declarative/retained UI layout containers (VStack, HStack), theming, and widgets
+// (Panel, Label, Button, ProgressBar, Badge) emitting commands into GpuCommandBuffer.
+
+import std::bytes::slice;
+import std::ui::gpu;
+
+struct UiTheme {
+    bg: GpuColor,
+    surface: GpuColor,
+    card: GpuColor,
+    border: GpuColor,
+    primary: GpuColor,
+    primary_hover: GpuColor,
+    accent: GpuColor,
+    success: GpuColor,
+    warning: GpuColor,
+    text_primary: GpuColor,
+    text_muted: GpuColor,
+}
+
+fn ui_theme_dark() -> UiTheme {
+    return UiTheme {
+        bg: gpu_rgb(15, 23, 42),             // #0F172A Slate 900
+        surface: gpu_rgb(30, 41, 59),        // #1E293B Slate 800
+        card: gpu_rgb(38, 51, 74),           // #26334A Card
+        border: gpu_rgb(71, 85, 105),        // #475569 Slate 600
+        primary: gpu_rgb(99, 102, 241),      // #6366F1 Indigo 500
+        primary_hover: gpu_rgb(129, 140, 248), // #818CF8 Indigo 400
+        accent: gpu_rgb(56, 189, 248),       // #38BDF8 Sky 400
+        success: gpu_rgb(34, 197, 94),       // #22C55E Green 500
+        warning: gpu_rgb(245, 158, 11),      // #F59E0B Amber 500
+        text_primary: gpu_rgb(248, 250, 252),// #F8FAFC Slate 50
+        text_muted: gpu_rgb(148, 163, 184),  // #94A3B8 Slate 400
+    };
+}
+
+// ============================================================================
+// Layout Containers (VStack & HStack)
+// ============================================================================
+
+struct UiVStack {
+    bounds: GpuRect,
+    cursor_y: i64,
+    spacing: i64,
+    padding: i64,
+}
+
+fn ui_vstack_new(bounds: GpuRect, padding: i64, spacing: i64) -> UiVStack {
+    let start_y = bounds.y + padding;
+    return UiVStack {
+        bounds: bounds,
+        cursor_y: start_y,
+        spacing: spacing,
+        padding: padding,
+    };
+}
+
+fn ui_vstack_next(stack: &mut UiVStack, height: i64) -> GpuRect {
+    let mut w = stack.bounds.w - stack.padding * 2;
+    if w < 0 { w = 0; }
+    let r = gpu_rect(stack.bounds.x + stack.padding, stack.cursor_y, w, height);
+    stack.cursor_y = stack.cursor_y + height + stack.spacing;
+    return r;
+}
+
+struct UiHStack {
+    bounds: GpuRect,
+    cursor_x: i64,
+    spacing: i64,
+    padding: i64,
+}
+
+fn ui_hstack_new(bounds: GpuRect, padding: i64, spacing: i64) -> UiHStack {
+    let start_x = bounds.x + padding;
+    return UiHStack {
+        bounds: bounds,
+        cursor_x: start_x,
+        spacing: spacing,
+        padding: padding,
+    };
+}
+
+fn ui_hstack_next(stack: &mut UiHStack, width: i64) -> GpuRect {
+    let mut h = stack.bounds.h - stack.padding * 2;
+    if h < 0 { h = 0; }
+    let r = gpu_rect(stack.cursor_x, stack.bounds.y + stack.padding, width, h);
+    stack.cursor_x = stack.cursor_x + width + stack.spacing;
+    return r;
+}
+
+// ============================================================================
+// Widgets: Panel, Label, Button, ProgressBar, Badge
+// ============================================================================
+
+fn ui_draw_panel(cmd: &mut GpuCommandBuffer, r: &GpuRect, bg: &GpuColor, border: &GpuColor, radius: i64) {
+    gpu_cmd_rounded_rect(&mut *cmd, r, radius, bg);
+    gpu_cmd_stroke_rect(&mut *cmd, r, 1, border);
+}
+
+fn ui_draw_label(cmd: &mut GpuCommandBuffer, x: i64, y: i64, text: &Slice, scale: i64, color: &GpuColor) {
+    gpu_cmd_text(&mut *cmd, x, y, text, scale, color);
+}
+
+struct UiButton {
+    rect: GpuRect,
+    hovered: bool,
+    pressed: bool,
+    clicked: bool,
+}
+
+fn ui_button_new(rect: GpuRect) -> UiButton {
+    return UiButton { rect: rect, hovered: false, pressed: false, clicked: false };
+}
+
+// Updates button state from a UiEvent; returns true if the event triggered a click.
+fn ui_button_handle_event(btn: &mut UiButton, ev: &UiEvent) -> bool {
+    btn.clicked = false;
+    let inside = gpu_rect_contains(&btn.rect, ev.x, ev.y);
+    if ev.kind == ui_event_mouse_move() {
+        btn.hovered = inside;
+        return false;
+    }
+    if ev.kind == ui_event_mouse_down() {
+        btn.hovered = inside;
+        if inside {
+            btn.pressed = true;
+        }
+        return false;
+    }
+    if ev.kind == ui_event_mouse_up() {
+        let was_pressed = btn.pressed;
+        btn.pressed = false;
+        btn.hovered = inside;
+        if was_pressed && inside {
+            btn.clicked = true;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+fn ui_button_render(cmd: &mut GpuCommandBuffer, btn: &UiButton, label: &Slice, theme: &UiTheme) {
+    if btn.pressed {
+        gpu_cmd_rounded_rect(&mut *cmd, &btn.rect, 6, &theme.accent);
+    } else if btn.hovered {
+        gpu_cmd_rounded_rect(&mut *cmd, &btn.rect, 6, &theme.primary_hover);
+    } else {
+        gpu_cmd_rounded_rect(&mut *cmd, &btn.rect, 6, &theme.primary);
+    }
+    let text_w = label.len * 12;
+    let mut tx = btn.rect.x + (btn.rect.w - text_w) / 2;
+    if tx < btn.rect.x + 8 { tx = btn.rect.x + 8; }
+    let ty = btn.rect.y + (btn.rect.h - 14) / 2;
+    gpu_cmd_text(&mut *cmd, tx, ty, label, 2, &theme.text_primary);
+}
+
+fn ui_draw_progress_bar(
+    cmd: &mut GpuCommandBuffer,
+    r: &GpuRect,
+    value: i64,
+    max_val: i64,
+    track: &GpuColor,
+    fill: &GpuColor,
+) {
+    gpu_cmd_rounded_rect(&mut *cmd, r, 4, track);
+    if max_val <= 0 || value <= 0 {
+        return;
+    }
+    let mut clamped = value;
+    if clamped > max_val { clamped = max_val; }
+    let fw = (r.w * clamped) / max_val;
+    if fw > 0 {
+        let fill_rect = gpu_rect(r.x, r.y, fw, r.h);
+        gpu_cmd_rounded_rect(&mut *cmd, &fill_rect, 4, fill);
+    }
+}
+
+fn ui_draw_badge(
+    cmd: &mut GpuCommandBuffer,
+    r: &GpuRect,
+    label: &Slice,
+    bg: &GpuColor,
+    fg: &GpuColor,
+) {
+    gpu_cmd_rounded_rect(&mut *cmd, r, 6, bg);
+    let tx = r.x + 10;
+    let ty = r.y + (r.h - 7) / 2;
+    gpu_cmd_text(&mut *cmd, tx, ty, label, 1, fg);
+}

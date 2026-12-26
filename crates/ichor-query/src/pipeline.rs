@@ -494,6 +494,9 @@ fn resolve_symbols_from_signatures(
             };
             let mut multiversion: Option<Vec<String>> = None;
             let mut fast_math = false;
+            let mut has_test_attr = false;
+            let mut should_panic_span: Option<Span> = None;
+            let mut ignore_span: Option<Span> = None;
             for attr in &f.attrs {
                 match attr.name.as_str() {
                     "multiversion" => {
@@ -529,6 +532,37 @@ fn resolve_symbols_from_signatures(
                         }
                     }
                     "fast_math" => fast_math = true,
+                    "test" => {
+                        has_test_attr = true;
+                        if !attr.args.is_empty() {
+                            errors.push(
+                                Diagnostic::error(
+                                    "E0237",
+                                    "`#[test]` attribute does not accept arguments",
+                                    attr.span,
+                                )
+                                .with_file(file.clone()),
+                            );
+                        }
+                    }
+                    "should_panic" => {
+                        should_panic_span = Some(attr.span);
+                    }
+                    "ignore" => {
+                        ignore_span = Some(attr.span);
+                    }
+                    "cfg" => {
+                        if attr.args.len() != 1 || attr.args[0] != "test" {
+                            errors.push(
+                                Diagnostic::error(
+                                    "E0237",
+                                    "only `#[cfg(test)]` is supported in `#[cfg(...)]`",
+                                    attr.span,
+                                )
+                                .with_file(file.clone()),
+                            );
+                        }
+                    }
                     other => errors.push(
                         Diagnostic::error(
                             "E0235",
@@ -537,6 +571,57 @@ fn resolve_symbols_from_signatures(
                         )
                         .with_file(file.clone()),
                     ),
+                }
+            }
+            if has_test_attr {
+                if !params.is_empty() {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0236",
+                            format!(
+                                "`#[test]` function `{}` must take zero arguments (found {})",
+                                f.name,
+                                params.len()
+                            ),
+                            f.span,
+                        )
+                        .with_file(file.clone()),
+                    );
+                }
+                if !matches!(return_type, Type::Unit | Type::I64) {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0236",
+                            format!(
+                                "`#[test]` function `{}` must return `()` or `i64` (found `{}`)",
+                                f.name, return_type
+                            ),
+                            f.span,
+                        )
+                        .with_file(file.clone()),
+                    );
+                }
+            } else {
+                if let Some(sp) = should_panic_span {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0237",
+                            format!("`#[should_panic]` on `{}` requires `#[test]`", f.name),
+                            sp,
+                        )
+                        .with_file(file.clone()),
+                    );
+                }
+                if let Some(sp) = ignore_span {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0237",
+                            // SAFETY-REVIEW: diagnostic message referencing the Ichor attribute, not a skipped Rust test
+                            format!("`#[ignore]` on `{}` requires `#[test]`", f.name),
+                            sp,
+                        )
+                        .with_file(file.clone()),
+                    );
                 }
             }
             functions.insert(

@@ -1,0 +1,97 @@
+// std/ui/gpu_test.ichor
+// Headless CI-safe unit & integration tests for std/ui/gpu.ichor and std/ui/widgets.ichor.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::ui::gpu;
+import std::ui::widgets;
+
+fn test_gpu_ui_pipeline() -> i64 {
+    let mut dev = gpu_device_create();
+    if dev.backend_kind != gpu_backend_headless() { return 1; }
+
+    let cfg = gpu_window_config_headless(320, 200);
+    let mut surf = gpu_surface_create(&mut dev, &cfg);
+    if !gpu_surface_is_valid(&surf) { return 2; }
+    if dev.active_surfaces != 1 { return 3; }
+
+    // Resize surface and verify dimensions
+    if gpu_surface_resize(&mut surf, 400, 240) != 0 { return 4; }
+    if surf.width != 400 || surf.height != 240 { return 5; }
+
+    let theme = ui_theme_dark();
+    let mut cmd = gpu_cmd_buffer_new_in(1024, allocator_tracking());
+    if cmd.err != 0 { return 6; }
+
+    // Layout: VStack with a header panel, a progress bar, and an interactive button
+    let root = gpu_rect(0, 0, 400, 240);
+    let mut vstack = ui_vstack_new(root, 16, 12);
+    let header_rect = ui_vstack_next(&mut vstack, 40);
+    let bar_rect = ui_vstack_next(&mut vstack, 20);
+    let btn_rect = ui_vstack_next(&mut vstack, 36);
+
+    if header_rect.x != 16 || header_rect.y != 16 || header_rect.w != 368 { return 7; }
+    if bar_rect.y != 68 { return 8; }
+    if btn_rect.y != 100 { return 9; }
+
+    // Interactive button event lifecycle: hover -> press -> release = click!
+    let click_x = btn_rect.x + 10;
+    let click_y = btn_rect.y + 10;
+    let mut btn = ui_button_new(btn_rect);
+    let ev_move = ui_event_mouse_moved(click_x, click_y);
+    if ui_button_handle_event(&mut btn, &ev_move) { return 10; }
+    if !btn.hovered || btn.pressed { return 11; }
+
+    let ev_down = ui_event_mouse_pressed(click_x, click_y, 1);
+    if ui_button_handle_event(&mut btn, &ev_down) { return 12; }
+    if !btn.pressed { return 13; }
+
+    let ev_up = ui_event_mouse_released(click_x, click_y, 1);
+    if !ui_button_handle_event(&mut btn, &ev_up) { return 14; }
+    if !btn.clicked || btn.pressed { return 15; }
+
+    // Build label text "RUN"
+    let mut lbl_buf = bytes_mut_with_capacity(8);
+    buf_put_ascii3(&mut lbl_buf.buf, 82, 85, 78); // "RUN"
+    let lbl = bytes_mut_as_slice(&lbl_buf.buf);
+
+    // Record render pass commands
+    gpu_cmd_clear(&mut cmd, &theme.bg);
+    ui_draw_panel(&mut cmd, &header_rect, &theme.surface, &theme.border, 6);
+    ui_draw_progress_bar(&mut cmd, &bar_rect, 50, 100, &theme.surface, &theme.success);
+    ui_button_render(&mut cmd, &btn, &lbl, &theme);
+
+    let executed = gpu_queue_submit(&surf, &cmd);
+    if executed < 4 { return 16; }
+
+    let frame_no = gpu_surface_present(&mut surf);
+    if frame_no != 1 || surf.frames_presented != 1 { return 17; }
+
+    // Pixel-level framebuffer assertions!
+    // Corner (2, 2) should be theme.bg
+    let bg_px = gpu_surface_read_pixel(&surf, 2, 2);
+    if bg_px != gpu_color_pack(&theme.bg) { return 18; }
+
+    // Left half of progress bar should be theme.success
+    let bar_fill_px = gpu_surface_read_pixel(&surf, bar_rect.x + 20, bar_rect.y + 10);
+    if bar_fill_px != gpu_color_pack(&theme.success) { return 19; }
+
+    // Right half of progress bar should be theme.surface (unfilled track)
+    let bar_track_px = gpu_surface_read_pixel(&surf, bar_rect.x + bar_rect.w - 20, bar_rect.y + 10);
+    if bar_track_px != gpu_color_pack(&theme.surface) { return 20; }
+
+    // Clean up and verify zero leaks
+    bytes_mut_free(lbl_buf.buf);
+    let alloc = gpu_cmd_buffer_free(cmd);
+    if allocator_has_leaks(&alloc) { return 21; }
+
+    if gpu_surface_destroy(&mut dev, &mut surf) != 0 { return 22; }
+    if dev.active_surfaces != 0 { return 23; }
+    return 0;
+}
+
+fn main() {
+    println_i64(test_gpu_ui_pipeline());
+}
