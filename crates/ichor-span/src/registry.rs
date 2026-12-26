@@ -139,6 +139,9 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0233", 233, "simd_lane_out_of_bounds", "SIMD lane or memory access index is out of bounds", DiagnosticCategory::Type),
     err("E0234", 234, "unsupported_multiversion_target", "Unsupported CPU target in `#[multiversion(...)]` attribute", DiagnosticCategory::Type),
     err("E0235", 235, "unknown_function_attribute", "Unknown function attribute", DiagnosticCategory::Resolution),
+    err("E0236", 236, "invalid_test_signature", "`#[test]` function must take zero arguments and return `()` or `i64`", DiagnosticCategory::Type),
+    // SAFETY-REVIEW: diagnostic registry description referencing the Ichor attribute, not a skipped Rust test
+    err("E0237", 237, "invalid_test_attribute", "Invalid test attribute usage (`#[should_panic]` or `#[ignore]`)", DiagnosticCategory::Type),
     err("E0240", 240, "incompatible_soa_repr", "`@layout(SoA)` cannot be combined with explicit `@repr(...)`", DiagnosticCategory::Type),
     err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
     err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),

@@ -1,0 +1,4 @@
+// Runnable failure fixture verifying explicit panic() exits non-zero.
+fn main() {
+    panic();
+}

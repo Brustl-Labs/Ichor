@@ -1,0 +1,12 @@
+// Runnable fixture verifying arithmetic, Box ownership, and assertions.
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn main() {
+    let b = box_new(21);
+    let total = add(*b, 21);
+    assert(total == 42);
+    assert_eq(total, 42);
+    println_i64(total);
+}
