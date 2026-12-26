@@ -1,0 +1,10 @@
+// expect-error: E0306
+// expect-substring: r1
+// OWN-11: Reading parent `mut view` while an exclusive reborrow is still active
+fn main() {
+    let mut x = 10;
+    let r1: mut view i64 = &mut x;
+    let r2: mut view i64 = &mut *r1;
+    println_i64(*r1);
+    *r2 = 20;
+}

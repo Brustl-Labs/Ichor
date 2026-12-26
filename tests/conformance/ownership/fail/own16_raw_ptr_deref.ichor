@@ -1,0 +1,8 @@
+// expect-error: E0215
+// expect-substring: dereference
+// OWN-16: Safe `.ichor` forbids raw pointer/address dereferencing
+fn main() {
+    let raw_addr: u64 = 4096;
+    let x = *raw_addr;
+    println_i64(x as i64);
+}

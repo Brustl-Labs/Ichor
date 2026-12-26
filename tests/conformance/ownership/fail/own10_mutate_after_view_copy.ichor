@@ -1,0 +1,11 @@
+// expect-error: E0307
+// expect-substring: x
+// OWN-10: Copying `view T` preserves the shared borrow on the origin after the first view expires
+fn main() {
+    let mut x = 10;
+    let r1: view i64 = &x;
+    let r2: view i64 = r1;
+    // `r1` is no longer used, but `r2` still borrows `x`!
+    x = 20;
+    println_i64(*r2);
+}

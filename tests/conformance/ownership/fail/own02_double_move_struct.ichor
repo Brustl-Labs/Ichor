@@ -1,0 +1,17 @@
+// expect-error: E0301
+// expect-substring: p
+// OWN-02: Double move of non-Copy struct (prevents double-free)
+struct Holder {
+    data: Box<i64>,
+}
+
+fn drop_holder(h: Holder) -> i64 {
+    return *h.data;
+}
+
+fn main() {
+    let p = Holder { data: box_new(42) };
+    let x = drop_holder(p);
+    let y = drop_holder(p);
+    println_i64(x + y);
+}

@@ -1,0 +1,15 @@
+// OWN-13: Returning a view derived from a function parameter is safe
+struct Pair {
+    first: i64,
+    second: i64,
+}
+
+fn get_second(p: view Pair) -> view i64 {
+    return &p.second;
+}
+
+fn main() {
+    let p = Pair { first: 1, second: 99 };
+    let v = get_second(&p);
+    println_i64(*v);
+}

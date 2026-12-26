@@ -1,0 +1,14 @@
+// OWN-03: Definite initialization with diverging branch move
+fn check_branch(flag: bool) -> i64 {
+    let b = box_new(77);
+    if flag {
+        let moved = b;
+        return *moved;
+    }
+    // Safe: the `if` branch diverged via `return`, so `b` is definitely initialized here.
+    return *b;
+}
+
+fn main() {
+    println_i64(check_branch(false));
+}

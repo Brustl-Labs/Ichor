@@ -1,0 +1,12 @@
+// OWN-02: Move semantics and valid re-initialization of mutable owner
+fn consume(b: Box<i64>) -> i64 {
+    return *b;
+}
+
+fn main() {
+    let mut b = box_new(10);
+    let x = consume(b);
+    b = box_new(32);
+    let y = consume(b);
+    println_i64(x + y);
+}

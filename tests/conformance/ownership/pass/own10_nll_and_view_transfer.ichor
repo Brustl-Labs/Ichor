@@ -1,0 +1,10 @@
+// OWN-10: Non-lexical borrow release and valid exclusive `mut view` transfer
+fn main() {
+    let mut x = 5;
+    let r1: mut view i64 = &mut x;
+    let r2: mut view i64 = r1;
+    *r2 = 15;
+    // `r2` last used above -> exclusive borrow released
+    let r3: view i64 = &x;
+    println_i64(*r3);
+}

@@ -1,0 +1,12 @@
+// expect-error: E0310
+// expect-substring: inner_val
+// OWN-14: View of an inner-scope local cannot escape into an outer-scope binding
+fn main() {
+    let outer = 1;
+    let mut r: view i64 = &outer;
+    if true {
+        let inner_val = 42;
+        r = &inner_val;
+    }
+    println_i64(*r);
+}

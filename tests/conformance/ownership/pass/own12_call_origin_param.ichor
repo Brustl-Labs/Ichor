@@ -1,0 +1,19 @@
+// OWN-12: Deterministic signature-local origin inference returning a parameter-derived view
+fn pick_max(a: view i64, b: view i64) -> view i64 {
+    if *a >= *b {
+        return a;
+    }
+    return b;
+}
+
+fn forward_max(x: view i64, y: view i64) -> view i64 {
+    let best: view i64 = pick_max(x, y);
+    return best;
+}
+
+fn main() {
+    let a = 12;
+    let b = 34;
+    let m = forward_max(&a, &b);
+    println_i64(*m);
+}

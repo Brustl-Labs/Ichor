@@ -1,0 +1,13 @@
+// OWN-08: Disjoint exclusive borrows of distinct owners in a function call
+fn swap(a: mut view i64, b: mut view i64) {
+    let tmp = *a;
+    *a = *b;
+    *b = tmp;
+}
+
+fn main() {
+    let mut x = 10;
+    let mut y = 20;
+    swap(&mut x, &mut y);
+    println_i64(x * 100 + y);
+}

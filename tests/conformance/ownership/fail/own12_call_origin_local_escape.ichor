@@ -1,0 +1,14 @@
+// expect-error: E0309
+// expect-substring: local_val
+// OWN-12: Inter-procedural signature-local origin inference catches dangling call return
+fn pick(a: view i64, b: view i64) -> view i64 {
+    return a;
+}
+
+fn bad_escape(param: view i64) -> view i64 {
+    let local_val = 99;
+    let chosen: view i64 = pick(&local_val, param);
+    return chosen;
+}
+
+fn main() {}
