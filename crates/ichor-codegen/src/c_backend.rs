@@ -510,6 +510,7 @@ fn emit_place(place: &Place) -> String {
             base,
             index,
             through_ptr,
+            ..
         } => {
             if *through_ptr {
                 format!("({})->data[{}]", emit_place(base), emit_operand(index))

@@ -33,6 +33,7 @@ fn run_ichor_test_file(rel_path: &str) -> (i32, String) {
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: None,
+        ..CompileOptions::default()
     };
 
     if let Err(diags) = compile_file(&path, &opts) {

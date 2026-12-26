@@ -1,0 +1,4 @@
+# Regression seeds for property test `prop_ownership_checker_rejects_safety_violations`
+# Replay locally with: ICHOR_PROPTEST_SEED=<seed> cargo test -p ichor-proptest prop_ownership_checker_rejects_safety_violations
+0x0badc0de12345678 # use-after-move / aliasing &mut / dangling ref regression seed
+0xfedcba9876543210 # ownership violation with surrounding bindings regression seed

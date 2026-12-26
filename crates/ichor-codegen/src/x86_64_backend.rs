@@ -76,8 +76,8 @@ fn supports_type(ty: &Type) -> bool {
 }
 
 /// Directly compiles Ichor MIR to a standalone static Linux x86_64 ELF64 executable
-/// with zero external assembler or linker invocations.
-pub fn compile_elf64(mir: &MirProgram, output_path: &Path) -> Result<(), Diagnostic> {
+/// in memory with zero external assembler, linker, or disk I/O.
+pub fn emit_elf64_bytes(mir: &MirProgram) -> Result<Vec<u8>, Diagnostic> {
     if !supports_program(mir) {
         return Err(Diagnostic::error(
             "E0410",
@@ -153,7 +153,13 @@ pub fn compile_elf64(mir: &MirProgram, output_path: &Path) -> Result<(), Diagnos
     }
 
     // 5. Wrap machine code in a minimal static ELF64 executable
-    let elf_bytes = build_elf64(&asm.code);
+    Ok(build_elf64(&asm.code))
+}
+
+/// Directly compiles Ichor MIR to a standalone static Linux x86_64 ELF64 executable
+/// with zero external assembler or linker invocations.
+pub fn compile_elf64(mir: &MirProgram, output_path: &Path) -> Result<(), Diagnostic> {
+    let elf_bytes = emit_elf64_bytes(mir)?;
     std::fs::write(output_path, &elf_bytes).map_err(|e| {
         Diagnostic::error(
             "E0413",
@@ -514,6 +520,7 @@ fn emit_place_addr_rax(
             base,
             index,
             through_ptr,
+            ..
         } => {
             emit_place_addr_rax(asm, base, local_offsets, structs);
             if *through_ptr {

@@ -1,0 +1,48 @@
+name: Fuzz Corpus Replay (ASan + UBSan)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  corpus-replay:
+    name: Replay Seed & Regression Corpora (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify clang availability
+        run: clang --version
+
+      - name: Run fuzz suite unit and grammar mutator tests
+        run: cargo test --manifest-path fuzz/Cargo.toml
+
+      - name: Replay all corpora under Rust AddressSanitizer
+        run: ./fuzz/scripts/run_fuzz.sh replay --sanitizer=asan
+
+      - name: Build and replay all targets via C-ABI under ASan + UBSan
+        env:
+          CC: clang
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=asan+ubsan --target=all
+          for bin in fuzz/out/replay/asan+ubsan/*; do
+            target="$(basename "$bin")"
+            echo "==> C-ABI ASan+UBSan replay: $target"
+            "$bin" "fuzz/corpus/$target" "fuzz/regressions/$target"
+          done
+
+      - name: Verify libFuzzer driver wiring compiles cleanly
+        env:
+          CC: clang
+        run: |
+          ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=fuzz_lexer
+          ./fuzz/scripts/build_fuzz.sh --backend=libfuzzer --sanitizer=asan+ubsan --target=fuzz_borrowck_grammar
+          ./fuzz/out/libfuzzer/asan+ubsan/fuzz_lexer -runs=0 fuzz/corpus/fuzz_lexer fuzz/regressions/fuzz_lexer
+          ./fuzz/out/libfuzzer/asan+ubsan/fuzz_borrowck_grammar -runs=0 fuzz/corpus/fuzz_borrowck_grammar fuzz/regressions/fuzz_borrowck_grammar
