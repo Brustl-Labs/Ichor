@@ -42,6 +42,10 @@ fn executor_steal_count(exec: &Executor) -> i64 {
     return task_rt_steal_count(exec.handle);
 }
 
+fn executor_reactor_backend(exec: &Executor) -> i64 {
+    return task_rt_reactor_backend(exec.handle);
+}
+
 fn executor_spawn(exec: &Executor, task_fn: u64, arg: u64) -> TaskHandle {
     return TaskHandle { handle: task_rt_spawn(exec.handle, task_fn, arg) };
 }

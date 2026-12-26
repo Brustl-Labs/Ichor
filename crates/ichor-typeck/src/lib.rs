@@ -4556,6 +4556,17 @@ impl<'a> FnChecker<'a> {
                             .map(|sig| sig.return_type.clone())
                             .unwrap_or(Type::Unit)
                     }
+                    Type::Struct(s) if self.functions.contains_key(&format!("__poll_{}", s)) => {
+                        self.structs
+                            .get(s)
+                            .and_then(|st| {
+                                st.fields
+                                    .iter()
+                                    .find(|(fname, _)| fname == "__result")
+                                    .map(|(_, fty)| fty.clone())
+                            })
+                            .unwrap_or(Type::Unit)
+                    }
                     other => {
                         self.errors.push(Diagnostic::error(
                             "E0261",
@@ -6719,6 +6730,18 @@ impl<'a> FnChecker<'a> {
                             .map(|sig| sig.return_type.clone())
                             .unwrap_or(Type::Unit);
                     }
+                    Type::Struct(s) if self.functions.contains_key(&format!("__poll_{}", s)) => {
+                        return self
+                            .structs
+                            .get(s)
+                            .and_then(|st| {
+                                st.fields
+                                    .iter()
+                                    .find(|(fname, _)| fname == "__result")
+                                    .map(|(_, fty)| fty.clone())
+                            })
+                            .unwrap_or(Type::Unit);
+                    }
                     other => {
                         self.errors.push(Diagnostic::error(
                             "E0262",
@@ -7090,7 +7113,7 @@ impl<'a> FnChecker<'a> {
             | "sync_chan_destroy" | "sync_chan_close" | "task_rt_destroy"
             | "task_rt_cancel" | "task_rt_handle_destroy" | "task_rt_waker_wake"
             | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy"
-            | "task_rt_scope_cancel" => {
+            | "task_rt_scope_cancel" | "task_rt_io_op_destroy" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Unit;
             }
@@ -7171,7 +7194,7 @@ impl<'a> FnChecker<'a> {
             }
             "sync_sem_available" | "sync_latch_count"
             | "sync_chan_len" | "task_rt_worker_count" | "task_rt_steal_count"
-            | "task_rt_join" | "task_rt_scope_task_count" => {
+            | "task_rt_join" | "task_rt_scope_task_count" | "task_rt_reactor_backend" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::I64;
             }
@@ -7184,9 +7207,60 @@ impl<'a> FnChecker<'a> {
                 return Type::I64;
             }
             "sync_chan_recv" | "sync_chan_try_recv" | "task_rt_try_join"
-            | "task_rt_block_on_poll" => {
+            | "task_rt_block_on_poll" | "task_rt_io_op_poll" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
                 return Type::I64;
+            }
+            "task_rt_io_timer_start"
+            | "task_rt_io_tcp_accept_start"
+            | "task_rt_io_tcp_connect_loopback_start" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_io_tcp_connect_start" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::U64;
+            }
+            "task_rt_io_tcp_read_start" | "task_rt_io_tcp_write_start" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::U64;
+            }
+            "task_rt_io_file_read_start" | "task_rt_io_file_write_start" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::I64, Type::U64, Type::I64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::U64;
+            }
+            "task_rt_race_two" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::U64, Type::U64, Type::U64],
+                    span,
+                );
+                return Type::Unit;
+            }
+            "task_rt_with_timeout" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::I64, Type::U64],
+                    span,
+                );
+                return Type::Unit;
             }
             "task_rt_default" => {
                 self.check_builtin_args(callee, args, &[], span);

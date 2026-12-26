@@ -1290,6 +1290,9 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_scope_spawn_blocking"
         | "task_rt_scope_cancel"
         | "task_rt_scope_join_all"
+        | "task_rt_io_op_destroy"
+        | "task_rt_race_two"
+        | "task_rt_with_timeout"
         | "rt_proc_exit" => Type::Unit,
         _ => Type::I64,
     }

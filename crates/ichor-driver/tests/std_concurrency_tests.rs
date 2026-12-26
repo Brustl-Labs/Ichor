@@ -741,4 +741,461 @@ int main(void) {
     compile_and_run_c_runtime_under_tsan("scope_1000_tasks_bounded_pool", c_preamble, c_main);
 }
 
+fn compile_ichor_c_bin(src: &str, label: &str) -> PathBuf {
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_src = workspace_root().join("target").join(format!(
+        "ichor_conc_src_{}_{}_{}.ichor",
+        label,
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&tmp_src, src).expect("write temp ichor test source");
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_conc_{}_{}_{}",
+        label,
+        std::process::id(),
+        id
+    ));
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let res = compile_file(&tmp_src, &opts);
+    let _ = std::fs::remove_file(&tmp_src);
+    if let Err(diags) = res {
+        panic!(
+            "failed to compile `{}`:\n{}",
+            label,
+            render_diagnostics(label, src, &diags)
+        );
+    }
+    bin
+}
+
+#[test]
+fn test_pending_future_parks_zero_push_global_and_block_on_wakes() {
+    let c_main = r#"
+typedef struct {
+    int64_t state;
+    int64_t result;
+    _Atomic int64_t poll_count;
+    _Atomic uint64_t saved_waker;
+    _Atomic int32_t armed;
+} park_frame_t;
+
+static int64_t poll_park_once(uint64_t frame_ptr, uint64_t waker_h) {
+    park_frame_t* f = (park_frame_t*)(uintptr_t)frame_ptr;
+    int64_t n = atomic_fetch_add_explicit(&f->poll_count, 1, memory_order_acq_rel) + 1;
+    if (n == 1) {
+        atomic_store_explicit(&f->saved_waker, waker_h, memory_order_release);
+        atomic_store_explicit(&f->armed, 1, memory_order_release);
+        return ICHOR_POLL_PENDING;
+    }
+    f->result = 42;
+    return ICHOR_POLL_READY;
+}
+
+static void* delayed_waker_thread(void* raw) {
+    park_frame_t* f = (park_frame_t*)raw;
+    while (atomic_load_explicit(&f->armed, memory_order_acquire) == 0) {
+        ichor_sync_sleep_ns(1000000LL);
+    }
+    ichor_sync_sleep_ns(15000000LL);
+    uint64_t wh = atomic_load_explicit(&f->saved_waker, memory_order_acquire);
+    ichor_task_rt_waker_wake(wh);
+    return NULL;
+}
+
+int main(void) {
+    /* 1. Verify Pending future parks with zero re-enqueue loops until Waker is invoked */
+    uint64_t rt = ichor_task_rt_create(2);
+    if (!rt) return 1;
+
+    park_frame_t pf;
+    memset(&pf, 0, sizeof(pf));
+    atomic_init(&pf.poll_count, 0);
+    atomic_init(&pf.saved_waker, 0);
+    atomic_init(&pf.armed, 0);
+
+    uint64_t th = ichor_task_rt_spawn_poll(rt, (uint64_t)(uintptr_t)poll_park_once, (uint64_t)(uintptr_t)&pf, 0);
+    while (atomic_load_explicit(&pf.armed, memory_order_acquire) == 0) {
+        ichor_sync_sleep_ns(1000000LL);
+    }
+    /* Sleep 20ms while parked: poll_count MUST stay 1 (zero push_global re-enqueue!) */
+    ichor_sync_sleep_ns(20000000LL);
+    int64_t polls_while_parked = atomic_load_explicit(&pf.poll_count, memory_order_acquire);
+    if (polls_while_parked != 1) {
+        fprintf(stderr, "expected poll_count == 1 while parked, got %lld\n", (long long)polls_while_parked);
+        ichor_task_rt_destroy(rt);
+        return 2;
+    }
+    uint64_t wh = atomic_load_explicit(&pf.saved_waker, memory_order_acquire);
+    ichor_task_rt_waker_wake(wh);
+    int64_t res = ichor_task_rt_join(th);
+    ichor_task_rt_handle_destroy(th);
+    ichor_task_rt_destroy(rt);
+    if (res != 42 || atomic_load_explicit(&pf.poll_count, memory_order_acquire) != 2) {
+        fprintf(stderr, "expected res=42, poll_count=2, got res=%lld polls=%lld\n",
+                (long long)res, (long long)atomic_load_explicit(&pf.poll_count, memory_order_acquire));
+        return 3;
+    }
+
+    /* 2. Verify block_on_poll parks calling thread and resumes immediately on wake */
+    park_frame_t bf;
+    memset(&bf, 0, sizeof(bf));
+    atomic_init(&bf.poll_count, 0);
+    atomic_init(&bf.saved_waker, 0);
+    atomic_init(&bf.armed, 0);
+
+    pthread_t waker_tid;
+    if (pthread_create(&waker_tid, NULL, delayed_waker_thread, &bf) != 0) return 4;
+    (void)ichor_task_rt_block_on_poll((uint64_t)(uintptr_t)poll_park_once, (uint64_t)(uintptr_t)&bf);
+    pthread_join(waker_tid, NULL);
+
+    if (bf.result != 42 || atomic_load_explicit(&bf.poll_count, memory_order_acquire) != 2) {
+        fprintf(stderr, "block_on_poll failed: res=%lld polls=%lld\n",
+                (long long)bf.result, (long long)atomic_load_explicit(&bf.poll_count, memory_order_acquire));
+        return 5;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("pending_parks_and_block_on_wakes", "", c_main);
+}
+
+#[test]
+fn test_async_tcp_echo_and_file_io_uring_and_epoll_fallback() {
+    let src = r#"
+import std::sync;
+import std::tasks;
+import std::net::tcp;
+import std::fs::file;
+import std::fs::async_file;
+
+async fn async_timer_check() -> i64 {
+    let t0 = monotonic_ns();
+    await sleep_async(5000000);
+    let dt = monotonic_ns() - t0;
+    if dt < 3000000 {
+        return -1;
+    }
+    return 77;
+}
+
+async fn async_echo_server(listen_fd: i64, port: i64, n_conns: i64) -> i64 {
+    let l = TcpListener { fd: listen_fd, port: port, err: 0 };
+    let mut i = 0;
+    let mut handled = 0;
+    while i < n_conns {
+        let mut s = await tcp_accept_async(&l);
+        if !tcp_stream_is_ok(&s) {
+            return -10 - i;
+        }
+        let buf = mem_alloc(16, 8);
+        let nr = await tcp_read_async(&s, buf, 8);
+        if nr != 8 {
+            mem_dealloc(buf, 16, 8);
+            tcp_stream_close(&mut s);
+            return -20 - i;
+        }
+        let v = mem_read_i64(buf, 0);
+        mem_write_i64(buf, 0, v + 1000);
+        let nw = await tcp_write_async(&s, buf, 8);
+        mem_dealloc(buf, 16, 8);
+        tcp_stream_close(&mut s);
+        if nw != 8 {
+            return -30 - i;
+        }
+        handled += 1;
+        i += 1;
+    }
+    return handled;
+}
+
+async fn async_echo_client(port: i64, id: i64) -> i64 {
+    let mut s = await tcp_connect_loopback_async(port);
+    if !tcp_stream_is_ok(&s) {
+        return -100 - id;
+    }
+    let buf = mem_alloc(16, 8);
+    mem_write_i64(buf, 0, id);
+    let nw = await tcp_write_async(&s, buf, 8);
+    if nw != 8 {
+        mem_dealloc(buf, 16, 8);
+        tcp_stream_close(&mut s);
+        return -200 - id;
+    }
+    mem_write_i64(buf, 0, 0);
+    let nr = await tcp_read_async(&s, buf, 8);
+    let echoed = mem_read_i64(buf, 0);
+    mem_dealloc(buf, 16, 8);
+    tcp_stream_close(&mut s);
+    if nr != 8 || echoed != (id + 1000) {
+        return -300 - id;
+    }
+    return 1;
+}
+
+async fn async_file_roundtrip() -> i64 {
+    let p_ptr = cstr_ptr_u64("/tmp/ichor_async_file_io_test.bin");
+    let p_len = cstr_len("/tmp/ichor_async_file_io_test.bin");
+
+    let wbuf = mem_alloc(32, 8);
+    mem_write_i64(wbuf, 0, 123456789);
+    mem_write_i64(wbuf, 1, 987654321);
+
+    let wrc = await fs_write_file_async(p_ptr, p_len, wbuf, 16);
+    mem_dealloc(wbuf, 32, 8);
+    if wrc != 0 {
+        return -1;
+    }
+
+    let fb = await fs_read_file_async(p_ptr, p_len);
+    if fb.err != 0 || fb.len != 16 {
+        fs_free_file_bytes(fb);
+        fs_remove(p_ptr, p_len);
+        return -2;
+    }
+    let v0 = mem_read_i64(fb.ptr, 0);
+    let v1 = mem_read_i64(fb.ptr, 1);
+    fs_free_file_bytes(fb);
+    fs_remove(p_ptr, p_len);
+    if v0 != 123456789 || v1 != 987654321 {
+        return -3;
+    }
+    return 1;
+}
+
+fn server_task_entry(arg: u64) -> i64 {
+    let lfd = mem_read_i64(arg, 0);
+    let port = mem_read_i64(arg, 1);
+    let n_conns = mem_read_i64(arg, 2);
+    let out_atom = mem_read_u64(arg, 3);
+    let h = block_on(async_echo_server(lfd, port, n_conns));
+    sync_atomic_store(out_atom, h, ordering_release());
+    return h;
+}
+
+fn client_task_entry(arg: u64) -> i64 {
+    let port = mem_read_i64(arg, 0);
+    let cid = mem_read_i64(arg, 1);
+    let ok_atom = mem_read_u64(arg, 2);
+    let ok = block_on(async_echo_client(port, cid));
+    if ok == 1 {
+        sync_atomic_fetch_add(ok_atom, 1, ordering_acq_rel());
+    }
+    return ok;
+}
+
+fn main() {
+    // 1. Timer future via block_on
+    let tres = block_on(async_timer_check());
+    println_i64(tres);
+
+    // 2. Async file I/O roundtrip (uses io_uring on Linux, blocking pool on fallback)
+    let fres = block_on(async_file_roundtrip());
+    println_i64(fres);
+
+    // 3. Concurrent async TCP loopback echo stress test (24 simultaneous clients)
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        println_i64(-999);
+        return;
+    }
+    let port = tcp_listener_port(&listener);
+    let n_clients = 24;
+
+    let server_out = sync_atomic_create(0);
+    let client_ok = sync_atomic_create(0);
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+
+    let srv_arg = mem_alloc(4 * 8, 8);
+    mem_write_i64(srv_arg, 0, listener.fd);
+    mem_write_i64(srv_arg, 1, port);
+    mem_write_i64(srv_arg, 2, n_clients);
+    mem_write_u64(srv_arg, 3, server_out);
+    scope_spawn(&mut sc, fn_addr(server_task_entry), srv_arg);
+
+    let cli_args = mem_alloc(n_clients * 3 * 8, 8);
+    let mut i = 0;
+    while i < n_clients {
+        let a = cli_args + ((i * 3 * 8) as u64);
+        mem_write_i64(a, 0, port);
+        mem_write_i64(a, 1, i);
+        mem_write_u64(a, 2, client_ok);
+        scope_spawn(&mut sc, fn_addr(client_task_entry), a);
+        i += 1;
+    }
+
+    let _ = scope_join_all(sc);
+    mem_dealloc(cli_args, n_clients * 3 * 8, 8);
+    mem_dealloc(srv_arg, 4 * 8, 8);
+    let backend = executor_reactor_backend(&exec);
+    executor_destroy(exec);
+    tcp_listener_close(&mut listener);
+
+    let sh = sync_atomic_load(server_out, ordering_acquire());
+    let cok = sync_atomic_load(client_ok, ordering_acquire());
+    sync_atomic_destroy(server_out);
+    sync_atomic_destroy(client_ok);
+
+    println_i64(sh);
+    println_i64(cok);
+    println_i64(backend);
+}
+"#;
+    let bin = compile_ichor_c_bin(src, "async_tcp_echo_file_io");
+
+    // Run 1: Default Linux reactor (io_uring if available, else epoll)
+    let out1 = Command::new(&bin)
+        .output_retry()
+        .expect("run async_tcp_echo_file_io (default)");
+    assert!(
+        out1.status.success(),
+        "default run failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let lines1: Vec<i64> = String::from_utf8_lossy(&out1.stdout)
+        .lines()
+        .map(|l| l.trim().parse::<i64>().expect("int line"))
+        .collect();
+    assert_eq!(lines1.len(), 5, "unexpected stdout: {:?}", lines1);
+    assert_eq!(lines1[0], 77, "async_timer_check failed");
+    assert_eq!(lines1[1], 1, "async_file_roundtrip failed (default)");
+    assert_eq!(lines1[2], 24, "async_echo_server handled count mismatch (default)");
+    assert_eq!(lines1[3], 24, "async_echo_client ok count mismatch (default)");
+    assert!(lines1[4] >= 1, "expected active reactor backend, got {}", lines1[4]);
+
+    // Run 2: Forced epoll + blocking-pool fallback via ICHOR_DISABLE_IO_URING=1
+    let out2 = Command::new(&bin)
+        .env("ICHOR_DISABLE_IO_URING", "1")
+        .output_retry()
+        .expect("run async_tcp_echo_file_io (epoll fallback)");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        out2.status.success(),
+        "epoll fallback run failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let lines2: Vec<i64> = String::from_utf8_lossy(&out2.stdout)
+        .lines()
+        .map(|l| l.trim().parse::<i64>().expect("int line"))
+        .collect();
+    assert_eq!(lines2.len(), 5, "unexpected stdout: {:?}", lines2);
+    assert_eq!(lines2[0], 77, "async_timer_check failed (fallback)");
+    assert_eq!(lines2[1], 1, "async_file_roundtrip failed (blocking pool fallback)");
+    assert_eq!(lines2[2], 24, "async_echo_server handled count mismatch (epoll fallback)");
+    assert_eq!(lines2[3], 24, "async_echo_client ok count mismatch (epoll fallback)");
+    #[cfg(target_os = "linux")]
+    assert_eq!(lines2[4], 2, "expected epoll backend (2) when ICHOR_DISABLE_IO_URING=1");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_scope_race_timeout_zero_sched_yield_and_reactor_syscalls() {
+    let has_strace = Command::new("which")
+        .arg("strace")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_strace {
+        return;
+    }
+
+    let src = r#"
+import std::sync;
+import std::tasks;
+
+fn fast_branch(arg: u64) -> i64 {
+    let _ = arg;
+    sleep_ns(2000000);
+    return 11;
+}
+
+fn slow_branch(arg: u64) -> i64 {
+    let _ = arg;
+    let mut i = 0;
+    while i < 200 {
+        if task_is_current_cancelled() {
+            return -125;
+        }
+        sleep_ns(1000000);
+        i += 1;
+    }
+    return 22;
+}
+
+fn main() {
+    let exec = executor_new(4);
+
+    // Scope join_all
+    let mut sc = scope_new(&exec);
+    scope_spawn(&mut sc, fn_addr(fast_branch), 0 as u64);
+    scope_spawn(&mut sc, fn_addr(fast_branch), 0 as u64);
+    let sr = scope_join_all(sc);
+
+    // Race two
+    let rr = race_two(&exec, fn_addr(fast_branch), 0 as u64, fn_addr(slow_branch), 0 as u64);
+
+    // Timeout
+    let tr = with_timeout(&exec, fn_addr(slow_branch), 0 as u64, 5000000);
+
+    executor_destroy(exec);
+    if sr.ok && rr.winner_idx == 0 && rr.loser_cancelled && tr.timed_out {
+        println_i64(0);
+    } else {
+        println_i64(1);
+    }
+}
+"#;
+    let bin = compile_ichor_c_bin(src, "scope_race_timeout_strace");
+
+    // 1. Default mode: expect zero sched_yield and reactor syscalls (io_uring_enter or epoll_wait)
+    let out1 = Command::new("strace")
+        .args(["-f", "-c"])
+        .arg(&bin)
+        .output()
+        .expect("strace default");
+    assert!(out1.status.success());
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "0");
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        !stderr1.contains("sched_yield"),
+        "expected zero sched_yield in scope/race/timeout, got:\n{}",
+        stderr1
+    );
+    assert!(
+        stderr1.contains("io_uring_enter") || stderr1.contains("epoll_wait"),
+        "expected reactor syscalls (io_uring_enter or epoll_wait), got:\n{}",
+        stderr1
+    );
+
+    // 2. Fallback mode (ICHOR_DISABLE_IO_URING=1): expect zero sched_yield and epoll_wait
+    let out2 = Command::new("strace")
+        .env("ICHOR_DISABLE_IO_URING", "1")
+        .args(["-f", "-c"])
+        .arg(&bin)
+        .output()
+        .expect("strace epoll fallback");
+    let _ = std::fs::remove_file(&bin);
+    assert!(out2.status.success());
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "0");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("sched_yield"),
+        "expected zero sched_yield in epoll fallback, got:\n{}",
+        stderr2
+    );
+    assert!(
+        stderr2.contains("epoll_wait"),
+        "expected epoll_wait in fallback mode, got:\n{}",
+        stderr2
+    );
+}
+
 
