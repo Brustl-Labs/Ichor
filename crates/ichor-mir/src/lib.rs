@@ -1,6 +1,7 @@
 pub mod async_lower;
 mod match_tree;
 pub mod opt;
+pub mod traps;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -301,6 +302,7 @@ pub enum Terminator {
     },
     Return(Option<Operand>),
     Unreachable,
+    Trap,
 }
 
 fn align_up(offset: usize, align: usize) -> usize {
@@ -726,13 +728,15 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
 
     async_lower::lower_async_functions(&mut structs, &mut layouts, &mut functions, typed);
 
-    MirProgram {
+    let mut mir = MirProgram {
         structs,
         layouts,
         extern_fns,
         statics,
         functions,
-    }
+    };
+    traps::lower_arithmetic_traps(&mut mir);
+    mir
 }
 
 fn eval_static_init(expr: &Expr) -> (i64, f64, bool) {

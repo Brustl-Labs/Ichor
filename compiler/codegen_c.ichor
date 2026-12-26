@@ -773,7 +773,7 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     bb_push_cstr(&mut out, "static inline void ichor_println_f64(double v) \{ printf(\"%.6f\\n\", v); \}\n");
     bb_push_cstr(&mut out, "static inline void ichor_print_bool(bool v) \{ printf(\"%s\", v ? \"true\" : \"false\"); \}\n");
     bb_push_cstr(&mut out, "static inline void ichor_println_bool(bool v) \{ printf(\"%s\\n\", v ? \"true\" : \"false\"); \}\n");
-    bb_push_cstr(&mut out, "static inline void ichor_assert(bool cond) \{ if (!cond) \{ fprintf(stderr, \"ichor verify assertion failed\\n\"); abort(); \} \}\n");
+    bb_push_cstr(&mut out, "static inline void ichor_assert(bool cond) \{ if (!cond) \{ fprintf(stderr, \"assertion failed\\n\"); exit(101); \} \}\n");
     bb_push_cstr(&mut out, "static inline void ichor_assume(bool cond) \{ (void)cond; \}\n\n");
 
     if needs_rt {

@@ -263,7 +263,9 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ast: &Ast, ex_id: i64, n
         }
     } else if kind == ex_call() {
         if bb_slice_eq_cstr(&ast.pool, a, b, "assert") && d >= 1 {
-            // If condition is 0, execute `unreachable` (0x00) trap!
+            // Trap contract (WebAssembly): core Wasm modules have no POSIX stderr/exit host ABI,
+            // so a failed assert deterministically traps via `unreachable` (opcode 0x00).
+            // Native targets (C/ELF) print "assertion failed\n" to stderr and exit with code 101.
             wasm_emit_expr(&mut *out, &mut *c, ast, ib_get(&ast.idx_list, c_arg), 1);
             bb_push_byte(&mut *out, 80); // i64.eqz -> i32
             bb_push_byte(&mut *out, 4);  // 0x04 if

@@ -535,6 +535,23 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                     _ => {}
                 }
             }
+            if let Operand::ConstBool(b) = lhs {
+                match (*op, *b) {
+                    (BinaryOp::And, true) | (BinaryOp::Or, false) => {
+                        *rval = Rvalue::Use(rhs.clone());
+                        return true;
+                    }
+                    (BinaryOp::And, false) => {
+                        *rval = Rvalue::Use(Operand::ConstBool(false));
+                        return true;
+                    }
+                    (BinaryOp::Or, true) => {
+                        *rval = Rvalue::Use(Operand::ConstBool(true));
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             // x - x == 0, x ^ x == 0 for copy locals
             if let (Operand::Copy(Place::Local(a)), Operand::Copy(Place::Local(b))) = (&*lhs, &*rhs) {
                 if a == b {
@@ -1410,7 +1427,7 @@ fn eliminate_bounds_checks(func: &mut MirFunction, addr_taken: &[bool]) -> bool 
                         any_change = true;
                     }
                 }
-                Terminator::Return(_) | Terminator::Unreachable => {}
+                Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap => {}
             }
         }
         if !any_change {
@@ -1933,6 +1950,7 @@ fn remap_terminator(term: &Terminator, local_base: usize, block_base: usize) -> 
         },
         Terminator::Return(opt) => Terminator::Return(opt.as_ref().map(|o| remap_operand(o, local_base))),
         Terminator::Unreachable => Terminator::Unreachable,
+        Terminator::Trap => Terminator::Trap,
     }
 }
 

@@ -798,3 +798,99 @@ fn main() -> i64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
+    let root = workspace_root();
+    let dir = fresh_temp_dir("selfhost_assert_contract");
+    let stage1 = dir.join("ichorc_stage1");
+    let fail_src = dir.join("assert_fail.ichor");
+    let fail_c_bin = dir.join("assert_fail_c");
+    let fail_elf_bin = dir.join("assert_fail_elf");
+    let fail_wasm = dir.join("assert_fail.wasm");
+
+    std::env::set_var("ICHOR_STD_PATH", root.join("std"));
+    compile_with_stage0(&root.join("compiler/main.ichor"), &stage1);
+
+    fs::write(
+        &fail_src,
+        "fn main() -> i64 {\n    assert(1 == 2);\n    return 0;\n}\n",
+    )
+    .expect("write assert_fail.ichor");
+
+    // 1. Self-hosted C backend: stderr diagnostic + exit(101) (not abort)
+    let c_build = Command::new(&stage1)
+        .args(["build"])
+        .arg(&fail_src)
+        .args(["-o"])
+        .arg(&fail_c_bin)
+        .output()
+        .expect("stage1 build C assert_fail");
+    assert!(
+        c_build.status.success(),
+        "Stage 1 C build failed:\n{}",
+        String::from_utf8_lossy(&c_build.stderr)
+    );
+    let c_run = Command::new(&fail_c_bin).output().expect("run assert_fail C");
+    assert_eq!(
+        c_run.status.code(),
+        Some(101),
+        "self-hosted C assert should exit 101, got {:?}",
+        c_run.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&c_run.stderr),
+        "assertion failed\n",
+        "self-hosted C assert stderr mismatch"
+    );
+
+    // 2. Self-hosted ELF64 backend: stderr diagnostic + exit(101) (not silent exit 1)
+    let elf_build = Command::new(&stage1)
+        .args(["build", "--backend=native"])
+        .arg(&fail_src)
+        .args(["-o"])
+        .arg(&fail_elf_bin)
+        .output()
+        .expect("stage1 build ELF assert_fail");
+    assert!(
+        elf_build.status.success(),
+        "Stage 1 ELF build failed:\n{}",
+        String::from_utf8_lossy(&elf_build.stderr)
+    );
+    let elf_run = Command::new(&fail_elf_bin).output().expect("run assert_fail ELF");
+    assert_eq!(
+        elf_run.status.code(),
+        Some(101),
+        "self-hosted ELF assert should exit 101, got {:?}",
+        elf_run.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&elf_run.stderr),
+        "assertion failed\n",
+        "self-hosted ELF assert stderr mismatch"
+    );
+
+    // 3. Self-hosted WebAssembly backend: documented `unreachable` (0x00) trap contract
+    let wasm_build = Command::new(&stage1)
+        .args(["build", "--emit=wasm"])
+        .arg(&fail_src)
+        .args(["-o"])
+        .arg(&fail_wasm)
+        .output()
+        .expect("stage1 build WASM assert_fail");
+    assert!(
+        wasm_build.status.success(),
+        "Stage 1 WASM build failed:\n{}",
+        String::from_utf8_lossy(&wasm_build.stderr)
+    );
+    let wasm_bytes = fs::read(&fail_wasm).expect("read assert_fail.wasm");
+    assert!(wasm_bytes.starts_with(b"\0asm"), "invalid wasm header");
+    // Sequence: i64.eqz (0x50), if void (0x04, 0x40), unreachable (0x00), end (0x0B)
+    assert!(
+        wasm_bytes.windows(5).any(|w| w == [0x50, 0x04, 0x40, 0x00, 0x0B]),
+        "self-hosted WASM assert must emit `i64.eqz; if void; unreachable; end` trap sequence"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
