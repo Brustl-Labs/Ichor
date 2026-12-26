@@ -1,0 +1,17 @@
+// category: use-after-free
+// description: Passing an inner-block local borrow to an outer scope via spawn_scoped
+// expect-error: E0604
+// expect-substring: scope
+
+fn reader(r: &i64) -> i64 {
+    return *r;
+}
+
+fn main() {
+    scope {
+        {
+            let inner: i64 = 42;
+            spawn_scoped(reader, &inner);
+        }
+    }
+}

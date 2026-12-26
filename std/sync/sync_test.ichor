@@ -84,7 +84,8 @@ fn worker_mutex_inc(arg: u64) -> i64 {
 fn test_mutex_stress() -> i64 {
     let m = mutex_new(0);
     if !mutex_try_lock(&m) { mutex_free(m); return 20; }
-    mutex_unlock(&m);
+    // SAFETY: current thread just acquired `m` via `mutex_try_lock(&m)` above.
+    unsafe { mutex_unlock(&m); }
 
     let exec = executor_new(4);
     let mut sc = scope_new(&exec);
@@ -321,12 +322,14 @@ fn rwlock_reader_worker(rw: &RwLock) -> i64 {
 fn test_rwlock_stress() -> i64 {
     let rw = rwlock_new(0);
     if !rwlock_try_write_lock(&rw) { rwlock_free(rw); return 50; }
-    rwlock_unlock(&rw);
+    // SAFETY: current thread just acquired write lock on `rw` via `rwlock_try_write_lock(&rw)`.
+    unsafe { rwlock_unlock(&rw); }
     let mut wg = rwlock_write_lock(&rw);
     rwlock_write_guard_set(&mut wg, 10);
     rwlock_write_guard_unlock(wg);
     if !rwlock_try_read_lock(&rw) { rwlock_free(rw); return 51; }
-    rwlock_unlock(&rw);
+    // SAFETY: current thread just acquired read lock on `rw` via `rwlock_try_read_lock(&rw)`.
+    unsafe { rwlock_unlock(&rw); }
     let rg = rwlock_read_lock(&rw);
     let init_v = rwlock_read_guard_get(&rg);
     rwlock_read_guard_unlock(rg);

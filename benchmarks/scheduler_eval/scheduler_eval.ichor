@@ -203,12 +203,15 @@ fn w12_coop_heavy(arg: u64) -> i64 {
 }
 
 // w13: 10,000 stackless pollable tasks (zero per-task OS stack)
-fn w13_stackless_poll(state_ptr: u64) -> i64 {
+// State layout: [0]: step (__state), [1]: __result
+fn w13_stackless_poll(state_ptr: u64, waker: u64) -> i64 {
     let step = mem_read_i64(state_ptr, 0);
     if step < 2 {
         mem_write_i64(state_ptr, 0, step + 1);
+        task_rt_waker_wake(waker);
         return 0; // Pending
     }
+    mem_write_i64(state_ptr, 1, 1);
     return 1; // Ready
 }
 
@@ -436,24 +439,26 @@ fn main() {
     println_i64(w12_ns);
 
     // ---- w13: Robustness - 10,000 stackless pollable async tasks ----
-    let states13 = mem_alloc(10000 * 8, 8);
+    let states13 = mem_alloc(10000 * 16, 8);
     let mut k13 = 0;
     while k13 < 10000 {
-        mem_write_i64(states13, k13, 0);
+        let sptr = states13 + ((k13 * 16) as u64);
+        mem_write_i64(sptr, 0, 0);
+        mem_write_i64(sptr, 1, 0);
         k13 += 1;
     }
     let t13 = monotonic_ns();
     let mut sc13 = scope_new(&exec);
     k13 = 0;
     while k13 < 10000 {
-        let sptr = states13 + ((k13 * 8) as u64);
-        let fut = future_from_raw(fn_addr(w13_stackless_poll), sptr, 8);
+        let sptr = states13 + ((k13 * 16) as u64);
+        let fut = future_from_raw(fn_addr(w13_stackless_poll), sptr, 16);
         scope_spawn_future(&mut sc13, fut);
         k13 += 1;
     }
     let jr13 = scope_join_all(sc13);
     let w13_ns = monotonic_ns() - t13;
-    mem_dealloc(states13, 10000 * 8, 8);
+    mem_dealloc(states13, 10000 * 16, 8);
     if !jr13.ok || jr13.completed != 10000 || jr13.sum != 10000 { failed = 13; }
     println_i64(w13_ns);
 
