@@ -144,6 +144,18 @@ cmd_sanitize() {
                 --workspace --exclude ichor-proptest --target "$host_triple" \
                 2>&1 | tee "$artifact_dir/rust-asan.log"
 
+            echo "==> [verify:sanitize] Running compiled .ichor stdlib tests under ASan+UBSan and TSan"
+            cargo test -p ichor-driver \
+                --test std_collections_tests \
+                --test std_io_tests \
+                --test std_concurrency_tests \
+                --test concurrency_soundness_tests \
+                2>&1 | tee "$artifact_dir/std-ichor-sanitizers.log"
+
+            echo "==> [verify:sanitize] Running compiled .ichor stdlib property tests under ASan+UBSan"
+            ICHOR_PROPTEST_PERSIST=0 cargo test -p ichor-proptest \
+                2>&1 | tee "$artifact_dir/proptest-ichor-asan.log"
+
             echo "==> [verify:sanitize] Building C-ABI fuzz replay targets under ASan+UBSan (target=${target})"
             ./fuzz/scripts/build_fuzz.sh --backend=replay --sanitizer=asan+ubsan --target="$target" \
                 2>&1 | tee "$artifact_dir/c-abi-build.log"

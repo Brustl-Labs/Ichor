@@ -26,6 +26,7 @@ jobs:
           - fuzz_std_numeric
           - fuzz_std_format
           - fuzz_std_collections
+          - fuzz_std_ichor
           - fuzz_typeck_grammar
           - fuzz_borrowck_grammar
           - fuzz_codegen_grammar
@@ -96,6 +97,7 @@ jobs:
           - fuzz_std_numeric
           - fuzz_std_format
           - fuzz_std_collections
+          - fuzz_std_ichor
           - fuzz_typeck_grammar
           - fuzz_borrowck_grammar
           - fuzz_codegen_grammar

@@ -389,6 +389,7 @@ fn execute_unit_test(
         pgo: compile_options.pgo.clone(),
         target: compile_options.target.clone(),
         linker: compile_options.linker.clone(),
+        sanitizer: compile_options.sanitizer,
         overflow_checks: compile_options.overflow_checks,
     };
 

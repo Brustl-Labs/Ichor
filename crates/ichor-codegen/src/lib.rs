@@ -52,6 +52,83 @@ pub enum PgoMode {
     Use(PathBuf),
 }
 
+/// Sanitizer instrumentation profile for C-backend compilation and linking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum SanitizerMode {
+    #[default]
+    None,
+    /// AddressSanitizer (`-fsanitize=address`).
+    Address,
+    /// UndefinedBehaviorSanitizer (`-fsanitize=undefined -fno-sanitize-recover=all`).
+    Undefined,
+    /// Combined AddressSanitizer + UndefinedBehaviorSanitizer.
+    AddressAndUndefined,
+    /// ThreadSanitizer (`-fsanitize=thread`).
+    Thread,
+}
+
+impl SanitizerMode {
+    pub fn is_enabled(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" => Ok(Self::None),
+            "asan" | "address" => Ok(Self::Address),
+            "ubsan" | "undefined" => Ok(Self::Undefined),
+            "asan+ubsan" | "address+undefined" | "ubsan+asan" | "undefined+address" => {
+                Ok(Self::AddressAndUndefined)
+            }
+            "tsan" | "thread" => Ok(Self::Thread),
+            other => Err(format!(
+                "unsupported sanitizer `{}` (supported: none, asan, ubsan, asan+ubsan, tsan)",
+                other
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Address => "asan",
+            Self::Undefined => "ubsan",
+            Self::AddressAndUndefined => "asan+ubsan",
+            Self::Thread => "tsan",
+        }
+    }
+
+    pub fn compiler_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Address => &["-fsanitize=address", "-fno-omit-frame-pointer", "-g"],
+            Self::Undefined => &[
+                "-fsanitize=undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+                "-g",
+            ],
+            Self::AddressAndUndefined => &[
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+                "-g",
+            ],
+            Self::Thread => &["-fsanitize=thread", "-fno-omit-frame-pointer", "-g"],
+        }
+    }
+
+    pub fn link_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Address => &["-fsanitize=address"],
+            Self::Undefined => &["-fsanitize=undefined"],
+            Self::AddressAndUndefined => &["-fsanitize=address,undefined"],
+            Self::Thread => &["-fsanitize=thread"],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConfig {
     /// Static target CPU selection (`-C target-cpu=...`, e.g., `native`, `x86-64`).
@@ -108,6 +185,8 @@ pub struct CodegenOptions {
     pub target: TargetConfig,
     /// Optional explicit linker override (`--linker=<name|path>`, `ICHOR_LINKER`, or `ichor.toml`).
     pub linker: Option<String>,
+    /// Optional C-backend sanitizer instrumentation profile (ASan, UBSan, ASan+UBSan, TSan).
+    pub sanitizer: SanitizerMode,
     /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
     pub overflow_checks: Option<bool>,
 }
@@ -128,6 +207,7 @@ impl Default for CodegenOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            sanitizer: SanitizerMode::None,
             overflow_checks: None,
         }
     }
@@ -231,16 +311,28 @@ pub fn compile_to_executable(
     };
 
     let chosen = match options.backend {
-        Backend::Native => Backend::Native,
+        Backend::Native => {
+            if options.sanitizer.is_enabled() {
+                return Err(Diagnostic::error(
+                    "E0405",
+                    format!(
+                        "native backend does not support sanitizer `{}`; use `--backend=c` or `--backend=auto`",
+                        options.sanitizer.as_str()
+                    ),
+                    Span::dummy(),
+                ));
+            }
+            Backend::Native
+        }
         Backend::Cranelift => {
-            if uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
                 Backend::C
             } else {
                 Backend::Cranelift
             }
         }
         Backend::Llvm => {
-            if uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
                 Backend::C
             } else {
                 Backend::Llvm
@@ -248,7 +340,7 @@ pub fn compile_to_executable(
         }
         Backend::C => Backend::C,
         Backend::Auto => {
-            if uses_c_runtime_intrinsics(mir) {
+            if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
                 Backend::C
             } else if program_requires_llvm(mir, &options.target) {
                 Backend::Llvm
@@ -338,6 +430,7 @@ pub fn compile_to_executable(
                 overflow_checks,
                 &options.target,
                 &resolved,
+                options.sanitizer,
             )?;
             Ok(CodegenResult {
                 backend: Backend::C,
