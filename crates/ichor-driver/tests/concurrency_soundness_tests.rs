@@ -585,7 +585,7 @@ fn main() {
     }
 
     let output = Command::new(&bin)
-        .output()
+        .output_retry()
         .expect("failed to execute async scope test binary");
     let _ = std::fs::remove_file(&bin);
     assert_eq!(output.status.code(), Some(0));

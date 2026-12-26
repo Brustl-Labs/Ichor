@@ -634,7 +634,7 @@ int main(void) {
     let run_out = Command::new(&bin_path)
         .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
         .env("UBSAN_OPTIONS", "halt_on_error=1")
-        .output()
+        .output_retry()
         .expect("run ASan CancelToken harness");
     let _ = std::fs::remove_file(&bin_path);
     assert_eq!(
