@@ -72,6 +72,10 @@ During MIR lowering (`ichor-mir`), every live local of type `Box<T>` (or a struc
    - Emits strict C11 with `restrict` qualifiers on `&mut T` parameters (guaranteed sound by `ichor-borrowck`'s aliasing XOR mutability check!), value-wrapped fixed arrays, and zero-overhead struct layouts.
    - Delegates register allocation, inlining, and SIMD auto-vectorization to `clang -O3` / `gcc -O3`, achieving C/Rust-level runtime speed.
 
+## Memory Layout & IR Aliasing Contract
+
+See [docs/layout-and-ir-aliasing.md](layout-and-ir-aliasing.md) for the normative specification of Ichor's default ABI-free struct layout, niche packing, `@repr(C)` / `@repr(packed)` / `@align(N)` / `@layout(SoA)` attributes, compile-time layout intrinsics (`size_of`, `align_of`, `offset_of`), `--emit=layout`, full monomorphization, zero-cost iterator lowering, and Ownership-to-LLVM IR aliasing metadata (`noalias`, `dereferenceable`, `nonnull`, `noundef`).
+
 ## Roadmap Toward Next Milestones
 
 - Register allocator + SSA optimizations (GVN, LICM, inlining) in the direct x86\_64 backend to combine sub-millisecond compilation with `-O3`-class runtime speed.

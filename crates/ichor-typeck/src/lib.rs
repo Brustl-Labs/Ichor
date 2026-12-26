@@ -70,6 +70,7 @@ impl fmt::Display for Type {
 #[derive(Debug, Clone)]
 pub struct StructInfo {
     pub name: String,
+    pub attrs: StructAttrs,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
@@ -108,6 +109,7 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
                     s.name.clone(),
                     StructInfo {
                         name: s.name.clone(),
+                        attrs: s.attrs.clone(),
                         fields: Vec::new(),
                         span: s.span,
                     },
@@ -128,6 +130,51 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
             }
             if let Some(info) = structs.get_mut(&s.name) {
                 info.fields = resolved_fields;
+            }
+        }
+    }
+
+    // Pass 1b.5: validate struct layout attributes (@layout(SoA), @repr(C), @align(N))
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            if let Some(align) = s.attrs.align {
+                if align == 0 || (align & (align - 1)) != 0 {
+                    errors.push(Diagnostic::error(
+                        "E0242",
+                        format!(
+                            "`@align({})` on struct `{}` requires a positive power-of-two alignment",
+                            align, s.name
+                        ),
+                        s.span,
+                    ));
+                }
+            }
+            if s.attrs.layout_soa {
+                if s.attrs.repr == ReprKind::C || s.attrs.repr == ReprKind::Packed {
+                    errors.push(Diagnostic::error(
+                        "E0240",
+                        format!(
+                            "struct `{}` cannot combine `@layout(SoA)` with `@repr({})`",
+                            s.name,
+                            if s.attrs.repr == ReprKind::C { "C" } else { "packed" }
+                        ),
+                        s.span,
+                    ));
+                }
+                if let Some(info) = structs.get(&s.name) {
+                    for (fname, fty) in &info.fields {
+                        if type_violates_soa(&s.name, fty, &structs, &mut std::collections::HashSet::new()) {
+                            errors.push(Diagnostic::error(
+                                "E0241",
+                                format!(
+                                    "`@layout(SoA)` struct `{}` cannot contain reference or self-referential field `{}: {}`",
+                                    s.name, fname, fty
+                                ),
+                                s.span,
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -237,22 +284,63 @@ pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>>
     }
 }
 
+fn resolve_named_type(
+    name: &str,
+    structs: &HashMap<String, StructInfo>,
+    span: Span,
+) -> Result<Type, Diagnostic> {
+    match name {
+        "i64" => Ok(Type::I64),
+        "i32" => Ok(Type::I32),
+        "u64" => Ok(Type::U64),
+        "f64" => Ok(Type::F64),
+        "bool" => Ok(Type::Bool),
+        other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
+        other => Err(Diagnostic::error(
+            "E0202",
+            format!("unknown type `{}`", other),
+            span,
+        )),
+    }
+}
+
+/// Returns `true` if `ty` contains a reference (`&T` / `&mut T`) or a self-referential
+/// cycle back to `root_struct` (directly or via `Box<T>` / nested structs), which is
+/// prohibited in `@layout(SoA)` types.
+fn type_violates_soa(
+    root_struct: &str,
+    ty: &Type,
+    structs: &HashMap<String, StructInfo>,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
+    match ty {
+        Type::Ref { .. } => true,
+        Type::Box(inner) => type_violates_soa(root_struct, inner, structs, visited),
+        Type::Array { elem, .. } => type_violates_soa(root_struct, elem, structs, visited),
+        Type::Struct(name) => {
+            if name == root_struct {
+                return true;
+            }
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            if let Some(info) = structs.get(name) {
+                for (_, fty) in &info.fields {
+                    if type_violates_soa(root_struct, fty, structs, visited) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {
     match &ty.kind {
         TypeExprKind::Unit => Ok(Type::Unit),
-        TypeExprKind::Named(name) => match name.as_str() {
-            "i64" => Ok(Type::I64),
-            "i32" => Ok(Type::I32),
-            "u64" => Ok(Type::U64),
-            "f64" => Ok(Type::F64),
-            "bool" => Ok(Type::Bool),
-            other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
-            other => Err(Diagnostic::error(
-                "E0202",
-                format!("unknown type `{}`", other),
-                ty.span,
-            )),
-        },
+        TypeExprKind::Named(name) => resolve_named_type(name, structs, ty.span),
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
             mutable: *mutable,
             inner: Box::new(resolve_type(inner, structs)?),
@@ -856,6 +944,78 @@ impl<'a> FnChecker<'a> {
                 }
                 let inner = self.check_expr(&args[0], None);
                 return Type::Box(Box::new(inner));
+            }
+            "size_of" | "align_of" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`{}` expects 1 type argument, found {}", callee, args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(type_name) => {
+                        if resolve_named_type(type_name, self.structs, args[0].span).is_err() {
+                            self.errors.push(Diagnostic::error(
+                                "E0203",
+                                format!("unknown type `{}` in `{}`", type_name, callee),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!("`{}` expects a type name", callee),
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
+            "offset_of" => {
+                if args.len() != 2 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!(
+                            "`offset_of` expects 2 arguments (StructType, field), found {}",
+                            args.len()
+                        ),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match (&args[0].kind, &args[1].kind) {
+                    (ExprKind::Ident(struct_name), ExprKind::Ident(field_name)) => {
+                        if let Some(sinfo) = self.structs.get(struct_name) {
+                            if !sinfo.fields.iter().any(|(f, _)| f == field_name) {
+                                self.errors.push(Diagnostic::error(
+                                    "E0215",
+                                    format!(
+                                        "struct `{}` has no field `{}` in `offset_of`",
+                                        struct_name, field_name
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0203",
+                                format!("unknown struct `{}` in `offset_of`", struct_name),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`offset_of` expects `(StructName, field_name)` identifiers",
+                            span,
+                        ));
+                    }
+                }
+                return Type::I64;
             }
             "mem_alloc" => {
                 self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);

@@ -62,6 +62,7 @@ pub enum TokenKind {
     ColonColon,
     Semi,
     Dot,
+    At,
 
     Eof,
 }
@@ -156,6 +157,10 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             b'.' => {
                 tokens.push(Token { kind: TokenKind::Dot, span: Span::new(pos, pos + 1) });
+                pos += 1;
+            }
+            b'@' => {
+                tokens.push(Token { kind: TokenKind::At, span: Span::new(pos, pos + 1) });
                 pos += 1;
             }
             b'%' => {
@@ -397,8 +402,16 @@ mod tests {
     }
 
     #[test]
+    fn lexes_layout_attributes() {
+        let src = "@repr(C) @align(64) @layout(SoA) struct Foo { a: i64 }";
+        let tokens = lex(src).unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::At);
+        assert_eq!(tokens[1].kind, TokenKind::Ident("repr".into()));
+    }
+
+    #[test]
     fn rejects_invalid_character() {
-        let res = lex("fn main() { @ }");
+        let res = lex("fn main() { $ }");
         assert!(res.is_err());
     }
 }

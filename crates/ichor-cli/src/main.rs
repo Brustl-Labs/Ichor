@@ -22,7 +22,7 @@ fn print_usage() {
          \t--lto=none|thin                           Link-time optimization for LLVM backend\n\
          \t--pgo-generate[=<dir>]                    Enable PGO profile generation (LLVM backend)\n\
          \t--pgo-use=<path>                          Enable PGO profile use (LLVM backend)\n\
-         \t--emit=tokens|ast|mir|c|llvm-ir|ll|clif   Emit intermediate representation instead of binary\n\
+         \t--emit=tokens|ast|mir|layout|c|llvm-ir|ll|clif Emit intermediate representation or type layouts\n\
          \t--cache                                   Enable content-addressed incremental binary cache\n\
          \t--timings                                 Print per-phase compilation timings\n\
          \t-h, --help                                Show this help message"
@@ -122,6 +122,7 @@ fn main() -> ExitCode {
                 "tokens" => EmitKind::Tokens,
                 "ast" => EmitKind::Ast,
                 "mir" => EmitKind::Mir,
+                "layout" | "layouts" => EmitKind::Layout,
                 "c" => EmitKind::C,
                 "llvm-ir" | "ll" => EmitKind::LlvmIr,
                 "clif" => EmitKind::Clif,

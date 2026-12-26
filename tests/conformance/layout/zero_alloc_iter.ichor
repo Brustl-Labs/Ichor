@@ -1,0 +1,41 @@
+// Conformance fixture: Zero-allocation iterator over a contiguous array slice.
+// Must compile without any heap allocation (@malloc) or virtual dispatch.
+
+struct SliceIter {
+    pos: i64,
+    end: i64,
+}
+
+fn iter_new(len: i64) -> SliceIter {
+    return SliceIter { pos: 0, end: len };
+}
+
+fn iter_has_next(it: &SliceIter) -> bool {
+    return it.pos < it.end;
+}
+
+fn iter_next_index(it: &mut SliceIter) -> i64 {
+    let idx = it.pos;
+    it.pos = idx + 1;
+    return idx;
+}
+
+fn transform_and_sum(data: &[i64; 8]) -> i64 {
+    let mut it = iter_new(8);
+    let mut acc: i64 = 0;
+    while iter_has_next(&it) {
+        let i = iter_next_index(&mut it);
+        let v = data[i];
+        if v > 2 {
+            acc = acc + (v * 2);
+        }
+    }
+    return acc;
+}
+
+fn main() -> i64 {
+    let arr: [i64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let result = transform_and_sum(&arr);
+    println_i64(result);
+    return 0;
+}

@@ -1,0 +1,30 @@
+// Conformance fixture: Ownership-to-LLVM IR aliasing metadata verification.
+// Verifies noalias, dereferenceable, nonnull, noundef, and readonly on &mut T, &T, Box<T>, and _sret.
+
+struct Vec4 {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+fn saxpy_vec4(dst: &mut Vec4, src: &Vec4, alpha: f64) {
+    dst.x = dst.x + alpha * src.x;
+    dst.y = dst.y + alpha * src.y;
+    dst.z = dst.z + alpha * src.z;
+    dst.w = dst.w + alpha * src.w;
+}
+
+fn consume_box(b: Box<Vec4>) -> Vec4 {
+    return *b;
+}
+
+fn main() -> i64 {
+    let mut a = Vec4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 };
+    let b = Vec4 { x: 2.0, y: 3.0, z: 4.0, w: 5.0 };
+    saxpy_vec4(&mut a, &b, 2.0);
+    let boxed = box_new(a);
+    let out = consume_box(boxed);
+    println_f64(out.x + out.y + out.z + out.w);
+    return 0;
+}

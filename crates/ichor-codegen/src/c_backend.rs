@@ -67,8 +67,33 @@ pub fn generate_c(mir: &MirProgram) -> String {
     // Define structs in topological order (value-embedded struct fields defined before containers)
     let ordered_structs = topo_sort_structs(&mir.structs, &struct_map);
     for s in &ordered_structs {
-        let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
-        if s.fields.is_empty() {
+        let sl = mir.layouts.get(&s.name);
+        let is_packed = sl.map(|l| l.repr == ichor_ast::ReprKind::Packed).unwrap_or(false);
+        let explicit_align = sl.and_then(|l| l.explicit_align);
+        if is_packed {
+            let _ = writeln!(out, "struct __attribute__((packed)) ichor_struct_{} {{", s.name);
+        } else {
+            let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
+        }
+        if let Some(layout) = sl {
+            if layout.fields.is_empty() {
+                if let Some(a) = explicit_align {
+                    let _ = writeln!(out, "    _Alignas({}) uint8_t _empty;", a);
+                } else {
+                    out.push_str("    uint8_t _empty;\n");
+                }
+            } else {
+                for (i, fl) in layout.fields.iter().enumerate() {
+                    if i == 0 {
+                        if let Some(a) = explicit_align {
+                            let _ = writeln!(out, "    _Alignas({}) {} {};", a, c_type(&fl.ty), fl.name);
+                            continue;
+                        }
+                    }
+                    let _ = writeln!(out, "    {} {};", c_type(&fl.ty), fl.name);
+                }
+            }
+        } else if s.fields.is_empty() {
             out.push_str("    uint8_t _empty;\n");
         } else {
             for (fname, fty) in &s.fields {
