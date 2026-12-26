@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-pub use fmt::{format_path, format_source, FormatReport};
+pub use fmt::{
+    format_path, format_path_with_config, format_source, format_source_with_config, FormatConfig,
+    FormatReport,
+};
 
 pub use guide::{
     find_guide, list_guides, parse_guide_sections, render_guide_json, render_guide_list_json,

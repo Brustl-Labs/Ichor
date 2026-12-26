@@ -36,7 +36,7 @@ fn main() {
     buf_put_ascii4(&mut ins.buf, 116, 32, 86, 65); // t VA
     buf_put_ascii4(&mut ins.buf, 76, 85, 69, 83); // LUES
     buf_put_ascii4(&mut ins.buf, 40, 63, 44, 32); // (?, 
-    buf_put_ascii2(&mut ins.buf, 63, 41);         // ?)
+    buf_put_ascii2(&mut ins.buf, 63, 41); // ?)
     let ins_s = bytes_mut_as_slice(&ins.buf);
     let mut stmt = sqlite_prepare(&conn, &ins_s);
 
@@ -60,7 +60,7 @@ fn main() {
     buf_put_ascii4(&mut sel.buf, 85, 77, 40, 112); // UM(p
     buf_put_ascii4(&mut sel.buf, 116, 115, 41, 32); // ts) 
     buf_put_ascii4(&mut sel.buf, 70, 82, 79, 77); // FROM
-    buf_put_ascii2(&mut sel.buf, 32, 116);         //  t
+    buf_put_ascii2(&mut sel.buf, 32, 116); //  t
     let sel_s = bytes_mut_as_slice(&sel.buf);
     let mut q = sqlite_prepare(&conn, &sel_s);
     let mut total = 0;

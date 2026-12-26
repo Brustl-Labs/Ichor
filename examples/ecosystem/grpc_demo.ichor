@@ -19,7 +19,7 @@ fn main() {
     // Unary RPC: /kv/mul {field1=6, field2=7} -> {field1=42}
     let mut mpath = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut mpath.buf, 47, 107, 118, 47); // /kv/
-    buf_put_ascii3(&mut mpath.buf, 109, 117, 108);    // mul
+    buf_put_ascii3(&mut mpath.buf, 109, 117, 108); // mul
     let mpath_s = bytes_mut_as_slice(&mpath.buf);
 
     let mut req_pb = bytes_mut_with_capacity(32);

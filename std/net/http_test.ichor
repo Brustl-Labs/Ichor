@@ -28,15 +28,15 @@ fn test_http_loopback_roundtrip() -> i64 {
     tcp_set_timeout_ms(&server_conn, 2000);
 
     let mut path_buf = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut path_buf.buf, 47, 97, 112, 105);   // /api
-    buf_put_ascii4(&mut path_buf.buf, 47, 101, 99, 104);   // /ech
-    bytes_mut_put_u8(&mut path_buf.buf, 111);              // o
+    buf_put_ascii4(&mut path_buf.buf, 47, 97, 112, 105); // /api
+    buf_put_ascii4(&mut path_buf.buf, 47, 101, 99, 104); // /ech
+    bytes_mut_put_u8(&mut path_buf.buf, 111); // o
     let path = bytes_mut_as_slice(&path_buf.buf);
 
     let mut host_buf = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut host_buf.buf, 49, 50, 55, 46);     // 127.
-    buf_put_ascii4(&mut host_buf.buf, 48, 46, 48, 46);     // 0.0.
-    bytes_mut_put_u8(&mut host_buf.buf, 49);               // 1
+    buf_put_ascii4(&mut host_buf.buf, 49, 50, 55, 46); // 127.
+    buf_put_ascii4(&mut host_buf.buf, 48, 46, 48, 46); // 0.0.
+    bytes_mut_put_u8(&mut host_buf.buf, 49); // 1
     let host = bytes_mut_as_slice(&host_buf.buf);
 
     let mut ct_buf = bytes_mut_with_capacity(24);
@@ -180,7 +180,7 @@ fn test_http_security_and_errors() -> i64 {
     // 1. CRLF injection in path
     let mut bad_path = bytes_mut_with_capacity(32);
     buf_put_ascii4(&mut bad_path.buf, 47, 111, 107, 13); // /ok\r
-    buf_put_ascii4(&mut bad_path.buf, 10, 88, 58, 49);   // \nX:1
+    buf_put_ascii4(&mut bad_path.buf, 10, 88, 58, 49); // \nX:1
     let bad_path_s = bytes_mut_as_slice(&bad_path.buf);
 
     let mut ok_host = bytes_mut_with_capacity(16);
@@ -287,7 +287,7 @@ fn test_http_chunked_and_keep_alive() -> i64 {
 
     let mut path1 = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path1.buf, 47, 99, 104, 117); // /chu
-    buf_put_ascii2(&mut path1.buf, 110, 107);         // nk
+    buf_put_ascii2(&mut path1.buf, 110, 107); // nk
     let path1_s = bytes_mut_as_slice(&path1.buf);
 
     let mut host = bytes_mut_with_capacity(16);
@@ -299,13 +299,20 @@ fn test_http_chunked_and_keep_alive() -> i64 {
 
     // ---- Request 1: Transfer-Encoding: chunked + Connection: keep-alive ----
     let mut req1_wire = bytes_mut_with_capacity(256);
-    if http_write_request_chunked_head(&mut req1_wire.buf, http_method_post(), &path1_s, &host_s, &empty, true) != 0 {
+    if http_write_request_chunked_head(
+        &mut req1_wire.buf,
+        http_method_post(),
+        &path1_s,
+        &host_s,
+        &empty,
+        true
+    ) != 0 {
         return 44;
     }
     let mut c1 = bytes_mut_with_capacity(8);
     buf_put_ascii4(&mut c1.buf, 72, 101, 108, 108); // Hell
     let mut c2 = bytes_mut_with_capacity(8);
-    buf_put_ascii4(&mut c2.buf, 111, 33, 50, 48);   // o!20
+    buf_put_ascii4(&mut c2.buf, 111, 33, 50, 48); // o!20
     http_encode_chunk(&mut req1_wire.buf, &bytes_mut_as_slice(&c1.buf));
     http_encode_chunk(&mut req1_wire.buf, &bytes_mut_as_slice(&c2.buf));
     http_encode_chunk_end(&mut req1_wire.buf);
@@ -352,7 +359,15 @@ fn test_http_chunked_and_keep_alive() -> i64 {
 
     // ---- Request 2 on the SAME TCP connection: GET with Connection: close ----
     let mut req2_wire = bytes_mut_with_capacity(128);
-    if http_write_request_ex(&mut req2_wire.buf, http_method_get(), &path1_s, &host_s, &empty, &empty, false) != 0 {
+    if http_write_request_ex(
+        &mut req2_wire.buf,
+        http_method_get(),
+        &path1_s,
+        &host_s,
+        &empty,
+        &empty,
+        false
+    ) != 0 {
         return 57;
     }
     if tcp_write_all(&client, &bytes_mut_as_slice(&req2_wire.buf)) <= 0 { return 58; }

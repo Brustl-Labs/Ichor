@@ -415,27 +415,73 @@ fn poll_engine_prep_nop(e: &mut PollEngine, user_data: u64) -> i64 {
     return poll_engine_push_sqe(&mut *e, 1, -1, 0 as u64, 0, 0, 0, user_data);
 }
 
-fn poll_engine_prep_read(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_read(
+    e: &mut PollEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 2, fd, buf_ptr, len, offset, 0, user_data);
 }
 
-fn poll_engine_prep_write(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_write(
+    e: &mut PollEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 3, fd, buf_ptr, len, offset, 0, user_data);
 }
 
-fn poll_engine_prep_readv(e: &mut PollEngine, fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_readv(
+    e: &mut PollEngine,
+    fd: i64,
+    ptrs_arr: u64,
+    lens_arr: u64,
+    count: i64,
+    offset: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 4, fd, ptrs_arr, lens_arr as i64, offset, count, user_data);
 }
 
-fn poll_engine_prep_writev(e: &mut PollEngine, fd: i64, ptrs_arr: u64, lens_arr: u64, count: i64, offset: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_writev(
+    e: &mut PollEngine,
+    fd: i64,
+    ptrs_arr: u64,
+    lens_arr: u64,
+    count: i64,
+    offset: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 5, fd, ptrs_arr, lens_arr as i64, offset, count, user_data);
 }
 
-fn poll_engine_prep_read_fixed(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, buf_idx: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_read_fixed(
+    e: &mut PollEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    buf_idx: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 6, fd, buf_ptr, len, offset, buf_idx, user_data);
 }
 
-fn poll_engine_prep_write_fixed(e: &mut PollEngine, fd: i64, buf_ptr: u64, len: i64, offset: i64, buf_idx: i64, user_data: u64) -> i64 {
+fn poll_engine_prep_write_fixed(
+    e: &mut PollEngine,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    offset: i64,
+    buf_idx: i64,
+    user_data: u64
+) -> i64 {
     return poll_engine_push_sqe(&mut *e, 7, fd, buf_ptr, len, offset, buf_idx, user_data);
 }
 

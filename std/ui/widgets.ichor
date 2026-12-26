@@ -21,17 +21,17 @@ struct UiTheme {
 
 fn ui_theme_dark() -> UiTheme {
     return UiTheme {
-        bg: gpu_rgb(15, 23, 42),             // #0F172A Slate 900
-        surface: gpu_rgb(30, 41, 59),        // #1E293B Slate 800
-        card: gpu_rgb(38, 51, 74),           // #26334A Card
-        border: gpu_rgb(71, 85, 105),        // #475569 Slate 600
-        primary: gpu_rgb(99, 102, 241),      // #6366F1 Indigo 500
+        bg: gpu_rgb(15, 23, 42), // #0F172A Slate 900
+        surface: gpu_rgb(30, 41, 59), // #1E293B Slate 800
+        card: gpu_rgb(38, 51, 74), // #26334A Card
+        border: gpu_rgb(71, 85, 105), // #475569 Slate 600
+        primary: gpu_rgb(99, 102, 241), // #6366F1 Indigo 500
         primary_hover: gpu_rgb(129, 140, 248), // #818CF8 Indigo 400
-        accent: gpu_rgb(56, 189, 248),       // #38BDF8 Sky 400
-        success: gpu_rgb(34, 197, 94),       // #22C55E Green 500
-        warning: gpu_rgb(245, 158, 11),      // #F59E0B Amber 500
-        text_primary: gpu_rgb(248, 250, 252),// #F8FAFC Slate 50
-        text_muted: gpu_rgb(148, 163, 184),  // #94A3B8 Slate 400
+        accent: gpu_rgb(56, 189, 248), // #38BDF8 Sky 400
+        success: gpu_rgb(34, 197, 94), // #22C55E Green 500
+        warning: gpu_rgb(245, 158, 11), // #F59E0B Amber 500
+        text_primary: gpu_rgb(248, 250, 252), // #F8FAFC Slate 50
+        text_muted: gpu_rgb(148, 163, 184), // #94A3B8 Slate 400
     };
 }
 
@@ -93,12 +93,25 @@ fn ui_hstack_next(stack: &mut UiHStack, width: i64) -> GpuRect {
 // Widgets: Panel, Label, Button, ProgressBar, Badge
 // ============================================================================
 
-fn ui_draw_panel(cmd: &mut GpuCommandBuffer, r: &GpuRect, bg: &GpuColor, border: &GpuColor, radius: i64) {
+fn ui_draw_panel(
+    cmd: &mut GpuCommandBuffer,
+    r: &GpuRect,
+    bg: &GpuColor,
+    border: &GpuColor,
+    radius: i64
+) {
     gpu_cmd_rounded_rect(&mut *cmd, r, radius, bg);
     gpu_cmd_stroke_rect(&mut *cmd, r, 1, border);
 }
 
-fn ui_draw_label(cmd: &mut GpuCommandBuffer, x: i64, y: i64, text: &Slice, scale: i64, color: &GpuColor) {
+fn ui_draw_label(
+    cmd: &mut GpuCommandBuffer,
+    x: i64,
+    y: i64,
+    text: &Slice,
+    scale: i64,
+    color: &GpuColor
+) {
     gpu_cmd_text(&mut *cmd, x, y, text, scale, color);
 }
 

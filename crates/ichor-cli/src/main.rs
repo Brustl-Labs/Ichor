@@ -394,7 +394,7 @@ fn print_usage() {
          \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor test  [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
-         \tichor fmt   [path...] [--check] [--diff] [--stdin] [--format text|json]\n\
+         \tichor fmt   [path...] [--check] [--diff] [--stdin] [--config <path>] [--format text|json]\n\
          \tichor lint  [path...] [--fix [--dry-run]] [--format text|json] [--config <path>]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
          \tichor toolchain <pin|install|verify|show> [ARGS]\n\
@@ -1447,6 +1447,7 @@ fn run_fmt_command(args: &[String]) -> ExitCode {
     let mut show_diff = false;
     let mut use_stdin = false;
     let mut json_format = false;
+    let mut config_path: Option<PathBuf> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -1460,12 +1461,24 @@ fn run_fmt_command(args: &[String]) -> ExitCode {
                 println!("  --check              Verify files are formatted; exit non-zero if any drift");
                 println!("  --diff               Print unified diffs without modifying files");
                 println!("  --stdin              Read `.ichor` source from stdin and write formatted output to stdout");
+                println!("  --config <path>      Load formatting configuration from a TOML file (default: auto-discover ichorfmt.toml)");
                 println!("  --format text|json   Output format for `--check` (default: text)");
                 return ExitCode::SUCCESS;
             }
             "--check" => check_only = true,
             "--diff" => show_diff = true,
             "--stdin" => use_stdin = true,
+            "--config" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--config` requires a file path (e.g. `--config ichorfmt.toml`)");
+                    return ExitCode::from(2);
+                }
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            a if a.starts_with("--config=") => {
+                config_path = Some(PathBuf::from(a.trim_start_matches("--config=")));
+            }
             "--format" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: `--format` requires an argument (`text` or `json`)");
@@ -1501,13 +1514,37 @@ fn run_fmt_command(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let explicit_config = match config_path {
+        Some(ref p) => match ichor_fmt::FormatConfig::from_file(p) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
     if use_stdin {
+        let cfg = match explicit_config {
+            Some(c) => c,
+            None => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                match ichor_fmt::FormatConfig::discover(&cwd) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        };
         let mut src = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut src) {
             eprintln!("error: failed to read stdin: {}", e);
             return ExitCode::FAILURE;
         }
-        let outcome = match ichor_fmt::check_source("<stdin>", &src) {
+        let outcome = match ichor_fmt::check_source_with_config("<stdin>", &src, &cfg) {
             Ok(o) => o,
             Err(diags) => {
                 eprint!("{}", render_diagnostics("<stdin>", &src, &diags));
@@ -1549,6 +1586,17 @@ fn run_fmt_command(args: &[String]) -> ExitCode {
     let mut outcomes = Vec::with_capacity(files.len());
     let mut any_error = false;
     for file in &files {
+        let cfg = match explicit_config {
+            Some(ref c) => c.clone(),
+            None => match ichor_fmt::FormatConfig::discover(file) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    any_error = true;
+                    continue;
+                }
+            },
+        };
         let src = match std::fs::read_to_string(file) {
             Ok(s) => s,
             Err(e) => {
@@ -1558,7 +1606,7 @@ fn run_fmt_command(args: &[String]) -> ExitCode {
             }
         };
         let display = file.display().to_string();
-        match ichor_fmt::check_source(&display, &src) {
+        match ichor_fmt::check_source_with_config(&display, &src, &cfg) {
             Ok(outcome) => {
                 if !check_only && !show_diff && outcome.changed {
                     if let Err(e) = std::fs::write(file, &outcome.formatted) {

@@ -286,4 +286,3 @@ impl<T> Vec<T> {
         Vec::new()
     }
 }
-

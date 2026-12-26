@@ -94,7 +94,10 @@ fn test_protobuf_roundtrip() -> i64 {
     }
 
     let f3 = pb_next_field(&mut cur);
-    if !f3.found || f3.field_number != 3 || f3.wire_type != pb_wire_len() || !slice_eq(&f3.bytes_val, &msg_slice) {
+    if !f3.found || f3.field_number != 3 || f3.wire_type != pb_wire_len() || !slice_eq(
+        &f3.bytes_val,
+        &msg_slice
+    ) {
         return 28;
     }
 

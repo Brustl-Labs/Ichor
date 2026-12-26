@@ -232,7 +232,15 @@ fn gpu_cmd_rounded_rect(cmd: &mut GpuCommandBuffer, r: &GpuRect, radius: i64, co
     return 0;
 }
 
-fn gpu_cmd_line(cmd: &mut GpuCommandBuffer, x0: i64, y0: i64, x1: i64, y1: i64, thickness: i64, color: &GpuColor) -> i64 {
+fn gpu_cmd_line(
+    cmd: &mut GpuCommandBuffer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    thickness: i64,
+    color: &GpuColor
+) -> i64 {
     if bytes_mut_put_u8(&mut cmd.stream, gpu_op_line()) != 0 { return -1; }
     if bytes_mut_put_u32_be(&mut cmd.stream, x0) != 0 { return -1; }
     if bytes_mut_put_u32_be(&mut cmd.stream, y0) != 0 { return -1; }
@@ -244,7 +252,14 @@ fn gpu_cmd_line(cmd: &mut GpuCommandBuffer, x0: i64, y0: i64, x1: i64, y1: i64, 
     return 0;
 }
 
-fn gpu_cmd_text(cmd: &mut GpuCommandBuffer, x: i64, y: i64, text: &Slice, scale: i64, color: &GpuColor) -> i64 {
+fn gpu_cmd_text(
+    cmd: &mut GpuCommandBuffer,
+    x: i64,
+    y: i64,
+    text: &Slice,
+    scale: i64,
+    color: &GpuColor
+) -> i64 {
     if bytes_mut_put_u8(&mut cmd.stream, gpu_op_text()) != 0 { return -1; }
     if bytes_mut_put_u32_be(&mut cmd.stream, x) != 0 { return -1; }
     if bytes_mut_put_u32_be(&mut cmd.stream, y) != 0 { return -1; }
@@ -297,7 +312,15 @@ fn gpu_queue_submit(s: &GpuSurface, cmd: &GpuCommandBuffer) -> i64 {
             let rad = cursor_get_u32_be(&mut cur);
             let rgba = cursor_get_u32_be(&mut cur);
             if !rgba.found { return -5; }
-            eco_gpu_fill_rounded_rect(s.handle, x.value, y.value, w.value, h.value, rad.value, rgba.value);
+            eco_gpu_fill_rounded_rect(
+                s.handle,
+                x.value,
+                y.value,
+                w.value,
+                h.value,
+                rad.value,
+                rgba.value
+            );
         } else if op == gpu_op_line() {
             let x0 = cursor_get_u32_be(&mut cur);
             let y0 = cursor_get_u32_be(&mut cur);

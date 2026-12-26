@@ -1,3 +1,4 @@
+pub mod config;
 pub mod cst;
 pub mod diff;
 pub mod formatter;
@@ -7,9 +8,12 @@ use std::path::{Path, PathBuf};
 use ichor_span::{span_to_source_pos, Diagnostic, DiagnosticFix, FixApplicability, Span};
 use serde::Serialize;
 
+pub use config::{
+    find_config_file, FormatConfig, CONFIG_FILENAME, DEFAULT_INDENT_WIDTH, DEFAULT_MAX_WIDTH,
+};
 pub use cst::{parse_cst, parse_cst_lossy, scan_trivia, CstElement, CstNode, CstNodeKind, CstToken, Trivia, TriviaKind};
 pub use diff::unified_diff;
-pub use formatter::{format_cst, format_source};
+pub use formatter::{format_cst, format_cst_with_config, format_source, format_source_with_config};
 
 /// Result of checking or formatting a single `.ichor` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,9 +63,18 @@ pub struct FormatCheckJsonReport {
     pub diagnostics: Vec<FormatJsonDiagnostic>,
 }
 
-/// Checks whether `source` is already canonically formatted and returns the outcome.
+/// Checks whether `source` is already canonically formatted using default config and returns the outcome.
 pub fn check_source(path: &str, source: &str) -> Result<FileFormatOutcome, Vec<Diagnostic>> {
-    let formatted = format_source(source)?;
+    check_source_with_config(path, source, &FormatConfig::default())
+}
+
+/// Checks whether `source` is already canonically formatted using `config` and returns the outcome.
+pub fn check_source_with_config(
+    path: &str,
+    source: &str,
+    config: &FormatConfig,
+) -> Result<FileFormatOutcome, Vec<Diagnostic>> {
+    let formatted = format_source_with_config(source, config)?;
     let changed = formatted != source;
     let diff = if changed {
         unified_diff(path, source, &formatted)
@@ -292,5 +305,78 @@ fn   add( a:i64,b : i64 )->i64{
         assert_eq!(parsed["diagnostics"][0]["code"], "W0790");
         assert_eq!(parsed["diagnostics"][0]["file"], "demo.ichor");
         assert!(parsed["diagnostics"][0]["fix"]["replacement"].is_string());
+    }
+
+    #[test]
+    fn preserves_multiline_raw_strings_char_literals_trailing_backslash_and_block_comments() {
+        let raw_literal = "r\"line 1\n        indented line 2\n\n    keeps blank line and spaces\n    ends with backslash \\\"";
+        let src = format!(
+            "/* top\n   multiline /* nested */ block comment */\nfn demo() -> i64 {{\n    let s = {};\n    let open_brace = '{{';\n    let close_brace = '}}';\n    let quote = '\"';\n    let bs = r\"C:\\dir\\\";\n    return 0;\n}}\n",
+            raw_literal
+        );
+        let once = format_source(&src).expect("format once");
+        let twice = format_source(&once).expect("format twice");
+        assert_eq!(once, twice, "must be idempotent");
+        assert!(once.contains(raw_literal), "multiline raw string bytes mutated:\n{}", once);
+        assert!(once.contains("let open_brace = '{';"), "char literal mutated:\n{}", once);
+        assert!(once.contains("let close_brace = '}';"), "char literal mutated:\n{}", once);
+        assert!(once.contains("let quote = '\"';"), "quote char literal mutated:\n{}", once);
+        assert!(once.contains("let bs = r\"C:\\dir\\\";"), "raw string ending in \\ mutated:\n{}", once);
+        assert!(
+            once.contains("/* top\n   multiline /* nested */ block comment */"),
+            "block comment mutated:\n{}",
+            once
+        );
+        assert!(once.contains("    return 0;\n}\n"), "indentation broken:\n{}", once);
+    }
+
+    #[test]
+    fn formats_multiline_paren_and_bracket_groups_and_respects_config() {
+        let src = "fn compute(alpha: i64, beta: i64, gamma: i64) -> i64 {\n    let xs = [\n        1,\n        2,\n        3,\n    ];\n    return alpha + beta + gamma;\n}\n";
+        let cfg = FormatConfig {
+            indent_width: 2,
+            max_width: 32,
+        };
+        let once = format_source_with_config(src, &cfg).expect("format with config");
+        let twice = format_source_with_config(&once, &cfg).expect("format twice");
+        assert_eq!(once, twice, "config formatting must be strictly idempotent");
+        assert!(
+            once.contains("fn compute(\n  alpha: i64,\n  beta: i64,\n  gamma: i64\n) -> i64 {"),
+            "expected wrapped signature with 2-space indent, got:\n{}",
+            once
+        );
+        assert!(
+            once.contains("  let xs = [\n    1,\n    2,\n    3,\n  ];"),
+            "expected 2-space multiline bracket group, got:\n{}",
+            once
+        );
+    }
+
+    #[test]
+    fn config_toml_parses_defaults_and_custom_values() {
+        assert_eq!(FormatConfig::default(), FormatConfig { indent_width: 4, max_width: 100 });
+        let parsed = FormatConfig::from_toml_str(
+            "# comment\nindent_width = 2\nmax_width = 80 # inline\n",
+        )
+        .expect("valid config");
+        assert_eq!(parsed.indent_width, 2);
+        assert_eq!(parsed.max_width, 80);
+
+        let sectioned = FormatConfig::from_toml_str("[fmt]\nindent_width = 8\n").unwrap();
+        assert_eq!(sectioned.indent_width, 8);
+        assert_eq!(sectioned.max_width, 100);
+
+        assert!(FormatConfig::from_toml_str("indent_width = 0\n").is_err());
+        assert!(FormatConfig::from_toml_str("unknown_key = 4\n").is_err());
+    }
+
+    #[test]
+    fn rejects_lex_and_parse_errors_with_compiler_diagnostics() {
+        let lex_err = format_source("fn main() { $ }").expect_err("should reject lex error");
+        assert!(!lex_err.is_empty());
+        assert_eq!(lex_err[0].code, "E0104");
+
+        let parse_err = format_source("fn main( { }").expect_err("should reject parse error");
+        assert!(!parse_err.is_empty());
     }
 }

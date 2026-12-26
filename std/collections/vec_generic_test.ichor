@@ -2,7 +2,7 @@
 // Conformance test verifying generic Vec<T> and Map<K, V> borrow-by-default APIs
 // (docs/language-spec.md Chapter 10).
 
-import std::collections::{Vec, Map}
+import std::collections::{ Vec, Map }
 
 struct Item {
     id: i64,

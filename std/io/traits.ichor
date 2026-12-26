@@ -344,9 +344,25 @@ fn vectored_prep_readv(
     user_data: u64,
 ) -> i64 {
     if e.backend == io_backend_uring() {
-        return uring_prep_readv(&mut e.uring, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+        return uring_prep_readv(
+            &mut e.uring,
+            fd,
+            iovs.ptrs,
+            iovs.lens,
+            iovs.count,
+            offset,
+            user_data
+        );
     }
-    return poll_engine_prep_readv(&mut e.poll, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+    return poll_engine_prep_readv(
+        &mut e.poll,
+        fd,
+        iovs.ptrs,
+        iovs.lens,
+        iovs.count,
+        offset,
+        user_data
+    );
 }
 
 fn vectored_prep_writev(
@@ -357,9 +373,25 @@ fn vectored_prep_writev(
     user_data: u64,
 ) -> i64 {
     if e.backend == io_backend_uring() {
-        return uring_prep_writev(&mut e.uring, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+        return uring_prep_writev(
+            &mut e.uring,
+            fd,
+            iovs.ptrs,
+            iovs.lens,
+            iovs.count,
+            offset,
+            user_data
+        );
     }
-    return poll_engine_prep_writev(&mut e.poll, fd, iovs.ptrs, iovs.lens, iovs.count, offset, user_data);
+    return poll_engine_prep_writev(
+        &mut e.poll,
+        fd,
+        iovs.ptrs,
+        iovs.lens,
+        iovs.count,
+        offset,
+        user_data
+    );
 }
 
 fn io_register_buffers(e: &mut IoEngine, bufs: &IoVecList) -> i64 {
@@ -537,7 +569,14 @@ fn io_prep_recv_multishot(
     user_data: u64,
 ) -> i64 {
     if e.backend == io_backend_uring() {
-        return uring_prep_recv_multishot(&mut e.uring, fd, buf_group, msg_flags, sqe_flags, user_data);
+        return uring_prep_recv_multishot(
+            &mut e.uring,
+            fd,
+            buf_group,
+            msg_flags,
+            sqe_flags,
+            user_data
+        );
     }
     return io_err_unsupported();
 }
@@ -568,7 +607,16 @@ fn io_prep_send_zc(
     user_data: u64,
 ) -> i64 {
     if e.backend == io_backend_uring() {
-        return uring_prep_send_zc(&mut e.uring, fd, buf_ptr, len, msg_flags, zc_flags, sqe_flags, user_data);
+        return uring_prep_send_zc(
+            &mut e.uring,
+            fd,
+            buf_ptr,
+            len,
+            msg_flags,
+            zc_flags,
+            sqe_flags,
+            user_data
+        );
     }
     return io_err_unsupported();
 }
@@ -611,7 +659,17 @@ fn io_prep_splice(
     user_data: u64,
 ) -> i64 {
     if e.backend == io_backend_uring() {
-        return uring_prep_splice(&mut e.uring, fd_in, off_in, fd_out, off_out, nbytes, splice_flags, sqe_flags, user_data);
+        return uring_prep_splice(
+            &mut e.uring,
+            fd_in,
+            off_in,
+            fd_out,
+            off_out,
+            nbytes,
+            splice_flags,
+            sqe_flags,
+            user_data
+        );
     }
     return io_err_unsupported();
 }

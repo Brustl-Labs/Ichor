@@ -1,23 +1,46 @@
 use ichor_lexer::TokenKind;
 use ichor_span::Diagnostic;
 
+use crate::config::FormatConfig;
 use crate::cst::{parse_cst, CstNode, CstToken, Trivia, TriviaKind};
 
-const INDENT_UNIT: &str = "    ";
-
-/// Formats `.ichor` source code canonically using the lossless CST.
+/// Formats `.ichor` source code canonically using the lossless CST and default configuration.
 ///
 /// Guarantees:
-/// - Preserves every line comment, doc comment, block comment (including nested), and string literal.
+/// - Rejects files that fail to lex or parse with structured compiler diagnostics.
+/// - Preserves every line comment, doc comment, block comment (including nested), char literal,
+///   string literal, and multiline raw string literal byte-for-byte.
 /// - Strictly idempotent: `format_source(&format_source(src)?) == format_source(src)`.
 /// - 4-space indentation, no tabs, normalized operator/delimiter spacing, max 1 consecutive blank line.
 pub fn format_source(source: &str) -> Result<String, Vec<Diagnostic>> {
-    let cst = parse_cst(source)?;
-    Ok(format_cst(&cst))
+    format_source_with_config(source, &FormatConfig::default())
 }
 
-/// Formats an already-parsed lossless CST into canonical `.ichor` source text.
+/// Formats `.ichor` source code using the lossless CST and the provided `FormatConfig`.
+///
+/// Validates that the input both lexes and parses cleanly before formatting.
+pub fn format_source_with_config(
+    source: &str,
+    config: &FormatConfig,
+) -> Result<String, Vec<Diagnostic>> {
+    let tokens = ichor_lexer::lex(source)?;
+    let _ = ichor_parser::parse(&tokens)?;
+    let cst = parse_cst(source)?;
+    Ok(format_cst_with_config(&cst, config))
+}
+
+/// Formats an already-parsed lossless CST into canonical `.ichor` source text with default config.
 pub fn format_cst(cst: &CstNode) -> String {
+    format_cst_with_config(cst, &FormatConfig::default())
+}
+
+struct WrappedGroup {
+    close_idx: usize,
+    nested_delims: usize,
+}
+
+/// Formats an already-parsed lossless CST into canonical `.ichor` source text using `config`.
+pub fn format_cst_with_config(cst: &CstNode, config: &FormatConfig) -> String {
     let tokens = cst.flatten_tokens();
     if tokens.is_empty() {
         return String::new();
@@ -63,6 +86,9 @@ pub fn format_cst(cst: &CstNode) -> String {
     );
     let mut indent_level: usize = 0;
     let mut delim_indent_stack: Vec<bool> = Vec::new();
+    let mut single_line_brace_stack: Vec<bool> = Vec::new();
+    let mut single_line_brace_depth: usize = 0;
+    let mut wrapped_groups: Vec<WrappedGroup> = Vec::new();
     let mut at_line_start = true;
     let mut emitted_any = false;
     let mut prev_tok: Option<&CstToken> = None;
@@ -77,6 +103,24 @@ pub fn format_cst(cst: &CstNode) -> String {
             tok.kind,
             TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket
         );
+
+        let mut closed_wrapped_group = false;
+        if let Some(wg) = wrapped_groups.last() {
+            if idx == wg.close_idx {
+                wrapped_groups.pop();
+                if let Some(did_indent) = delim_indent_stack.pop() {
+                    if did_indent {
+                        indent_level = indent_level.saturating_sub(1);
+                    }
+                }
+                if !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                continuation_indent = false;
+                closed_wrapped_group = true;
+            }
+        }
 
         // Emit leading trivia (comments + normalized newlines).
         let trivia = &tok.leading_trivia;
@@ -93,7 +137,7 @@ pub fn format_cst(cst: &CstNode) -> String {
                         out.push(' ');
                     }
                 } else if at_line_start {
-                    write_indent(&mut out, indent_level);
+                    write_indent(&mut out, indent_level, config.indent_width);
                 }
                 out.push_str(&tr.text);
                 emitted_any = true;
@@ -114,13 +158,12 @@ pub fn format_cst(cst: &CstNode) -> String {
                     TriviaKind::LineComment | TriviaKind::DocComment | TriviaKind::BlockComment => {
                         if emitted_any {
                             let nls = newline_run.clamp(1, 2);
-                            trim_trailing_spaces(&mut out);
                             for _ in 0..nls {
                                 out.push('\n');
                             }
                         }
                         newline_run = 0;
-                        write_indent(&mut out, indent_level);
+                        write_indent(&mut out, indent_level, config.indent_width);
                         out.push_str(&tr.text);
                         emitted_any = true;
                         at_line_start = false;
@@ -130,7 +173,7 @@ pub fn format_cst(cst: &CstNode) -> String {
 
             if !is_eof && emitted_any && newline_run > 0 {
                 // Dedent BEFORE emitting the closing delimiter on its own line.
-                if is_closing {
+                if is_closing && !closed_wrapped_group {
                     if let Some(did_indent) = delim_indent_stack.pop() {
                         if did_indent {
                             indent_level = indent_level.saturating_sub(1);
@@ -151,26 +194,45 @@ pub fn format_cst(cst: &CstNode) -> String {
                 } else {
                     newline_run.min(2)
                 };
-                trim_trailing_spaces(&mut out);
                 for _ in 0..nls {
                     out.push('\n');
                 }
                 at_line_start = true;
-                // Continuation indent for method chains (`.foo()`), `fails`, `needs`, `where`
+                // Continuation indent for method chains (`.foo()`), clauses (`fails`/`needs`/`where`),
+                // and leading binary continuation operators (`||`, `&&`, `|`, `+`, `-`) when not
+                // starting a new item/statement after `,`, `;`, or an opening delimiter.
+                let prev_ends_item = prev_tok
+                    .map(|p| {
+                        matches!(
+                            p.kind,
+                            TokenKind::Comma
+                                | TokenKind::Semi
+                                | TokenKind::LParen
+                                | TokenKind::LBracket
+                                | TokenKind::LBrace
+                                | TokenKind::ClosureOpen
+                        )
+                    })
+                    .unwrap_or(true);
                 continuation_indent = matches!(
                     tok.kind,
                     TokenKind::Dot | TokenKind::Fails | TokenKind::Needs | TokenKind::Where
-                );
+                ) || (!prev_ends_item
+                    && matches!(
+                        tok.kind,
+                        TokenKind::PipePipe
+                            | TokenKind::AmpAmp
+                            | TokenKind::Pipe
+                            | TokenKind::Plus
+                            | TokenKind::Minus
+                    ));
             } else if is_eof {
                 // EOF: ensure single trailing newline if anything was emitted.
-                if emitted_any {
-                    trim_trailing_spaces(&mut out);
-                    if !out.ends_with('\n') {
-                        out.push('\n');
-                    }
+                if emitted_any && !out.ends_with('\n') {
+                    out.push('\n');
                 }
                 break;
-            } else if is_closing {
+            } else if is_closing && !closed_wrapped_group {
                 // Closing delimiter on the same line after a comment without newline
                 if let Some(did_indent) = delim_indent_stack.pop() {
                     if did_indent {
@@ -179,14 +241,11 @@ pub fn format_cst(cst: &CstNode) -> String {
                 }
             }
         } else if is_eof {
-            if emitted_any {
-                trim_trailing_spaces(&mut out);
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
+            if emitted_any && !out.ends_with('\n') {
+                out.push('\n');
             }
             break;
-        } else if is_closing {
+        } else if is_closing && !closed_wrapped_group {
             if let Some(did_indent) = delim_indent_stack.pop() {
                 if did_indent {
                     indent_level = indent_level.saturating_sub(1);
@@ -201,7 +260,7 @@ pub fn format_cst(cst: &CstNode) -> String {
         // Emit indentation or inter-token spacing before this token.
         if at_line_start {
             let extra = usize::from(continuation_indent);
-            write_indent(&mut out, indent_level + extra);
+            write_indent(&mut out, indent_level + extra, config.indent_width);
             at_line_start = false;
         } else if had_inline_comment {
             // Token follows an inline block comment on the same line.
@@ -245,16 +304,77 @@ pub fn format_cst(cst: &CstNode) -> String {
         out.push_str(&tok.text);
         emitted_any = true;
 
+        // Track nested delimiters inside an active wrapped group.
+        if is_closing && !closed_wrapped_group {
+            if let Some(wg) = wrapped_groups.last_mut() {
+                wg.nested_delims = wg.nested_delims.saturating_sub(1);
+            }
+        }
+        if tok.kind == TokenKind::RBrace {
+            if let Some(was_single_line) = single_line_brace_stack.pop() {
+                if was_single_line {
+                    single_line_brace_depth = single_line_brace_depth.saturating_sub(1);
+                }
+            }
+        }
+
         // Push delimiter indent state when opening `{`, `(`, `[`.
         if matches!(
             tok.kind,
             TokenKind::LBrace | TokenKind::ClosureOpen | TokenKind::LParen | TokenKind::LBracket
         ) {
-            let will_indent = group_multiline[idx];
+            if matches!(tok.kind, TokenKind::LBrace | TokenKind::ClosureOpen) {
+                let is_single_line_brace = !group_multiline[idx];
+                single_line_brace_stack.push(is_single_line_brace);
+                if is_single_line_brace {
+                    single_line_brace_depth += 1;
+                }
+            }
+            if let Some(wg) = wrapped_groups.last_mut() {
+                wg.nested_delims += 1;
+            }
+            let wrap_now = single_line_brace_depth == 0
+                && !group_multiline[idx]
+                && matches!(tok.kind, TokenKind::LParen | TokenKind::LBracket)
+                && match_close[idx]
+                    .map(|close_idx| {
+                        let line_col = current_line_width(&out);
+                        should_wrap_group(
+                            &tokens,
+                            idx,
+                            close_idx,
+                            &is_generic_angle,
+                            line_col,
+                            config.max_width,
+                        )
+                    })
+                    .unwrap_or(false);
+
+            let will_indent = group_multiline[idx] || wrap_now;
             if will_indent {
                 indent_level += 1;
             }
             delim_indent_stack.push(will_indent);
+
+            if wrap_now {
+                if let Some(close_idx) = match_close[idx] {
+                    wrapped_groups.push(WrappedGroup {
+                        close_idx,
+                        nested_delims: 0,
+                    });
+                    out.push('\n');
+                    at_line_start = true;
+                    continuation_indent = false;
+                }
+            }
+        } else if tok.kind == TokenKind::Comma {
+            if let Some(wg) = wrapped_groups.last() {
+                if wg.nested_delims == 0 {
+                    out.push('\n');
+                    at_line_start = true;
+                    continuation_indent = false;
+                }
+            }
         }
 
         prev_tok = Some(tok);
@@ -265,19 +385,78 @@ pub fn format_cst(cst: &CstNode) -> String {
     out
 }
 
+fn current_line_width(out: &str) -> usize {
+    match out.rfind('\n') {
+        Some(pos) => out[pos + 1..].chars().count(),
+        None => out.chars().count(),
+    }
+}
+
+fn should_wrap_group(
+    tokens: &[&CstToken],
+    open_idx: usize,
+    close_idx: usize,
+    is_generic_angle: &[bool],
+    current_col: usize,
+    max_width: usize,
+) -> bool {
+    if close_idx <= open_idx + 1 {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut has_top_level_comma = false;
+    let mut flat_len = 0usize;
+    let mut prev = tokens[open_idx];
+    let mut prev_idx = open_idx;
+    let mut prev_was_unary = false;
+
+    for (offset, tok) in tokens[open_idx + 1..=close_idx].iter().enumerate() {
+        let idx = open_idx + 1 + offset;
+        if tok.leading_trivia.iter().any(|t| t.is_comment()) {
+            return false;
+        }
+        if matches!(tok.kind, TokenKind::LBrace | TokenKind::ClosureOpen) {
+            return false;
+        }
+        if tok.text.contains('\n') {
+            return false;
+        }
+        if depth == 0 && tok.kind == TokenKind::Comma && idx < close_idx {
+            has_top_level_comma = true;
+        }
+        match tok.kind {
+            TokenKind::LParen | TokenKind::LBracket => depth += 1,
+            TokenKind::RParen | TokenKind::RBracket if idx < close_idx => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        if needs_space(
+            prev,
+            tok,
+            is_generic_angle[prev_idx],
+            is_generic_angle[idx],
+            prev_was_unary,
+            false,
+        ) {
+            flat_len += 1;
+        }
+        flat_len += tok.text.chars().count();
+        prev_was_unary = is_unary_op(&tok.kind, Some(&prev.kind));
+        prev = tok;
+        prev_idx = idx;
+    }
+
+    has_top_level_comma && (current_col + flat_len > max_width)
+}
+
 fn has_newline(trivia: &[Trivia]) -> bool {
     trivia.iter().any(|t| t.is_newline())
 }
 
-fn write_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
-        out.push_str(INDENT_UNIT);
-    }
-}
-
-fn trim_trailing_spaces(out: &mut String) {
-    while out.ends_with(' ') || out.ends_with('\t') {
-        out.pop();
+fn write_indent(out: &mut String, level: usize, indent_width: usize) {
+    for _ in 0..(level * indent_width) {
+        out.push(' ');
     }
 }
 
@@ -449,6 +628,7 @@ fn is_unary_op(curr: &TokenKind, prev: Option<&TokenKind>) -> bool {
                 | TokenKind::Move
                 | TokenKind::View
                 | TokenKind::As
+                | TokenKind::Impl
         ),
     }
 }
@@ -562,10 +742,10 @@ fn needs_space(
         return false;
     }
 
-    // `(` immediately after function/type/visibility name (`foo(x)`, `pub(pkg)`, `#[cfg(test)]`).
+    // `(` immediately after function/type/visibility name (`foo(x)`, `pub(pkg)`, `fn(T)`, `#[cfg(test)]`).
     if curr.kind == LParen {
         return match prev.kind {
-            Ident(_) | RParen | RBracket | Pub => false,
+            Ident(_) | RParen | RBracket | Pub | Fn => false,
             Gt | Shr if prev_is_generic => false,
             _ => true,
         };
