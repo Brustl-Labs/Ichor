@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ichor_ast::*;
 use ichor_span::{Diagnostic, Span};
@@ -239,6 +239,45 @@ enum VarState {
     MaybeMoved(Span),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PlaceProj {
+    Field(String),
+    Deref,
+}
+
+#[derive(Debug, Clone)]
+enum PlaceOrigin {
+    Owned {
+        root: String,
+        path: Vec<PlaceProj>,
+    },
+    ThroughRef,
+    ThroughIndex {
+        through_ref: bool,
+    },
+    Other,
+}
+
+fn paths_overlap(a: &[PlaceProj], b: &[PlaceProj]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn format_place_path(root: &str, path: &[PlaceProj]) -> String {
+    let mut out = root.to_string();
+    for proj in path {
+        match proj {
+            PlaceProj::Field(f) => {
+                out.push('.');
+                out.push_str(f);
+            }
+            PlaceProj::Deref => {
+                out = format!("*{}", out);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BorrowKind {
     Shared,
@@ -257,6 +296,9 @@ struct VarInfo {
     mutable: bool,
     ty: Type,
     state: VarState,
+    /// Per-projection move state for owned struct fields and `Box<T>` dereferences.
+    /// Only non-`Initialized` sub-places are recorded.
+    moved_paths: BTreeMap<Vec<PlaceProj>, VarState>,
     borrows: Vec<ActiveBorrow>,
     /// Inferred set of origins for view bindings (`view T` / `mut view T`).
     origins: BTreeSet<Origin>,
@@ -306,6 +348,33 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn type_contains_ref(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.type_contains_ref_inner(ty, &mut visited)
+    }
+
+    fn type_contains_ref_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Ref { .. } => true,
+            Type::Box(inner) => self.type_contains_ref_inner(inner, visited),
+            Type::Array { elem, .. } => self.type_contains_ref_inner(elem, visited),
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                if let Some(sinfo) = self.typed.structs.get(name) {
+                    for (_, fty) in &sinfo.fields {
+                        if self.type_contains_ref_inner(fty, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn check_fn(&mut self, f: &FnDef) {
         if let Some(sig) = self.typed.functions.get(&f.name) {
             for (idx, (name, mutable, ty)) in sig.params.iter().enumerate() {
@@ -328,6 +397,7 @@ impl<'a> BorrowChecker<'a> {
                         mutable: *mutable,
                         ty: ty.clone(),
                         state: VarState::Initialized,
+                        moved_paths: BTreeMap::new(),
                         borrows: Vec::new(),
                         origins,
                         scope_depth: 0,
@@ -346,6 +416,7 @@ impl<'a> BorrowChecker<'a> {
                         mutable: p.mutable || p.mode == ParamMode::Mut,
                         ty: Type::Unit,
                         state: VarState::Initialized,
+                        moved_paths: BTreeMap::new(),
                         borrows: Vec::new(),
                         origins: BTreeSet::new(),
                         scope_depth: 0,
@@ -370,6 +441,7 @@ impl<'a> BorrowChecker<'a> {
                             mutable: *mutable,
                             ty: ty.clone(),
                             state: VarState::Initialized,
+                            moved_paths: BTreeMap::new(),
                             borrows: Vec::new(),
                             origins: BTreeSet::new(),
                             scope_depth,
@@ -401,6 +473,7 @@ impl<'a> BorrowChecker<'a> {
                                 mutable: false,
                                 ty: Type::Unit,
                                 state: VarState::Initialized,
+                                moved_paths: BTreeMap::new(),
                                 borrows: Vec::new(),
                                 origins: BTreeSet::new(),
                                 scope_depth,
@@ -586,6 +659,7 @@ impl<'a> BorrowChecker<'a> {
                             mutable: *mutable,
                             ty,
                             state: VarState::Initialized,
+                            moved_paths: BTreeMap::new(),
                             borrows: Vec::new(),
                             origins,
                             scope_depth,
@@ -959,8 +1033,9 @@ impl<'a> BorrowChecker<'a> {
                             .with_note("borrow occurs here", Some(b.span)),
                         );
                     } else {
-                        // Re-initialization restores Initialized state
+                        // Re-initialization restores Initialized state for whole variable and all sub-places
                         info.state = VarState::Initialized;
+                        info.moved_paths.clear();
                     }
                 }
                 if let Some(e) = err {
@@ -1003,6 +1078,9 @@ impl<'a> BorrowChecker<'a> {
                                     ));
                                 }
                             }
+                        }
+                        if let PlaceOrigin::Owned { root, path } = self.classify_place(target) {
+                            self.restore_assigned_place(&root, &path, target.span);
                         }
                     }
                     _ => {}
@@ -1050,6 +1128,11 @@ impl<'a> BorrowChecker<'a> {
                         }
                     }
                 }
+                if matches!(target.kind, ExprKind::FieldAccess { .. }) {
+                    if let PlaceOrigin::Owned { root, path } = self.classify_place(target) {
+                        self.restore_assigned_place(&root, &path, target.span);
+                    }
+                }
                 self.check_expr(base, true);
             }
             _ => {
@@ -1071,8 +1154,10 @@ impl<'a> BorrowChecker<'a> {
                 let target_name = root_place_name(inner);
                 if let Some(ref name) = target_name {
                     let origins = self.origins_for_place_borrow(name);
+                    let path = self.owned_place_path(inner);
                     self.record_borrow(
                         name,
+                        &path,
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -1193,8 +1278,10 @@ impl<'a> BorrowChecker<'a> {
                                 }
                             }
                         }
+                        let path = self.owned_place_path(inner);
                         self.record_borrow(
                             &name,
+                            &path,
                             if *mutable {
                                 BorrowKind::Mut
                             } else {
@@ -1260,7 +1347,7 @@ impl<'a> BorrowChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(arg);
-                if matches!(arg_ty, Type::Ref { .. }) || !origins.is_empty() {
+                if self.type_contains_ref(&arg_ty) || !origins.is_empty() {
                     let mut diag = Diagnostic::error(
                         "E0604",
                         "borrowed reference cannot escape into detached task `spawn_detached`: detached thread may outlive the borrowed value",
@@ -1294,8 +1381,10 @@ impl<'a> BorrowChecker<'a> {
                 {
                     if let Some(name) = root_place_name(inner) {
                         let h = format!("__call_borrow_{}", ch_arg.id);
+                        let path = self.owned_place_path(inner);
                         self.record_borrow(
                             &name,
+                            &path,
                             if *mutable {
                                 BorrowKind::Mut
                             } else {
@@ -1316,7 +1405,7 @@ impl<'a> BorrowChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(val_arg);
-                if matches!(val_ty, Type::Ref { .. }) || !origins.is_empty() {
+                if self.type_contains_ref(&val_ty) || !origins.is_empty() {
                     let mut diag = Diagnostic::error(
                         "E0604",
                         "borrowed reference cannot escape through channel `chan_send`: receiver may outlive the borrowed value",
@@ -1375,8 +1464,10 @@ impl<'a> BorrowChecker<'a> {
                         returned_origins.extend(self.origins_for_place_borrow(&name));
                     }
                     let h = format!("__call_borrow_{}", arg.id);
+                    let path = self.owned_place_path(inner);
                     self.record_borrow(
                         &name,
+                        &path,
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -1390,7 +1481,8 @@ impl<'a> BorrowChecker<'a> {
             } else if let ExprKind::MutArg(inner) = &arg.kind {
                 if let Some(name) = root_place_name(inner) {
                     let h = format!("__call_borrow_{}", arg.id);
-                    self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    let path = self.owned_place_path(inner);
+                    self.record_borrow(&name, &path, BorrowKind::Mut, Some(h.clone()), arg.span);
                     temp_holders.push((h, contributes_to_return));
                 } else {
                     self.check_expr(inner, true);
@@ -1404,14 +1496,16 @@ impl<'a> BorrowChecker<'a> {
             {
                 if let Some(name) = root_place_name(arg) {
                     let h = format!("__call_borrow_{}", arg.id);
-                    self.record_borrow(&name, BorrowKind::Shared, Some(h.clone()), arg.span);
+                    let path = self.owned_place_path(arg);
+                    self.record_borrow(&name, &path, BorrowKind::Shared, Some(h.clone()), arg.span);
                     temp_holders.push((h, contributes_to_return));
                 }
             } else if reborrow_first && idx == 0 {
                 self.check_expr(arg, true);
                 if let Some(name) = root_place_name(arg) {
                     let h = format!("__call_borrow_{}", arg.id);
-                    self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    let path = self.owned_place_path(arg);
+                    self.record_borrow(&name, &path, BorrowKind::Mut, Some(h.clone()), arg.span);
                     temp_holders.push((h, false));
                 }
             } else {
@@ -1471,9 +1565,235 @@ impl<'a> BorrowChecker<'a> {
         returned_origins
     }
 
+    fn classify_place(&self, expr: &Expr) -> PlaceOrigin {
+        match &expr.kind {
+            ExprKind::Ident(name) => PlaceOrigin::Owned {
+                root: name.clone(),
+                path: Vec::new(),
+            },
+            ExprKind::Deref(inner) => {
+                let inner_ty = self
+                    .expr_types
+                    .get(&inner.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                match inner_ty {
+                    Type::Ref { .. } => PlaceOrigin::ThroughRef,
+                    Type::RawPtr { .. } => PlaceOrigin::Other,
+                    Type::Box(_) => match self.classify_place(inner) {
+                        PlaceOrigin::Owned { root, mut path } => {
+                            path.push(PlaceProj::Deref);
+                            PlaceOrigin::Owned { root, path }
+                        }
+                        other => other,
+                    },
+                    _ => PlaceOrigin::Other,
+                }
+            }
+            ExprKind::FieldAccess { base, field } => {
+                let base_ty = self
+                    .expr_types
+                    .get(&base.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                match base_ty {
+                    Type::Ref { .. } => PlaceOrigin::ThroughRef,
+                    Type::RawPtr { .. } => PlaceOrigin::Other,
+                    Type::Box(_) => match self.classify_place(base) {
+                        PlaceOrigin::Owned { root, mut path } => {
+                            path.push(PlaceProj::Deref);
+                            path.push(PlaceProj::Field(field.clone()));
+                            PlaceOrigin::Owned { root, path }
+                        }
+                        other => other,
+                    },
+                    Type::Struct(_) => match self.classify_place(base) {
+                        PlaceOrigin::Owned { root, mut path } => {
+                            path.push(PlaceProj::Field(field.clone()));
+                            PlaceOrigin::Owned { root, path }
+                        }
+                        other => other,
+                    },
+                    _ => PlaceOrigin::Other,
+                }
+            }
+            ExprKind::Index { base, .. } => {
+                let base_ty = self
+                    .expr_types
+                    .get(&base.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let through_ref = matches!(base_ty, Type::Ref { .. })
+                    || matches!(
+                        self.classify_place(base),
+                        PlaceOrigin::ThroughRef | PlaceOrigin::ThroughIndex { through_ref: true }
+                    );
+                PlaceOrigin::ThroughIndex { through_ref }
+            }
+            _ => PlaceOrigin::Other,
+        }
+    }
+
+    fn owned_place_path(&self, expr: &Expr) -> Vec<PlaceProj> {
+        match self.classify_place(expr) {
+            PlaceOrigin::Owned { path, .. } => path,
+            _ => Vec::new(),
+        }
+    }
+
+    fn restore_assigned_place(&mut self, root: &str, path: &[PlaceProj], span: Span) {
+        let mut err = None;
+        if let Some(info) = self.find_var_mut(root) {
+            if info.state == VarState::Initialized {
+                // Check if any strict prefix of `path` is moved (e.g. assigning `*b.inner` when `b` payload was moved).
+                let strict_prefix_moved = info
+                    .moved_paths
+                    .iter()
+                    .find(|(mp, _)| mp.len() < path.len() && path.starts_with(mp));
+                if let Some((mp, mstate)) = strict_prefix_moved {
+                    let (mspan, msg_kind) = match mstate {
+                        VarState::Moved(s) => (*s, "moved"),
+                        VarState::MaybeMoved(s) => (*s, "possibly moved"),
+                        VarState::Initialized => unreachable!(),
+                    };
+                    let place_str = format_place_path(root, mp);
+                    err = Some(
+                        Diagnostic::error(
+                            "E0301",
+                            format!("use of {} value `{}`", msg_kind, place_str),
+                            span,
+                        )
+                        .with_primary_label("assignment through moved place here")
+                        .with_secondary_span(mspan, "value moved here")
+                        .with_note("value moved here", Some(mspan)),
+                    );
+                } else {
+                    // Re-initializing `path` restores `path` and any sub-paths under it.
+                    info.moved_paths.retain(|k, _| !k.starts_with(path));
+                }
+            }
+        }
+        if let Some(e) = err {
+            self.errors.push(e);
+        }
+    }
+
+    fn check_owned_place_access(
+        &mut self,
+        root: &str,
+        path: &[PlaceProj],
+        is_move: bool,
+        span: Span,
+    ) {
+        let mut err = None;
+        if let Some(info) = self.find_var_mut(root) {
+            match info.state {
+                VarState::Moved(mspan) => {
+                    err = Some(
+                        Diagnostic::error(
+                            "E0301",
+                            format!("use of moved value `{}`", root),
+                            span,
+                        )
+                        .with_primary_label("value used here after move")
+                        .with_secondary_span(mspan, "value moved here")
+                        .with_note("value moved here", Some(mspan)),
+                    );
+                }
+                VarState::MaybeMoved(mspan) => {
+                    err = Some(
+                        Diagnostic::error(
+                            "E0301",
+                            format!("use of possibly moved value `{}`", root),
+                            span,
+                        )
+                        .with_primary_label("value used here after possible move")
+                        .with_secondary_span(mspan, "value may have been moved here")
+                        .with_note("value may have been moved here", Some(mspan)),
+                    );
+                }
+                VarState::Initialized => {
+                    if let Some((mp, mstate)) = info
+                        .moved_paths
+                        .iter()
+                        .find(|(mp, _)| paths_overlap(mp, path))
+                    {
+                        let (mspan, maybe) = match mstate {
+                            VarState::Moved(s) => (*s, false),
+                            VarState::MaybeMoved(s) => (*s, true),
+                            VarState::Initialized => unreachable!(),
+                        };
+                        let place_str = format_place_path(root, path);
+                        let moved_str = format_place_path(root, mp);
+                        let headline = if mp.len() > path.len() {
+                            if maybe {
+                                format!("use of possibly partially moved value `{}`", place_str)
+                            } else {
+                                format!("use of partially moved value `{}`", place_str)
+                            }
+                        } else if maybe {
+                            format!("use of possibly moved value `{}`", place_str)
+                        } else {
+                            format!("use of moved value `{}`", place_str)
+                        };
+                        let note_text = if maybe {
+                            format!("`{}` may have been moved here", moved_str)
+                        } else {
+                            format!("`{}` moved here", moved_str)
+                        };
+                        err = Some(
+                            Diagnostic::error("E0301", headline, span)
+                                .with_primary_label("value used here after move")
+                                .with_secondary_span(mspan, note_text.clone())
+                                .with_note(note_text, Some(mspan)),
+                        );
+                    } else if is_move {
+                        if let Some(b) = info.borrows.first() {
+                            let place_str = format_place_path(root, path);
+                            err = Some(
+                                Diagnostic::error(
+                                    "E0308",
+                                    format!(
+                                        "cannot move out of `{}` because `{}` is borrowed",
+                                        place_str, root
+                                    ),
+                                    span,
+                                )
+                                .with_note("borrow occurs here", Some(b.span)),
+                            );
+                        } else if path.is_empty() {
+                            info.state = VarState::Moved(span);
+                            info.moved_paths.clear();
+                        } else {
+                            info.moved_paths.insert(path.to_vec(), VarState::Moved(span));
+                        }
+                    } else if let Some(b) =
+                        info.borrows.iter().find(|b| b.kind == BorrowKind::Mut)
+                    {
+                        err = Some(
+                            Diagnostic::error(
+                                "E0306",
+                                format!(
+                                    "cannot use `{}` because it was mutably borrowed",
+                                    root
+                                ),
+                                span,
+                            )
+                            .with_note("mutable borrow occurs here", Some(b.span)),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(e) = err {
+            self.errors.push(e);
+        }
+    }
+
     fn record_borrow(
         &mut self,
         target: &str,
+        path: &[PlaceProj],
         kind: BorrowKind,
         holder: Option<String>,
         span: Span,
@@ -1492,51 +1812,72 @@ impl<'a> BorrowChecker<'a> {
                     );
                 }
                 VarState::Initialized => {
-                    let can_mut =
-                        info.mutable || matches!(info.ty, Type::Ref { mutable: true, .. });
-                    if kind == BorrowKind::Mut && !can_mut {
-                        err = Some(Diagnostic::error(
-                            "E0303",
-                            format!(
-                                "cannot borrow `{}` as mutable, as it is not declared as mutable",
-                                target
-                            ),
-                            span,
-                        ));
-                    } else if kind == BorrowKind::Mut {
-                        if let Some(prev) = info.borrows.first() {
+                    if let Some((mp, mstate)) = info
+                        .moved_paths
+                        .iter()
+                        .find(|(mp, _)| paths_overlap(mp, path))
+                    {
+                        let mspan = match mstate {
+                            VarState::Moved(s) | VarState::MaybeMoved(s) => *s,
+                            VarState::Initialized => unreachable!(),
+                        };
+                        let place_str = format_place_path(target, path);
+                        let msg = if mp.len() > path.len() {
+                            format!("borrow of partially moved value `{}`", place_str)
+                        } else {
+                            format!("borrow of moved value `{}`", place_str)
+                        };
+                        err = Some(
+                            Diagnostic::error("E0301", msg, span)
+                                .with_note("value moved here", Some(mspan)),
+                        );
+                    } else {
+                        let can_mut =
+                            info.mutable || matches!(info.ty, Type::Ref { mutable: true, .. });
+                        if kind == BorrowKind::Mut && !can_mut {
+                            err = Some(Diagnostic::error(
+                                "E0303",
+                                format!(
+                                    "cannot borrow `{}` as mutable, as it is not declared as mutable",
+                                    target
+                                ),
+                                span,
+                            ));
+                        } else if kind == BorrowKind::Mut {
+                            if let Some(prev) = info.borrows.first() {
+                                err = Some(
+                                    Diagnostic::error(
+                                        "E0305",
+                                        format!(
+                                            "cannot borrow `{}` as mutable because it is already borrowed",
+                                            target
+                                        ),
+                                        span,
+                                    )
+                                    .with_note("previous borrow occurs here", Some(prev.span)),
+                                );
+                            } else {
+                                info.borrows.push(ActiveBorrow { kind, holder, span });
+                            }
+                        } else if let Some(prev) = info
+                            .borrows
+                            .iter()
+                            .find(|b| b.kind == BorrowKind::Mut)
+                        {
                             err = Some(
                                 Diagnostic::error(
-                                    "E0305",
+                                    "E0306",
                                     format!(
-                                        "cannot borrow `{}` as mutable because it is already borrowed",
+                                        "cannot borrow `{}` as immutable because it is also borrowed as mutable",
                                         target
                                     ),
                                     span,
                                 )
-                                .with_note("previous borrow occurs here", Some(prev.span)),
+                                .with_note("mutable borrow occurs here", Some(prev.span)),
                             );
                         } else {
                             info.borrows.push(ActiveBorrow { kind, holder, span });
                         }
-                    } else if let Some(prev) = info
-                        .borrows
-                        .iter()
-                        .find(|b| b.kind == BorrowKind::Mut)
-                    {
-                        err = Some(
-                            Diagnostic::error(
-                                "E0306",
-                                format!(
-                                    "cannot borrow `{}` as immutable because it is also borrowed as mutable",
-                                    target
-                                ),
-                                span,
-                            )
-                            .with_note("mutable borrow occurs here", Some(prev.span)),
-                        );
-                    } else {
-                        info.borrows.push(ActiveBorrow { kind, holder, span });
                     }
                 }
             }
@@ -1598,41 +1939,67 @@ impl<'a> BorrowChecker<'a> {
                             );
                         }
                         VarState::Initialized => {
-                            if !in_place_ctx && !info.ty.is_copy() {
-                                if let Some(b) = info.borrows.first() {
+                            if !in_place_ctx {
+                                if let Some((mp, mstate)) = info.moved_paths.iter().next() {
+                                    let (mspan, maybe) = match mstate {
+                                        VarState::Moved(s) => (*s, false),
+                                        VarState::MaybeMoved(s) => (*s, true),
+                                        VarState::Initialized => unreachable!(),
+                                    };
+                                    let moved_str = format_place_path(name, mp);
+                                    let headline = if maybe {
+                                        format!("use of possibly partially moved value `{}`", name)
+                                    } else {
+                                        format!("use of partially moved value `{}`", name)
+                                    };
+                                    let note_text = if maybe {
+                                        format!("`{}` may have been moved here", moved_str)
+                                    } else {
+                                        format!("`{}` moved here", moved_str)
+                                    };
                                     err = Some(
-                                        Diagnostic::error(
-                                            "E0308",
-                                            format!(
-                                                "cannot move out of `{}` because it is borrowed",
-                                                name
-                                            ),
-                                            expr.span,
-                                        )
-                                        .with_note("borrow occurs here", Some(b.span)),
+                                        Diagnostic::error("E0301", headline, expr.span)
+                                            .with_primary_label("value used here after partial move")
+                                            .with_secondary_span(mspan, note_text.clone())
+                                            .with_note(note_text, Some(mspan)),
                                     );
+                                } else if !info.ty.is_copy() {
+                                    if let Some(b) = info.borrows.first() {
+                                        err = Some(
+                                            Diagnostic::error(
+                                                "E0308",
+                                                format!(
+                                                    "cannot move out of `{}` because it is borrowed",
+                                                    name
+                                                ),
+                                                expr.span,
+                                            )
+                                            .with_note("borrow occurs here", Some(b.span)),
+                                        );
+                                    } else {
+                                        info.state = VarState::Moved(expr.span);
+                                        info.moved_paths.clear();
+                                    }
                                 } else {
-                                    info.state = VarState::Moved(expr.span);
-                                }
-                            } else if in_place_ctx {
-                                // Reading while mutably borrowed by someone else is forbidden
-                                if let Some(b) =
-                                    info.borrows.iter().find(|b| b.kind == BorrowKind::Mut)
-                                {
-                                    err = Some(
-                                        Diagnostic::error(
-                                            "E0306",
-                                            format!(
-                                                "cannot use `{}` because it was mutably borrowed",
-                                                name
-                                            ),
-                                            expr.span,
-                                        )
-                                        .with_note("mutable borrow occurs here", Some(b.span)),
-                                    );
+                                    // Copy read: check if mutably borrowed
+                                    if let Some(b) =
+                                        info.borrows.iter().find(|b| b.kind == BorrowKind::Mut)
+                                    {
+                                        err = Some(
+                                            Diagnostic::error(
+                                                "E0306",
+                                                format!(
+                                                    "cannot use `{}` because it was mutably borrowed",
+                                                    name
+                                                ),
+                                                expr.span,
+                                            )
+                                            .with_note("mutable borrow occurs here", Some(b.span)),
+                                        );
+                                    }
                                 }
                             } else {
-                                // Copy read: check if mutably borrowed
+                                // Reading while mutably borrowed by someone else is forbidden
                                 if let Some(b) =
                                     info.borrows.iter().find(|b| b.kind == BorrowKind::Mut)
                                 {
@@ -1671,8 +2038,10 @@ impl<'a> BorrowChecker<'a> {
             } => {
                 if let Some(name) = root_place_name(inner) {
                     let temp_holder = format!("__tmp_borrow_{}", expr.id);
+                    let path = self.owned_place_path(inner);
                     self.record_borrow(
                         &name,
+                        &path,
                         if *mutable {
                             BorrowKind::Mut
                         } else {
@@ -1685,32 +2054,68 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Deref(inner) => {
                 if !in_place_ctx {
-                    let inner_ty = self.expr_types
-                        .get(&inner.id)
-                        .cloned()
-                        .unwrap_or(Type::Unit);
                     let res_ty = self.expr_types
                         .get(&expr.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
-                    if matches!(inner_ty, Type::Ref { .. }) && !res_ty.is_copy() {
-                        self.errors.push(
-                            Diagnostic::error(
-                                "E0313",
-                                format!(
-                                    "cannot move non-Copy value of type `{}` out of borrowed view",
-                                    res_ty
-                                ),
-                                expr.span,
-                            )
-                            .with_note(
-                                "borrow the value as `view T` instead of moving out of a dereferenced view",
-                                None,
-                            ),
-                        );
+                    let is_move = !res_ty.is_copy();
+                    match self.classify_place(expr) {
+                        PlaceOrigin::ThroughRef => {
+                            if is_move {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0313",
+                                        format!(
+                                            "cannot move non-Copy value of type `{}` out of borrowed view",
+                                            res_ty
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_note(
+                                        "borrow the value as `view T` instead of moving out of a dereferenced view",
+                                        None,
+                                    ),
+                                );
+                            }
+                            self.check_expr(inner, true);
+                        }
+                        PlaceOrigin::ThroughIndex { through_ref } => {
+                            if is_move {
+                                let msg = if through_ref {
+                                    format!(
+                                        "cannot move non-Copy value of type `{}` out of borrowed array view",
+                                        res_ty
+                                    )
+                                } else {
+                                    format!(
+                                        "cannot move non-Copy value of type `{}` out of indexed array",
+                                        res_ty
+                                    )
+                                };
+                                self.errors.push(
+                                    Diagnostic::error("E0313", msg, expr.span).with_note(
+                                        "borrow the element with `&...` instead of moving out of an indexed array",
+                                        None,
+                                    ),
+                                );
+                            }
+                            self.check_expr(inner, true);
+                        }
+                        PlaceOrigin::Owned { root, path } => {
+                            let use_span = if !is_move && matches!(inner.kind, ExprKind::Ident(_)) {
+                                inner.span
+                            } else {
+                                expr.span
+                            };
+                            self.check_owned_place_access(&root, &path, is_move, use_span);
+                        }
+                        PlaceOrigin::Other => {
+                            self.check_expr(inner, true);
+                        }
                     }
+                } else {
+                    self.check_expr(inner, true);
                 }
-                self.check_expr(inner, true);
             }
             ExprKind::Call { callee, args } => {
                 self.check_call_with_holder(callee, args, None);
@@ -1725,8 +2130,10 @@ impl<'a> BorrowChecker<'a> {
                     {
                         if let Some(name) = root_place_name(inner) {
                             let h = format!("__call_borrow_{}", arg.id);
+                            let path = self.owned_place_path(inner);
                             self.record_borrow(
                                 &name,
+                                &path,
                                 if *mutable {
                                     BorrowKind::Mut
                                 } else {
@@ -1752,32 +2159,63 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::FieldAccess { base, field } => {
                 if !in_place_ctx {
-                    let base_ty = self.expr_types
-                        .get(&base.id)
-                        .cloned()
-                        .unwrap_or(Type::Unit);
                     let field_ty = self.expr_types
                         .get(&expr.id)
                         .cloned()
                         .unwrap_or(Type::Unit);
-                    if matches!(base_ty, Type::Ref { .. }) && !field_ty.is_copy() {
-                        self.errors.push(
-                            Diagnostic::error(
-                                "E0313",
-                                format!(
-                                    "cannot move non-Copy field `.{}` of type `{}` out of borrowed view",
-                                    field, field_ty
-                                ),
-                                expr.span,
-                            )
-                            .with_note(
-                                "borrow the field with `&...` instead of moving it out of a `view`",
-                                None,
-                            ),
-                        );
+                    let is_move = !field_ty.is_copy();
+                    match self.classify_place(expr) {
+                        PlaceOrigin::ThroughRef => {
+                            if is_move {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0313",
+                                        format!(
+                                            "cannot move non-Copy field `.{}` of type `{}` out of borrowed view",
+                                            field, field_ty
+                                        ),
+                                        expr.span,
+                                    )
+                                    .with_note(
+                                        "borrow the field with `&...` instead of moving it out of a `view`",
+                                        None,
+                                    ),
+                                );
+                            }
+                            self.check_expr(base, true);
+                        }
+                        PlaceOrigin::ThroughIndex { through_ref } => {
+                            if is_move {
+                                let msg = if through_ref {
+                                    format!(
+                                        "cannot move non-Copy field `.{}` of type `{}` out of borrowed array view",
+                                        field, field_ty
+                                    )
+                                } else {
+                                    format!(
+                                        "cannot move non-Copy field `.{}` of type `{}` out of indexed array",
+                                        field, field_ty
+                                    )
+                                };
+                                self.errors.push(
+                                    Diagnostic::error("E0313", msg, expr.span).with_note(
+                                        "borrow the field with `&...` instead of moving out of an indexed array",
+                                        None,
+                                    ),
+                                );
+                            }
+                            self.check_expr(base, true);
+                        }
+                        PlaceOrigin::Owned { root, path } => {
+                            self.check_owned_place_access(&root, &path, is_move, expr.span);
+                        }
+                        PlaceOrigin::Other => {
+                            self.check_expr(base, true);
+                        }
                     }
+                } else {
+                    self.check_expr(base, true);
                 }
-                self.check_expr(base, true);
             }
             ExprKind::ArrayLit(elems) => {
                 for e in elems {
@@ -1788,6 +2226,36 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(value, false);
             }
             ExprKind::Index { base, index } => {
+                if !in_place_ctx {
+                    let elem_ty = self
+                        .expr_types
+                        .get(&expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    if !elem_ty.is_copy() {
+                        let through_ref = matches!(
+                            self.classify_place(expr),
+                            PlaceOrigin::ThroughIndex { through_ref: true }
+                        );
+                        let msg = if through_ref {
+                            format!(
+                                "cannot move non-Copy element of type `{}` out of borrowed array view",
+                                elem_ty
+                            )
+                        } else {
+                            format!(
+                                "cannot move non-Copy element of type `{}` out of array",
+                                elem_ty
+                            )
+                        };
+                        self.errors.push(
+                            Diagnostic::error("E0313", msg, expr.span).with_note(
+                                "borrow the element with `&...` instead of moving out of an indexed array",
+                                None,
+                            ),
+                        );
+                    }
+                }
                 self.check_expr(base, true);
                 self.check_expr(index, false);
             }
@@ -1839,6 +2307,7 @@ impl<'a> BorrowChecker<'a> {
                                 mutable: false,
                                 ty: Type::Unit,
                                 state: VarState::Initialized,
+                                moved_paths: BTreeMap::new(),
                                 borrows: Vec::new(),
                                 origins: BTreeSet::new(),
                                 scope_depth,
@@ -1939,6 +2408,17 @@ fn has_outer_move(
                 {
                     return true;
                 }
+                for (path, state_after) in &info_after.moved_paths {
+                    let state_before = info_before
+                        .moved_paths
+                        .get(path)
+                        .unwrap_or(&VarState::Initialized);
+                    if *state_before == VarState::Initialized
+                        && *state_after != VarState::Initialized
+                    {
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -1955,6 +2435,15 @@ fn root_place_name(expr: &Expr) -> Option<String> {
     }
 }
 
+fn merge_var_state(a: &VarState, b: &VarState) -> VarState {
+    match (a, b) {
+        (VarState::Initialized, VarState::Initialized) => VarState::Initialized,
+        (VarState::Moved(s), VarState::Moved(_)) => VarState::Moved(*s),
+        (VarState::Moved(s), _) | (_, VarState::Moved(s)) => VarState::MaybeMoved(*s),
+        (VarState::MaybeMoved(s), _) | (_, VarState::MaybeMoved(s)) => VarState::MaybeMoved(*s),
+    }
+}
+
 fn merge_branch_states(
     mut a: Vec<HashMap<String, VarInfo>>,
     b: Vec<HashMap<String, VarInfo>>,
@@ -1962,14 +2451,25 @@ fn merge_branch_states(
     for (scope_a, scope_b) in a.iter_mut().zip(b.iter()) {
         for (name, info_a) in scope_a.iter_mut() {
             if let Some(info_b) = scope_b.get(name) {
-                info_a.state = match (&info_a.state, &info_b.state) {
-                    (VarState::Initialized, VarState::Initialized) => VarState::Initialized,
-                    (VarState::Moved(s), VarState::Moved(_)) => VarState::Moved(*s),
-                    (VarState::Moved(s), _) | (_, VarState::Moved(s)) => VarState::MaybeMoved(*s),
-                    (VarState::MaybeMoved(s), _) | (_, VarState::MaybeMoved(s)) => {
-                        VarState::MaybeMoved(*s)
+                let orig_a_state = info_a.state.clone();
+                info_a.state = merge_var_state(&orig_a_state, &info_b.state);
+                if matches!(info_a.state, VarState::Moved(_)) {
+                    info_a.moved_paths.clear();
+                } else {
+                    let mut all_paths: BTreeSet<Vec<PlaceProj>> =
+                        info_a.moved_paths.keys().cloned().collect();
+                    all_paths.extend(info_b.moved_paths.keys().cloned());
+                    let mut merged_paths = BTreeMap::new();
+                    for p in all_paths {
+                        let sa = info_a.moved_paths.get(&p).unwrap_or(&orig_a_state);
+                        let sb = info_b.moved_paths.get(&p).unwrap_or(&info_b.state);
+                        let ms = merge_var_state(sa, sb);
+                        if ms != VarState::Initialized {
+                            merged_paths.insert(p, ms);
+                        }
                     }
-                };
+                    info_a.moved_paths = merged_paths;
+                }
                 // Union inferred origins across control-flow branches
                 info_a.origins.extend(info_b.origins.iter().cloned());
                 // Union active borrows across control-flow branches

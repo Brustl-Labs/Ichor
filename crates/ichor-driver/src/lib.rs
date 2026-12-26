@@ -15,9 +15,9 @@ pub use guide::{
     EMBEDDED_GUIDES,
 };
 pub use inspect::{
-    extract_leading_doc_comment, locate_std_dir, map_target, render_map_json, render_map_text,
-    render_show_json, render_show_text, show_symbol, MapReport, ModuleMapEntry, ShowReport,
-    SymbolInfo, SymbolKind, SymbolSpanInfo,
+    extract_leading_doc_comment, locate_std_dir, locate_trusted_std_dir, map_target,
+    render_map_json, render_map_text, render_show_json, render_show_text, show_symbol, MapReport,
+    ModuleMapEntry, ShowReport, SymbolInfo, SymbolKind, SymbolSpanInfo,
 };
 pub use scaffold::{
     format_new_project_summary, scaffold_new_project, NewProjectOptions, NewProjectResult,
@@ -248,6 +248,16 @@ pub(crate) struct ItemOrigin {
     pub(crate) is_std: bool,
 }
 
+/// Returns `true` strictly when `file_path` canonicalizes inside `trusted_std_root`.
+fn is_trusted_std_file(file_path: &Path, trusted_std_root: Option<&Path>) -> bool {
+    let Some(root) = trusted_std_root else {
+        return false;
+    };
+    std::fs::canonicalize(file_path)
+        .map(|canon| canon.starts_with(root))
+        .unwrap_or(false)
+}
+
 /// Resolves a module path like `["std", "alloc", "allocator"]` or `["dep_pkg", "sub"]`
 /// to a `.ichor` file path.
 fn resolve_import_path(
@@ -260,6 +270,59 @@ fn resolve_import_path(
         return Err(Diagnostic::error(
             "E0120",
             "empty import path",
+            span,
+        )
+        .with_file(current_file.display().to_string()));
+    }
+
+    // Strict canonical provenance for `std::` imports:
+    // Resolve ONLY against the canonical trusted stdlib root (ICHOR_STD_PATH, executable-relative
+    // toolchain directory, or compile-time `std/` root), NEVER against local parent directories,
+    // `current_dir`, or third-party dependencies.
+    if module_path.first().map(|s| s.as_str()) == Some("std") {
+        let tail = &module_path[1..];
+        let mut stripped = PathBuf::new();
+        let mut valid_segments = !tail.is_empty();
+        for seg in tail {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('/')
+                || seg.contains('\\')
+            {
+                valid_segments = false;
+                break;
+            }
+            stripped.push(seg);
+        }
+        let mut stripped_mod = stripped.clone();
+        stripped_mod.push("mod");
+        stripped_mod.set_extension(SOURCE_EXTENSION);
+        stripped.set_extension(SOURCE_EXTENSION);
+
+        if valid_segments {
+            if let Some(trusted_std_root) = locate_trusted_std_dir() {
+                for candidate in [
+                    trusted_std_root.join(&stripped),
+                    trusted_std_root.join(&stripped_mod),
+                ] {
+                    if candidate.is_file() {
+                        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                            if canon.starts_with(&trusted_std_root) {
+                                return Ok(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return Err(Diagnostic::error(
+            "E0121",
+            format!(
+                "cannot resolve standard library module `{}` in trusted `std/` root",
+                module_path.join("::"),
+            ),
             span,
         )
         .with_file(current_file.display().to_string()));
@@ -295,38 +358,7 @@ fn resolve_import_path(
         dir_opt = dir.parent();
     }
 
-    // 2. Check relative to ICHOR_STD_PATH if configured
-    if let Ok(std_root) = std::env::var("ICHOR_STD_PATH") {
-        let candidate = PathBuf::from(&std_root).join(&rel);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        let candidate_mod = PathBuf::from(&std_root).join(&rel_mod);
-        if candidate_mod.is_file() {
-            return Ok(candidate_mod);
-        }
-        // Also allow ICHOR_STD_PATH to point directly at the `std` directory
-        if module_path.first().map(|s| s.as_str()) == Some("std") {
-            let mut stripped = PathBuf::new();
-            for seg in &module_path[1..] {
-                stripped.push(seg);
-            }
-            let mut stripped_mod = stripped.clone();
-            stripped_mod.push("mod");
-            stripped_mod.set_extension(SOURCE_EXTENSION);
-            stripped.set_extension(SOURCE_EXTENSION);
-            let candidate2 = PathBuf::from(&std_root).join(&stripped);
-            if candidate2.is_file() {
-                return Ok(candidate2);
-            }
-            let candidate2_mod = PathBuf::from(&std_root).join(&stripped_mod);
-            if candidate2_mod.is_file() {
-                return Ok(candidate2_mod);
-            }
-        }
-    }
-
-    // 3. Check relative to current working directory
+    // 2. Check relative to current working directory
     if let Ok(cwd) = std::env::current_dir() {
         let candidate = cwd.join(&rel);
         if candidate.is_file() {
@@ -361,6 +393,7 @@ pub(crate) fn load_program_with_imports(
     include_tests: bool,
     timings: &mut PhaseTimings,
 ) -> Result<(Program, Vec<ItemOrigin>, String), Vec<Diagnostic>> {
+    let trusted_std_root = locate_trusted_std_dir();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
@@ -371,7 +404,7 @@ pub(crate) fn load_program_with_imports(
     #[allow(clippy::too_many_arguments)]
     fn visit(
         file_path: &Path,
-        is_std: bool,
+        trusted_std_root: Option<&Path>,
         include_tests: bool,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
@@ -386,6 +419,7 @@ pub(crate) fn load_program_with_imports(
         if visited.contains(&canonical) {
             return Ok(());
         }
+        let is_std = is_trusted_std_file(file_path, trusted_std_root);
         let file_str = file_path.display().to_string();
         if active_stack.contains(&canonical) {
             return Err(vec![Diagnostic::error(
@@ -431,13 +465,11 @@ pub(crate) fn load_program_with_imports(
                     if !include_tests && imp.is_test_only() {
                         continue;
                     }
-                    let target_is_std =
-                        is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
                     let target = resolve_import_path(file_path, &imp.path, imp.span, graph)
                         .map_err(|d| vec![d])?;
                     visit(
                         &target,
-                        target_is_std,
+                        trusted_std_root,
                         include_tests,
                         graph,
                         visited,
@@ -473,7 +505,7 @@ pub(crate) fn load_program_with_imports(
 
     visit(
         entry_path,
-        false,
+        trusted_std_root.as_deref(),
         include_tests,
         graph,
         &mut visited,
@@ -504,16 +536,36 @@ pub(crate) fn check_program_capabilities(
         }
     }
 
+    let std_fn_caps = ichor_manifest::build_std_capability_summary(
+        ast.items
+            .iter()
+            .zip(origins.iter())
+            .map(|(item, origin)| (item, origin.is_std)),
+    );
+
     for (item, origin) in ast.items.iter().zip(origins.iter()) {
         if origin.is_std {
             continue;
         }
         if let Some(pkg) = graph.owner_of_file(Path::new(&origin.file_path)) {
-            ichor_manifest::check_item_capabilities(
+            ichor_manifest::check_item_capabilities_with_summary(
                 item,
                 pkg,
                 &origin.file_path,
                 &extern_fn_names,
+                &std_fn_caps,
+                &mut diags,
+            );
+        } else {
+            // Fail closed: any non-std file with no registered owner in PackageGraph
+            // is checked under default-deny restrictions (`CapabilitySet::deny_all()`).
+            let unowned = ResolvedPackage::unowned_default_deny(Path::new(&origin.file_path));
+            ichor_manifest::check_item_capabilities_with_summary(
+                item,
+                &unowned,
+                &origin.file_path,
+                &extern_fn_names,
+                &std_fn_caps,
                 &mut diags,
             );
         }
@@ -533,6 +585,7 @@ fn load_program_with_imports_lossy(
     graph: Option<&PackageGraph>,
     timings: &mut PhaseTimings,
 ) -> (Program, Vec<ItemOrigin>, String, Vec<Diagnostic>) {
+    let trusted_std_root = locate_trusted_std_dir();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
@@ -544,7 +597,7 @@ fn load_program_with_imports_lossy(
     #[allow(clippy::too_many_arguments)]
     fn visit(
         file_path: &Path,
-        is_std: bool,
+        trusted_std_root: Option<&Path>,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
@@ -561,6 +614,7 @@ fn load_program_with_imports_lossy(
         if visited.contains(&canonical) {
             return;
         }
+        let is_std = is_trusted_std_file(file_path, trusted_std_root);
         if active_stack.contains(&canonical) {
             diagnostics.push(
                 Diagnostic::error(
@@ -607,12 +661,10 @@ fn load_program_with_imports_lossy(
         for item in prog.items {
             match item {
                 Item::Import(imp) => {
-                    let target_is_std =
-                        is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
                     match resolve_import_path(file_path, &imp.path, imp.span, graph) {
                         Ok(target) => visit(
                             &target,
-                            target_is_std,
+                            trusted_std_root,
                             graph,
                             visited,
                             active_stack,
@@ -643,7 +695,7 @@ fn load_program_with_imports_lossy(
 
     visit(
         entry_path,
-        false,
+        trusted_std_root.as_deref(),
         graph,
         &mut visited,
         &mut active_stack,
@@ -767,7 +819,10 @@ pub fn build_workspace(
     let targets: Vec<String> = if graph.is_workspace {
         graph.workspace_members.clone()
     } else {
-        vec![graph.root_name.clone()]
+        graph
+            .root_package()
+            .map(|p| vec![p.id.clone()])
+            .unwrap_or_default()
     };
 
     let target_dir = graph.root_dir.join("target");
@@ -858,7 +913,10 @@ pub fn test_workspace(
     let targets: Vec<String> = if graph.is_workspace {
         graph.workspace_members.clone()
     } else {
-        vec![graph.root_name.clone()]
+        graph
+            .root_package()
+            .map(|p| vec![p.id.clone()])
+            .unwrap_or_default()
     };
 
     let test_bin_dir = graph.root_dir.join("target").join("tests");

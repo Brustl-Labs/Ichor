@@ -135,6 +135,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0225", 225, "argument_count_mismatch", "Function called with wrong number of arguments", DiagnosticCategory::Type),
     err("E0226", 226, "argument_type_mismatch", "Function argument type does not match parameter type", DiagnosticCategory::Type),
     err("E0227", 227, "undefined_function", "Call to an undefined function or intrinsic", DiagnosticCategory::Resolution),
+    err("E0228", 228, "non_copy_array_repeat", "Array repeat expression requires a `Copy` element type", DiagnosticCategory::Type),
     err("E0230", 230, "unsupported_simd_lane_type", "Unsupported SIMD vector lane element type", DiagnosticCategory::Type),
     err("E0231", 231, "unsupported_simd_lane_count", "Unsupported SIMD vector lane count (must be power of two in 2..=64)", DiagnosticCategory::Type),
     err("E0232", 232, "invalid_simd_shuffle_mask", "SIMD shuffle mask must be a constant integer array literal", DiagnosticCategory::Type),

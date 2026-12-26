@@ -11,6 +11,20 @@ struct RwLock {
 unsafe impl Send for RwLock {}
 unsafe impl Sync for RwLock {}
 
+struct RwLockReadGuard {
+    handle: u64,
+}
+
+impl !Send for RwLockReadGuard {}
+impl !Sync for RwLockReadGuard {}
+
+struct RwLockWriteGuard {
+    handle: u64,
+}
+
+impl !Send for RwLockWriteGuard {}
+impl !Sync for RwLockWriteGuard {}
+
 fn rwlock_new(init: i64) -> RwLock {
     return RwLock { handle: sync_rwlock_create(init) };
 }
@@ -19,16 +33,18 @@ fn rwlock_raw(rw: &RwLock) -> u64 {
     return rw.handle;
 }
 
-fn rwlock_read_lock(rw: &RwLock) {
+fn rwlock_read_lock(rw: &RwLock) -> RwLockReadGuard {
     sync_rwlock_read_lock(rw.handle);
+    return RwLockReadGuard { handle: rw.handle };
 }
 
 fn rwlock_try_read_lock(rw: &RwLock) -> bool {
     return sync_rwlock_try_read_lock(rw.handle);
 }
 
-fn rwlock_write_lock(rw: &RwLock) {
+fn rwlock_write_lock(rw: &RwLock) -> RwLockWriteGuard {
     sync_rwlock_write_lock(rw.handle);
+    return RwLockWriteGuard { handle: rw.handle };
 }
 
 fn rwlock_try_write_lock(rw: &RwLock) -> bool {
@@ -39,12 +55,29 @@ fn rwlock_unlock(rw: &RwLock) {
     sync_rwlock_unlock(rw.handle);
 }
 
-fn rwlock_get(rw: &RwLock) -> i64 {
-    return sync_rwlock_get(rw.handle);
+fn rwlock_read_guard_get(g: &RwLockReadGuard) -> i64 {
+    // SAFETY: Caller holds a live `&RwLockReadGuard`, proving a shared read lock is held.
+    return unsafe { sync_rwlock_get(g.handle) };
 }
 
-fn rwlock_set(rw: &RwLock, val: i64) {
-    sync_rwlock_set(rw.handle, val);
+fn rwlock_write_guard_get(g: &RwLockWriteGuard) -> i64 {
+    // SAFETY: Caller holds a live `&RwLockWriteGuard`, proving an exclusive write lock is held.
+    return unsafe { sync_rwlock_get(g.handle) };
+}
+
+fn rwlock_write_guard_set(g: &mut RwLockWriteGuard, val: i64) {
+    // SAFETY: Caller holds an exclusive `&mut RwLockWriteGuard`, proving an exclusive write lock is held.
+    unsafe {
+        sync_rwlock_set(g.handle, val);
+    }
+}
+
+fn rwlock_read_guard_unlock(g: RwLockReadGuard) {
+    // Ownership of `g` moves into this function and releases the read lock automatically on scope exit.
+}
+
+fn rwlock_write_guard_unlock(g: RwLockWriteGuard) {
+    // Ownership of `g` moves into this function and releases the write lock automatically on scope exit.
 }
 
 fn rwlock_free(rw: RwLock) {

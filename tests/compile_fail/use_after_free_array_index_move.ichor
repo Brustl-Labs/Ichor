@@ -1,0 +1,10 @@
+// category: use-after-free
+// description: Moving a non-Copy Box<i64> element out of an owned array via indexing
+// expect-error: E0313
+// expect-pattern: cannot move non-Copy element of type `Box<i64>` out of array
+
+fn main() {
+    let arr: [Box<i64>; 2] = [box_new(10), box_new(20)];
+    let x = arr[0];
+    println_i64(*x);
+}

@@ -548,6 +548,51 @@ fn discover_project_ichor_files(root: &Path, skip_tests: bool) -> Result<Vec<Pat
     Ok(files)
 }
 
+/// Locates the canonical trusted Ichor `std/` root strictly from `ICHOR_STD_PATH`,
+/// executable-relative toolchain directories, or the compile-time `std/` root.
+///
+/// Unlike `locate_std_dir`, this NEVER searches local parent directories or `current_dir`,
+/// preventing untrusted packages from spoofing `std::` modules.
+pub fn locate_trusted_std_dir() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ICHOR_STD_PATH") {
+        if !env_path.is_empty() {
+            let p = PathBuf::from(env_path);
+            let candidate = if p.join("std").is_dir() {
+                p.join("std")
+            } else {
+                p
+            };
+            if candidate.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(d) = cur {
+            let cand = d.join("std");
+            if cand.is_dir() && cand.join("simd.ichor").is_file() {
+                if let Ok(canon) = std::fs::canonicalize(&cand) {
+                    return Some(canon);
+                }
+            }
+            cur = d.parent();
+        }
+    }
+    let compile_time_std = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("std");
+    if compile_time_std.is_dir() {
+        if let Ok(canon) = std::fs::canonicalize(&compile_time_std) {
+            return Some(canon);
+        }
+    }
+    None
+}
+
 /// Attempts to locate the Ichor `std/` directory from `ICHOR_STD_PATH`, ancestor directories,
 /// the executable's location, or the build-time workspace root.
 pub fn locate_std_dir(search_from: Option<&Path>) -> Option<PathBuf> {

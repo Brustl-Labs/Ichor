@@ -1,0 +1,16 @@
+// category: data-race
+// description: Declaring a global static whose type does not implement Sync
+// expect-error: E0602
+// expect-substring: Sync
+
+struct NonSyncCell {
+    value: i64,
+}
+
+impl !Sync for NonSyncCell {}
+
+static GLOBAL_CELL: NonSyncCell = NonSyncCell { value: 0 };
+
+fn main() -> i64 {
+    return GLOBAL_CELL.value;
+}

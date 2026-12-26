@@ -693,11 +693,14 @@ pub fn run_tests(
             let targets: Vec<String> = if graph.is_workspace {
                 graph.workspace_members.clone()
             } else {
-                vec![graph.root_name.clone()]
+                graph
+                    .root_package()
+                    .map(|p| vec![p.id.clone()])
+                    .unwrap_or_default()
             };
 
-            for name in &targets {
-                let Some(pkg) = graph.packages.get(name) else {
+            for id in &targets {
+                let Some(pkg) = graph.get_package(id) else {
                     continue;
                 };
                 if pkg.entry_file.is_file() {
