@@ -5,13 +5,112 @@ use ichor_span::{Diagnostic, Span};
 
 use crate::{HostCapability, PackageGraph, ResolvedPackage};
 
-/// Maps a built-in `sys_*` host intrinsic call to the required `HostCapability`.
+/// Maps a built-in privileged runtime intrinsic call (`sys_*`, `rt_*`, `ichor_rt_*`, `eco_*`)
+/// to the required `HostCapability`.
 ///
-/// Pure memory/computation intrinsics (`mem_*`, `print_i64`, etc.) do not require a host capability.
+/// Pure memory, computation, and formatting/panic helpers (`mem_*`, `rt_panic_str`,
+/// `ichor_rt_alloc`, `print_i64`, etc.) do not require a host capability and return `None`.
 pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
-    if !name.starts_with("sys_") {
+    if name.starts_with("sys_") {
+        return sys_intrinsic_required_capability(name);
+    }
+    if name.starts_with("rt_") {
+        return rt_intrinsic_required_capability(name);
+    }
+    if name.starts_with("ichor_rt_") {
+        return ichor_rt_intrinsic_required_capability(name);
+    }
+    if name.starts_with("eco_") {
+        return eco_intrinsic_required_capability(name);
+    }
+    None
+}
+
+fn rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> {
+    // Pure panic / formatting helpers require no host capability.
+    if matches!(name, "rt_panic_str") {
         return None;
     }
+    if name.starts_with("rt_fs_") {
+        return Some(HostCapability::Fs);
+    }
+    if name.starts_with("rt_proc_") {
+        return Some(HostCapability::Process);
+    }
+    if name.starts_with("rt_env_") {
+        return Some(HostCapability::Env);
+    }
+    Some(HostCapability::Sys)
+}
+
+fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> {
+    // Pure memory, C-string inspection, and panic helpers require no host capability.
+    if matches!(
+        name,
+        "ichor_rt_alloc"
+            | "ichor_rt_realloc"
+            | "ichor_rt_free"
+            | "ichor_rt_read_u8"
+            | "ichor_rt_write_u8"
+            | "ichor_rt_read_i64"
+            | "ichor_rt_write_i64"
+            | "ichor_rt_memcpy"
+            | "ichor_rt_memset"
+            | "ichor_rt_cstr_len"
+            | "ichor_rt_cstr_ptr"
+            | "ichor_rt_panic_str"
+    ) {
+        return None;
+    }
+    if name.starts_with("ichor_rt_fs_")
+        || matches!(
+            name,
+            "ichor_rt_open"
+                | "ichor_rt_close"
+                | "ichor_rt_read"
+                | "ichor_rt_write"
+                | "ichor_rt_file_size"
+                | "ichor_rt_file_exists"
+                | "ichor_rt_unlink"
+        )
+    {
+        return Some(HostCapability::Fs);
+    }
+    if name.starts_with("ichor_rt_proc_")
+        || matches!(name, "ichor_rt_exit" | "ichor_rt_exec" | "ichor_rt_pid")
+    {
+        return Some(HostCapability::Process);
+    }
+    if name.starts_with("ichor_rt_env_")
+        || matches!(
+            name,
+            "ichor_rt_argc"
+                | "ichor_rt_argv_len"
+                | "ichor_rt_argv_copy"
+                | "ichor_rt_getenv_len"
+                | "ichor_rt_getenv_copy"
+                | "ichor_rt_getcwd"
+        )
+    {
+        return Some(HostCapability::Env);
+    }
+    Some(HostCapability::Sys)
+}
+
+fn eco_intrinsic_required_capability(name: &str) -> Option<HostCapability> {
+    if name.starts_with("eco_sqlite_") {
+        return Some(HostCapability::Db);
+    }
+    if name.starts_with("eco_tcp_") {
+        return Some(HostCapability::Net);
+    }
+    if matches!(name, "eco_io_write_stdout") {
+        return Some(HostCapability::Stdio);
+    }
+    Some(HostCapability::Sys)
+}
+
+fn sys_intrinsic_required_capability(name: &str) -> Option<HostCapability> {
     if name.starts_with("sys_fs_")
         || matches!(
             name,
@@ -110,9 +209,9 @@ pub fn intrinsic_required_capability(name: &str) -> Option<HostCapability> {
 /// Computes the transitive `HostCapability` requirements for every loaded `std` function
 /// by building a static call graph over all `Item::Function` items marked `is_std == true`.
 ///
-/// Any `std` function that directly or transitively calls a `sys_*` host intrinsic will appear
-/// in the returned map with the full set of required `HostCapability` values so non-`std` callers
-/// are checked at the call site.
+/// Any `std` function that directly or transitively calls a privileged runtime intrinsic
+/// (`sys_*`, `rt_*`, `ichor_rt_*`, `eco_*`) will appear in the returned map with the full set
+/// of required `HostCapability` values so non-`std` callers are checked at the call site.
 pub fn build_std_capability_summary<'a>(
     items: impl IntoIterator<Item = (&'a Item, bool)>,
 ) -> BTreeMap<String, BTreeSet<HostCapability>> {
@@ -883,5 +982,239 @@ impl<'a> ItemCapChecker<'a> {
             | ExprKind::PathExpr(_)
             | ExprKind::Error => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typeck_rt_builtins_map_to_expected_capabilities() {
+        // Every `rt_*` built-in registered in `crates/ichor-typeck/src/lib.rs`:
+        let expected: &[(&str, Option<HostCapability>)] = &[
+            // Pure panic helper
+            ("rt_panic_str", None),
+            // Filesystem (`rt_fs_*`)
+            ("rt_fs_exists", Some(HostCapability::Fs)),
+            ("rt_fs_mkdir", Some(HostCapability::Fs)),
+            ("rt_fs_read_len", Some(HostCapability::Fs)),
+            ("rt_fs_read_ptr", Some(HostCapability::Fs)),
+            ("rt_fs_remove", Some(HostCapability::Fs)),
+            ("rt_fs_write", Some(HostCapability::Fs)),
+            // Process (`rt_proc_*`)
+            ("rt_proc_run", Some(HostCapability::Process)),
+            ("rt_proc_exit", Some(HostCapability::Process)),
+            // Environment (`rt_env_*`)
+            ("rt_env_argc", Some(HostCapability::Env)),
+            ("rt_env_argv_len", Some(HostCapability::Env)),
+            ("rt_env_argv_ptr", Some(HostCapability::Env)),
+            ("rt_env_cwd_len", Some(HostCapability::Env)),
+            ("rt_env_cwd_ptr", Some(HostCapability::Env)),
+            ("rt_env_get_len", Some(HostCapability::Env)),
+            ("rt_env_get_ptr", Some(HostCapability::Env)),
+            ("rt_env_set", Some(HostCapability::Env)),
+            // Unknown `rt_*` fails closed to `HostCapability::Sys`
+            ("rt_unknown_privileged_op", Some(HostCapability::Sys)),
+        ];
+
+        for &(name, cap) in expected {
+            assert_eq!(
+                intrinsic_required_capability(name),
+                cap,
+                "unexpected capability mapping for `{}`",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn typeck_eco_builtins_map_to_expected_capabilities() {
+        // Every `eco_*` built-in registered in `crates/ichor-typeck/src/eco_builtins.rs`:
+        let tcp_builtins = [
+            "eco_tcp_listen_loopback",
+            "eco_tcp_local_port",
+            "eco_tcp_accept",
+            "eco_tcp_connect_loopback",
+            "eco_tcp_send",
+            "eco_tcp_recv",
+            "eco_tcp_set_timeout_ms",
+            "eco_tcp_close",
+        ];
+        for name in tcp_builtins {
+            assert_eq!(
+                intrinsic_required_capability(name),
+                Some(HostCapability::Net),
+                "expected Net for `{}`",
+                name
+            );
+        }
+
+        let sqlite_builtins = [
+            "eco_sqlite_is_available",
+            "eco_sqlite_open",
+            "eco_sqlite_close",
+            "eco_sqlite_exec",
+            "eco_sqlite_prepare",
+            "eco_sqlite_bind_i64",
+            "eco_sqlite_bind_f64",
+            "eco_sqlite_bind_text",
+            "eco_sqlite_bind_blob",
+            "eco_sqlite_bind_null",
+            "eco_sqlite_step",
+            "eco_sqlite_reset",
+            "eco_sqlite_clear_bindings",
+            "eco_sqlite_finalize",
+            "eco_sqlite_col_count",
+            "eco_sqlite_col_type",
+            "eco_sqlite_col_i64",
+            "eco_sqlite_col_f64",
+            "eco_sqlite_col_bytes",
+            "eco_sqlite_col_copy_text",
+            "eco_sqlite_col_copy_blob",
+            "eco_sqlite_changes",
+            "eco_sqlite_last_insert_rowid",
+            "eco_sqlite_errcode",
+        ];
+        for name in sqlite_builtins {
+            assert_eq!(
+                intrinsic_required_capability(name),
+                Some(HostCapability::Db),
+                "expected Db for `{}`",
+                name
+            );
+        }
+
+        let gpu_builtins = [
+            "eco_gpu_backend_kind",
+            "eco_gpu_surface_create",
+            "eco_gpu_surface_resize",
+            "eco_gpu_surface_width",
+            "eco_gpu_surface_height",
+            "eco_gpu_surface_destroy",
+            "eco_gpu_clear",
+            "eco_gpu_fill_rect",
+            "eco_gpu_stroke_rect",
+            "eco_gpu_fill_rounded_rect",
+            "eco_gpu_draw_line",
+            "eco_gpu_draw_text",
+            "eco_gpu_read_pixel",
+            "eco_gpu_present",
+            "eco_gpu_export_ppm",
+        ];
+        for name in gpu_builtins {
+            assert_eq!(
+                intrinsic_required_capability(name),
+                Some(HostCapability::Sys),
+                "expected Sys for `{}`",
+                name
+            );
+        }
+
+        assert_eq!(
+            intrinsic_required_capability("eco_io_write_stdout"),
+            Some(HostCapability::Stdio)
+        );
+        assert_eq!(
+            intrinsic_required_capability("eco_unknown_future_op"),
+            Some(HostCapability::Sys)
+        );
+    }
+
+    #[test]
+    fn ichor_rt_and_pure_helpers_map_to_expected_capabilities() {
+        let pure_helpers = [
+            "mem_alloc",
+            "mem_free",
+            "mem_copy",
+            "str_len",
+            "str_ptr",
+            "str_eq",
+            "print_i64",
+            "println_str",
+            "rt_panic_str",
+            "ichor_rt_alloc",
+            "ichor_rt_realloc",
+            "ichor_rt_free",
+            "ichor_rt_read_u8",
+            "ichor_rt_write_u8",
+            "ichor_rt_read_i64",
+            "ichor_rt_write_i64",
+            "ichor_rt_memcpy",
+            "ichor_rt_memset",
+            "ichor_rt_cstr_len",
+            "ichor_rt_cstr_ptr",
+            "ichor_rt_panic_str",
+        ];
+        for name in pure_helpers {
+            assert_eq!(
+                intrinsic_required_capability(name),
+                None,
+                "expected None (pure helper) for `{}`",
+                name
+            );
+        }
+
+        for fs_fn in [
+            "ichor_rt_fs_read",
+            "ichor_rt_open",
+            "ichor_rt_close",
+            "ichor_rt_read",
+            "ichor_rt_write",
+            "ichor_rt_file_size",
+            "ichor_rt_file_exists",
+            "ichor_rt_unlink",
+        ] {
+            assert_eq!(
+                intrinsic_required_capability(fs_fn),
+                Some(HostCapability::Fs),
+                "expected Fs for `{}`",
+                fs_fn
+            );
+        }
+
+        for proc_fn in [
+            "ichor_rt_proc_run",
+            "ichor_rt_exit",
+            "ichor_rt_exec",
+            "ichor_rt_pid",
+        ] {
+            assert_eq!(
+                intrinsic_required_capability(proc_fn),
+                Some(HostCapability::Process),
+                "expected Process for `{}`",
+                proc_fn
+            );
+        }
+
+        for env_fn in [
+            "ichor_rt_env_get",
+            "ichor_rt_argc",
+            "ichor_rt_argv_len",
+            "ichor_rt_argv_copy",
+            "ichor_rt_getenv_len",
+            "ichor_rt_getenv_copy",
+            "ichor_rt_getcwd",
+        ] {
+            assert_eq!(
+                intrinsic_required_capability(env_fn),
+                Some(HostCapability::Env),
+                "expected Env for `{}`",
+                env_fn
+            );
+        }
+
+        assert_eq!(
+            intrinsic_required_capability("ichor_rt_last_errno"),
+            Some(HostCapability::Sys)
+        );
+        assert_eq!(
+            intrinsic_required_capability("ichor_rt_unknown_op"),
+            Some(HostCapability::Sys)
+        );
+        assert_eq!(
+            intrinsic_required_capability("sys_unknown_op"),
+            Some(HostCapability::Sys)
+        );
     }
 }

@@ -2482,7 +2482,8 @@ fn check_incremental_capabilities(
 ) -> Result<(), Vec<Diagnostic>> {
     let mut diags = ichor_manifest::check_manifest_capability_grants(graph);
     let mut extern_fn_names: HashSet<String> = HashSet::new();
-    let mut module_asts = Vec::with_capacity(topo_order.len());
+    let trusted_std_root = locate_trusted_std_dir();
+    let mut module_entries = Vec::with_capacity(topo_order.len());
 
     for &mid in topo_order {
         if let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) {
@@ -2491,25 +2492,52 @@ fn check_incremental_capabilities(
                     extern_fn_names.insert(ef.name.clone());
                 }
             }
-            module_asts.push((mid, ast));
+            let mod_path_str = frontend
+                .module_path_str(mid)
+                .unwrap_or_else(|| "<unknown>".to_string());
+            let mod_path = Path::new(&mod_path_str);
+            let is_std = std_paths.contains(mod_path)
+                || std::fs::canonicalize(mod_path)
+                    .map(|canon| std_paths.contains(&canon))
+                    .unwrap_or(false)
+                || is_trusted_std_file(mod_path, trusted_std_root.as_deref());
+            module_entries.push((mod_path_str, ast, is_std));
         }
     }
 
-    for (mid, ast) in module_asts {
-        let Some(mod_path_str) = frontend.module_path_str(mid) else {
-            continue;
-        };
-        let mod_path = Path::new(&mod_path_str);
-        if std_paths.contains(mod_path) {
+    let std_fn_caps = ichor_manifest::build_std_capability_summary(
+        module_entries
+            .iter()
+            .flat_map(|(_, ast, is_std)| ast.items.iter().map(move |item| (item, *is_std))),
+    );
+
+    for (mod_path_str, ast, is_std) in &module_entries {
+        if *is_std {
             continue;
         }
+        let mod_path = Path::new(mod_path_str);
         if let Some(pkg) = graph.owner_of_file(mod_path) {
             for item in &ast.items {
-                ichor_manifest::check_item_capabilities(
+                ichor_manifest::check_item_capabilities_with_summary(
                     item,
                     pkg,
-                    &mod_path_str,
+                    mod_path_str,
                     &extern_fn_names,
+                    &std_fn_caps,
+                    &mut diags,
+                );
+            }
+        } else {
+            // Fail closed: any non-std file with no registered owner in PackageGraph
+            // is checked under default-deny restrictions (`CapabilitySet::deny_all()`).
+            let unowned = ResolvedPackage::unowned_default_deny(mod_path);
+            for item in &ast.items {
+                ichor_manifest::check_item_capabilities_with_summary(
+                    item,
+                    &unowned,
+                    mod_path_str,
+                    &extern_fn_names,
+                    &std_fn_caps,
                     &mut diags,
                 );
             }
@@ -3029,14 +3057,18 @@ fn try_compile_incremental_dev(
     };
 
     let check_out = frontend.check_project(path, &resolver, &query_opts);
+    if let Some(g) = graph {
+        let std_set = std_paths.read().unwrap();
+        if let Err(cap_diags) =
+            check_incremental_capabilities(&frontend, &check_out.topo_order, &std_set, g)
+        {
+            let _ = frontend.save_to_dir(cache_dir);
+            return Err(cap_diags);
+        }
+    }
     if !check_out.diagnostics.is_empty() {
         let _ = frontend.save_to_dir(cache_dir);
         return Err(check_out.diagnostics);
-    }
-
-    if let Some(g) = graph {
-        let std_set = std_paths.read().unwrap();
-        check_incremental_capabilities(&frontend, &check_out.topo_order, &std_set, g)?;
     }
 
     let overflow_checks = options.overflow_checks_enabled();
