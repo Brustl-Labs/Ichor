@@ -2550,6 +2550,9 @@ fn compile_single_module_object(
         method_resolutions: typed_skeleton.method_resolutions.clone(),
         warnings: Vec::new(),
         lowered_program: None,
+        effects: typed_skeleton.effects.clone(),
+        effect_impls: typed_skeleton.effect_impls.clone(),
+        fn_needs: typed_skeleton.fn_needs.clone(),
     };
 
     let t_mir = Instant::now();
@@ -2686,6 +2689,9 @@ fn compile_single_module_native(
         method_resolutions: typed_skeleton.method_resolutions.clone(),
         warnings: Vec::new(),
         lowered_program: None,
+        effects: typed_skeleton.effects.clone(),
+        effect_impls: typed_skeleton.effect_impls.clone(),
+        fn_needs: typed_skeleton.fn_needs.clone(),
     };
 
     let t_mir = Instant::now();

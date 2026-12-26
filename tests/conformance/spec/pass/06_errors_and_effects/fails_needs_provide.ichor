@@ -51,6 +51,17 @@ pub effect Clock {
     fn now_ms() -> u64
 }
 
+impl Logger for ConsoleLogger {
+    fn info(msg: str) {}
+    fn error(msg: str) {}
+}
+
+impl Clock for SystemClock {
+    fn now_ms() -> u64 {
+        1700000000
+    }
+}
+
 pub fn load_config(path: str) -> Config
     fails IoError | ParseError
     needs Logger, Clock
@@ -70,4 +81,9 @@ pub fn run_with_handlers() -> Config {
             Config::default()
         }
     }
+}
+
+pub fn main() {
+    let cfg = run_with_handlers()
+    let _port = cfg.port
 }

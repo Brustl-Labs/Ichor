@@ -391,9 +391,14 @@ pub fn normalize_mir_type(ty: &Type) -> Type {
             elem: Box::new(normalize_mir_type(elem)),
             lanes: *lanes,
         },
-        Type::FnPtr { params, ret } => Type::FnPtr {
+        Type::FnPtr {
+            params,
+            ret,
+            effects,
+        } => Type::FnPtr {
             params: params.iter().map(normalize_mir_type).collect(),
             ret: Box::new(normalize_mir_type(ret)),
+            effects: effects.clone(),
         },
         other => other.clone(),
     }
@@ -642,15 +647,29 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
         })
         .collect();
 
-    let mut functions: Vec<MirFunction> = if fns.len() >= 32 {
+    let fn_def_map: HashMap<&str, &FnDef> = fns.iter().map(|f| (f.name.as_str(), *f)).collect();
+    let root_fns: Vec<&FnDef> = fns
+        .iter()
+        .copied()
+        .filter(|f| {
+            typed
+                .fn_needs
+                .get(&f.name)
+                .map(|ns| ns.is_empty())
+                .unwrap_or(true)
+        })
+        .collect();
+
+    let mut pending_all: Vec<EffectSpecRequest> = Vec::new();
+    let mut functions: Vec<MirFunction> = if root_fns.len() >= 32 {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(fns.len());
-        let chunk_size = (fns.len() + num_threads - 1) / num_threads;
-        std::thread::scope(|scope| {
+            .min(root_fns.len());
+        let chunk_size = (root_fns.len() + num_threads - 1) / num_threads;
+        let chunks_out: Vec<Vec<(MirFunction, Vec<EffectSpecRequest>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for chunk in fns.chunks(chunk_size) {
+            for chunk in root_fns.chunks(chunk_size) {
                 let layouts_ref = &layouts;
                 handles.push(scope.spawn(move || {
                     chunk
@@ -661,12 +680,49 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
             }
             handles
                 .into_iter()
-                .flat_map(|h| h.join().unwrap())
+                .map(|h| h.join().unwrap())
                 .collect()
-        })
+        });
+        let mut out = Vec::with_capacity(root_fns.len());
+        for chunk in chunks_out {
+            for (mf, reqs) in chunk {
+                out.push(mf);
+                pending_all.extend(reqs);
+            }
+        }
+        out
     } else {
-        fns.iter().map(|f| lower_fn(f, typed, &layouts)).collect()
+        let mut out = Vec::with_capacity(root_fns.len());
+        for f in &root_fns {
+            let (mf, reqs) = lower_fn(f, typed, &layouts);
+            out.push(mf);
+            pending_all.extend(reqs);
+        }
+        out
     };
+
+    // Static monomorphization worklist for `needs` functions specialized per concrete handler tuple
+    let mut worklist: std::collections::VecDeque<EffectSpecRequest> = pending_all.into_iter().collect();
+    let mut specialized: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some(req) = worklist.pop_front() {
+        if req.depth > 32 || !specialized.insert(req.spec_name.clone()) {
+            continue;
+        }
+        if let Some(fdef) = fn_def_map.get(req.fn_name.as_str()) {
+            let (mf, more_reqs) = lower_fn_specialized(
+                fdef,
+                &req.spec_name,
+                &req.handler_tuple,
+                req.depth,
+                typed,
+                &layouts,
+            );
+            functions.push(mf);
+            for r in more_reqs {
+                worklist.push_back(r);
+            }
+        }
+    }
 
     async_lower::lower_async_functions(&mut structs, &mut layouts, &mut functions, typed);
 
@@ -744,6 +800,48 @@ enum DropNode {
     },
 }
 
+#[derive(Debug, Clone)]
+struct ActiveHandler {
+    handler_type: String,
+    local_id: Option<LocalId>,
+    is_ref: bool,
+}
+
+#[derive(Debug, Clone)]
+struct EffectSpecRequest {
+    fn_name: String,
+    handler_tuple: Vec<(String, String)>,
+    spec_name: String,
+    depth: usize,
+}
+
+fn is_zst_handler(handler_type: &str, typed: &TypedProgram) -> bool {
+    typed
+        .structs
+        .get(handler_type)
+        .map(|s| s.fields.is_empty())
+        .unwrap_or(false)
+}
+
+fn extract_mir_handler_type(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.clone()),
+        Type::Ref { inner, .. } | Type::Box(inner) => extract_mir_handler_type(inner),
+        _ => None,
+    }
+}
+
+fn mangle_effect_spec(fn_name: &str, handler_tuple: &[(String, String)]) -> String {
+    let mut s = format!("{}__eff", fn_name);
+    for (eff, htype) in handler_tuple {
+        s.push_str("__");
+        s.push_str(eff);
+        s.push('_');
+        s.push_str(htype);
+    }
+    s
+}
+
 struct MirBuilder<'a> {
     typed: &'a TypedProgram,
     layouts: &'a HashMap<String, StructLayout>,
@@ -760,13 +858,30 @@ struct MirBuilder<'a> {
     loop_stack: Vec<LoopTargets>,
     /// Active structured concurrency scopes: `(scope_drop_depth, scope_handle_local)`.
     scope_joins: Vec<(usize, LocalId)>,
+    /// Lexical stack of active effect handlers from `provide` blocks or hidden parameters.
+    active_handlers: Vec<HashMap<String, ActiveHandler>>,
+    /// Pending specialized `needs` function requests discovered during lowering.
+    pending_specs: Vec<EffectSpecRequest>,
+    /// Current specialization recursion depth.
+    effect_mono_depth: usize,
 }
 
 fn lower_fn(
     f: &FnDef,
     typed: &TypedProgram,
     layouts: &HashMap<String, StructLayout>,
-) -> MirFunction {
+) -> (MirFunction, Vec<EffectSpecRequest>) {
+    lower_fn_specialized(f, &f.name, &[], 0, typed, layouts)
+}
+
+fn lower_fn_specialized(
+    f: &FnDef,
+    mir_name: &str,
+    handler_tuple: &[(String, String)],
+    effect_mono_depth: usize,
+    typed: &TypedProgram,
+    layouts: &HashMap<String, StructLayout>,
+) -> (MirFunction, Vec<EffectSpecRequest>) {
     let sig = &typed.functions[&f.name];
     let mut b = MirBuilder {
         typed,
@@ -780,10 +895,42 @@ fn lower_fn(
         local_drops: HashMap::new(),
         loop_stack: Vec::new(),
         scope_joins: Vec::new(),
+        active_handlers: vec![HashMap::new()],
+        pending_specs: Vec::new(),
+        effect_mono_depth,
     };
     b.current_bb = b.new_block();
 
     let mut params = Vec::new();
+    // Prepend hidden `&mut HandlerType` parameters in canonical effect order (omitting ZST handlers)
+    for (eff_name, handler_type) in handler_tuple {
+        if is_zst_handler(handler_type, typed) {
+            b.active_handlers[0].insert(
+                eff_name.clone(),
+                ActiveHandler {
+                    handler_type: handler_type.clone(),
+                    local_id: None,
+                    is_ref: false,
+                },
+            );
+        } else {
+            let hty = Type::Ref {
+                mutable: true,
+                inner: Box::new(Type::Struct(handler_type.clone())),
+            };
+            let lid = b.alloc_local(format!("__eff_{}", eff_name), hty);
+            params.push(lid);
+            b.active_handlers[0].insert(
+                eff_name.clone(),
+                ActiveHandler {
+                    handler_type: handler_type.clone(),
+                    local_id: Some(lid),
+                    is_ref: true,
+                },
+            );
+        }
+    }
+
     for (pname, _, pty) in &sig.params {
         let lid = b.alloc_local(pname.clone(), normalize_mir_type(pty));
         params.push(lid);
@@ -803,18 +950,80 @@ fn lower_fn(
         }
     }
 
-    MirFunction {
-        name: f.name.clone(),
-        params,
-        return_type: normalize_mir_type(&sig.return_type),
-        multiversion: sig.multiversion.clone(),
-        fast_math: sig.fast_math,
-        locals: b.locals,
-        blocks: b.blocks,
-    }
+    (
+        MirFunction {
+            name: mir_name.to_string(),
+            params,
+            return_type: normalize_mir_type(&sig.return_type),
+            multiversion: sig.multiversion.clone(),
+            fast_math: sig.fast_math,
+            locals: b.locals,
+            blocks: b.blocks,
+        },
+        b.pending_specs,
+    )
 }
 
 impl<'a> MirBuilder<'a> {
+    fn lookup_active_handler(&self, eff_name: &str) -> Option<ActiveHandler> {
+        for frame in self.active_handlers.iter().rev() {
+            if let Some(h) = frame.get(eff_name) {
+                return Some(h.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_effectful_call(&mut self, callee: &str, args: Vec<Operand>) -> (String, Vec<Operand>) {
+        let Some(needed_raw) = self.typed.fn_needs.get(callee) else {
+            return (callee.to_string(), args);
+        };
+        if needed_raw.is_empty() {
+            return (callee.to_string(), args);
+        }
+        let mut needed = needed_raw.clone();
+        needed.sort();
+        needed.dedup();
+
+        let mut handler_tuple = Vec::with_capacity(needed.len());
+        let mut hidden_args = Vec::new();
+        for eff in &needed {
+            let Some(active) = self.lookup_active_handler(eff) else {
+                return (callee.to_string(), args);
+            };
+            handler_tuple.push((eff.clone(), active.handler_type.clone()));
+            if let Some(lid) = active.local_id {
+                if active.is_ref {
+                    hidden_args.push(Operand::Copy(Place::Local(lid)));
+                } else {
+                    let ref_ty = Type::Ref {
+                        mutable: true,
+                        inner: Box::new(Type::Struct(active.handler_type.clone())),
+                    };
+                    let ref_tmp = self.alloc_temp(ref_ty);
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(ref_tmp),
+                        Rvalue::Ref {
+                            mutable: true,
+                            place: Place::Local(lid),
+                        },
+                    ));
+                    hidden_args.push(Operand::Copy(Place::Local(ref_tmp)));
+                }
+            }
+        }
+
+        let spec_name = mangle_effect_spec(callee, &handler_tuple);
+        self.pending_specs.push(EffectSpecRequest {
+            fn_name: callee.to_string(),
+            handler_tuple,
+            spec_name: spec_name.clone(),
+            depth: self.effect_mono_depth + 1,
+        });
+        hidden_args.extend(args);
+        (spec_name, hidden_args)
+    }
+
     fn alloc_local(&mut self, name: String, ty: Type) -> LocalId {
         let ty = normalize_mir_type(&ty);
         let id = self.locals.len();
@@ -2031,11 +2240,13 @@ impl<'a> MirBuilder<'a> {
                         }
                     }
                 }
+                let (resolved_callee, resolved_args) =
+                    self.resolve_effectful_call(callee, lowered_args);
                 if ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
                         dest: None,
-                        callee: callee.clone(),
-                        args: lowered_args,
+                        callee: resolved_callee,
+                        args: resolved_args,
                     });
                     Operand::Unit
                 } else {
@@ -2043,8 +2254,8 @@ impl<'a> MirBuilder<'a> {
                     let tmp = self.alloc_temp(ty);
                     self.push_stmt(MirStmt::Call {
                         dest: Some(tmp),
-                        callee: callee.clone(),
-                        args: lowered_args,
+                        callee: resolved_callee,
+                        args: resolved_args,
                     });
                     if is_copy {
                         Operand::Copy(Place::Local(tmp))
@@ -2281,11 +2492,13 @@ impl<'a> MirBuilder<'a> {
                 for a in args {
                     lowered_args.push(self.lower_expr(a));
                 }
+                let (resolved_callee, resolved_args) =
+                    self.resolve_effectful_call(&callee, lowered_args);
                 if ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
                         dest: None,
-                        callee,
-                        args: lowered_args,
+                        callee: resolved_callee,
+                        args: resolved_args,
                     });
                     Operand::Unit
                 } else {
@@ -2293,8 +2506,8 @@ impl<'a> MirBuilder<'a> {
                     let tmp = self.alloc_temp(ty);
                     self.push_stmt(MirStmt::Call {
                         dest: Some(tmp),
-                        callee,
-                        args: lowered_args,
+                        callee: resolved_callee,
+                        args: resolved_args,
                     });
                     if is_copy {
                         Operand::Copy(Place::Local(tmp))
@@ -2415,11 +2628,11 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ExprKind::CharLit(c) => Operand::ConstInt(*c as i64, Type::Char),
-            ExprKind::StringInterp { exprs, .. } => {
+            ExprKind::StringInterp { parts, exprs } => {
                 for e in exprs {
                     self.lower_expr(e);
                 }
-                Operand::ConstInt(0, ty)
+                Operand::ConstStr(parts.join(""))
             }
             ExprKind::PathExpr(segs) => {
                 if segs.len() == 1 {
@@ -2439,6 +2652,104 @@ impl<'a> MirBuilder<'a> {
             ExprKind::Move(inner) | ExprKind::MutArg(inner) => self.lower_expr(inner),
             ExprKind::PathCall { path, args, .. } => {
                 let lowered: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
+                if path.len() >= 2 {
+                    let eff_name = &path[path.len() - 2];
+                    let op_name = &path[path.len() - 1];
+                    if self.typed.effects.contains_key(eff_name) {
+                        if let Some(active) = self.lookup_active_handler(eff_name) {
+                            if let Some(method_info) = self
+                                .typed
+                                .effect_impls
+                                .get(&(active.handler_type.clone(), eff_name.clone()))
+                                .and_then(|ops| ops.get(op_name))
+                                .cloned()
+                            {
+                                let mut call_args = Vec::with_capacity(lowered.len() + 1);
+                                if method_info.has_self {
+                                    if let Some(lid) = active.local_id {
+                                        if active.is_ref {
+                                            if method_info.self_by_ref {
+                                                call_args.push(Operand::Copy(Place::Local(lid)));
+                                            } else {
+                                                call_args.push(Operand::Copy(Place::Deref(lid)));
+                                            }
+                                        } else if method_info.self_by_ref {
+                                            let ref_ty = Type::Ref {
+                                                mutable: method_info.self_mutable,
+                                                inner: Box::new(Type::Struct(
+                                                    active.handler_type.clone(),
+                                                )),
+                                            };
+                                            let ref_tmp = self.alloc_temp(ref_ty);
+                                            self.push_stmt(MirStmt::Assign(
+                                                Place::Local(ref_tmp),
+                                                Rvalue::Ref {
+                                                    mutable: method_info.self_mutable,
+                                                    place: Place::Local(lid),
+                                                },
+                                            ));
+                                            call_args.push(Operand::Copy(Place::Local(ref_tmp)));
+                                        } else {
+                                            call_args.push(Operand::Copy(Place::Local(lid)));
+                                        }
+                                    } else {
+                                        // ZST handler whose method explicitly took `self`/`&self`/`&mut self`
+                                        let zst_ty = Type::Struct(active.handler_type.clone());
+                                        let zst_tmp = self.alloc_temp(zst_ty.clone());
+                                        self.push_stmt(MirStmt::Assign(
+                                            Place::Local(zst_tmp),
+                                            Rvalue::StructInit {
+                                                name: active.handler_type.clone(),
+                                                fields: Vec::new(),
+                                            },
+                                        ));
+                                        if method_info.self_by_ref {
+                                            let ref_ty = Type::Ref {
+                                                mutable: method_info.self_mutable,
+                                                inner: Box::new(zst_ty),
+                                            };
+                                            let ref_tmp = self.alloc_temp(ref_ty);
+                                            self.push_stmt(MirStmt::Assign(
+                                                Place::Local(ref_tmp),
+                                                Rvalue::Ref {
+                                                    mutable: method_info.self_mutable,
+                                                    place: Place::Local(zst_tmp),
+                                                },
+                                            ));
+                                            call_args.push(Operand::Copy(Place::Local(ref_tmp)));
+                                        } else {
+                                            call_args.push(Operand::Copy(Place::Local(zst_tmp)));
+                                        }
+                                    }
+                                }
+                                call_args.extend(lowered);
+                                let (resolved_callee, resolved_args) =
+                                    self.resolve_effectful_call(&method_info.mangled_name, call_args);
+                                if ty == Type::Unit {
+                                    self.push_stmt(MirStmt::Call {
+                                        dest: None,
+                                        callee: resolved_callee,
+                                        args: resolved_args,
+                                    });
+                                    return Operand::Unit;
+                                } else {
+                                    let is_copy = ty.is_copy();
+                                    let tmp = self.alloc_temp(ty);
+                                    self.push_stmt(MirStmt::Call {
+                                        dest: Some(tmp),
+                                        callee: resolved_callee,
+                                        args: resolved_args,
+                                    });
+                                    return if is_copy {
+                                        Operand::Copy(Place::Local(tmp))
+                                    } else {
+                                        Operand::Move(tmp)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
                 let callee = path.join("::");
                 if ty == Type::Unit {
                     self.push_stmt(MirStmt::Call {
@@ -2506,10 +2817,66 @@ impl<'a> MirBuilder<'a> {
                 v.unwrap_or(Operand::Unit)
             }
             ExprKind::Provide { bindings, body } => {
-                for (_, expr) in bindings {
-                    self.lower_expr(expr);
+                self.scopes.push(HashMap::new());
+                self.scope_drops.push(Vec::new());
+                self.active_handlers.push(HashMap::new());
+                let drop_depth = self.scope_drops.len() - 1;
+
+                for (eff_path, binding_expr) in bindings {
+                    let val = self.lower_expr(binding_expr);
+                    let binding_ty = self
+                        .typed
+                        .expr_types
+                        .get(&binding_expr.id)
+                        .cloned()
+                        .unwrap_or(Type::Unit);
+                    let is_ref = matches!(binding_ty, Type::Ref { .. });
+                    if let (Some(eff_name), Some(handler_type)) =
+                        (eff_path.last(), extract_mir_handler_type(&binding_ty))
+                    {
+                        if !is_ref && is_zst_handler(&handler_type, self.typed) {
+                            if let Some(frame) = self.active_handlers.last_mut() {
+                                frame.insert(
+                                    eff_name.clone(),
+                                    ActiveHandler {
+                                        handler_type,
+                                        local_id: None,
+                                        is_ref: false,
+                                    },
+                                );
+                            }
+                        } else {
+                            let lid = self.alloc_local(
+                                format!("__provide_handler_{}", eff_name),
+                                binding_ty.clone(),
+                            );
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(lid),
+                                Rvalue::Use(val),
+                            ));
+                            self.register_droppable_local(lid, &binding_ty, drop_depth);
+                            if let Some(frame) = self.active_handlers.last_mut() {
+                                frame.insert(
+                                    eff_name.clone(),
+                                    ActiveHandler {
+                                        handler_type,
+                                        local_id: Some(lid),
+                                        is_ref,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
-                self.lower_block(body).unwrap_or(Operand::Unit)
+
+                let res = self.lower_block(body);
+                if !self.is_current_terminated() {
+                    self.emit_drops_for_top_scope();
+                }
+                self.active_handlers.pop();
+                self.scopes.pop();
+                self.scope_drops.pop();
+                res.unwrap_or(Operand::Unit)
             }
         }
     }
@@ -2870,7 +3237,7 @@ impl<'a> MirBuilder<'a> {
             .unwrap_or(Type::Unit);
         let val_op = self.lower_expr(inner);
         let Type::Enum(ref inner_en) = inner_ty else {
-            return Operand::Unit;
+            return val_op;
         };
         let Some(inner_info) = self.typed.enums.get(inner_en) else {
             return Operand::Unit;

@@ -716,6 +716,85 @@ fn main() {
         String::from_utf8_lossy(&drv_res.stderr)
     );
 
+    // 5. Positive test: `effect_op_call` parity (`impl Effect for Handler` + `Effect::op(args)`)
+    let eff_op_src = dir.join("effect_op_call.ichor");
+    let eff_op_c_bin = dir.join("effect_op_call_c");
+    let eff_op_elf_bin = dir.join("effect_op_call_elf");
+    let eff_op_wasm = dir.join("effect_op_call.wasm");
+    fs::write(
+        &eff_op_src,
+        r#"
+struct Calc {}
+effect Math {
+    fn add(a: i64, b: i64) -> i64;
+}
+impl Math for Calc {
+    fn add(a: i64, b: i64) -> i64 {
+        return a + b;
+    }
+}
+fn compute(x: i64) -> i64 needs Math {
+    return Math::add(x, 12);
+}
+fn main() -> i64 {
+    let c = Calc {};
+    let res = provide Math = c {
+        compute(30)
+    };
+    println_i64(res);
+    return 0;
+}
+"#,
+    )
+    .expect("write effect_op_call.ichor");
+
+    let c_build = Command::new(&stage2)
+        .args(["build"])
+        .arg(&eff_op_src)
+        .args(["-o"])
+        .arg(&eff_op_c_bin)
+        .output()
+        .expect("stage2 build effect_op_call C");
+    assert!(
+        c_build.status.success(),
+        "Stage 2 C build failed:\n{}",
+        String::from_utf8_lossy(&c_build.stderr)
+    );
+    let c_run = Command::new(&eff_op_c_bin).output().expect("run effect_op_call C");
+    assert!(c_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&c_run.stdout).trim(), "42");
+
+    let elf_build = Command::new(&stage2)
+        .args(["build", "--backend=native"])
+        .arg(&eff_op_src)
+        .args(["-o"])
+        .arg(&eff_op_elf_bin)
+        .output()
+        .expect("stage2 build effect_op_call ELF");
+    assert!(
+        elf_build.status.success(),
+        "Stage 2 ELF64 build failed:\n{}",
+        String::from_utf8_lossy(&elf_build.stderr)
+    );
+    let elf_run = Command::new(&eff_op_elf_bin).output().expect("run effect_op_call ELF");
+    assert!(elf_run.status.success());
+    assert_eq!(String::from_utf8_lossy(&elf_run.stdout).trim(), "42");
+
+    let wasm_build = Command::new(&stage2)
+        .args(["build", "--emit=wasm"])
+        .arg(&eff_op_src)
+        .args(["-o"])
+        .arg(&eff_op_wasm)
+        .output()
+        .expect("stage2 build effect_op_call WASM");
+    assert!(
+        wasm_build.status.success(),
+        "Stage 2 WASM build failed:\n{}",
+        String::from_utf8_lossy(&wasm_build.stderr)
+    );
+    let wasm_bytes = fs::read(&eff_op_wasm).expect("read effect_op_call.wasm");
+    assert!(wasm_bytes.starts_with(b"\0asm"), "invalid wasm header");
+
     let _ = fs::remove_dir_all(&dir);
 }
 

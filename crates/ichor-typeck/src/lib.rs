@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use ichor_ast::*;
@@ -72,7 +72,11 @@ pub enum Type {
     Generic { name: String, args: Vec<Type> },
     Tuple(Vec<Type>),
     Slice(Box<Type>),
-    FnPtr { params: Vec<Type>, ret: Box<Type> },
+    FnPtr {
+        params: Vec<Type>,
+        ret: Box<Type>,
+        effects: Vec<String>,
+    },
     TypeParam(String),
     Ref { mutable: bool, inner: Box<Type> },
     RawPtr { mutable: bool, inner: Box<Type> },
@@ -229,9 +233,17 @@ impl fmt::Display for Type {
                 write!(f, "({})", s.join(", "))
             }
             Type::Slice(inner) => write!(f, "[{}]", inner),
-            Type::FnPtr { params, ret } => {
+            Type::FnPtr {
+                params,
+                ret,
+                effects,
+            } => {
                 let s: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-                write!(f, "fn({}) -> {}", s.join(", "), ret)
+                if effects.is_empty() {
+                    write!(f, "fn({}) -> {}", s.join(", "), ret)
+                } else {
+                    write!(f, "fn({}) -> {} needs {}", s.join(", "), ret, effects.join(", "))
+                }
             }
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
@@ -284,8 +296,18 @@ pub struct EnumInfo {
 #[derive(Debug, Clone)]
 pub struct EffectInfo {
     pub name: String,
+    pub generics: Vec<String>,
     pub operations: HashMap<String, FnSig>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectImplMethod {
+    pub mangled_name: String,
+    pub sig: FnSig,
+    pub has_self: bool,
+    pub self_by_ref: bool,
+    pub self_mutable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +336,9 @@ pub struct TypedProgram {
     pub method_resolutions: HashMap<usize, (String, Option<bool>)>,
     pub warnings: Vec<Diagnostic>,
     pub lowered_program: Option<Program>,
+    pub effects: HashMap<String, EffectInfo>,
+    pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
+    pub fn_needs: HashMap<String, Vec<String>>,
 }
 
 /// Returns `true` if `name` is one of the built-in portable SIMD intrinsics.
@@ -626,7 +651,9 @@ pub struct TypeEnv {
     pub type_aliases: HashMap<String, Type>,
     pub traits: HashMap<String, TraitDef>,
     pub impl_methods: HashMap<(String, String), FnSig>,
+    pub impl_method_needs: HashMap<(String, String), Vec<String>>,
     pub effects: HashMap<String, EffectInfo>,
+    pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
     pub struct_generics: HashMap<String, Vec<String>>,
     pub struct_is_tuple: HashMap<String, bool>,
     pub fn_generics: HashMap<String, Vec<String>>,
@@ -710,7 +737,11 @@ fn mangle_resolved_type(ty: &Type) -> String {
         Type::Box(inner) => format!("Box_{}", mangle_resolved_type(inner)),
         Type::Array { elem, len } => format!("arr_{}_{}", mangle_resolved_type(elem), len),
         Type::Simd { elem, lanes } => format!("simd_{}_{}", mangle_resolved_type(elem), lanes),
-        Type::FnPtr { params, ret } => {
+        Type::FnPtr {
+            params,
+            ret,
+            effects,
+        } => {
             let mut s = "fn".to_string();
             for p in params {
                 s.push('_');
@@ -718,6 +749,13 @@ fn mangle_resolved_type(ty: &Type) -> String {
             }
             s.push_str("_to_");
             s.push_str(&mangle_resolved_type(ret));
+            if !effects.is_empty() {
+                s.push_str("_needs");
+                for ef in effects {
+                    s.push('_');
+                    s.push_str(ef);
+                }
+            }
             s
         }
         Type::Error => "err".to_string(),
@@ -801,18 +839,235 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
             Type::FnPtr {
                 params: p1,
                 ret: r1,
+                effects: e1,
             },
             Type::FnPtr {
                 params: p2,
                 ret: r2,
+                effects: e2,
             },
         ) => {
             p1.len() == p2.len()
                 && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(x, y))
                 && types_compatible(r1, r2)
+                && e1.iter().all(|eff| e2.contains(eff))
         }
         _ => false,
     }
+}
+
+fn canonicalize_effects(mut effects: Vec<String>) -> Vec<String> {
+    effects.sort();
+    effects.dedup();
+    effects
+}
+
+fn subst_type_params(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::TypeParam(name) => subst.get(name).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_type_params(a, subst)).collect(),
+        },
+        Type::Tuple(elems) => Type::Tuple(elems.iter().map(|e| subst_type_params(e, subst)).collect()),
+        Type::Slice(inner) => Type::Slice(Box::new(subst_type_params(inner, subst))),
+        Type::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(subst_type_params(inner, subst)),
+        },
+        Type::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(subst_type_params(inner, subst)),
+        },
+        Type::Box(inner) => Type::Box(Box::new(subst_type_params(inner, subst))),
+        Type::Array { elem, len } => Type::Array {
+            elem: Box::new(subst_type_params(elem, subst)),
+            len: *len,
+        },
+        Type::Simd { elem, lanes } => Type::Simd {
+            elem: Box::new(subst_type_params(elem, subst)),
+            lanes: *lanes,
+        },
+        Type::FnPtr {
+            params,
+            ret,
+            effects,
+        } => Type::FnPtr {
+            params: params.iter().map(|p| subst_type_params(p, subst)).collect(),
+            ret: Box::new(subst_type_params(ret, subst)),
+            effects: effects.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn infer_type_params(pattern: &Type, concrete: &Type, out: &mut HashMap<String, Type>) {
+    if concrete.is_error() || matches!(concrete, Type::TypeParam(_)) {
+        return;
+    }
+    match (pattern, concrete) {
+        (Type::TypeParam(tp), _) => {
+            out.entry(tp.clone()).or_insert_with(|| concrete.clone());
+        }
+        (Type::Ref { inner: a, .. }, Type::Ref { inner: b, .. })
+        | (Type::RawPtr { inner: a, .. }, Type::RawPtr { inner: b, .. })
+        | (Type::Box(a), Type::Box(b))
+        | (Type::Slice(a), Type::Slice(b))
+        | (Type::Array { elem: a, .. }, Type::Array { elem: b, .. }) => {
+            infer_type_params(a, b, out);
+        }
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b.iter()) {
+                infer_type_params(x, y, out);
+            }
+        }
+        (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 }) if n1 == n2 => {
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                infer_type_params(x, y, out);
+            }
+        }
+        (
+            Type::FnPtr {
+                params: p1,
+                ret: r1,
+                ..
+            },
+            Type::FnPtr {
+                params: p2,
+                ret: r2,
+                ..
+            },
+        ) => {
+            for (x, y) in p1.iter().zip(p2.iter()) {
+                infer_type_params(x, y, out);
+            }
+            infer_type_params(r1, r2, out);
+        }
+        _ => {}
+    }
+}
+
+fn extract_handler_type_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.clone()),
+        Type::Ref { inner, .. } | Type::Box(inner) => extract_handler_type_name(inner),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_record_effect_impl(
+    handler_type: &str,
+    effect_name: &str,
+    effect_subst: &HashMap<String, Type>,
+    impl_methods: &[(String, String, FnSig, Span)],
+    impl_span: Span,
+    env: &mut TypeEnv,
+    errors: &mut Vec<Diagnostic>,
+    report: bool,
+) {
+    let Some(eff_info) = env.effects.get(effect_name).cloned() else {
+        return;
+    };
+    let mut method_map: HashMap<String, (String, FnSig, Span)> = HashMap::new();
+    for (op_name, mangled, sig, span) in impl_methods {
+        method_map.insert(op_name.clone(), (mangled.clone(), sig.clone(), *span));
+    }
+    let mut recorded: HashMap<String, EffectImplMethod> = HashMap::new();
+    let mut op_names: Vec<&String> = eff_info.operations.keys().collect();
+    op_names.sort();
+    for op_name in op_names {
+        let op_sig = &eff_info.operations[op_name];
+        let Some((mangled, impl_sig, mspan)) = method_map.get(op_name) else {
+            if report {
+                errors.push(Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "missing operation `{}` in `impl {} for {}`",
+                        op_name, effect_name, handler_type
+                    ),
+                    impl_span,
+                ));
+            }
+            continue;
+        };
+        let (has_self, self_by_ref, self_mutable, non_self_params) =
+            if let Some((pname, _, pty)) = impl_sig.params.first() {
+                if pname == "self" {
+                    let (by_ref, is_mut) = match pty {
+                        Type::Ref { mutable, .. } => (true, *mutable),
+                        _ => (false, false),
+                    };
+                    (true, by_ref, is_mut, &impl_sig.params[1..])
+                } else {
+                    (false, false, false, impl_sig.params.as_slice())
+                }
+            } else {
+                (false, false, false, impl_sig.params.as_slice())
+            };
+        if non_self_params.len() != op_sig.params.len() {
+            if report {
+                errors.push(Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "effect operation `{}` in `impl {} for {}` expects {} parameter(s), found {}",
+                        op_name,
+                        effect_name,
+                        handler_type,
+                        op_sig.params.len(),
+                        non_self_params.len()
+                    ),
+                    *mspan,
+                ));
+            }
+        } else {
+            for ((_, _, impl_pty), (_, _, op_pty)) in
+                non_self_params.iter().zip(op_sig.params.iter())
+            {
+                let expected_pty = subst_type_params(op_pty, effect_subst);
+                if !types_compatible(impl_pty, &expected_pty) {
+                    if report {
+                        errors.push(Diagnostic::error(
+                            "E0501",
+                            format!(
+                                "parameter type mismatch for operation `{}` in `impl {} for {}`: expected `{}`, found `{}`",
+                                op_name, effect_name, handler_type, expected_pty, impl_pty
+                            ),
+                            *mspan,
+                        ));
+                    }
+                }
+            }
+        }
+        let expected_ret = subst_type_params(&op_sig.return_type, effect_subst);
+        if !types_compatible(&impl_sig.return_type, &expected_ret) {
+            if report {
+                errors.push(Diagnostic::error(
+                    "E0501",
+                    format!(
+                        "return type mismatch for operation `{}` in `impl {} for {}`: expected `{}`, found `{}`",
+                        op_name, effect_name, handler_type, expected_ret, impl_sig.return_type
+                    ),
+                    *mspan,
+                ));
+            }
+        }
+        recorded.insert(
+            op_name.clone(),
+            EffectImplMethod {
+                mangled_name: mangled.clone(),
+                sig: impl_sig.clone(),
+                has_self,
+                self_by_ref,
+                self_mutable,
+            },
+        );
+    }
+    env.effect_impls
+        .insert((handler_type.to_string(), effect_name.to_string()), recorded);
 }
 
 fn check_program_impl(
@@ -823,13 +1078,15 @@ fn check_program_impl(
     let mut structs = HashMap::new();
     let mut functions = HashMap::new();
     let mut errors = Vec::new();
-    let lowered_program = if item_mask.is_none() && lower::program_needs_lowering(program) {
-        let (lowered, lower_errs) = lower::lower_high_level_program(program);
-        errors.extend(lower_errs);
-        Some(lowered)
-    } else {
-        None
-    };
+    let (lowered_program, lowered_effect_impls) =
+        if item_mask.is_none() && lower::program_needs_lowering(program) {
+            let (lowered, eff_impls, lower_errs) =
+                lower::lower_high_level_program_with_meta(program);
+            errors.extend(lower_errs);
+            (Some(lowered), eff_impls)
+        } else {
+            (None, Vec::new())
+        };
     let program = lowered_program.as_ref().unwrap_or(program);
 
     let mut statics = HashMap::new();
@@ -900,6 +1157,7 @@ fn check_program_impl(
                     ef.name.clone(),
                     EffectInfo {
                         name: ef.name.clone(),
+                        generics: ef.generics.iter().map(generic_param_name).collect(),
                         operations: HashMap::new(),
                         span: ef.span,
                     },
@@ -1037,9 +1295,16 @@ fn check_program_impl(
                 }
             }
             Item::Effect(ef) => {
+                let ef_tparams: Vec<String> = ef.generics.iter().map(generic_param_name).collect();
                 let mut ops = HashMap::new();
                 for op in &ef.operations {
-                    let tparams: Vec<String> = op.generics.iter().map(generic_param_name).collect();
+                    let mut tparams = ef_tparams.clone();
+                    for g in &op.generics {
+                        let gname = generic_param_name(g);
+                        if !tparams.contains(&gname) {
+                            tparams.push(gname);
+                        }
+                    }
                     let mut params = Vec::new();
                     for p in &op.params {
                         match resolve_type_in_ctx(&p.ty, &structs, &env, &tparams, None, None) {
@@ -1516,21 +1781,83 @@ fn check_program_impl(
                     },
                     None => Type::Unit,
                 };
-                env.impl_methods.insert(
-                    (target_name.clone(), m.name.clone()),
-                    FnSig {
-                        name: m.name.clone(),
-                        is_unsafe: m.is_unsafe,
-                        is_extern: false,
-                        extern_abi: None,
-                        is_async: m.is_async,
-                        params,
-                        return_type,
-                        multiversion: None,
-                        fast_math: false,
-                        span: m.span,
-                    },
-                );
+                let m_sig = FnSig {
+                    name: m.name.clone(),
+                    is_unsafe: m.is_unsafe,
+                    is_extern: false,
+                    extern_abi: None,
+                    is_async: m.is_async,
+                    params,
+                    return_type,
+                    multiversion: None,
+                    fast_math: false,
+                    span: m.span,
+                };
+                if !m.needs.is_empty() {
+                    let needs: Vec<String> = m
+                        .needs
+                        .iter()
+                        .filter_map(|p| p.last().cloned())
+                        .collect();
+                    env.impl_method_needs
+                        .insert((target_name.clone(), m.name.clone()), needs);
+                }
+                env.impl_methods
+                    .insert((target_name.clone(), m.name.clone()), m_sig);
+            }
+            // Validate & record `impl Effect for Handler` if `trait_ref` resolves to a declared effect
+            if let Some(tref) = &imp.trait_ref {
+                if let Some(ename) = extract_type_name(tref) {
+                    if let Some(eff_info) = env.effects.get(&ename).cloned() {
+                        let mut eff_subst = HashMap::new();
+                        if let TypeExprKind::Generic { args, .. } = &tref.kind {
+                            let resolved_args: Vec<Type> = args
+                                .iter()
+                                .filter_map(|a| match a {
+                                    TypeArg::Type(te) => resolve_type_in_ctx(
+                                        te,
+                                        &structs,
+                                        &env,
+                                        &impl_tparams,
+                                        Some(&self_ty),
+                                        Some(&assoc_map),
+                                    )
+                                    .ok(),
+                                    TypeArg::ConstInt(_) => None,
+                                })
+                                .collect();
+                            for (gp, arg_ty) in eff_info.generics.iter().zip(resolved_args.iter()) {
+                                eff_subst.insert(gp.clone(), arg_ty.clone());
+                            }
+                        }
+                        let impl_method_sigs: Vec<(String, String, FnSig, Span)> = imp
+                            .methods
+                            .iter()
+                            .filter_map(|m| {
+                                env.impl_methods
+                                    .get(&(target_name.clone(), m.name.clone()))
+                                    .map(|sig| {
+                                        (
+                                            m.name.clone(),
+                                            format!("{}__{}__{}", target_name, ename, m.name),
+                                            sig.clone(),
+                                            m.span,
+                                        )
+                                    })
+                            })
+                            .collect();
+                        validate_and_record_effect_impl(
+                            &target_name,
+                            &ename,
+                            &eff_subst,
+                            &impl_method_sigs,
+                            imp.span,
+                            &mut env,
+                            &mut errors,
+                            should_report(idx),
+                        );
+                    }
+                }
             }
         } else if let Item::TraitImpl(ti) = item {
             if !structs.contains_key(&ti.target_type) {
@@ -1594,6 +1921,37 @@ fn check_program_impl(
         }
     }
 
+    // Validate and record effect impls that were lowered to mangled functions by `lower.rs`
+    for le in &lowered_effect_impls {
+        let mut eff_subst = HashMap::new();
+        if let Some(eff_info) = env.effects.get(&le.effect_name) {
+            for (gp, te) in eff_info.generics.iter().zip(le.effect_type_args.iter()) {
+                if let Ok(resolved) = resolve_type_in_ctx(te, &structs, &env, &[], None, None) {
+                    eff_subst.insert(gp.clone(), resolved);
+                }
+            }
+        }
+        let impl_method_sigs: Vec<(String, String, FnSig, Span)> = le
+            .methods
+            .iter()
+            .filter_map(|(op_name, mangled, mspan)| {
+                functions
+                    .get(mangled)
+                    .map(|sig| (op_name.clone(), mangled.clone(), sig.clone(), *mspan))
+            })
+            .collect();
+        validate_and_record_effect_impl(
+            &le.handler_type,
+            &le.effect_name,
+            &eff_subst,
+            &impl_method_sigs,
+            le.span,
+            &mut env,
+            &mut errors,
+            true,
+        );
+    }
+
     if stop_after_pass1_errors && !errors.is_empty() {
         return (
             TypedProgram {
@@ -1607,6 +1965,9 @@ fn check_program_impl(
                 method_resolutions: HashMap::new(),
                 warnings: Vec::new(),
                 lowered_program,
+                effects: env.effects,
+                effect_impls: env.effect_impls,
+                fn_needs: env.fn_needs,
             },
             errors,
         );
@@ -1801,6 +2162,12 @@ fn check_program_impl(
                         &m.name,
                         m.is_unsafe,
                     );
+                    // Seed method available effects strictly from `m.needs` (not top-level `env.fn_needs`)
+                    checker.available_effects = m
+                        .needs
+                        .iter()
+                        .filter_map(|p| p.last().cloned())
+                        .collect();
                     checker.self_type = Some(self_ty.clone());
                     checker.assoc_types = assoc_map.clone();
                     for g in &impl_tparams {
@@ -1910,6 +2277,10 @@ fn check_program_impl(
         }
     }
 
+    if errors.is_empty() {
+        check_effect_mono_recursion_depth(program, &expr_types, &env, &mut errors);
+    }
+
     (
         TypedProgram {
             structs,
@@ -1922,9 +2293,239 @@ fn check_program_impl(
             method_resolutions,
             warnings,
             lowered_program,
+            effects: env.effects,
+            effect_impls: env.effect_impls,
+            fn_needs: env.fn_needs,
         },
         errors,
     )
+}
+
+const MAX_EFFECT_MONO_DEPTH: usize = 32;
+
+fn check_effect_mono_recursion_depth(
+    program: &Program,
+    expr_types: &HashMap<usize, Type>,
+    env: &TypeEnv,
+    errors: &mut Vec<Diagnostic>,
+) {
+    if env.fn_needs.is_empty() {
+        return;
+    }
+    let mut fn_defs: HashMap<&str, &FnDef> = HashMap::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            fn_defs.insert(f.name.as_str(), f);
+        }
+    }
+    fn walk_block<'a>(
+        block: &'a Block,
+        handlers: &HashMap<String, String>,
+        depth: usize,
+        fn_defs: &HashMap<&'a str, &'a FnDef>,
+        expr_types: &HashMap<usize, Type>,
+        env: &TypeEnv,
+        visited: &mut HashSet<(String, Vec<(String, String)>)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+                    walk_expr(init, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::Assign { target, value } => {
+                    walk_expr(target, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(value, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::Expr(e) => {
+                    walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::If {
+                    cond,
+                    then_block,
+                    else_block,
+                } => {
+                    walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_block(then_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    if let Some(eb) = else_block {
+                        walk_block(eb, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    }
+                }
+                StmtKind::While { cond, body } => {
+                    walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::For { iter, body, .. } => {
+                    walk_expr(iter, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
+                    walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &block.tail_expr {
+            walk_expr(t, handlers, depth, fn_defs, expr_types, env, visited, errors);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_expr<'a>(
+        expr: &'a Expr,
+        handlers: &HashMap<String, String>,
+        depth: usize,
+        fn_defs: &HashMap<&'a str, &'a FnDef>,
+        expr_types: &HashMap<usize, Type>,
+        env: &TypeEnv,
+        visited: &mut HashSet<(String, Vec<(String, String)>)>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        match &expr.kind {
+            ExprKind::Provide { bindings, body } => {
+                let mut inner = handlers.clone();
+                for (eff_path, be) in bindings {
+                    walk_expr(be, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    if let Some(ename) = eff_path.last() {
+                        if let Some(htype) =
+                            expr_types.get(&be.id).and_then(extract_handler_type_name)
+                        {
+                            inner.insert(ename.clone(), htype);
+                        }
+                    }
+                }
+                walk_block(body, &inner, depth, fn_defs, expr_types, env, visited, errors);
+            }
+            ExprKind::Call { callee, args, .. } => {
+                for a in args {
+                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+                if let Some(needed) = env.fn_needs.get(callee) {
+                    if !needed.is_empty() {
+                        let mut tuple: Vec<(String, String)> = needed
+                            .iter()
+                            .filter_map(|e| handlers.get(e).map(|h| (e.clone(), h.clone())))
+                            .collect();
+                        tuple.sort();
+                        tuple.dedup();
+                        if tuple.len() == needed.len() {
+                            if depth >= MAX_EFFECT_MONO_DEPTH {
+                                errors.push(Diagnostic::error(
+                                    "E0501",
+                                    format!(
+                                        "effect monomorphization recursion depth limit ({}) exceeded while specializing `{}`",
+                                        MAX_EFFECT_MONO_DEPTH, callee
+                                    ),
+                                    expr.span,
+                                ));
+                                return;
+                            }
+                            let key = (callee.clone(), tuple.clone());
+                            if visited.insert(key) {
+                                if let Some(callee_def) = fn_defs.get(callee.as_str()) {
+                                    let callee_handlers: HashMap<String, String> =
+                                        tuple.into_iter().collect();
+                                    walk_block(
+                                        &callee_def.body,
+                                        &callee_handlers,
+                                        depth + 1,
+                                        fn_defs,
+                                        expr_types,
+                                        env,
+                                        visited,
+                                        errors,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
+                walk_block(b, handlers, depth, fn_defs, expr_types, env, visited, errors);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_block(then_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                if let Some(eb) = else_branch {
+                    walk_expr(eb, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                walk_block(try_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_block(catch_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+            }
+            ExprKind::Unary { expr: e, .. }
+            | ExprKind::Borrow { expr: e, .. }
+            | ExprKind::Deref(e)
+            | ExprKind::FieldAccess { base: e, .. }
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::TryOp(e)
+            | ExprKind::Await(e)
+            | ExprKind::Move(e)
+            | ExprKind::MutArg(e) => {
+                walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+            }
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
+                walk_expr(lhs, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(rhs, handlers, depth, fn_defs, expr_types, env, visited, errors);
+            }
+            ExprKind::PathCall { args, .. } | ExprKind::ArrayLit(args) => {
+                for a in args {
+                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                walk_expr(receiver, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                for a in args {
+                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                walk_expr(scrutinee, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        walk_expr(g, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    }
+                    walk_expr(&arm.body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    for item in &program.items {
+        if let Item::Function(f) = item {
+            if f.needs.is_empty() {
+                walk_block(
+                    &f.body,
+                    &HashMap::new(),
+                    0,
+                    &fn_defs,
+                    expr_types,
+                    env,
+                    &mut visited,
+                    errors,
+                );
+            }
+        }
+    }
 }
 
 fn resolve_named_type(
@@ -2180,6 +2781,7 @@ fn resolve_type_opt_env(
             Ok(Type::FnPtr {
                 params: rp,
                 ret: Box::new(rr),
+                effects: Vec::new(),
             })
         }
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
@@ -2265,6 +2867,7 @@ struct FnChecker<'a> {
     assoc_types: HashMap<String, Type>,
     current_fails: Vec<Type>,
     available_effects: std::collections::HashSet<String>,
+    closure_effect_collector: Option<Vec<String>>,
     in_try_depth: usize,
     expected_return: Type,
     in_async_fn: bool,
@@ -2328,6 +2931,7 @@ impl<'a> FnChecker<'a> {
             assoc_types: HashMap::new(),
             current_fails,
             available_effects,
+            closure_effect_collector: None,
             in_try_depth: 0,
             expected_return,
             in_async_fn,
@@ -2344,6 +2948,17 @@ impl<'a> FnChecker<'a> {
             check_concurrency_bounds: true,
             async_frame_locals: None,
         }
+    }
+
+    fn require_effect(&mut self, eff: &str, msg: String, span: Span) {
+        if self.available_effects.contains(eff) {
+            return;
+        }
+        if let Some(ref mut collected) = self.closure_effect_collector {
+            collected.push(eff.to_string());
+            return;
+        }
+        self.errors.push(Diagnostic::error("E0500", msg, span));
     }
 
     fn resolve_ty(&self, ty: &TypeExpr) -> Result<Type, Diagnostic> {
@@ -2990,9 +3605,16 @@ impl<'a> FnChecker<'a> {
                         }
                         st.ty.clone()
                     } else if let Some(sig) = self.functions.get(name) {
+                        let effects = self
+                            .env
+                            .and_then(|e| e.fn_needs.get(name))
+                            .cloned()
+                            .map(canonicalize_effects)
+                            .unwrap_or_default();
                         Type::FnPtr {
                             params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
                             ret: Box::new(sig.return_type.clone()),
+                            effects,
                         }
                     } else if name == "None" {
                         expected.cloned().unwrap_or_else(|| Type::Generic {
@@ -3241,7 +3863,11 @@ impl<'a> FnChecker<'a> {
             ExprKind::CallExpr { callee, args } => {
                 let callee_ty = self.check_expr(callee, None);
                 match callee_ty {
-                    Type::FnPtr { params, ret } => {
+                    Type::FnPtr {
+                        params,
+                        ret,
+                        effects,
+                    } => {
                         if args.len() != params.len() {
                             self.errors.push(Diagnostic::error(
                                 "E0225",
@@ -3265,6 +3891,19 @@ impl<'a> FnChecker<'a> {
                                     arg.span,
                                 ));
                             }
+                        }
+                        for arg in args.iter().skip(params.len()) {
+                            self.check_expr(arg, None);
+                        }
+                        for eff in &effects {
+                            self.require_effect(
+                                eff,
+                                format!(
+                                    "call through function pointer requires effect `{}` which is not provided or declared in `needs`",
+                                    eff
+                                ),
+                                expr.span,
+                            );
                         }
                         *ret
                     }
@@ -3752,9 +4391,16 @@ impl<'a> FnChecker<'a> {
                         return st.ty.clone();
                     }
                     if let Some(sig) = self.functions.get(last) {
+                        let effects = self
+                            .env
+                            .and_then(|e| e.fn_needs.get(last))
+                            .cloned()
+                            .map(canonicalize_effects)
+                            .unwrap_or_default();
                         return Type::FnPtr {
                             params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
                             ret: Box::new(sig.return_type.clone()),
+                            effects,
                         };
                     }
                     Type::Enum(prefix.clone())
@@ -3837,6 +4483,7 @@ impl<'a> FnChecker<'a> {
                     Some(Type::FnPtr {
                         params: ep,
                         ret: er,
+                        ..
                     }) => Some((ep.as_slice(), er.as_ref())),
                     _ => None,
                 };
@@ -3857,11 +4504,23 @@ impl<'a> FnChecker<'a> {
                     param_tys.push(pty);
                 }
                 let exp_ret = exp_fn.map(|(_, er)| er.clone());
+                // Do NOT inherit enclosing `provide` / `needs` effects silently:
+                // infer required effects from the closure body and attach them to `Type::FnPtr`.
+                let prev_effects = std::mem::take(&mut self.available_effects);
+                let prev_collector = self.closure_effect_collector.replace(Vec::new());
                 let body_ty = self.check_expr(body, exp_ret.as_ref());
+                let collected = self
+                    .closure_effect_collector
+                    .take()
+                    .map(canonicalize_effects)
+                    .unwrap_or_default();
+                self.closure_effect_collector = prev_collector;
+                self.available_effects = prev_effects;
                 self.scopes.pop();
                 Type::FnPtr {
                     params: param_tys,
                     ret: Box::new(exp_ret.unwrap_or(body_ty)),
+                    effects: collected,
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -4103,8 +4762,36 @@ impl<'a> FnChecker<'a> {
             ExprKind::Provide { bindings, body } => {
                 let prev_effects = self.available_effects.clone();
                 for (eff_path, binding_expr) in bindings {
-                    self.check_expr(binding_expr, None);
+                    let handler_ty = self.check_expr(binding_expr, None);
                     if let Some(eff_name) = eff_path.last() {
+                        let effect_exists = self
+                            .env
+                            .is_some_and(|e| e.effects.contains_key(eff_name));
+                        if !effect_exists {
+                            self.errors.push(Diagnostic::error(
+                                "E0502",
+                                format!("unknown effect `{}` in `provide`", eff_name),
+                                binding_expr.span,
+                            ));
+                        } else if !handler_ty.is_error() {
+                            let handler_name = extract_handler_type_name(&handler_ty);
+                            let implements_effect = handler_name.as_ref().is_some_and(|hname| {
+                                self.env.is_some_and(|e| {
+                                    e.effect_impls
+                                        .contains_key(&(hname.clone(), eff_name.clone()))
+                                })
+                            });
+                            if !implements_effect {
+                                self.errors.push(Diagnostic::error(
+                                    "E0501",
+                                    format!(
+                                        "handler of type `{}` does not implement effect `{}`",
+                                        handler_ty, eff_name
+                                    ),
+                                    binding_expr.span,
+                                ));
+                            }
+                        }
                         self.available_effects.insert(eff_name.clone());
                     }
                 }
@@ -5691,6 +6378,31 @@ impl<'a> FnChecker<'a> {
                                 ));
                                 None
                             } else {
+                                if let Some(worker_needs) =
+                                    self.env.and_then(|e| e.fn_needs.get(fn_name)).cloned()
+                                {
+                                    for eff in &worker_needs {
+                                        if is_scoped {
+                                            self.require_effect(
+                                                eff,
+                                                format!(
+                                                    "worker function `{}` in `spawn_scoped` requires effect `{}` which is not provided or declared in `needs`",
+                                                    fn_name, eff
+                                                ),
+                                                args[0].span,
+                                            );
+                                        } else {
+                                            self.errors.push(Diagnostic::error(
+                                                "E0500",
+                                                format!(
+                                                    "detached worker function `{}` in `spawn_detached` cannot require effect `{}`",
+                                                    fn_name, eff
+                                                ),
+                                                args[0].span,
+                                            ));
+                                        }
+                                    }
+                                }
                                 Some(sig.params[0].2.clone())
                             }
                         } else {
@@ -5961,7 +6673,24 @@ impl<'a> FnChecker<'a> {
         }
 
         // Check local closure / FnPtr variable call
-        if let Some(Type::FnPtr { params, ret }) = self.lookup(callee) {
+        if let Some(Type::FnPtr {
+            params,
+            ret,
+            effects,
+        }) = self.lookup(callee)
+        {
+            if args.len() != params.len() {
+                self.errors.push(Diagnostic::error(
+                    "E0225",
+                    format!(
+                        "function `{}` expects {} arguments, found {}",
+                        callee,
+                        params.len(),
+                        args.len()
+                    ),
+                    span,
+                ));
+            }
             for (arg, pty) in args.iter().zip(params.iter()) {
                 let actual = self.check_expr(arg, Some(pty));
                 if !types_compatible(&actual, pty) {
@@ -5974,6 +6703,19 @@ impl<'a> FnChecker<'a> {
                         arg.span,
                     ));
                 }
+            }
+            for arg in args.iter().skip(params.len()) {
+                self.check_expr(arg, None);
+            }
+            for eff in &effects {
+                self.require_effect(
+                    eff,
+                    format!(
+                        "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
+                        callee, eff
+                    ),
+                    span,
+                );
             }
             return *ret;
         }
@@ -6094,18 +6836,16 @@ impl<'a> FnChecker<'a> {
         }
 
         // Check effect capability propagation if callee declares `needs`
-        if let Some(needed) = self.env.and_then(|e| e.fn_needs.get(callee)) {
-            for eff in needed {
-                if !self.available_effects.contains(eff) {
-                    self.errors.push(Diagnostic::error(
-                        "E0500",
-                        format!(
-                            "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
-                            callee, eff
-                        ),
-                        span,
-                    ));
-                }
+        if let Some(needed) = self.env.and_then(|e| e.fn_needs.get(callee)).cloned() {
+            for eff in &needed {
+                self.require_effect(
+                    eff,
+                    format!(
+                        "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
+                        callee, eff
+                    ),
+                    span,
+                );
             }
         }
 
@@ -6143,32 +6883,53 @@ impl<'a> FnChecker<'a> {
             let method = &segments[segments.len() - 1];
 
             // 1. Effect operation call: `EffectName::op(args)`
-            if let Some(eff) = self.env.and_then(|e| e.effects.get(prefix)) {
-                if !self.available_effects.contains(prefix) {
-                    self.errors.push(Diagnostic::error(
-                        "E0500",
-                        format!(
-                            "effect operation `{}::{}` requires effect `{}` in `needs` or an enclosing `provide` block",
-                            prefix, method, prefix
-                        ),
-                        span,
-                    ));
-                }
+            if let Some(eff) = self.env.and_then(|e| e.effects.get(prefix)).cloned() {
+                self.require_effect(
+                    prefix,
+                    format!(
+                        "effect operation `{}::{}` requires effect `{}` in `needs` or an enclosing `provide` block",
+                        prefix, method, prefix
+                    ),
+                    span,
+                );
                 if let Some(op_sig) = eff.operations.get(method) {
+                    if args.len() != op_sig.params.len() {
+                        self.errors.push(Diagnostic::error(
+                            "E0225",
+                            format!(
+                                "effect operation `{}::{}` expects {} argument(s), found {}",
+                                prefix,
+                                method,
+                                op_sig.params.len(),
+                                args.len()
+                            ),
+                            span,
+                        ));
+                    }
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    if let Some(exp) = expected {
+                        infer_type_params(&op_sig.return_type, exp, &mut subst);
+                    }
                     for (arg, (_, _, pty)) in args.iter().zip(op_sig.params.iter()) {
-                        let actual = self.check_expr(arg, Some(pty));
-                        if !types_compatible(&actual, pty) {
+                        let exp_pty = subst_type_params(pty, &subst);
+                        let actual = self.check_expr(arg, Some(&exp_pty));
+                        infer_type_params(pty, &actual, &mut subst);
+                        let resolved_pty = subst_type_params(pty, &subst);
+                        if !types_compatible(&actual, &resolved_pty) {
                             self.errors.push(Diagnostic::error(
                                 "E0226",
                                 format!(
                                     "argument type mismatch in `{}::{}`: expected `{}`, found `{}`",
-                                    prefix, method, pty, actual
+                                    prefix, method, resolved_pty, actual
                                 ),
                                 arg.span,
                             ));
                         }
                     }
-                    return op_sig.return_type.clone();
+                    for arg in args.iter().skip(op_sig.params.len()) {
+                        self.check_expr(arg, None);
+                    }
+                    return subst_type_params(&op_sig.return_type, &subst);
                 } else {
                     self.errors.push(Diagnostic::error(
                         "E0502",
@@ -6243,6 +7004,7 @@ impl<'a> FnChecker<'a> {
             if let Some(sig) = self
                 .env
                 .and_then(|e| e.impl_methods.get(&(prefix.clone(), method.clone())))
+                .cloned()
             {
                 for (arg, (_, _, pty)) in args.iter().zip(sig.params.iter()) {
                     let actual = self.check_expr(arg, Some(pty));
@@ -6255,6 +7017,22 @@ impl<'a> FnChecker<'a> {
                             ),
                             arg.span,
                         ));
+                    }
+                }
+                if let Some(needed) = self
+                    .env
+                    .and_then(|e| e.impl_method_needs.get(&(prefix.clone(), method.clone())))
+                    .cloned()
+                {
+                    for eff in &needed {
+                        self.require_effect(
+                            eff,
+                            format!(
+                                "call to `{}::{}` requires effect `{}` which is not provided or declared in `needs`",
+                                prefix, method, eff
+                            ),
+                            span,
+                        );
                     }
                 }
                 return sig.return_type.clone();
@@ -6312,7 +7090,7 @@ impl<'a> FnChecker<'a> {
                     Type::Ref { mutable, .. } if !matches!(recv_ty, Type::Ref { .. }) => Some(*mutable),
                     _ => None,
                 });
-                self.method_resolutions.insert(expr_id, (mangled, autoref));
+                self.method_resolutions.insert(expr_id, (mangled.clone(), autoref));
                 let non_self_params = if sig.params.len() > 1 { &sig.params[1..] } else { &[] };
                 for (arg, (_, _, pty)) in args.iter().zip(non_self_params.iter()) {
                     let actual = self.check_expr(arg, Some(pty));
@@ -6327,6 +7105,18 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
                 }
+                if let Some(needed) = self.env.and_then(|e| e.fn_needs.get(&mangled)).cloned() {
+                    for eff in &needed {
+                        self.require_effect(
+                            eff,
+                            format!(
+                                "call to method `{}::{}` requires effect `{}` which is not provided or declared in `needs`",
+                                tname, method, eff
+                            ),
+                            span,
+                        );
+                    }
+                }
                 return sig.return_type.clone();
             }
         }
@@ -6336,6 +7126,7 @@ impl<'a> FnChecker<'a> {
             if let Some(sig) = self
                 .env
                 .and_then(|e| e.impl_methods.get(&(tname.to_string(), method.to_string())))
+                .cloned()
             {
                 let non_self_params: Vec<&(String, bool, Type)> = sig
                     .params
@@ -6353,6 +7144,25 @@ impl<'a> FnChecker<'a> {
                             ),
                             arg.span,
                         ));
+                    }
+                }
+                if let Some(needed) = self
+                    .env
+                    .and_then(|e| {
+                        e.impl_method_needs
+                            .get(&(tname.to_string(), method.to_string()))
+                    })
+                    .cloned()
+                {
+                    for eff in &needed {
+                        self.require_effect(
+                            eff,
+                            format!(
+                                "call to method `{}::{}` requires effect `{}` which is not provided or declared in `needs`",
+                                tname, method, eff
+                            ),
+                            span,
+                        );
                     }
                 }
                 return sig.return_type.clone();
@@ -6417,6 +7227,7 @@ impl<'a> FnChecker<'a> {
                                 inner: Box::new(elem),
                             }],
                             ret: Box::new(Type::Bool),
+                            effects: Vec::new(),
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -6430,6 +7241,7 @@ impl<'a> FnChecker<'a> {
                                 inner: Box::new(elem.clone()),
                             }],
                             ret: Box::new(Type::Bool),
+                            effects: Vec::new(),
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -6527,6 +7339,7 @@ impl<'a> FnChecker<'a> {
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
+                            effects: Vec::new(),
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -6537,6 +7350,7 @@ impl<'a> FnChecker<'a> {
                         let fn_hint = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(elem.clone()),
+                            effects: Vec::new(),
                         };
                         let mapped_elem = args
                             .first()
@@ -6559,6 +7373,7 @@ impl<'a> FnChecker<'a> {
                             let f_hint = Type::FnPtr {
                                 params: vec![acc_ty.clone(), yielded],
                                 ret: Box::new(acc_ty.clone()),
+                                effects: Vec::new(),
                             };
                             self.check_expr(farg, Some(&f_hint));
                         }
@@ -6568,6 +7383,7 @@ impl<'a> FnChecker<'a> {
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
+                            effects: Vec::new(),
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -6578,6 +7394,7 @@ impl<'a> FnChecker<'a> {
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded.clone()],
                             ret: Box::new(Type::Bool),
+                            effects: Vec::new(),
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));

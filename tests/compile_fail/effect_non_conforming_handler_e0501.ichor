@@ -1,0 +1,16 @@
+// expect-error: E0501
+// category: effect-safety
+// description: Providing a handler struct that does not implement the effect must emit E0501
+
+effect Logger {
+    fn log(code: i64)
+}
+
+struct NotALogger {}
+
+fn main() {
+    let h = NotALogger {}
+    provide Logger = h {
+        Logger::log(42)
+    }
+}

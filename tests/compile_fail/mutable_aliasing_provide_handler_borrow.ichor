@@ -1,0 +1,26 @@
+// expect-pattern: E03\d\d
+// category: mutable-aliasing
+// description: Mutating a local while it is mutably borrowed by a provide handler binding must fail borrow checking
+
+effect Counter {
+    fn inc() -> i64
+}
+
+struct Acc {
+    val: i64
+}
+
+impl Counter for Acc {
+    fn inc(&mut self) -> i64 {
+        self.val = self.val + 1
+        self.val
+    }
+}
+
+fn main() {
+    let mut c = Acc { val: 0 }
+    provide Counter = &mut c {
+        c.val = 99
+        let _x = Counter::inc()
+    }
+}

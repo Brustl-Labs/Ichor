@@ -18,6 +18,8 @@ struct Sema {
     // Active effect environment (from `needs` and `provide`)
     eff_offs: I64Buf,
     eff_lens: I64Buf,
+    eff_hoffs: I64Buf,
+    eff_hlens: I64Buf,
     eff_count: i64,
     unsafe_depth: i64,
     errors: i64,
@@ -31,6 +33,8 @@ fn sema_new() -> Sema {
         loc_count: 0,
         eff_offs: ib_new(),
         eff_lens: ib_new(),
+        eff_hoffs: ib_new(),
+        eff_hlens: ib_new(),
         eff_count: 0,
         unsafe_depth: 0,
         errors: 0,
@@ -43,18 +47,95 @@ fn sema_free(s: Sema) {
     ib_free(s.loc_tys);
     ib_free(s.eff_offs);
     ib_free(s.eff_lens);
+    ib_free(s.eff_hoffs);
+    ib_free(s.eff_hlens);
 }
 
 fn sema_push_effect(s: &mut Sema, off: i64, len: i64) {
     ib_push(&mut s.eff_offs, off);
     ib_push(&mut s.eff_lens, len);
+    ib_push(&mut s.eff_hoffs, -1);
+    ib_push(&mut s.eff_hlens, 0);
+    s.eff_count += 1;
+}
+
+fn sema_push_effect_handler(s: &mut Sema, off: i64, len: i64, hoff: i64, hlen: i64) {
+    ib_push(&mut s.eff_offs, off);
+    ib_push(&mut s.eff_lens, len);
+    ib_push(&mut s.eff_hoffs, hoff);
+    ib_push(&mut s.eff_hlens, hlen);
     s.eff_count += 1;
 }
 
 fn sema_pop_effects(s: &mut Sema, mark: i64) {
     ib_truncate(&mut s.eff_offs, mark);
     ib_truncate(&mut s.eff_lens, mark);
+    ib_truncate(&mut s.eff_hoffs, mark);
+    ib_truncate(&mut s.eff_hlens, mark);
     s.eff_count = mark;
+}
+
+fn sema_find_effect_op_ret(ast: &Ast, eoff: i64, elen: i64, ooff: i64, olen: i64) -> i64 {
+    let mut ei = 0;
+    while ei < ast.effect_count {
+        let noff = ib_get(&ast.effects, ei * 4);
+        let nlen = ib_get(&ast.effects, ei * 4 + 1);
+        if bb_slice_eq(&ast.pool, noff, nlen, &ast.pool, eoff, elen) {
+            let op_start = ib_get(&ast.effects, ei * 4 + 2);
+            let op_count = ib_get(&ast.effects, ei * 4 + 3);
+            let mut oi = 0;
+            while oi < op_count {
+                let idx = op_start + oi;
+                let cur_ooff = ib_get(&ast.effect_ops, idx * 5);
+                let cur_olen = ib_get(&ast.effect_ops, idx * 5 + 1);
+                if bb_slice_eq(&ast.pool, cur_ooff, cur_olen, &ast.pool, ooff, olen) {
+                    return ib_get(&ast.effect_ops, idx * 5 + 4);
+                }
+                oi += 1;
+            }
+            return -1;
+        }
+        ei += 1;
+    }
+    return -1;
+}
+
+fn sema_resolve_effect_impl_fn(s: &Sema, ast: &Ast, eoff: i64, elen: i64, ooff: i64, olen: i64) -> i64 {
+    // 1. Check lexical `provide` handler from top of stack
+    let mut i = s.eff_count - 1;
+    while i >= 0 {
+        if bb_slice_eq(&ast.pool, ib_get(&s.eff_offs, i), ib_get(&s.eff_lens, i), &ast.pool, eoff, elen) {
+            let hoff = ib_get(&s.eff_hoffs, i);
+            let hlen = ib_get(&s.eff_hlens, i);
+            if hoff >= 0 {
+                let mut ii = 0;
+                while ii < ast.effect_impl_count {
+                    let base = ii * 7;
+                    if bb_slice_eq(&ast.pool, ib_get(&ast.effect_impls, base), ib_get(&ast.effect_impls, base + 1), &ast.pool, eoff, elen)
+                        && bb_slice_eq(&ast.pool, ib_get(&ast.effect_impls, base + 2), ib_get(&ast.effect_impls, base + 3), &ast.pool, hoff, hlen)
+                        && bb_slice_eq(&ast.pool, ib_get(&ast.effect_impls, base + 4), ib_get(&ast.effect_impls, base + 5), &ast.pool, ooff, olen)
+                    {
+                        return ib_get(&ast.effect_impls, base + 6);
+                    }
+                    ii += 1;
+                }
+            }
+            break;
+        }
+        i -= 1;
+    }
+    // 2. Fallback inside `needs` function: first matching `impl Effect for *`
+    let mut ii = 0;
+    while ii < ast.effect_impl_count {
+        let base = ii * 7;
+        if bb_slice_eq(&ast.pool, ib_get(&ast.effect_impls, base), ib_get(&ast.effect_impls, base + 1), &ast.pool, eoff, elen)
+            && bb_slice_eq(&ast.pool, ib_get(&ast.effect_impls, base + 4), ib_get(&ast.effect_impls, base + 5), &ast.pool, ooff, olen)
+        {
+            return ib_get(&ast.effect_impls, base + 6);
+        }
+        ii += 1;
+    }
+    return -1;
 }
 
 fn sema_has_effect(s: &Sema, ast: &Ast, off: i64, len: i64) -> bool {
@@ -301,12 +382,53 @@ fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
             let eoff = ib_get(&ast.provide_binds, idx * 3);
             let elen = ib_get(&ast.provide_binds, idx * 3 + 1);
             let hex = ib_get(&ast.provide_binds, idx * 3 + 2);
-            sema_check_expr(&mut *s, &mut *ast, hex);
-            sema_push_effect(&mut *s, eoff, elen);
+            let hty = sema_check_expr(&mut *s, &mut *ast, hex);
+            let unwrapped = sema_unwrap_ptr(&*ast, hty);
+            if unwrapped >= 0 && ast_ty_kind(&*ast, unwrapped) == ty_named() {
+                let hoff = ast_ty_a(&*ast, unwrapped);
+                let hlen = ast_ty_b(&*ast, unwrapped);
+                sema_push_effect_handler(&mut *s, eoff, elen, hoff, hlen);
+            } else {
+                sema_push_effect(&mut *s, eoff, elen);
+            }
             bi += 1;
         }
         res_ty = sema_check_block(&mut *s, &mut *ast, c);
         sema_pop_effects(&mut *s, emark);
+    } else if kind == ex_path_call() {
+        let base = a * 7;
+        let eoff = ib_get(&ast.effect_calls, base);
+        let elen = ib_get(&ast.effect_calls, base + 1);
+        let ooff = ib_get(&ast.effect_calls, base + 2);
+        let olen = ib_get(&ast.effect_calls, base + 3);
+        let arg_start = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let mut ai = 0;
+        while ai < arg_count {
+            let aex = ib_get(&ast.idx_list, arg_start + ai);
+            sema_check_expr(&mut *s, &mut *ast, aex);
+            ai += 1;
+        }
+        if !sema_has_effect(&*s, &*ast, eoff, elen) {
+            stderr_write_cstr("ichorc: error[E0701]: unhandled effect `");
+            stderr_write(ast.pool.ptr + (eoff as u64), elen);
+            stderr_write_cstr("::");
+            stderr_write(ast.pool.ptr + (ooff as u64), olen);
+            stderr_writeln_cstr("`");
+            s.errors += 1;
+        }
+        let fn_idx = sema_resolve_effect_impl_fn(&*s, &*ast, eoff, elen, ooff, olen);
+        if fn_idx >= 0 {
+            ib_set(&mut ast.effect_calls, base + 6, fn_idx);
+            res_ty = ib_get(&ast.fns, fn_idx * 7 + 4);
+        } else {
+            let op_ret = sema_find_effect_op_ret(&*ast, eoff, elen, ooff, olen);
+            if op_ret >= 0 {
+                res_ty = op_ret;
+            } else {
+                res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+            }
+        }
     } else if kind == ex_race() {
         let mut arm_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
         let mut ri = 0;

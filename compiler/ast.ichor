@@ -39,6 +39,7 @@ fn ex_array_rep() -> i64 { return 18; } // a = val_ex, b = len
 fn ex_provide() -> i64 { return 19; }   // a = bind_start, b = bind_count, c = blk_id
 fn ex_race() -> i64 { return 20; }      // a = arm_blk_list_start, b = arm_count
 fn ex_verify() -> i64 { return 21; }    // a = blk_id, b = name_off, c = name_len
+fn ex_path_call() -> i64 { return 22; } // a = effect_call_idx
 
 // ============================================================================
 // Statement Node Kinds
@@ -135,6 +136,16 @@ struct Ast {
     // Top-level `verify` blocks: 3 i64s per block (name_off, name_len, blk_id)
     verify_blocks: I64Buf,
     verify_block_count: i64,
+
+    // `impl Effect for Handler` methods: 7 i64s per entry
+    // (eff_off, eff_len, handler_off, handler_len, op_off, op_len, fn_idx)
+    effect_impls: I64Buf,
+    effect_impl_count: i64,
+
+    // `Effect::op(args)` calls: 7 i64s per entry
+    // (eff_off, eff_len, op_off, op_len, arg_start, arg_count, resolved_fn_idx)
+    effect_calls: I64Buf,
+    effect_call_count: i64,
 }
 
 fn ast_new() -> Ast {
@@ -178,6 +189,10 @@ fn ast_new() -> Ast {
         provide_bind_count: 0,
         verify_blocks: ib_new(),
         verify_block_count: 0,
+        effect_impls: ib_new(),
+        effect_impl_count: 0,
+        effect_calls: ib_new(),
+        effect_call_count: 0,
     };
 }
 
@@ -203,6 +218,8 @@ fn ast_free(a: Ast) {
     ib_free(a.effect_ops);
     ib_free(a.provide_binds);
     ib_free(a.verify_blocks);
+    ib_free(a.effect_impls);
+    ib_free(a.effect_calls);
 }
 
 fn ast_intern(a: &mut Ast, src_ptr: u64, src_len: i64) -> i64 {

@@ -834,6 +834,12 @@ impl DefaultCounter {
     }
 }
 
+impl Counter for DefaultCounter {
+    fn tick(delta: i64) -> i64 {
+        delta
+    }
+}
+
 fn id<T>(x: T) -> T {
     x
 }
@@ -864,6 +870,12 @@ struct DefaultCounter {}
 impl DefaultCounter {
     fn new() -> DefaultCounter {
         DefaultCounter {}
+    }
+}
+
+impl Counter for DefaultCounter {
+    fn tick(delta: i64) -> i64 {
+        delta
     }
 }
 
@@ -1049,6 +1061,7 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
         Type::FnPtr {
             params: vec![Type::I64],
             ret: Box::new(Type::I64),
+            effects: Vec::new(),
         },
     );
     expr_types.insert(2, Type::I64);
@@ -1060,8 +1073,13 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
         functions,
         statics: HashMap::new(),
         trait_impls: HashMap::new(),
+        effects: HashMap::new(),
+        effect_impls: HashMap::new(),
+        fn_needs: HashMap::new(),
         expr_types,
+        pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),
+        warnings: Vec::new(),
         lowered_program: None,
     };
 

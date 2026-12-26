@@ -89,7 +89,6 @@ fn collect_user_types<'a>(items: &'a [Item], out: &mut HashSet<&'a str>) {
 pub fn program_needs_lowering(program: &Program) -> bool {
     let mut user_types: HashSet<&str> = HashSet::new();
     collect_user_types(&program.items, &mut user_types);
-
     for item in &program.items {
         match item {
             Item::Enum(_) | Item::Trait(_) | Item::Impl(_) | Item::Mod(_) => return true,
@@ -287,7 +286,8 @@ fn expr_needs_lowering(e: &Expr, user_types: &HashSet<&str>) -> bool {
         | ExprKind::TryOp(_)
         | ExprKind::CallExpr { .. }
         | ExprKind::BlockExpr(_)
-        | ExprKind::IfExpr { .. } => true,
+        | ExprKind::IfExpr { .. }
+        | ExprKind::Provide { .. } => true,
         ExprKind::Call {
             type_args, args, ..
         } => {
@@ -337,12 +337,6 @@ fn expr_needs_lowering(e: &Expr, user_types: &HashSet<&str>) -> bool {
             ..
         } => block_needs_lowering(try_block, user_types)
             || block_needs_lowering(catch_block, user_types),
-        ExprKind::Provide { bindings, body } => {
-            bindings
-                .iter()
-                .any(|(_, ex)| expr_needs_lowering(ex, user_types))
-                || block_needs_lowering(body, user_types)
-        }
         ExprKind::SimdAssociatedCall { ty, args, .. } => {
             type_expr_needs_lowering(ty, user_types)
                 || args.iter().any(|a| expr_needs_lowering(a, user_types))
@@ -351,18 +345,39 @@ fn expr_needs_lowering(e: &Expr, user_types: &HashSet<&str>) -> bool {
     }
 }
 
+/// Metadata recorded when `impl Effect for Handler` is lowered to mangled functions.
+#[derive(Debug, Clone)]
+pub struct LoweredEffectImpl {
+    pub handler_type: String,
+    pub effect_name: String,
+    pub effect_type_args: Vec<TypeExpr>,
+    /// `(op_name, mangled_fn_name, span)`
+    pub methods: Vec<(String, String, Span)>,
+    pub span: Span,
+}
+
 /// Lowers high-level constructs (inline mods, traits, impls, generics, closures, path calls)
 /// into a concrete `Program` ready for `ichor-typeck`, `ichor-borrowck`, and `ichor-mir`.
 pub fn lower_high_level_program(program: &Program) -> (Program, Vec<Diagnostic>) {
+    let (lowered, _effect_impls, errors) = lower_high_level_program_with_meta(program);
+    (lowered, errors)
+}
+
+/// Same as `lower_high_level_program`, also returning lowered effect implementation metadata.
+pub fn lower_high_level_program_with_meta(
+    program: &Program,
+) -> (Program, Vec<LoweredEffectImpl>, Vec<Diagnostic>) {
     let mut ctx = LowerCtx::default();
-    ctx.run(program)
+    let (lowered, errors) = ctx.run(program);
+    (lowered, ctx.lowered_effect_impls, errors)
 }
 
 #[derive(Default)]
 struct LowerCtx {
     errors: Vec<Diagnostic>,
     traits: HashMap<String, TraitDef>,
-    effects: HashSet<String>,
+    effects: HashMap<String, EffectDef>,
+    lowered_effect_impls: Vec<LoweredEffectImpl>,
     type_aliases: HashMap<String, TypeAliasDef>,
     user_defined_types: HashSet<String>,
     generic_structs: HashMap<String, StructDef>,
@@ -499,7 +514,7 @@ impl LowerCtx {
                     self.traits.insert(t.name.clone(), t);
                 }
                 Item::Effect(ef) => {
-                    self.effects.insert(ef.name.clone());
+                    self.effects.insert(ef.name.clone(), ef.clone());
                     concrete_items.push(Item::Effect(ef));
                 }
                 Item::TypeAlias(ta) => {
@@ -727,9 +742,41 @@ impl LowerCtx {
             .map(|m| subst_fn_def(m, &self_subst))
             .collect();
 
-        // Validate trait impl and inject default methods
+        // Validate trait or effect impl and inject default methods
         if let Some(ref tr) = imp.trait_ref {
             let trait_name = base_type_name(tr);
+            if self.effects.contains_key(&trait_name) {
+                let effect_type_args = match &tr.kind {
+                    TypeExprKind::Generic { args, .. } => args
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeArg::Type(t) => Some(t.clone()),
+                            TypeArg::ConstInt(_) => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut out = Vec::new();
+                let mut recorded_methods = Vec::new();
+                for mut m in methods {
+                    let op_name = m.name.clone();
+                    let mangled = format!("{}__{}__{}", target_name, trait_name, op_name);
+                    recorded_methods.push((op_name, mangled.clone(), m.span));
+                    if !self.mono_fns.contains(&mangled) {
+                        self.mono_fns.insert(mangled.clone());
+                        m.name = mangled;
+                        out.push(m);
+                    }
+                }
+                self.lowered_effect_impls.push(LoweredEffectImpl {
+                    handler_type: target_name,
+                    effect_name: trait_name,
+                    effect_type_args,
+                    methods: recorded_methods,
+                    span: imp.span,
+                });
+                return out;
+            }
             self.implemented_traits
                 .insert((target_name.clone(), trait_name.clone()));
             if let Some(trait_def) = self.traits.get(&trait_name).cloned() {
@@ -1326,7 +1373,7 @@ impl LowerCtx {
                 // constructors (`Vec::new()`, `Map::new()`, `Set::new()`) intact for ichor-typeck.
                 if path.len() >= 2 {
                     let prefix = &path[path.len() - 2];
-                    if self.effects.contains(prefix) || self.is_builtin_collection(prefix) {
+                    if self.effects.contains_key(prefix) || self.is_builtin_collection(prefix) {
                         return;
                     }
                 }
@@ -1343,7 +1390,9 @@ impl LowerCtx {
                         .get(&head)
                         .map(|vs| vs.contains(&tail))
                         .unwrap_or(false);
-                    if is_concrete_enum {
+                    if self.effects.contains_key(&head) {
+                        // Preserve `Effect::op(args)` for effect typechecking and MIR evidence lowering.
+                    } else if is_concrete_enum {
                         let taken_args = std::mem::take(args);
                         expr.kind = ExprKind::EnumVariant {
                             enum_name: Some(head),

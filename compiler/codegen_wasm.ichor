@@ -304,6 +304,30 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ast: &Ast, ex_id: i64, n
                 wasm_push_sleb(&mut *out, 0);
             }
         }
+    } else if kind == ex_path_call() {
+        let base = a * 7;
+        let arg_start = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let fidx = ib_get(&ast.effect_calls, base + 6);
+        if fidx >= 0 {
+            let mut ai = 0;
+            while ai < arg_count {
+                wasm_emit_expr(&mut *out, &mut *c, ast, ib_get(&ast.idx_list, arg_start + ai), 1);
+                ai += 1;
+            }
+            bb_push_byte(&mut *out, 16); // 0x10 call
+            wasm_push_uleb(&mut *out, fidx);
+            let is_v = wasm_fn_is_void(ast, fidx);
+            if is_v && need_val != 0 {
+                bb_push_byte(&mut *out, 66);
+                wasm_push_sleb(&mut *out, 0);
+            } else if !is_v && need_val == 0 {
+                bb_push_byte(&mut *out, 26); // drop
+            }
+        } else if need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, 0);
+        }
     } else if need_val != 0 {
         bb_push_byte(&mut *out, 66);
         wasm_push_sleb(&mut *out, 0);
