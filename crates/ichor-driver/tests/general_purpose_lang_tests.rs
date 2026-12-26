@@ -233,8 +233,8 @@ fn main() -> i64 {
 "#;
     let diags = check_source(src).expect_err("expected non-exhaustive match error");
     assert!(
-        diags.iter().any(|d| d.code == "E0240"),
-        "expected E0240, got: {:?}",
+        diags.iter().any(|d| d.code == "E0244"),
+        "expected E0244, got: {:?}",
         diags.iter().map(|d| &d.code).collect::<Vec<_>>()
     );
 }

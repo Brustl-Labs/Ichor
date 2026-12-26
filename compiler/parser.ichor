@@ -280,7 +280,7 @@ fn parse_primary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bo
 
     if k == tk_race() {
         p.pos += 1;
-        p_expect(&mut *p, ts, tk_lbrace(), "expected `{` after `race`");
+        p_expect(&mut *p, ts, tk_lbrace(), "expected `\{` after `race`");
         let mut arms = ib_new();
         while p_kind(&*p, ts) != tk_rbrace() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
             if p_kind(&*p, ts) == tk_lbrace() {
@@ -296,7 +296,7 @@ fn parse_primary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bo
                 p_eat(&mut *p, ts, tk_semi());
             }
         }
-        p_expect(&mut *p, ts, tk_rbrace(), "expected `}` closing `race`");
+        p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing `race`");
         let start = ast.idx_list.len;
         let mut ri = 0;
         while ri < arms.len {
@@ -417,7 +417,7 @@ fn parse_primary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bo
                     break;
                 }
             }
-            p_expect(&mut *p, ts, tk_rbrace(), "expected `}` closing struct literal");
+            p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing struct literal");
             let start = ast.init_field_count;
             let mut i = 0;
             while i < f_offs.len {
@@ -533,7 +533,7 @@ fn parse_if_stmt(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
 }
 
 fn parse_block(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
-    p_expect(&mut *p, ts, tk_lbrace(), "expected `{`");
+    p_expect(&mut *p, ts, tk_lbrace(), "expected `\{`");
     let mut stmts = ib_new();
     let mut tail_ex = -1;
 
@@ -640,7 +640,7 @@ fn parse_block(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
         break;
     }
 
-    p_expect(&mut *p, ts, tk_rbrace(), "expected `}` closing block");
+    p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing block");
     let start = ast.idx_list.len;
     let mut i = 0;
     while i < stmts.len {
@@ -792,7 +792,7 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
             }
             let noff = p_intern_tok(ts, &mut *ast, nidx);
             let nlen = p_tok_len(ts, nidx);
-            p_expect(&mut p, ts, tk_lbrace(), "expected `{` in effect definition");
+            p_expect(&mut p, ts, tk_lbrace(), "expected `\{` in effect definition");
             let op_start = ast.effect_op_count;
             while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
                 if !p_expect(&mut p, ts, tk_fn(), "expected `fn` in effect block") {
@@ -818,7 +818,7 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
                 ib_push(&mut ast.effect_ops, rty);
                 ast.effect_op_count += 1;
             }
-            p_expect(&mut p, ts, tk_rbrace(), "expected `}` closing effect definition");
+            p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing effect definition");
             let op_count = ast.effect_op_count - op_start;
             ib_push(&mut ast.effects, noff);
             ib_push(&mut ast.effects, nlen);
@@ -890,7 +890,7 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
             }
             let noff = p_intern_tok(ts, &mut *ast, nidx);
             let nlen = p_tok_len(ts, nidx);
-            p_expect(&mut p, ts, tk_lbrace(), "expected `{` in struct definition");
+            p_expect(&mut p, ts, tk_lbrace(), "expected `\{` in struct definition");
             let mut f_offs = ib_new();
             let mut f_lens = ib_new();
             let mut f_tys = ib_new();
@@ -910,7 +910,7 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
                     break;
                 }
             }
-            p_expect(&mut p, ts, tk_rbrace(), "expected `}` closing struct definition");
+            p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing struct definition");
             let f_start = ast.struct_field_count;
             let f_count = f_offs.len;
             let mut i = 0;
@@ -954,7 +954,7 @@ fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64,
                 while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
                     parse_extern_fn(&mut p, ts, &mut *ast);
                 }
-                p_expect(&mut p, ts, tk_rbrace(), "expected `}` closing extern block");
+                p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing extern block");
             } else {
                 parse_extern_fn(&mut p, ts, &mut *ast);
             }

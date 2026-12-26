@@ -276,14 +276,14 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Box(inner) => format!("Box<{}>", format_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("[{}; {}]", format_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("Simd<{}, {}>", format_type_expr(elem), lanes),
-        TypeExprKind::Generic { name, args } => {
-            let formatted: Vec<String> = args.iter().map(format_type_expr).collect();
-            format!("{}<{}>", name, formatted.join(", "))
+        TypeExprKind::Path(segs) => segs.join("::"),
+        TypeExprKind::Generic { name, .. } => format!("{}<...>", name),
+        TypeExprKind::Tuple(elems) => {
+            let parts: Vec<String> = elems.iter().map(format_type_expr).collect();
+            format!("({})", parts.join(", "))
         }
-        TypeExprKind::FnPtr { params, ret } => {
-            let formatted: Vec<String> = params.iter().map(format_type_expr).collect();
-            format!("fn({}) -> {}", formatted.join(", "), format_type_expr(ret))
-        }
+        TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
+        TypeExprKind::FnPtr { .. } => "fn(...)".to_string(),
         TypeExprKind::Error => "<error>".to_string(),
     }
 }
@@ -314,7 +314,14 @@ pub fn build_file_index(
                     inferred_type: None,
                 });
             }
-            Item::TraitImpl(_) => {}
+            Item::TraitImpl(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
             Item::Struct(s) => {
                 let name_span = find_ident_span_in(tokens, &s.name, s.span);
                 let fields_desc: Vec<String> = s
@@ -496,7 +503,6 @@ pub fn build_file_index(
             Item::Static(st) => {
                 visit_type_expr(&st.ty, uri, &mut index);
             }
-            Item::Enum(_) | Item::Trait(_) | Item::Impl(_) | Item::Mod(_) => {}
         }
     }
 
@@ -525,18 +531,13 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, index: &mut FileIndex) {
         TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
             visit_type_expr(elem, uri, index);
         }
-        TypeExprKind::Generic { args, .. } => {
-            for a in args {
-                visit_type_expr(a, uri, index);
-            }
-        }
-        TypeExprKind::FnPtr { params, ret } => {
-            for p in params {
-                visit_type_expr(p, uri, index);
-            }
-            visit_type_expr(ret, uri, index);
-        }
-        TypeExprKind::Unit | TypeExprKind::Error => {}
+        TypeExprKind::Unit
+        | TypeExprKind::Error
+        | TypeExprKind::Path(_)
+        | TypeExprKind::Generic { .. }
+        | TypeExprKind::Tuple(_)
+        | TypeExprKind::Slice(_)
+        | TypeExprKind::FnPtr { .. } => {}
     }
 }
 
@@ -640,7 +641,13 @@ fn visit_block(
                     visit_expr(e, uri, tokens, typed, scopes, index);
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Error
+            | StmtKind::LetPat { .. }
+            | StmtKind::For { .. }
+            | StmtKind::Loop { .. }
+            | StmtKind::BreakVal(_) => {}
         }
     }
     if let Some(tail) = &block.tail_expr {
@@ -799,26 +806,36 @@ fn visit_expr(
                 visit_expr(arg, uri, tokens, typed, scopes, index);
             }
         }
-        ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) => {
+        ExprKind::UnsafeBlock(block) => {
             let mut inner_scopes = scopes.to_vec();
             visit_block(block, uri, "", tokens, typed, false, &mut inner_scopes, index);
         }
-        ExprKind::Try(inner) => {
-            visit_expr(inner, uri, tokens, typed, scopes, index);
-        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Error
+        | ExprKind::CharLit(_)
+        | ExprKind::StringInterp { .. }
+        | ExprKind::PathExpr(_)
+        | ExprKind::Move(_)
+        | ExprKind::MutArg(_)
+        | ExprKind::MethodCall { .. }
+        | ExprKind::PathCall { .. }
+        | ExprKind::Tuple(_)
+        | ExprKind::TupleIndex { .. }
+        | ExprKind::Range { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::LoopExpr(_)
+        | ExprKind::BlockExpr(_)
+        | ExprKind::TryCatch { .. }
+        | ExprKind::Provide { .. }
+        | ExprKind::TryOp(_) => {}
         ExprKind::CallExpr { callee, args } => {
             visit_expr(callee, uri, tokens, typed, scopes, index);
-            for a in args {
-                visit_expr(a, uri, tokens, typed, scopes, index);
-            }
-        }
-        ExprKind::MethodCall { receiver, args, .. } => {
-            visit_expr(receiver, uri, tokens, typed, scopes, index);
-            for a in args {
-                visit_expr(a, uri, tokens, typed, scopes, index);
-            }
-        }
-        ExprKind::PathCall { args, .. } => {
             for a in args {
                 visit_expr(a, uri, tokens, typed, scopes, index);
             }
@@ -836,37 +853,6 @@ fn visit_expr(
                 }
             }
         },
-        ExprKind::Match { scrutinee, arms } => {
-            visit_expr(scrutinee, uri, tokens, typed, scopes, index);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    visit_expr(g, uri, tokens, typed, scopes, index);
-                }
-                visit_expr(&arm.body, uri, tokens, typed, scopes, index);
-            }
-        }
-        ExprKind::Closure { body, .. } => {
-            visit_expr(body, uri, tokens, typed, scopes, index);
-        }
-        ExprKind::IfExpr {
-            cond,
-            then_block,
-            else_block,
-        } => {
-            visit_expr(cond, uri, tokens, typed, scopes, index);
-            let mut ts = scopes.to_vec();
-            visit_block(then_block, uri, "", tokens, typed, false, &mut ts, index);
-            if let Some(eb) = else_block {
-                let mut es = scopes.to_vec();
-                visit_block(eb, uri, "", tokens, typed, false, &mut es, index);
-            }
-        }
-        ExprKind::IntLit(_)
-        | ExprKind::FloatLit(_)
-        | ExprKind::BoolLit(_)
-        | ExprKind::StringLit(_)
-        | ExprKind::UnitLit
-        | ExprKind::Error => {}
     }
 }
 
@@ -984,10 +970,13 @@ pub fn compute_folding_ranges(text: &str, line_index: &LineIndex, program: &Prog
             Item::ExternFn(_)
             | Item::Static(_)
             | Item::TraitImpl(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
             | Item::Enum(_)
             | Item::Trait(_)
             | Item::Impl(_)
-            | Item::Mod(_) => {}
+            | Item::Effect(_) => {}
         }
     }
     if let Some(st) = import_start {

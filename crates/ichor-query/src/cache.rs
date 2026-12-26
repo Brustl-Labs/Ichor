@@ -253,23 +253,21 @@ impl BinWriter {
                 self.write_usize(*lanes);
                 self.write_type_expr(elem);
             }
-            TypeExprKind::Generic { name, args } => {
-                self.write_u8(8);
-                self.write_str(name);
-                self.write_u32(args.len() as u32);
-                for a in args {
-                    self.write_type_expr(a);
-                }
-            }
-            TypeExprKind::FnPtr { params, ret } => {
-                self.write_u8(9);
-                self.write_u32(params.len() as u32);
-                for p in params {
-                    self.write_type_expr(p);
-                }
-                self.write_type_expr(ret);
-            }
             TypeExprKind::Error => self.write_u8(7),
+            TypeExprKind::Path(segs) => {
+                self.write_u8(8);
+                self.write_u32(segs.len() as u32);
+                for s in segs {
+                    self.write_str(s);
+                }
+            }
+            TypeExprKind::Generic { name, .. } => {
+                self.write_u8(0);
+                self.write_str(name);
+            }
+            TypeExprKind::Tuple(_) | TypeExprKind::Slice(_) | TypeExprKind::FnPtr { .. } => {
+                self.write_u8(7);
+            }
         }
     }
 
@@ -599,22 +597,12 @@ impl<'a> BinReader<'a> {
             }
             7 => TypeExprKind::Error,
             8 => {
-                let name = self.read_str()?;
-                let n = self.read_u32()? as usize;
-                let mut args = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    args.push(self.read_type_expr(depth + 1)?);
+                let count = self.read_u32()? as usize;
+                let mut segs = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    segs.push(self.read_str()?);
                 }
-                TypeExprKind::Generic { name, args }
-            }
-            9 => {
-                let n = self.read_u32()? as usize;
-                let mut params = Vec::with_capacity(n.min(64));
-                for _ in 0..n {
-                    params.push(self.read_type_expr(depth + 1)?);
-                }
-                let ret = Box::new(self.read_type_expr(depth + 1)?);
-                TypeExprKind::FnPtr { params, ret }
+                TypeExprKind::Path(segs)
             }
             other => {
                 return Err(CacheLoadError::CorruptData(format!(
@@ -645,6 +633,7 @@ impl<'a> BinReader<'a> {
         Ok(Param {
             name,
             mutable,
+            mode: if mutable { ParamMode::Mut } else { ParamMode::Borrow },
             ty,
             span,
         })
@@ -705,12 +694,14 @@ impl<'a> BinReader<'a> {
             structs.push(StructDef {
                 visibility: Visibility::Private,
                 name,
-                type_params: Vec::new(),
+                generics: Vec::new(),
                 attrs: StructAttrs {
                     repr,
                     align,
                     layout_soa,
+                    derives: Vec::new(),
                 },
+                kind: StructKind::Named,
                 fields,
                 span,
             });

@@ -221,13 +221,28 @@ fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Simd { elem, lanes } => {
             format!("Simd<{}, {}>", format_type_expr(elem), lanes)
         }
+        TypeExprKind::Path(segs) => segs.join("::"),
         TypeExprKind::Generic { name, args } => {
-            let formatted: Vec<String> = args.iter().map(format_type_expr).collect();
-            format!("{}<{}>", name, formatted.join(", "))
+            let arg_strs: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    ichor_ast::TypeArg::Type(t) => format_type_expr(t),
+                    ichor_ast::TypeArg::ConstInt(n) => n.to_string(),
+                })
+                .collect();
+            format!("{}<{}>", name, arg_strs.join(", "))
         }
+        TypeExprKind::Tuple(elems) => {
+            let elem_strs: Vec<String> = elems.iter().map(format_type_expr).collect();
+            format!("({})", elem_strs.join(", "))
+        }
+        TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
         TypeExprKind::FnPtr { params, ret } => {
-            let formatted: Vec<String> = params.iter().map(format_type_expr).collect();
-            format!("fn({}) -> {}", formatted.join(", "), format_type_expr(ret))
+            let pstrs: Vec<String> = params.iter().map(format_type_expr).collect();
+            match ret {
+                Some(r) => format!("fn({}) -> {}", pstrs.join(", "), format_type_expr(r)),
+                None => format!("fn({})", pstrs.join(", ")),
+            }
         }
         TypeExprKind::Error => "<error>".to_string(),
     }
@@ -668,70 +683,6 @@ fn inspect_single_file(
             Item::Import(imp) => {
                 imports.push(imp.path.join("::"));
             }
-            Item::Mod(m) => {
-                imports.push(m.name.clone());
-            }
-            Item::Enum(e) => {
-                let pos = span_to_source_pos(&source, e.span);
-                let variants: Vec<String> = e.variants.iter().map(|v| v.name.clone()).collect();
-                items.push(SymbolInfo {
-                    name: e.name.clone(),
-                    qualified_name: format!("{}::{}", module, e.name),
-                    module: module.clone(),
-                    kind: SymbolKind::Struct,
-                    signature: format!("enum {} {{ {} }}", e.name, variants.join(", ")),
-                    docs: extract_leading_doc_comment(&source, e.span),
-                    file: display_path.clone(),
-                    span: Some(pos.into()),
-                    source: if include_source {
-                        slice_source(&source, e.span)
-                    } else {
-                        None
-                    },
-                    is_std,
-                });
-            }
-            Item::Trait(t) => {
-                let pos = span_to_source_pos(&source, t.span);
-                items.push(SymbolInfo {
-                    name: t.name.clone(),
-                    qualified_name: format!("{}::{}", module, t.name),
-                    module: module.clone(),
-                    kind: SymbolKind::TraitImpl,
-                    signature: format!("trait {}", t.name),
-                    docs: extract_leading_doc_comment(&source, t.span),
-                    file: display_path.clone(),
-                    span: Some(pos.into()),
-                    source: if include_source {
-                        slice_source(&source, t.span)
-                    } else {
-                        None
-                    },
-                    is_std,
-                });
-            }
-            Item::Impl(imp) => {
-                for m in &imp.methods {
-                    let pos = span_to_source_pos(&source, m.span);
-                    let target = format_type_expr(&imp.target_type);
-                    items.push(SymbolInfo {
-                        name: format!("{}::{}", target, m.name),
-                        qualified_name: format!("{}::{}::{}", module, target, m.name),
-                        module: module.clone(),
-                        kind: SymbolKind::Function,
-                        signature: format_fn_signature(m, &typed),
-                        docs: extract_leading_doc_comment(&source, m.span),
-                        file: display_path.clone(),
-                        span: Some(pos.into()),
-                        source: if include_source {
-                            slice_source(&source, m.span)
-                        } else {
-                            None
-                        },
-                        is_std,
-                    });
-                }
-            }
             Item::Function(f) => {
                 let pos = span_to_source_pos(&source, f.span);
                 items.push(SymbolInfo {
@@ -854,6 +805,13 @@ fn inspect_single_file(
                     is_std,
                 });
             }
+            Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
 

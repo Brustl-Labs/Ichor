@@ -440,23 +440,35 @@ fn check_module_visibility(
             ichor_ast::TypeExprKind::Generic { name, args } => {
                 check_ref(name, ty.span, caller_file, private_items, errors);
                 for a in args {
-                    visit_type_vis(a, caller_file, private_items, errors);
+                    if let ichor_ast::TypeArg::Type(t) = a {
+                        visit_type_vis(t, caller_file, private_items, errors);
+                    }
                 }
             }
             ichor_ast::TypeExprKind::Ref { inner, .. }
             | ichor_ast::TypeExprKind::RawPtr { inner, .. }
             | ichor_ast::TypeExprKind::Box(inner)
+            | ichor_ast::TypeExprKind::Slice(inner)
             | ichor_ast::TypeExprKind::Array { elem: inner, .. }
             | ichor_ast::TypeExprKind::Simd { elem: inner, .. } => {
                 visit_type_vis(inner, caller_file, private_items, errors);
+            }
+            ichor_ast::TypeExprKind::Tuple(elems) => {
+                for e in elems {
+                    visit_type_vis(e, caller_file, private_items, errors);
+                }
             }
             ichor_ast::TypeExprKind::FnPtr { params, ret } => {
                 for p in params {
                     visit_type_vis(p, caller_file, private_items, errors);
                 }
-                visit_type_vis(ret, caller_file, private_items, errors);
+                if let Some(ret) = ret {
+                    visit_type_vis(ret, caller_file, private_items, errors);
+                }
             }
-            ichor_ast::TypeExprKind::Unit | ichor_ast::TypeExprKind::Error => {}
+            ichor_ast::TypeExprKind::Path(_)
+            | ichor_ast::TypeExprKind::Unit
+            | ichor_ast::TypeExprKind::Error => {}
         }
     }
 
@@ -553,7 +565,7 @@ fn check_module_visibility(
             ichor_ast::ExprKind::Unary { expr: inner, .. }
             | ichor_ast::ExprKind::Borrow { expr: inner, .. }
             | ichor_ast::ExprKind::Deref(inner)
-            | ichor_ast::ExprKind::Try(inner)
+            | ichor_ast::ExprKind::TryOp(inner)
             | ichor_ast::ExprKind::Await(inner)
             | ichor_ast::ExprKind::Cast { expr: inner, .. } => {
                 visit_expr_vis(inner, caller_file, private_items, errors);
@@ -582,12 +594,12 @@ fn check_module_visibility(
             ichor_ast::ExprKind::IfExpr {
                 cond,
                 then_block,
-                else_block,
+                else_branch,
             } => {
                 visit_expr_vis(cond, caller_file, private_items, errors);
                 visit_block_vis(then_block, caller_file, private_items, errors);
-                if let Some(eb) = else_block {
-                    visit_block_vis(eb, caller_file, private_items, errors);
+                if let Some(eb) = else_branch {
+                    visit_expr_vis(eb, caller_file, private_items, errors);
                 }
             }
             ichor_ast::ExprKind::BlockExpr(b) | ichor_ast::ExprKind::UnsafeBlock(b) => {
@@ -1873,13 +1885,25 @@ pub fn check_file_with_cache(
         Some(mp) => Some(PackageGraph::resolve(&mp).map_err(|d| vec![d])?),
         None => None,
     };
-    let has_mod_decl = std::fs::read_to_string(path)
-        .map(|s| s.lines().any(|l| {
-            let t = l.trim_start();
-            t.starts_with("mod ") || t.starts_with("pub mod ")
-        }))
+    let has_external_mod_file = std::fs::read_to_string(path)
+        .map(|s| {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            s.lines().any(|l| {
+                let t = l.trim();
+                let rest = t
+                    .strip_prefix("pub mod ")
+                    .or_else(|| t.strip_prefix("mod "));
+                if let Some(r) = rest {
+                    if let Some(mod_name) = r.strip_suffix(';').map(|n| n.trim()) {
+                        return parent.join(format!("{}.ichor", mod_name)).is_file()
+                            || parent.join(mod_name).join("mod.ichor").is_file();
+                    }
+                }
+                false
+            })
+        })
         .unwrap_or(false);
-    if graph.is_some() || has_mod_decl {
+    if graph.is_some() || has_external_mod_file {
         let timings = check_file_with_graph_and_options(path, graph.as_ref(), options)?;
         return Ok((timings, QueryStats::default()));
     }

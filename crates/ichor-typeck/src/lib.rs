@@ -16,7 +16,8 @@ pub use concurrency::{
 pub use lower::{lower_high_level_program, mangle_type_expr, program_needs_lowering};
 
 const PRIMITIVE_TYPE_NAMES: &[&str] = &[
-    "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool", "str",
+    "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "usize", "isize", "f32", "f64", "bool",
+    "char", "str",
 ];
 
 const COMMON_BUILTIN_NAMES: &[&str] = &[
@@ -25,10 +26,6 @@ const COMMON_BUILTIN_NAMES: &[&str] = &[
     "println_u64",
     "println_f64",
     "println_bool",
-    "println_str",
-    "print_str",
-    "str_len",
-    "str_eq",
     "box_new",
     "assert",
     "abs_i64",
@@ -65,16 +62,22 @@ pub enum Type {
     F32,
     F64,
     Bool,
+    Char,
     Str,
     Unit,
+    Never,
     Struct(String),
     Enum(String),
+    Generic { name: String, args: Vec<Type> },
+    Tuple(Vec<Type>),
+    Slice(Box<Type>),
+    FnPtr { params: Vec<Type>, ret: Box<Type> },
+    TypeParam(String),
     Ref { mutable: bool, inner: Box<Type> },
     RawPtr { mutable: bool, inner: Box<Type> },
     Box(Box<Type>),
     Array { elem: Box<Type>, len: usize },
     Simd { elem: Box<Type>, lanes: usize },
-    FnPtr { params: Vec<Type>, ret: Box<Type> },
     /// Poisoned type produced from error nodes or unresolved names to suppress cascading errors.
     Error,
 }
@@ -93,15 +96,24 @@ impl Type {
             | Type::F32
             | Type::F64
             | Type::Bool
+            | Type::Char
             | Type::Str
             | Type::Unit
+            | Type::Never
+            | Type::FnPtr { .. }
             | Type::Simd { .. }
             | Type::RawPtr { .. }
-            | Type::FnPtr { .. }
             | Type::Error => true,
             Type::Ref { mutable: false, .. } => true,
             Type::Array { elem, .. } => elem.is_copy(),
-            Type::Box(_) | Type::Struct(_) | Type::Enum(_) | Type::Ref { mutable: true, .. } => false,
+            Type::Tuple(elems) => elems.iter().all(|e| e.is_copy()),
+            Type::Box(_)
+            | Type::Struct(_)
+            | Type::Enum(_)
+            | Type::Generic { .. }
+            | Type::Slice(_)
+            | Type::TypeParam(_)
+            | Type::Ref { mutable: true, .. } => false,
         }
     }
 
@@ -202,10 +214,24 @@ impl fmt::Display for Type {
             Type::F32 => write!(f, "f32"),
             Type::F64 => write!(f, "f64"),
             Type::Bool => write!(f, "bool"),
+            Type::Char => write!(f, "char"),
             Type::Str => write!(f, "str"),
             Type::Unit => write!(f, "()"),
-            Type::Struct(s) => write!(f, "{}", s),
-            Type::Enum(e) => write!(f, "{}", e),
+            Type::Never => write!(f, "!"),
+            Type::Struct(s) | Type::Enum(s) | Type::TypeParam(s) => write!(f, "{}", s),
+            Type::Generic { name, args } => {
+                let s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{}<{}>", name, s.join(", "))
+            }
+            Type::Tuple(elems) => {
+                let s: Vec<String> = elems.iter().map(|e| e.to_string()).collect();
+                write!(f, "({})", s.join(", "))
+            }
+            Type::Slice(inner) => write!(f, "[{}]", inner),
+            Type::FnPtr { params, ret } => {
+                let s: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                write!(f, "fn({}) -> {}", s.join(", "), ret)
+            }
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
             Type::Ref { mutable: true, inner } => write!(f, "&mut {}", inner),
             Type::RawPtr { mutable: false, inner } => write!(f, "*const {}", inner),
@@ -213,16 +239,6 @@ impl fmt::Display for Type {
             Type::Box(inner) => write!(f, "Box<{}>", inner),
             Type::Array { elem, len } => write!(f, "[{}; {}]", elem, len),
             Type::Simd { elem, lanes } => write!(f, "Simd<{}, {}>", elem, lanes),
-            Type::FnPtr { params, ret } => {
-                write!(f, "fn(")?;
-                for (i, p) in params.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}", p)?;
-                }
-                write!(f, ") -> {}", ret)
-            }
             Type::Error => write!(f, "<error>"),
         }
     }
@@ -246,6 +262,32 @@ pub struct StaticInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub tag: i64,
+    pub fields: Vec<(String, Type)>,
+    pub tuple_fields: Vec<Type>,
+    pub struct_fields: Vec<(String, Type)>,
+    pub is_struct: bool,
+    pub is_tuple: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumInfo {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub variants: Vec<EnumVariantInfo>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectInfo {
+    pub name: String,
+    pub operations: HashMap<String, FnSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
     pub is_unsafe: bool,
@@ -260,22 +302,6 @@ pub struct FnSig {
 }
 
 #[derive(Debug, Clone)]
-pub struct EnumVariantInfo {
-    pub name: String,
-    pub tag: i64,
-    pub fields: Vec<(String, Type)>,
-    pub is_struct_variant: bool,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
-pub struct EnumInfo {
-    pub name: String,
-    pub variants: Vec<EnumVariantInfo>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
 pub struct TypedProgram {
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
@@ -283,10 +309,7 @@ pub struct TypedProgram {
     pub statics: HashMap<String, StaticInfo>,
     pub trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo>,
     pub expr_types: HashMap<usize, Type>,
-    /// Resolved method calls (`expr.id -> (mangled_fn_name, autoref_mode)` where `None` = by value,
-    /// `Some(false)` = `&receiver`, `Some(true)` = `&mut receiver`).
     pub method_resolutions: HashMap<usize, (String, Option<bool>)>,
-    /// Lowered concrete program if high-level desugaring/monomorphization ran.
     pub lowered_program: Option<Program>,
 }
 
@@ -343,10 +366,8 @@ pub fn check_single_fn(
     statics: &HashMap<String, StaticInfo>,
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
 ) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
-    let empty_enums = HashMap::new();
     let mut checker = FnChecker::new(
         structs,
-        &empty_enums,
         functions,
         statics,
         trait_impls,
@@ -368,16 +389,7 @@ pub fn check_single_static(
     let Some(info) = statics.get(&st.name) else {
         return (HashMap::new(), Vec::new());
     };
-    let empty_enums = HashMap::new();
-    let mut checker = FnChecker::new(
-        structs,
-        &empty_enums,
-        functions,
-        statics,
-        trait_impls,
-        "",
-        false,
-    );
+    let mut checker = FnChecker::new(structs, functions, statics, trait_impls, "", false);
     if !info.ty.is_error() {
         if let Err(violation) = check_type_sync(&info.ty, structs, trait_impls) {
             checker.errors.push(build_trait_violation_diagnostic(
@@ -517,14 +529,137 @@ pub fn check_program_lossy_filtered(
     check_program_impl(program, Some(item_mask), false)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TypeEnv {
+    pub enums: HashMap<String, EnumInfo>,
+    pub type_aliases: HashMap<String, Type>,
+    pub traits: HashMap<String, TraitDef>,
+    pub impl_methods: HashMap<(String, String), FnSig>,
+    pub effects: HashMap<String, EffectInfo>,
+    pub struct_generics: HashMap<String, Vec<String>>,
+    pub struct_is_tuple: HashMap<String, bool>,
+    pub fn_generics: HashMap<String, Vec<String>>,
+    pub fn_fails: HashMap<String, Vec<Type>>,
+    pub fn_needs: HashMap<String, Vec<String>>,
+}
+
+fn flatten_program_items<'a>(items: &'a [Item], out: &mut Vec<(usize, &'a Item)>, root_idx: Option<usize>) {
+    for (idx, item) in items.iter().enumerate() {
+        let report_idx = root_idx.unwrap_or(idx);
+        match item {
+            Item::Mod(m) => {
+                if let Some(sub_items) = &m.items {
+                    flatten_program_items(sub_items, out, Some(report_idx));
+                }
+            }
+            _ => out.push((report_idx, item)),
+        }
+    }
+}
+
+fn generic_param_name(g: &GenericParam) -> String {
+    match g {
+        GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => name.clone(),
+    }
+}
+
+fn extract_type_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(n) => Some(n.clone()),
+        TypeExprKind::Generic { name, .. } => Some(name.clone()),
+        TypeExprKind::Path(segs) => segs.last().cloned(),
+        _ => None,
+    }
+}
+
+fn types_compatible(actual: &Type, expected: &Type) -> bool {
+    if actual == expected || actual.is_error() || expected.is_error() {
+        return true;
+    }
+    if matches!(actual, Type::Never | Type::TypeParam(_))
+        || matches!(expected, Type::Never | Type::TypeParam(_))
+    {
+        return true;
+    }
+    match (actual, expected) {
+        (
+            Type::Str,
+            Type::RawPtr {
+                mutable: false,
+                inner,
+            },
+        )
+        | (
+            Type::RawPtr {
+                mutable: false,
+                inner,
+            },
+            Type::Str,
+        ) if matches!(inner.as_ref(), Type::U8) => true,
+        (
+            Type::Ref {
+                mutable: m1,
+                inner: i1,
+            },
+            Type::Ref {
+                mutable: m2,
+                inner: i2,
+            },
+        ) => (*m1 == *m2 || (*m1 && !*m2)) && types_compatible(i1, i2),
+        (Type::Box(a), Type::Box(b)) => types_compatible(a, b),
+        (Type::Slice(a), Type::Slice(b)) => types_compatible(a, b),
+        (Type::Array { elem: a, len: l1 }, Type::Array { elem: b, len: l2 }) => {
+            l1 == l2 && types_compatible(a, b)
+        }
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| types_compatible(x, y))
+        }
+        (
+            Type::Generic {
+                name: n1,
+                args: a1,
+            },
+            Type::Generic {
+                name: n2,
+                args: a2,
+            },
+        ) => {
+            n1 == n2
+                && (a1.is_empty()
+                    || a2.is_empty()
+                    || (a1.len() == a2.len()
+                        && a1.iter().zip(a2.iter()).all(|(x, y)| types_compatible(x, y))))
+        }
+        (Type::Struct(n1), Type::Generic { name: n2, .. })
+        | (Type::Generic { name: n1, .. }, Type::Struct(n2))
+        | (Type::Enum(n1), Type::Generic { name: n2, .. })
+        | (Type::Generic { name: n1, .. }, Type::Enum(n2)) => n1 == n2,
+        (
+            Type::FnPtr {
+                params: p1,
+                ret: r1,
+            },
+            Type::FnPtr {
+                params: p2,
+                ret: r2,
+            },
+        ) => {
+            p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(x, y))
+                && types_compatible(r1, r2)
+        }
+        _ => false,
+    }
+}
+
 fn check_program_impl(
     program: &Program,
     item_mask: Option<&[bool]>,
     stop_after_pass1_errors: bool,
 ) -> (TypedProgram, Vec<Diagnostic>) {
+    let mut structs = HashMap::new();
+    let mut functions = HashMap::new();
     let mut errors = Vec::new();
-
-    // Run high-level desugaring/monomorphization pass (enums/generics/traits/impls/closures/inline mods)
     let lowered_program = if item_mask.is_none() && lower::program_needs_lowering(program) {
         let (lowered, lower_errs) = lower::lower_high_level_program(program);
         errors.extend(lower_errs);
@@ -534,11 +669,12 @@ fn check_program_impl(
     };
     let program = lowered_program.as_ref().unwrap_or(program);
 
-    let mut structs = HashMap::new();
-    let mut enums: HashMap<String, EnumInfo> = HashMap::new();
-    let mut functions = HashMap::new();
     let mut statics = HashMap::new();
     let mut trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo> = HashMap::new();
+    let mut env = TypeEnv::default();
+
+    let mut flat_items: Vec<(usize, &Item)> = Vec::new();
+    flatten_program_items(&program.items, &mut flat_items, None);
 
     let should_report = |idx: usize| -> bool {
         item_mask
@@ -546,119 +682,251 @@ fn check_program_impl(
             .unwrap_or(true)
     };
 
-    // Pass 1a: register struct and enum names so fields can reference other types
-    for (idx, item) in program.items.iter().enumerate() {
-        if let Item::Struct(s) = item {
-            if structs.contains_key(&s.name) || enums.contains_key(&s.name) {
-                if should_report(idx) {
-                    errors.push(Diagnostic::error(
-                        "E0200",
-                        format!("duplicate struct definition `{}`", s.name),
-                        s.span,
-                    ));
+    // Pass 1a: register struct, enum, trait, and effect names
+    for &(idx, item) in &flat_items {
+        match item {
+            Item::Struct(s) => {
+                if structs.contains_key(&s.name) {
+                    if should_report(idx) {
+                        errors.push(Diagnostic::error(
+                            "E0200",
+                            format!("duplicate struct definition `{}`", s.name),
+                            s.span,
+                        ));
+                    }
+                } else {
+                    structs.insert(
+                        s.name.clone(),
+                        StructInfo {
+                            name: s.name.clone(),
+                            attrs: s.attrs.clone(),
+                            fields: Vec::new(),
+                            field_spans: HashMap::new(),
+                            span: s.span,
+                        },
+                    );
+                    if !s.generics.is_empty() {
+                        env.struct_generics.insert(
+                            s.name.clone(),
+                            s.generics.iter().map(generic_param_name).collect(),
+                        );
+                    }
+                    if matches!(s.kind, StructKind::Tuple(_)) {
+                        env.struct_is_tuple.insert(s.name.clone(), true);
+                    }
                 }
-            } else {
-                structs.insert(
-                    s.name.clone(),
-                    StructInfo {
-                        name: s.name.clone(),
-                        attrs: s.attrs.clone(),
-                        fields: Vec::new(),
-                        field_spans: HashMap::new(),
-                        span: s.span,
+            }
+            Item::Enum(e) => {
+                if !env.enums.contains_key(&e.name) {
+                    env.enums.insert(
+                        e.name.clone(),
+                        EnumInfo {
+                            name: e.name.clone(),
+                            generics: e.generics.iter().map(generic_param_name).collect(),
+                            variants: Vec::new(),
+                            span: e.span,
+                        },
+                    );
+                }
+            }
+            Item::Trait(t) => {
+                env.traits.insert(t.name.clone(), t.clone());
+            }
+            Item::Effect(ef) => {
+                env.effects.insert(
+                    ef.name.clone(),
+                    EffectInfo {
+                        name: ef.name.clone(),
+                        operations: HashMap::new(),
+                        span: ef.span,
                     },
                 );
             }
-        } else if let Item::Enum(e) = item {
-            if enums.contains_key(&e.name) || structs.contains_key(&e.name) {
-                if should_report(idx) {
-                    errors.push(Diagnostic::error(
-                        "E0200",
-                        format!("duplicate enum definition `{}`", e.name),
-                        e.span,
-                    ));
+            _ => {}
+        }
+    }
+
+    // Pass 1a.5: resolve type aliases
+    for &(idx, item) in &flat_items {
+        if let Item::TypeAlias(ta) = item {
+            let tparams: Vec<String> = ta.generics.iter().map(generic_param_name).collect();
+            match resolve_type_in_ctx(&ta.ty, &structs, &env, &tparams, None, None) {
+                Ok(ty) => {
+                    env.type_aliases.insert(ta.name.clone(), ty);
                 }
-            } else {
-                enums.insert(
-                    e.name.clone(),
-                    EnumInfo {
-                        name: e.name.clone(),
-                        variants: Vec::new(),
-                        span: e.span,
-                    },
-                );
+                Err(e) => {
+                    if should_report(idx) {
+                        errors.push(e);
+                    }
+                }
             }
         }
     }
 
-    // Pass 1b: resolve struct and enum field types
-    for (idx, item) in program.items.iter().enumerate() {
-        if let Item::Struct(s) = item {
-            let mut resolved_fields = Vec::new();
-            let mut field_spans = HashMap::new();
-            for field in &s.fields {
-                field_spans.insert(field.name.clone(), field.span);
-                match resolve_type_with_enums(&field.ty, &structs, &enums) {
-                    Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
-                    Err(e) => {
-                        if should_report(idx) {
-                            errors.push(e);
-                        }
-                    }
-                }
-            }
-            if let Some(info) = structs.get_mut(&s.name) {
-                info.fields = resolved_fields;
-                info.field_spans = field_spans;
-            }
-        } else if let Item::Enum(e) = item {
-            let mut resolved_variants = Vec::new();
-            for (tag_idx, variant) in e.variants.iter().enumerate() {
-                let mut fields = Vec::new();
-                let is_struct_variant = matches!(variant.fields, EnumVariantFields::Struct(_));
-                match &variant.fields {
-                    EnumVariantFields::Unit => {}
-                    EnumVariantFields::Tuple(tys) => {
-                        for (fi, ty_expr) in tys.iter().enumerate() {
-                            match resolve_type_with_enums(ty_expr, &structs, &enums) {
-                                Ok(ty) => fields.push((format!("_{}", fi), ty)),
-                                Err(err) => {
-                                    if should_report(idx) {
-                                        errors.push(err);
-                                    }
+    // Pass 1b: resolve struct field types, enum variant types, and effect operations
+    for &(idx, item) in &flat_items {
+        match item {
+            Item::Struct(s) => {
+                let tparams: Vec<String> = s.generics.iter().map(generic_param_name).collect();
+                let mut resolved_fields = Vec::new();
+                let mut field_spans = HashMap::new();
+                if let StructKind::Tuple(tys) = &s.kind {
+                    for (i, t) in tys.iter().enumerate() {
+                        let fname = i.to_string();
+                        field_spans.insert(fname.clone(), t.span);
+                        match resolve_type_in_ctx(t, &structs, &env, &tparams, None, None) {
+                            Ok(ty) => resolved_fields.push((fname, ty)),
+                            Err(e) => {
+                                if should_report(idx) {
+                                    errors.push(e);
                                 }
                             }
                         }
                     }
-                    EnumVariantFields::Struct(sfields) => {
-                        for f in sfields {
-                            match resolve_type_with_enums(&f.ty, &structs, &enums) {
-                                Ok(ty) => fields.push((f.name.clone(), ty)),
-                                Err(err) => {
-                                    if should_report(idx) {
-                                        errors.push(err);
-                                    }
+                } else {
+                    for field in &s.fields {
+                        field_spans.insert(field.name.clone(), field.span);
+                        match resolve_type_in_ctx(&field.ty, &structs, &env, &tparams, None, None) {
+                            Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
+                            Err(e) => {
+                                if should_report(idx) {
+                                    errors.push(e);
                                 }
                             }
                         }
                     }
                 }
-                resolved_variants.push(EnumVariantInfo {
-                    name: variant.name.clone(),
-                    tag: tag_idx as i64,
-                    fields,
-                    is_struct_variant,
-                    span: variant.span,
-                });
+                if let Some(info) = structs.get_mut(&s.name) {
+                    info.fields = resolved_fields;
+                    info.field_spans = field_spans;
+                }
             }
-            if let Some(info) = enums.get_mut(&e.name) {
-                info.variants = resolved_variants;
+            Item::Enum(e) => {
+                let tparams: Vec<String> = e.generics.iter().map(generic_param_name).collect();
+                let mut variants = Vec::new();
+                for (tag_idx, v) in e.variants.iter().enumerate() {
+                    match &v.kind {
+                        VariantKind::Unit => variants.push(EnumVariantInfo {
+                            name: v.name.clone(),
+                            tag: tag_idx as i64,
+                            fields: Vec::new(),
+                            tuple_fields: Vec::new(),
+                            struct_fields: Vec::new(),
+                            is_struct: false,
+                            is_tuple: false,
+                        }),
+                        VariantKind::Tuple(tys) => {
+                            let mut fields = Vec::new();
+                            let mut named_fields = Vec::new();
+                            for (fi, t) in tys.iter().enumerate() {
+                                match resolve_type_in_ctx(t, &structs, &env, &tparams, None, None) {
+                                    Ok(rt) => {
+                                        named_fields.push((format!("_{}", fi), rt.clone()));
+                                        fields.push(rt);
+                                    }
+                                    Err(err) => {
+                                        if should_report(idx) {
+                                            errors.push(err);
+                                        }
+                                        named_fields.push((format!("_{}", fi), Type::Error));
+                                        fields.push(Type::Error);
+                                    }
+                                }
+                            }
+                            variants.push(EnumVariantInfo {
+                                name: v.name.clone(),
+                                tag: tag_idx as i64,
+                                fields: named_fields,
+                                tuple_fields: fields,
+                                struct_fields: Vec::new(),
+                                is_struct: false,
+                                is_tuple: true,
+                            });
+                        }
+                        VariantKind::Struct(fs) => {
+                            let mut fields = Vec::new();
+                            for f in fs {
+                                match resolve_type_in_ctx(&f.ty, &structs, &env, &tparams, None, None)
+                                {
+                                    Ok(rt) => fields.push((f.name.clone(), rt)),
+                                    Err(err) => {
+                                        if should_report(idx) {
+                                            errors.push(err);
+                                        }
+                                        fields.push((f.name.clone(), Type::Error));
+                                    }
+                                }
+                            }
+                            variants.push(EnumVariantInfo {
+                                name: v.name.clone(),
+                                tag: tag_idx as i64,
+                                fields: fields.clone(),
+                                tuple_fields: Vec::new(),
+                                struct_fields: fields,
+                                is_struct: true,
+                                is_tuple: false,
+                            });
+                        }
+                    }
+                }
+                if let Some(info) = env.enums.get_mut(&e.name) {
+                    info.variants = variants;
+                }
             }
+            Item::Effect(ef) => {
+                let mut ops = HashMap::new();
+                for op in &ef.operations {
+                    let tparams: Vec<String> = op.generics.iter().map(generic_param_name).collect();
+                    let mut params = Vec::new();
+                    for p in &op.params {
+                        match resolve_type_in_ctx(&p.ty, &structs, &env, &tparams, None, None) {
+                            Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                            Err(err) => {
+                                if should_report(idx) {
+                                    errors.push(err);
+                                }
+                            }
+                        }
+                    }
+                    let return_type = match &op.return_type {
+                        Some(rt) => match resolve_type_in_ctx(rt, &structs, &env, &tparams, None, None)
+                        {
+                            Ok(ty) => ty,
+                            Err(err) => {
+                                if should_report(idx) {
+                                    errors.push(err);
+                                }
+                                Type::Unit
+                            }
+                        },
+                        None => Type::Unit,
+                    };
+                    ops.insert(
+                        op.name.clone(),
+                        FnSig {
+                            name: op.name.clone(),
+                            is_unsafe: op.is_unsafe,
+                            is_extern: false,
+                            extern_abi: None,
+                            is_async: op.is_async,
+                            params,
+                            return_type,
+                            multiversion: None,
+                            fast_math: false,
+                            span: op.span,
+                        },
+                    );
+                }
+                if let Some(info) = env.effects.get_mut(&ef.name) {
+                    info.operations = ops;
+                }
+            }
+            _ => {}
         }
     }
 
     // Pass 1b.5: validate struct layout attributes (@layout(SoA), @repr(C), @align(N))
-    for item in &program.items {
+    for &(_, item) in &flat_items {
         if let Item::Struct(s) = item {
             if let Some(align) = s.attrs.align {
                 if align == 0 || (align & (align - 1)) != 0 {
@@ -707,8 +975,8 @@ fn check_program_impl(
         errors.extend(check_struct_type_cycles(&structs));
     }
 
-    // Pass 1c: resolve function signatures
-    for (idx, item) in program.items.iter().enumerate() {
+    // Pass 1c: resolve function signatures, consts, statics, trait impls, and impl blocks
+    for &(idx, item) in &flat_items {
         if let Item::Function(f) = item {
             if functions.contains_key(&f.name) {
                 if should_report(idx) {
@@ -720,9 +988,13 @@ fn check_program_impl(
                 }
                 continue;
             }
+            let tparams: Vec<String> = f.generics.iter().map(generic_param_name).collect();
+            if !tparams.is_empty() {
+                env.fn_generics.insert(f.name.clone(), tparams.clone());
+            }
             let mut params = Vec::new();
             for p in &f.params {
-                match resolve_type_with_enums(&p.ty, &structs, &enums) {
+                match resolve_type_in_ctx(&p.ty, &structs, &env, &tparams, None, None) {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
                     Err(e) => {
                         if should_report(idx) {
@@ -732,7 +1004,7 @@ fn check_program_impl(
                 }
             }
             let return_type = match &f.return_type {
-                Some(rt) => match resolve_type_with_enums(rt, &structs, &enums) {
+                Some(rt) => match resolve_type_in_ctx(rt, &structs, &env, &tparams, None, None) {
                     Ok(ty) => ty,
                     Err(e) => {
                         if should_report(idx) {
@@ -743,6 +1015,29 @@ fn check_program_impl(
                 },
                 None => Type::Unit,
             };
+            if !f.fails.is_empty() {
+                let mut fail_tys = Vec::new();
+                for ft in &f.fails {
+                    match resolve_type_in_ctx(ft, &structs, &env, &tparams, None, None) {
+                        Ok(ty) => fail_tys.push(ty),
+                        Err(e) => {
+                            if should_report(idx) {
+                                errors.push(e);
+                            }
+                        }
+                    }
+                }
+                env.fn_fails.insert(f.name.clone(), fail_tys);
+            }
+            if !f.needs.is_empty() {
+                env.fn_needs.insert(
+                    f.name.clone(),
+                    f.needs
+                        .iter()
+                        .filter_map(|p| p.last().cloned())
+                        .collect(),
+                );
+            }
             let mut multiversion: Option<Vec<String>> = None;
             let mut fast_math = false;
             let mut has_test_attr = false;
@@ -782,6 +1077,7 @@ fn check_program_impl(
                     "fast_math" => {
                         fast_math = true;
                     }
+                    "inline" | "cold" | "hot" => {}
                     "test" => {
                         has_test_attr = true;
                         if !attr.args.is_empty() && should_report(idx) {
@@ -892,7 +1188,7 @@ fn check_program_impl(
             }
             let mut params = Vec::new();
             for p in &ef.params {
-                match resolve_type_with_enums(&p.ty, &structs, &enums) {
+                match resolve_type_in_ctx(&p.ty, &structs, &env, &[], None, None) {
                     Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
                     Err(e) => {
                         if should_report(idx) {
@@ -902,7 +1198,7 @@ fn check_program_impl(
                 }
             }
             let return_type = match &ef.return_type {
-                Some(rt) => match resolve_type_with_enums(rt, &structs, &enums) {
+                Some(rt) => match resolve_type_in_ctx(rt, &structs, &env, &[], None, None) {
                     Ok(ty) => ty,
                     Err(e) => {
                         if should_report(idx) {
@@ -939,7 +1235,7 @@ fn check_program_impl(
                 }
                 continue;
             }
-            let ty = match resolve_type_with_enums(&st.ty, &structs, &enums) {
+            let ty = match resolve_type_in_ctx(&st.ty, &structs, &env, &[], None, None) {
                 Ok(t) => t,
                 Err(e) => {
                     if should_report(idx) {
@@ -957,6 +1253,122 @@ fn check_program_impl(
                     span: st.span,
                 },
             );
+        } else if let Item::Const(c) = item {
+            let ty = match resolve_type_in_ctx(&c.ty, &structs, &env, &[], None, None) {
+                Ok(t) => t,
+                Err(e) => {
+                    if should_report(idx) {
+                        errors.push(e);
+                    }
+                    Type::I64
+                }
+            };
+            statics.insert(
+                c.name.clone(),
+                StaticInfo {
+                    name: c.name.clone(),
+                    mutable: false,
+                    ty,
+                    span: c.span,
+                },
+            );
+        } else if let Item::Impl(imp) = item {
+            let impl_tparams: Vec<String> = imp.generics.iter().map(generic_param_name).collect();
+            let self_ty = resolve_type_in_ctx(&imp.target_type, &structs, &env, &impl_tparams, None, None)
+                .unwrap_or(Type::Error);
+            let target_name = extract_type_name(&imp.target_type).unwrap_or_else(|| self_ty.to_string());
+            let mut assoc_map: HashMap<String, Type> = HashMap::new();
+            for ta in &imp.assoc_types {
+                if let Ok(resolved) =
+                    resolve_type_in_ctx(&ta.ty, &structs, &env, &impl_tparams, Some(&self_ty), None)
+                {
+                    assoc_map.insert(ta.name.clone(), resolved);
+                }
+            }
+            // Validate required trait methods if trait is declared locally
+            if let Some(tref) = &imp.trait_ref {
+                if let Some(tname) = extract_type_name(tref) {
+                    if let Some(tdef) = env.traits.get(&tname) {
+                        for tm in &tdef.methods {
+                            if tm.default_body.is_none()
+                                && !imp.methods.iter().any(|m| m.name == tm.sig.name)
+                            {
+                                if should_report(idx) {
+                                    errors.push(Diagnostic::error(
+                                        "E0246",
+                                        format!(
+                                            "missing required method `{}` in `impl {} for {}`",
+                                            tm.sig.name, tname, target_name
+                                        ),
+                                        imp.span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for m in &imp.methods {
+                let mut m_tparams = impl_tparams.clone();
+                for g in &m.generics {
+                    let gname = generic_param_name(g);
+                    if !m_tparams.contains(&gname) {
+                        m_tparams.push(gname);
+                    }
+                }
+                let mut params = Vec::new();
+                for p in &m.params {
+                    match resolve_type_in_ctx(
+                        &p.ty,
+                        &structs,
+                        &env,
+                        &m_tparams,
+                        Some(&self_ty),
+                        Some(&assoc_map),
+                    ) {
+                        Ok(ty) => params.push((p.name.clone(), p.mutable, ty)),
+                        Err(e) => {
+                            if should_report(idx) {
+                                errors.push(e);
+                            }
+                        }
+                    }
+                }
+                let return_type = match &m.return_type {
+                    Some(rt) => match resolve_type_in_ctx(
+                        rt,
+                        &structs,
+                        &env,
+                        &m_tparams,
+                        Some(&self_ty),
+                        Some(&assoc_map),
+                    ) {
+                        Ok(ty) => ty,
+                        Err(e) => {
+                            if should_report(idx) {
+                                errors.push(e);
+                            }
+                            Type::Unit
+                        }
+                    },
+                    None => Type::Unit,
+                };
+                env.impl_methods.insert(
+                    (target_name.clone(), m.name.clone()),
+                    FnSig {
+                        name: m.name.clone(),
+                        is_unsafe: m.is_unsafe,
+                        is_extern: false,
+                        extern_abi: None,
+                        is_async: m.is_async,
+                        params,
+                        return_type,
+                        multiversion: None,
+                        fast_math: false,
+                        span: m.span,
+                    },
+                );
+            }
         } else if let Item::TraitImpl(ti) = item {
             if !structs.contains_key(&ti.target_type) {
                 if should_report(idx) {
@@ -1023,7 +1435,7 @@ fn check_program_impl(
         return (
             TypedProgram {
                 structs,
-                enums,
+                enums: env.enums,
                 functions,
                 statics,
                 trait_impls,
@@ -1039,7 +1451,7 @@ fn check_program_impl(
     // (parameters, return type, local variables, and awaited sub-futures) before Pass 2
     // so `Send`/`Sync` checks on async futures inspect all captured types.
     let mut synthesized_frames: Vec<(String, StructInfo)> = Vec::new();
-    for item in &program.items {
+    for &(_, item) in &flat_items {
         if let Item::Function(f) = item {
             if !f.is_async {
                 continue;
@@ -1047,12 +1459,12 @@ fn check_program_impl(
             let Some(sig) = functions.get(&f.name) else {
                 continue;
             };
-            let mut collector = FnChecker::new(
+            let mut collector = FnChecker::new_with_env(
                 &structs,
-                &enums,
                 &functions,
                 &statics,
                 &trait_impls,
+                Some(&env),
                 &f.name,
                 f.is_unsafe,
             );
@@ -1127,19 +1539,18 @@ fn check_program_impl(
         structs.insert(frame_name, sinfo);
     }
 
-    // Pass 2: check static initializers and function bodies (parallelized across threads for large programs)
+    // Pass 2: check static/const initializers, impl methods, and function bodies
     let mut expr_types = HashMap::new();
-    let mut method_resolutions = HashMap::new();
-    for (idx, item) in program.items.iter().enumerate() {
+    for &(idx, item) in &flat_items {
         if let Item::Static(st) = item {
             if should_report(idx) {
                 if let Some(info) = statics.get(&st.name) {
-                    let mut checker = FnChecker::new(
+                    let mut checker = FnChecker::new_with_env(
                         &structs,
-                        &enums,
                         &functions,
                         &statics,
                         &trait_impls,
+                        Some(&env),
                         "",
                         false,
                     );
@@ -1154,7 +1565,7 @@ fn check_program_impl(
                         }
                     }
                     let init_ty = checker.check_expr(&st.init, Some(&info.ty));
-                    if init_ty != info.ty {
+                    if !types_compatible(&init_ty, &info.ty) {
                         checker.errors.push(Diagnostic::error(
                             "E0205",
                             format!(
@@ -1165,18 +1576,87 @@ fn check_program_impl(
                         ));
                     }
                     expr_types.extend(checker.expr_types);
-                    method_resolutions.extend(checker.method_resolutions);
+                    errors.extend(checker.errors);
+                }
+            }
+        } else if let Item::Const(c) = item {
+            if should_report(idx) {
+                if let Some(info) = statics.get(&c.name) {
+                    let mut checker = FnChecker::new_with_env(
+                        &structs,
+                        &functions,
+                        &statics,
+                        &trait_impls,
+                        Some(&env),
+                        "",
+                        false,
+                    );
+                    let init_ty = checker.check_expr(&c.init, Some(&info.ty));
+                    if !types_compatible(&init_ty, &info.ty) {
+                        checker.errors.push(Diagnostic::error(
+                            "E0205",
+                            format!(
+                                "type mismatch in `const {}`: expected `{}`, found `{}`",
+                                c.name, info.ty, init_ty
+                            ),
+                            c.init.span,
+                        ));
+                    }
+                    expr_types.extend(checker.expr_types);
+                    errors.extend(checker.errors);
+                }
+            }
+        } else if let Item::Impl(imp) = item {
+            if should_report(idx) {
+                let impl_tparams: Vec<String> = imp.generics.iter().map(generic_param_name).collect();
+                let self_ty = resolve_type_in_ctx(&imp.target_type, &structs, &env, &impl_tparams, None, None)
+                    .unwrap_or(Type::Error);
+                let target_name = extract_type_name(&imp.target_type).unwrap_or_else(|| self_ty.to_string());
+                let mut assoc_map: HashMap<String, Type> = HashMap::new();
+                for ta in &imp.assoc_types {
+                    if let Ok(resolved) =
+                        resolve_type_in_ctx(&ta.ty, &structs, &env, &impl_tparams, Some(&self_ty), None)
+                    {
+                        assoc_map.insert(ta.name.clone(), resolved);
+                    }
+                }
+                for m in &imp.methods {
+                    let mut checker = FnChecker::new_with_env(
+                        &structs,
+                        &functions,
+                        &statics,
+                        &trait_impls,
+                        Some(&env),
+                        &m.name,
+                        m.is_unsafe,
+                    );
+                    checker.self_type = Some(self_ty.clone());
+                    checker.assoc_types = assoc_map.clone();
+                    for g in &impl_tparams {
+                        checker.type_params.push(g.clone());
+                    }
+                    for g in &m.generics {
+                        let gname = generic_param_name(g);
+                        if !checker.type_params.contains(&gname) {
+                            checker.type_params.push(gname);
+                        }
+                    }
+                    if let Some(sig) = env.impl_methods.get(&(target_name.clone(), m.name.clone())) {
+                        checker.expected_return = sig.return_type.clone();
+                        checker.in_async_fn = sig.is_async;
+                        checker.check_method(m, sig);
+                    }
+                    expr_types.extend(checker.expr_types);
                     errors.extend(checker.errors);
                 }
             }
         }
     }
 
-    let fns: Vec<&FnDef> = program
-        .items
+    let mut method_resolutions = HashMap::new();
+    let fns: Vec<&FnDef> = flat_items
         .iter()
-        .enumerate()
-        .filter_map(|(idx, it)| match it {
+        .filter_map(|&(idx, it)| match it {
             Item::Function(f) if should_report(idx) => Some(f),
             _ => None,
         })
@@ -1188,29 +1668,25 @@ fn check_program_impl(
             .unwrap_or(1)
             .min(fns.len());
         let chunk_size = (fns.len() + num_threads - 1) / num_threads;
-        let results: Vec<(
-            HashMap<usize, Type>,
-            HashMap<usize, (String, Option<bool>)>,
-            Vec<Diagnostic>,
-        )> = std::thread::scope(|scope| {
+        let results: Vec<(HashMap<usize, Type>, HashMap<usize, (String, Option<bool>)>, Vec<Diagnostic>)> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in fns.chunks(chunk_size) {
                 let structs_ref = &structs;
-                let enums_ref = &enums;
                 let funcs_ref = &functions;
                 let statics_ref = &statics;
                 let impls_ref = &trait_impls;
+                let env_ref = &env;
                 handles.push(scope.spawn(move || {
                     let mut local_types = HashMap::new();
                     let mut local_methods = HashMap::new();
                     let mut local_errs = Vec::new();
                     for f in chunk {
-                        let mut checker = FnChecker::new(
+                        let mut checker = FnChecker::new_with_env(
                             structs_ref,
-                            enums_ref,
                             funcs_ref,
                             statics_ref,
                             impls_ref,
+                            Some(env_ref),
                             &f.name,
                             f.is_unsafe,
                         );
@@ -1231,12 +1707,12 @@ fn check_program_impl(
         }
     } else {
         for f in fns {
-            let mut checker = FnChecker::new(
+            let mut checker = FnChecker::new_with_env(
                 &structs,
-                &enums,
                 &functions,
                 &statics,
                 &trait_impls,
+                Some(&env),
                 &f.name,
                 f.is_unsafe,
             );
@@ -1250,7 +1726,7 @@ fn check_program_impl(
     (
         TypedProgram {
             structs,
-            enums,
+            enums: env.enums,
             functions,
             statics,
             trait_impls,
@@ -1267,16 +1743,32 @@ fn resolve_named_type(
     structs: &HashMap<String, StructInfo>,
     span: Span,
 ) -> Result<Type, Diagnostic> {
-    let empty_enums = HashMap::new();
-    resolve_named_type_with_enums(name, structs, &empty_enums, span)
+    resolve_named_type_in_ctx(name, structs, None, &[], None, None, span)
 }
 
-fn resolve_named_type_with_enums(
+fn resolve_named_type_in_ctx(
     name: &str,
     structs: &HashMap<String, StructInfo>,
-    enums: &HashMap<String, EnumInfo>,
+    env: Option<&TypeEnv>,
+    type_params: &[String],
+    self_type: Option<&Type>,
+    assoc_types: Option<&HashMap<String, Type>>,
     span: Span,
 ) -> Result<Type, Diagnostic> {
+    if name == "Self" {
+        if let Some(st) = self_type {
+            return Ok(st.clone());
+        }
+        return Ok(Type::TypeParam("Self".to_string()));
+    }
+    if type_params.iter().any(|tp| tp == name) {
+        return Ok(Type::TypeParam(name.to_string()));
+    }
+    if let Some(amap) = assoc_types {
+        if let Some(ty) = amap.get(name) {
+            return Ok(ty.clone());
+        }
+    }
     match name {
         "i8" => Ok(Type::I8),
         "u8" => Ok(Type::U8),
@@ -1284,20 +1776,33 @@ fn resolve_named_type_with_enums(
         "u16" => Ok(Type::U16),
         "i32" => Ok(Type::I32),
         "u32" => Ok(Type::U32),
-        "i64" => Ok(Type::I64),
-        "u64" => Ok(Type::U64),
+        "i64" | "isize" => Ok(Type::I64),
+        "u64" | "usize" => Ok(Type::U64),
         "f32" => Ok(Type::F32),
         "f64" => Ok(Type::F64),
         "bool" => Ok(Type::Bool),
+        "char" => Ok(Type::Char),
         "str" => Ok(Type::Str),
+        "String" if structs.contains_key("String") => Ok(Type::Struct("String".to_string())),
+        "String" => Ok(Type::Str),
         other if structs.contains_key(other) => Ok(Type::Struct(other.to_string())),
-        other if enums.contains_key(other) => Ok(Type::Enum(other.to_string())),
+        other if env.is_some_and(|e| e.enums.contains_key(other)) => {
+            Ok(Type::Enum(other.to_string()))
+        }
+        other if env.is_some_and(|e| e.type_aliases.contains_key(other)) => {
+            Ok(env.unwrap().type_aliases[other].clone())
+        }
+        "Option" | "Result" | "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter" => {
+            Ok(Type::Generic {
+                name: name.to_string(),
+                args: Vec::new(),
+            })
+        }
         other => {
             let candidates = PRIMITIVE_TYPE_NAMES
                 .iter()
                 .copied()
-                .chain(structs.keys().map(|s| s.as_str()))
-                .chain(enums.keys().map(|s| s.as_str()));
+                .chain(structs.keys().map(|s| s.as_str()));
             let suggestions = suggest_near_names(other, candidates, 3);
             let mut diag = Diagnostic::error(
                 "E0202",
@@ -1355,58 +1860,183 @@ fn type_violates_soa(
 }
 
 fn resolve_type(ty: &TypeExpr, structs: &HashMap<String, StructInfo>) -> Result<Type, Diagnostic> {
-    let empty_enums = HashMap::new();
-    resolve_type_with_enums(ty, structs, &empty_enums)
+    resolve_type_opt_env(ty, structs, None, &[], None, None)
 }
 
-fn resolve_type_with_enums(
+fn resolve_type_in_ctx(
     ty: &TypeExpr,
     structs: &HashMap<String, StructInfo>,
-    enums: &HashMap<String, EnumInfo>,
+    env: &TypeEnv,
+    type_params: &[String],
+    self_type: Option<&Type>,
+    assoc_types: Option<&HashMap<String, Type>>,
+) -> Result<Type, Diagnostic> {
+    resolve_type_opt_env(ty, structs, Some(env), type_params, self_type, assoc_types)
+}
+
+fn resolve_type_opt_env(
+    ty: &TypeExpr,
+    structs: &HashMap<String, StructInfo>,
+    env: Option<&TypeEnv>,
+    type_params: &[String],
+    self_type: Option<&Type>,
+    assoc_types: Option<&HashMap<String, Type>>,
 ) -> Result<Type, Diagnostic> {
     match &ty.kind {
         TypeExprKind::Unit => Ok(Type::Unit),
         TypeExprKind::Error => Ok(Type::Error),
-        TypeExprKind::Named(name) => resolve_named_type_with_enums(name, structs, enums, ty.span),
-        TypeExprKind::Generic { name, args } => {
-            let mangled = format!(
-                "{}__{}",
-                name,
-                args.iter()
-                    .map(lower::mangle_type_expr)
-                    .collect::<Vec<_>>()
-                    .join("__")
-            );
-            resolve_named_type_with_enums(&mangled, structs, enums, ty.span)
+        TypeExprKind::Named(name) => {
+            resolve_named_type_in_ctx(name, structs, env, type_params, self_type, assoc_types, ty.span)
         }
-        TypeExprKind::FnPtr { params, ret } => {
-            let mut resolved_params = Vec::with_capacity(params.len());
-            for p in params {
-                resolved_params.push(resolve_type_with_enums(p, structs, enums)?);
+        TypeExprKind::Path(segs) => {
+            if segs.len() == 2 && segs[0] == "Self" {
+                if let Some(amap) = assoc_types {
+                    if let Some(resolved) = amap.get(&segs[1]) {
+                        return Ok(resolved.clone());
+                    }
+                }
+                return Ok(Type::TypeParam(format!("Self::{}", segs[1])));
             }
-            let resolved_ret = resolve_type_with_enums(ret, structs, enums)?;
+            if let Some(last) = segs.last() {
+                resolve_named_type_in_ctx(
+                    last,
+                    structs,
+                    env,
+                    type_params,
+                    self_type,
+                    assoc_types,
+                    ty.span,
+                )
+            } else {
+                Ok(Type::Error)
+            }
+        }
+        TypeExprKind::Generic { name, args } => {
+            let mut resolved_args = Vec::new();
+            for arg in args {
+                match arg {
+                    TypeArg::Type(t) => resolved_args.push(resolve_type_opt_env(
+                        t,
+                        structs,
+                        env,
+                        type_params,
+                        self_type,
+                        assoc_types,
+                    )?),
+                    TypeArg::ConstInt(_) => {}
+                }
+            }
+            if name == "Box" && resolved_args.len() == 1 {
+                return Ok(Type::Box(Box::new(resolved_args.remove(0))));
+            }
+            let base_name = name.rsplit("::").next().unwrap_or(name).to_string();
+            // Validate base type exists (built-in generics or declared struct/enum/alias)
+            let known = matches!(
+                base_name.as_str(),
+                "Option" | "Result" | "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter" | "Range"
+            ) || structs.contains_key(&base_name)
+                || env.is_some_and(|e| {
+                    e.enums.contains_key(&base_name) || e.type_aliases.contains_key(&base_name)
+                });
+            if !known {
+                return Err(Diagnostic::error(
+                    "E0202",
+                    format!("unknown generic type `{}`", base_name),
+                    ty.span,
+                ));
+            }
+            Ok(Type::Generic {
+                name: base_name,
+                args: resolved_args,
+            })
+        }
+        TypeExprKind::Tuple(elems) => {
+            let mut resolved = Vec::new();
+            for e in elems {
+                resolved.push(resolve_type_opt_env(
+                    e,
+                    structs,
+                    env,
+                    type_params,
+                    self_type,
+                    assoc_types,
+                )?);
+            }
+            Ok(Type::Tuple(resolved))
+        }
+        TypeExprKind::Slice(inner) => Ok(Type::Slice(Box::new(resolve_type_opt_env(
+            inner,
+            structs,
+            env,
+            type_params,
+            self_type,
+            assoc_types,
+        )?))),
+        TypeExprKind::FnPtr { params, ret } => {
+            let mut rp = Vec::new();
+            for p in params {
+                rp.push(resolve_type_opt_env(
+                    p,
+                    structs,
+                    env,
+                    type_params,
+                    self_type,
+                    assoc_types,
+                )?);
+            }
+            let rr = match ret {
+                Some(r) => resolve_type_opt_env(r, structs, env, type_params, self_type, assoc_types)?,
+                None => Type::Unit,
+            };
             Ok(Type::FnPtr {
-                params: resolved_params,
-                ret: Box::new(resolved_ret),
+                params: rp,
+                ret: Box::new(rr),
             })
         }
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
             mutable: *mutable,
-            inner: Box::new(resolve_type_with_enums(inner, structs, enums)?),
+            inner: Box::new(resolve_type_opt_env(
+                inner,
+                structs,
+                env,
+                type_params,
+                self_type,
+                assoc_types,
+            )?),
         }),
         TypeExprKind::RawPtr { mutable, inner } => Ok(Type::RawPtr {
             mutable: *mutable,
-            inner: Box::new(resolve_type_with_enums(inner, structs, enums)?),
+            inner: Box::new(resolve_type_opt_env(
+                inner,
+                structs,
+                env,
+                type_params,
+                self_type,
+                assoc_types,
+            )?),
         }),
-        TypeExprKind::Box(inner) => Ok(Type::Box(Box::new(resolve_type_with_enums(
-            inner, structs, enums,
+        TypeExprKind::Box(inner) => Ok(Type::Box(Box::new(resolve_type_opt_env(
+            inner,
+            structs,
+            env,
+            type_params,
+            self_type,
+            assoc_types,
         )?))),
         TypeExprKind::Array { elem, len } => Ok(Type::Array {
-            elem: Box::new(resolve_type_with_enums(elem, structs, enums)?),
+            elem: Box::new(resolve_type_opt_env(
+                elem,
+                structs,
+                env,
+                type_params,
+                self_type,
+                assoc_types,
+            )?),
             len: *len,
         }),
         TypeExprKind::Simd { elem, lanes } => {
-            let elem_ty = resolve_type_with_enums(elem, structs, enums)?;
+            let elem_ty =
+                resolve_type_opt_env(elem, structs, env, type_params, self_type, assoc_types)?;
             if !elem_ty.is_simd_lane() {
                 return Err(Diagnostic::error(
                     "E0230",
@@ -1437,10 +2067,16 @@ fn resolve_type_with_enums(
 
 struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
-    enums: &'a HashMap<String, EnumInfo>,
     functions: &'a HashMap<String, FnSig>,
     statics: &'a HashMap<String, StaticInfo>,
     trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: Option<&'a TypeEnv>,
+    type_params: Vec<String>,
+    self_type: Option<Type>,
+    assoc_types: HashMap<String, Type>,
+    current_fails: Vec<Type>,
+    available_effects: std::collections::HashSet<String>,
+    in_try_depth: usize,
     expected_return: Type,
     in_async_fn: bool,
     return_type_span: Option<Span>,
@@ -1458,10 +2094,21 @@ struct FnChecker<'a> {
 impl<'a> FnChecker<'a> {
     fn new(
         structs: &'a HashMap<String, StructInfo>,
-        enums: &'a HashMap<String, EnumInfo>,
         functions: &'a HashMap<String, FnSig>,
         statics: &'a HashMap<String, StaticInfo>,
         trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
+        fn_name: &str,
+        is_unsafe: bool,
+    ) -> Self {
+        Self::new_with_env(structs, functions, statics, trait_impls, None, fn_name, is_unsafe)
+    }
+
+    fn new_with_env(
+        structs: &'a HashMap<String, StructInfo>,
+        functions: &'a HashMap<String, FnSig>,
+        statics: &'a HashMap<String, StaticInfo>,
+        trait_impls: &'a HashMap<(String, MarkerTrait), TraitImplInfo>,
+        env: Option<&'a TypeEnv>,
         fn_name: &str,
         is_unsafe: bool,
     ) -> Self {
@@ -1469,12 +2116,28 @@ impl<'a> FnChecker<'a> {
             .get(fn_name)
             .map(|s| (s.return_type.clone(), s.is_async))
             .unwrap_or((Type::Unit, false));
+        let type_params = env
+            .and_then(|e| e.fn_generics.get(fn_name).cloned())
+            .unwrap_or_default();
+        let current_fails = env
+            .and_then(|e| e.fn_fails.get(fn_name).cloned())
+            .unwrap_or_default();
+        let available_effects = env
+            .and_then(|e| e.fn_needs.get(fn_name))
+            .map(|ns| ns.iter().cloned().collect())
+            .unwrap_or_default();
         Self {
             structs,
-            enums,
             functions,
             statics,
             trait_impls,
+            env,
+            type_params,
+            self_type: None,
+            assoc_types: HashMap::new(),
+            current_fails,
+            available_effects,
+            in_try_depth: 0,
             expected_return,
             in_async_fn,
             return_type_span: None,
@@ -1488,6 +2151,21 @@ impl<'a> FnChecker<'a> {
             check_concurrency_bounds: true,
             async_frame_locals: None,
         }
+    }
+
+    fn resolve_ty(&self, ty: &TypeExpr) -> Result<Type, Diagnostic> {
+        resolve_type_opt_env(
+            ty,
+            self.structs,
+            self.env,
+            &self.type_params,
+            self.self_type.as_ref(),
+            if self.assoc_types.is_empty() {
+                None
+            } else {
+                Some(&self.assoc_types)
+            },
+        )
     }
 
     fn lookup(&self, name: &str) -> Option<Type> {
@@ -1512,10 +2190,22 @@ impl<'a> FnChecker<'a> {
                 self.insert(name.clone(), ty.clone());
             }
         }
+        self.check_fn_body(f);
+    }
+
+    fn check_method(&mut self, f: &FnDef, sig: &FnSig) {
+        self.return_type_span = f.return_type.as_ref().map(|t| t.span);
+        for (name, _, ty) in &sig.params {
+            self.insert(name.clone(), ty.clone());
+        }
+        self.check_fn_body(f);
+    }
+
+    fn check_fn_body(&mut self, f: &FnDef) {
         let body_ty = self.check_block(&f.body, Some(&self.expected_return.clone()));
         if self.expected_return != Type::Unit && !self.expected_return.is_error() {
             if let Some(tail) = &f.body.tail_expr {
-                if !body_ty.is_error() && body_ty != self.expected_return {
+                if !types_compatible(&body_ty, &self.expected_return) {
                     let mut diag = Diagnostic::error(
                         "E0203",
                         format!(
@@ -1560,10 +2250,172 @@ impl<'a> FnChecker<'a> {
         ty
     }
 
+    fn bind_pattern(&mut self, pat: &Pattern, ty: &Type) {
+        match &pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Binding { name, .. } => {
+                // Don't bind unit enum variants or None as local variables
+                let is_unit_variant = name == "None"
+                    || self.env.is_some_and(|e| {
+                        e.enums.values().any(|en| {
+                            en.variants
+                                .iter()
+                                .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
+                        })
+                    });
+                if !is_unit_variant {
+                    self.insert(name.clone(), ty.clone());
+                }
+            }
+            PatternKind::Tuple(pats) => {
+                let elem_tys: Vec<Type> = match ty {
+                    Type::Tuple(ts) => ts.clone(),
+                    Type::Ref { inner, .. } => match inner.as_ref() {
+                        Type::Tuple(ts) => ts.clone(),
+                        _ => vec![Type::Error; pats.len()],
+                    },
+                    _ => vec![Type::Error; pats.len()],
+                };
+                for (i, p) in pats.iter().enumerate() {
+                    let pt = elem_tys.get(i).cloned().unwrap_or(Type::Error);
+                    self.bind_pattern(p, &pt);
+                }
+            }
+            PatternKind::Slice(pats) => {
+                let elem = self.iter_elem_type(ty);
+                for p in pats {
+                    self.bind_pattern(p, &elem);
+                }
+            }
+            PatternKind::TupleVariant {
+                path: segments,
+                fields: args,
+            } => {
+                let variant_name = segments.last().map(|s| s.as_str()).unwrap_or("");
+                let mut field_tys: Vec<Type> = Vec::new();
+                if let Type::Generic { name, args: gargs } = ty {
+                    if name == "Option" && variant_name == "Some" && !gargs.is_empty() {
+                        field_tys.push(gargs[0].clone());
+                    } else if name == "Result" && variant_name == "Ok" && !gargs.is_empty() {
+                        field_tys.push(gargs[0].clone());
+                    } else if name == "Result" && variant_name == "Err" && gargs.len() >= 2 {
+                        field_tys.push(gargs[1].clone());
+                    }
+                }
+                if field_tys.is_empty() {
+                    if let Some(env) = self.env {
+                        let ty_enum = match ty {
+                            Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+                            _ => None,
+                        };
+                        let path_enum = if segments.len() >= 2 {
+                            Some(segments[segments.len() - 2].as_str())
+                        } else {
+                            None
+                        };
+                        let en_info = ty_enum
+                            .and_then(|n| env.enums.get(n))
+                            .or_else(|| path_enum.and_then(|n| env.enums.get(n)));
+                        if let Some(en) = en_info {
+                            if let Some(v) = en.variants.iter().find(|v| v.name == variant_name) {
+                                field_tys = v.tuple_fields.clone();
+                            }
+                        } else if let Some(st) = self.structs.get(variant_name) {
+                            field_tys = st.fields.iter().map(|(_, t)| t.clone()).collect();
+                        }
+                    }
+                }
+                for (i, p) in args.iter().enumerate() {
+                    let pt = field_tys.get(i).cloned().unwrap_or(Type::Error);
+                    self.bind_pattern(p, &pt);
+                }
+            }
+            PatternKind::StructVariant {
+                path: segments,
+                fields,
+                ..
+            } => {
+                let target = segments.last().map(|s| s.as_str()).unwrap_or("");
+                let mut field_map: HashMap<String, Type> = HashMap::new();
+                if let Some(st) = self.structs.get(target) {
+                    for (fname, fty) in &st.fields {
+                        field_map.insert(fname.clone(), fty.clone());
+                    }
+                } else if let Some(env) = self.env {
+                    let ty_enum = match ty {
+                        Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+                        _ => None,
+                    };
+                    let path_enum = if segments.len() >= 2 {
+                        Some(segments[segments.len() - 2].as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(en) = ty_enum
+                        .and_then(|n| env.enums.get(n))
+                        .or_else(|| path_enum.and_then(|n| env.enums.get(n)))
+                    {
+                        if let Some(v) = en.variants.iter().find(|v| v.name == target) {
+                            for (fname, fty) in &v.struct_fields {
+                                field_map.insert(fname.clone(), fty.clone());
+                            }
+                        }
+                    }
+                }
+                for (fname, opt_subpat) in fields {
+                    let fty = field_map.get(fname).cloned().unwrap_or(Type::Error);
+                    if let Some(sub) = opt_subpat {
+                        self.bind_pattern(sub, &fty);
+                    } else {
+                        self.insert(fname.clone(), fty);
+                    }
+                }
+            }
+            PatternKind::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.bind_pattern(first, ty);
+                }
+            }
+            PatternKind::IntLit(_)
+            | PatternKind::FloatLit(_)
+            | PatternKind::BoolLit(_)
+            | PatternKind::CharLit(_)
+            | PatternKind::StringLit(_)
+            | PatternKind::Range { .. }
+            | PatternKind::Path(_) => {}
+        }
+    }
+
+    fn iter_elem_type(&self, iter_ty: &Type) -> Type {
+        match iter_ty {
+            Type::Array { elem, .. } | Type::Slice(elem) => (**elem).clone(),
+            Type::Ref { inner, .. } => self.iter_elem_type(inner),
+            Type::Generic { name, args } => match name.as_str() {
+                "Range" => args.first().cloned().unwrap_or(Type::I64),
+                "Iter" => Type::Ref {
+                    mutable: false,
+                    inner: Box::new(args.first().cloned().unwrap_or(Type::Error)),
+                },
+                "IterMut" => Type::Ref {
+                    mutable: true,
+                    inner: Box::new(args.first().cloned().unwrap_or(Type::Error)),
+                },
+                "IntoIter" | "Vec" | "Set" => args.first().cloned().unwrap_or(Type::Error),
+                "Map" => {
+                    let k = args.first().cloned().unwrap_or(Type::Error);
+                    let v = args.get(1).cloned().unwrap_or(Type::Error);
+                    Type::Tuple(vec![k, v])
+                }
+                _ => args.first().cloned().unwrap_or(Type::Error),
+            },
+            _ => Type::I64,
+        }
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
             StmtKind::Let { name, ty, init, .. } => {
-                let annotated = ty.as_ref().and_then(|t| match resolve_type_with_enums(t, self.structs, self.enums) {
+                let annotated = ty.as_ref().and_then(|t| match self.resolve_ty(t) {
                     Ok(rt) => Some((rt, t.span)),
                     Err(e) => {
                         self.errors.push(e);
@@ -1572,7 +2424,7 @@ impl<'a> FnChecker<'a> {
                 });
                 let init_ty = self.check_expr(init, annotated.as_ref().map(|(t, _)| t));
                 let final_ty = if let Some((ann, ann_span)) = annotated {
-                    if !ann.is_error() && !init_ty.is_error() && ann != init_ty {
+                    if !types_compatible(&init_ty, &ann) {
                         self.errors.push(
                             Diagnostic::error(
                                 "E0205",
@@ -1595,6 +2447,36 @@ impl<'a> FnChecker<'a> {
                 }
                 self.insert(name.clone(), final_ty);
             }
+            StmtKind::LetPat { pat, ty, init, .. } => {
+                let annotated = ty.as_ref().and_then(|t| match self.resolve_ty(t) {
+                    Ok(rt) => Some((rt, t.span)),
+                    Err(e) => {
+                        self.errors.push(e);
+                        Some((Type::Error, t.span))
+                    }
+                });
+                let init_ty = self.check_expr(init, annotated.as_ref().map(|(t, _)| t));
+                let final_ty = if let Some((ann, ann_span)) = annotated {
+                    if !types_compatible(&init_ty, &ann) {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0205",
+                                format!(
+                                    "type mismatch in `let`: expected `{}`, found `{}`",
+                                    ann, init_ty
+                                ),
+                                init.span,
+                            )
+                            .with_primary_label(format!("expected `{}`, found `{}`", ann, init_ty))
+                            .with_secondary_span(ann_span, "expected due to this type annotation"),
+                        );
+                    }
+                    ann
+                } else {
+                    init_ty
+                };
+                self.bind_pattern(pat, &final_ty);
+            }
             StmtKind::Assign { target, value } => {
                 if let ExprKind::Ident(name) = &target.kind {
                     if self.lookup(name).is_none() {
@@ -1611,7 +2493,7 @@ impl<'a> FnChecker<'a> {
                 }
                 let target_ty = self.check_expr(target, None);
                 let val_ty = self.check_expr(value, Some(&target_ty));
-                if !target_ty.is_error() && !val_ty.is_error() && target_ty != val_ty {
+                if !types_compatible(&val_ty, &target_ty) {
                     self.errors.push(
                         Diagnostic::error(
                             "E0206",
@@ -1660,6 +2542,21 @@ impl<'a> FnChecker<'a> {
                 self.check_block(body, None);
                 self.loop_depth -= 1;
             }
+            StmtKind::For { pat, iter, body } => {
+                let iter_ty = self.check_expr(iter, None);
+                let elem_ty = self.iter_elem_type(&iter_ty);
+                self.scopes.push(HashMap::new());
+                self.bind_pattern(pat, &elem_ty);
+                self.loop_depth += 1;
+                self.check_block(body, None);
+                self.loop_depth -= 1;
+                self.scopes.pop();
+            }
+            StmtKind::Loop { body } => {
+                self.loop_depth += 1;
+                self.check_block(body, None);
+                self.loop_depth -= 1;
+            }
             StmtKind::Scope { body } => {
                 self.scope_depth += 1;
                 self.check_block(body, None);
@@ -1671,7 +2568,7 @@ impl<'a> FnChecker<'a> {
                     Some(e) => self.check_expr(e, Some(&expected)),
                     None => Type::Unit,
                 };
-                if !expected.is_error() && !actual.is_error() && actual != expected {
+                if !types_compatible(&actual, &expected) {
                     let mut diag = Diagnostic::error(
                         "E0203",
                         format!(
@@ -1699,6 +2596,18 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
             }
+            StmtKind::BreakVal(opt_expr) => {
+                if self.loop_depth == 0 {
+                    self.errors.push(Diagnostic::error(
+                        "E0209",
+                        "`break` outside of a loop",
+                        stmt.span,
+                    ));
+                }
+                if let Some(e) = opt_expr {
+                    self.check_expr(e, None);
+                }
+            }
             StmtKind::Continue => {
                 if self.loop_depth == 0 {
                     self.errors.push(Diagnostic::error(
@@ -1723,16 +2632,23 @@ impl<'a> FnChecker<'a> {
                 _ => Type::F64,
             },
             ExprKind::BoolLit(_) => Type::Bool,
+            ExprKind::CharLit(_) => Type::Char,
             ExprKind::StringLit(_) => match expected {
                 Some(Type::RawPtr {
                     mutable: false,
                     inner,
-                }) if **inner == Type::U8 => Type::RawPtr {
+                }) if matches!(inner.as_ref(), Type::U8) => Type::RawPtr {
                     mutable: false,
                     inner: Box::new(Type::U8),
                 },
                 _ => Type::Str,
             },
+            ExprKind::StringInterp { exprs, .. } => {
+                for e in exprs {
+                    self.check_expr(e, None);
+                }
+                Type::Str
+            }
             ExprKind::UnitLit => Type::Unit,
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(t) => t,
@@ -1755,48 +2671,35 @@ impl<'a> FnChecker<'a> {
                             );
                         }
                         st.ty.clone()
-                    } else if name == "None" {
-                        if let Some(Type::Enum(en)) = expected {
-                            if let Some(einfo) = self.enums.get(en) {
-                                if einfo.variants.iter().any(|v| v.name == "None" && v.fields.is_empty()) {
-                                    Type::Enum(en.clone())
-                                } else {
-                                    self.errors.push(Diagnostic::error(
-                                        "E0211",
-                                        format!("enum `{}` has no variant `None`", en),
-                                        expr.span,
-                                    ));
-                                    Type::Error
-                                }
-                            } else {
-                                Type::Error
-                            }
-                        } else if let Some(en) = self
-                            .enums
-                            .keys()
-                            .find(|k| k.starts_with("Option__") || *k == "Option")
-                        {
-                            Type::Enum(en.clone())
-                        } else {
-                            self.errors.push(Diagnostic::error(
-                                "E0211",
-                                "cannot infer type for `None`; add a type annotation like `let x: Option<i64> = None;`",
-                                expr.span,
-                            ));
-                            Type::Error
-                        }
                     } else if let Some(sig) = self.functions.get(name) {
                         Type::FnPtr {
                             params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
                             ret: Box::new(sig.return_type.clone()),
                         }
+                    } else if name == "None" {
+                        expected.cloned().unwrap_or_else(|| Type::Generic {
+                            name: "Option".to_string(),
+                            args: Vec::new(),
+                        })
+                    } else if let Some(enum_name) = self.env.and_then(|e| {
+                        e.enums.values().find_map(|en| {
+                            if en.variants.iter().any(|v| v.name == *name) {
+                                Some(en.name.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    }) {
+                        Type::Enum(enum_name)
+                    } else if self.structs.contains_key(name) {
+                        // Unit struct literal expression (e.g., `ConsoleLogger`)
+                        Type::Struct(name.clone())
                     } else {
                         let candidates = self
                             .scopes
                             .iter()
                             .flat_map(|s| s.keys().map(|k| k.as_str()))
-                            .chain(self.statics.keys().map(|k| k.as_str()))
-                            .chain(self.functions.keys().map(|k| k.as_str()));
+                            .chain(self.statics.keys().map(|k| k.as_str()));
                         let suggestions = suggest_near_names(name, candidates, 3);
                         let mut diag = Diagnostic::error(
                             "E0211",
@@ -1863,11 +2766,37 @@ impl<'a> FnChecker<'a> {
                             Type::Bool
                         }
                     }
+                    UnaryOp::BitNot => {
+                        if inner_ty.is_integer()
+                            || matches!(&inner_ty, Type::Simd { elem, .. } if elem.is_integer())
+                        {
+                            inner_ty
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0212",
+                                format!("cannot apply `~` to type `{}`", inner_ty),
+                                expr.span,
+                            ));
+                            inner_ty
+                        }
+                    }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                let lhs_ty = self.check_expr(lhs, expected);
-                let rhs_ty = self.check_expr(rhs, Some(&lhs_ty));
+                let raw_lhs = self.check_expr(lhs, expected);
+                let lhs_ty = match &raw_lhs {
+                    Type::Ref { inner, .. } if inner.is_numeric() || **inner == Type::Bool => {
+                        (**inner).clone()
+                    }
+                    _ => raw_lhs,
+                };
+                let raw_rhs = self.check_expr(rhs, Some(&lhs_ty));
+                let rhs_ty = match &raw_rhs {
+                    Type::Ref { inner, .. } if inner.is_numeric() || **inner == Type::Bool => {
+                        (**inner).clone()
+                    }
+                    _ => raw_rhs,
+                };
                 if lhs_ty.is_error() || rhs_ty.is_error() {
                     return Type::Error;
                 }
@@ -1991,6 +2920,55 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => self.check_call(callee, args, expected, expr.span),
+            ExprKind::CallExpr { callee, args } => {
+                let callee_ty = self.check_expr(callee, None);
+                match callee_ty {
+                    Type::FnPtr { params, ret } => {
+                        if args.len() != params.len() {
+                            self.errors.push(Diagnostic::error(
+                                "E0225",
+                                format!(
+                                    "function pointer expects {} argument(s), found {}",
+                                    params.len(),
+                                    args.len()
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        for (arg, pty) in args.iter().zip(params.iter()) {
+                            let aty = self.check_expr(arg, Some(pty));
+                            if !types_compatible(&aty, pty) {
+                                self.errors.push(Diagnostic::error(
+                                    "E0226",
+                                    format!(
+                                        "argument type mismatch: expected `{}`, found `{}`",
+                                        pty, aty
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                        }
+                        *ret
+                    }
+                    Type::Error => {
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        Type::Error
+                    }
+                    other => {
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        self.errors.push(Diagnostic::error(
+                            "E0205",
+                            format!("cannot call value of non-function type `{}`", other),
+                            callee.span,
+                        ));
+                        Type::Error
+                    }
+                }
+            }
             ExprKind::SimdAssociatedCall { ty, method, args } => {
                 self.check_simd_associated_call(ty, method, args, expr.span)
             }
@@ -2072,13 +3050,13 @@ impl<'a> FnChecker<'a> {
                     return Type::Error;
                 }
                 let struct_name = match &base_ty {
-                    Type::Struct(n) => Some(n.as_str()),
+                    Type::Struct(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
                     Type::Ref { inner, .. } => match inner.as_ref() {
-                        Type::Struct(n) => Some(n.as_str()),
+                        Type::Struct(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
                         _ => None,
                     },
                     Type::Box(inner) => match inner.as_ref() {
-                        Type::Struct(n) => Some(n.as_str()),
+                        Type::Struct(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
                         _ => None,
                     },
                     _ => None,
@@ -2226,7 +3204,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Cast { expr: inner, ty } => {
                 let from_ty = self.check_expr(inner, None);
-                match resolve_type_with_enums(ty, self.structs, self.enums) {
+                match self.resolve_ty(ty) {
                     Ok(to_ty) => {
                         let is_safe_cast =
                             (from_ty.is_numeric() || from_ty == Type::Bool) && to_ty.is_numeric();
@@ -2315,26 +3293,232 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
+            ExprKind::Move(inner) | ExprKind::MutArg(inner) => self.check_expr(inner, expected),
+            ExprKind::Tuple(elems) => {
+                let exp_elems = match expected {
+                    Some(Type::Tuple(ts)) => Some(ts.as_slice()),
+                    _ => None,
+                };
+                let tys = elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| self.check_expr(e, exp_elems.and_then(|ts| ts.get(i))))
+                    .collect();
+                Type::Tuple(tys)
+            }
+            ExprKind::TupleIndex { base, index } => {
+                let base_ty = self.check_expr(base, None);
+                if base_ty.is_error() {
+                    return Type::Error;
+                }
+                let inner_ty = match &base_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match inner_ty {
+                    Type::Tuple(elems) => elems.get(*index).cloned().unwrap_or_else(|| {
+                        self.errors.push(Diagnostic::error(
+                            "E0219",
+                            format!("tuple `{}` has no field `.{}`", base_ty, index),
+                            expr.span,
+                        ));
+                        Type::Error
+                    }),
+                    Type::Struct(sname) | Type::Generic { name: sname, .. } => {
+                        let key = index.to_string();
+                        if let Some(info) = self.structs.get(sname) {
+                            if let Some((_, fty)) = info.fields.iter().find(|(n, _)| n == &key) {
+                                fty.clone()
+                            } else {
+                                self.errors.push(Diagnostic::error(
+                                    "E0219",
+                                    format!("struct `{}` has no field `.{}`", sname, index),
+                                    expr.span,
+                                ));
+                                Type::Error
+                            }
+                        } else {
+                            Type::Error
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0220",
+                            format!("cannot access tuple field `.{}` on type `{}`", index, base_ty),
+                            expr.span,
+                        ));
+                        Type::Error
+                    }
+                }
+            }
+            ExprKind::Range { start, end, .. } => {
+                let s_ty = self.check_expr(start, Some(&Type::I64));
+                self.check_expr(end, Some(&s_ty));
+                Type::Generic {
+                    name: "Range".to_string(),
+                    args: vec![s_ty],
+                }
+            }
+            ExprKind::PathExpr(segments) => {
+                if segments.len() >= 2 {
+                    let prefix = &segments[segments.len() - 2];
+                    let last = &segments[segments.len() - 1];
+                    if prefix == "Option" && last == "None" {
+                        return expected.cloned().unwrap_or_else(|| Type::Generic {
+                            name: "Option".to_string(),
+                            args: Vec::new(),
+                        });
+                    }
+                    if let Some(en) = self.env.and_then(|e| e.enums.get(prefix)) {
+                        if en.variants.iter().any(|v| v.name == *last) {
+                            return Type::Enum(prefix.clone());
+                        }
+                    }
+                    if let Some(st) = self.statics.get(last) {
+                        return st.ty.clone();
+                    }
+                    if let Some(sig) = self.functions.get(last) {
+                        return Type::FnPtr {
+                            params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
+                            ret: Box::new(sig.return_type.clone()),
+                        };
+                    }
+                    Type::Enum(prefix.clone())
+                } else if let Some(name) = segments.first() {
+                    self.lookup(name)
+                        .or_else(|| self.statics.get(name).map(|s| s.ty.clone()))
+                        .unwrap_or(Type::Error)
+                } else {
+                    Type::Error
+                }
+            }
+            ExprKind::PathCall {
+                path: segments,
+                args,
+                ..
+            } => self.check_path_call(segments, args, expected, expr.span),
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.check_method_call(expr.id, receiver, method, args, expected, expr.span),
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
                 fields,
-            } => self.check_enum_variant(
-                enum_name.as_deref().unwrap_or(""),
-                variant,
-                fields,
-                expected,
-                expr.span,
-            ),
-            ExprKind::Match { scrutinee, arms } => {
-                self.check_match(scrutinee, arms, expected, expr.span)
+            } => {
+                let resolved_enum = enum_name.clone().or_else(|| {
+                    if let Some(Type::Enum(en)) = expected {
+                        Some(en.clone())
+                    } else if let Some(env) = self.env {
+                        env.enums
+                            .values()
+                            .find(|ei| ei.variants.iter().any(|v| v.name == *variant))
+                            .map(|ei| ei.name.clone())
+                    } else {
+                        None
+                    }
+                });
+                let Some(ename) = resolved_enum else {
+                    self.errors.push(Diagnostic::error(
+                        "E0251",
+                        format!("unknown enum variant `{}`", variant),
+                        expr.span,
+                    ));
+                    return Type::Error;
+                };
+                if let Some(ei) = self.env.and_then(|e| e.enums.get(&ename)) {
+                    if let Some(vi) = ei.variants.iter().find(|v| v.name == *variant) {
+                        match fields {
+                            EnumVariantInit::Unit => {}
+                            EnumVariantInit::Tuple(es) => {
+                                for (i, e) in es.iter().enumerate() {
+                                    let exp = vi.tuple_fields.get(i);
+                                    self.check_expr(e, exp);
+                                }
+                            }
+                            EnumVariantInit::Struct(fs) => {
+                                for (fname, fexpr) in fs {
+                                    let exp = vi
+                                        .struct_fields
+                                        .iter()
+                                        .find(|(n, _)| n == fname)
+                                        .map(|(_, t)| t);
+                                    self.check_expr(fexpr, exp);
+                                }
+                            }
+                        }
+                    } else {
+                        self.errors.push(Diagnostic::error(
+                            "E0251",
+                            format!("enum `{}` has no variant `{}`", ename, variant),
+                            expr.span,
+                        ));
+                    }
+                }
+                Type::Enum(ename)
             }
-            ExprKind::Try(inner) => self.check_try(inner, expr.span),
-            ExprKind::BlockExpr(block) => self.check_block(block, expected),
+            ExprKind::Closure { params, body } => {
+                let exp_fn = match expected {
+                    Some(Type::FnPtr {
+                        params: ep,
+                        ret: er,
+                    }) => Some((ep.as_slice(), er.as_ref())),
+                    _ => None,
+                };
+                self.scopes.push(HashMap::new());
+                let mut param_tys = Vec::new();
+                for (i, (pname, opt_ty)) in params.iter().enumerate() {
+                    let pty = if let Some(te) = opt_ty {
+                        self.resolve_ty(te).unwrap_or_else(|e| {
+                            self.errors.push(e);
+                            Type::Error
+                        })
+                    } else if let Some((ep, _)) = exp_fn {
+                        ep.get(i).cloned().unwrap_or(Type::I64)
+                    } else {
+                        Type::I64
+                    };
+                    self.insert(pname.clone(), pty.clone());
+                    param_tys.push(pty);
+                }
+                let exp_ret = exp_fn.map(|(_, er)| er.clone());
+                let body_ty = self.check_expr(body, exp_ret.as_ref());
+                self.scopes.pop();
+                Type::FnPtr {
+                    params: param_tys,
+                    ret: Box::new(exp_ret.unwrap_or(body_ty)),
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let scrut_ty = self.check_expr(scrutinee, None);
+                self.check_match_exhaustiveness(&scrut_ty, arms, expr.span);
+                let mut result_ty: Option<Type> = None;
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern(&arm.pat, &scrut_ty);
+                    if let Some(guard) = &arm.guard {
+                        let gty = self.check_expr(guard, Some(&Type::Bool));
+                        if !gty.is_error() && gty != Type::Bool {
+                            self.errors.push(Diagnostic::error(
+                                "E0207",
+                                format!("match guard must be `bool`, found `{}`", gty),
+                                guard.span,
+                            ));
+                        }
+                    }
+                    let arm_ty = self.check_expr(&arm.body, expected.or(result_ty.as_ref()));
+                    self.scopes.pop();
+                    if result_ty.is_none() && arm_ty != Type::Never {
+                        result_ty = Some(arm_ty);
+                    }
+                }
+                result_ty.unwrap_or(Type::Unit)
+            }
             ExprKind::IfExpr {
                 cond,
                 then_block,
-                else_block,
+                else_branch,
             } => {
                 let cond_ty = self.check_expr(cond, Some(&Type::Bool));
                 if !cond_ty.is_error() && cond_ty != Type::Bool {
@@ -2345,81 +3529,110 @@ impl<'a> FnChecker<'a> {
                     ));
                 }
                 let then_ty = self.check_block(then_block, expected);
-                if let Some(eb) = else_block {
-                    let else_ty = self.check_block(eb, Some(&then_ty));
-                    if !then_ty.is_error() && !else_ty.is_error() && then_ty != else_ty {
-                        self.errors.push(Diagnostic::error(
-                            "E0241",
-                            format!(
-                                "`if` and `else` have incompatible types: `{}` vs `{}`",
-                                then_ty, else_ty
-                            ),
-                            expr.span,
-                        ));
+                if let Some(eb) = else_branch {
+                    let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    if then_ty == Type::Never {
+                        else_ty
+                    } else {
+                        then_ty
                     }
-                    then_ty
                 } else {
                     Type::Unit
                 }
             }
-            ExprKind::MethodCall {
-                receiver,
-                method,
-                args,
-            } => self.check_method_call(expr.id, receiver, method, args, expr.span),
-            ExprKind::CallExpr { callee, args } => {
-                self.check_call_expr(expr.id, callee, args, expr.span)
+            ExprKind::LoopExpr(body) => {
+                self.loop_depth += 1;
+                self.check_block(body, None);
+                self.loop_depth -= 1;
+                expected.cloned().unwrap_or(Type::Unit)
             }
-            ExprKind::PathCall { path, args } => {
-                let mangled_fn = path.join("__");
-                if self.functions.contains_key(&mangled_fn) {
-                    self.check_call(&mangled_fn, args, expected, expr.span)
-                } else if path.len() >= 2 {
-                    let enum_name = path[..path.len() - 1].join("__");
-                    let variant = &path[path.len() - 1];
-                    let vargs = if args.is_empty() {
-                        EnumVariantInit::Unit
-                    } else {
-                        EnumVariantInit::Tuple(args.clone())
-                    };
-                    self.check_enum_variant(&enum_name, variant, &vargs, expected, expr.span)
-                } else {
-                    for a in args {
-                        self.check_expr(a, None);
+            ExprKind::BlockExpr(block) => self.check_block(block, expected),
+            ExprKind::TryOp(inner) => {
+                let inner_ty = self.check_expr(inner, expected);
+                let mut unwrapped: Option<Type> = None;
+                if let Type::Enum(ename) = &inner_ty {
+                    if let Some(ei) = self.env.and_then(|e| e.enums.get(ename)) {
+                        let is_opt = ei.variants.iter().any(|v| v.name == "Some")
+                            && ei.variants.iter().any(|v| v.name == "None");
+                        let is_res = ei.variants.iter().any(|v| v.name == "Ok")
+                            && ei.variants.iter().any(|v| v.name == "Err");
+                        if is_opt || is_res {
+                            let ok_variant = if is_opt { "Some" } else { "Ok" };
+                            let ok_ty = ei
+                                .variants
+                                .iter()
+                                .find(|v| v.name == ok_variant)
+                                .and_then(|v| v.tuple_fields.first().cloned())
+                                .unwrap_or(Type::Unit);
+                            let ret_compatible = match &self.expected_return {
+                                Type::Enum(ren) => {
+                                    if let Some(rei) = self.env.and_then(|e| e.enums.get(ren)) {
+                                        if is_opt {
+                                            rei.variants.iter().any(|v| v.name == "None")
+                                        } else {
+                                            rei.variants.iter().any(|v| v.name == "Err")
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if !ret_compatible
+                                && self.current_fails.is_empty()
+                                && self.in_try_depth == 0
+                            {
+                                self.errors.push(Diagnostic::error(
+                                    "E0245",
+                                    format!(
+                                        "`?` on `{}` requires a compatible return type, found `{}`",
+                                        inner_ty, self.expected_return
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                            unwrapped = Some(ok_ty);
+                        }
                     }
-                    self.errors.push(Diagnostic::error(
-                        "E0227",
-                        format!("undefined associated item `{}`", path.join("::")),
-                        expr.span,
-                    ));
-                    Type::Error
+                }
+                if let Some(ok_ty) = unwrapped {
+                    ok_ty
+                } else {
+                    if self.current_fails.is_empty() && self.in_try_depth == 0 {
+                        self.errors.push(Diagnostic::error(
+                            "E0245",
+                            "`?` operator can only be used in a function with a `fails` clause or inside a `try` block",
+                            expr.span,
+                        ));
+                    }
+                    inner_ty
                 }
             }
-            ExprKind::Closure {
-                params,
-                return_type,
-                body,
+            ExprKind::TryCatch {
+                try_block,
+                catch_pat,
+                catch_block,
             } => {
+                self.in_try_depth += 1;
+                let try_ty = self.check_block(try_block, expected);
+                self.in_try_depth -= 1;
                 self.scopes.push(HashMap::new());
-                let mut param_tys = Vec::new();
-                for p in params {
-                    let pty = match &p.ty {
-                        Some(te) => resolve_type_with_enums(te, self.structs, self.enums)
-                            .unwrap_or(Type::I64),
-                        None => Type::I64,
-                    };
-                    self.insert(p.name.clone(), pty.clone());
-                    param_tys.push(pty);
-                }
-                let exp_ret = return_type.as_ref().and_then(|rt| {
-                    resolve_type_with_enums(rt, self.structs, self.enums).ok()
-                });
-                let body_ty = self.check_expr(body, exp_ret.as_ref());
+                self.bind_pattern(catch_pat, &Type::Error);
+                self.check_block(catch_block, expected.or(Some(&try_ty)));
                 self.scopes.pop();
-                Type::FnPtr {
-                    params: param_tys,
-                    ret: Box::new(exp_ret.unwrap_or(body_ty)),
+                try_ty
+            }
+            ExprKind::Provide { bindings, body } => {
+                let prev_effects = self.available_effects.clone();
+                for (eff_path, binding_expr) in bindings {
+                    self.check_expr(binding_expr, None);
+                    if let Some(eff_name) = eff_path.last() {
+                        self.available_effects.insert(eff_name.clone());
+                    }
                 }
+                let body_ty = self.check_block(body, expected);
+                self.available_effects = prev_effects;
+                body_ty
             }
         };
         self.expr_types.insert(expr.id, ty.clone());
@@ -3340,7 +4553,6 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Str;
             }
-            // Isolated std runtime helpers (env, fs, process)
             "rt_env_argc" | "rt_env_cwd_len" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;
@@ -4237,88 +5449,74 @@ impl<'a> FnChecker<'a> {
                 );
                 return Type::U64;
             }
+            "print" | "println" => {
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                return Type::Unit;
+            }
+            "Some" => {
+                let inner = if let Some(arg) = args.first() {
+                    let exp_inner = match expected {
+                        Some(Type::Generic { name, args: ga }) if name == "Option" => ga.first(),
+                        _ => None,
+                    };
+                    self.check_expr(arg, exp_inner)
+                } else {
+                    Type::Error
+                };
+                return Type::Generic {
+                    name: "Option".to_string(),
+                    args: vec![inner],
+                };
+            }
+            "Ok" | "Err" => {
+                for a in args {
+                    self.check_expr(a, None);
+                }
+                return expected.cloned().unwrap_or_else(|| Type::Generic {
+                    name: "Result".to_string(),
+                    args: Vec::new(),
+                });
+            }
             _ => {}
         }
 
-        if let Some(var_ty) = self.lookup(callee) {
-            if let Type::FnPtr { params, ret } = var_ty {
-                if args.len() != params.len() {
+        // Check local closure / FnPtr variable call
+        if let Some(Type::FnPtr { params, ret }) = self.lookup(callee) {
+            for (arg, pty) in args.iter().zip(params.iter()) {
+                let actual = self.check_expr(arg, Some(pty));
+                if !types_compatible(&actual, pty) {
                     self.errors.push(Diagnostic::error(
-                        "E0225",
+                        "E0226",
                         format!(
-                            "function pointer `{}` expects {} argument(s), found {}",
-                            callee,
-                            params.len(),
-                            args.len()
+                            "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
+                            callee, pty, actual
                         ),
-                        span,
+                        arg.span,
                     ));
                 }
-                for (a, expected_ty) in args.iter().zip(params.iter()) {
-                    let actual_ty = self.check_expr(a, Some(expected_ty));
-                    let str_to_cstr = actual_ty == Type::Str
-                        && matches!(expected_ty, Type::RawPtr { mutable: false, inner } if **inner == Type::U8);
-                    if actual_ty != *expected_ty
-                        && !str_to_cstr
-                        && actual_ty != Type::Error
-                        && *expected_ty != Type::Error
-                    {
+            }
+            return *ret;
+        }
+
+        // Check tuple struct constructor call (e.g. `UserId(42)`)
+        if self.env.is_some_and(|e| e.struct_is_tuple.get(callee) == Some(&true)) {
+            if let Some(info) = self.structs.get(callee) {
+                for (arg, (_, fty)) in args.iter().zip(info.fields.iter()) {
+                    let actual = self.check_expr(arg, Some(fty));
+                    if !types_compatible(&actual, fty) {
                         self.errors.push(Diagnostic::error(
                             "E0226",
                             format!(
-                                "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
-                                callee, expected_ty, actual_ty
+                                "argument type mismatch in tuple struct `{}`: expected `{}`, found `{}`",
+                                callee, fty, actual
                             ),
-                            a.span,
+                            arg.span,
                         ));
                     }
                 }
-                for a in args.iter().skip(params.len()) {
-                    self.check_expr(a, None);
-                }
-                return *ret;
-            }
-            if let Type::Struct(ref env_name) = var_ty {
-                let call_fn = format!("{}__call", env_name);
-                if let Some(sig) = self.functions.get(&call_fn).cloned() {
-                    let expected_params = if sig.params.len() > 1 {
-                        &sig.params[1..]
-                    } else {
-                        &[]
-                    };
-                    if args.len() != expected_params.len() {
-                        self.errors.push(Diagnostic::error(
-                            "E0225",
-                            format!(
-                                "closure `{}` expects {} argument(s), found {}",
-                                callee,
-                                expected_params.len(),
-                                args.len()
-                            ),
-                            span,
-                        ));
-                    }
-                    for (a, (_, _, expected_ty)) in args.iter().zip(expected_params.iter()) {
-                        let actual_ty = self.check_expr(a, Some(expected_ty));
-                        if actual_ty != *expected_ty
-                            && actual_ty != Type::Error
-                            && *expected_ty != Type::Error
-                        {
-                            self.errors.push(Diagnostic::error(
-                                "E0226",
-                                format!(
-                                    "closure argument mismatch: expected `{}`, found `{}`",
-                                    expected_ty, actual_ty
-                                ),
-                                a.span,
-                            ));
-                        }
-                    }
-                    for a in args.iter().skip(expected_params.len()) {
-                        self.check_expr(a, None);
-                    }
-                    return sig.return_type;
-                }
+                return Type::Struct(callee.to_string());
             }
         }
 
@@ -4401,9 +5599,7 @@ impl<'a> FnChecker<'a> {
 
         for (arg, (_, _, expected_ty)) in args.iter().zip(sig.params.iter()) {
             let actual = self.check_expr(arg, Some(expected_ty));
-            let str_to_cstr = actual == Type::Str
-                && matches!(expected_ty, Type::RawPtr { mutable: false, inner } if **inner == Type::U8);
-            if !actual.is_error() && !expected_ty.is_error() && &actual != expected_ty && !str_to_cstr {
+            if !types_compatible(&actual, expected_ty) {
                 self.errors.push(
                     Diagnostic::error(
                         "E0226",
@@ -4419,11 +5615,629 @@ impl<'a> FnChecker<'a> {
             }
         }
 
+        // Check effect capability propagation if callee declares `needs`
+        if let Some(needed) = self.env.and_then(|e| e.fn_needs.get(callee)) {
+            for eff in needed {
+                if !self.available_effects.contains(eff) {
+                    self.errors.push(Diagnostic::error(
+                        "E0500",
+                        format!(
+                            "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
+                            callee, eff
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+
         if sig.is_async {
             Type::Struct(format!("__AsyncFrame_{}", sig.name))
         } else {
             sig.return_type.clone()
         }
+    }
+
+    fn check_match_exhaustiveness(&mut self, scrut_ty: &Type, arms: &[MatchArm], span: Span) {
+        if scrut_ty.is_error() {
+            return;
+        }
+        let has_catch_all = arms
+            .iter()
+            .any(|arm| arm.guard.is_none() && pattern_is_irrefutable(&arm.pat, self.env));
+        if has_catch_all {
+            return;
+        }
+        match scrut_ty {
+            Type::Enum(ename) => {
+                if let Some(en) = self.env.and_then(|e| e.enums.get(ename)) {
+                    let mut covered = std::collections::HashSet::new();
+                    for arm in arms {
+                        if arm.guard.is_none() {
+                            collect_covered_variants(&arm.pat, &mut covered);
+                        }
+                    }
+                    let missing: Vec<&str> = en
+                        .variants
+                        .iter()
+                        .map(|v| v.name.as_str())
+                        .filter(|v| !covered.contains(*v))
+                        .collect();
+                    if !missing.is_empty() {
+                        self.errors.push(Diagnostic::error(
+                            "E0244",
+                            format!(
+                                "non-exhaustive `match` on enum `{}`: missing variant(s) {}",
+                                ename,
+                                missing.join(", ")
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+            Type::Generic { name, .. } if name == "Option" => {
+                let mut covered = std::collections::HashSet::new();
+                for arm in arms {
+                    if arm.guard.is_none() {
+                        collect_covered_variants(&arm.pat, &mut covered);
+                    }
+                }
+                if !covered.contains("Some") || !covered.contains("None") {
+                    self.errors.push(Diagnostic::error(
+                        "E0244",
+                        "non-exhaustive `match` on `Option`: must cover both `Some` and `None`",
+                        span,
+                    ));
+                }
+            }
+            Type::Bool => {
+                let mut has_true = false;
+                let mut has_false = false;
+                for arm in arms {
+                    if arm.guard.is_none() {
+                        collect_covered_bools(&arm.pat, &mut has_true, &mut has_false);
+                    }
+                }
+                if !has_true || !has_false {
+                    self.errors.push(Diagnostic::error(
+                        "E0244",
+                        "non-exhaustive `match` on `bool`: must cover both `true` and `false`",
+                        span,
+                    ));
+                }
+            }
+            _ => {
+                self.errors.push(Diagnostic::error(
+                    "E0244",
+                    format!(
+                        "non-exhaustive `match` on type `{}`: add a wildcard `_` arm",
+                        scrut_ty
+                    ),
+                    span,
+                ));
+            }
+        }
+    }
+
+    fn check_path_call(
+        &mut self,
+        segments: &[String],
+        args: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        if segments.len() >= 2 {
+            let prefix = &segments[segments.len() - 2];
+            let method = &segments[segments.len() - 1];
+
+            // 1. Effect operation call: `EffectName::op(args)`
+            if let Some(eff) = self.env.and_then(|e| e.effects.get(prefix)) {
+                if !self.available_effects.contains(prefix) {
+                    self.errors.push(Diagnostic::error(
+                        "E0500",
+                        format!(
+                            "effect operation `{}::{}` requires effect `{}` in `needs` or an enclosing `provide` block",
+                            prefix, method, prefix
+                        ),
+                        span,
+                    ));
+                }
+                if let Some(op_sig) = eff.operations.get(method) {
+                    for (arg, (_, _, pty)) in args.iter().zip(op_sig.params.iter()) {
+                        let actual = self.check_expr(arg, Some(pty));
+                        if !types_compatible(&actual, pty) {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "argument type mismatch in `{}::{}`: expected `{}`, found `{}`",
+                                    prefix, method, pty, actual
+                                ),
+                                arg.span,
+                            ));
+                        }
+                    }
+                    return op_sig.return_type.clone();
+                } else {
+                    self.errors.push(Diagnostic::error(
+                        "E0502",
+                        format!("effect `{}` has no operation `{}`", prefix, method),
+                        span,
+                    ));
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return Type::Error;
+                }
+            }
+
+            // 2. Enum tuple variant constructor: `Enum::Variant(args)`
+            if let Some(en) = self.env.and_then(|e| e.enums.get(prefix)) {
+                if let Some(v) = en.variants.iter().find(|v| v.name == *method) {
+                    for (arg, fty) in args.iter().zip(v.tuple_fields.iter()) {
+                        let actual = self.check_expr(arg, Some(fty));
+                        if !types_compatible(&actual, fty) {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "argument type mismatch in `{}::{}`: expected `{}`, found `{}`",
+                                    prefix, method, fty, actual
+                                ),
+                                arg.span,
+                            ));
+                        }
+                    }
+                    return Type::Enum(prefix.clone());
+                }
+            }
+
+            // 3. Built-in Option/Result/Vec/Map/Set/String/Box constructors
+            match (prefix.as_str(), method.as_str()) {
+                ("Option", "Some") => {
+                    let inner = args
+                        .first()
+                        .map(|a| self.check_expr(a, None))
+                        .unwrap_or(Type::Error);
+                    return Type::Generic {
+                        name: "Option".to_string(),
+                        args: vec![inner],
+                    };
+                }
+                ("Vec", "new") | ("Map", "new") | ("Set", "new") => {
+                    for a in args {
+                        self.check_expr(a, None);
+                    }
+                    return expected.cloned().unwrap_or_else(|| Type::Generic {
+                        name: prefix.clone(),
+                        args: Vec::new(),
+                    });
+                }
+                ("Box", "new") => {
+                    let inner = args
+                        .first()
+                        .map(|a| self.check_expr(a, None))
+                        .unwrap_or(Type::Error);
+                    return Type::Box(Box::new(inner));
+                }
+                ("String", "from") => {
+                    for a in args {
+                        self.check_expr(a, Some(&Type::Str));
+                    }
+                    return Type::Str;
+                }
+                _ => {}
+            }
+
+            // 4. Associated function on impl block: `Type::method(args)`
+            if let Some(sig) = self
+                .env
+                .and_then(|e| e.impl_methods.get(&(prefix.clone(), method.clone())))
+            {
+                for (arg, (_, _, pty)) in args.iter().zip(sig.params.iter()) {
+                    let actual = self.check_expr(arg, Some(pty));
+                    if !types_compatible(&actual, pty) {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!(
+                                "argument type mismatch in `{}::{}`: expected `{}`, found `{}`",
+                                prefix, method, pty, actual
+                            ),
+                            arg.span,
+                        ));
+                    }
+                }
+                return sig.return_type.clone();
+            }
+
+            // 5. Module-qualified function call: `mod::fn_name(args)`
+            if self.functions.contains_key(method) {
+                return self.check_call(method, args, expected, span);
+            }
+        }
+
+        // Fallback: check args and return expected or Error
+        for a in args {
+            self.check_expr(a, None);
+        }
+        let path_str = segments.join("::");
+        self.errors.push(Diagnostic::error(
+            "E0227",
+            format!("undefined function or constructor `{}`", path_str),
+            span,
+        ));
+        Type::Error
+    }
+
+    fn check_method_call(
+        &mut self,
+        expr_id: usize,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
+        let recv_ty = self.check_expr(receiver, None);
+        if recv_ty.is_error() {
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return Type::Error;
+        }
+        let base_ty = match &recv_ty {
+            Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref().clone(),
+            other => other.clone(),
+        };
+        let type_name = match &base_ty {
+            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+            _ => None,
+        };
+
+        // 0. Mangled lowered method function `Type__method`
+        if let Some(tname) = type_name {
+            let mangled = format!("{}__{}", tname, method);
+            if let Some(sig) = self.functions.get(&mangled).cloned() {
+                let autoref = sig.params.first().and_then(|(_, _, pty)| match pty {
+                    Type::Ref { mutable, .. } if !matches!(recv_ty, Type::Ref { .. }) => Some(*mutable),
+                    _ => None,
+                });
+                self.method_resolutions.insert(expr_id, (mangled, autoref));
+                let non_self_params = if sig.params.len() > 1 { &sig.params[1..] } else { &[] };
+                for (arg, (_, _, pty)) in args.iter().zip(non_self_params.iter()) {
+                    let actual = self.check_expr(arg, Some(pty));
+                    if !types_compatible(&actual, pty) {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!(
+                                "argument type mismatch in method `{}`: expected `{}`, found `{}`",
+                                method, pty, actual
+                            ),
+                            arg.span,
+                        ));
+                    }
+                }
+                return sig.return_type.clone();
+            }
+        }
+
+        // 1. User-defined `impl` method
+        if let Some(tname) = type_name {
+            if let Some(sig) = self
+                .env
+                .and_then(|e| e.impl_methods.get(&(tname.to_string(), method.to_string())))
+            {
+                let non_self_params: Vec<&(String, bool, Type)> = sig
+                    .params
+                    .iter()
+                    .filter(|(n, _, _)| n != "self")
+                    .collect();
+                for (arg, (_, _, pty)) in args.iter().zip(non_self_params.iter()) {
+                    let actual = self.check_expr(arg, Some(pty));
+                    if !types_compatible(&actual, pty) {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            format!(
+                                "argument type mismatch in method `{}`: expected `{}`, found `{}`",
+                                method, pty, actual
+                            ),
+                            arg.span,
+                        ));
+                    }
+                }
+                return sig.return_type.clone();
+            }
+        }
+
+        // 2. Built-in collection, iterator, Option, and primitive methods
+        match &base_ty {
+            Type::Generic { name, args: gargs } if name == "Vec" => {
+                let elem = gargs.first().cloned().unwrap_or(Type::I64);
+                match method {
+                    "push" => {
+                        for a in args {
+                            self.check_expr(a, Some(&elem));
+                        }
+                        return Type::Unit;
+                    }
+                    "pop" => return Type::Generic { name: "Option".to_string(), args: vec![elem] },
+                    "len" => return Type::U64,
+                    "is_empty" => return Type::Bool,
+                    "get" => {
+                        for a in args {
+                            self.check_expr(a, Some(&Type::U64));
+                        }
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![Type::Ref {
+                                mutable: false,
+                                inner: Box::new(elem),
+                            }],
+                        };
+                    }
+                    "get_mut" => {
+                        for a in args {
+                            self.check_expr(a, Some(&Type::U64));
+                        }
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![Type::Ref {
+                                mutable: true,
+                                inner: Box::new(elem),
+                            }],
+                        };
+                    }
+                    "get_cloned" => {
+                        for a in args {
+                            self.check_expr(a, Some(&Type::U64));
+                        }
+                        return Type::Generic { name: "Option".to_string(), args: vec![elem] };
+                    }
+                    "iter" => return Type::Generic { name: "Iter".to_string(), args: vec![elem] },
+                    "iter_mut" => {
+                        return Type::Generic { name: "IterMut".to_string(), args: vec![elem] }
+                    }
+                    "into_iter" => {
+                        return Type::Generic { name: "IntoIter".to_string(), args: vec![elem] }
+                    }
+                    "retain" => {
+                        let pred_ty = Type::FnPtr {
+                            params: vec![Type::Ref {
+                                mutable: false,
+                                inner: Box::new(elem),
+                            }],
+                            ret: Box::new(Type::Bool),
+                        };
+                        for a in args {
+                            self.check_expr(a, Some(&pred_ty));
+                        }
+                        return Type::Unit;
+                    }
+                    "filter_cloned" => {
+                        let pred_ty = Type::FnPtr {
+                            params: vec![Type::Ref {
+                                mutable: false,
+                                inner: Box::new(elem.clone()),
+                            }],
+                            ret: Box::new(Type::Bool),
+                        };
+                        for a in args {
+                            self.check_expr(a, Some(&pred_ty));
+                        }
+                        return Type::Generic { name: "Vec".to_string(), args: vec![elem] };
+                    }
+                    _ => {}
+                }
+            }
+            Type::Generic { name, args: gargs } if name == "Map" => {
+                let k = gargs.first().cloned().unwrap_or(Type::Str);
+                let v = gargs.get(1).cloned().unwrap_or(Type::I64);
+                match method {
+                    "insert" => {
+                        if let Some(a0) = args.first() {
+                            self.check_expr(a0, Some(&k));
+                        }
+                        if let Some(a1) = args.get(1) {
+                            self.check_expr(a1, Some(&v));
+                        }
+                        return Type::Generic { name: "Option".to_string(), args: vec![v] };
+                    }
+                    "get" => {
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![Type::Ref {
+                                mutable: false,
+                                inner: Box::new(v),
+                            }],
+                        };
+                    }
+                    "get_mut" => {
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![Type::Ref {
+                                mutable: true,
+                                inner: Box::new(v),
+                            }],
+                        };
+                    }
+                    "get_cloned" | "remove" => {
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Generic { name: "Option".to_string(), args: vec![v] };
+                    }
+                    "len" => return Type::U64,
+                    "is_empty" => return Type::Bool,
+                    "keys" => return Type::Generic { name: "Iter".to_string(), args: vec![k] },
+                    "values" => return Type::Generic { name: "Iter".to_string(), args: vec![v] },
+                    "iter" => {
+                        return Type::Generic {
+                            name: "Iter".to_string(),
+                            args: vec![Type::Tuple(vec![k, v])],
+                        }
+                    }
+                    "iter_mut" => {
+                        return Type::Generic {
+                            name: "IterMut".to_string(),
+                            args: vec![Type::Tuple(vec![k, v])],
+                        }
+                    }
+                    "into_iter" => {
+                        return Type::Generic {
+                            name: "IntoIter".to_string(),
+                            args: vec![Type::Tuple(vec![k, v])],
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Type::Generic { name, args: gargs }
+                if matches!(name.as_str(), "Iter" | "IterMut" | "IntoIter") =>
+            {
+                let elem = gargs.first().cloned().unwrap_or(Type::I64);
+                let yielded = match name.as_str() {
+                    "Iter" => Type::Ref {
+                        mutable: false,
+                        inner: Box::new(elem.clone()),
+                    },
+                    "IterMut" => Type::Ref {
+                        mutable: true,
+                        inner: Box::new(elem.clone()),
+                    },
+                    _ => elem.clone(),
+                };
+                match method {
+                    "filter" => {
+                        let pred_ty = Type::FnPtr {
+                            params: vec![yielded],
+                            ret: Box::new(Type::Bool),
+                        };
+                        for a in args {
+                            self.check_expr(a, Some(&pred_ty));
+                        }
+                        return base_ty;
+                    }
+                    "map" => {
+                        let fn_hint = Type::FnPtr {
+                            params: vec![yielded],
+                            ret: Box::new(elem.clone()),
+                        };
+                        let mapped_elem = args
+                            .first()
+                            .map(|a| match self.check_expr(a, Some(&fn_hint)) {
+                                Type::FnPtr { ret, .. } => *ret,
+                                other => other,
+                            })
+                            .unwrap_or(elem);
+                        return Type::Generic {
+                            name: "IntoIter".to_string(),
+                            args: vec![mapped_elem],
+                        };
+                    }
+                    "fold" => {
+                        let acc_ty = args
+                            .first()
+                            .map(|a| self.check_expr(a, expected))
+                            .unwrap_or(Type::I64);
+                        if let Some(farg) = args.get(1) {
+                            let f_hint = Type::FnPtr {
+                                params: vec![acc_ty.clone(), yielded],
+                                ret: Box::new(acc_ty.clone()),
+                            };
+                            self.check_expr(farg, Some(&f_hint));
+                        }
+                        return acc_ty;
+                    }
+                    "any" | "all" => {
+                        let pred_ty = Type::FnPtr {
+                            params: vec![yielded],
+                            ret: Box::new(Type::Bool),
+                        };
+                        for a in args {
+                            self.check_expr(a, Some(&pred_ty));
+                        }
+                        return Type::Bool;
+                    }
+                    "find" => {
+                        let pred_ty = Type::FnPtr {
+                            params: vec![yielded.clone()],
+                            ret: Box::new(Type::Bool),
+                        };
+                        for a in args {
+                            self.check_expr(a, Some(&pred_ty));
+                        }
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![yielded],
+                        };
+                    }
+                    "sum" => return expected.cloned().unwrap_or(elem),
+                    "count" => return Type::I64,
+                    "collect" => {
+                        return Type::Generic {
+                            name: "Vec".to_string(),
+                            args: vec![elem],
+                        }
+                    }
+                    "next" => {
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![yielded],
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Type::Generic { name, args: gargs } if name == "Option" => {
+                let inner = gargs.first().cloned().unwrap_or(Type::I64);
+                match method {
+                    "is_some" | "is_none" => return Type::Bool,
+                    "unwrap" => return inner,
+                    "unwrap_or" => {
+                        for a in args {
+                            self.check_expr(a, Some(&inner));
+                        }
+                        return inner;
+                    }
+                    "cloned" => {
+                        let unref = match inner {
+                            Type::Ref { inner: i, .. } => *i,
+                            other => other,
+                        };
+                        return Type::Generic {
+                            name: "Option".to_string(),
+                            args: vec![unref],
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        // Common methods on any type (clone, len, is_empty, to_string)
+        match method {
+            "clone" => return base_ty,
+            "len" => return Type::U64,
+            "is_empty" => return Type::Bool,
+            "to_string" => return Type::Str,
+            _ => {}
+        }
+
+        for a in args {
+            self.check_expr(a, None);
+        }
+        self.errors.push(Diagnostic::error(
+            "E0227",
+            format!("no method named `{}` found for type `{}`", method, base_ty),
+            span,
+        ));
+        Type::Error
     }
 
     fn check_builtin_args(
@@ -4463,743 +6277,64 @@ impl<'a> FnChecker<'a> {
             }
         }
     }
+}
 
-    fn resolve_enum_name_for_variant(
-        &self,
-        enum_name: &str,
-        variant: &str,
-        expected: Option<&Type>,
-    ) -> Option<String> {
-        if !enum_name.is_empty() && self.enums.contains_key(enum_name) {
-            return Some(enum_name.to_string());
-        }
-        if let Some(Type::Enum(en)) = expected {
-            if let Some(einfo) = self.enums.get(en) {
-                if einfo.variants.iter().any(|v| v.name == variant) {
-                    if enum_name.is_empty()
-                        || en == enum_name
-                        || en.starts_with(&format!("{}__", enum_name))
-                    {
-                        return Some(en.clone());
-                    }
-                }
+fn pattern_is_irrefutable(pat: &Pattern, env: Option<&TypeEnv>) -> bool {
+    match &pat.kind {
+        PatternKind::Wildcard => true,
+        PatternKind::Binding { name, .. } => {
+            if name == "None" {
+                return false;
             }
+            !env.is_some_and(|e| {
+                e.enums.values().any(|en| {
+                    en.variants
+                        .iter()
+                        .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
+                })
+            })
         }
-        // Fallback: search for a unique or matching enum with this variant
-        let prefix = if enum_name.is_empty() {
-            None
-        } else {
-            Some(format!("{}__", enum_name))
-        };
-        for (k, info) in self.enums {
-            if let Some(ref p) = prefix {
-                if !k.starts_with(p) {
-                    continue;
-                }
-            }
-            if info.variants.iter().any(|v| v.name == variant) {
-                return Some(k.clone());
-            }
-        }
-        None
+        PatternKind::Tuple(ps) => ps.iter().all(|p| pattern_is_irrefutable(p, env)),
+        PatternKind::Or(alts) => alts.iter().any(|p| pattern_is_irrefutable(p, env)),
+        _ => false,
     }
+}
 
-    fn check_enum_variant(
-        &mut self,
-        enum_name: &str,
-        variant: &str,
-        args: &EnumVariantInit,
-        expected: Option<&Type>,
-        span: Span,
-    ) -> Type {
-        let Some(resolved_enum) = self.resolve_enum_name_for_variant(enum_name, variant, expected)
-        else {
-            self.errors.push(Diagnostic::error(
-                "E0216",
-                format!(
-                    "unknown enum or variant `{}::{}`",
-                    if enum_name.is_empty() { "_" } else { enum_name },
-                    variant
-                ),
-                span,
-            ));
-            return Type::Error;
-        };
-        let Some(einfo) = self.enums.get(&resolved_enum) else {
-            return Type::Error;
-        };
-        let Some(vinfo) = einfo.variants.iter().find(|v| v.name == variant) else {
-            self.errors.push(Diagnostic::error(
-                "E0219",
-                format!("enum `{}` has no variant `{}`", resolved_enum, variant),
-                span,
-            ));
-            return Type::Error;
-        };
-        match args {
-            EnumVariantInit::Unit => {
-                if !vinfo.fields.is_empty() {
-                    self.errors.push(Diagnostic::error(
-                        "E0217",
-                        format!(
-                            "variant `{}::{}` expects {} field(s), found 0",
-                            resolved_enum,
-                            variant,
-                            vinfo.fields.len()
-                        ),
-                        span,
-                    ));
-                }
-            }
-            EnumVariantInit::Tuple(exprs) => {
-                if exprs.len() != vinfo.fields.len() {
-                    self.errors.push(Diagnostic::error(
-                        "E0217",
-                        format!(
-                            "variant `{}::{}` expects {} argument(s), found {}",
-                            resolved_enum,
-                            variant,
-                            vinfo.fields.len(),
-                            exprs.len()
-                        ),
-                        span,
-                    ));
-                }
-                for (e, (_, exp_ty)) in exprs.iter().zip(vinfo.fields.iter()) {
-                    let act = self.check_expr(e, Some(exp_ty));
-                    if !act.is_error() && !exp_ty.is_error() && &act != exp_ty {
-                        self.errors.push(Diagnostic::error(
-                            "E0218",
-                            format!(
-                                "variant `{}::{}` expects `{}`, found `{}`",
-                                resolved_enum, variant, exp_ty, act
-                            ),
-                            e.span,
-                        ));
-                    }
-                }
-            }
-            EnumVariantInit::Struct(fields) => {
-                if fields.len() != vinfo.fields.len() {
-                    self.errors.push(Diagnostic::error(
-                        "E0217",
-                        format!(
-                            "variant `{}::{}` expects {} field(s), found {}",
-                            resolved_enum,
-                            variant,
-                            vinfo.fields.len(),
-                            fields.len()
-                        ),
-                        span,
-                    ));
-                }
-                for (fname, fexpr) in fields {
-                    if let Some((_, exp_ty)) = vinfo.fields.iter().find(|(n, _)| n == fname) {
-                        let act = self.check_expr(fexpr, Some(exp_ty));
-                        if !act.is_error() && !exp_ty.is_error() && &act != exp_ty {
-                            self.errors.push(Diagnostic::error(
-                                "E0218",
-                                format!(
-                                    "field `{}` of `{}::{}` expects `{}`, found `{}`",
-                                    fname, resolved_enum, variant, exp_ty, act
-                                ),
-                                fexpr.span,
-                            ));
-                        }
-                    } else {
-                        self.errors.push(Diagnostic::error(
-                            "E0219",
-                            format!(
-                                "variant `{}::{}` has no field `{}`",
-                                resolved_enum, variant, fname
-                            ),
-                            fexpr.span,
-                        ));
-                    }
-                }
+fn collect_covered_variants(pat: &Pattern, out: &mut std::collections::HashSet<String>) {
+    match &pat.kind {
+        PatternKind::Binding { name, .. } => {
+            out.insert(name.clone());
+        }
+        PatternKind::Path(segs) => {
+            if let Some(last) = segs.last() {
+                out.insert(last.clone());
             }
         }
-        Type::Enum(resolved_enum)
+        PatternKind::TupleVariant { path: segments, .. }
+        | PatternKind::StructVariant { path: segments, .. } => {
+            if let Some(last) = segments.last() {
+                out.insert(last.clone());
+            }
+        }
+        PatternKind::Or(alts) => {
+            for a in alts {
+                collect_covered_variants(a, out);
+            }
+        }
+        _ => {}
     }
+}
 
-    fn check_match(
-        &mut self,
-        scrutinee: &Expr,
-        arms: &[MatchArm],
-        expected: Option<&Type>,
-        span: Span,
-    ) -> Type {
-        let scrut_ty = self.check_expr(scrutinee, None);
-        let mut covered_variants: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut covered_bools = (false, false);
-        let mut has_wildcard = false;
-        let mut result_ty: Option<Type> = expected.cloned();
-
-        for arm in arms {
-            self.scopes.push(HashMap::new());
-            self.check_pattern(&arm.pattern, &scrut_ty);
-            if let Some(guard) = &arm.guard {
-                let gty = self.check_expr(guard, Some(&Type::Bool));
-                if !gty.is_error() && gty != Type::Bool {
-                    self.errors.push(Diagnostic::error(
-                        "E0207",
-                        format!("match guard must be `bool`, found `{}`", gty),
-                        guard.span,
-                    ));
-                }
-            } else {
-                Self::record_pattern_coverage(
-                    &arm.pattern,
-                    &scrut_ty,
-                    self.enums,
-                    &mut has_wildcard,
-                    &mut covered_bools,
-                    &mut covered_variants,
-                );
-            }
-            let arm_ty = self.check_expr(&arm.body, result_ty.as_ref());
-            self.scopes.pop();
-            if let Some(ref exp) = result_ty {
-                if !arm_ty.is_error() && !exp.is_error() && &arm_ty != exp {
-                    self.errors.push(Diagnostic::error(
-                        "E0241",
-                        format!(
-                            "match arm type mismatch: expected `{}`, found `{}`",
-                            exp, arm_ty
-                        ),
-                        arm.body.span,
-                    ));
-                }
-            } else if !arm_ty.is_error() {
-                result_ty = Some(arm_ty);
+fn collect_covered_bools(pat: &Pattern, has_true: &mut bool, has_false: &mut bool) {
+    match &pat.kind {
+        PatternKind::BoolLit(true) => *has_true = true,
+        PatternKind::BoolLit(false) => *has_false = true,
+        PatternKind::Or(alts) => {
+            for a in alts {
+                collect_covered_bools(a, has_true, has_false);
             }
         }
-
-        // Exhaustiveness check
-        if !has_wildcard && !scrut_ty.is_error() {
-            match &scrut_ty {
-                Type::Enum(en) => {
-                    if let Some(einfo) = self.enums.get(en) {
-                        let missing: Vec<&str> = einfo
-                            .variants
-                            .iter()
-                            .filter(|v| !covered_variants.contains(&v.name))
-                            .map(|v| v.name.as_str())
-                            .collect();
-                        if !missing.is_empty() {
-                            self.errors.push(
-                                Diagnostic::error(
-                                    "E0240",
-                                    format!(
-                                        "non-exhaustive `match` on enum `{}`: missing variant(s) {}",
-                                        en,
-                                        missing
-                                            .iter()
-                                            .map(|m| format!("`{}`", m))
-                                            .collect::<Vec<_>>()
-                                            .join(", ")
-                                    ),
-                                    span,
-                                )
-                                .with_note(
-                                    "add match arms for the missing variants or a wildcard `_ => ...` arm",
-                                    None,
-                                ),
-                            );
-                        }
-                    }
-                }
-                Type::Bool => {
-                    if !(covered_bools.0 && covered_bools.1) {
-                        self.errors.push(Diagnostic::error(
-                            "E0240",
-                            "non-exhaustive `match` on `bool`: cover both `true` and `false` or add `_ => ...`",
-                            span,
-                        ));
-                    }
-                }
-                _ => {
-                    self.errors.push(Diagnostic::error(
-                        "E0240",
-                        format!(
-                            "non-exhaustive `match` on `{}`: add a wildcard `_ => ...` arm",
-                            scrut_ty
-                        ),
-                        span,
-                    ));
-                }
-            }
-        }
-
-        result_ty.unwrap_or(Type::Unit)
-    }
-
-    fn record_pattern_coverage(
-        pat: &Pattern,
-        scrut_ty: &Type,
-        enums: &HashMap<String, EnumInfo>,
-        has_wildcard: &mut bool,
-        covered_bools: &mut (bool, bool),
-        covered_variants: &mut std::collections::HashSet<String>,
-    ) {
-        match pat {
-            Pattern::Wildcard(_) => *has_wildcard = true,
-            Pattern::Ident { name, .. } => {
-                if let Type::Enum(en) = scrut_ty {
-                    if let Some(einfo) = enums.get(en) {
-                        if einfo
-                            .variants
-                            .iter()
-                            .any(|v| v.name == *name && v.fields.is_empty())
-                        {
-                            covered_variants.insert(name.clone());
-                            return;
-                        }
-                    }
-                }
-                *has_wildcard = true;
-            }
-            Pattern::BoolLit(true, _) => covered_bools.0 = true,
-            Pattern::BoolLit(false, _) => covered_bools.1 = true,
-            Pattern::Variant { variant, .. } => {
-                covered_variants.insert(variant.clone());
-            }
-            Pattern::Or(pats, _) => {
-                for p in pats {
-                    Self::record_pattern_coverage(
-                        p,
-                        scrut_ty,
-                        enums,
-                        has_wildcard,
-                        covered_bools,
-                        covered_variants,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn check_pattern(&mut self, pat: &Pattern, scrut_ty: &Type) {
-        if scrut_ty.is_error() {
-            return;
-        }
-        match pat {
-            Pattern::Wildcard(_) => {}
-            Pattern::Ident { name, .. } => {
-                // Check if `name` is actually a unit variant of the scrutinee enum (e.g. `None`)
-                if let Type::Enum(en) = scrut_ty {
-                    if let Some(einfo) = self.enums.get(en) {
-                        if einfo
-                            .variants
-                            .iter()
-                            .any(|v| v.name == *name && v.fields.is_empty())
-                        {
-                            return;
-                        }
-                    }
-                }
-                self.insert(name.clone(), scrut_ty.clone());
-            }
-            Pattern::IntLit(_, span) => {
-                if !scrut_ty.is_integer() {
-                    self.errors.push(Diagnostic::error(
-                        "E0242",
-                        format!("integer pattern cannot match type `{}`", scrut_ty),
-                        *span,
-                    ));
-                }
-            }
-            Pattern::BoolLit(_, span) => {
-                if *scrut_ty != Type::Bool {
-                    self.errors.push(Diagnostic::error(
-                        "E0242",
-                        format!("boolean pattern cannot match type `{}`", scrut_ty),
-                        *span,
-                    ));
-                }
-            }
-            Pattern::StringLit(_, span) => {
-                if *scrut_ty != Type::Str {
-                    self.errors.push(Diagnostic::error(
-                        "E0242",
-                        format!("string pattern cannot match type `{}`", scrut_ty),
-                        *span,
-                    ));
-                }
-            }
-            Pattern::Or(pats, _) => {
-                for p in pats {
-                    self.check_pattern(p, scrut_ty);
-                }
-            }
-            Pattern::Variant {
-                enum_name,
-                variant,
-                subpatterns,
-                span,
-            } => {
-                let Type::Enum(en) = scrut_ty else {
-                    self.errors.push(Diagnostic::error(
-                        "E0242",
-                        format!(
-                            "enum variant pattern `{}` cannot match non-enum type `{}`",
-                            variant, scrut_ty
-                        ),
-                        *span,
-                    ));
-                    return;
-                };
-                if let Some(ref explicit_en) = enum_name {
-                    if en != explicit_en && !en.starts_with(&format!("{}__", explicit_en)) {
-                        self.errors.push(Diagnostic::error(
-                            "E0242",
-                            format!(
-                                "pattern enum `{}` does not match scrutinee enum `{}`",
-                                explicit_en, en
-                            ),
-                            *span,
-                        ));
-                    }
-                }
-                let Some(einfo) = self.enums.get(en) else {
-                    return;
-                };
-                let Some(vinfo) = einfo.variants.iter().find(|v| v.name == *variant) else {
-                    self.errors.push(Diagnostic::error(
-                        "E0219",
-                        format!("enum `{}` has no variant `{}`", en, variant),
-                        *span,
-                    ));
-                    return;
-                };
-                if !subpatterns.is_empty() && subpatterns.len() != vinfo.fields.len() {
-                    self.errors.push(Diagnostic::error(
-                        "E0217",
-                        format!(
-                            "variant `{}::{}` has {} field(s), pattern binds {}",
-                            en,
-                            variant,
-                            vinfo.fields.len(),
-                            subpatterns.len()
-                        ),
-                        *span,
-                    ));
-                }
-                for (sp, (_, fty)) in subpatterns.iter().zip(vinfo.fields.iter()) {
-                    self.check_pattern(sp, fty);
-                }
-            }
-        }
-    }
-
-    fn check_try(&mut self, inner: &Expr, span: Span) -> Type {
-        let inner_ty = self.check_expr(inner, None);
-        if inner_ty.is_error() {
-            return Type::Error;
-        }
-        let Type::Enum(ref ename) = inner_ty else {
-            self.errors.push(Diagnostic::error(
-                "E0245",
-                format!(
-                    "the `?` operator can only be applied to `Option` or `Result`, found `{}`",
-                    inner_ty
-                ),
-                span,
-            ));
-            return Type::Error;
-        };
-        let Some(einfo) = self.enums.get(ename) else {
-            return Type::Error;
-        };
-        let is_result = einfo.variants.iter().any(|v| v.name == "Ok")
-            && einfo.variants.iter().any(|v| v.name == "Err");
-        let is_option = einfo.variants.iter().any(|v| v.name == "Some")
-            && einfo.variants.iter().any(|v| v.name == "None");
-        if is_result {
-            let ok_ty = einfo
-                .variants
-                .iter()
-                .find(|v| v.name == "Ok")
-                .and_then(|v| v.fields.first())
-                .map(|(_, t)| t.clone())
-                .unwrap_or(Type::Unit);
-            let err_ty = einfo
-                .variants
-                .iter()
-                .find(|v| v.name == "Err")
-                .and_then(|v| v.fields.first())
-                .map(|(_, t)| t.clone())
-                .unwrap_or(Type::Unit);
-            let mut compat = false;
-            if let Type::Enum(ref ret_en) = self.expected_return {
-                if let Some(ret_info) = self.enums.get(ret_en) {
-                    if let Some(ret_err_v) = ret_info.variants.iter().find(|v| v.name == "Err") {
-                        let ret_err_ty = ret_err_v
-                            .fields
-                            .first()
-                            .map(|(_, t)| t.clone())
-                            .unwrap_or(Type::Unit);
-                        if ret_err_ty == err_ty {
-                            compat = true;
-                        }
-                    }
-                }
-            }
-            if !compat {
-                self.errors.push(Diagnostic::error(
-                    "E0245",
-                    format!(
-                        "`?` cannot propagate error `{}` in function returning `{}`",
-                        err_ty, self.expected_return
-                    ),
-                    span,
-                ));
-            }
-            ok_ty
-        } else if is_option {
-            let some_ty = einfo
-                .variants
-                .iter()
-                .find(|v| v.name == "Some")
-                .and_then(|v| v.fields.first())
-                .map(|(_, t)| t.clone())
-                .unwrap_or(Type::Unit);
-            let compat = matches!(&self.expected_return, Type::Enum(ret_en) if self
-                .enums
-                .get(ret_en)
-                .map(|i| i.variants.iter().any(|v| v.name == "None"))
-                .unwrap_or(false));
-            if !compat {
-                self.errors.push(Diagnostic::error(
-                    "E0245",
-                    format!(
-                        "`?` on `Option` requires enclosing function to return `Option<...>`, found `{}`",
-                        self.expected_return
-                    ),
-                    span,
-                ));
-            }
-            some_ty
-        } else {
-            self.errors.push(Diagnostic::error(
-                "E0245",
-                format!(
-                    "the `?` operator can only be applied to `Option` or `Result`, found `{}`",
-                    inner_ty
-                ),
-                span,
-            ));
-            Type::Error
-        }
-    }
-
-    fn type_method_prefix(ty: &Type) -> Option<String> {
-        match ty {
-            Type::Struct(n) | Type::Enum(n) => Some(n.clone()),
-            Type::Ref { inner, .. } | Type::Box(inner) => Self::type_method_prefix(inner),
-            Type::Str => Some("str".to_string()),
-            Type::I64 => Some("i64".to_string()),
-            Type::U64 => Some("u64".to_string()),
-            Type::I32 => Some("i32".to_string()),
-            Type::U32 => Some("u32".to_string()),
-            Type::F64 => Some("f64".to_string()),
-            Type::F32 => Some("f32".to_string()),
-            Type::Bool => Some("bool".to_string()),
-            _ => None,
-        }
-    }
-
-    fn check_method_call(
-        &mut self,
-        expr_id: usize,
-        receiver: &Expr,
-        method: &str,
-        args: &[Expr],
-        span: Span,
-    ) -> Type {
-        let recv_ty = self.check_expr(receiver, None);
-        if recv_ty.is_error() {
-            for a in args {
-                self.check_expr(a, None);
-            }
-            return Type::Error;
-        }
-        let Some(prefix) = Self::type_method_prefix(&recv_ty) else {
-            self.errors.push(Diagnostic::error(
-                "E0227",
-                format!("no method named `{}` found for type `{}`", method, recv_ty),
-                span,
-            ));
-            for a in args {
-                self.check_expr(a, None);
-            }
-            return Type::Error;
-        };
-        let mangled = format!("{}__{}", prefix, method);
-        let Some(sig) = self.functions.get(&mangled) else {
-            self.errors.push(Diagnostic::error(
-                "E0227",
-                format!("no method named `{}` found for type `{}`", method, recv_ty),
-                span,
-            ));
-            for a in args {
-                self.check_expr(a, None);
-            }
-            return Type::Error;
-        };
-        if sig.params.is_empty() {
-            self.errors.push(Diagnostic::error(
-                "E0225",
-                format!("associated function `{}::{}` does not take `self`", prefix, method),
-                span,
-            ));
-            return Type::Error;
-        }
-        let self_param_ty = &sig.params[0].2;
-        let autoref = match (self_param_ty, &recv_ty) {
-            (Type::Ref { mutable: false, .. }, Type::Ref { .. }) => None,
-            (Type::Ref { mutable: true, .. }, Type::Ref { mutable: true, .. }) => None,
-            (Type::Ref { mutable, .. }, _) => Some(*mutable),
-            _ => None,
-        };
-        self.method_resolutions
-            .insert(expr_id, (mangled.clone(), autoref));
-
-        let expected_args = &sig.params[1..];
-        if args.len() != expected_args.len() {
-            self.errors.push(Diagnostic::error(
-                "E0225",
-                format!(
-                    "method `{}` expects {} argument(s), found {}",
-                    method,
-                    expected_args.len(),
-                    args.len()
-                ),
-                span,
-            ));
-        }
-        for (arg, (_, _, exp_ty)) in args.iter().zip(expected_args.iter()) {
-            let act = self.check_expr(arg, Some(exp_ty));
-            if !act.is_error() && !exp_ty.is_error() && &act != exp_ty {
-                self.errors.push(Diagnostic::error(
-                    "E0226",
-                    format!(
-                        "argument type mismatch in method `{}`: expected `{}`, found `{}`",
-                        method, exp_ty, act
-                    ),
-                    arg.span,
-                ));
-            }
-        }
-        sig.return_type.clone()
-    }
-
-    fn check_call_expr(
-        &mut self,
-        expr_id: usize,
-        callee: &Expr,
-        args: &[Expr],
-        span: Span,
-    ) -> Type {
-        let callee_ty = self.check_expr(callee, None);
-        if callee_ty.is_error() {
-            for a in args {
-                self.check_expr(a, None);
-            }
-            return Type::Error;
-        }
-        match callee_ty {
-            Type::FnPtr { params, ret } => {
-                if args.len() != params.len() {
-                    self.errors.push(Diagnostic::error(
-                        "E0225",
-                        format!(
-                            "function value expects {} argument(s), found {}",
-                            params.len(),
-                            args.len()
-                        ),
-                        span,
-                    ));
-                }
-                for (arg, exp_ty) in args.iter().zip(params.iter()) {
-                    let act = self.check_expr(arg, Some(exp_ty));
-                    if !act.is_error() && !exp_ty.is_error() && &act != exp_ty {
-                        self.errors.push(Diagnostic::error(
-                            "E0226",
-                            format!(
-                                "argument type mismatch: expected `{}`, found `{}`",
-                                exp_ty, act
-                            ),
-                            arg.span,
-                        ));
-                    }
-                }
-                *ret
-            }
-            Type::Struct(sname) => {
-                let call_fn = format!("{}__call", sname);
-                if let Some(sig) = self.functions.get(&call_fn) {
-                    let autoref = match sig.params.first().map(|(_, _, t)| t) {
-                        Some(Type::Ref { mutable, .. }) => Some(*mutable),
-                        _ => None,
-                    };
-                    self.method_resolutions.insert(expr_id, (call_fn, autoref));
-                    let expected_args = if sig.params.is_empty() {
-                        &[][..]
-                    } else {
-                        &sig.params[1..]
-                    };
-                    if args.len() != expected_args.len() {
-                        self.errors.push(Diagnostic::error(
-                            "E0225",
-                            format!(
-                                "closure expects {} argument(s), found {}",
-                                expected_args.len(),
-                                args.len()
-                            ),
-                            span,
-                        ));
-                    }
-                    for (arg, (_, _, exp_ty)) in args.iter().zip(expected_args.iter()) {
-                        let act = self.check_expr(arg, Some(exp_ty));
-                        if !act.is_error() && !exp_ty.is_error() && &act != exp_ty {
-                            self.errors.push(Diagnostic::error(
-                                "E0226",
-                                format!(
-                                    "closure argument mismatch: expected `{}`, found `{}`",
-                                    exp_ty, act
-                                ),
-                                arg.span,
-                            ));
-                        }
-                    }
-                    sig.return_type.clone()
-                } else {
-                    self.errors.push(Diagnostic::error(
-                        "E0227",
-                        format!("value of type `{}` is not callable", sname),
-                        span,
-                    ));
-                    for a in args {
-                        self.check_expr(a, None);
-                    }
-                    Type::Error
-                }
-            }
-            other => {
-                self.errors.push(Diagnostic::error(
-                    "E0227",
-                    format!("value of type `{}` is not callable", other),
-                    span,
-                ));
-                for a in args {
-                    self.check_expr(a, None);
-                }
-                Type::Error
-            }
-        }
+        _ => {}
     }
 }
 
@@ -5215,17 +6350,29 @@ fn block_always_returns(block: &Block) -> bool {
         match &stmt.kind {
             StmtKind::Return(_) => return true,
             StmtKind::Expr(e) => match &e.kind {
-                ExprKind::UnsafeBlock(b) | ExprKind::BlockExpr(b) => {
+                ExprKind::UnsafeBlock(b) | ExprKind::BlockExpr(b) | ExprKind::Provide { body: b, .. } => {
                     if block_always_returns(b) {
                         return true;
                     }
                 }
                 ExprKind::IfExpr {
                     then_block,
-                    else_block: Some(eb),
+                    else_branch: Some(eb),
                     ..
                 } => {
-                    if block_always_returns(then_block) && block_always_returns(eb) {
+                    let else_returns = match &eb.kind {
+                        ExprKind::BlockExpr(b) => block_always_returns(b),
+                        _ => true,
+                    };
+                    if block_always_returns(then_block) && else_returns {
+                        return true;
+                    }
+                }
+                ExprKind::Match { arms, .. } if !arms.is_empty() => {
+                    return true;
+                }
+                ExprKind::TryCatch { try_block, .. } => {
+                    if block_always_returns(try_block) {
                         return true;
                     }
                 }
@@ -5240,7 +6387,7 @@ fn block_always_returns(block: &Block) -> bool {
                     return true;
                 }
             }
-            StmtKind::Scope { body } => {
+            StmtKind::Scope { body } | StmtKind::Loop { body } => {
                 if block_always_returns(body) {
                     return true;
                 }

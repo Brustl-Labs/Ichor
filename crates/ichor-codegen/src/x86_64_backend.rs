@@ -107,6 +107,12 @@ fn supports_type(ty: &Type) -> bool {
         | Type::FnPtr { .. }
         | Type::RawPtr { .. }
         | Type::Simd { .. }
+        | Type::Char
+        | Type::Never
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::TypeParam(_)
         | Type::Error => false,
     }
 }
@@ -1752,6 +1758,7 @@ fn emit_rvalue_into(
                     }
                 }
                 UnaryOp::Not => asm.emit_alu_ri(6, dst, 1), // xor dst, 1
+                UnaryOp::BitNot => asm.emit_alu_ri(6, dst, -1), // xor dst, -1
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {

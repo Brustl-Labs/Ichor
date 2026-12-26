@@ -1,0 +1,67 @@
+// std/collections/map.ichor
+// Normative generic borrow-by-default Map<K, V> contract (docs/language-spec.md §10.2).
+
+pub struct Map<K, V> {
+    len: i64,
+    cap: i64,
+}
+
+pub struct MapIter<K, V> {
+    index: i64,
+    len: i64,
+}
+
+pub struct MapIterMut<K, V> {
+    index: i64,
+    len: i64,
+}
+
+pub struct MapIntoIter<K, V> {
+    index: i64,
+    len: i64,
+}
+
+impl<K, V> Map<K, V> {
+    /// Borrows the value for `key` without cloning.
+    pub fn get(self: Map<K, V>, key: K) -> Option<view V> {
+        let _ = key
+        Option::None
+    }
+
+    /// Exclusively borrows the value for `key` mutably without cloning.
+    pub fn get_mut(mut self: Map<K, V>, key: K) -> Option<mut view V> {
+        let _ = key
+        Option::None
+    }
+
+    /// Explicit opt-in clone of the value for `key`.
+    pub fn get_cloned(self: Map<K, V>, key: K) -> Option<V> {
+        let _ = key
+        Option::None
+    }
+
+    /// First-class lazy borrowing iterator yielding `(view K, view V)`.
+    pub fn iter(self: Map<K, V>) -> Iter<(K, V)> {
+        self.iter()
+    }
+
+    /// Lazy mutable iterator yielding `(view K, mut view V)`.
+    pub fn iter_mut(mut self: Map<K, V>) -> IterMut<(K, V)> {
+        self.iter_mut()
+    }
+
+    /// Consuming (`move`) iterator yielding owned `(K, V)`.
+    pub fn into_iter(move self: Map<K, V>) -> IntoIter<(K, V)> {
+        self.into_iter()
+    }
+
+    /// Lazy borrowing iterator yielding `view K`.
+    pub fn keys(self: Map<K, V>) -> Iter<K> {
+        self.keys()
+    }
+
+    /// Lazy borrowing iterator yielding `view V`.
+    pub fn values(self: Map<K, V>) -> Iter<V> {
+        self.values()
+    }
+}

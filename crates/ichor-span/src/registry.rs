@@ -86,6 +86,8 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0103", 103, "invalid_integer_literal", "Invalid integer literal", DiagnosticCategory::Lexer),
     err("E0104", 104, "unexpected_character", "Unexpected character in source input", DiagnosticCategory::Lexer),
     err("E0105", 105, "unterminated_string_literal", "Unterminated string literal", DiagnosticCategory::Lexer),
+    err("E0106", 106, "invalid_char_literal", "Invalid or unterminated character literal", DiagnosticCategory::Lexer),
+    err("E0107", 107, "invalid_string_interpolation", "Invalid string interpolation syntax", DiagnosticCategory::Lexer),
 
     // --- Parser (E0110..E0119) ---
     err("E0110", 110, "unexpected_token", "Expected a specific token during parsing", DiagnosticCategory::Parser),
@@ -147,8 +149,10 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
     err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),
     err("E0243", 243, "circular_type_dependency", "Circular by-value struct type dependency has infinite size", DiagnosticCategory::Type),
-    err("E0245", 245, "invalid_try_operator", "`?` operator can only be used on `Option` or `Result` in a compatible function", DiagnosticCategory::Type),
-    err("E0250", 250, "non_exhaustive_match", "Non-exhaustive `match` expression does not cover all enum variants", DiagnosticCategory::Type),
+    err("E0244", 244, "non_exhaustive_match", "Non-exhaustive `match` expression does not cover all possible values", DiagnosticCategory::Type),
+    err("E0245", 245, "invalid_try_operator", "`?` operator used outside a compatible `Option`/`Result`/`fails` function or `try` block", DiagnosticCategory::Type),
+    err("E0246", 246, "invalid_trait_impl", "Trait implementation does not match trait definition", DiagnosticCategory::Type),
+    err("E0250", 250, "non_exhaustive_enum_match", "Non-exhaustive `match` expression does not cover all enum variants", DiagnosticCategory::Type),
     err("E0251", 251, "unknown_enum_variant", "Unknown enum variant in pattern or constructor", DiagnosticCategory::Resolution),
     err("E0252", 252, "invalid_enum_pattern", "Invalid enum variant pattern or arity mismatch", DiagnosticCategory::Type),
     err("E0260", 260, "await_outside_async_fn", "`await` is only allowed inside an `async fn`", DiagnosticCategory::Type),

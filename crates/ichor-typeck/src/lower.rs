@@ -11,10 +11,23 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
             let mut s = name.clone();
             for a in args {
                 s.push_str("__");
-                s.push_str(&mangle_type_expr(a));
+                match a {
+                    TypeArg::Type(t) => s.push_str(&mangle_type_expr(t)),
+                    TypeArg::ConstInt(n) => s.push_str(&n.to_string()),
+                }
             }
             s
         }
+        TypeExprKind::Path(segs) => segs.join("__"),
+        TypeExprKind::Tuple(elems) => {
+            let mut s = "tup".to_string();
+            for e in elems {
+                s.push('_');
+                s.push_str(&mangle_type_expr(e));
+            }
+            s
+        }
+        TypeExprKind::Slice(inner) => format!("slice_{}", mangle_type_expr(inner)),
         TypeExprKind::Unit => "unit".to_string(),
         TypeExprKind::Ref { mutable: false, inner } => format!("ref_{}", mangle_type_expr(inner)),
         TypeExprKind::Ref { mutable: true, inner } => format!("mutref_{}", mangle_type_expr(inner)),
@@ -34,7 +47,11 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
                 s.push_str(&mangle_type_expr(p));
             }
             s.push_str("_to_");
-            s.push_str(&mangle_type_expr(ret));
+            if let Some(r) = ret {
+                s.push_str(&mangle_type_expr(r));
+            } else {
+                s.push_str("unit");
+            }
             s
         }
         TypeExprKind::Error => "err".to_string(),
@@ -44,12 +61,31 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
 /// Returns `true` if `program` contains any high-level constructs that require lowering
 /// (enums, traits, impls, inline mods, generics, closures, path calls, method calls, match, try, if/block exprs).
 pub fn program_needs_lowering(program: &Program) -> bool {
+    // Programs using normative spec effects/type-aliases/fails/needs or builtin generic collections
+    // (`Vec`, `Map`, `Set`, `Iter`, `IterMut`, `IntoIter` not defined as user structs) are checked
+    // directly by ichor-typeck.
+    let defined_structs: HashSet<&str> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(s) => Some(s.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if program.items.iter().any(|item| {
+        matches!(item, Item::Effect(_) | Item::TypeAlias(_))
+            || matches!(item, Item::Function(f) if !f.fails.is_empty() || !f.needs.is_empty()
+                || f.params.iter().any(|p| type_uses_builtin_collection(&p.ty, &defined_structs))
+                || f.return_type.as_ref().is_some_and(|t| type_uses_builtin_collection(t, &defined_structs)))
+    }) {
+        return false;
+    }
     for item in &program.items {
         match item {
             Item::Enum(_) | Item::Trait(_) | Item::Impl(_) | Item::Mod(_) => return true,
-            Item::Struct(s) if !s.type_params.is_empty() => return true,
+            Item::Struct(s) if !s.generics.is_empty() => return true,
             Item::Function(f) => {
-                if !f.type_params.is_empty() || block_needs_lowering(&f.body) {
+                if !f.generics.is_empty() || block_needs_lowering(&f.body) {
                     return true;
                 }
                 if f.params.iter().any(|p| type_expr_needs_lowering(&p.ty)) {
@@ -74,6 +110,44 @@ pub fn program_needs_lowering(program: &Program) -> bool {
     false
 }
 
+fn type_uses_builtin_collection(ty: &TypeExpr, defined_structs: &HashSet<&str>) -> bool {
+    match &ty.kind {
+        TypeExprKind::Generic { name, args } => {
+            if matches!(
+                name.as_str(),
+                "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter"
+            ) && !defined_structs.contains(name.as_str())
+            {
+                return true;
+            }
+            args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_uses_builtin_collection(t, defined_structs),
+                TypeArg::ConstInt(_) => false,
+            })
+        }
+        TypeExprKind::Ref { inner, .. }
+        | TypeExprKind::RawPtr { inner, .. }
+        | TypeExprKind::Box(inner)
+        | TypeExprKind::Slice(inner)
+        | TypeExprKind::Array { elem: inner, .. }
+        | TypeExprKind::Simd { elem: inner, .. } => {
+            type_uses_builtin_collection(inner, defined_structs)
+        }
+        TypeExprKind::Tuple(elems) => elems
+            .iter()
+            .any(|e| type_uses_builtin_collection(e, defined_structs)),
+        TypeExprKind::FnPtr { params, ret } => {
+            params
+                .iter()
+                .any(|p| type_uses_builtin_collection(p, defined_structs))
+                || ret
+                    .as_ref()
+                    .is_some_and(|r| type_uses_builtin_collection(r, defined_structs))
+        }
+        _ => false,
+    }
+}
+
 fn type_expr_needs_lowering(ty: &TypeExpr) -> bool {
     match &ty.kind {
         TypeExprKind::Generic { .. } => true,
@@ -84,7 +158,8 @@ fn type_expr_needs_lowering(ty: &TypeExpr) -> bool {
             type_expr_needs_lowering(elem)
         }
         TypeExprKind::FnPtr { params, ret } => {
-            params.iter().any(type_expr_needs_lowering) || type_expr_needs_lowering(ret)
+            params.iter().any(type_expr_needs_lowering)
+                || ret.as_ref().map(|r| type_expr_needs_lowering(r)).unwrap_or(false)
         }
         _ => false,
     }
@@ -93,7 +168,7 @@ fn type_expr_needs_lowering(ty: &TypeExpr) -> bool {
 fn block_needs_lowering(b: &Block) -> bool {
     for s in &b.stmts {
         match &s.kind {
-            StmtKind::Let { ty, init, .. } => {
+            StmtKind::Let { ty, init, .. } | StmtKind::LetPat { ty, init, .. } => {
                 if ty.as_ref().map(type_expr_needs_lowering).unwrap_or(false)
                     || expr_needs_lowering(init)
                 {
@@ -156,7 +231,7 @@ fn expr_needs_lowering(e: &Expr) -> bool {
         | ExprKind::MethodCall { .. }
         | ExprKind::EnumVariant { .. }
         | ExprKind::Match { .. }
-        | ExprKind::Try(_)
+        | ExprKind::TryOp(_)
         | ExprKind::CallExpr { .. }
         | ExprKind::BlockExpr(_)
         | ExprKind::IfExpr { .. } => true,
@@ -237,10 +312,10 @@ impl LowerCtx {
                 Item::Trait(t) => {
                     self.traits.insert(t.name.clone(), t);
                 }
-                Item::Struct(s) if !s.type_params.is_empty() => {
+                Item::Struct(s) if !s.generics.is_empty() => {
                     self.generic_structs.insert(s.name.clone(), s);
                 }
-                Item::Enum(e) if !e.type_params.is_empty() => {
+                Item::Enum(e) if !e.generics.is_empty() => {
                     let vnames: HashSet<String> =
                         e.variants.iter().map(|v| v.name.clone()).collect();
                     self.generic_enum_variants.insert(e.name.clone(), vnames);
@@ -253,14 +328,15 @@ impl LowerCtx {
                     self.mono_enums.insert(e.name.clone());
                     concrete_items.push(Item::Enum(e));
                 }
-                Item::Function(f) if !f.type_params.is_empty() => {
+                Item::Function(f) if !f.generics.is_empty() => {
                     self.generic_fns.insert(f.name.clone(), f);
                 }
                 Item::Impl(imp) => {
-                    if !imp.type_params.is_empty() {
-                        if let Some(ref tn) = imp.trait_name {
+                    if !imp.generics.is_empty() {
+                        if let Some(ref tr) = imp.trait_ref {
+                            let tn = base_type_name(tr);
                             let base = base_type_name(&imp.target_type);
-                            self.implemented_traits.insert((base, tn.clone()));
+                            self.implemented_traits.insert((base, tn));
                         }
                         self.generic_impls.push(imp);
                     } else {
@@ -302,14 +378,14 @@ impl LowerCtx {
                     }
                     Item::Enum(e) => {
                         for v in &mut e.variants {
-                            match &mut v.fields {
-                                EnumVariantFields::Unit => {}
-                                EnumVariantFields::Tuple(ts) => {
+                            match &mut v.kind {
+                                VariantKind::Unit => {}
+                                VariantKind::Tuple(ts) => {
                                     for t in ts {
                                         self.rewrite_type_expr(t, &mut new_items);
                                     }
                                 }
-                                EnumVariantFields::Struct(fs) => {
+                                VariantKind::Struct(fs) => {
                                     for f in fs {
                                         self.rewrite_type_expr(&mut f.ty, &mut new_items);
                                     }
@@ -399,50 +475,55 @@ impl LowerCtx {
             .collect();
 
         // Validate trait impl and inject default methods
-        if let Some(ref trait_name) = imp.trait_name {
+        if let Some(ref tr) = imp.trait_ref {
+            let trait_name = base_type_name(tr);
             self.implemented_traits
                 .insert((target_name.clone(), trait_name.clone()));
-            if let Some(trait_def) = self.traits.get(trait_name).cloned() {
+            if let Some(trait_def) = self.traits.get(&trait_name).cloned() {
                 let impl_method_map: HashMap<String, &FnDef> =
                     methods.iter().map(|m| (m.name.clone(), m)).collect();
                 let mut defaults_to_add = Vec::new();
                 for tm in &trait_def.methods {
-                    if let Some(found) = impl_method_map.get(&tm.name) {
-                        if found.params.len() != tm.params.len() {
+                    if let Some(found) = impl_method_map.get(&tm.sig.name) {
+                        if found.params.len() != tm.sig.params.len() {
                             self.errors.push(Diagnostic::error(
                                 "E0251",
                                 format!(
                                     "method `{}` in `impl {} for {}` has {} parameter(s), but trait `{}` declares {}",
-                                    tm.name,
+                                    tm.sig.name,
                                     trait_name,
                                     target_name,
                                     found.params.len(),
                                     trait_name,
-                                    tm.params.len()
+                                    tm.sig.params.len()
                                 ),
                                 found.span,
                             ));
                         }
                     } else if let Some(ref def_body) = tm.default_body {
                         let def_fn = FnDef {
-                            visibility: Visibility::Public,
-                            attrs: Vec::new(),
-                            is_unsafe: false,
-                            is_async: false,
-                            name: tm.name.clone(),
-                            type_params: Vec::new(),
-                            params: tm.params.clone(),
-                            return_type: tm.return_type.clone(),
+                            visibility: Visibility::Pub,
+                            attrs: tm.sig.attrs.clone(),
+                            is_unsafe: tm.sig.is_unsafe,
+                            is_async: tm.sig.is_async,
+                            is_const: tm.sig.is_const,
+                            name: tm.sig.name.clone(),
+                            generics: Vec::new(),
+                            params: tm.sig.params.clone(),
+                            return_type: tm.sig.return_type.clone(),
+                            fails: tm.sig.fails.clone(),
+                            needs: tm.sig.needs.clone(),
+                            where_bounds: tm.sig.where_bounds.clone(),
                             body: def_body.clone(),
                             span: tm.span,
                         };
                         defaults_to_add.push(subst_fn_def(&def_fn, &self_subst));
                     } else {
                         self.errors.push(Diagnostic::error(
-                            "E0250",
+                            "E0246",
                             format!(
                                 "missing method `{}` in `impl {} for {}`",
-                                tm.name, trait_name, target_name
+                                tm.sig.name, trait_name, target_name
                             ),
                             imp.span,
                         ));
@@ -451,7 +532,7 @@ impl LowerCtx {
                 methods.extend(defaults_to_add);
             } else {
                 self.errors.push(Diagnostic::error(
-                    "E0250",
+                    "E0246",
                     format!("undefined trait `{}`", trait_name),
                     imp.span,
                 ));
@@ -481,7 +562,7 @@ impl LowerCtx {
         let synthetic = TypeExpr {
             kind: TypeExprKind::Generic {
                 name: name.to_string(),
-                args: args.to_vec(),
+                args: args.iter().cloned().map(TypeArg::Type).collect(),
             },
             span,
         };
@@ -491,14 +572,15 @@ impl LowerCtx {
             if !self.mono_structs.contains(&mangled) {
                 self.mono_structs.insert(mangled.clone());
                 let mut subst = HashMap::new();
-                for (tp, arg) in gstruct.type_params.iter().zip(args.iter()) {
-                    subst.insert(tp.clone(), arg.clone());
+                for (tp, arg) in gstruct.generics.iter().zip(args.iter()) {
+                    subst.insert(tp.name().to_string(), arg.clone());
                 }
                 let mut concrete = StructDef {
                     visibility: gstruct.visibility,
                     name: mangled.clone(),
-                    type_params: Vec::new(),
+                    generics: Vec::new(),
                     attrs: gstruct.attrs.clone(),
+                    kind: gstruct.kind.clone(),
                     fields: gstruct
                         .fields
                         .iter()
@@ -524,24 +606,24 @@ impl LowerCtx {
             if !self.mono_enums.contains(&mangled) {
                 self.mono_enums.insert(mangled.clone());
                 let mut subst = HashMap::new();
-                for (tp, arg) in genum.type_params.iter().zip(args.iter()) {
-                    subst.insert(tp.clone(), arg.clone());
+                for (tp, arg) in genum.generics.iter().zip(args.iter()) {
+                    subst.insert(tp.name().to_string(), arg.clone());
                 }
                 let mut variants = Vec::new();
                 let mut vnames = HashSet::new();
                 for v in &genum.variants {
                     vnames.insert(v.name.clone());
-                    let fields = match &v.fields {
-                        EnumVariantFields::Unit => EnumVariantFields::Unit,
-                        EnumVariantFields::Tuple(ts) => {
+                    let kind = match &v.kind {
+                        VariantKind::Unit => VariantKind::Unit,
+                        VariantKind::Tuple(ts) => {
                             let mut mapped: Vec<TypeExpr> =
                                 ts.iter().map(|t| subst_type_expr(t, &subst)).collect();
                             for t in &mut mapped {
                                 self.rewrite_type_expr(t, new_items);
                             }
-                            EnumVariantFields::Tuple(mapped)
+                            VariantKind::Tuple(mapped)
                         }
-                        EnumVariantFields::Struct(fs) => {
+                        VariantKind::Struct(fs) => {
                             let mut mapped: Vec<FieldDef> = fs
                                 .iter()
                                 .map(|f| {
@@ -555,12 +637,12 @@ impl LowerCtx {
                                     }
                                 })
                                 .collect();
-                            EnumVariantFields::Struct(std::mem::take(&mut mapped))
+                            VariantKind::Struct(std::mem::take(&mut mapped))
                         }
                     };
-                    variants.push(EnumVariantDef {
+                    variants.push(VariantDef {
                         name: v.name.clone(),
-                        fields,
+                        kind,
                         span: v.span,
                     });
                 }
@@ -568,7 +650,8 @@ impl LowerCtx {
                 new_items.push(Item::Enum(EnumDef {
                     visibility: genum.visibility,
                     name: mangled.clone(),
-                    type_params: Vec::new(),
+                    generics: Vec::new(),
+                    attrs: genum.attrs.clone(),
                     variants,
                     span: genum.span,
                 }));
@@ -594,9 +677,10 @@ impl LowerCtx {
             .cloned()
             .collect();
         for imp in matching {
-            if let Some(ref tn) = imp.trait_name {
+            if let Some(ref tr) = imp.trait_ref {
+                let tn = base_type_name(tr);
                 self.implemented_traits
-                    .insert((mangled_target.to_string(), tn.clone()));
+                    .insert((mangled_target.to_string(), tn));
             }
             let fns = self.lower_impl(&imp, subst);
             for f in fns {
@@ -608,12 +692,15 @@ impl LowerCtx {
     fn rewrite_type_expr(&mut self, ty: &mut TypeExpr, new_items: &mut Vec<Item>) {
         match &mut ty.kind {
             TypeExprKind::Generic { name, args } => {
+                let mut type_args = Vec::new();
                 for a in args.iter_mut() {
-                    self.rewrite_type_expr(a, new_items);
+                    if let TypeArg::Type(t) = a {
+                        self.rewrite_type_expr(t, new_items);
+                        type_args.push(t.clone());
+                    }
                 }
                 let name_c = name.clone();
-                let args_c = args.clone();
-                let mangled = self.instantiate_generic_type(&name_c, &args_c, ty.span, new_items);
+                let mangled = self.instantiate_generic_type(&name_c, &type_args, ty.span, new_items);
                 ty.kind = TypeExprKind::Named(mangled);
             }
             TypeExprKind::Ref { inner, .. }
@@ -626,7 +713,9 @@ impl LowerCtx {
                 for p in params {
                     self.rewrite_type_expr(p, new_items);
                 }
-                self.rewrite_type_expr(ret, new_items);
+                if let Some(r) = ret {
+                    self.rewrite_type_expr(r, new_items);
+                }
             }
             _ => {}
         }
@@ -654,6 +743,13 @@ impl LowerCtx {
                     if let Some(t) = inferred {
                         local_env.insert(name.clone(), t);
                     }
+                }
+                StmtKind::LetPat { ty, init, .. } => {
+                    if let Some(ref mut t) = ty {
+                        self.rewrite_type_expr(t, new_items);
+                    }
+                    let exp = ty.clone();
+                    self.rewrite_expr(init, &mut local_env, exp.as_ref(), new_items);
                 }
                 StmtKind::Assign { target, value } => {
                     self.rewrite_expr(target, &mut local_env, None, new_items);
@@ -690,6 +786,42 @@ impl LowerCtx {
         }
         if let Some(ref mut tail) = block.tail_expr {
             self.rewrite_expr(tail, &mut local_env, expected_ret, new_items);
+        } else if let Some(last) = block.stmts.last() {
+            let promote = matches!(
+                &last.kind,
+                StmtKind::If {
+                    then_block,
+                    else_block: Some(eb),
+                    ..
+                } if then_block.tail_expr.is_some() || eb.tail_expr.is_some()
+            );
+            if promote {
+                if let Some(Stmt {
+                    kind:
+                        StmtKind::If {
+                            cond,
+                            then_block,
+                            else_block: Some(eb),
+                        },
+                    span,
+                }) = block.stmts.pop()
+                {
+                    let eb_span = eb.span;
+                    block.tail_expr = Some(Box::new(Expr {
+                        id: self.alloc_id(),
+                        kind: ExprKind::IfExpr {
+                            cond: Box::new(cond),
+                            then_block,
+                            else_branch: Some(Box::new(Expr {
+                                id: self.alloc_id(),
+                                kind: ExprKind::BlockExpr(eb),
+                                span: eb_span,
+                            })),
+                        },
+                        span,
+                    }));
+                }
+            }
         }
     }
 
@@ -706,7 +838,7 @@ impl LowerCtx {
             | ExprKind::Borrow { expr: inner, .. }
             | ExprKind::Deref(inner)
             | ExprKind::FieldAccess { base: inner, .. }
-            | ExprKind::Try(inner)
+            | ExprKind::TryOp(inner)
             | ExprKind::Await(inner) => {
                 self.rewrite_expr(inner, env, None, new_items);
             }
@@ -736,12 +868,12 @@ impl LowerCtx {
             ExprKind::IfExpr {
                 cond,
                 then_block,
-                else_block,
+                else_branch,
             } => {
                 self.rewrite_expr(cond, env, None, new_items);
                 self.rewrite_block(then_block, env, expected, new_items);
-                if let Some(eb) = else_block {
-                    self.rewrite_block(eb, env, expected, new_items);
+                if let Some(eb) = else_branch {
+                    self.rewrite_expr(eb, env, expected, new_items);
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -830,7 +962,39 @@ impl LowerCtx {
                     }
                 }
             },
-            ExprKind::PathCall { path, args } => {
+            ExprKind::PathExpr(path) => {
+                if path.len() == 2 {
+                    let head = path[0].clone();
+                    let tail = path[1].clone();
+                    let is_concrete_enum = self
+                        .enum_variants
+                        .get(&head)
+                        .map(|vs| vs.contains(&tail))
+                        .unwrap_or(false);
+                    let is_generic_enum = self
+                        .generic_enum_variants
+                        .get(&head)
+                        .map(|vs| vs.contains(&tail))
+                        .unwrap_or(false);
+                    if is_concrete_enum {
+                        expr.kind = ExprKind::EnumVariant {
+                            enum_name: Some(head),
+                            variant: tail,
+                            fields: EnumVariantInit::Unit,
+                        };
+                    } else if is_generic_enum {
+                        let resolved_enum = self.resolve_generic_enum_for_variant(
+                            &head, &tail, &[], env, expected, span, new_items,
+                        );
+                        expr.kind = ExprKind::EnumVariant {
+                            enum_name: resolved_enum,
+                            variant: tail,
+                            fields: EnumVariantInit::Unit,
+                        };
+                    }
+                }
+            }
+            ExprKind::PathCall { path, args, .. } => {
                 for a in args.iter_mut() {
                     self.rewrite_expr(a, env, None, new_items);
                 }
@@ -927,11 +1091,39 @@ impl LowerCtx {
                         return;
                     }
                 }
+                // Check capturing closure call: `let f = |x| x + cap; f(12)` -> `__closure_env_N__call(&f, 12)`
+                if let Some(TypeExpr {
+                    kind: TypeExprKind::Named(sname),
+                    ..
+                }) = env.get(callee)
+                {
+                    if sname.starts_with("__closure_env_") {
+                        let call_fn = format!("{}__call", sname);
+                        let env_arg = Expr {
+                            id: self.alloc_id(),
+                            kind: ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(Expr {
+                                    id: self.alloc_id(),
+                                    kind: ExprKind::Ident(callee.clone()),
+                                    span,
+                                }),
+                            },
+                            span,
+                        };
+                        let mut new_args = Vec::with_capacity(args.len() + 1);
+                        new_args.push(env_arg);
+                        new_args.extend(std::mem::take(args));
+                        *callee = call_fn;
+                        *args = new_args;
+                        return;
+                    }
+                }
                 // Check generic function instantiation
                 if let Some(gfn) = self.generic_fns.get(callee).cloned() {
                     let inferred_args =
                         self.infer_fn_type_args(&gfn, type_args, args, env, span);
-                    if inferred_args.len() == gfn.type_params.len() {
+                    if inferred_args.len() == gfn.generics.len() {
                         let mangled =
                             self.instantiate_generic_fn(&gfn, &inferred_args, span, new_items);
                         *callee = mangled;
@@ -941,30 +1133,26 @@ impl LowerCtx {
             }
             ExprKind::Closure {
                 params,
-                return_type,
                 body,
             } => {
-                for p in params.iter_mut() {
-                    if let Some(ref mut t) = p.ty {
+                for (_, opt_t) in params.iter_mut() {
+                    if let Some(ref mut t) = opt_t {
                         self.rewrite_type_expr(t, new_items);
                     }
                 }
-                if let Some(ref mut rt) = return_type {
-                    self.rewrite_type_expr(rt, new_items);
-                }
                 let mut inner_env = env.clone();
-                for p in params.iter() {
-                    let pty = p.ty.clone().unwrap_or(TypeExpr {
+                for (pname, opt_t) in params.iter() {
+                    let pty = opt_t.clone().unwrap_or(TypeExpr {
                         kind: TypeExprKind::Named("i64".to_string()),
-                        span: p.span,
+                        span,
                     });
-                    inner_env.insert(p.name.clone(), pty);
+                    inner_env.insert(pname.clone(), pty);
                 }
-                self.rewrite_expr(body, &mut inner_env, return_type.as_ref(), new_items);
+                self.rewrite_expr(body, &mut inner_env, None, new_items);
 
                 // Collect captured local variables from enclosing `env`
                 let param_names: HashSet<String> =
-                    params.iter().map(|p| p.name.clone()).collect();
+                    params.iter().map(|(n, _)| n.clone()).collect();
                 let mut free_vars: Vec<String> = Vec::new();
                 collect_free_vars(body, &param_names, env, &mut free_vars);
 
@@ -976,34 +1164,32 @@ impl LowerCtx {
                     Some(TypeExpr {
                         kind: TypeExprKind::FnPtr { params: ep, ret: er },
                         ..
-                    }) => (Some(ep.clone()), Some(er.as_ref().clone())),
+                    }) => (Some(ep.clone()), er.as_ref().map(|r| r.as_ref().clone())),
                     _ => (None, None),
                 };
 
                 let concrete_params: Vec<Param> = params
                     .iter()
                     .enumerate()
-                    .map(|(idx, p)| {
-                        let ty = p
-                            .ty
+                    .map(|(idx, (pname, opt_t))| {
+                        let ty = opt_t
                             .clone()
                             .or_else(|| exp_params.as_ref().and_then(|ep| ep.get(idx).cloned()))
                             .unwrap_or(TypeExpr {
                                 kind: TypeExprKind::Named("i64".to_string()),
-                                span: p.span,
+                                span,
                             });
                         Param {
-                            name: p.name.clone(),
+                            name: pname.clone(),
                             mutable: false,
+                            mode: ParamMode::Borrow,
                             ty,
-                            span: p.span,
+                            span,
                         }
                     })
                     .collect();
 
-                let ret_ty = return_type
-                    .clone()
-                    .or(exp_ret)
+                let ret_ty = exp_ret
                     .or_else(|| self.quick_infer_type(body, &inner_env))
                     .unwrap_or(TypeExpr {
                         kind: TypeExprKind::Named("i64".to_string()),
@@ -1019,10 +1205,14 @@ impl LowerCtx {
                         attrs: Vec::new(),
                         is_unsafe: false,
                         is_async: false,
+                        is_const: false,
                         name: fn_name.clone(),
-                        type_params: Vec::new(),
+                        generics: Vec::new(),
                         params: concrete_params,
                         return_type: Some(ret_ty),
+                        fails: Vec::new(),
+                        needs: Vec::new(),
+                        where_bounds: Vec::new(),
                         body: Block {
                             stmts: Vec::new(),
                             tail_expr: Some(Box::new(body_expr)),
@@ -1064,8 +1254,9 @@ impl LowerCtx {
                     new_items.push(Item::Struct(StructDef {
                         visibility: Visibility::Private,
                         name: env_struct_name.clone(),
-                        type_params: Vec::new(),
+                        generics: Vec::new(),
                         attrs: StructAttrs::default(),
+                        kind: StructKind::Named,
                         fields: struct_fields,
                         span,
                     }));
@@ -1076,6 +1267,7 @@ impl LowerCtx {
                     let mut call_params = vec![Param {
                         name: "__env".to_string(),
                         mutable: false,
+                        mode: ParamMode::Borrow,
                         ty: TypeExpr {
                             kind: TypeExprKind::Ref {
                                 mutable: false,
@@ -1097,10 +1289,14 @@ impl LowerCtx {
                         attrs: Vec::new(),
                         is_unsafe: false,
                         is_async: false,
+                        is_const: false,
                         name: call_fn_name,
-                        type_params: Vec::new(),
+                        generics: Vec::new(),
                         params: call_params,
                         return_type: Some(ret_ty),
+                        fails: Vec::new(),
+                        needs: Vec::new(),
+                        where_bounds: Vec::new(),
                         body: Block {
                             stmts: Vec::new(),
                             tail_expr: Some(Box::new(rewritten_body)),
@@ -1162,7 +1358,7 @@ impl LowerCtx {
         if !explicit.is_empty() {
             return explicit.to_vec();
         }
-        let tp_set: HashSet<&str> = gfn.type_params.iter().map(|g| g.name.as_str()).collect();
+        let tp_set: HashSet<&str> = gfn.generics.iter().map(|g| g.name()).collect();
         let mut inferred: HashMap<String, TypeExpr> = HashMap::new();
         for (param, arg) in gfn.params.iter().zip(args.iter()) {
             if let Some(arg_ty) = self.quick_infer_type(arg, env) {
@@ -1170,8 +1366,8 @@ impl LowerCtx {
             }
         }
         let mut out = Vec::new();
-        for tp in &gfn.type_params {
-            if let Some(t) = inferred.get(&tp.name) {
+        for tp in &gfn.generics {
+            if let Some(t) = inferred.get(tp.name()) {
                 out.push(t.clone());
             }
         }
@@ -1192,21 +1388,25 @@ impl LowerCtx {
         }
 
         // Validate trait bounds on generic parameters
-        for (gp, ta) in gfn.type_params.iter().zip(type_args.iter()) {
+        for (gp, ta) in gfn.generics.iter().zip(type_args.iter()) {
             let ta_name = mangle_type_expr(ta);
-            for bound in &gp.bounds {
-                if !self
-                    .implemented_traits
-                    .contains(&(ta_name.clone(), bound.clone()))
-                {
-                    self.errors.push(Diagnostic::error(
-                        "E0252",
-                        format!(
-                            "type `{}` does not implement trait `{}` required by `{}`",
-                            ta_name, bound, gfn.name
-                        ),
-                        call_span,
-                    ));
+            if let GenericParam::Type { bounds, .. } = gp {
+                for bound_path in bounds {
+                    if let Some(bound) = bound_path.last() {
+                        if !self
+                            .implemented_traits
+                            .contains(&(ta_name.clone(), bound.clone()))
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "E0252",
+                                format!(
+                                    "type `{}` does not implement trait `{}` required by `{}`",
+                                    ta_name, bound, gfn.name
+                                ),
+                                call_span,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1214,12 +1414,12 @@ impl LowerCtx {
         if !self.mono_fns.contains(&mangled) {
             self.mono_fns.insert(mangled.clone());
             let mut subst = HashMap::new();
-            for (gp, ta) in gfn.type_params.iter().zip(type_args.iter()) {
-                subst.insert(gp.name.clone(), ta.clone());
+            for (gp, ta) in gfn.generics.iter().zip(type_args.iter()) {
+                subst.insert(gp.name().to_string(), ta.clone());
             }
             let mut concrete = subst_fn_def(gfn, &subst);
             concrete.name = mangled.clone();
-            concrete.type_params.clear();
+            concrete.generics.clear();
             new_items.push(Item::Function(concrete));
         }
         mangled
@@ -1299,7 +1499,9 @@ impl LowerCtx {
     fn renumber_block(&mut self, b: &mut Block) {
         for s in &mut b.stmts {
             match &mut s.kind {
-                StmtKind::Let { init, .. } => self.renumber_expr(init),
+                StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+                    self.renumber_expr(init)
+                }
                 StmtKind::Assign { target, value } => {
                     self.renumber_expr(target);
                     self.renumber_expr(value);
@@ -1342,7 +1544,7 @@ impl LowerCtx {
             | ExprKind::Deref(expr)
             | ExprKind::FieldAccess { base: expr, .. }
             | ExprKind::Cast { expr, .. }
-            | ExprKind::Try(expr)
+            | ExprKind::TryOp(expr)
             | ExprKind::Await(expr) => self.renumber_expr(expr),
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
@@ -1404,12 +1606,12 @@ impl LowerCtx {
             ExprKind::IfExpr {
                 cond,
                 then_block,
-                else_block,
+                else_branch,
             } => {
                 self.renumber_expr(cond);
                 self.renumber_block(then_block);
-                if let Some(eb) = else_block {
-                    self.renumber_block(eb);
+                if let Some(eb) = else_branch {
+                    self.renumber_expr(eb);
                 }
             }
             ExprKind::ArrayRepeat { value, .. } => self.renumber_expr(value),
@@ -1462,7 +1664,13 @@ fn subst_type_expr(ty: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr
         TypeExprKind::Generic { name, args } => TypeExpr {
             kind: TypeExprKind::Generic {
                 name: name.clone(),
-                args: args.iter().map(|a| subst_type_expr(a, subst)).collect(),
+                args: args
+                    .iter()
+                    .map(|a| match a {
+                        TypeArg::Type(t) => TypeArg::Type(subst_type_expr(t, subst)),
+                        TypeArg::ConstInt(n) => TypeArg::ConstInt(*n),
+                    })
+                    .collect(),
             },
             span: ty.span,
         },
@@ -1501,11 +1709,19 @@ fn subst_type_expr(ty: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr
         TypeExprKind::FnPtr { params, ret } => TypeExpr {
             kind: TypeExprKind::FnPtr {
                 params: params.iter().map(|p| subst_type_expr(p, subst)).collect(),
-                ret: Box::new(subst_type_expr(ret, subst)),
+                ret: ret.as_ref().map(|r| Box::new(subst_type_expr(r, subst))),
             },
             span: ty.span,
         },
-        TypeExprKind::Unit | TypeExprKind::Error => ty.clone(),
+        TypeExprKind::Tuple(elems) => TypeExpr {
+            kind: TypeExprKind::Tuple(elems.iter().map(|e| subst_type_expr(e, subst)).collect()),
+            span: ty.span,
+        },
+        TypeExprKind::Slice(inner) => TypeExpr {
+            kind: TypeExprKind::Slice(Box::new(subst_type_expr(inner, subst))),
+            span: ty.span,
+        },
+        TypeExprKind::Path(_) | TypeExprKind::Unit | TypeExprKind::Error => ty.clone(),
     }
 }
 
@@ -1515,19 +1731,24 @@ fn subst_fn_def(f: &FnDef, subst: &HashMap<String, TypeExpr>) -> FnDef {
         attrs: f.attrs.clone(),
         is_unsafe: f.is_unsafe,
         is_async: f.is_async,
+        is_const: f.is_const,
         name: f.name.clone(),
-        type_params: f.type_params.clone(),
+        generics: f.generics.clone(),
         params: f
             .params
             .iter()
             .map(|p| Param {
                 name: p.name.clone(),
                 mutable: p.mutable,
+                mode: p.mode,
                 ty: subst_type_expr(&p.ty, subst),
                 span: p.span,
             })
             .collect(),
         return_type: f.return_type.as_ref().map(|r| subst_type_expr(r, subst)),
+        fails: f.fails.iter().map(|t| subst_type_expr(t, subst)).collect(),
+        needs: f.needs.clone(),
+        where_bounds: f.where_bounds.clone(),
         body: subst_block(&f.body, subst),
         span: f.span,
     }
@@ -1548,6 +1769,11 @@ fn subst_block(b: &Block, subst: &HashMap<String, TypeExpr>) -> Block {
                     } => StmtKind::Let {
                         name: name.clone(),
                         mutable: *mutable,
+                        ty: ty.as_ref().map(|t| subst_type_expr(t, subst)),
+                        init: subst_expr(init, subst),
+                    },
+                    StmtKind::LetPat { pat, ty, init } => StmtKind::LetPat {
+                        pat: pat.clone(),
                         ty: ty.as_ref().map(|t| subst_type_expr(t, subst)),
                         init: subst_expr(init, subst),
                     },
@@ -1626,8 +1852,19 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             method: method.clone(),
             args: args.iter().map(|a| subst_expr(a, subst)).collect(),
         },
-        ExprKind::PathCall { path, args } => ExprKind::PathCall {
+        ExprKind::PathCall {
+            path,
+            type_args,
+            args,
+        } => ExprKind::PathCall {
             path: path.clone(),
+            type_args: type_args
+                .iter()
+                .map(|a| match a {
+                    TypeArg::Type(t) => TypeArg::Type(subst_type_expr(t, subst)),
+                    TypeArg::ConstInt(n) => TypeArg::ConstInt(*n),
+                })
+                .collect(),
             args: args.iter().map(|a| subst_expr(a, subst)).collect(),
         },
         ExprKind::StructLit {
@@ -1685,39 +1922,33 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             arms: arms
                 .iter()
                 .map(|a| MatchArm {
-                    pattern: a.pattern.clone(),
+                    pat: a.pat.clone(),
                     guard: a.guard.as_ref().map(|g| subst_expr(g, subst)),
                     body: subst_expr(&a.body, subst),
                     span: a.span,
                 })
                 .collect(),
         },
-        ExprKind::Try(inner) => ExprKind::Try(Box::new(subst_expr(inner, subst))),
+        ExprKind::TryOp(inner) => ExprKind::TryOp(Box::new(subst_expr(inner, subst))),
         ExprKind::Closure {
             params,
-            return_type,
             body,
         } => ExprKind::Closure {
             params: params
                 .iter()
-                .map(|p| ClosureParam {
-                    name: p.name.clone(),
-                    ty: p.ty.as_ref().map(|t| subst_type_expr(t, subst)),
-                    span: p.span,
-                })
+                .map(|(n, opt_t)| (n.clone(), opt_t.as_ref().map(|t| subst_type_expr(t, subst))))
                 .collect(),
-            return_type: return_type.as_ref().map(|t| subst_type_expr(t, subst)),
             body: Box::new(subst_expr(body, subst)),
         },
         ExprKind::BlockExpr(b) => ExprKind::BlockExpr(subst_block(b, subst)),
         ExprKind::IfExpr {
             cond,
             then_block,
-            else_block,
+            else_branch,
         } => ExprKind::IfExpr {
             cond: Box::new(subst_expr(cond, subst)),
             then_block: subst_block(then_block, subst),
-            else_block: else_block.as_ref().map(|eb| subst_block(eb, subst)),
+            else_branch: else_branch.as_ref().map(|eb| Box::new(subst_expr(eb, subst))),
         },
         ExprKind::FieldAccess { base, field } => ExprKind::FieldAccess {
             base: Box::new(subst_expr(base, subst)),
@@ -1766,7 +1997,7 @@ fn collect_free_vars(
         | ExprKind::Deref(expr)
         | ExprKind::FieldAccess { base: expr, .. }
         | ExprKind::Cast { expr, .. }
-        | ExprKind::Try(expr)
+        | ExprKind::TryOp(expr)
         | ExprKind::Await(expr) => collect_free_vars(expr, bound, outer_env, out),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Index {
@@ -1826,7 +2057,7 @@ fn collect_free_vars(
         ExprKind::IfExpr {
             cond,
             then_block,
-            else_block,
+            else_branch,
         } => {
             collect_free_vars(cond, bound, outer_env, out);
             let t_expr = Expr {
@@ -1835,13 +2066,8 @@ fn collect_free_vars(
                 span: then_block.span,
             };
             collect_free_vars(&t_expr, bound, outer_env, out);
-            if let Some(eb) = else_block {
-                let e_expr = Expr {
-                    id: 0,
-                    kind: ExprKind::BlockExpr(eb.clone()),
-                    span: eb.span,
-                };
-                collect_free_vars(&e_expr, bound, outer_env, out);
+            if let Some(eb) = else_branch {
+                collect_free_vars(eb, bound, outer_env, out);
             }
         }
         _ => {}
@@ -1867,7 +2093,7 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
         | ExprKind::Deref(expr)
         | ExprKind::FieldAccess { base: expr, .. }
         | ExprKind::Cast { expr, .. }
-        | ExprKind::Try(expr)
+        | ExprKind::TryOp(expr)
         | ExprKind::Await(expr) => rewrite_captured_idents(expr, captures),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Index {
@@ -1904,7 +2130,9 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
         ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
             for s in &mut b.stmts {
                 match &mut s.kind {
-                    StmtKind::Let { init, .. } => rewrite_captured_idents(init, captures),
+                    StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+                        rewrite_captured_idents(init, captures)
+                    }
                     StmtKind::Assign { target, value } => {
                         rewrite_captured_idents(target, captures);
                         rewrite_captured_idents(value, captures);
@@ -1921,7 +2149,7 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
         ExprKind::IfExpr {
             cond,
             then_block,
-            else_block,
+            else_branch,
         } => {
             rewrite_captured_idents(cond, captures);
             let mut tb = Expr {
@@ -1933,16 +2161,8 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
             if let ExprKind::BlockExpr(new_tb) = tb.kind {
                 *then_block = new_tb;
             }
-            if let Some(eb) = else_block {
-                let mut eb_ex = Expr {
-                    id: 0,
-                    kind: ExprKind::BlockExpr(eb.clone()),
-                    span: eb.span,
-                };
-                rewrite_captured_idents(&mut eb_ex, captures);
-                if let ExprKind::BlockExpr(new_eb) = eb_ex.kind {
-                    *eb = new_eb;
-                }
+            if let Some(eb) = else_branch {
+                rewrite_captured_idents(eb, captures);
             }
         }
         _ => {}

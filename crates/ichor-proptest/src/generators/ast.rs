@@ -124,8 +124,9 @@ fn gen_struct(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> StructDef {
     StructDef {
         visibility: Visibility::Private,
         name,
-        type_params: Vec::new(),
+        generics: Vec::new(),
         attrs: StructAttrs::default(),
+        kind: StructKind::Named,
         fields,
         span: DUMMY_SPAN,
     }
@@ -136,9 +137,11 @@ fn gen_fn(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> FnDef {
     let n_params = rng.gen_inclusive_usize(0, cfg.max_params);
     let mut params = Vec::with_capacity(n_params);
     for p_idx in 0..n_params {
+        let mutable = rng.next_bool();
         params.push(Param {
             name: format!("p_{}", p_idx),
-            mutable: rng.next_bool(),
+            mutable,
+            mode: if mutable { ParamMode::Mut } else { ParamMode::Borrow },
             ty: gen_type(rng, cfg.max_type_depth, cfg.max_array_len),
             span: DUMMY_SPAN,
         });
@@ -152,12 +155,16 @@ fn gen_fn(rng: &mut TestRng, cfg: &AstGenConfig, idx: usize) -> FnDef {
     FnDef {
         visibility: Visibility::Private,
         attrs: Vec::new(),
+        is_const: false,
         is_unsafe: false,
         is_async: false,
         name,
-        type_params: Vec::new(),
+        generics: Vec::new(),
         params,
         return_type,
+        fails: Vec::new(),
+        needs: Vec::new(),
+        where_bounds: Vec::new(),
         body,
         span: DUMMY_SPAN,
     }

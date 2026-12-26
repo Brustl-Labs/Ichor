@@ -1,6 +1,31 @@
 // Positive fixture: Chapter 2.7 & 9.1 — Unambiguous unparenthesized trailing closures in
 // `if`, `while`, `for`, and `match` headers (eliminating Blood's header-closure trap).
 
+struct Job {
+    ready: bool
+}
+
+impl Job {
+    fn is_ready(self: Job) -> bool {
+        self.ready
+    }
+}
+
+impl Vec<Job> {
+    fn check_with(self: Vec<Job>, pred: fn() -> bool) -> bool {
+        pred()
+    }
+}
+
+fn handle_large(items: Vec<i64>) {}
+fn handle_non_negative(items: Vec<i64>) {}
+fn is_system_ready() -> bool { true }
+fn start_processing() {}
+fn run_next(mut queue: Vec<Job>) {}
+fn record(x: view i64) {}
+fn use_found(x: view i64) {}
+fn handle_missing(target: i64) {}
+
 fn exercise_all_header_closures(items: Vec<i64>, mut queue: Vec<Job>, target: i64) {
     // 1. `if` header with unparenthesized trailing closure
     if items.iter().any { |x| x > 10 } {

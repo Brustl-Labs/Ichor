@@ -1,15 +1,31 @@
 use ichor_span::Span;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Visibility {
     #[default]
     Private,
-    Public,
+    Pub,
+    PubPkg,
+    PubSuper,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Program {
-    pub items: Vec<Item>,
+impl Visibility {
+    pub fn is_public(&self) -> bool {
+        !matches!(self, Visibility::Private)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ParamMode {
+    #[default]
+    Borrow,
+    Mut,
+    Move,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,12 +33,15 @@ pub enum Item {
     Function(FnDef),
     ExternFn(ExternFnDecl),
     Static(StaticDef),
+    Const(ConstDef),
     Struct(StructDef),
     Enum(EnumDef),
     Trait(TraitDef),
     Impl(ImplDef),
     TraitImpl(TraitImplDef),
-    Mod(ModDecl),
+    Effect(EffectDef),
+    TypeAlias(TypeAliasDef),
+    Mod(ModDef),
     Import(ImportDecl),
 }
 
@@ -51,65 +70,6 @@ pub struct TraitImplDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModDecl {
-    pub visibility: Visibility,
-    pub name: String,
-    /// `None` for out-of-line `mod foo;`, `Some(items)` for inline `mod foo { ... }`.
-    pub items: Option<Vec<Item>>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct EnumDef {
-    pub visibility: Visibility,
-    pub name: String,
-    pub type_params: Vec<String>,
-    pub variants: Vec<EnumVariantDef>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct EnumVariantDef {
-    pub name: String,
-    pub fields: EnumVariantFields,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum EnumVariantFields {
-    Unit,
-    Tuple(Vec<TypeExpr>),
-    Struct(Vec<FieldDef>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TraitDef {
-    pub visibility: Visibility,
-    pub name: String,
-    pub type_params: Vec<String>,
-    pub methods: Vec<TraitMethodDef>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TraitMethodDef {
-    pub name: String,
-    pub params: Vec<Param>,
-    pub return_type: Option<TypeExpr>,
-    pub default_body: Option<Block>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImplDef {
-    pub type_params: Vec<String>,
-    pub trait_name: Option<String>,
-    pub target_type: TypeExpr,
-    pub methods: Vec<FnDef>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct ExternFnDecl {
     pub abi: String,
     pub name: String,
@@ -129,11 +89,45 @@ pub struct StaticDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ConstDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub init: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeAliasDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ImportKind {
+    #[default]
+    Simple,
+    Alias(String),
+    Glob,
+    Group(Vec<ImportDecl>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub attrs: Vec<Attribute>,
     pub path: Vec<String>,
-    /// Optional explicit symbol list for `use a::b::{x, y};`
-    pub symbols: Vec<String>,
+    pub kind: ImportKind,
     pub span: Span,
 }
 
@@ -145,6 +139,46 @@ impl ImportDecl {
                 || (a.name == "cfg" && a.args.iter().any(|arg| arg == "test"))
         })
     }
+
+    /// Returns explicit symbol names for grouped imports like `use a::b::{x, y};`.
+    pub fn symbols(&self) -> Vec<String> {
+        match &self.kind {
+            ImportKind::Group(items) => items
+                .iter()
+                .filter_map(|d| d.path.last().cloned())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GenericParam {
+    Type {
+        name: String,
+        bounds: Vec<Vec<String>>,
+        span: Span,
+    },
+    Const {
+        name: String,
+        ty: TypeExpr,
+        span: Span,
+    },
+}
+
+impl GenericParam {
+    pub fn name(&self) -> &str {
+        match self {
+            GenericParam::Type { name, .. } => name,
+            GenericParam::Const { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    ConstInt(i64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -163,14 +197,24 @@ pub struct StructAttrs {
     pub repr: ReprKind,
     pub align: Option<usize>,
     pub layout_soa: bool,
+    pub derives: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum StructKind {
+    #[default]
+    Named,
+    Tuple(Vec<TypeExpr>),
+    Unit,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
     pub visibility: Visibility,
     pub name: String,
-    pub type_params: Vec<String>,
+    pub generics: Vec<GenericParam>,
     pub attrs: StructAttrs,
+    pub kind: StructKind,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -184,6 +228,86 @@ pub struct FieldDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub attrs: StructAttrs,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantDef {
+    pub name: String,
+    pub kind: VariantKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantKind {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<FieldDef>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub supertraits: Vec<Vec<String>>,
+    pub assoc_types: Vec<String>,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub sig: FnSigDef,
+    pub default_body: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDef {
+    pub is_unsafe: bool,
+    pub generics: Vec<GenericParam>,
+    pub trait_ref: Option<TypeExpr>,
+    pub target_type: TypeExpr,
+    pub assoc_types: Vec<TypeAliasDef>,
+    pub consts: Vec<ConstDef>,
+    pub methods: Vec<FnDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectDef {
+    pub visibility: Visibility,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub operations: Vec<FnSigDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnSigDef {
+    pub attrs: Vec<Attribute>,
+    pub visibility: Visibility,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    pub is_const: bool,
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub fails: Vec<TypeExpr>,
+    pub needs: Vec<Vec<String>>,
+    pub where_bounds: Vec<(String, Vec<Vec<String>>)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Attribute {
     pub name: String,
     pub args: Vec<String>,
@@ -191,21 +315,19 @@ pub struct Attribute {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct GenericParam {
-    pub name: String,
-    pub bounds: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
-    pub visibility: Visibility,
     pub attrs: Vec<Attribute>,
+    pub visibility: Visibility,
     pub is_unsafe: bool,
     pub is_async: bool,
+    pub is_const: bool,
     pub name: String,
-    pub type_params: Vec<GenericParam>,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
+    pub fails: Vec<TypeExpr>,
+    pub needs: Vec<Vec<String>>,
+    pub where_bounds: Vec<(String, Vec<Vec<String>>)>,
     pub body: Block,
     pub span: Span,
 }
@@ -254,6 +376,7 @@ impl FnDef {
 pub struct Param {
     pub name: String,
     pub mutable: bool,
+    pub mode: ParamMode,
     pub ty: TypeExpr,
     pub span: Span,
 }
@@ -267,16 +390,83 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExprKind {
     Named(String),
-    Generic { name: String, args: Vec<TypeExpr> },
+    Path(Vec<String>),
+    Generic {
+        name: String,
+        args: Vec<TypeArg>,
+    },
     Unit,
-    Ref { mutable: bool, inner: Box<TypeExpr> },
-    RawPtr { mutable: bool, inner: Box<TypeExpr> },
+    Tuple(Vec<TypeExpr>),
+    Slice(Box<TypeExpr>),
+    FnPtr {
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
+    },
+    Ref {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
+    RawPtr {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
     Box(Box<TypeExpr>),
-    Array { elem: Box<TypeExpr>, len: usize },
-    Simd { elem: Box<TypeExpr>, lanes: usize },
-    FnPtr { params: Vec<TypeExpr>, ret: Box<TypeExpr> },
+    Array {
+        elem: Box<TypeExpr>,
+        len: usize,
+    },
+    Simd {
+        elem: Box<TypeExpr>,
+        lanes: usize,
+    },
     /// Poisoned type node emitted during parser error recovery.
     Error,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding {
+        name: String,
+        mutable: bool,
+    },
+    IntLit(i64),
+    FloatLit(f64),
+    CharLit(char),
+    StringLit(String),
+    BoolLit(bool),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    Or(Vec<Pattern>),
+    Tuple(Vec<Pattern>),
+    Slice(Vec<Pattern>),
+    Path(Vec<String>),
+    TupleVariant {
+        path: Vec<String>,
+        fields: Vec<Pattern>,
+    },
+    StructVariant {
+        path: Vec<String>,
+        fields: Vec<(String, Option<Pattern>)>,
+        has_rest: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +490,11 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         init: Expr,
     },
+    LetPat {
+        pat: Pattern,
+        ty: Option<TypeExpr>,
+        init: Expr,
+    },
     Assign {
         target: Expr,
         value: Expr,
@@ -314,11 +509,20 @@ pub enum StmtKind {
         cond: Expr,
         body: Block,
     },
+    For {
+        pat: Pattern,
+        iter: Expr,
+        body: Block,
+    },
+    Loop {
+        body: Block,
+    },
     Scope {
         body: Block,
     },
     Return(Option<Expr>),
     Break,
+    BreakVal(Option<Expr>),
     Continue,
     /// Poisoned statement node emitted during parser error recovery.
     Error,
@@ -339,48 +543,19 @@ pub enum EnumVariantInit {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct MatchArm {
-    pub pattern: Pattern,
-    pub guard: Option<Expr>,
-    pub body: Expr,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pattern {
-    Wildcard(Span),
-    Ident {
-        name: String,
-        mutable: bool,
-        span: Span,
-    },
-    IntLit(i64, Span),
-    BoolLit(bool, Span),
-    StringLit(String, Span),
-    Variant {
-        enum_name: Option<String>,
-        variant: String,
-        subpatterns: Vec<Pattern>,
-        span: Span,
-    },
-    Or(Vec<Pattern>, Span),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClosureParam {
-    pub name: String,
-    pub ty: Option<TypeExpr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     IntLit(i64),
     FloatLit(f64),
     BoolLit(bool),
+    CharLit(char),
     StringLit(String),
+    StringInterp {
+        parts: Vec<String>,
+        exprs: Vec<Expr>,
+    },
     UnitLit,
     Ident(String),
+    PathExpr(Vec<String>),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -394,6 +569,8 @@ pub enum ExprKind {
         mutable: bool,
         expr: Box<Expr>,
     },
+    Move(Box<Expr>),
+    MutArg(Box<Expr>),
     Deref(Box<Expr>),
     Call {
         callee: String,
@@ -411,6 +588,7 @@ pub enum ExprKind {
     },
     PathCall {
         path: Vec<String>,
+        type_args: Vec<TypeArg>,
         args: Vec<Expr>,
     },
     SimdAssociatedCall {
@@ -428,25 +606,14 @@ pub enum ExprKind {
         variant: String,
         fields: EnumVariantInit,
     },
-    Match {
-        scrutinee: Box<Expr>,
-        arms: Vec<MatchArm>,
-    },
-    Try(Box<Expr>),
-    Closure {
-        params: Vec<ClosureParam>,
-        return_type: Option<TypeExpr>,
-        body: Box<Expr>,
-    },
-    BlockExpr(Block),
-    IfExpr {
-        cond: Box<Expr>,
-        then_block: Block,
-        else_block: Option<Block>,
-    },
     FieldAccess {
         base: Box<Expr>,
         field: String,
+    },
+    Tuple(Vec<Expr>),
+    TupleIndex {
+        base: Box<Expr>,
+        index: usize,
     },
     ArrayLit(Vec<Expr>),
     ArrayRepeat {
@@ -457,10 +624,40 @@ pub enum ExprKind {
         base: Box<Expr>,
         index: Box<Expr>,
     },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+    },
     Cast {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    Closure {
+        params: Vec<(String, Option<TypeExpr>)>,
+        body: Box<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    IfExpr {
+        cond: Box<Expr>,
+        then_block: Block,
+        else_branch: Option<Box<Expr>>,
+    },
+    LoopExpr(Block),
+    BlockExpr(Block),
+    TryCatch {
+        try_block: Block,
+        catch_pat: Pattern,
+        catch_block: Block,
+    },
+    Provide {
+        bindings: Vec<(Vec<String>, Expr)>,
+        body: Block,
+    },
+    TryOp(Box<Expr>),
     UnsafeBlock(Block),
     Await(Box<Expr>),
     /// Poisoned expression node emitted during parser error recovery.
@@ -471,6 +668,7 @@ pub enum ExprKind {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

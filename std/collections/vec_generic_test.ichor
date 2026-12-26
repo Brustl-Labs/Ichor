@@ -1,0 +1,54 @@
+// std/collections/vec_generic_test.ichor
+// Conformance test verifying generic Vec<T> and Map<K, V> borrow-by-default APIs
+// (docs/language-spec.md Chapter 10).
+
+import std::collections::{Vec, Map}
+
+struct Item {
+    id: i64,
+    weight: i64,
+    enabled: bool,
+}
+
+fn check_vec_and_map_apis(mut items: Vec<Item>, mut lookup: Map<i64, Item>) -> i64 {
+    // Borrow-by-default Vec<T> accessors
+    let first: Option<view Item> = items.get(0)
+    let first_mut: Option<mut view Item> = items.get_mut(0)
+    let first_owned: Option<Item> = items.get_cloned(0)
+
+    // Borrow-by-default Map<K, V> accessors
+    let hit: Option<view Item> = lookup.get(1)
+    let hit_mut: Option<mut view Item> = lookup.get_mut(1)
+    let hit_owned: Option<Item> = lookup.get_cloned(1)
+
+    // Lazy borrowing iterators
+    let enabled_count = items.iter()
+        .filter { |it| it.enabled }
+        .count()
+
+    let key_count = lookup.keys().count()
+    let val_count = lookup.values().count()
+
+    let mut total_weight = 0
+    for (k, v) in lookup.iter() {
+        if v.enabled {
+            total_weight += k + v.weight
+        }
+    }
+
+    // Explicit opt-in cloning filter and in-place retain
+    let cloned_enabled: Vec<Item> = items.filter_cloned { |it| it.enabled }
+    items.retain { |it| it.enabled }
+
+    // Mutable iteration
+    for _ in items.iter_mut() {}
+    for _ in lookup.iter_mut() {}
+
+    // Consuming iteration (moves receiver)
+    let mut consumed = 0
+    for _ in cloned_enabled.into_iter() {
+        consumed += 1
+    }
+
+    enabled_count + key_count + val_count + total_weight + consumed
+}

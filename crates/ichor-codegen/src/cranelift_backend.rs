@@ -40,18 +40,23 @@ fn align_shift(align: usize) -> u8 {
 fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
     match ty {
         Type::I64 | Type::U64 => types::I64,
-        Type::I32 | Type::U32 => types::I32,
+        Type::I32 | Type::U32 | Type::Char => types::I32,
         Type::I16 | Type::U16 => types::I16,
         Type::I8 | Type::U8 => types::I8,
         Type::F32 => types::F32,
         Type::F64 => types::F64,
-        Type::Bool | Type::Unit | Type::Error => types::I8,
-        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) | Type::FnPtr { .. } => ptr_ty,
-        Type::Struct(_)
-        | Type::Enum(_)
+        Type::Bool | Type::Unit | Type::Never | Type::Error => types::I8,
+        Type::Ref { .. }
+        | Type::RawPtr { .. }
+        | Type::Box(_)
         | Type::Str
-        | Type::Array { .. }
-        | Type::Simd { .. } => ptr_ty,
+        | Type::Enum(_)
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_) => ptr_ty,
+        Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
     }
 }
 
@@ -745,6 +750,7 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                         }
                     }
                     UnaryOp::Not => self.builder.ins().bxor_imm(v, 1),
+                    UnaryOp::BitNot => self.builder.ins().bnot(v),
                 };
                 self.builder
                     .ins()

@@ -71,12 +71,29 @@ fn check_trait_inner(
         | Type::F32
         | Type::F64
         | Type::Bool
+        | Type::Char
         | Type::Str
         | Type::Unit
-        | Type::Simd { .. }
+        | Type::Never
         | Type::FnPtr { .. }
-        | Type::Enum(_)
+        | Type::Simd { .. }
+        | Type::TypeParam(_)
         | Type::Error => Ok(()),
+
+        Type::Tuple(elems) => {
+            for e in elems {
+                check_trait_inner(e, trait_kind, structs, trait_impls, visiting)?;
+            }
+            Ok(())
+        }
+        Type::Slice(inner) => check_trait_inner(inner, trait_kind, structs, trait_impls, visiting),
+        Type::Generic { args, .. } => {
+            for a in args {
+                check_trait_inner(a, trait_kind, structs, trait_impls, visiting)?;
+            }
+            Ok(())
+        }
+        Type::Enum(_) => Ok(()),
 
         Type::RawPtr { .. } => Err(TraitViolation {
             missing_trait: trait_kind,

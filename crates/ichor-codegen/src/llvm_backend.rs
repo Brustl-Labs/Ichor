@@ -626,13 +626,20 @@ fn emit_print_helpers(out: &mut String) {
 
 fn llvm_type(ty: &Type) -> String {
     match ty {
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => "i8".into(),
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Never | Type::Error => "i8".into(),
         Type::I16 | Type::U16 => "i16".into(),
-        Type::I32 | Type::U32 => "i32".into(),
+        Type::I32 | Type::U32 | Type::Char => "i32".into(),
         Type::I64 | Type::U64 => "i64".into(),
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
-        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) | Type::FnPtr { .. } => "ptr".into(),
+        Type::Ref { .. }
+        | Type::RawPtr { .. }
+        | Type::Box(_)
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_) => "ptr".into(),
         Type::Str => "{ ptr, i64 }".into(),
         Type::Struct(name) | Type::Enum(name) => format!("%struct.{}", name),
         Type::Array { elem, len } => format!("[{} x {}]", (*len).max(1), llvm_type(elem)),
@@ -1782,6 +1789,11 @@ impl<'a> FnEmitter<'a> {
                         } else {
                             let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
                         }
+                        r
+                    }
+                    UnaryOp::BitNot => {
+                        let r = self.fresh();
+                        let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
                         r
                     }
                 };

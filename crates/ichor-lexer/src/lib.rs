@@ -8,22 +8,36 @@ pub enum TokenKind {
     Await,
     Struct,
     Enum,
-    Match,
     Trait,
     Impl,
-    For,
+    Effect,
+    Type,
     Mod,
-    Pub,
     Use,
     Import,
+    Pub,
+    Pkg,
+    Super,
     Let,
     Mut,
+    Move,
+    View,
     If,
     Else,
     While,
+    For,
+    In,
+    Loop,
+    Match,
     Return,
     Break,
     Continue,
+    Provide,
+    Try,
+    Catch,
+    Fails,
+    Needs,
+    Where,
     True,
     False,
     As,
@@ -36,7 +50,11 @@ pub enum TokenKind {
     Ident(String),
     IntLit(i64),
     FloatLit(f64),
+    CharLit(char),
     StringLit(String),
+    InterpStart(String),
+    InterpMid(String),
+    InterpEnd(String),
 
     // Operators
     Plus,
@@ -57,20 +75,25 @@ pub enum TokenKind {
     Pipe,
     PipePipe,
     Caret,
+    Tilde,
     Shl,
     Shr,
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
+    PercentEq,
     Arrow,    // ->
     FatArrow, // =>
     Question, // ?
+    DotDot,   // ..
+    DotDotEq, // ..=
 
     // Delimiters & Punctuation
     LParen,
     RParen,
     LBrace,
+    ClosureOpen, // `{` followed on same line by `|` or `||`
     RBrace,
     LBracket,
     RBracket,
@@ -89,6 +112,7 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    pub newline_before: bool,
 }
 
 /// Fast single-pass byte-slice lexer.
@@ -103,16 +127,36 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
 /// Error-recovering single-pass lexer that always returns all valid tokens alongside any diagnostics.
 pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    lex_lossy_with_offset(source, 0)
+}
+
+fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<Diagnostic>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
     let mut tokens = Vec::with_capacity(len / 4 + 8);
     let mut errors = Vec::new();
+    let mut saw_newline = false;
+
+    macro_rules! push_tok {
+        ($kind:expr, $start:expr, $end:expr) => {{
+            tokens.push(Token {
+                kind: $kind,
+                span: Span::new(base_offset + $start, base_offset + $end),
+                newline_before: saw_newline,
+            });
+            saw_newline = false;
+        }};
+    }
 
     while pos < len {
         let b = bytes[pos];
         match b {
-            b' ' | b'\t' | b'\r' | b'\n' => {
+            b' ' | b'\t' | b'\r' => {
+                pos += 1;
+            }
+            b'\n' => {
+                saw_newline = true;
                 pos += 1;
             }
             b'/' if pos + 1 < len && bytes[pos + 1] == b'/' => {
@@ -124,221 +168,298 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             b'/' if pos + 1 < len && bytes[pos + 1] == b'*' => {
                 let start = pos;
                 pos += 2;
-                let mut closed = false;
-                while pos + 1 < len {
-                    if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                let mut depth = 1usize;
+                while pos < len && depth > 0 {
+                    if bytes[pos] == b'\n' {
+                        saw_newline = true;
+                        pos += 1;
+                    } else if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                        depth += 1;
                         pos += 2;
-                        closed = true;
-                        break;
+                    } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                        depth -= 1;
+                        pos += 2;
+                    } else {
+                        pos += 1;
                     }
-                    pos += 1;
                 }
-                if !closed {
+                if depth > 0 {
                     errors.push(Diagnostic::error(
                         "E0101",
                         "unterminated block comment",
-                        Span::new(start, len),
+                        Span::new(base_offset + start, base_offset + len),
                     ));
                     break;
                 }
             }
             b'(' => {
-                tokens.push(Token { kind: TokenKind::LParen, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::LParen, pos, pos + 1);
                 pos += 1;
             }
             b')' => {
-                tokens.push(Token { kind: TokenKind::RParen, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::RParen, pos, pos + 1);
                 pos += 1;
             }
             b'{' => {
-                tokens.push(Token { kind: TokenKind::LBrace, span: Span::new(pos, pos + 1) });
+                let start = pos;
                 pos += 1;
+                // §2.7: peek past horizontal whitespace and inline block comments for `|`
+                let mut scan = pos;
+                while scan < len {
+                    match bytes[scan] {
+                        b' ' | b'\t' | b'\r' => scan += 1,
+                        b'/' if scan + 1 < len && bytes[scan + 1] == b'*' => {
+                            let mut c = scan + 2;
+                            let mut depth = 1usize;
+                            let mut has_nl = false;
+                            while c < len && depth > 0 {
+                                if bytes[c] == b'\n' {
+                                    has_nl = true;
+                                    break;
+                                } else if c + 1 < len && bytes[c] == b'/' && bytes[c + 1] == b'*' {
+                                    depth += 1;
+                                    c += 2;
+                                } else if c + 1 < len && bytes[c] == b'*' && bytes[c + 1] == b'/' {
+                                    depth -= 1;
+                                    c += 2;
+                                } else {
+                                    c += 1;
+                                }
+                            }
+                            if has_nl || depth > 0 {
+                                break;
+                            }
+                            scan = c;
+                        }
+                        _ => break,
+                    }
+                }
+                if scan < len && bytes[scan] == b'|' {
+                    push_tok!(TokenKind::ClosureOpen, start, pos);
+                } else {
+                    push_tok!(TokenKind::LBrace, start, pos);
+                }
             }
             b'}' => {
-                tokens.push(Token { kind: TokenKind::RBrace, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::RBrace, pos, pos + 1);
                 pos += 1;
             }
             b'[' => {
-                tokens.push(Token { kind: TokenKind::LBracket, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::LBracket, pos, pos + 1);
                 pos += 1;
             }
             b']' => {
-                tokens.push(Token { kind: TokenKind::RBracket, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::RBracket, pos, pos + 1);
                 pos += 1;
             }
             b',' => {
-                tokens.push(Token { kind: TokenKind::Comma, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::Comma, pos, pos + 1);
                 pos += 1;
             }
             b':' => {
                 if pos + 1 < len && bytes[pos + 1] == b':' {
-                    tokens.push(Token { kind: TokenKind::ColonColon, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::ColonColon, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Colon, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Colon, pos, pos + 1);
                     pos += 1;
                 }
             }
             b';' => {
-                tokens.push(Token { kind: TokenKind::Semi, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::Semi, pos, pos + 1);
                 pos += 1;
             }
             b'.' => {
-                tokens.push(Token { kind: TokenKind::Dot, span: Span::new(pos, pos + 1) });
+                if pos + 1 < len && bytes[pos + 1] == b'.' {
+                    if pos + 2 < len && bytes[pos + 2] == b'=' {
+                        push_tok!(TokenKind::DotDotEq, pos, pos + 3);
+                        pos += 3;
+                    } else {
+                        push_tok!(TokenKind::DotDot, pos, pos + 2);
+                        pos += 2;
+                    }
+                } else {
+                    push_tok!(TokenKind::Dot, pos, pos + 1);
+                    pos += 1;
+                }
+            }
+            b'?' => {
+                push_tok!(TokenKind::Question, pos, pos + 1);
+                pos += 1;
+            }
+            b'~' => {
+                push_tok!(TokenKind::Tilde, pos, pos + 1);
                 pos += 1;
             }
             b'#' => {
-                tokens.push(Token { kind: TokenKind::Hash, span: Span::new(pos, pos + 1) });
-                pos += 1;
-            }
-            b'?' => {
-                tokens.push(Token { kind: TokenKind::Question, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::Hash, pos, pos + 1);
                 pos += 1;
             }
             b'@' => {
-                tokens.push(Token { kind: TokenKind::At, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::At, pos, pos + 1);
                 pos += 1;
             }
             b'%' => {
-                tokens.push(Token { kind: TokenKind::Percent, span: Span::new(pos, pos + 1) });
-                pos += 1;
+                if pos + 1 < len && bytes[pos + 1] == b'=' {
+                    push_tok!(TokenKind::PercentEq, pos, pos + 2);
+                    pos += 2;
+                } else {
+                    push_tok!(TokenKind::Percent, pos, pos + 1);
+                    pos += 1;
+                }
             }
             b'^' => {
-                tokens.push(Token { kind: TokenKind::Caret, span: Span::new(pos, pos + 1) });
+                push_tok!(TokenKind::Caret, pos, pos + 1);
                 pos += 1;
             }
             b'+' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::PlusEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::PlusEq, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Plus, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Plus, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'-' => {
                 if pos + 1 < len && bytes[pos + 1] == b'>' {
-                    tokens.push(Token { kind: TokenKind::Arrow, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::Arrow, pos, pos + 2);
                     pos += 2;
                 } else if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::MinusEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::MinusEq, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Minus, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Minus, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'*' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::StarEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::StarEq, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Star, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Star, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'/' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::SlashEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::SlashEq, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Slash, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Slash, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'=' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::EqEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::EqEq, pos, pos + 2);
                     pos += 2;
                 } else if pos + 1 < len && bytes[pos + 1] == b'>' {
-                    tokens.push(Token { kind: TokenKind::FatArrow, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::FatArrow, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Eq, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Eq, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'!' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::BangEq, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::BangEq, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Bang, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Bang, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'<' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::Le, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::Le, pos, pos + 2);
                     pos += 2;
                 } else if pos + 1 < len && bytes[pos + 1] == b'<' {
-                    tokens.push(Token { kind: TokenKind::Shl, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::Shl, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Lt, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Lt, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'>' => {
                 if pos + 1 < len && bytes[pos + 1] == b'=' {
-                    tokens.push(Token { kind: TokenKind::Ge, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::Ge, pos, pos + 2);
                     pos += 2;
                 } else if pos + 1 < len && bytes[pos + 1] == b'>' {
-                    tokens.push(Token { kind: TokenKind::Shr, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::Shr, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Gt, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Gt, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'&' => {
                 if pos + 1 < len && bytes[pos + 1] == b'&' {
-                    tokens.push(Token { kind: TokenKind::AmpAmp, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::AmpAmp, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Amp, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Amp, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'|' => {
                 if pos + 1 < len && bytes[pos + 1] == b'|' {
-                    tokens.push(Token { kind: TokenKind::PipePipe, span: Span::new(pos, pos + 2) });
+                    push_tok!(TokenKind::PipePipe, pos, pos + 2);
                     pos += 2;
                 } else {
-                    tokens.push(Token { kind: TokenKind::Pipe, span: Span::new(pos, pos + 1) });
+                    push_tok!(TokenKind::Pipe, pos, pos + 1);
                     pos += 1;
                 }
             }
             b'0'..=b'9' => {
                 let start = pos;
-                if b == b'0' && pos + 1 < len && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X') {
-                    pos += 2;
-                    let hex_start = pos;
-                    while pos < len && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_') {
-                        pos += 1;
-                    }
-                    let raw = &source[hex_start..pos];
-                    let clean: String = raw.chars().filter(|&c| c != '_').collect();
-                    if clean.is_empty() {
-                        errors.push(Diagnostic::error(
-                            "E0103",
-                            "empty hexadecimal integer literal",
-                            Span::new(start, pos),
-                        ));
-                    } else {
-                        match u64::from_str_radix(&clean, 16) {
-                            Ok(val) => tokens.push(Token {
-                                kind: TokenKind::IntLit(val as i64),
-                                span: Span::new(start, pos),
-                            }),
-                            Err(_) => errors.push(Diagnostic::error(
-                                "E0103",
-                                format!("invalid hexadecimal literal `0x{}`", raw),
-                                Span::new(start, pos),
-                            )),
+                if b == b'0' && pos + 1 < len {
+                    let prefix = bytes[pos + 1];
+                    if matches!(prefix, b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                        let (radix, radix_name): (u32, &str) = match prefix {
+                            b'x' | b'X' => (16, "hexadecimal"),
+                            b'b' | b'B' => (2, "binary"),
+                            _ => (8, "octal"),
+                        };
+                        pos += 2;
+                        let digits_start = pos;
+                        while pos < len {
+                            let c = bytes[pos];
+                            let valid = match radix {
+                                16 => c.is_ascii_hexdigit() || c == b'_',
+                                2 => c == b'0' || c == b'1' || c == b'_',
+                                8 => (b'0'..=b'7').contains(&c) || c == b'_',
+                                _ => false,
+                            };
+                            if valid {
+                                pos += 1;
+                            } else {
+                                break;
+                            }
                         }
+                        let raw = &source[digits_start..pos];
+                        let clean: String = raw.chars().filter(|&c| c != '_').collect();
+                        if clean.is_empty() {
+                            errors.push(Diagnostic::error(
+                                "E0103",
+                                format!("empty {} integer literal", radix_name),
+                                Span::new(base_offset + start, base_offset + pos),
+                            ));
+                        } else {
+                            match u64::from_str_radix(&clean, radix) {
+                                Ok(val) => push_tok!(TokenKind::IntLit(val as i64), start, pos),
+                                Err(_) => errors.push(Diagnostic::error(
+                                    "E0103",
+                                    format!("invalid {} literal `{}`", radix_name, &source[start..pos]),
+                                    Span::new(base_offset + start, base_offset + pos),
+                                )),
+                            }
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 let mut is_float = false;
                 while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
@@ -351,44 +472,156 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                         pos += 1;
                     }
                 }
+                if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                    let save = pos;
+                    pos += 1;
+                    if pos < len && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                        pos += 1;
+                    }
+                    let exp_start = pos;
+                    while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+                        pos += 1;
+                    }
+                    if pos > exp_start {
+                        is_float = true;
+                    } else {
+                        pos = save;
+                    }
+                }
                 let raw = &source[start..pos];
                 let clean: String = raw.chars().filter(|&c| c != '_').collect();
                 if is_float {
                     match clean.parse::<f64>() {
-                        Ok(val) => tokens.push(Token {
-                            kind: TokenKind::FloatLit(val),
-                            span: Span::new(start, pos),
-                        }),
+                        Ok(val) => push_tok!(TokenKind::FloatLit(val), start, pos),
                         Err(_) => errors.push(Diagnostic::error(
                             "E0102",
                             format!("invalid float literal `{}`", raw),
-                            Span::new(start, pos),
+                            Span::new(base_offset + start, base_offset + pos),
                         )),
                     }
                 } else {
                     match clean.parse::<i64>() {
-                        Ok(val) => tokens.push(Token {
-                            kind: TokenKind::IntLit(val),
-                            span: Span::new(start, pos),
-                        }),
+                        Ok(val) => push_tok!(TokenKind::IntLit(val), start, pos),
                         Err(_) => errors.push(Diagnostic::error(
                             "E0103",
                             format!("invalid integer literal `{}`", raw),
-                            Span::new(start, pos),
+                            Span::new(base_offset + start, base_offset + pos),
                         )),
                     }
                 }
             }
-            b'"' => {
+            b'\'' => {
                 let start = pos;
                 pos += 1;
-                let mut val = String::new();
+                if pos >= len || bytes[pos] == b'\'' || bytes[pos] == b'\n' {
+                    if pos < len && bytes[pos] == b'\'' {
+                        pos += 1;
+                    }
+                    errors.push(Diagnostic::error(
+                        "E0106",
+                        "empty or unterminated character literal",
+                        Span::new(base_offset + start, base_offset + pos),
+                    ));
+                    continue;
+                }
+                let ch = if bytes[pos] == b'\\' {
+                    pos += 1;
+                    if pos >= len {
+                        errors.push(Diagnostic::error(
+                            "E0106",
+                            "unterminated escape in character literal",
+                            Span::new(base_offset + start, base_offset + pos),
+                        ));
+                        continue;
+                    }
+                    let esc = match bytes[pos] {
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'\\' => '\\',
+                        b'\'' => '\'',
+                        b'"' => '"',
+                        b'0' => '\0',
+                        other => other as char,
+                    };
+                    pos += 1;
+                    esc
+                } else {
+                    let s = &source[pos..];
+                    let c = s.chars().next().unwrap();
+                    pos += c.len_utf8();
+                    c
+                };
+                if pos < len && bytes[pos] == b'\'' {
+                    pos += 1;
+                    push_tok!(TokenKind::CharLit(ch), start, pos);
+                } else {
+                    while pos < len && bytes[pos] != b'\'' && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                    if pos < len && bytes[pos] == b'\'' {
+                        pos += 1;
+                    }
+                    errors.push(Diagnostic::error(
+                        "E0106",
+                        "character literal must contain a single scalar value",
+                        Span::new(base_offset + start, base_offset + pos),
+                    ));
+                }
+            }
+            b'r' if pos + 1 < len && bytes[pos + 1] == b'"' => {
+                let start = pos;
+                pos += 2;
+                let content_start = pos;
                 let mut closed = false;
+                while pos < len {
+                    if bytes[pos] == b'"' {
+                        let raw_val = source[content_start..pos].to_string();
+                        pos += 1;
+                        push_tok!(TokenKind::StringLit(raw_val), start, pos);
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    errors.push(Diagnostic::error(
+                        "E0105",
+                        "unterminated raw string literal",
+                        Span::new(base_offset + start, base_offset + len),
+                    ));
+                }
+            }
+            b'"' => {
+                let start = pos;
+                let first_nl = saw_newline;
+                saw_newline = false;
+                pos += 1;
+                let mut seg = String::new();
+                let mut seg_start = start;
+                let mut has_interp = false;
+                let mut closed = false;
+
                 while pos < len {
                     let ch = bytes[pos];
                     if ch == b'"' {
                         pos += 1;
                         closed = true;
+                        if has_interp {
+                            tokens.push(Token {
+                                kind: TokenKind::InterpEnd(seg),
+                                span: Span::new(base_offset + seg_start, base_offset + pos),
+                                newline_before: false,
+                            });
+                        } else {
+                            tokens.push(Token {
+                                kind: TokenKind::StringLit(seg),
+                                span: Span::new(base_offset + start, base_offset + pos),
+                                newline_before: first_nl,
+                            });
+                        }
+                        break;
+                    } else if ch == b'\n' {
                         break;
                     } else if ch == b'\\' && pos + 1 < len {
                         pos += 1;
@@ -398,27 +631,174 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                             b't' => '\t',
                             b'\\' => '\\',
                             b'"' => '"',
+                            b'\'' => '\'',
                             b'0' => '\0',
+                            b'{' => '{',
+                            b'}' => '}',
                             other => other as char,
                         };
-                        val.push(esc);
+                        seg.push(esc);
                         pos += 1;
+                    } else if ch == b'{' {
+                        if pos + 1 < len && bytes[pos + 1] == b'{' {
+                            seg.push('{');
+                            pos += 2;
+                        } else {
+                            let brace_pos = pos;
+                            pos += 1;
+                            if !has_interp {
+                                tokens.push(Token {
+                                    kind: TokenKind::InterpStart(std::mem::take(&mut seg)),
+                                    span: Span::new(base_offset + seg_start, base_offset + pos),
+                                    newline_before: first_nl,
+                                });
+                                has_interp = true;
+                            } else {
+                                tokens.push(Token {
+                                    kind: TokenKind::InterpMid(std::mem::take(&mut seg)),
+                                    span: Span::new(base_offset + seg_start, base_offset + pos),
+                                    newline_before: false,
+                                });
+                            }
+
+                            // Scan balanced interpolation expression until matching `}`
+                            let expr_start = pos;
+                            let mut brace_depth = 1usize;
+                            let mut paren_depth = 0usize;
+                            let mut bracket_depth = 0usize;
+                            let mut fmt_colon: Option<usize> = None;
+                            let mut in_str = false;
+                            let mut in_chr = false;
+
+                            while pos < len && brace_depth > 0 {
+                                let c = bytes[pos];
+                                if in_str {
+                                    if c == b'\\' && pos + 1 < len {
+                                        pos += 2;
+                                        continue;
+                                    }
+                                    if c == b'"' {
+                                        in_str = false;
+                                    }
+                                    pos += 1;
+                                } else if in_chr {
+                                    if c == b'\\' && pos + 1 < len {
+                                        pos += 2;
+                                        continue;
+                                    }
+                                    if c == b'\'' {
+                                        in_chr = false;
+                                    }
+                                    pos += 1;
+                                } else {
+                                    match c {
+                                        b'"' => {
+                                            in_str = true;
+                                            pos += 1;
+                                        }
+                                        b'\'' => {
+                                            in_chr = true;
+                                            pos += 1;
+                                        }
+                                        b'(' => {
+                                            paren_depth += 1;
+                                            pos += 1;
+                                        }
+                                        b')' => {
+                                            paren_depth = paren_depth.saturating_sub(1);
+                                            pos += 1;
+                                        }
+                                        b'[' => {
+                                            bracket_depth += 1;
+                                            pos += 1;
+                                        }
+                                        b']' => {
+                                            bracket_depth = bracket_depth.saturating_sub(1);
+                                            pos += 1;
+                                        }
+                                        b'{' => {
+                                            brace_depth += 1;
+                                            pos += 1;
+                                        }
+                                        b'}' => {
+                                            brace_depth -= 1;
+                                            if brace_depth == 0 {
+                                                break;
+                                            }
+                                            pos += 1;
+                                        }
+                                        b':' if brace_depth == 1
+                                            && paren_depth == 0
+                                            && bracket_depth == 0
+                                            && fmt_colon.is_none() =>
+                                        {
+                                            if pos + 1 < len && bytes[pos + 1] == b':' {
+                                                pos += 2;
+                                            } else {
+                                                fmt_colon = Some(pos);
+                                                pos += 1;
+                                            }
+                                        }
+                                        _ => pos += 1,
+                                    }
+                                }
+                            }
+
+                            if brace_depth > 0 {
+                                errors.push(Diagnostic::error(
+                                    "E0107",
+                                    "unterminated string interpolation `{`",
+                                    Span::new(base_offset + brace_pos, base_offset + pos),
+                                ));
+                                break;
+                            }
+
+                            let expr_end = fmt_colon.unwrap_or(pos);
+                            let expr_slice = &source[expr_start..expr_end];
+                            if expr_slice.trim().is_empty() {
+                                errors.push(Diagnostic::error(
+                                    "E0107",
+                                    "empty string interpolation `{}` is not allowed",
+                                    Span::new(base_offset + brace_pos, base_offset + pos + 1),
+                                ));
+                            } else {
+                                let (sub_toks, sub_errs) =
+                                    lex_lossy_with_offset(expr_slice, base_offset + expr_start);
+                                errors.extend(sub_errs);
+                                for st in sub_toks {
+                                    if st.kind != TokenKind::Eof {
+                                        tokens.push(st);
+                                    }
+                                }
+                            }
+                            pos += 1; // consume closing `}`
+                            seg_start = pos;
+                        }
+                    } else if ch == b'}' {
+                        if pos + 1 < len && bytes[pos + 1] == b'}' {
+                            seg.push('}');
+                            pos += 2;
+                        } else {
+                            errors.push(Diagnostic::error(
+                                "E0107",
+                                "unmatched `}` in string literal (escape as `}}`)",
+                                Span::new(base_offset + pos, base_offset + pos + 1),
+                            ));
+                            pos += 1;
+                        }
                     } else {
-                        val.push(ch as char);
-                        pos += 1;
+                        let s = &source[pos..];
+                        let c = s.chars().next().unwrap();
+                        seg.push(c);
+                        pos += c.len_utf8();
                     }
                 }
                 if !closed {
                     errors.push(Diagnostic::error(
                         "E0105",
                         "unterminated string literal",
-                        Span::new(start, len),
+                        Span::new(base_offset + start, base_offset + pos),
                     ));
-                } else {
-                    tokens.push(Token {
-                        kind: TokenKind::StringLit(val),
-                        span: Span::new(start, pos),
-                    });
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
@@ -434,22 +814,36 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "await" => TokenKind::Await,
                     "struct" => TokenKind::Struct,
                     "enum" => TokenKind::Enum,
-                    "match" => TokenKind::Match,
                     "trait" => TokenKind::Trait,
                     "impl" => TokenKind::Impl,
-                    "for" => TokenKind::For,
+                    "effect" => TokenKind::Effect,
+                    "type" => TokenKind::Type,
                     "mod" => TokenKind::Mod,
-                    "pub" => TokenKind::Pub,
                     "use" => TokenKind::Use,
                     "import" => TokenKind::Import,
+                    "pub" => TokenKind::Pub,
+                    "pkg" => TokenKind::Pkg,
+                    "super" => TokenKind::Super,
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,
+                    "move" => TokenKind::Move,
+                    "view" => TokenKind::View,
                     "if" => TokenKind::If,
                     "else" => TokenKind::Else,
                     "while" => TokenKind::While,
+                    "for" => TokenKind::For,
+                    "in" => TokenKind::In,
+                    "loop" => TokenKind::Loop,
+                    "match" => TokenKind::Match,
                     "return" => TokenKind::Return,
                     "break" => TokenKind::Break,
                     "continue" => TokenKind::Continue,
+                    "provide" => TokenKind::Provide,
+                    "try" => TokenKind::Try,
+                    "catch" => TokenKind::Catch,
+                    "fails" => TokenKind::Fails,
+                    "needs" => TokenKind::Needs,
+                    "where" => TokenKind::Where,
                     "true" => TokenKind::True,
                     "false" => TokenKind::False,
                     "as" => TokenKind::As,
@@ -459,20 +853,24 @@ pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                     "const" => TokenKind::Const,
                     _ => TokenKind::Ident(ident.to_string()),
                 };
-                tokens.push(Token { kind, span: Span::new(start, pos) });
+                push_tok!(kind, start, pos);
             }
             _ => {
                 errors.push(Diagnostic::error(
                     "E0104",
                     format!("unexpected character `{}`", b as char),
-                    Span::new(pos, pos + 1),
+                    Span::new(base_offset + pos, base_offset + pos + 1),
                 ));
                 pos += 1;
             }
         }
     }
 
-    tokens.push(Token { kind: TokenKind::Eof, span: Span::new(len, len) });
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        span: Span::new(base_offset + len, base_offset + len),
+        newline_before: saw_newline,
+    });
 
     (tokens, errors)
 }
@@ -504,5 +902,43 @@ mod tests {
     fn rejects_invalid_character() {
         let res = lex("fn main() { $ }");
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn lexes_nested_comments_radix_chars_raw_and_interp() {
+        let src = r#"/* outer /* inner */ still outer */
+let a = 0b1010_0101
+let b = 0o755
+let c = 'A'
+let d = '\n'
+let r = r"raw\path\{no}"
+let s = "hello {{world}} {a + 1} {b:.2}"
+"#;
+        let toks = lex(src).expect("should lex cleanly");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::IntLit(0b1010_0101)));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::IntLit(0o755)));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::CharLit('A')));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::CharLit('\n')));
+        assert!(toks
+            .iter()
+            .any(|t| t.kind == TokenKind::StringLit("raw\\path\\{no}".into())));
+        assert!(toks
+            .iter()
+            .any(|t| t.kind == TokenKind::InterpStart("hello {world} ".into())));
+    }
+
+    #[test]
+    fn lexes_closure_open_disambiguation() {
+        let toks = lex("if items.any { |x| x > 0 } { run() }").unwrap();
+        let kinds: Vec<_> = toks.iter().map(|t| &t.kind).collect();
+        let co = kinds.iter().position(|k| **k == TokenKind::ClosureOpen).unwrap();
+        let lb = kinds.iter().position(|k| **k == TokenKind::LBrace).unwrap();
+        assert!(co < lb);
+    }
+
+    #[test]
+    fn rejects_empty_and_unmatched_interpolation() {
+        assert!(lex(r#"let s = "hello {}""#).is_err());
+        assert!(lex(r#"let s = "broken }""#).is_err());
     }
 }
