@@ -27,19 +27,36 @@ pub fn to_lsp_diagnostics(
             let severity = match d.severity {
                 Severity::Error => Some(1),
                 Severity::Warning => Some(2),
+                Severity::Note => Some(3),
             };
-            let related_information = d.note.as_ref().map(|(note_msg, note_span)| {
-                let note_range = note_span
+            let mut related: Vec<DiagnosticRelatedInformation> = Vec::new();
+            for sec in &d.secondary_spans {
+                related.push(DiagnosticRelatedInformation {
+                    location: Location {
+                        uri: uri.to_string(),
+                        range: line_index.span_to_range(text, sec.span),
+                    },
+                    message: sec.label.clone(),
+                });
+            }
+            for note in &d.notes {
+                let note_range = note
+                    .span
                     .map(|s| line_index.span_to_range(text, s))
                     .unwrap_or(range);
-                vec![DiagnosticRelatedInformation {
+                related.push(DiagnosticRelatedInformation {
                     location: Location {
                         uri: uri.to_string(),
                         range: note_range,
                     },
-                    message: note_msg.clone(),
-                }]
-            });
+                    message: note.message.clone(),
+                });
+            }
+            let related_information = if related.is_empty() {
+                None
+            } else {
+                Some(related)
+            };
             LspDiagnostic {
                 range,
                 severity,

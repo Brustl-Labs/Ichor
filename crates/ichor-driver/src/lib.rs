@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -6,7 +6,24 @@ use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
     parse_target_feature, Backend, CodegenOptions, LtoMode, PgoMode, TargetConfig,
 };
-use ichor_span::{Diagnostic, Span};
+pub use ichor_span::{
+    collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
+    OutputFormat, RenderOptions, Span, DEFAULT_MAX_ERRORS_PER_FILE,
+};
+
+/// Options controlling static checking and diagnostic collection.
+#[derive(Debug, Clone)]
+pub struct CheckOptions {
+    pub max_errors_per_file: usize,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            max_errors_per_file: DEFAULT_MAX_ERRORS_PER_FILE,
+        }
+    }
+}
 
 /// Canonical file extension for Ichor source files (`.ichor`).
 pub const SOURCE_EXTENSION: &str = "ichor";
@@ -326,23 +343,158 @@ fn load_program_with_imports(
     Ok((Program { items: merged_items }, combined_source))
 }
 
-/// Runs static checking on a `.ichor` file, resolving any `import` declarations.
+/// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s
+/// with full error recovery so multiple independent syntax and import errors are collected.
+fn load_program_with_imports_lossy(
+    entry_path: &Path,
+    timings: &mut PhaseTimings,
+) -> (Program, String, Vec<Diagnostic>) {
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut active_stack: HashSet<PathBuf> = HashSet::new();
+    let mut merged_items: Vec<Item> = Vec::new();
+    let mut next_expr_id: usize = 0;
+    let mut combined_source = String::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        file_path: &Path,
+        visited: &mut HashSet<PathBuf>,
+        active_stack: &mut HashSet<PathBuf>,
+        merged_items: &mut Vec<Item>,
+        next_expr_id: &mut usize,
+        combined_source: &mut String,
+        diagnostics: &mut Vec<Diagnostic>,
+        timings: &mut PhaseTimings,
+    ) {
+        let file_str = file_path.display().to_string();
+        let canonical =
+            std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        if visited.contains(&canonical) {
+            return;
+        }
+        if active_stack.contains(&canonical) {
+            diagnostics.push(
+                Diagnostic::error(
+                    "E0122",
+                    format!("circular module import involving `{}`", file_path.display()),
+                    Span::dummy(),
+                )
+                .with_file(file_str),
+            );
+            return;
+        }
+        active_stack.insert(canonical.clone());
+
+        let source = match load_source_file(file_path) {
+            Ok(s) => s,
+            Err(e) => {
+                diagnostics.push(
+                    Diagnostic::error("E0123", e, Span::dummy()).with_file(file_str),
+                );
+                active_stack.remove(&canonical);
+                return;
+            }
+        };
+        combined_source.push_str(&source);
+        combined_source.push('\n');
+
+        let t = Instant::now();
+        let (tokens, lex_errs) = ichor_lexer::lex_lossy(&source);
+        timings.lex_us += t.elapsed().as_micros();
+        for d in lex_errs {
+            diagnostics.push(d.with_file(file_str.clone()));
+        }
+
+        let t = Instant::now();
+        let (prog, updated_id, parse_errs) =
+            ichor_parser::parse_lossy_with_id_offset(&tokens, *next_expr_id);
+        *next_expr_id = updated_id;
+        timings.parse_us += t.elapsed().as_micros();
+        for d in parse_errs {
+            diagnostics.push(d.with_file(file_str.clone()));
+        }
+
+        let mut own_items = Vec::new();
+        for item in prog.items {
+            match item {
+                Item::Import(imp) => match resolve_import_path(file_path, &imp.path, imp.span) {
+                    Ok(target) => visit(
+                        &target,
+                        visited,
+                        active_stack,
+                        merged_items,
+                        next_expr_id,
+                        combined_source,
+                        diagnostics,
+                        timings,
+                    ),
+                    Err(d) => diagnostics.push(d.with_file(file_str.clone())),
+                },
+                other => own_items.push(other),
+            }
+        }
+
+        merged_items.extend(own_items);
+        active_stack.remove(&canonical);
+        visited.insert(canonical);
+    }
+
+    visit(
+        entry_path,
+        &mut visited,
+        &mut active_stack,
+        &mut merged_items,
+        &mut next_expr_id,
+        &mut combined_source,
+        &mut diagnostics,
+        timings,
+    );
+
+    (Program { items: merged_items }, combined_source, diagnostics)
+}
+
+/// Runs static checking on a `.ichor` file, resolving any `import` declarations and
+/// recovering across syntax, type, and borrow errors in a single pass.
 pub fn check_file(path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_file_with_options(path, &CheckOptions::default())
+}
+
+/// Runs static checking on a `.ichor` file with configurable diagnostic collection options.
+pub fn check_file_with_options(
+    path: &Path,
+    options: &CheckOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
+    let entry_file = path.display().to_string();
 
-    let (ast, _) = load_program_with_imports(path, &mut timings)?;
+    let (ast, _, front_diags) = load_program_with_imports_lossy(path, &mut timings);
+    let mut collector = DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
+    collector.extend(front_diags);
 
     let t = Instant::now();
-    let typed = ichor_typeck::check_program(&ast)?;
+    let (typed, type_diags) = ichor_typeck::check_program_lossy(&ast);
     timings.typeck_us = t.elapsed().as_micros();
+    for d in type_diags {
+        collector.push(d.with_file(entry_file.clone()));
+    }
 
     let t = Instant::now();
-    ichor_borrowck::check_borrows(&ast, &typed)?;
+    if let Err(borrow_diags) = ichor_borrowck::check_borrows(&ast, &typed) {
+        for d in borrow_diags {
+            collector.push(d.with_file(entry_file.clone()));
+        }
+    }
     timings.borrowck_us = t.elapsed().as_micros();
 
     timings.total_us = total_start.elapsed().as_micros();
-    Ok(timings)
+    let final_diags = collector.finalize();
+    if final_diags.is_empty() {
+        Ok(timings)
+    } else {
+        Err(final_diags)
+    }
 }
 
 /// Runs the full compilation pipeline on a `.ichor` file, resolving any `import` declarations.
@@ -500,29 +652,73 @@ pub fn compile_file(
     })
 }
 
-/// Runs only the static checking frontend (lex, parse, typeck, borrowck).
+/// Runs only the static checking frontend (lex, parse, typeck, borrowck) with full error recovery.
 pub fn check_source(source: &str) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_source_impl(source, None, &CheckOptions::default())
+}
+
+/// Runs static checking on in-memory source with configurable file name and diagnostic options.
+pub fn check_source_with_options(
+    source: &str,
+    filename: &str,
+    options: &CheckOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_source_impl(source, Some(filename), options)
+}
+
+fn check_source_impl(
+    source: &str,
+    filename: Option<&str>,
+    options: &CheckOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
     let total_start = Instant::now();
     let mut timings = PhaseTimings::default();
+    let mut collector = DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
+
+    let tag = |d: Diagnostic| -> Diagnostic {
+        if let Some(f) = filename {
+            d.with_file(f)
+        } else {
+            d
+        }
+    };
 
     let t = Instant::now();
-    let tokens = ichor_lexer::lex(source)?;
+    let (tokens, lex_errs) = ichor_lexer::lex_lossy(source);
     timings.lex_us = t.elapsed().as_micros();
+    for d in lex_errs {
+        collector.push(tag(d));
+    }
 
     let t = Instant::now();
-    let ast = ichor_parser::parse(&tokens)?;
+    let (ast, parse_errs) = ichor_parser::parse_lossy(&tokens);
     timings.parse_us = t.elapsed().as_micros();
+    for d in parse_errs {
+        collector.push(tag(d));
+    }
 
     let t = Instant::now();
-    let typed = ichor_typeck::check_program(&ast)?;
+    let (typed, type_errs) = ichor_typeck::check_program_lossy(&ast);
     timings.typeck_us = t.elapsed().as_micros();
+    for d in type_errs {
+        collector.push(tag(d));
+    }
 
     let t = Instant::now();
-    ichor_borrowck::check_borrows(&ast, &typed)?;
+    if let Err(borrow_errs) = ichor_borrowck::check_borrows(&ast, &typed) {
+        for d in borrow_errs {
+            collector.push(tag(d));
+        }
+    }
     timings.borrowck_us = t.elapsed().as_micros();
 
     timings.total_us = total_start.elapsed().as_micros();
-    Ok(timings)
+    let final_diags = collector.finalize();
+    if final_diags.is_empty() {
+        Ok(timings)
+    } else {
+        Err(final_diags)
+    }
 }
 
 /// Runs the full Ichor compilation pipeline.
@@ -690,11 +886,38 @@ pub fn compile_source(
 }
 
 pub fn render_diagnostics(filename: &str, source: &str, diags: &[Diagnostic]) -> String {
-    let mut out = String::new();
+    render_diagnostics_formatted(
+        filename,
+        source,
+        diags,
+        &RenderOptions {
+            format: OutputFormat::Tty,
+            color: ColorMode::Never,
+            is_tty_override: Some(false),
+        },
+    )
+}
+
+/// Renders diagnostics using the specified output format (TTY, compact, JSON, or SARIF v2.1.0).
+pub fn render_diagnostics_formatted(
+    filename: &str,
+    source: &str,
+    diags: &[Diagnostic],
+    options: &RenderOptions,
+) -> String {
+    let mut sources = HashMap::new();
+    sources.insert(filename.to_string(), source.to_string());
+    // Also load any other referenced files from disk if available
     for d in diags {
-        out.push_str(&d.render(filename, source));
+        if let Some(f) = &d.file {
+            if !sources.contains_key(f) {
+                if let Ok(content) = std::fs::read_to_string(f) {
+                    sources.insert(f.clone(), content);
+                }
+            }
+        }
     }
-    out
+    render_diagnostics_with_format(&sources, filename, diags, options)
 }
 
 pub fn default_output_path(input: &Path) -> PathBuf {

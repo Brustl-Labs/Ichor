@@ -1,136 +1,213 @@
-use std::fmt;
+pub mod collector;
+pub mod model;
+pub mod registry;
+pub mod render;
+pub mod suggest;
 
-/// Byte-offset span into a source file (`start..end`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct Span {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl Span {
-    pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
-    }
-
-    pub const fn dummy() -> Self {
-        Self { start: 0, end: 0 }
-    }
-
-    pub fn merge(self, other: Span) -> Span {
-        Span {
-            start: self.start.min(other.start),
-            end: self.end.max(other.end),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Error,
-    Warning,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Diagnostic {
-    pub code: &'static str,
-    pub severity: Severity,
-    pub message: String,
-    pub span: Span,
-    pub note: Option<(String, Option<Span>)>,
-}
-
-impl Diagnostic {
-    pub fn error(code: &'static str, message: impl Into<String>, span: Span) -> Self {
-        Self {
-            code,
-            severity: Severity::Error,
-            message: message.into(),
-            span,
-            note: None,
-        }
-    }
-
-    pub fn with_note(mut self, note: impl Into<String>, span: Option<Span>) -> Self {
-        self.note = Some((note.into(), span));
-        self
-    }
-
-    /// Renders a human-readable diagnostic with line/column numbers and caret highlighting.
-    pub fn render(&self, filename: &str, source: &str) -> String {
-        let mut out = String::new();
-        let sev = match self.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        let (line, col, line_text) = line_col_info(source, self.span.start);
-        out.push_str(&format!(
-            "{}[{}]: {}\n  --> {}:{}:{}\n",
-            sev, self.code, self.message, filename, line, col
-        ));
-        let line_num = format!("{}", line);
-        let pad = " ".repeat(line_num.len());
-        out.push_str(&format!(" {} |\n", pad));
-        out.push_str(&format!(" {} | {}\n", line_num, line_text));
-        let caret_len = self
-            .span
-            .end
-            .saturating_sub(self.span.start)
-            .max(1)
-            .min(line_text.len().saturating_sub(col.saturating_sub(1)).max(1));
-        let spaces = " ".repeat(col.saturating_sub(1));
-        let carets = "^".repeat(caret_len);
-        out.push_str(&format!(" {} | {}{}\n", pad, spaces, carets));
-
-        if let Some((note_msg, note_span)) = &self.note {
-            if let Some(ns) = note_span {
-                let (nl, nc, _) = line_col_info(source, ns.start);
-                out.push_str(&format!(
-                    " {} = note: {} ({}:{}:{})\n",
-                    pad, note_msg, filename, nl, nc
-                ));
-            } else {
-                out.push_str(&format!(" {} = note: {}\n", pad, note_msg));
-            }
-        }
-        out
-    }
-}
-
-impl fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error[{}]: {}", self.code, self.message)
-    }
-}
-
-pub fn line_col_info(source: &str, byte_offset: usize) -> (usize, usize, &str) {
-    let mut clamped = byte_offset.min(source.len());
-    while clamped > 0 && !source.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
-    let prefix = &source[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let col = clamped - line_start + 1;
-    let line_end = source[line_start..]
-        .find('\n')
-        .map(|i| line_start + i)
-        .unwrap_or(source.len());
-    let line_text = source[line_start..line_end].trim_end_matches('\r');
-    (line, col, line_text)
-}
+pub use collector::{collect_and_sort, DiagnosticCollector, DEFAULT_MAX_ERRORS_PER_FILE};
+pub use model::{
+    clamp_char_boundary, line_col_info, span_to_source_pos, Diagnostic, DiagnosticFix,
+    DiagnosticNote, FixApplicability, LabeledSpan, Severity, SourcePos, Span,
+};
+pub use registry::{
+    is_valid_snake_case, lookup_by_name, lookup_code, DiagnosticCategory, DiagnosticCodeInfo,
+    DIAGNOSTIC_REGISTRY, DIAGNOSTIC_SCHEMA_VERSION, REGISTRY_VERSION,
+};
+pub use render::{
+    render_compact, render_diagnostics_with_format, render_json, render_sarif, render_single_tty,
+    ColorMode, OutputFormat, RenderOptions,
+};
+pub use suggest::{damerau_levenshtein, format_suggestion_note, suggest_near_names};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn renders_diagnostic_with_location() {
         let src = "fn main() {\n    let x = y;\n}\n";
         let start = src.find('y').unwrap();
-        let diag = Diagnostic::error("E0201", "undefined variable `y`", Span::new(start, start + 1));
+        let diag = Diagnostic::error("E0211", "undefined variable `y`", Span::new(start, start + 1));
         let rendered = diag.render("test.ichor", src);
-        assert!(rendered.contains("error[E0201]: undefined variable `y`"));
+        assert!(rendered.contains("error[E0211]: undefined variable `y`"));
         assert!(rendered.contains("test.ichor:2:13"));
         assert!(rendered.contains("^"));
+    }
+
+    #[test]
+    fn registry_invariants_hold() {
+        let mut codes = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+
+        for entry in DIAGNOSTIC_REGISTRY {
+            assert!(codes.insert(entry.code), "duplicate code: {}", entry.code);
+            assert!(
+                ids.insert(entry.numeric_id),
+                "duplicate numeric_id: {}",
+                entry.numeric_id
+            );
+            assert!(
+                names.insert(entry.name),
+                "duplicate name: {}",
+                entry.name
+            );
+            assert!(
+                is_valid_snake_case(entry.name),
+                "code {} name `{}` is not valid snake_case",
+                entry.code,
+                entry.name
+            );
+            assert!(
+                !entry.summary.trim().is_empty(),
+                "code {} has empty summary",
+                entry.code
+            );
+            assert_eq!(lookup_code(entry.code), Some(entry));
+            assert_eq!(lookup_by_name(entry.name), Some(entry));
+        }
+    }
+
+    #[test]
+    fn utf8_multibyte_line_col_and_byte_offsets() {
+        let src = "fn main() {\n    // café naïve\n    let x = y;\n}\n";
+        let y_start = src.rfind('y').unwrap();
+        let pos = span_to_source_pos(src, Span::new(y_start, y_start + 1));
+        assert_eq!(pos.start_byte, y_start);
+        assert_eq!(pos.end_byte, y_start + 1);
+        assert_eq!(pos.start_line, 3);
+        assert_eq!(pos.start_col, 13);
+
+        // Now test multibyte characters on the SAME line as the diagnostic
+        let src2 = "/* αβγ */ let z = 1;";
+        let z_start = src2.find('z').unwrap();
+        // 'α', 'β', 'γ' are 2 bytes each (6 bytes total, 3 chars), so byte offset > char col
+        assert!(z_start > 14);
+        let pos2 = span_to_source_pos(src2, Span::new(z_start, z_start + 1));
+        assert_eq!(pos2.start_byte, z_start);
+        assert_eq!(pos2.start_line, 1);
+        assert_eq!(pos2.start_col, 15); // "/* αβγ */ let " is 14 chars -> col 15
+    }
+
+    #[test]
+    fn near_name_suggestions_rank_top_three() {
+        let candidates = [
+            "counter",
+            "count",
+            "counts",
+            "country",
+            "completely_unrelated",
+            "conut_extra",
+        ];
+        let sug = suggest_near_names("conut", candidates.iter().copied(), 3);
+        assert!(!sug.is_empty());
+        assert!(sug.len() <= 3);
+        assert_eq!(sug[0], "count");
+    }
+
+    #[test]
+    fn collector_sorts_dedups_and_caps_per_file() {
+        let mut collector = DiagnosticCollector::with_max_errors_per_file(2);
+        collector.push(Diagnostic::error("E0211", "err b", Span::new(20, 21)).with_file("b.ichor"));
+        collector.push(Diagnostic::error("E0211", "err a3", Span::new(30, 31)).with_file("a.ichor"));
+        collector.push(Diagnostic::error("E0211", "err a1", Span::new(10, 11)).with_file("a.ichor"));
+        collector.push(Diagnostic::error("E0211", "err a1", Span::new(10, 11)).with_file("a.ichor")); // dup
+        collector.push(Diagnostic::error("E0211", "err a2", Span::new(15, 16)).with_file("a.ichor"));
+
+        let out = collector.finalize();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].file.as_deref(), Some("a.ichor"));
+        assert_eq!(out[0].span.start, 10);
+        assert_eq!(out[1].file.as_deref(), Some("a.ichor"));
+        assert_eq!(out[1].span.start, 15);
+        assert_eq!(out[2].file.as_deref(), Some("b.ichor"));
+        assert_eq!(collector.truncated_counts().get("a.ichor"), Some(&1));
+    }
+
+    #[test]
+    fn renders_all_four_formats() {
+        let src = "fn main() {\n    let count = 1;\n    let x = conut;\n}\n";
+        let start = src.find("conut").unwrap();
+        let diag = Diagnostic::error("E0211", "undefined variable `conut`", Span::new(start, start + 5))
+            .with_file("demo.ichor")
+            .with_primary_label("not found in this scope")
+            .with_note("did you mean `count`?", None)
+            .with_fix(DiagnosticFix::new(
+                "replace with `count`",
+                Span::new(start, start + 5),
+                "count",
+                FixApplicability::MaybeIncorrect,
+            ));
+
+        let mut sources = HashMap::new();
+        sources.insert("demo.ichor".to_string(), src.to_string());
+
+        let tty_plain = render_diagnostics_with_format(
+            &sources,
+            "demo.ichor",
+            std::slice::from_ref(&diag),
+            &RenderOptions {
+                format: OutputFormat::Tty,
+                color: ColorMode::Never,
+                is_tty_override: Some(false),
+            },
+        );
+        assert!(tty_plain.contains("error[E0211]: undefined variable `conut`"));
+        assert!(tty_plain.contains("not found in this scope"));
+        assert!(tty_plain.contains("did you mean `count`?"));
+        assert!(!tty_plain.contains("\x1b["));
+
+        let tty_color = render_diagnostics_with_format(
+            &sources,
+            "demo.ichor",
+            std::slice::from_ref(&diag),
+            &RenderOptions {
+                format: OutputFormat::Tty,
+                color: ColorMode::Always,
+                is_tty_override: Some(true),
+            },
+        );
+        assert!(tty_color.contains("\x1b["));
+
+        let compact = render_diagnostics_with_format(
+            &sources,
+            "demo.ichor",
+            std::slice::from_ref(&diag),
+            &RenderOptions {
+                format: OutputFormat::Compact,
+                ..Default::default()
+            },
+        );
+        assert!(compact.contains("demo.ichor:3:13: error[E0211/undefined_variable]: undefined variable `conut`"));
+
+        let json_str = render_diagnostics_with_format(
+            &sources,
+            "demo.ichor",
+            std::slice::from_ref(&diag),
+            &RenderOptions {
+                format: OutputFormat::Json,
+                ..Default::default()
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["schema_version"], DIAGNOSTIC_SCHEMA_VERSION);
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["diagnostics"][0]["code"], "E0211");
+        assert_eq!(parsed["diagnostics"][0]["fixes"][0]["replacement"], "count");
+
+        let sarif_str = render_diagnostics_with_format(
+            &sources,
+            "demo.ichor",
+            std::slice::from_ref(&diag),
+            &RenderOptions {
+                format: OutputFormat::Sarif,
+                ..Default::default()
+            },
+        );
+        let sarif: serde_json::Value = serde_json::from_str(&sarif_str).unwrap();
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "E0211");
+        assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"], "E0211");
     }
 }
