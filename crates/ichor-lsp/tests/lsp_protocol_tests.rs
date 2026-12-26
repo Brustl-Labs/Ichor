@@ -754,3 +754,551 @@ fn document_formatting_provider_formats_document_idempotently() {
     );
 }
 
+#[test]
+fn task_cli_opens_cleanly_and_supports_document_symbols_hover_and_definition() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("task_cli");
+    let main_path = workspace_root.join("src").join("main.ichor");
+    let model_path = workspace_root.join("src").join("model.ichor");
+
+    let main_src = std::fs::read_to_string(&main_path).unwrap();
+    let model_src = std::fs::read_to_string(&model_path).unwrap();
+    let main_uri = path_to_uri(&main_path);
+    let model_uri = path_to_uri(&model_path);
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&workspace_root) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+
+    // 1. Opening examples/task_cli/src/main.ichor publishes zero diagnostics
+    let diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    )));
+    assert!(
+        diags.diagnostics.is_empty(),
+        "expected zero diagnostics for examples/task_cli/src/main.ichor, got: {:?}",
+        diags.diagnostics
+    );
+
+    // 2. textDocument/hover on `t1.weight()` (line 16, col 27) returns Scoreable::weight and i64
+    let hover_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 16, "character": 27 }
+        }),
+    )));
+    let hover: Hover = serde_json::from_value(hover_val).unwrap();
+    assert!(
+        hover.contents.value.contains("Scoreable::weight"),
+        "expected hover to mention Scoreable::weight, got: {}",
+        hover.contents.value
+    );
+    assert!(
+        hover.contents.value.contains("i64"),
+        "expected hover to mention i64 return type, got: {}",
+        hover.contents.value
+    );
+
+    // 3. textDocument/definition on `t1.weight()` resolves to impl Scoreable for Task in model.ichor
+    let def_val = unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 16, "character": 27 }
+        }),
+    )));
+    let def: Location = serde_json::from_value(def_val).unwrap();
+    assert_eq!(def.uri, model_uri);
+    assert_eq!(def.range.start.line, 19);
+
+    // 4. Open model.ichor and request textDocument/documentSymbol
+    let model_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": model_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": model_src
+            }
+        }),
+    )));
+    assert!(
+        model_diags.diagnostics.is_empty(),
+        "expected zero diagnostics for model.ichor, got: {:?}",
+        model_diags.diagnostics
+    );
+
+    let dsym_val = unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": model_uri } }),
+    )));
+    let dsyms: Vec<DocumentSymbol> = serde_json::from_value(dsym_val).unwrap();
+    let names: Vec<&str> = dsyms.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "Priority",
+            "Task",
+            "Scoreable",
+            "impl Scoreable for Task",
+            "make_task"
+        ],
+        "unexpected document symbols: {:?}",
+        dsyms
+    );
+
+    // Verify accurate ranges & children
+    let priority = &dsyms[0];
+    assert_eq!(priority.kind, SYMBOL_KIND_ENUM);
+    assert_eq!(priority.range.start.line, 1);
+    assert_eq!(priority.range.end.line, 5);
+    let p_children: Vec<&str> = priority
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(p_children, vec!["Low", "Medium", "High"]);
+
+    let task = &dsyms[1];
+    assert_eq!(task.kind, SYMBOL_KIND_STRUCT);
+    assert_eq!(task.range.start.line, 7);
+    assert_eq!(task.range.end.line, 12);
+    assert_eq!(task.children.as_ref().unwrap().len(), 4);
+
+    let scoreable = &dsyms[2];
+    assert_eq!(scoreable.kind, SYMBOL_KIND_INTERFACE);
+    assert_eq!(scoreable.range.start.line, 14);
+    assert_eq!(scoreable.range.end.line, 16);
+    assert_eq!(scoreable.children.as_ref().unwrap()[0].name, "weight");
+
+    let impl_sym = &dsyms[3];
+    assert_eq!(impl_sym.kind, SYMBOL_KIND_OBJECT);
+    assert_eq!(impl_sym.range.start.line, 18);
+    assert_eq!(impl_sym.range.end.line, 29);
+    assert_eq!(impl_sym.children.as_ref().unwrap()[0].name, "weight");
+
+    let make_task = &dsyms[4];
+    assert_eq!(make_task.kind, SYMBOL_KIND_FUNCTION);
+    assert_eq!(make_task.range.start.line, 31);
+    assert_eq!(make_task.range.end.line, 38);
+}
+
+#[test]
+fn mod_ichor_directory_and_ichor_toml_path_dependencies_resolve_cleanly() {
+    let root = make_temp_dir("manifest_and_mod");
+    let dep_dir = root.join("mylib");
+    let app_dir = root.join("myapp");
+    std::fs::create_dir_all(dep_dir.join("src")).unwrap();
+    std::fs::create_dir_all(app_dir.join("src").join("sub")).unwrap();
+
+    // Path dependency package `mylib`
+    std::fs::write(
+        dep_dir.join("ichor.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let dep_lib = dep_dir.join("src").join("lib.ichor");
+    std::fs::write(
+        &dep_lib,
+        "pub fn double_val(x: i64) -> i64 {\n    return x * 2;\n}\n",
+    )
+    .unwrap();
+
+    // App package with ichor.toml referencing `mylib` and a `sub/mod.ichor` module
+    std::fs::write(
+        app_dir.join("ichor.toml"),
+        "[package]\nname = \"myapp\"\nversion = \"0.1.0\"\n\n[dependencies]\nmylib = { path = \"../mylib\" }\n",
+    )
+    .unwrap();
+    let sub_mod = app_dir.join("src").join("sub").join("mod.ichor");
+    std::fs::write(
+        &sub_mod,
+        "pub struct Counter {\n    pub n: i64,\n}\n\npub fn make_counter(n: i64) -> Counter {\n    return Counter { n: n };\n}\n",
+    )
+    .unwrap();
+
+    let main_path = app_dir.join("src").join("main.ichor");
+    let main_src = "\
+import mylib;
+mod sub;
+use sub::make_counter;
+
+fn main() -> i64 {
+    let c = make_counter(21);
+    return double_val(c.n);
+}
+";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let main_uri = path_to_uri(&main_path);
+    let sub_uri = path_to_uri(&sub_mod);
+    let dep_uri = path_to_uri(&dep_lib);
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&app_dir) }),
+    )));
+    let diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    )));
+    assert!(
+        diags.diagnostics.is_empty(),
+        "expected zero diagnostics with mod.ichor + path dep, got: {:?}",
+        diags.diagnostics
+    );
+
+    // Go-to-definition on `make_counter` (line 5, col 14) jumps to sub/mod.ichor
+    let def_sub_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": 14 }
+        }),
+    )));
+    let def_sub: Location = serde_json::from_value(def_sub_val).unwrap();
+    assert_eq!(def_sub.uri, sub_uri);
+
+    // Go-to-definition on `double_val` (line 6, col 14) jumps to mylib/src/lib.ichor
+    let def_dep_val = unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 6, "character": 14 }
+        }),
+    )));
+    let def_dep: Location = serde_json::from_value(def_dep_val).unwrap();
+    assert_eq!(def_dep.uri, dep_uri);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unsaved_multi_file_edits_propagate_through_in_memory_overlay() {
+    let dir = make_temp_dir("unsaved_overlay");
+    let lib_path = dir.join("helper.ichor");
+    let main_path = dir.join("main.ichor");
+
+    let lib_v1 = "pub fn answer() -> i64 {\n    return 42;\n}\n";
+    let main_src = "mod helper;\nuse helper::answer;\n\nfn main() -> i64 {\n    let x: i64 = answer();\n    return x;\n}\n";
+    std::fs::write(&lib_path, lib_v1).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let lib_uri = path_to_uri(&lib_path);
+    let main_uri = path_to_uri(&main_path);
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+
+    // Open both files — initially zero diagnostics
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": { "uri": lib_uri, "languageId": "ichor", "version": 1, "text": lib_v1 }
+        }),
+    ));
+    let init_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": { "uri": main_uri, "languageId": "ichor", "version": 1, "text": main_src }
+        }),
+    )));
+    assert!(
+        init_diags.diagnostics.is_empty(),
+        "expected clean initial state, got: {:?}",
+        init_diags.diagnostics
+    );
+
+    // Edit helper.ichor in memory ONLY (do not write to disk): change return type to `bool`
+    let lib_v2 = "pub fn answer() -> bool {\n    return true;\n}\n";
+    server.handle_message(notif(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": lib_uri, "version": 2 },
+            "contentChanges": [{ "text": lib_v2 }]
+        }),
+    ));
+    // Verify disk still has v1
+    assert_eq!(std::fs::read_to_string(&lib_path).unwrap(), lib_v1);
+
+    // Touch main.ichor (no semantic change) to re-run analysis against unsaved helper.ichor
+    let err_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 2 },
+            "contentChanges": [{ "text": main_src }]
+        }),
+    )));
+    assert!(
+        !err_diags.diagnostics.is_empty(),
+        "expected type mismatch diagnostic in main.ichor from unsaved edit in helper.ichor"
+    );
+
+    // Revert helper.ichor in memory back to `i64`
+    server.handle_message(notif(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": lib_uri, "version": 3 },
+            "contentChanges": [{ "text": lib_v1 }]
+        }),
+    ));
+    let clean_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main_uri, "version": 3 },
+            "contentChanges": [{ "text": main_src }]
+        }),
+    )));
+    assert!(
+        clean_diags.diagnostics.is_empty(),
+        "expected diagnostics to clear after reverting in-memory edit, got: {:?}",
+        clean_diags.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn all_item_variants_and_generic_types_indexed_in_symbols_hover_and_completion() {
+    let dir = make_temp_dir("all_items");
+    let dep_path = dir.join("dep.ichor");
+    std::fs::write(&dep_path, "pub fn dep_fn() -> i64 { return 1; }\n").unwrap();
+
+    let file_path = dir.join("everything.ichor");
+    let src = "\
+import dep;
+
+const LIMIT: i64 = 100;
+static GLOBAL_COUNT: i64 = 0;
+type Score = i64;
+
+enum Maybe<T> {
+    Just(T),
+    Nothing,
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+trait Describable {
+    fn describe(self) -> i64;
+}
+
+impl Pair<i64, i64> {
+    fn sum(self) -> i64 {
+        return self.first + self.second;
+    }
+}
+
+impl Describable for Pair<i64, i64> {
+    fn describe(self) -> i64 {
+        return self.first;
+    }
+}
+
+effect Logger {
+    fn log(code: i64) -> i64;
+}
+
+extern \"C\" fn ext_add(a: i64, b: i64) -> i64;
+
+mod inner {
+    pub fn inside() -> i64 {
+        return 7;
+    }
+}
+
+fn identity<T>(x: T) -> T {
+    return x;
+}
+
+fn demo() -> Score {
+    let p = Pair { first: 3, second: 4 };
+    let m: Maybe<i64> = Maybe::Just(LIMIT);
+    let s = p.sum() + p.describe();
+    return s;
+}
+";
+    std::fs::write(&file_path, src).unwrap();
+    let uri = path_to_uri(&file_path);
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": { "uri": uri, "languageId": "ichor", "version": 1, "text": src }
+        }),
+    ));
+
+    // 1. textDocument/documentSymbol returns all non-import item kinds
+    let dsym_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": uri } }),
+    )));
+    let dsyms: Vec<DocumentSymbol> = serde_json::from_value(dsym_val).unwrap();
+    let names: Vec<&str> = dsyms.iter().map(|s| s.name.as_str()).collect();
+    for expected in [
+        "LIMIT",
+        "GLOBAL_COUNT",
+        "Score",
+        "Maybe",
+        "Pair",
+        "Describable",
+        "impl Pair<i64, i64>",
+        "impl Describable for Pair<i64, i64>",
+        "Logger",
+        "ext_add",
+        "inner",
+        "identity",
+        "demo",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "expected documentSymbol `{}` in {:?}",
+            expected,
+            names
+        );
+    }
+
+    // Verify inline mod `inner` has child `inside`
+    let inner_sym = dsyms.iter().find(|s| s.name == "inner").unwrap();
+    assert_eq!(inner_sym.kind, SYMBOL_KIND_MODULE);
+    assert_eq!(inner_sym.children.as_ref().unwrap()[0].name, "inside");
+
+    // Verify effect `Logger` has child op `log`
+    let logger_sym = dsyms.iter().find(|s| s.name == "Logger").unwrap();
+    assert_eq!(logger_sym.kind, SYMBOL_KIND_INTERFACE);
+    assert_eq!(logger_sym.children.as_ref().unwrap()[0].name, "log");
+
+    // 2. workspace/symbol finds enums, traits, consts, type aliases, effects, modules
+    let wsym_val = unwrap_ok(server.handle_message(req(
+        3,
+        "workspace/symbol",
+        json!({ "query": "" }),
+    )));
+    let wsyms: Vec<SymbolInformation> = serde_json::from_value(wsym_val).unwrap();
+    let wnames: Vec<&str> = wsyms.iter().map(|s| s.name.as_str()).collect();
+    for expected in [
+        "LIMIT",
+        "GLOBAL_COUNT",
+        "Score",
+        "Maybe",
+        "Pair",
+        "Describable",
+        "Logger",
+        "ext_add",
+        "inner",
+        "identity",
+    ] {
+        assert!(
+            wnames.contains(&expected),
+            "expected workspace/symbol `{}` in {:?}",
+            expected,
+            wnames
+        );
+    }
+
+    // 3. Hover on `LIMIT` reference (line 50, col 38) returns const signature
+    let hover_const_val = unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 50, "character": 38 }
+        }),
+    )));
+    let hover_const: Hover = serde_json::from_value(hover_const_val).unwrap();
+    assert!(
+        hover_const.contents.value.contains("const LIMIT: i64"),
+        "unexpected const hover: {}",
+        hover_const.contents.value
+    );
+
+    // 4. Hover on `p.describe()` (line 51, col 25) returns Describable::describe
+    let hover_method_val = unwrap_ok(server.handle_message(req(
+        5,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 51, "character": 25 }
+        }),
+    )));
+    let hover_method: Hover = serde_json::from_value(hover_method_val).unwrap();
+    assert!(
+        hover_method.contents.value.contains("Describable::describe"),
+        "unexpected method hover: {}",
+        hover_method.contents.value
+    );
+
+    // 5. Scope completion includes consts, enums, traits, type aliases, effects
+    let comp_val = unwrap_ok(server.handle_message(req(
+        6,
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 52, "character": 4 }
+        }),
+    )));
+    let comp: CompletionList = serde_json::from_value(comp_val).unwrap();
+    let clabels: Vec<&str> = comp.items.iter().map(|i| i.label.as_str()).collect();
+    for expected in ["LIMIT", "Score", "Maybe", "Describable", "Logger"] {
+        assert!(
+            clabels.contains(&expected),
+            "expected completion `{}` in {:?}",
+            expected,
+            clabels
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

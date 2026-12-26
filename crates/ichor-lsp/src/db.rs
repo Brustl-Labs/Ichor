@@ -1,17 +1,30 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ichor_ast::{Item, Program};
-use ichor_driver::{discover_source_files, SOURCE_EXTENSION};
+use ichor_driver::{discover_source_files, locate_trusted_std_dir, SOURCE_EXTENSION};
 use ichor_lexer::Token;
+use ichor_manifest::{discover_manifest, PackageGraph, ResolveOptions};
+use ichor_query::IncrementalFrontend;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::TypedProgram;
 
 use crate::index::{build_file_index, compute_folding_ranges, FileIndex, SymbolDef, SymbolKey};
 use crate::protocol::FoldingRange;
 use crate::text::{hash_str, path_to_uri, uri_to_path, LineIndex};
+
+const BUILTIN_PRELUDE_SRC: &str = r#"
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+"#;
 
 /// Cooperative cancellation handle checked between incremental analysis stages.
 #[derive(Debug, Clone, Default)]
@@ -69,6 +82,7 @@ pub struct ParsedFile {
     pub next_expr_id: usize,
     pub lex_parse_diagnostics: Vec<Diagnostic>,
     pub imports: Vec<(Vec<String>, Span)>,
+    pub mod_decls: Vec<(String, Span)>,
     pub folding_ranges: Vec<FoldingRange>,
 }
 
@@ -83,21 +97,52 @@ pub struct AnalyzedFile {
     pub resolved_imports: HashMap<Vec<String>, String>,
 }
 
-/// Incremental analysis database sharing Ichor's lexer, parser, typeck, and borrowck.
-#[derive(Debug, Default)]
+/// Incremental analysis database sharing Ichor's lexer, parser, typeck, borrowck,
+/// `ichor-manifest` package graph, and `ichor-query` incremental frontend.
 pub struct AnalysisDb {
     pub workspace_roots: Vec<PathBuf>,
     pub documents: HashMap<String, DocumentState>,
     parse_cache: HashMap<String, ParsedFile>,
     analysis_cache: HashMap<String, AnalyzedFile>,
+    package_graphs: HashMap<PathBuf, PackageGraph>,
+    frontend: IncrementalFrontend,
     pub revision: u64,
     pub parse_count: u64,
     pub analyze_count: u64,
 }
 
+impl std::fmt::Debug for AnalysisDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnalysisDb")
+            .field("workspace_roots", &self.workspace_roots)
+            .field("documents_len", &self.documents.len())
+            .field("package_graphs_len", &self.package_graphs.len())
+            .field("revision", &self.revision)
+            .field("parse_count", &self.parse_count)
+            .field("analyze_count", &self.analyze_count)
+            .finish()
+    }
+}
+
+impl Default for AnalysisDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnalysisDb {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            workspace_roots: Vec::new(),
+            documents: HashMap::new(),
+            parse_cache: HashMap::new(),
+            analysis_cache: HashMap::new(),
+            package_graphs: HashMap::new(),
+            frontend: IncrementalFrontend::new(env!("CARGO_PKG_VERSION")),
+            revision: 0,
+            parse_count: 0,
+            analyze_count: 0,
+        }
     }
 
     pub fn set_workspace_roots(&mut self, roots: Vec<PathBuf>) {
@@ -105,9 +150,56 @@ impl AnalysisDb {
             .into_iter()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
             .collect();
+        self.package_graphs.clear();
+        let roots_clone = self.workspace_roots.clone();
+        for root in &roots_clone {
+            let manifest = root.join(ichor_manifest::MANIFEST_FILENAME);
+            if manifest.is_file() {
+                let _ = self.load_package_graph(&manifest);
+            }
+        }
         self.scan_workspace_files();
         self.revision += 1;
         self.analysis_cache.clear();
+        self.frontend.next_revision();
+    }
+
+    /// Loads (or retrieves from cache) the `PackageGraph` for `manifest_path` using
+    /// `PackageGraph::resolve_with_options`.
+    fn load_package_graph(&mut self, manifest_path: &Path) -> Option<PackageGraph> {
+        let canon = std::fs::canonicalize(manifest_path)
+            .unwrap_or_else(|_| manifest_path.to_path_buf());
+        if let Some(existing) = self.package_graphs.get(&canon) {
+            return Some(existing.clone());
+        }
+        let opts = ResolveOptions {
+            offline: true,
+            ..Default::default()
+        };
+        let graph = PackageGraph::resolve_with_options(&canon, &opts)
+            .or_else(|_| PackageGraph::resolve_with_options(&canon, &ResolveOptions::default()))
+            .ok()?;
+        self.package_graphs.insert(canon, graph.clone());
+        Some(graph)
+    }
+
+    /// Discovers and returns the active `PackageGraph` for `file_path` (if an `ichor.toml` exists).
+    pub fn package_graph_for_path(&mut self, file_path: &Path) -> Option<PackageGraph> {
+        if let Some(manifest) = discover_manifest(file_path) {
+            if let Some(graph) = self.load_package_graph(&manifest) {
+                return Some(graph);
+            }
+        }
+        let roots = self.workspace_roots.clone();
+        for root in roots {
+            let manifest = root.join(ichor_manifest::MANIFEST_FILENAME);
+            if manifest.is_file() {
+                if let Some(graph) = self.load_package_graph(&manifest) {
+                    return Some(graph);
+                }
+            }
+        }
+        None
     }
 
     /// Discovers `.ichor` files under all workspace roots so cross-file references and
@@ -134,6 +226,10 @@ impl AnalysisDb {
     }
 
     pub fn open_document(&mut self, uri: String, version: i32, text: String) {
+        if let Some(path) = uri_to_path(&uri) {
+            self.frontend.set_source_overlay(&path, text.clone());
+            self.frontend.next_revision();
+        }
         let doc = DocumentState::new(uri.clone(), Some(version), text, true);
         self.documents.insert(uri, doc);
         self.revision += 1;
@@ -147,6 +243,12 @@ impl AnalysisDb {
             .get(uri)
             .map(|d| d.content_hash != new_hash)
             .unwrap_or(true);
+        if let Some(path) = uri_to_path(uri) {
+            self.frontend.set_source_overlay(&path, new_text.clone());
+            if changed {
+                self.frontend.next_revision();
+            }
+        }
         let doc = DocumentState::new(uri.to_string(), Some(version), new_text, true);
         self.documents.insert(uri.to_string(), doc);
         if changed {
@@ -159,6 +261,8 @@ impl AnalysisDb {
 
     pub fn close_document(&mut self, uri: &str) {
         if let Some(path) = uri_to_path(uri) {
+            self.frontend.remove_source_overlay(&path);
+            self.frontend.next_revision();
             if let Ok(disk_text) = std::fs::read_to_string(&path) {
                 self.documents.insert(
                     uri.to_string(),
@@ -201,7 +305,7 @@ impl AnalysisDb {
             return true;
         }
         if let Some(path) = uri_to_path(uri) {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(text) = self.frontend.read_source(&path) {
                 self.documents.insert(
                     uri.to_string(),
                     DocumentState::new(uri.to_string(), None, text, false),
@@ -226,17 +330,19 @@ impl AnalysisDb {
 
         self.parse_count += 1;
         let (tokens, mut diags) = ichor_lexer::lex_lossy(&doc.text);
-        let (program, next_expr_id, parse_diags) = ichor_parser::parse_lossy_with_id_offset(&tokens, 0);
+        let (program, next_expr_id, parse_diags) =
+            ichor_parser::parse_lossy_with_id_offset(&tokens, 0);
         diags.extend(parse_diags);
 
-        let imports = program
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                Item::Import(imp) => Some((imp.path.clone(), imp.span)),
-                _ => None,
-            })
-            .collect();
+        let mut imports = Vec::new();
+        let mut mod_decls = Vec::new();
+        for it in &program.items {
+            match it {
+                Item::Import(imp) => imports.push((imp.path.clone(), imp.span)),
+                Item::Mod(m) if m.items.is_none() => mod_decls.push((m.name.clone(), m.span)),
+                _ => {}
+            }
+        }
         let folding_ranges = compute_folding_ranges(&doc.text, &doc.line_index, &program);
 
         let parsed = ParsedFile {
@@ -246,90 +352,36 @@ impl AnalysisDb {
             next_expr_id,
             lex_parse_diagnostics: diags,
             imports,
+            mod_decls,
             folding_ranges,
         };
         self.parse_cache.insert(uri.to_string(), parsed.clone());
         Some(parsed)
     }
 
-    /// Resolves an `import a::b::c;` path relative to `current_uri`, workspace roots, or `ICHOR_STD_PATH`.
+    /// Resolves an `import`, `use`, or `mod` path relative to `current_uri`, `PackageGraph`
+    /// dependencies, workspace roots, or trusted `std/` discovery.
     pub fn resolve_import_uri(
-        &self,
+        &mut self,
         current_uri: &str,
         module_path: &[String],
         span: Span,
     ) -> Result<String, Diagnostic> {
-        if module_path.is_empty() {
-            return Err(Diagnostic::error("E0120", "empty import path", span));
-        }
-
-        let mut rel = PathBuf::new();
-        for seg in module_path {
-            rel.push(seg);
-        }
-        rel.set_extension(SOURCE_EXTENSION);
-
-        // 0. Check open/known in-memory documents first (supports unsaved multi-file edits)
-        if let Some(cur_path) = uri_to_path(current_uri) {
-            let mut dir_opt = cur_path.parent();
-            while let Some(dir) = dir_opt {
-                let candidate = dir.join(&rel);
-                let cand_uri = path_to_uri(&candidate);
-                if self.documents.contains_key(&cand_uri) || candidate.is_file() {
-                    return Ok(cand_uri);
-                }
-                dir_opt = dir.parent();
-            }
-        }
-
-        // 1. Check workspace roots
-        for root in &self.workspace_roots {
-            let candidate = root.join(&rel);
-            let cand_uri = path_to_uri(&candidate);
-            if self.documents.contains_key(&cand_uri) || candidate.is_file() {
-                return Ok(cand_uri);
-            }
-        }
-
-        // 2. Check ICHOR_STD_PATH
-        if let Ok(std_root) = std::env::var("ICHOR_STD_PATH") {
-            let candidate = PathBuf::from(&std_root).join(&rel);
-            if candidate.is_file() {
-                return Ok(path_to_uri(&candidate));
-            }
-            if module_path.first().map(|s| s.as_str()) == Some("std") {
-                let mut stripped = PathBuf::new();
-                for seg in &module_path[1..] {
-                    stripped.push(seg);
-                }
-                stripped.set_extension(SOURCE_EXTENSION);
-                let candidate2 = PathBuf::from(&std_root).join(&stripped);
-                if candidate2.is_file() {
-                    return Ok(path_to_uri(&candidate2));
-                }
-            }
-        }
-
-        // 3. Check relative to current working directory
-        if let Ok(cwd) = std::env::current_dir() {
-            let candidate = cwd.join(&rel);
-            if candidate.is_file() {
-                return Ok(path_to_uri(&candidate));
-            }
-        }
-
-        Err(Diagnostic::error(
-            "E0121",
-            format!(
-                "cannot resolve module `{}` (looked for `{}`)",
-                module_path.join("::"),
-                rel.display()
-            ),
+        let cur_path = uri_to_path(current_uri).unwrap_or_else(|| PathBuf::from(current_uri));
+        let graph = self.package_graph_for_path(&cur_path);
+        resolve_module_path_flexible(
+            &cur_path,
+            module_path,
             span,
-        ))
+            graph.as_ref(),
+            &self.workspace_roots,
+            &self.documents,
+        )
+        .map(|p| path_to_uri(&p))
     }
 
-    /// Incrementally analyzes `uri` together with its transitive imports.
+    /// Incrementally analyzes `uri` together with its transitive imports via `ichor-manifest`
+    /// and `ichor-query` (`IncrementalFrontend`).
     /// Returns `Err(())` if cancelled via `token`.
     pub fn analyze_file(
         &mut self,
@@ -347,34 +399,97 @@ impl AnalysisDb {
             return Ok(None);
         };
 
-        // Collect transitive imports in dependency order
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut active: HashSet<String> = HashSet::new();
-        let mut dep_uris: Vec<String> = Vec::new();
-        let mut import_diags: Vec<Diagnostic> = Vec::new();
-        let mut resolved_imports: HashMap<Vec<String>, String> = HashMap::new();
+        if token.is_cancelled() {
+            return Err(());
+        }
 
-        self.collect_deps(
-            uri,
-            true,
-            &mut visited,
-            &mut active,
-            &mut dep_uris,
-            &mut import_diags,
-            &mut resolved_imports,
-            token,
-        )?;
+        let entry_path = uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri));
+        let entry_canon = std::fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
+        let graph = self.package_graph_for_path(&entry_path);
+
+        // Ensure the entry document is mirrored in the frontend overlay if it is in memory.
+        if let Some(doc) = self.documents.get(uri) {
+            if doc.is_open {
+                self.frontend
+                    .set_source_overlay(&entry_path, doc.text.clone());
+            }
+        }
+
+        let workspace_roots = self.workspace_roots.clone();
+        let docs_snapshot = self.documents.clone();
+        let graph_ref = graph.as_ref();
+        let resolver = |cur_file: &Path, mod_path: &[String], span: Span| {
+            resolve_module_path_flexible(
+                cur_file,
+                mod_path,
+                span,
+                graph_ref,
+                &workspace_roots,
+                &docs_snapshot,
+            )
+        };
+
+        let discovery = self
+            .frontend
+            .discover_module_graph(&entry_path, &resolver);
 
         if token.is_cancelled() {
             return Err(());
         }
 
+        let mut dep_uris: Vec<String> = Vec::new();
+        for mod_file in &discovery.module_files {
+            let mod_canon = std::fs::canonicalize(mod_file).unwrap_or_else(|_| mod_file.clone());
+            if mod_canon == entry_canon {
+                continue;
+            }
+            let dep_uri = path_to_uri(&mod_canon);
+            if !dep_uris.contains(&dep_uri) {
+                self.ensure_loaded(&dep_uri);
+                dep_uris.push(dep_uri);
+            }
+        }
+
+        // Map direct imports, `use`, and external `mod` declarations in the root file to their URIs.
+        let mut resolved_imports: HashMap<Vec<String>, String> = HashMap::new();
+        for (mod_path, span) in &root_parsed.imports {
+            if let Ok(target_path) = resolver(&entry_path, mod_path, *span) {
+                let target_canon = std::fs::canonicalize(&target_path).unwrap_or(target_path);
+                let target_uri = path_to_uri(&target_canon);
+                self.ensure_loaded(&target_uri);
+                resolved_imports.insert(mod_path.clone(), target_uri);
+            }
+        }
+        for (mod_name, span) in &root_parsed.mod_decls {
+            let seg = vec![mod_name.clone()];
+            if let Ok(target_path) = resolver(&entry_path, &seg, *span) {
+                let target_canon = std::fs::canonicalize(&target_path).unwrap_or(target_path);
+                let target_uri = path_to_uri(&target_canon);
+                self.ensure_loaded(&target_uri);
+                resolved_imports.insert(seg, target_uri);
+            }
+        }
+
+        let mut import_diags = discovery.entry_import_diagnostics;
+        import_diags.extend(discovery.cycle_diagnostics);
+
         // Compute dependency fingerprint across all transitive files + root
         let mut fp = root_parsed.content_hash;
         for dep_uri in &dep_uris {
-            if let Some(doc) = self.documents.get(dep_uri) {
-                fp = fp.wrapping_mul(0x100000001b3) ^ doc.content_hash;
-            }
+            let dep_hash = if let Some(doc) = self.documents.get(dep_uri) {
+                doc.content_hash
+            } else if let Some(p) = uri_to_path(dep_uri) {
+                self.frontend
+                    .read_source(&p)
+                    .map(|s| hash_str(&s))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            fp = fp.wrapping_mul(0x100000001b3) ^ dep_hash;
+        }
+        for d in &import_diags {
+            fp = fp.wrapping_mul(0x100000001b3) ^ hash_str(&d.message);
         }
 
         if let Some(cached) = self.analysis_cache.get(uri) {
@@ -395,26 +510,43 @@ impl AnalysisDb {
             if token.is_cancelled() {
                 return Err(());
             }
-            if let Some(dep_doc) = self.documents.get(dep_uri).cloned() {
-                let (dep_tokens, _) = ichor_lexer::lex_lossy(&dep_doc.text);
+            let dep_text = if let Some(doc) = self.documents.get(dep_uri) {
+                Some(doc.text.clone())
+            } else if let Some(p) = uri_to_path(dep_uri) {
+                self.frontend.read_source(&p).ok()
+            } else {
+                None
+            };
+            if let Some(src) = dep_text {
+                let (dep_tokens, _) = ichor_lexer::lex_lossy(&src);
                 let (dep_prog, updated_id, _) =
                     ichor_parser::parse_lossy_with_id_offset(&dep_tokens, next_expr_id);
                 next_expr_id = updated_id;
                 for it in dep_prog.items {
-                    if !matches!(it, Item::Import(_)) {
-                        merged_items.push(it);
-                        item_mask.push(false);
+                    match it {
+                        Item::Import(_) => {}
+                        Item::Mod(m) if m.items.is_none() => {}
+                        other => {
+                            merged_items.push(other);
+                            item_mask.push(false);
+                        }
                     }
                 }
             }
         }
 
         for it in &root_parsed.program.items {
-            if !matches!(it, Item::Import(_)) {
-                merged_items.push(it.clone());
-                item_mask.push(true);
+            match it {
+                Item::Import(_) => {}
+                Item::Mod(m) if m.items.is_none() => {}
+                other => {
+                    merged_items.push(other.clone());
+                    item_mask.push(true);
+                }
             }
         }
+
+        inject_builtin_prelude(&mut merged_items, &mut item_mask, &mut next_expr_id);
 
         let merged_program = Program {
             items: merged_items,
@@ -461,84 +593,6 @@ impl AnalysisDb {
         Ok(Some(analyzed))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn collect_deps(
-        &mut self,
-        uri: &str,
-        is_root: bool,
-        visited: &mut HashSet<String>,
-        active: &mut HashSet<String>,
-        dep_uris: &mut Vec<String>,
-        root_import_diags: &mut Vec<Diagnostic>,
-        root_resolved_imports: &mut HashMap<Vec<String>, String>,
-        token: &CancellationToken,
-    ) -> Result<(), ()> {
-        if token.is_cancelled() {
-            return Err(());
-        }
-        if visited.contains(uri) {
-            return Ok(());
-        }
-        if active.contains(uri) {
-            if is_root {
-                root_import_diags.push(Diagnostic::error(
-                    "E0122",
-                    format!("circular module import involving `{}`", uri),
-                    Span::dummy(),
-                ));
-            }
-            return Ok(());
-        }
-        active.insert(uri.to_string());
-
-        let Some(parsed) = self.parsed_file(uri) else {
-            active.remove(uri);
-            return Ok(());
-        };
-
-        for (mod_path, span) in parsed.imports {
-            match self.resolve_import_uri(uri, &mod_path, span) {
-                Ok(target_uri) => {
-                    if is_root {
-                        root_resolved_imports.insert(mod_path.clone(), target_uri.clone());
-                    }
-                    if active.contains(&target_uri) {
-                        if is_root {
-                            root_import_diags.push(Diagnostic::error(
-                                "E0122",
-                                format!("circular module import involving `{}`", target_uri),
-                                span,
-                            ));
-                        }
-                        continue;
-                    }
-                    self.collect_deps(
-                        &target_uri,
-                        false,
-                        visited,
-                        active,
-                        dep_uris,
-                        root_import_diags,
-                        root_resolved_imports,
-                        token,
-                    )?;
-                    if !dep_uris.contains(&target_uri) {
-                        dep_uris.push(target_uri);
-                    }
-                }
-                Err(diag) => {
-                    if is_root {
-                        root_import_diags.push(diag);
-                    }
-                }
-            }
-        }
-
-        active.remove(uri);
-        visited.insert(uri.to_string());
-        Ok(())
-    }
-
     /// Returns all known URIs (open documents + scanned workspace files) in deterministic order.
     pub fn all_uris(&self) -> Vec<String> {
         let mut uris: Vec<String> = self.documents.keys().cloned().collect();
@@ -554,16 +608,32 @@ impl AnalysisDb {
         key: &SymbolKey,
         token: &CancellationToken,
     ) -> Result<Option<SymbolDef>, ()> {
+        let matches_key = |def: &SymbolDef| -> bool {
+            if &def.key == key {
+                return true;
+            }
+            // Allow type references (`SymbolKey::Struct(name)` from unresolved type annotations)
+            // to match `Enum`, `TypeAlias`, or `Trait` definitions of the same name.
+            if let SymbolKey::Struct(target_name) = key {
+                return matches!(
+                    &def.key,
+                    SymbolKey::Enum(n) | SymbolKey::TypeAlias(n) | SymbolKey::Trait(n)
+                        if n == target_name
+                );
+            }
+            false
+        };
+
         // 1. Check origin file first
         if let Some(analyzed) = self.analyze_file(origin_uri, token)? {
-            if let Some(def) = analyzed.index.defs.iter().find(|d| &d.key == key) {
+            if let Some(def) = analyzed.index.defs.iter().find(|d| matches_key(d)) {
                 return Ok(Some(def.clone()));
             }
             // 2. Check imported files
             let imported_uris: Vec<String> = analyzed.resolved_imports.values().cloned().collect();
             for dep_uri in imported_uris {
                 if let Some(dep_analyzed) = self.analyze_file(&dep_uri, token)? {
-                    if let Some(def) = dep_analyzed.index.defs.iter().find(|d| &d.key == key) {
+                    if let Some(def) = dep_analyzed.index.defs.iter().find(|d| matches_key(d)) {
                         return Ok(Some(def.clone()));
                     }
                 }
@@ -576,7 +646,7 @@ impl AnalysisDb {
                 continue;
             }
             if let Some(analyzed) = self.analyze_file(&uri, token)? {
-                if let Some(def) = analyzed.index.defs.iter().find(|d| &d.key == key) {
+                if let Some(def) = analyzed.index.defs.iter().find(|d| matches_key(d)) {
                     return Ok(Some(def.clone()));
                 }
             }
@@ -585,10 +655,71 @@ impl AnalysisDb {
         Ok(None)
     }
 
-    /// Discovers candidate module segment names for `import <prefix>::` completion.
+    /// Collects all method `SymbolDef`s implemented for `type_name` across the current file,
+    /// its imports, and the workspace (used for dot-method completion).
+    pub fn find_methods_for_type(
+        &mut self,
+        origin_uri: &str,
+        type_name: &str,
+        token: &CancellationToken,
+    ) -> Result<Vec<SymbolDef>, ()> {
+        let mut methods: Vec<SymbolDef> = Vec::new();
+        let mut seen_names = std::collections::HashSet::new();
+
+        let mut candidate_uris = vec![origin_uri.to_string()];
+        if let Some(analyzed) = self.analyze_file(origin_uri, token)? {
+            for dep_uri in analyzed.resolved_imports.values() {
+                if !candidate_uris.contains(dep_uri) {
+                    candidate_uris.push(dep_uri.clone());
+                }
+            }
+        }
+        for uri in self.all_uris() {
+            if !candidate_uris.contains(&uri) {
+                candidate_uris.push(uri);
+            }
+        }
+
+        for uri in candidate_uris {
+            if token.is_cancelled() {
+                return Err(());
+            }
+            let Some(analyzed) = self.analyze_file(&uri, token)? else {
+                continue;
+            };
+            for def in &analyzed.index.defs {
+                if let SymbolKey::Method {
+                    type_name: ref tn,
+                    method_name: ref mn,
+                } = def.key
+                {
+                    if tn == type_name && seen_names.insert(mn.clone()) {
+                        methods.push(def.clone());
+                    }
+                }
+            }
+        }
+
+        methods.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(methods)
+    }
+
+    /// Discovers candidate module segment names for `import <prefix>::` / `use <prefix>::` completion.
     pub fn discover_import_segments(&self, current_uri: &str, prefix: &[String]) -> Vec<(String, bool)> {
         let mut found: HashMap<String, bool> = HashMap::new(); // name -> is_module_file
         let mut search_roots: Vec<PathBuf> = Vec::new();
+
+        if prefix.first().map(|s| s.as_str()) == Some("std") {
+            if let Some(std_root) = locate_trusted_std_dir() {
+                let mut dir = std_root;
+                for seg in &prefix[1..] {
+                    dir.push(seg);
+                }
+                collect_dir_segments(&dir, &mut found);
+            }
+        } else if prefix.is_empty() && locate_trusted_std_dir().is_some() {
+            found.entry("std".to_string()).or_insert(false);
+        }
 
         if let Some(cur_path) = uri_to_path(current_uri) {
             if let Some(p) = cur_path.parent() {
@@ -613,10 +744,271 @@ impl AnalysisDb {
             collect_dir_segments(&dir, &mut found);
         }
 
+        // Also expose direct dependency package names from loaded PackageGraphs when prefix is empty
+        if prefix.is_empty() {
+            for graph in self.package_graphs.values() {
+                for pkg in graph.packages.values() {
+                    if !pkg.is_root {
+                        found.entry(pkg.name.clone()).or_insert(true);
+                    }
+                }
+            }
+        }
+
         let mut list: Vec<(String, bool)> = found.into_iter().collect();
         list.sort_by(|a, b| a.0.cmp(&b.0));
         list
     }
+}
+
+/// Prepends built-in `Option<T>` and `Result<T, E>` enums unless already declared in `items`.
+fn inject_builtin_prelude(
+    items: &mut Vec<Item>,
+    item_mask: &mut Vec<bool>,
+    next_expr_id: &mut usize,
+) {
+    let has_option = items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Option"));
+    let has_result = items
+        .iter()
+        .any(|it| matches!(it, Item::Enum(e) if e.name == "Result"));
+    if has_option && has_result {
+        return;
+    }
+    let (tokens, _) = ichor_lexer::lex_lossy(BUILTIN_PRELUDE_SRC);
+    let (prelude_prog, updated_id, _) =
+        ichor_parser::parse_lossy_with_id_offset(&tokens, *next_expr_id);
+    *next_expr_id = updated_id;
+
+    let mut to_prepend = Vec::new();
+    for item in prelude_prog.items {
+        if let Item::Enum(ref e) = item {
+            if (e.name == "Option" && has_option) || (e.name == "Result" && has_result) {
+                continue;
+            }
+        }
+        to_prepend.push(item);
+    }
+    if to_prepend.is_empty() {
+        return;
+    }
+    let count = to_prepend.len();
+    let old_items = std::mem::take(items);
+    *items = to_prepend;
+    items.extend(old_items);
+
+    let old_mask = std::mem::take(item_mask);
+    item_mask.resize(count, false);
+    item_mask.extend(old_mask);
+}
+
+fn candidate_exists(candidate: &Path, docs: &HashMap<String, DocumentState>) -> bool {
+    if candidate.is_file() {
+        return true;
+    }
+    docs.contains_key(&path_to_uri(candidate))
+}
+
+/// Resolves an `import`, `use`, or `mod` path flexibly, matching `ichor-driver`:
+/// tries the full `module_path` first, and if that fails and `module_path.len() >= 2`,
+/// retries with the parent module path (`&module_path[..len - 1]`) for `use module::Symbol`.
+fn resolve_module_path_flexible(
+    current_file: &Path,
+    module_path: &[String],
+    span: Span,
+    graph: Option<&PackageGraph>,
+    workspace_roots: &[PathBuf],
+    docs: &HashMap<String, DocumentState>,
+) -> Result<PathBuf, Diagnostic> {
+    if let Ok(p) = resolve_module_path_exact(
+        current_file,
+        module_path,
+        span,
+        graph,
+        workspace_roots,
+        docs,
+    ) {
+        return Ok(p);
+    }
+    if module_path.len() >= 2 {
+        if let Ok(p) = resolve_module_path_exact(
+            current_file,
+            &module_path[..module_path.len() - 1],
+            span,
+            graph,
+            workspace_roots,
+            docs,
+        ) {
+            return Ok(p);
+        }
+    }
+    resolve_module_path_exact(
+        current_file,
+        module_path,
+        span,
+        graph,
+        workspace_roots,
+        docs,
+    )
+}
+
+fn resolve_module_path_exact(
+    current_file: &Path,
+    module_path: &[String],
+    span: Span,
+    graph: Option<&PackageGraph>,
+    workspace_roots: &[PathBuf],
+    docs: &HashMap<String, DocumentState>,
+) -> Result<PathBuf, Diagnostic> {
+    if module_path.is_empty() {
+        return Err(Diagnostic::error("E0120", "empty import path", span));
+    }
+
+    // Strict canonical provenance for `std::` imports via trusted `std/` root discovery
+    if module_path.first().map(|s| s.as_str()) == Some("std") {
+        let tail = &module_path[1..];
+        let mut stripped = PathBuf::new();
+        let mut valid_segments = !tail.is_empty();
+        for seg in tail {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('/')
+                || seg.contains('\\')
+            {
+                valid_segments = false;
+                break;
+            }
+            stripped.push(seg);
+        }
+        let mut stripped_mod = stripped.clone();
+        stripped_mod.push("mod");
+        stripped_mod.set_extension(SOURCE_EXTENSION);
+        stripped.set_extension(SOURCE_EXTENSION);
+
+        if valid_segments {
+            if let Some(trusted_std_root) = locate_trusted_std_dir() {
+                for candidate in [
+                    trusted_std_root.join(&stripped),
+                    trusted_std_root.join(&stripped_mod),
+                ] {
+                    if candidate.is_file() {
+                        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                            if canon.starts_with(&trusted_std_root) {
+                                return Ok(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return Err(Diagnostic::error(
+            "E0121",
+            format!(
+                "cannot resolve standard library module `{}` in trusted `std/` root",
+                module_path.join("::"),
+            ),
+            span,
+        ));
+    }
+
+    // 0. Check declared package dependencies in the active PackageGraph (`ichor.toml`)
+    if let Some(g) = graph {
+        if let Some(dep_file) = g.resolve_dependency_import(current_file, module_path) {
+            return Ok(dep_file);
+        }
+    }
+
+    let mut rel = PathBuf::new();
+    for seg in module_path {
+        rel.push(seg);
+    }
+    let mut rel_mod = rel.clone();
+    rel_mod.push("mod");
+    rel_mod.set_extension(SOURCE_EXTENSION);
+    rel.set_extension(SOURCE_EXTENSION);
+
+    // 1. Check relative to current file's directory and ancestor directories (both `<m>.ichor` and `<m>/mod.ichor`)
+    let mut dir_opt = current_file.parent();
+    while let Some(dir) = dir_opt {
+        let candidate = dir.join(&rel);
+        if candidate_exists(&candidate, docs) {
+            return Ok(candidate);
+        }
+        let candidate_mod = dir.join(&rel_mod);
+        if candidate_exists(&candidate_mod, docs) {
+            return Ok(candidate_mod);
+        }
+        dir_opt = dir.parent();
+    }
+
+    // 2. Check workspace roots
+    for root in workspace_roots {
+        let candidate = root.join(&rel);
+        if candidate_exists(&candidate, docs) {
+            return Ok(candidate);
+        }
+        let candidate_mod = root.join(&rel_mod);
+        if candidate_exists(&candidate_mod, docs) {
+            return Ok(candidate_mod);
+        }
+    }
+
+    // 3. Check ICHOR_STD_PATH
+    if let Ok(std_root) = std::env::var("ICHOR_STD_PATH") {
+        let candidate = PathBuf::from(&std_root).join(&rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        let candidate_mod = PathBuf::from(&std_root).join(&rel_mod);
+        if candidate_mod.is_file() {
+            return Ok(candidate_mod);
+        }
+    }
+
+    // 4. Check relative to current working directory and ancestors
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut dir_opt: Option<&Path> = Some(&cwd);
+        while let Some(dir) = dir_opt {
+            let candidate = dir.join(&rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            let candidate_mod = dir.join(&rel_mod);
+            if candidate_mod.is_file() {
+                return Ok(candidate_mod);
+            }
+            dir_opt = dir.parent();
+        }
+    }
+
+    // 5. Check relative to executable ancestors
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir_opt = exe.parent();
+        while let Some(dir) = dir_opt {
+            let candidate = dir.join(&rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            let candidate_mod = dir.join(&rel_mod);
+            if candidate_mod.is_file() {
+                return Ok(candidate_mod);
+            }
+            dir_opt = dir.parent();
+        }
+    }
+
+    Err(Diagnostic::error(
+        "E0121",
+        format!(
+            "cannot resolve module `{}` (looked for `{}`)",
+            module_path.join("::"),
+            rel.display()
+        ),
+        span,
+    ))
 }
 
 fn collect_dir_segments(dir: &Path, out: &mut HashMap<String, bool>) {
@@ -628,12 +1020,15 @@ fn collect_dir_segments(dir: &Path, out: &mut HashMap<String, bool>) {
         if path.is_dir() {
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                 if !name.starts_with('.') && name != "target" && name != "node_modules" {
-                    out.entry(name.to_string()).or_insert(false);
+                    let has_mod = path.join(format!("mod.{}", SOURCE_EXTENSION)).is_file();
+                    out.entry(name.to_string()).or_insert(has_mod);
                 }
             }
         } else if path.extension().and_then(|s| s.to_str()) == Some(SOURCE_EXTENSION) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                out.insert(stem.to_string(), true);
+                if stem != "mod" {
+                    out.insert(stem.to_string(), true);
+                }
             }
         }
     }
