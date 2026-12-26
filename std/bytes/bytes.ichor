@@ -319,9 +319,15 @@ fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
 
     let hdr = bytes_header_size();
     // Fast path: unique owner positioned at base of allocation -> realloc in place.
-    let can_realloc = b.shared_ptr != (0 as u64)
-        && buf_read_i64(b.shared_ptr, 0) == 1
-        && b.ptr == b.shared_ptr + (hdr as u64);
+    // Guarded with nested `if` because `&&` evaluates both operands eagerly in Ichor.
+    let mut can_realloc = false;
+    if b.shared_ptr != (0 as u64) {
+        if buf_read_i64(b.shared_ptr, 0) == 1 {
+            if b.ptr == b.shared_ptr + (hdr as u64) {
+                can_realloc = true;
+            }
+        }
+    }
 
     if can_realloc {
         let old_shared = b.shared_ptr;

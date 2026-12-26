@@ -16,7 +16,11 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn run_ichor_test_file_with_env(rel_path: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
+fn run_ichor_test_file_with_env_and_opt(
+    rel_path: &str,
+    envs: &[(&str, &str)],
+    opt_level: u8,
+) -> (i32, String, String) {
     let path = workspace_root().join(rel_path);
     assert!(path.is_file(), "missing test file: {}", path.display());
 
@@ -29,7 +33,7 @@ fn run_ichor_test_file_with_env(rel_path: &str, envs: &[(&str, &str)]) -> (i32, 
 
     let opts = CompileOptions {
         backend: Backend::Auto,
-        opt_level: 2,
+        opt_level,
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: None,
@@ -58,10 +62,26 @@ fn run_ichor_test_file_with_env(rel_path: &str, envs: &[(&str, &str)]) -> (i32, 
     (code, stdout, stderr)
 }
 
+fn run_ichor_test_file_with_env(rel_path: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
+    run_ichor_test_file_with_env_and_opt(rel_path, envs, 2)
+}
+
 #[test]
 fn test_std_bytes() {
     let (code, stdout, stderr) = run_ichor_test_file_with_env("std/bytes/bytes_test.ichor", &[]);
     assert_eq!(code, 0, "bytes_test.ichor failed (code={}, stdout={}, stderr={})", code, stdout, stderr);
+    assert_eq!(stdout.trim(), "0");
+}
+
+#[test]
+fn test_std_bytes_unoptimized() {
+    let (code, stdout, stderr) =
+        run_ichor_test_file_with_env_and_opt("std/bytes/bytes_test.ichor", &[], 0);
+    assert_eq!(
+        code, 0,
+        "bytes_test.ichor (-O0) failed (code={}, stdout={}, stderr={})",
+        code, stdout, stderr
+    );
     assert_eq!(stdout.trim(), "0");
 }
 
