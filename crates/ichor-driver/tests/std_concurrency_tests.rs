@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
@@ -232,14 +233,14 @@ fn main() {
 }
 
 fn find_tsan_c_compiler() -> &'static str {
-    static TSAN_COMPILER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    static TSAN_COMPILER: OnceLock<&'static str> = OnceLock::new();
     *TSAN_COMPILER.get_or_init(|| {
         for driver in ["clang", "gcc"] {
-            let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let probe_id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_bin = std::env::temp_dir().join(format!(
                 "ichor_tsan_probe_{}_{}_{}",
                 std::process::id(),
-                id,
+                probe_id,
                 driver
             ));
             let ok = Command::new(driver)

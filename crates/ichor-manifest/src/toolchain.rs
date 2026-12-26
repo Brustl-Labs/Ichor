@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use ichor_span::{Diagnostic, Span};
 
 use crate::registry::ichor_home;
+use crate::semver::Version;
 use crate::{Manifest, MANIFEST_FILENAME};
 
 /// Current compiler version (overridable via `ICHOR_TOOLCHAIN_VERSION` for testing/CI).
@@ -27,6 +28,50 @@ fn tc_err(file: &str, msg: impl Into<String>, note: impl Into<String>, span: Spa
         .with_note(note, None)
 }
 
+fn validate_toolchain_version<'a>(
+    version: &'a str,
+    file: &str,
+    span: Span,
+) -> Result<&'a str, Diagnostic> {
+    if version.chars().any(|c| c.is_control()) {
+        return Err(tc_err(
+            file,
+            format!("invalid toolchain version `{}`: control characters are not allowed", version),
+            "pass a valid SemVer version such as `0.1.0`",
+            span,
+        ));
+    }
+    let v = version.trim();
+    if v.is_empty() {
+        return Err(tc_err(
+            file,
+            "missing toolchain version",
+            "pass a version such as `0.1.0`",
+            span,
+        ));
+    }
+    if v.contains('/') || v.contains('\\') || v.contains("..") {
+        return Err(tc_err(
+            file,
+            format!(
+                "invalid toolchain version `{}`: path separators and `..` are not allowed",
+                v
+            ),
+            "pass a valid SemVer version such as `0.1.0`",
+            span,
+        ));
+    }
+    Version::parse(v).map_err(|e| {
+        tc_err(
+            file,
+            format!("invalid toolchain version `{}`: {}", v, e),
+            "pass a valid SemVer version such as `0.1.0`",
+            span,
+        )
+    })?;
+    Ok(v)
+}
+
 /// Pins `[toolchain] version = "<version>"` (and optional `channel`) in `ichor.toml`.
 pub fn toolchain_pin(
     manifest_path: &Path,
@@ -34,14 +79,16 @@ pub fn toolchain_pin(
     channel: Option<&str>,
 ) -> Result<String, Diagnostic> {
     let file_str = manifest_path.display().to_string();
-    let v = version.trim();
-    if v.is_empty() {
-        return Err(tc_err(
-            &file_str,
-            "missing toolchain version for `ichor toolchain pin`",
-            "pass a version such as `ichor toolchain pin 0.1.0`",
-            Span::dummy(),
-        ));
+    let v = validate_toolchain_version(version, &file_str, Span::dummy())?;
+    if let Some(ch) = channel {
+        if ch.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+            return Err(tc_err(
+                &file_str,
+                format!("invalid toolchain channel `{}`", ch),
+                "use a channel name such as `stable`, `beta`, or `nightly`",
+                Span::dummy(),
+            ));
+        }
     }
     // Validate existing manifest parses cleanly first.
     let _ = Manifest::from_path(manifest_path)?;
@@ -78,15 +125,7 @@ pub fn toolchain_pin(
 
 /// Installs/registers a toolchain version in `$ICHOR_HOME/toolchains/<version>`.
 pub fn toolchain_install(version: &str, offline: bool) -> Result<String, Diagnostic> {
-    let v = version.trim();
-    if v.is_empty() {
-        return Err(tc_err(
-            "toolchain",
-            "missing version argument for `ichor toolchain install`",
-            "run `ichor toolchain install <version>` (e.g. `ichor toolchain install 0.1.0`)",
-            Span::dummy(),
-        ));
-    }
+    let v = validate_toolchain_version(version, "toolchain", Span::dummy())?;
 
     let tc_dir = toolchains_dir().join(v);
     let marker = tc_dir.join("toolchain.toml");
@@ -170,16 +209,18 @@ pub fn toolchain_verify(manifest_path: &Path) -> Result<String, Diagnostic> {
         ));
     };
 
-    if tc.version == active {
+    let pinned_ver = validate_toolchain_version(&tc.version, &file_str, tc.version_span)?;
+
+    if pinned_ver == active {
         return Ok(format!(
             "Toolchain OK: active `ichor {}` matches pinned `[toolchain].version = \"{}\"` in `{}`\n",
             active,
-            tc.version,
+            pinned_ver,
             manifest_path.display()
         ));
     }
 
-    let installed_marker = toolchains_dir().join(&tc.version).join("toolchain.toml");
+    let installed_marker = toolchains_dir().join(pinned_ver).join("toolchain.toml");
     if installed_marker.is_file() {
         return Err(tc_err(
             &file_str,
@@ -293,4 +334,54 @@ pub fn replace_or_append_section(source: &str, section_name: &str, replacement: 
         result.push('\n');
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolchain_install_and_pin_reject_malicious_versions() {
+        let root = std::env::temp_dir().join(format!(
+            "ichor_tc_sec_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest_path = root.join(MANIFEST_FILENAME);
+        std::fs::write(
+            &manifest_path,
+            "[package]\nname = \"tc_test\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let malicious = [
+            "../../evil",
+            "../escape",
+            "1.0.0/../../pwn",
+            "1.0.0\\..\\pwn",
+            "1.0.0-../../pwn",
+            "1.0.0+../../pwn",
+            "1.0.0\n[dependencies]",
+            "1.0.0\r\n",
+            "/etc/passwd",
+            "",
+        ];
+        for bad in malicious {
+            let inst_err = toolchain_install(bad, false)
+                .expect_err(&format!("toolchain_install should reject `{}`", bad));
+            assert_eq!(inst_err.code, "E0504");
+
+            let pin_err = toolchain_pin(&manifest_path, bad, None)
+                .expect_err(&format!("toolchain_pin should reject `{}`", bad));
+            assert_eq!(pin_err.code, "E0504");
+        }
+
+        // Valid version succeeds in toolchain_pin
+        let ok = toolchain_pin(&manifest_path, "1.2.3-rc.1", Some("stable"))
+            .expect("valid semver should pin cleanly");
+        assert!(ok.contains("1.2.3-rc.1"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
