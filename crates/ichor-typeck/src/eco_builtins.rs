@@ -14,8 +14,16 @@ impl<'a> FnChecker<'a> {
     ) -> Option<Type> {
         match callee {
             // ================================================================
-            // TCP / Loopback Socket Intrinsics (eco_tcp_*)
+            // TCP Socket Intrinsics (eco_tcp_*)
             // ================================================================
+            "eco_tcp_listen" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tcp_connect" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                Some(Type::I64)
+            }
             "eco_tcp_listen_loopback" => {
                 self.check_builtin_args(callee, args, &[Type::I64], span);
                 Some(Type::I64)
