@@ -265,6 +265,7 @@ fn compile_base_mir_for_file(
     file_path: &Path,
     graph: Option<&PackageGraph>,
     opt_level: u8,
+    overflow_checks: bool,
 ) -> Result<MirProgram, TestRunError> {
     let mut timings = PhaseTimings::default();
     let (ast, origins, _) =
@@ -290,9 +291,13 @@ fn compile_base_mir_for_file(
         diagnostics: diags.into_iter().map(|d| d.with_file(&file_str)).collect(),
     })?;
     let mut mir = ichor_mir::lower_program(&ast, &typed);
-    if opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
-    }
+    ichor_mir::optimize_mir_with_config(
+        &mut mir,
+        ichor_mir::MirOptConfig {
+            opt_level,
+            overflow_checks,
+        },
+    );
     // Rename any user `fn main` so we can synthesize a fresh test harness `fn main`.
     for func in &mut mir.functions {
         if func.name == "main" {
@@ -391,6 +396,8 @@ fn execute_unit_test(
         linker: compile_options.linker.clone(),
         sanitizer: compile_options.sanitizer,
         overflow_checks: compile_options.overflow_checks,
+        codegen_units: None,
+        thinlto_cache_dir: None,
     };
 
     if let Err(diag) = ichor_codegen::compile_to_executable(&mir, &bin_path, cg_opts) {
@@ -833,6 +840,7 @@ pub fn run_tests(
                     file_path,
                     graph_opt.as_ref(),
                     options.compile_options.opt_level,
+                    options.compile_options.overflow_checks_enabled(),
                 )?;
                 for (order, ut) in to_run {
                     tasks.push((

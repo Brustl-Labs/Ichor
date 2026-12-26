@@ -58,49 +58,112 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
     }
 }
 
+fn is_builtin_collection_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter"
+    )
+}
+
+fn collect_user_types<'a>(items: &'a [Item], out: &mut HashSet<&'a str>) {
+    for item in items {
+        match item {
+            Item::Struct(s) => {
+                out.insert(s.name.as_str());
+            }
+            Item::Enum(e) => {
+                out.insert(e.name.as_str());
+            }
+            Item::Mod(m) => {
+                if let Some(ref sub) = m.items {
+                    collect_user_types(sub, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Returns `true` if `program` contains any high-level constructs that require lowering
 /// (enums, traits, impls, inline mods, generics, closures, path calls, method calls, match, try, if/block exprs).
 pub fn program_needs_lowering(program: &Program) -> bool {
-    // Programs using normative spec effects/type-aliases/fails/needs or builtin generic collections
-    // (`Vec`, `Map`, `Set`, `Iter`, `IterMut`, `IntoIter` not defined as user structs) are checked
-    // directly by ichor-typeck.
-    let defined_structs: HashSet<&str> = program
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Struct(s) => Some(s.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    if program.items.iter().any(|item| {
-        matches!(item, Item::TypeAlias(_))
-            || matches!(item, Item::Function(f) if
-                f.params.iter().any(|p| type_uses_builtin_collection(&p.ty, &defined_structs))
-                || f.return_type.as_ref().is_some_and(|t| type_uses_builtin_collection(t, &defined_structs)))
-    }) {
-        return false;
-    }
+    let mut user_types: HashSet<&str> = HashSet::new();
+    collect_user_types(&program.items, &mut user_types);
     for item in &program.items {
         match item {
             Item::Enum(_) | Item::Trait(_) | Item::Impl(_) | Item::Mod(_) => return true,
             Item::Struct(s) if !s.generics.is_empty() => return true,
-            Item::Function(f) => {
-                if !f.generics.is_empty() || block_needs_lowering(&f.body) {
+            Item::Struct(s) => {
+                if s.fields
+                    .iter()
+                    .any(|f| type_expr_needs_lowering(&f.ty, &user_types))
+                {
                     return true;
                 }
-                if f.params.iter().any(|p| type_expr_needs_lowering(&p.ty)) {
+                if let StructKind::Tuple(ref tys) = s.kind {
+                    if tys.iter().any(|t| type_expr_needs_lowering(t, &user_types)) {
+                        return true;
+                    }
+                }
+            }
+            Item::Function(f) => {
+                if !f.generics.is_empty() || block_needs_lowering(&f.body, &user_types) {
+                    return true;
+                }
+                if f.params
+                    .iter()
+                    .any(|p| type_expr_needs_lowering(&p.ty, &user_types))
+                {
                     return true;
                 }
                 if f.return_type
                     .as_ref()
-                    .map(type_expr_needs_lowering)
-                    .unwrap_or(false)
+                    .is_some_and(|t| type_expr_needs_lowering(t, &user_types))
+                {
+                    return true;
+                }
+                if f.fails
+                    .iter()
+                    .any(|t| type_expr_needs_lowering(t, &user_types))
                 {
                     return true;
                 }
             }
-            Item::Struct(s) => {
-                if s.fields.iter().any(|f| type_expr_needs_lowering(&f.ty)) {
+            Item::Effect(ef) => {
+                for op in &ef.operations {
+                    if op
+                        .params
+                        .iter()
+                        .any(|p| type_expr_needs_lowering(&p.ty, &user_types))
+                        || op
+                            .return_type
+                            .as_ref()
+                            .is_some_and(|t| type_expr_needs_lowering(t, &user_types))
+                        || op
+                            .fails
+                            .iter()
+                            .any(|t| type_expr_needs_lowering(t, &user_types))
+                    {
+                        return true;
+                    }
+                }
+            }
+            Item::TypeAlias(ta) => {
+                if !ta.generics.is_empty() || type_expr_needs_lowering(&ta.ty, &user_types) {
+                    return true;
+                }
+            }
+            Item::Static(st) => {
+                if type_expr_needs_lowering(&st.ty, &user_types)
+                    || expr_needs_lowering(&st.init, &user_types)
+                {
+                    return true;
+                }
+            }
+            Item::Const(c) => {
+                if type_expr_needs_lowering(&c.ty, &user_types)
+                    || expr_needs_lowering(&c.init, &user_types)
+                {
                     return true;
                 }
             }
@@ -110,78 +173,61 @@ pub fn program_needs_lowering(program: &Program) -> bool {
     false
 }
 
-fn type_uses_builtin_collection(ty: &TypeExpr, defined_structs: &HashSet<&str>) -> bool {
+fn type_expr_needs_lowering(ty: &TypeExpr, user_types: &HashSet<&str>) -> bool {
     match &ty.kind {
         TypeExprKind::Generic { name, args } => {
-            if matches!(
-                name.as_str(),
-                "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter"
-            ) && !defined_structs.contains(name.as_str())
-            {
-                return true;
+            if is_builtin_collection_name(name) && !user_types.contains(name.as_str()) {
+                args.iter().any(|a| match a {
+                    TypeArg::Type(t) => type_expr_needs_lowering(t, user_types),
+                    TypeArg::ConstInt(_) => false,
+                })
+            } else {
+                true
             }
-            args.iter().any(|a| match a {
-                TypeArg::Type(t) => type_uses_builtin_collection(t, defined_structs),
-                TypeArg::ConstInt(_) => false,
-            })
         }
         TypeExprKind::Ref { inner, .. }
         | TypeExprKind::RawPtr { inner, .. }
         | TypeExprKind::Box(inner)
-        | TypeExprKind::Slice(inner)
-        | TypeExprKind::Array { elem: inner, .. }
-        | TypeExprKind::Simd { elem: inner, .. } => {
-            type_uses_builtin_collection(inner, defined_structs)
+        | TypeExprKind::Slice(inner) => type_expr_needs_lowering(inner, user_types),
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
+            type_expr_needs_lowering(elem, user_types)
         }
         TypeExprKind::Tuple(elems) => elems
             .iter()
-            .any(|e| type_uses_builtin_collection(e, defined_structs)),
+            .any(|e| type_expr_needs_lowering(e, user_types)),
         TypeExprKind::FnPtr { params, ret } => {
             params
                 .iter()
-                .any(|p| type_uses_builtin_collection(p, defined_structs))
+                .any(|p| type_expr_needs_lowering(p, user_types))
                 || ret
                     .as_ref()
-                    .is_some_and(|r| type_uses_builtin_collection(r, defined_structs))
+                    .is_some_and(|r| type_expr_needs_lowering(r, user_types))
         }
         _ => false,
     }
 }
 
-fn type_expr_needs_lowering(ty: &TypeExpr) -> bool {
-    match &ty.kind {
-        TypeExprKind::Generic { .. } => true,
-        TypeExprKind::Ref { inner, .. }
-        | TypeExprKind::RawPtr { inner, .. }
-        | TypeExprKind::Box(inner) => type_expr_needs_lowering(inner),
-        TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
-            type_expr_needs_lowering(elem)
-        }
-        TypeExprKind::FnPtr { params, ret } => {
-            params.iter().any(type_expr_needs_lowering)
-                || ret.as_ref().map(|r| type_expr_needs_lowering(r)).unwrap_or(false)
-        }
-        _ => false,
-    }
-}
-
-fn block_needs_lowering(b: &Block) -> bool {
+fn block_needs_lowering(b: &Block, user_types: &HashSet<&str>) -> bool {
     for s in &b.stmts {
         match &s.kind {
             StmtKind::Let { ty, init, .. } | StmtKind::LetPat { ty, init, .. } => {
-                if ty.as_ref().map(type_expr_needs_lowering).unwrap_or(false)
-                    || expr_needs_lowering(init)
+                if ty
+                    .as_ref()
+                    .is_some_and(|t| type_expr_needs_lowering(t, user_types))
+                    || expr_needs_lowering(init, user_types)
                 {
                     return true;
                 }
             }
             StmtKind::Assign { target, value } => {
-                if expr_needs_lowering(target) || expr_needs_lowering(value) {
+                if expr_needs_lowering(target, user_types)
+                    || expr_needs_lowering(value, user_types)
+                {
                     return true;
                 }
             }
             StmtKind::Expr(e) => {
-                if expr_needs_lowering(e) {
+                if expr_needs_lowering(e, user_types) {
                     return true;
                 }
             }
@@ -190,41 +236,47 @@ fn block_needs_lowering(b: &Block) -> bool {
                 then_block,
                 else_block,
             } => {
-                if expr_needs_lowering(cond)
-                    || block_needs_lowering(then_block)
+                if expr_needs_lowering(cond, user_types)
+                    || block_needs_lowering(then_block, user_types)
                     || else_block
                         .as_ref()
-                        .map(block_needs_lowering)
-                        .unwrap_or(false)
+                        .is_some_and(|eb| block_needs_lowering(eb, user_types))
                 {
                     return true;
                 }
             }
             StmtKind::While { cond, body } => {
-                if expr_needs_lowering(cond) || block_needs_lowering(body) {
+                if expr_needs_lowering(cond, user_types) || block_needs_lowering(body, user_types) {
                     return true;
                 }
             }
-            StmtKind::Scope { body } => {
-                if block_needs_lowering(body) {
+            StmtKind::For { iter, body, .. } => {
+                if expr_needs_lowering(iter, user_types) || block_needs_lowering(body, user_types) {
                     return true;
                 }
             }
-            StmtKind::Return(opt) => {
-                if opt.as_ref().map(expr_needs_lowering).unwrap_or(false) {
+            StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                if block_needs_lowering(body, user_types) {
                     return true;
                 }
             }
-            _ => {}
+            StmtKind::Return(opt) | StmtKind::BreakVal(opt) => {
+                if opt
+                    .as_ref()
+                    .is_some_and(|e| expr_needs_lowering(e, user_types))
+                {
+                    return true;
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
         }
     }
     b.tail_expr
         .as_ref()
-        .map(|e| expr_needs_lowering(e))
-        .unwrap_or(false)
+        .is_some_and(|e| expr_needs_lowering(e, user_types))
 }
 
-fn expr_needs_lowering(e: &Expr) -> bool {
+fn expr_needs_lowering(e: &Expr, user_types: &HashSet<&str>) -> bool {
     match &e.kind {
         ExprKind::Closure { .. }
         | ExprKind::PathCall { .. }
@@ -238,25 +290,57 @@ fn expr_needs_lowering(e: &Expr) -> bool {
         | ExprKind::Provide { .. } => true,
         ExprKind::Call {
             type_args, args, ..
-        } => !type_args.is_empty() || args.iter().any(expr_needs_lowering),
+        } => {
+            !type_args.is_empty()
+                || args.iter().any(|a| expr_needs_lowering(a, user_types))
+        }
         ExprKind::StructLit {
             type_args, fields, ..
-        } => !type_args.is_empty() || fields.iter().any(|(_, v)| expr_needs_lowering(v)),
+        } => {
+            !type_args.is_empty()
+                || fields
+                    .iter()
+                    .any(|(_, v)| expr_needs_lowering(v, user_types))
+        }
         ExprKind::Unary { expr, .. }
         | ExprKind::Borrow { expr, .. }
+        | ExprKind::Move(expr)
+        | ExprKind::MutArg(expr)
         | ExprKind::Deref(expr)
         | ExprKind::FieldAccess { base: expr, .. }
-        | ExprKind::Await(expr) => expr_needs_lowering(expr),
+        | ExprKind::TupleIndex { base: expr, .. }
+        | ExprKind::Await(expr) => expr_needs_lowering(expr, user_types),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Index {
             base: lhs,
             index: rhs,
-        } => expr_needs_lowering(lhs) || expr_needs_lowering(rhs),
-        ExprKind::ArrayLit(es) => es.iter().any(expr_needs_lowering),
-        ExprKind::ArrayRepeat { value, .. } => expr_needs_lowering(value),
-        ExprKind::Cast { expr, ty } => expr_needs_lowering(expr) || type_expr_needs_lowering(ty),
-        ExprKind::UnsafeBlock(b) => block_needs_lowering(b),
-        ExprKind::SimdAssociatedCall { args, .. } => args.iter().any(expr_needs_lowering),
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => expr_needs_lowering(lhs, user_types) || expr_needs_lowering(rhs, user_types),
+        ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+            es.iter().any(|x| expr_needs_lowering(x, user_types))
+        }
+        ExprKind::StringInterp { exprs, .. } => {
+            exprs.iter().any(|x| expr_needs_lowering(x, user_types))
+        }
+        ExprKind::ArrayRepeat { value, .. } => expr_needs_lowering(value, user_types),
+        ExprKind::Cast { expr, ty } => {
+            expr_needs_lowering(expr, user_types) || type_expr_needs_lowering(ty, user_types)
+        }
+        ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => block_needs_lowering(b, user_types),
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => block_needs_lowering(try_block, user_types)
+            || block_needs_lowering(catch_block, user_types),
+        ExprKind::SimdAssociatedCall { ty, args, .. } => {
+            type_expr_needs_lowering(ty, user_types)
+                || args.iter().any(|a| expr_needs_lowering(a, user_types))
+        }
         _ => false,
     }
 }
@@ -294,6 +378,8 @@ struct LowerCtx {
     traits: HashMap<String, TraitDef>,
     effects: HashMap<String, EffectDef>,
     lowered_effect_impls: Vec<LoweredEffectImpl>,
+    type_aliases: HashMap<String, TypeAliasDef>,
+    user_defined_types: HashSet<String>,
     generic_structs: HashMap<String, StructDef>,
     generic_enums: HashMap<String, EnumDef>,
     generic_fns: HashMap<String, FnDef>,
@@ -304,6 +390,8 @@ struct LowerCtx {
     enum_variants: HashMap<String, HashSet<String>>,
     /// Known generic enum names -> variant names.
     generic_enum_variants: HashMap<String, HashSet<String>>,
+    /// Known concrete/lowered function return types for lightweight type inference.
+    fn_ret_types: HashMap<String, TypeExpr>,
     /// Already monomorphized structs/enums/functions to avoid duplicates.
     mono_structs: HashSet<String>,
     mono_enums: HashSet<String>,
@@ -321,14 +409,104 @@ impl LowerCtx {
         id
     }
 
+    fn is_builtin_collection(&self, name: &str) -> bool {
+        is_builtin_collection_name(name) && !self.user_defined_types.contains(name)
+    }
+
+    fn expand_type_alias(&self, ty: &TypeExpr) -> TypeExpr {
+        let mut visiting = HashSet::new();
+        self.expand_type_alias_inner(ty, &mut visiting)
+    }
+
+    fn expand_type_alias_inner(&self, ty: &TypeExpr, visiting: &mut HashSet<String>) -> TypeExpr {
+        match &ty.kind {
+            TypeExprKind::Named(name) => {
+                if let Some(ta) = self.type_aliases.get(name) {
+                    if ta.generics.is_empty() && visiting.insert(name.clone()) {
+                        let expanded = self.expand_type_alias_inner(&ta.ty, visiting);
+                        visiting.remove(name);
+                        return TypeExpr {
+                            kind: expanded.kind,
+                            span: ty.span,
+                        };
+                    }
+                }
+                ty.clone()
+            }
+            TypeExprKind::Generic { name, args } => {
+                if let Some(ta) = self.type_aliases.get(name) {
+                    if !ta.generics.is_empty() && visiting.insert(name.clone()) {
+                        let mut subst = HashMap::new();
+                        for (gp, arg) in ta.generics.iter().zip(args.iter()) {
+                            if let TypeArg::Type(t) = arg {
+                                subst.insert(gp.name().to_string(), t.clone());
+                            }
+                        }
+                        let substituted = subst_type_expr(&ta.ty, &subst);
+                        let expanded = self.expand_type_alias_inner(&substituted, visiting);
+                        visiting.remove(name);
+                        return TypeExpr {
+                            kind: expanded.kind,
+                            span: ty.span,
+                        };
+                    }
+                }
+                ty.clone()
+            }
+            _ => ty.clone(),
+        }
+    }
+
+    fn type_references_generic_def(&self, ty: &TypeExpr) -> bool {
+        match &ty.kind {
+            TypeExprKind::Generic { name, args } => {
+                self.generic_structs.contains_key(name)
+                    || self.generic_enums.contains_key(name)
+                    || args.iter().any(|a| match a {
+                        TypeArg::Type(t) => self.type_references_generic_def(t),
+                        TypeArg::ConstInt(_) => false,
+                    })
+            }
+            TypeExprKind::Ref { inner, .. }
+            | TypeExprKind::RawPtr { inner, .. }
+            | TypeExprKind::Box(inner)
+            | TypeExprKind::Slice(inner)
+            | TypeExprKind::Array { elem: inner, .. }
+            | TypeExprKind::Simd { elem: inner, .. } => self.type_references_generic_def(inner),
+            TypeExprKind::Tuple(elems) => elems.iter().any(|e| self.type_references_generic_def(e)),
+            TypeExprKind::FnPtr { params, ret } => {
+                params.iter().any(|p| self.type_references_generic_def(p))
+                    || ret
+                        .as_ref()
+                        .is_some_and(|r| self.type_references_generic_def(r))
+            }
+            _ => false,
+        }
+    }
+
     fn run(&mut self, program: &Program) -> (Program, Vec<Diagnostic>) {
         // 0. Flatten inline `mod foo { ... }` items
         let mut flat_items = Vec::new();
         Self::flatten_items(&program.items, &mut flat_items);
 
-        // 1. Collect traits, generic definitions, and concrete enum variant names
+        // Pre-pass: record all user-defined struct/enum names so builtin collections
+        // are not mistakenly treated as builtins when shadowed by user declarations.
+        for item in &flat_items {
+            match item {
+                Item::Struct(s) => {
+                    self.user_defined_types.insert(s.name.clone());
+                }
+                Item::Enum(e) => {
+                    self.user_defined_types.insert(e.name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // 1. Collect traits, effects, type aliases, generic definitions, and concrete enum variant names
         let mut concrete_impls = Vec::new();
         let mut concrete_items = Vec::new();
+        let mut generic_aliases = Vec::new();
 
         for item in flat_items {
             match item {
@@ -338,6 +516,14 @@ impl LowerCtx {
                 Item::Effect(ef) => {
                     self.effects.insert(ef.name.clone(), ef.clone());
                     concrete_items.push(Item::Effect(ef));
+                }
+                Item::TypeAlias(ta) => {
+                    self.type_aliases.insert(ta.name.clone(), ta.clone());
+                    if ta.generics.is_empty() {
+                        concrete_items.push(Item::TypeAlias(ta));
+                    } else {
+                        generic_aliases.push(ta);
+                    }
                 }
                 Item::Struct(s) if !s.generics.is_empty() => {
                     self.generic_structs.insert(s.name.clone(), s);
@@ -357,6 +543,12 @@ impl LowerCtx {
                 }
                 Item::Function(f) if !f.generics.is_empty() => {
                     self.generic_fns.insert(f.name.clone(), f);
+                }
+                Item::Function(f) => {
+                    if let Some(ref rt) = f.return_type {
+                        self.fn_ret_types.insert(f.name.clone(), rt.clone());
+                    }
+                    concrete_items.push(Item::Function(f));
                 }
                 Item::Impl(imp) => {
                     if !imp.generics.is_empty() {
@@ -379,10 +571,21 @@ impl LowerCtx {
             }
         }
 
+        // Preserve generic type aliases that do not reference removed generic struct/enum
+        // definitions so downstream diagnostics (e.g. unknown types) still fire.
+        for ta in generic_aliases {
+            if !self.type_references_generic_def(&ta.ty) {
+                concrete_items.push(Item::TypeAlias(ta));
+            }
+        }
+
         // 2. Lower concrete `impl` blocks (and validate against traits)
         for imp in concrete_impls {
             let mut lowered_fns = self.lower_impl(&imp, &HashMap::new());
             for f in lowered_fns.drain(..) {
+                if let Some(ref rt) = f.return_type {
+                    self.fn_ret_types.insert(f.name.clone(), rt.clone());
+                }
                 concrete_items.push(Item::Function(f));
             }
         }
@@ -402,6 +605,11 @@ impl LowerCtx {
                         for f in &mut s.fields {
                             self.rewrite_type_expr(&mut f.ty, &mut new_items);
                         }
+                        if let StructKind::Tuple(ref mut tys) = s.kind {
+                            for t in tys {
+                                self.rewrite_type_expr(t, &mut new_items);
+                            }
+                        }
                     }
                     Item::Enum(e) => {
                         for v in &mut e.variants {
@@ -420,12 +628,32 @@ impl LowerCtx {
                             }
                         }
                     }
+                    Item::Effect(ef) => {
+                        for op in &mut ef.operations {
+                            for p in &mut op.params {
+                                self.rewrite_type_expr(&mut p.ty, &mut new_items);
+                            }
+                            if let Some(ref mut rt) = op.return_type {
+                                self.rewrite_type_expr(rt, &mut new_items);
+                            }
+                            for ft in &mut op.fails {
+                                self.rewrite_type_expr(ft, &mut new_items);
+                            }
+                        }
+                    }
+                    Item::TypeAlias(ta) if ta.generics.is_empty() => {
+                        self.rewrite_type_expr(&mut ta.ty, &mut new_items);
+                    }
                     Item::Function(f) => {
                         for p in &mut f.params {
                             self.rewrite_type_expr(&mut p.ty, &mut new_items);
                         }
                         if let Some(ref mut rt) = f.return_type {
                             self.rewrite_type_expr(rt, &mut new_items);
+                            self.fn_ret_types.insert(f.name.clone(), rt.clone());
+                        }
+                        for ft in &mut f.fails {
+                            self.rewrite_type_expr(ft, &mut new_items);
                         }
                         let mut env: HashMap<String, TypeExpr> = HashMap::new();
                         for p in &f.params {
@@ -442,6 +670,11 @@ impl LowerCtx {
                         self.rewrite_type_expr(&mut st.ty, &mut new_items);
                         let mut env = HashMap::new();
                         self.rewrite_expr(&mut st.init, &mut env, Some(&st.ty), &mut new_items);
+                    }
+                    Item::Const(c) => {
+                        self.rewrite_type_expr(&mut c.ty, &mut new_items);
+                        let mut env = HashMap::new();
+                        self.rewrite_expr(&mut c.init, &mut env, Some(&c.ty), &mut new_items);
                     }
                     _ => {}
                 }
@@ -461,6 +694,7 @@ impl LowerCtx {
             match item {
                 Item::Function(f) => self.renumber_block(&mut f.body),
                 Item::Static(st) => self.renumber_expr(&mut st.init),
+                Item::Const(c) => self.renumber_expr(&mut c.init),
                 _ => {}
             }
         }
@@ -482,15 +716,22 @@ impl LowerCtx {
     }
 
     fn lower_impl(&mut self, imp: &ImplDef, subst: &HashMap<String, TypeExpr>) -> Vec<FnDef> {
-        let mut target_ty = subst_type_expr(&imp.target_type, subst);
-        // Resolve generic target type name (e.g. `Option<i64>` -> `Option__i64`)
-        let target_name = mangle_type_expr(&target_ty);
-        if matches!(target_ty.kind, TypeExprKind::Generic { .. }) {
-            target_ty = TypeExpr {
-                kind: TypeExprKind::Named(target_name.clone()),
-                span: target_ty.span,
-            };
-        }
+        let mut target_ty = self.expand_type_alias(&subst_type_expr(&imp.target_type, subst));
+        // Resolve generic target type name (e.g. `Option<i64>` -> `Option__i64`),
+        // but preserve unshadowed builtin generic collections (`Vec<T>`, `Map<K, V>`, etc.)
+        // under their base collection name so `ichor-typeck` resolves `Vec__<method>`.
+        let target_name = match &target_ty.kind {
+            TypeExprKind::Generic { name, .. } if self.is_builtin_collection(name) => name.clone(),
+            TypeExprKind::Generic { .. } => {
+                let mangled = mangle_type_expr(&target_ty);
+                target_ty = TypeExpr {
+                    kind: TypeExprKind::Named(mangled.clone()),
+                    span: target_ty.span,
+                };
+                mangled
+            }
+            _ => mangle_type_expr(&target_ty),
+        };
 
         let mut self_subst = subst.clone();
         self_subst.insert("Self".to_string(), target_ty.clone());
@@ -749,6 +990,10 @@ impl LowerCtx {
     }
 
     fn rewrite_type_expr(&mut self, ty: &mut TypeExpr, new_items: &mut Vec<Item>) {
+        let expanded = self.expand_type_alias(ty);
+        if expanded.kind != ty.kind {
+            ty.kind = expanded.kind;
+        }
         match &mut ty.kind {
             TypeExprKind::Generic { name, args } => {
                 let mut type_args = Vec::new();
@@ -759,14 +1004,23 @@ impl LowerCtx {
                     }
                 }
                 let name_c = name.clone();
+                if self.is_builtin_collection(&name_c) {
+                    return;
+                }
                 let mangled = self.instantiate_generic_type(&name_c, &type_args, ty.span, new_items);
                 ty.kind = TypeExprKind::Named(mangled);
             }
             TypeExprKind::Ref { inner, .. }
             | TypeExprKind::RawPtr { inner, .. }
-            | TypeExprKind::Box(inner) => self.rewrite_type_expr(inner, new_items),
+            | TypeExprKind::Box(inner)
+            | TypeExprKind::Slice(inner) => self.rewrite_type_expr(inner, new_items),
             TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
                 self.rewrite_type_expr(elem, new_items)
+            }
+            TypeExprKind::Tuple(elems) => {
+                for e in elems {
+                    self.rewrite_type_expr(e, new_items);
+                }
             }
             TypeExprKind::FnPtr { params, ret } => {
                 for p in params {
@@ -832,7 +1086,11 @@ impl LowerCtx {
                     self.rewrite_expr(cond, &mut local_env, None, new_items);
                     self.rewrite_block(body, &mut local_env, expected_ret, new_items);
                 }
-                StmtKind::Scope { body } => {
+                StmtKind::For { iter, body, .. } => {
+                    self.rewrite_expr(iter, &mut local_env, None, new_items);
+                    self.rewrite_block(body, &mut local_env, expected_ret, new_items);
+                }
+                StmtKind::Loop { body } | StmtKind::Scope { body } => {
                     self.rewrite_block(body, &mut local_env, expected_ret, new_items);
                 }
                 StmtKind::Return(opt) => {
@@ -840,7 +1098,12 @@ impl LowerCtx {
                         self.rewrite_expr(e, &mut local_env, expected_ret, new_items);
                     }
                 }
-                _ => {}
+                StmtKind::BreakVal(opt) => {
+                    if let Some(e) = opt {
+                        self.rewrite_expr(e, &mut local_env, None, new_items);
+                    }
+                }
+                StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
             }
         }
         if let Some(ref mut tail) = block.tail_expr {
@@ -895,8 +1158,11 @@ impl LowerCtx {
         match &mut expr.kind {
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Borrow { expr: inner, .. }
+            | ExprKind::Move(inner)
+            | ExprKind::MutArg(inner)
             | ExprKind::Deref(inner)
             | ExprKind::FieldAccess { base: inner, .. }
+            | ExprKind::TupleIndex { base: inner, .. }
             | ExprKind::TryOp(inner)
             | ExprKind::Await(inner) => {
                 self.rewrite_expr(inner, env, None, new_items);
@@ -905,12 +1171,22 @@ impl LowerCtx {
             | ExprKind::Index {
                 base: lhs,
                 index: rhs,
+            }
+            | ExprKind::Range {
+                start: lhs,
+                end: rhs,
+                ..
             } => {
                 self.rewrite_expr(lhs, env, None, new_items);
                 self.rewrite_expr(rhs, env, None, new_items);
             }
-            ExprKind::ArrayLit(es) => {
+            ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
                 for e in es {
+                    self.rewrite_expr(e, env, None, new_items);
+                }
+            }
+            ExprKind::StringInterp { exprs, .. } => {
+                for e in exprs {
                     self.rewrite_expr(e, env, None, new_items);
                 }
             }
@@ -923,6 +1199,23 @@ impl LowerCtx {
             }
             ExprKind::UnsafeBlock(b) | ExprKind::BlockExpr(b) => {
                 self.rewrite_block(b, env, expected, new_items);
+            }
+            ExprKind::LoopExpr(b) => {
+                self.rewrite_block(b, env, None, new_items);
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.rewrite_block(try_block, env, expected, new_items);
+                self.rewrite_block(catch_block, env, expected, new_items);
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, ex) in bindings {
+                    self.rewrite_expr(ex, env, None, new_items);
+                }
+                self.rewrite_block(body, env, expected, new_items);
             }
             ExprKind::IfExpr {
                 cond,
@@ -944,10 +1237,20 @@ impl LowerCtx {
                     self.rewrite_expr(&mut arm.body, env, expected, new_items);
                 }
             }
-            ExprKind::MethodCall { receiver, args, .. } => {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
                 self.rewrite_expr(receiver, env, None, new_items);
-                for a in args {
-                    self.rewrite_expr(a, env, None, new_items);
+                let recv_ty = self.quick_infer_type(receiver, env);
+                let expected_args = recv_ty
+                    .as_ref()
+                    .map(|rt| self.infer_method_closure_expected(rt, method, args, env, span))
+                    .unwrap_or_default();
+                for (i, a) in args.iter_mut().enumerate() {
+                    let arg_exp = expected_args.get(i).and_then(|o| o.as_ref());
+                    self.rewrite_expr(a, env, arg_exp, new_items);
                 }
             }
             ExprKind::CallExpr { callee, args } => {
@@ -1053,9 +1356,26 @@ impl LowerCtx {
                     }
                 }
             }
-            ExprKind::PathCall { path, args, .. } => {
+            ExprKind::PathCall {
+                path,
+                type_args,
+                args,
+            } => {
+                for ta in type_args.iter_mut() {
+                    if let TypeArg::Type(t) = ta {
+                        self.rewrite_type_expr(t, new_items);
+                    }
+                }
                 for a in args.iter_mut() {
                     self.rewrite_expr(a, env, None, new_items);
+                }
+                // Preserve effect operation calls (`Effect::op(...)`) and builtin collection
+                // constructors (`Vec::new()`, `Map::new()`, `Set::new()`) intact for ichor-typeck.
+                if path.len() >= 2 {
+                    let prefix = &path[path.len() - 2];
+                    if self.effects.contains_key(prefix) || self.is_builtin_collection(prefix) {
+                        return;
+                    }
                 }
                 if path.len() == 2 {
                     let head = path[0].clone();
@@ -1261,6 +1581,7 @@ impl LowerCtx {
 
                 if free_vars.is_empty() {
                     let fn_name = format!("__closure_{}", cid);
+                    self.fn_ret_types.insert(fn_name.clone(), ret_ty.clone());
                     let fn_def = FnDef {
                         visibility: Visibility::Private,
                         attrs: Vec::new(),
@@ -1344,6 +1665,7 @@ impl LowerCtx {
                     call_params.extend(concrete_params);
 
                     let call_fn_name = format!("{}__call", env_struct_name);
+                    self.fn_ret_types.insert(call_fn_name.clone(), ret_ty.clone());
                     self.mono_fns.insert(call_fn_name.clone());
                     new_items.push(Item::Function(FnDef {
                         visibility: Visibility::Private,
@@ -1372,23 +1694,6 @@ impl LowerCtx {
                         fields: lit_fields,
                     };
                 }
-            }
-            ExprKind::Provide { bindings, body } => {
-                for (_, be) in bindings.iter_mut() {
-                    self.rewrite_expr(be, env, None, new_items);
-                }
-                let mut inner_env = env.clone();
-                self.rewrite_block(body, &mut inner_env, expected, new_items);
-            }
-            ExprKind::TryCatch {
-                try_block,
-                catch_block,
-                ..
-            } => {
-                let mut try_env = env.clone();
-                self.rewrite_block(try_block, &mut try_env, expected, new_items);
-                let mut catch_env = env.clone();
-                self.rewrite_block(catch_block, &mut catch_env, expected, new_items);
             }
             _ => {}
         }
@@ -1434,22 +1739,92 @@ impl LowerCtx {
         _span: Span,
     ) -> Vec<TypeExpr> {
         if !explicit.is_empty() {
-            return explicit.to_vec();
+            return explicit
+                .iter()
+                .map(|t| self.expand_type_alias(t))
+                .collect();
         }
         let tp_set: HashSet<&str> = gfn.generics.iter().map(|g| g.name()).collect();
         let mut inferred: HashMap<String, TypeExpr> = HashMap::new();
         for (param, arg) in gfn.params.iter().zip(args.iter()) {
             if let Some(arg_ty) = self.quick_infer_type(arg, env) {
-                unify_type_expr(&param.ty, &arg_ty, &tp_set, &mut inferred);
+                let param_expanded = self.expand_type_alias(&param.ty);
+                let arg_expanded = self.expand_type_alias(&arg_ty);
+                self.unify_type_expr(&param_expanded, &arg_expanded, &tp_set, &mut inferred);
             }
         }
         let mut out = Vec::new();
         for tp in &gfn.generics {
             if let Some(t) = inferred.get(tp.name()) {
-                out.push(t.clone());
+                out.push(self.expand_type_alias(t));
             }
         }
         out
+    }
+
+    fn unify_type_expr(
+        &self,
+        param_ty: &TypeExpr,
+        arg_ty: &TypeExpr,
+        tp_set: &HashSet<&str>,
+        out: &mut HashMap<String, TypeExpr>,
+    ) {
+        let param_ty = self.expand_type_alias(param_ty);
+        let arg_ty = self.expand_type_alias(arg_ty);
+        match (&param_ty.kind, &arg_ty.kind) {
+            (TypeExprKind::Named(n), _) if tp_set.contains(n.as_str()) => {
+                out.entry(n.clone()).or_insert_with(|| arg_ty.clone());
+            }
+            (TypeExprKind::Ref { inner: pi, .. }, TypeExprKind::Ref { inner: ai, .. })
+            | (TypeExprKind::RawPtr { inner: pi, .. }, TypeExprKind::RawPtr { inner: ai, .. })
+            | (TypeExprKind::Box(pi), TypeExprKind::Box(ai))
+            | (TypeExprKind::Slice(pi), TypeExprKind::Slice(ai))
+            | (TypeExprKind::Array { elem: pi, .. }, TypeExprKind::Array { elem: ai, .. }) => {
+                self.unify_type_expr(pi, ai, tp_set, out);
+            }
+            (TypeExprKind::Ref { inner: pi, .. }, _) => {
+                self.unify_type_expr(pi, &arg_ty, tp_set, out);
+            }
+            (TypeExprKind::Tuple(ps), TypeExprKind::Tuple(as_)) => {
+                for (p, a) in ps.iter().zip(as_.iter()) {
+                    self.unify_type_expr(p, a, tp_set, out);
+                }
+            }
+            (
+                TypeExprKind::Generic {
+                    name: pn,
+                    args: pargs,
+                },
+                TypeExprKind::Generic {
+                    name: an,
+                    args: aargs,
+                },
+            ) if pn == an => {
+                for (pa, aa) in pargs.iter().zip(aargs.iter()) {
+                    if let (TypeArg::Type(pt), TypeArg::Type(at)) = (pa, aa) {
+                        self.unify_type_expr(pt, at, tp_set, out);
+                    }
+                }
+            }
+            (
+                TypeExprKind::FnPtr {
+                    params: pp,
+                    ret: pr,
+                },
+                TypeExprKind::FnPtr {
+                    params: ap,
+                    ret: ar,
+                },
+            ) => {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    self.unify_type_expr(p, a, tp_set, out);
+                }
+                if let (Some(pr), Some(ar)) = (pr, ar) {
+                    self.unify_type_expr(pr, ar, tp_set, out);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn instantiate_generic_fn(
@@ -1459,14 +1834,18 @@ impl LowerCtx {
         call_span: Span,
         new_items: &mut Vec<Item>,
     ) -> String {
+        let expanded_args: Vec<TypeExpr> = type_args
+            .iter()
+            .map(|ta| self.expand_type_alias(ta))
+            .collect();
         let mut mangled = gfn.name.clone();
-        for ta in type_args {
+        for ta in &expanded_args {
             mangled.push_str("__");
             mangled.push_str(&mangle_type_expr(ta));
         }
 
         // Validate trait bounds on generic parameters
-        for (gp, ta) in gfn.generics.iter().zip(type_args.iter()) {
+        for (gp, ta) in gfn.generics.iter().zip(expanded_args.iter()) {
             let ta_name = mangle_type_expr(ta);
             if let GenericParam::Type { bounds, .. } = gp {
                 for bound_path in bounds {
@@ -1492,15 +1871,140 @@ impl LowerCtx {
         if !self.mono_fns.contains(&mangled) {
             self.mono_fns.insert(mangled.clone());
             let mut subst = HashMap::new();
-            for (gp, ta) in gfn.generics.iter().zip(type_args.iter()) {
+            for (gp, ta) in gfn.generics.iter().zip(expanded_args.iter()) {
                 subst.insert(gp.name().to_string(), ta.clone());
             }
             let mut concrete = subst_fn_def(gfn, &subst);
             concrete.name = mangled.clone();
             concrete.generics.clear();
+            if let Some(ref rt) = concrete.return_type {
+                self.fn_ret_types.insert(mangled.clone(), rt.clone());
+            }
             new_items.push(Item::Function(concrete));
         }
         mangled
+    }
+
+    fn infer_method_closure_expected(
+        &self,
+        recv_ty: &TypeExpr,
+        method: &str,
+        args: &[Expr],
+        env: &HashMap<String, TypeExpr>,
+        span: Span,
+    ) -> Vec<Option<TypeExpr>> {
+        let base_ty = match &recv_ty.kind {
+            TypeExprKind::Ref { inner, .. } | TypeExprKind::Box(inner) => {
+                self.expand_type_alias(inner)
+            }
+            _ => self.expand_type_alias(recv_ty),
+        };
+        let bool_ty = TypeExpr {
+            kind: TypeExprKind::Named("bool".to_string()),
+            span,
+        };
+        match &base_ty.kind {
+            TypeExprKind::Generic { name, args: gargs }
+                if self.is_builtin_collection(name) && name == "Vec" =>
+            {
+                let elem = match gargs.first() {
+                    Some(TypeArg::Type(t)) => t.clone(),
+                    _ => TypeExpr {
+                        kind: TypeExprKind::Named("i64".to_string()),
+                        span,
+                    },
+                };
+                match method {
+                    "retain" | "filter_cloned" => {
+                        let pred = TypeExpr {
+                            kind: TypeExprKind::FnPtr {
+                                params: vec![TypeExpr {
+                                    kind: TypeExprKind::Ref {
+                                        mutable: false,
+                                        inner: Box::new(elem),
+                                    },
+                                    span,
+                                }],
+                                ret: Some(Box::new(bool_ty)),
+                            },
+                            span,
+                        };
+                        vec![Some(pred)]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            TypeExprKind::Generic { name, args: gargs }
+                if self.is_builtin_collection(name)
+                    && matches!(name.as_str(), "Iter" | "IterMut" | "IntoIter") =>
+            {
+                let elem = match gargs.first() {
+                    Some(TypeArg::Type(t)) => t.clone(),
+                    _ => TypeExpr {
+                        kind: TypeExprKind::Named("i64".to_string()),
+                        span,
+                    },
+                };
+                let yielded = match name.as_str() {
+                    "Iter" => TypeExpr {
+                        kind: TypeExprKind::Ref {
+                            mutable: false,
+                            inner: Box::new(elem.clone()),
+                        },
+                        span,
+                    },
+                    "IterMut" => TypeExpr {
+                        kind: TypeExprKind::Ref {
+                            mutable: true,
+                            inner: Box::new(elem.clone()),
+                        },
+                        span,
+                    },
+                    _ => elem.clone(),
+                };
+                match method {
+                    "filter" | "any" | "all" | "find" => {
+                        let pred = TypeExpr {
+                            kind: TypeExprKind::FnPtr {
+                                params: vec![yielded],
+                                ret: Some(Box::new(bool_ty)),
+                            },
+                            span,
+                        };
+                        vec![Some(pred)]
+                    }
+                    "map" => {
+                        let fn_hint = TypeExpr {
+                            kind: TypeExprKind::FnPtr {
+                                params: vec![yielded],
+                                ret: Some(Box::new(elem)),
+                            },
+                            span,
+                        };
+                        vec![Some(fn_hint)]
+                    }
+                    "fold" => {
+                        let acc_ty = args
+                            .first()
+                            .and_then(|a| self.quick_infer_type(a, env))
+                            .unwrap_or(TypeExpr {
+                                kind: TypeExprKind::Named("i64".to_string()),
+                                span,
+                            });
+                        let f_hint = TypeExpr {
+                            kind: TypeExprKind::FnPtr {
+                                params: vec![acc_ty.clone(), yielded],
+                                ret: Some(Box::new(acc_ty)),
+                            },
+                            span,
+                        };
+                        vec![None, Some(f_hint)]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn quick_infer_type(
@@ -1522,7 +2026,11 @@ impl LowerCtx {
                 kind: TypeExprKind::Named("bool".to_string()),
                 span,
             }),
-            ExprKind::StringLit(_) => Some(TypeExpr {
+            ExprKind::CharLit(_) => Some(TypeExpr {
+                kind: TypeExprKind::Named("char".to_string()),
+                span,
+            }),
+            ExprKind::StringLit(_) | ExprKind::StringInterp { .. } => Some(TypeExpr {
                 kind: TypeExprKind::Named("str".to_string()),
                 span,
             }),
@@ -1531,7 +2039,12 @@ impl LowerCtx {
                 span,
             }),
             ExprKind::Ident(n) => env.get(n).cloned(),
-            ExprKind::Borrow { mutable, expr: inner } => {
+            ExprKind::Move(inner) | ExprKind::MutArg(inner) => self.quick_infer_type(inner, env),
+            ExprKind::Cast { ty, .. } => Some(self.expand_type_alias(ty)),
+            ExprKind::Borrow {
+                mutable,
+                expr: inner,
+            } => {
                 let inner_ty = self.quick_infer_type(inner, env)?;
                 Some(TypeExpr {
                     kind: TypeExprKind::Ref {
@@ -1552,6 +2065,166 @@ impl LowerCtx {
                 kind: TypeExprKind::Named(en.clone()),
                 span,
             }),
+            ExprKind::Tuple(elems) => {
+                let mut tys = Vec::with_capacity(elems.len());
+                for e in elems {
+                    tys.push(self.quick_infer_type(e, env)?);
+                }
+                Some(TypeExpr {
+                    kind: TypeExprKind::Tuple(tys),
+                    span,
+                })
+            }
+            ExprKind::Call { callee, .. } => {
+                if let Some(var_ty) = env.get(callee) {
+                    let expanded = self.expand_type_alias(var_ty);
+                    if let TypeExprKind::FnPtr { ret: Some(r), .. } = expanded.kind {
+                        return Some(*r);
+                    }
+                }
+                self.fn_ret_types
+                    .get(callee)
+                    .map(|rt| self.expand_type_alias(rt))
+            }
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => {
+                let recv_ty = self.quick_infer_type(receiver, env)?;
+                let base_ty = match &recv_ty.kind {
+                    TypeExprKind::Ref { inner, .. } | TypeExprKind::Box(inner) => {
+                        self.expand_type_alias(inner)
+                    }
+                    _ => self.expand_type_alias(&recv_ty),
+                };
+                match &base_ty.kind {
+                    TypeExprKind::Generic { name, args: gargs }
+                        if self.is_builtin_collection(name) && name == "Vec" =>
+                    {
+                        let elem = gargs.first().cloned().unwrap_or(TypeArg::Type(TypeExpr {
+                            kind: TypeExprKind::Named("i64".to_string()),
+                            span,
+                        }));
+                        match method.as_str() {
+                            "iter" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "Iter".to_string(),
+                                    args: vec![elem],
+                                },
+                                span,
+                            }),
+                            "iter_mut" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "IterMut".to_string(),
+                                    args: vec![elem],
+                                },
+                                span,
+                            }),
+                            "into_iter" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "IntoIter".to_string(),
+                                    args: vec![elem],
+                                },
+                                span,
+                            }),
+                            "filter_cloned" => Some(base_ty),
+                            "len" => Some(TypeExpr {
+                                kind: TypeExprKind::Named("u64".to_string()),
+                                span,
+                            }),
+                            "is_empty" => Some(TypeExpr {
+                                kind: TypeExprKind::Named("bool".to_string()),
+                                span,
+                            }),
+                            _ => self
+                                .fn_ret_types
+                                .get(&format!("Vec__{}", method))
+                                .cloned(),
+                        }
+                    }
+                    TypeExprKind::Generic { name, args: gargs }
+                        if self.is_builtin_collection(name) && name == "Map" =>
+                    {
+                        let k = match gargs.first() {
+                            Some(TypeArg::Type(t)) => t.clone(),
+                            _ => TypeExpr {
+                                kind: TypeExprKind::Named("str".to_string()),
+                                span,
+                            },
+                        };
+                        let v = match gargs.get(1) {
+                            Some(TypeArg::Type(t)) => t.clone(),
+                            _ => TypeExpr {
+                                kind: TypeExprKind::Named("i64".to_string()),
+                                span,
+                            },
+                        };
+                        let kv = TypeArg::Type(TypeExpr {
+                            kind: TypeExprKind::Tuple(vec![k.clone(), v.clone()]),
+                            span,
+                        });
+                        match method.as_str() {
+                            "keys" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "Iter".to_string(),
+                                    args: vec![TypeArg::Type(k)],
+                                },
+                                span,
+                            }),
+                            "values" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "Iter".to_string(),
+                                    args: vec![TypeArg::Type(v)],
+                                },
+                                span,
+                            }),
+                            "iter" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "Iter".to_string(),
+                                    args: vec![kv],
+                                },
+                                span,
+                            }),
+                            "iter_mut" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "IterMut".to_string(),
+                                    args: vec![kv],
+                                },
+                                span,
+                            }),
+                            "into_iter" => Some(TypeExpr {
+                                kind: TypeExprKind::Generic {
+                                    name: "IntoIter".to_string(),
+                                    args: vec![kv],
+                                },
+                                span,
+                            }),
+                            _ => None,
+                        }
+                    }
+                    TypeExprKind::Generic { name, .. }
+                        if self.is_builtin_collection(name)
+                            && matches!(name.as_str(), "Iter" | "IterMut" | "IntoIter") =>
+                    {
+                        match method.as_str() {
+                            "filter" => Some(base_ty),
+                            "any" | "all" => Some(TypeExpr {
+                                kind: TypeExprKind::Named("bool".to_string()),
+                                span,
+                            }),
+                            "count" => Some(TypeExpr {
+                                kind: TypeExprKind::Named("i64".to_string()),
+                                span,
+                            }),
+                            _ => None,
+                        }
+                    }
+                    TypeExprKind::Named(sname) => self
+                        .fn_ret_types
+                        .get(&format!("{}__{}", sname, method))
+                        .map(|rt| self.expand_type_alias(rt)),
+                    _ => None,
+                }
+            }
             ExprKind::Binary { op, lhs, .. } => match op {
                 BinaryOp::Eq
                 | BinaryOp::Ne
@@ -1567,6 +2240,10 @@ impl LowerCtx {
                 _ => self.quick_infer_type(lhs, env),
             },
             ExprKind::BlockExpr(b) => b
+                .tail_expr
+                .as_ref()
+                .and_then(|t| self.quick_infer_type(t, env)),
+            ExprKind::IfExpr { then_block, .. } => then_block
                 .tail_expr
                 .as_ref()
                 .and_then(|t| self.quick_infer_type(t, env)),
@@ -1600,13 +2277,17 @@ impl LowerCtx {
                     self.renumber_expr(cond);
                     self.renumber_block(body);
                 }
-                StmtKind::Scope { body } => self.renumber_block(body),
-                StmtKind::Return(opt) => {
+                StmtKind::For { iter, body, .. } => {
+                    self.renumber_expr(iter);
+                    self.renumber_block(body);
+                }
+                StmtKind::Loop { body } | StmtKind::Scope { body } => self.renumber_block(body),
+                StmtKind::Return(opt) | StmtKind::BreakVal(opt) => {
                     if let Some(e) = opt {
                         self.renumber_expr(e);
                     }
                 }
-                _ => {}
+                StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
             }
         }
         if let Some(ref mut t) = b.tail_expr {
@@ -1619,8 +2300,11 @@ impl LowerCtx {
         match &mut e.kind {
             ExprKind::Unary { expr, .. }
             | ExprKind::Borrow { expr, .. }
+            | ExprKind::Move(expr)
+            | ExprKind::MutArg(expr)
             | ExprKind::Deref(expr)
             | ExprKind::FieldAccess { base: expr, .. }
+            | ExprKind::TupleIndex { base: expr, .. }
             | ExprKind::Cast { expr, .. }
             | ExprKind::TryOp(expr)
             | ExprKind::Await(expr) => self.renumber_expr(expr),
@@ -1628,6 +2312,11 @@ impl LowerCtx {
             | ExprKind::Index {
                 base: lhs,
                 index: rhs,
+            }
+            | ExprKind::Range {
+                start: lhs,
+                end: rhs,
+                ..
             } => {
                 self.renumber_expr(lhs);
                 self.renumber_expr(rhs);
@@ -1635,7 +2324,9 @@ impl LowerCtx {
             ExprKind::Call { args, .. }
             | ExprKind::PathCall { args, .. }
             | ExprKind::SimdAssociatedCall { args, .. }
-            | ExprKind::ArrayLit(args) => {
+            | ExprKind::ArrayLit(args)
+            | ExprKind::Tuple(args)
+            | ExprKind::StringInterp { exprs: args, .. } => {
                 for a in args {
                     self.renumber_expr(a);
                 }
@@ -1680,7 +2371,23 @@ impl LowerCtx {
                 }
             }
             ExprKind::Closure { body, .. } => self.renumber_expr(body),
-            ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => self.renumber_block(b),
+            ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
+                self.renumber_block(b)
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.renumber_block(try_block);
+                self.renumber_block(catch_block);
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, ex) in bindings {
+                    self.renumber_expr(ex);
+                }
+                self.renumber_block(body);
+            }
             ExprKind::IfExpr {
                 cond,
                 then_block,
@@ -1693,20 +2400,6 @@ impl LowerCtx {
                 }
             }
             ExprKind::ArrayRepeat { value, .. } => self.renumber_expr(value),
-            ExprKind::Provide { bindings, body } => {
-                for (_, be) in bindings {
-                    self.renumber_expr(be);
-                }
-                self.renumber_block(body);
-            }
-            ExprKind::TryCatch {
-                try_block,
-                catch_block,
-                ..
-            } => {
-                self.renumber_block(try_block);
-                self.renumber_block(catch_block);
-            }
             _ => {}
         }
     }
@@ -1716,28 +2409,6 @@ fn base_type_name(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeExprKind::Named(n) | TypeExprKind::Generic { name: n, .. } => n.clone(),
         _ => mangle_type_expr(ty),
-    }
-}
-
-fn unify_type_expr(
-    param_ty: &TypeExpr,
-    arg_ty: &TypeExpr,
-    tp_set: &HashSet<&str>,
-    out: &mut HashMap<String, TypeExpr>,
-) {
-    match (&param_ty.kind, &arg_ty.kind) {
-        (TypeExprKind::Named(n), _) if tp_set.contains(n.as_str()) => {
-            out.entry(n.clone()).or_insert_with(|| arg_ty.clone());
-        }
-        (TypeExprKind::Ref { inner: pi, .. }, TypeExprKind::Ref { inner: ai, .. })
-        | (TypeExprKind::Box(pi), TypeExprKind::Box(ai))
-        | (TypeExprKind::Array { elem: pi, .. }, TypeExprKind::Array { elem: ai, .. }) => {
-            unify_type_expr(pi, ai, tp_set, out);
-        }
-        (TypeExprKind::Ref { inner: pi, .. }, _) => {
-            unify_type_expr(pi, arg_ty, tp_set, out);
-        }
-        _ => {}
     }
 }
 
@@ -1887,11 +2558,22 @@ fn subst_block(b: &Block, subst: &HashMap<String, TypeExpr>) -> Block {
                         cond: subst_expr(cond, subst),
                         body: subst_block(body, subst),
                     },
+                    StmtKind::For { pat, iter, body } => StmtKind::For {
+                        pat: pat.clone(),
+                        iter: subst_expr(iter, subst),
+                        body: subst_block(body, subst),
+                    },
+                    StmtKind::Loop { body } => StmtKind::Loop {
+                        body: subst_block(body, subst),
+                    },
                     StmtKind::Scope { body } => StmtKind::Scope {
                         body: subst_block(body, subst),
                     },
                     StmtKind::Return(opt) => {
                         StmtKind::Return(opt.as_ref().map(|e| subst_expr(e, subst)))
+                    }
+                    StmtKind::BreakVal(opt) => {
+                        StmtKind::BreakVal(opt.as_ref().map(|e| subst_expr(e, subst)))
                     }
                     other => other.clone(),
                 },
@@ -1918,6 +2600,8 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             mutable: *mutable,
             expr: Box::new(subst_expr(expr, subst)),
         },
+        ExprKind::Move(inner) => ExprKind::Move(Box::new(subst_expr(inner, subst))),
+        ExprKind::MutArg(inner) => ExprKind::MutArg(Box::new(subst_expr(inner, subst))),
         ExprKind::Deref(inner) => ExprKind::Deref(Box::new(subst_expr(inner, subst))),
         ExprKind::Call {
             callee,
@@ -2061,14 +2745,25 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             expr: Box::new(subst_expr(expr, subst)),
             ty: subst_type_expr(ty, subst),
         },
-        ExprKind::UnsafeBlock(b) => ExprKind::UnsafeBlock(subst_block(b, subst)),
-        ExprKind::Provide { bindings, body } => ExprKind::Provide {
-            bindings: bindings
-                .iter()
-                .map(|(p, e)| (p.clone(), subst_expr(e, subst)))
-                .collect(),
-            body: subst_block(body, subst),
+        ExprKind::Tuple(es) => ExprKind::Tuple(es.iter().map(|x| subst_expr(x, subst)).collect()),
+        ExprKind::TupleIndex { base, index } => ExprKind::TupleIndex {
+            base: Box::new(subst_expr(base, subst)),
+            index: *index,
         },
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => ExprKind::Range {
+            start: Box::new(subst_expr(start, subst)),
+            end: Box::new(subst_expr(end, subst)),
+            inclusive: *inclusive,
+        },
+        ExprKind::StringInterp { parts, exprs } => ExprKind::StringInterp {
+            parts: parts.clone(),
+            exprs: exprs.iter().map(|x| subst_expr(x, subst)).collect(),
+        },
+        ExprKind::LoopExpr(b) => ExprKind::LoopExpr(subst_block(b, subst)),
         ExprKind::TryCatch {
             try_block,
             catch_pat,
@@ -2078,6 +2773,14 @@ fn subst_expr(e: &Expr, subst: &HashMap<String, TypeExpr>) -> Expr {
             catch_pat: catch_pat.clone(),
             catch_block: subst_block(catch_block, subst),
         },
+        ExprKind::Provide { bindings, body } => ExprKind::Provide {
+            bindings: bindings
+                .iter()
+                .map(|(p, ex)| (p.clone(), subst_expr(ex, subst)))
+                .collect(),
+            body: subst_block(body, subst),
+        },
+        ExprKind::UnsafeBlock(b) => ExprKind::UnsafeBlock(subst_block(b, subst)),
         ExprKind::Await(inner) => ExprKind::Await(Box::new(subst_expr(inner, subst))),
         other => other.clone(),
     };
@@ -2102,8 +2805,11 @@ fn collect_free_vars(
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Borrow { expr, .. }
+        | ExprKind::Move(expr)
+        | ExprKind::MutArg(expr)
         | ExprKind::Deref(expr)
         | ExprKind::FieldAccess { base: expr, .. }
+        | ExprKind::TupleIndex { base: expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::TryOp(expr)
         | ExprKind::Await(expr) => collect_free_vars(expr, bound, outer_env, out),
@@ -2111,13 +2817,20 @@ fn collect_free_vars(
         | ExprKind::Index {
             base: lhs,
             index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
         } => {
             collect_free_vars(lhs, bound, outer_env, out);
             collect_free_vars(rhs, bound, outer_env, out);
         }
         ExprKind::Call { args, .. }
         | ExprKind::PathCall { args, .. }
-        | ExprKind::ArrayLit(args) => {
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::StringInterp { exprs: args, .. } => {
             for a in args {
                 collect_free_vars(a, bound, outer_env, out);
             }
@@ -2139,28 +2852,22 @@ fn collect_free_vars(
                 collect_free_vars(v, bound, outer_env, out);
             }
         }
-        ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
-            let mut inner_bound = bound.clone();
-            for s in &b.stmts {
-                match &s.kind {
-                    StmtKind::Let { name, init, .. } => {
-                        collect_free_vars(init, &inner_bound, outer_env, out);
-                        inner_bound.insert(name.clone());
-                    }
-                    StmtKind::Assign { target, value } => {
-                        collect_free_vars(target, &inner_bound, outer_env, out);
-                        collect_free_vars(value, &inner_bound, outer_env, out);
-                    }
-                    StmtKind::Expr(ex) => collect_free_vars(ex, &inner_bound, outer_env, out),
-                    StmtKind::Return(Some(ex)) => {
-                        collect_free_vars(ex, &inner_bound, outer_env, out)
-                    }
-                    _ => {}
-                }
+        ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
+            collect_free_vars_block(b, bound, outer_env, out);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_free_vars_block(try_block, bound, outer_env, out);
+            collect_free_vars_block(catch_block, bound, outer_env, out);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, ex) in bindings {
+                collect_free_vars(ex, bound, outer_env, out);
             }
-            if let Some(ref t) = b.tail_expr {
-                collect_free_vars(t, &inner_bound, outer_env, out);
-            }
+            collect_free_vars_block(body, bound, outer_env, out);
         }
         ExprKind::IfExpr {
             cond,
@@ -2168,46 +2875,66 @@ fn collect_free_vars(
             else_branch,
         } => {
             collect_free_vars(cond, bound, outer_env, out);
-            let t_expr = Expr {
-                id: 0,
-                kind: ExprKind::BlockExpr(then_block.clone()),
-                span: then_block.span,
-            };
-            collect_free_vars(&t_expr, bound, outer_env, out);
+            collect_free_vars_block(then_block, bound, outer_env, out);
             if let Some(eb) = else_branch {
                 collect_free_vars(eb, bound, outer_env, out);
             }
         }
-        ExprKind::Provide { bindings, body } => {
-            for (_, be) in bindings {
-                collect_free_vars(be, bound, outer_env, out);
-            }
-            let b_expr = Expr {
-                id: 0,
-                kind: ExprKind::BlockExpr(body.clone()),
-                span: body.span,
-            };
-            collect_free_vars(&b_expr, bound, outer_env, out);
-        }
-        ExprKind::TryCatch {
-            try_block,
-            catch_block,
-            ..
-        } => {
-            let t_expr = Expr {
-                id: 0,
-                kind: ExprKind::BlockExpr(try_block.clone()),
-                span: try_block.span,
-            };
-            collect_free_vars(&t_expr, bound, outer_env, out);
-            let c_expr = Expr {
-                id: 0,
-                kind: ExprKind::BlockExpr(catch_block.clone()),
-                span: catch_block.span,
-            };
-            collect_free_vars(&c_expr, bound, outer_env, out);
-        }
         _ => {}
+    }
+}
+
+fn collect_free_vars_block(
+    b: &Block,
+    bound: &HashSet<String>,
+    outer_env: &HashMap<String, TypeExpr>,
+    out: &mut Vec<String>,
+) {
+    let mut inner_bound = bound.clone();
+    for s in &b.stmts {
+        match &s.kind {
+            StmtKind::Let { name, init, .. } => {
+                collect_free_vars(init, &inner_bound, outer_env, out);
+                inner_bound.insert(name.clone());
+            }
+            StmtKind::LetPat { init, .. } => {
+                collect_free_vars(init, &inner_bound, outer_env, out);
+            }
+            StmtKind::Assign { target, value } => {
+                collect_free_vars(target, &inner_bound, outer_env, out);
+                collect_free_vars(value, &inner_bound, outer_env, out);
+            }
+            StmtKind::Expr(ex) => collect_free_vars(ex, &inner_bound, outer_env, out),
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                collect_free_vars(cond, &inner_bound, outer_env, out);
+                collect_free_vars_block(then_block, &inner_bound, outer_env, out);
+                if let Some(eb) = else_block {
+                    collect_free_vars_block(eb, &inner_bound, outer_env, out);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                collect_free_vars(cond, &inner_bound, outer_env, out);
+                collect_free_vars_block(body, &inner_bound, outer_env, out);
+            }
+            StmtKind::For { iter, body, .. } => {
+                collect_free_vars(iter, &inner_bound, outer_env, out);
+                collect_free_vars_block(body, &inner_bound, outer_env, out);
+            }
+            StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                collect_free_vars_block(body, &inner_bound, outer_env, out);
+            }
+            StmtKind::Return(Some(ex)) | StmtKind::BreakVal(Some(ex)) => {
+                collect_free_vars(ex, &inner_bound, outer_env, out)
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref t) = b.tail_expr {
+        collect_free_vars(t, &inner_bound, outer_env, out);
     }
 }
 
@@ -2227,8 +2954,11 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Borrow { expr, .. }
+        | ExprKind::Move(expr)
+        | ExprKind::MutArg(expr)
         | ExprKind::Deref(expr)
         | ExprKind::FieldAccess { base: expr, .. }
+        | ExprKind::TupleIndex { base: expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::TryOp(expr)
         | ExprKind::Await(expr) => rewrite_captured_idents(expr, captures),
@@ -2236,13 +2966,20 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
         | ExprKind::Index {
             base: lhs,
             index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
         } => {
             rewrite_captured_idents(lhs, captures);
             rewrite_captured_idents(rhs, captures);
         }
         ExprKind::Call { args, .. }
         | ExprKind::PathCall { args, .. }
-        | ExprKind::ArrayLit(args) => {
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::StringInterp { exprs: args, .. } => {
             for a in args {
                 rewrite_captured_idents(a, captures);
             }
@@ -2264,24 +3001,22 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
                 rewrite_captured_idents(v, captures);
             }
         }
-        ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
-            for s in &mut b.stmts {
-                match &mut s.kind {
-                    StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
-                        rewrite_captured_idents(init, captures)
-                    }
-                    StmtKind::Assign { target, value } => {
-                        rewrite_captured_idents(target, captures);
-                        rewrite_captured_idents(value, captures);
-                    }
-                    StmtKind::Expr(ex) => rewrite_captured_idents(ex, captures),
-                    StmtKind::Return(Some(ex)) => rewrite_captured_idents(ex, captures),
-                    _ => {}
-                }
+        ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
+            rewrite_captured_idents_block(b, captures);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            rewrite_captured_idents_block(try_block, captures);
+            rewrite_captured_idents_block(catch_block, captures);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, ex) in bindings {
+                rewrite_captured_idents(ex, captures);
             }
-            if let Some(ref mut t) = b.tail_expr {
-                rewrite_captured_idents(t, captures);
-            }
+            rewrite_captured_idents_block(body, captures);
         }
         ExprKind::IfExpr {
             cond,
@@ -2289,19 +3024,633 @@ fn rewrite_captured_idents(e: &mut Expr, captures: &HashSet<String>) {
             else_branch,
         } => {
             rewrite_captured_idents(cond, captures);
-            let mut tb = Expr {
-                id: 0,
-                kind: ExprKind::BlockExpr(then_block.clone()),
-                span: then_block.span,
-            };
-            rewrite_captured_idents(&mut tb, captures);
-            if let ExprKind::BlockExpr(new_tb) = tb.kind {
-                *then_block = new_tb;
-            }
+            rewrite_captured_idents_block(then_block, captures);
             if let Some(eb) = else_branch {
                 rewrite_captured_idents(eb, captures);
             }
         }
         _ => {}
+    }
+}
+
+fn rewrite_captured_idents_block(b: &mut Block, captures: &HashSet<String>) {
+    for s in &mut b.stmts {
+        match &mut s.kind {
+            StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+                rewrite_captured_idents(init, captures)
+            }
+            StmtKind::Assign { target, value } => {
+                rewrite_captured_idents(target, captures);
+                rewrite_captured_idents(value, captures);
+            }
+            StmtKind::Expr(ex) => rewrite_captured_idents(ex, captures),
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                rewrite_captured_idents(cond, captures);
+                rewrite_captured_idents_block(then_block, captures);
+                if let Some(eb) = else_block {
+                    rewrite_captured_idents_block(eb, captures);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                rewrite_captured_idents(cond, captures);
+                rewrite_captured_idents_block(body, captures);
+            }
+            StmtKind::For { iter, body, .. } => {
+                rewrite_captured_idents(iter, captures);
+                rewrite_captured_idents_block(body, captures);
+            }
+            StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                rewrite_captured_idents_block(body, captures);
+            }
+            StmtKind::Return(Some(ex)) | StmtKind::BreakVal(Some(ex)) => {
+                rewrite_captured_idents(ex, captures)
+            }
+            _ => {}
+        }
+    }
+    if let Some(ref mut t) = b.tail_expr {
+        rewrite_captured_idents(t, captures);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sp() -> Span {
+        Span::new(0, 0)
+    }
+
+    fn named_ty(name: &str) -> TypeExpr {
+        TypeExpr {
+            kind: TypeExprKind::Named(name.to_string()),
+            span: sp(),
+        }
+    }
+
+    fn generic_ty(name: &str, args: Vec<TypeExpr>) -> TypeExpr {
+        TypeExpr {
+            kind: TypeExprKind::Generic {
+                name: name.to_string(),
+                args: args.into_iter().map(TypeArg::Type).collect(),
+            },
+            span: sp(),
+        }
+    }
+
+    fn expr(id: usize, kind: ExprKind) -> Expr {
+        Expr {
+            id,
+            kind,
+            span: sp(),
+        }
+    }
+
+    fn block(stmts: Vec<Stmt>, tail_expr: Option<Expr>) -> Block {
+        Block {
+            stmts,
+            tail_expr: tail_expr.map(Box::new),
+            span: sp(),
+        }
+    }
+
+    fn simple_fn(
+        name: &str,
+        generics: Vec<GenericParam>,
+        params: Vec<Param>,
+        return_type: Option<TypeExpr>,
+        fails: Vec<TypeExpr>,
+        needs: Vec<Vec<String>>,
+        body: Block,
+    ) -> FnDef {
+        FnDef {
+            attrs: Vec::new(),
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: false,
+            is_const: false,
+            name: name.to_string(),
+            generics,
+            params,
+            return_type,
+            fails,
+            needs,
+            where_bounds: Vec::new(),
+            body,
+            span: sp(),
+        }
+    }
+
+    fn param(name: &str, ty: TypeExpr) -> Param {
+        Param {
+            name: name.to_string(),
+            mutable: false,
+            mode: ParamMode::Borrow,
+            ty,
+            span: sp(),
+        }
+    }
+
+    fn type_param(name: &str, bounds: Vec<Vec<String>>) -> GenericParam {
+        GenericParam::Type {
+            name: name.to_string(),
+            bounds,
+            span: sp(),
+        }
+    }
+
+    #[test]
+    fn program_needs_lowering_not_gated_by_effects_aliases_fails_needs_or_collections() {
+        let generic_id = Item::Function(simple_fn(
+            "id",
+            vec![type_param("T", vec![])],
+            vec![param("x", named_ty("T"))],
+            Some(named_ty("T")),
+            vec![],
+            vec![],
+            block(vec![], Some(expr(1, ExprKind::Ident("x".to_string())))),
+        ));
+
+        let with_effect = Program {
+            items: vec![
+                Item::Effect(EffectDef {
+                    visibility: Visibility::Pub,
+                    name: "Logger".to_string(),
+                    generics: vec![],
+                    operations: vec![],
+                    span: sp(),
+                }),
+                generic_id.clone(),
+            ],
+        };
+        assert!(program_needs_lowering(&with_effect));
+
+        let with_alias = Program {
+            items: vec![
+                Item::TypeAlias(TypeAliasDef {
+                    visibility: Visibility::Private,
+                    name: "Num".to_string(),
+                    generics: vec![],
+                    ty: named_ty("i64"),
+                    span: sp(),
+                }),
+                generic_id.clone(),
+            ],
+        };
+        assert!(program_needs_lowering(&with_alias));
+
+        let with_fails_needs_vec = Program {
+            items: vec![
+                Item::Function(simple_fn(
+                    "work",
+                    vec![],
+                    vec![param("items", generic_ty("Vec", vec![named_ty("i64")]))],
+                    Some(named_ty("i64")),
+                    vec![named_ty("IoErr")],
+                    vec![vec!["Logger".to_string()]],
+                    block(vec![], Some(expr(2, ExprKind::IntLit(0)))),
+                )),
+                generic_id,
+            ],
+        };
+        assert!(program_needs_lowering(&with_fails_needs_vec));
+
+        // Plain program with builtin Vec<i64> and no high-level constructs does not need lowering.
+        let plain_vec = Program {
+            items: vec![Item::Function(simple_fn(
+                "plain",
+                vec![],
+                vec![param("items", generic_ty("Vec", vec![named_ty("i64")]))],
+                Some(named_ty("i64")),
+                vec![],
+                vec![],
+                block(vec![], Some(expr(3, ExprKind::IntLit(1)))),
+            ))],
+        };
+        assert!(!program_needs_lowering(&plain_vec));
+
+        // User-defined struct Vec<T> shadows builtin Vec and DOES need lowering.
+        let shadowed_vec = Program {
+            items: vec![
+                Item::Struct(StructDef {
+                    visibility: Visibility::Private,
+                    name: "Vec".to_string(),
+                    generics: vec![type_param("T", vec![])],
+                    attrs: StructAttrs::default(),
+                    kind: StructKind::Named,
+                    fields: vec![FieldDef {
+                        visibility: Visibility::Private,
+                        name: "val".to_string(),
+                        ty: named_ty("T"),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }),
+                Item::Function(simple_fn(
+                    "use_user_vec",
+                    vec![],
+                    vec![param("v", generic_ty("Vec", vec![named_ty("i64")]))],
+                    Some(named_ty("i64")),
+                    vec![],
+                    vec![],
+                    block(vec![], Some(expr(4, ExprKind::IntLit(0)))),
+                )),
+            ],
+        };
+        assert!(program_needs_lowering(&shadowed_vec));
+    }
+
+    #[test]
+    fn preserves_builtin_collections_while_rewriting_inner_generics() {
+        let program = Program {
+            items: vec![
+                Item::Struct(StructDef {
+                    visibility: Visibility::Private,
+                    name: "Boxed".to_string(),
+                    generics: vec![type_param("T", vec![])],
+                    attrs: StructAttrs::default(),
+                    kind: StructKind::Named,
+                    fields: vec![FieldDef {
+                        visibility: Visibility::Private,
+                        name: "val".to_string(),
+                        ty: named_ty("T"),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }),
+                Item::Function(simple_fn(
+                    "take_vec",
+                    vec![],
+                    vec![param(
+                        "xs",
+                        generic_ty("Vec", vec![generic_ty("Boxed", vec![named_ty("i64")])]),
+                    )],
+                    Some(named_ty("i64")),
+                    vec![],
+                    vec![],
+                    block(vec![], Some(expr(1, ExprKind::IntLit(0)))),
+                )),
+            ],
+        };
+
+        let (lowered, errs) = lower_high_level_program(&program);
+        assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
+
+        let has_boxed_i64 = lowered
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Struct(s) if s.name == "Boxed__i64"));
+        assert!(has_boxed_i64, "expected Boxed__i64 to be instantiated");
+
+        let take_vec = lowered
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == "take_vec" => Some(f),
+                _ => None,
+            })
+            .expect("take_vec function");
+        assert_eq!(
+            take_vec.params[0].ty.kind,
+            TypeExprKind::Generic {
+                name: "Vec".to_string(),
+                args: vec![TypeArg::Type(named_ty("Boxed__i64"))],
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_effects_and_effect_path_calls_and_rewrites_op_types() {
+        let program = Program {
+            items: vec![
+                Item::Struct(StructDef {
+                    visibility: Visibility::Private,
+                    name: "Wrap".to_string(),
+                    generics: vec![type_param("T", vec![])],
+                    attrs: StructAttrs::default(),
+                    kind: StructKind::Named,
+                    fields: vec![FieldDef {
+                        visibility: Visibility::Private,
+                        name: "v".to_string(),
+                        ty: named_ty("T"),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }),
+                Item::Effect(EffectDef {
+                    visibility: Visibility::Pub,
+                    name: "Store".to_string(),
+                    generics: vec![],
+                    operations: vec![FnSigDef {
+                        attrs: vec![],
+                        visibility: Visibility::Pub,
+                        is_unsafe: false,
+                        is_async: false,
+                        is_const: false,
+                        name: "get".to_string(),
+                        generics: vec![],
+                        params: vec![param("w", generic_ty("Wrap", vec![named_ty("i64")]))],
+                        return_type: Some(named_ty("i64")),
+                        fails: vec![],
+                        needs: vec![],
+                        where_bounds: vec![],
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }),
+                Item::Function(simple_fn(
+                    "caller",
+                    vec![],
+                    vec![param("w", generic_ty("Wrap", vec![named_ty("i64")]))],
+                    Some(named_ty("i64")),
+                    vec![generic_ty("Wrap", vec![named_ty("bool")])],
+                    vec![vec!["Store".to_string()]],
+                    block(
+                        vec![],
+                        Some(expr(
+                            1,
+                            ExprKind::PathCall {
+                                path: vec!["Store".to_string(), "get".to_string()],
+                                type_args: vec![],
+                                args: vec![expr(2, ExprKind::Ident("w".to_string()))],
+                            },
+                        )),
+                    ),
+                )),
+            ],
+        };
+
+        let (lowered, errs) = lower_high_level_program(&program);
+        assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
+
+        let eff = lowered
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Effect(e) if e.name == "Store" => Some(e),
+                _ => None,
+            })
+            .expect("Store effect preserved");
+        assert_eq!(
+            eff.operations[0].params[0].ty.kind,
+            TypeExprKind::Named("Wrap__i64".to_string())
+        );
+
+        let caller = lowered
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == "caller" => Some(f),
+                _ => None,
+            })
+            .expect("caller preserved");
+        assert_eq!(caller.needs, vec![vec!["Store".to_string()]]);
+        assert_eq!(
+            caller.fails[0].kind,
+            TypeExprKind::Named("Wrap__bool".to_string())
+        );
+        assert!(matches!(
+            caller.body.tail_expr.as_deref().map(|e| &e.kind),
+            Some(ExprKind::PathCall { path, .. }) if path == &vec!["Store".to_string(), "get".to_string()]
+        ));
+    }
+
+    #[test]
+    fn expands_concrete_generic_and_cyclic_type_aliases_deterministically() {
+        let program = Program {
+            items: vec![
+                Item::TypeAlias(TypeAliasDef {
+                    visibility: Visibility::Private,
+                    name: "CycleA".to_string(),
+                    generics: vec![],
+                    ty: named_ty("CycleB"),
+                    span: sp(),
+                }),
+                Item::TypeAlias(TypeAliasDef {
+                    visibility: Visibility::Private,
+                    name: "CycleB".to_string(),
+                    generics: vec![],
+                    ty: named_ty("CycleA"),
+                    span: sp(),
+                }),
+                Item::TypeAlias(TypeAliasDef {
+                    visibility: Visibility::Private,
+                    name: "Num".to_string(),
+                    generics: vec![],
+                    ty: named_ty("i64"),
+                    span: sp(),
+                }),
+                Item::Struct(StructDef {
+                    visibility: Visibility::Private,
+                    name: "Pair".to_string(),
+                    generics: vec![type_param("A", vec![]), type_param("B", vec![])],
+                    attrs: StructAttrs::default(),
+                    kind: StructKind::Named,
+                    fields: vec![
+                        FieldDef {
+                            visibility: Visibility::Private,
+                            name: "first".to_string(),
+                            ty: named_ty("A"),
+                            span: sp(),
+                        },
+                        FieldDef {
+                            visibility: Visibility::Private,
+                            name: "second".to_string(),
+                            ty: named_ty("B"),
+                            span: sp(),
+                        },
+                    ],
+                    span: sp(),
+                }),
+                Item::TypeAlias(TypeAliasDef {
+                    visibility: Visibility::Private,
+                    name: "SamePair".to_string(),
+                    generics: vec![type_param("T", vec![])],
+                    ty: generic_ty("Pair", vec![named_ty("T"), named_ty("T")]),
+                    span: sp(),
+                }),
+                Item::Function(simple_fn(
+                    "use_aliases",
+                    vec![],
+                    vec![param("p", generic_ty("SamePair", vec![named_ty("Num")]))],
+                    Some(named_ty("Num")),
+                    vec![],
+                    vec![],
+                    block(vec![], Some(expr(1, ExprKind::IntLit(0)))),
+                )),
+            ],
+        };
+
+        let (lowered, errs) = lower_high_level_program(&program);
+        assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
+        assert!(lowered
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Struct(s) if s.name == "Pair__i64__i64")));
+        let f = lowered
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Function(f) if f.name == "use_aliases" => Some(f),
+                _ => None,
+            })
+            .expect("use_aliases");
+        assert_eq!(
+            f.params[0].ty.kind,
+            TypeExprKind::Named("Pair__i64__i64".to_string())
+        );
+        assert_eq!(
+            f.return_type.as_ref().map(|t| &t.kind),
+            Some(&TypeExprKind::Named("i64".to_string()))
+        );
+    }
+
+    #[test]
+    fn traverses_provide_try_catch_loops_tuples_ranges_interp_move_and_mut_arg() {
+        let closure = expr(
+            10,
+            ExprKind::Closure {
+                params: vec![("x".to_string(), Some(named_ty("i64")))],
+                body: Box::new(expr(11, ExprKind::Ident("x".to_string()))),
+            },
+        );
+        let body = block(
+            vec![
+                Stmt {
+                    kind: StmtKind::For {
+                        pat: Pattern {
+                            kind: PatternKind::Wildcard,
+                            span: sp(),
+                        },
+                        iter: expr(
+                            20,
+                            ExprKind::Range {
+                                start: Box::new(expr(21, ExprKind::IntLit(0))),
+                                end: Box::new(expr(22, ExprKind::IntLit(3))),
+                                inclusive: false,
+                            },
+                        ),
+                        body: block(
+                            vec![Stmt {
+                                kind: StmtKind::Loop {
+                                    body: block(
+                                        vec![Stmt {
+                                            kind: StmtKind::BreakVal(Some(expr(
+                                                23,
+                                                ExprKind::Move(Box::new(expr(
+                                                    24,
+                                                    ExprKind::MutArg(Box::new(expr(
+                                                        25,
+                                                        ExprKind::TupleIndex {
+                                                            base: Box::new(expr(
+                                                                26,
+                                                                ExprKind::Tuple(vec![
+                                                                    expr(27, ExprKind::IntLit(1)),
+                                                                    expr(
+                                                                        28,
+                                                                        ExprKind::StringInterp {
+                                                                            parts: vec![
+                                                                                "".to_string(),
+                                                                                "".to_string(),
+                                                                            ],
+                                                                            exprs: vec![expr(
+                                                                                29,
+                                                                                ExprKind::IntLit(2),
+                                                                            )],
+                                                                        },
+                                                                    ),
+                                                                ]),
+                                                            )),
+                                                            index: 0,
+                                                        },
+                                                    ))),
+                                                ))),
+                                            ))),
+                                            span: sp(),
+                                        }],
+                                        None,
+                                    ),
+                                },
+                                span: sp(),
+                            }],
+                            None,
+                        ),
+                    },
+                    span: sp(),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(expr(
+                        30,
+                        ExprKind::Provide {
+                            bindings: vec![(
+                                vec!["Logger".to_string()],
+                                expr(31, ExprKind::IntLit(0)),
+                            )],
+                            body: block(
+                                vec![Stmt {
+                                    kind: StmtKind::Expr(expr(
+                                        32,
+                                        ExprKind::TryCatch {
+                                            try_block: block(
+                                                vec![Stmt {
+                                                    kind: StmtKind::Expr(expr(
+                                                        33,
+                                                        ExprKind::LoopExpr(block(
+                                                            vec![Stmt {
+                                                                kind: StmtKind::Expr(closure),
+                                                                span: sp(),
+                                                            }],
+                                                            None,
+                                                        )),
+                                                    )),
+                                                    span: sp(),
+                                                }],
+                                                None,
+                                            ),
+                                            catch_pat: Pattern {
+                                                kind: PatternKind::Wildcard,
+                                                span: sp(),
+                                            },
+                                            catch_block: block(vec![], None),
+                                        },
+                                    )),
+                                    span: sp(),
+                                }],
+                                None,
+                            ),
+                        },
+                    )),
+                    span: sp(),
+                },
+            ],
+            Some(expr(40, ExprKind::IntLit(0))),
+        );
+
+        let program = Program {
+            items: vec![Item::Function(simple_fn(
+                "nested",
+                vec![],
+                vec![],
+                Some(named_ty("i64")),
+                vec![],
+                vec![],
+                body,
+            ))],
+        };
+
+        assert!(program_needs_lowering(&program));
+        let (lowered, errs) = lower_high_level_program(&program);
+        assert!(errs.is_empty(), "unexpected errors: {:?}", errs);
+        assert!(
+            lowered
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Function(f) if f.name == "__closure_0")),
+            "expected closure nested inside Provide/TryCatch/LoopExpr to be lowered"
+        );
     }
 }

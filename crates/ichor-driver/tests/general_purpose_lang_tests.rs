@@ -664,3 +664,424 @@ fn test_enum_match() {
         stdout
     );
 }
+
+// =========================================================================
+// Feature-aware high-level lowering: mixing effects, type aliases, fails,
+// needs, and builtin collections with generics, traits, impls, and closures
+// =========================================================================
+
+#[test]
+fn lowering_type_alias_with_generic_fn_struct_trait_impl_and_closure() {
+    let src = r#"
+type Num = i64;
+type PairOf<T> = Pair<T, T>;
+
+trait Measurable {
+    fn measure(&self) -> Num;
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+struct Gauge {
+    reading: Num,
+}
+
+impl Measurable for Gauge {
+    fn measure(&self) -> Num {
+        self.reading * 2
+    }
+}
+
+type MyGauge = Gauge;
+
+fn identity<T>(x: T) -> T {
+    x
+}
+
+fn measure_item<T: Measurable>(item: &T) -> Num {
+    item.measure()
+}
+
+fn apply_fn(x: Num, f: fn(Num) -> Num) -> Num {
+    f(x)
+}
+
+fn main() -> i64 {
+    let inc = |n: Num| -> Num { n + 5 };
+    let a = apply_fn(identity::<Num>(10), inc);
+
+    let bias: Num = 7;
+    let add_bias = |n: Num| -> Num { n + bias };
+    let b = add_bias(a);
+
+    let p: PairOf<Num> = Pair::<i64, i64> { first: 3, second: 4 };
+    let g: MyGauge = Gauge { reading: p.first + p.second };
+    let c = measure_item::<MyGauge>(&g);
+
+    println_i64(a);
+    println_i64(b);
+    println_i64(c);
+    0
+}
+"#;
+    // a = 15, b = 22, c = (3 + 4) * 2 = 14
+    let (code, stdout) = compile_and_run(src, Backend::C, 1);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "15\n22\n14\n");
+}
+
+#[test]
+fn lowering_fails_and_try_catch_with_generics_traits_and_closures() {
+    let check_src = r#"
+struct MathError {
+    code: i64,
+}
+
+struct Boxed<T> {
+    val: T,
+}
+
+fn unwrap_val<T>(b: Boxed<T>) -> T {
+    b.val
+}
+
+fn compute_fallible(x: i64, f: fn(i64) -> i64) -> i64 fails MathError {
+    let b = Boxed::<i64> { val: f(x) };
+    unwrap_val::<i64>(b)
+}
+
+fn main() -> i64 {
+    let dbl = |n: i64| -> i64 { n * 2 };
+    let r = try {
+        compute_fallible(6, dbl)?
+    } catch (_err) {
+        -1
+    };
+    r
+}
+"#;
+    assert!(
+        check_source(check_src).is_ok(),
+        "expected fails + try/catch + generics + closure to pass check_source"
+    );
+
+    let run_src = r#"
+struct MathError {
+    code: i64,
+}
+
+trait Scale {
+    fn scale(&self) -> i64;
+}
+
+struct Boxed<T> {
+    val: T,
+}
+
+struct Factor {
+    k: i64,
+}
+
+impl Scale for Factor {
+    fn scale(&self) -> i64 {
+        self.k * 3
+    }
+}
+
+fn unwrap_val<T>(b: Boxed<T>) -> T {
+    b.val
+}
+
+fn compute_fallible(x: i64, f: fn(i64) -> i64) -> i64 fails MathError {
+    let b = Boxed::<i64> { val: f(x) };
+    unwrap_val::<i64>(b)
+}
+
+fn main() -> i64 {
+    let dbl = |n: i64| -> i64 { n * 2 };
+    let r = try {
+        compute_fallible(6, dbl)
+    } catch (_err) {
+        -1
+    };
+    let fac = Factor { k: 5 };
+    let s = fac.scale();
+    println_i64(r + s);
+    0
+}
+"#;
+    // r = 12, s = 15 => 27
+    let (code, stdout) = compile_and_run(run_src, Backend::C, 1);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "27\n");
+}
+
+#[test]
+fn lowering_effect_and_needs_with_generics_traits_and_closures() {
+    let check_src = r#"
+effect Counter {
+    fn tick(delta: i64) -> i64;
+}
+
+struct DefaultCounter {}
+
+impl DefaultCounter {
+    fn new() -> DefaultCounter {
+        DefaultCounter {}
+    }
+}
+
+impl Counter for DefaultCounter {
+    fn tick(delta: i64) -> i64 {
+        delta
+    }
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn needs_counter(x: i64) -> i64 needs Counter {
+    Counter::tick(id::<i64>(x))
+}
+
+fn main() -> i64 {
+    let add_one = |n: i64| -> i64 { n + 1 };
+    provide Counter = DefaultCounter::new() {
+        needs_counter(add_one(4))
+    }
+}
+"#;
+    assert!(
+        check_source(check_src).is_ok(),
+        "expected effect + Effect::op + needs + provide + generics + closure to pass check_source"
+    );
+
+    let run_src = r#"
+effect Counter {
+    fn tick(delta: i64) -> i64;
+}
+
+struct DefaultCounter {}
+
+impl DefaultCounter {
+    fn new() -> DefaultCounter {
+        DefaultCounter {}
+    }
+}
+
+impl Counter for DefaultCounter {
+    fn tick(delta: i64) -> i64 {
+        delta
+    }
+}
+
+trait Score {
+    fn score(&self) -> i64;
+}
+
+struct Entry<T> {
+    val: T,
+}
+
+struct Bonus {
+    pts: i64,
+}
+
+impl Score for Bonus {
+    fn score(&self) -> i64 {
+        self.pts + 10
+    }
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn apply(x: i64, f: fn(i64) -> i64) -> i64 {
+    f(x)
+}
+
+fn needs_counter(x: i64) -> i64 needs Counter {
+    id::<i64>(x)
+}
+
+fn main() -> i64 {
+    let add_one = |n: i64| -> i64 { n + 1 };
+    let res = provide Counter = DefaultCounter::new() {
+        let e = Entry::<i64> { val: needs_counter(apply(4, add_one)) };
+        let b = Bonus { pts: e.val };
+        b.score()
+    };
+    println_i64(res);
+    0
+}
+"#;
+    // apply(4, add_one) = 5, b.score() = 15
+    let (code, stdout) = compile_and_run(run_src, Backend::C, 1);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "15\n");
+}
+
+#[test]
+fn lowering_builtin_vec_with_generics_traits_and_closures() {
+    let src = r#"
+trait Weight {
+    fn weight(&self) -> i64;
+}
+
+struct Holder<T> {
+    inner: T,
+}
+
+struct Item {
+    w: i64,
+}
+
+impl Weight for Item {
+    fn weight(&self) -> i64 {
+        self.w * 4
+    }
+}
+
+fn accept_vec(xs: Vec<i64>, fallback: i64) -> i64 {
+    let _ = xs;
+    fallback
+}
+
+fn identity<T>(x: T) -> T {
+    x
+}
+
+fn apply(x: i64, f: fn(i64) -> i64) -> i64 {
+    f(x)
+}
+
+fn main() -> i64 {
+    let add_ten = |n: i64| -> i64 { n + 10 };
+    let h = Holder::<i64> { inner: identity::<i64>(apply(5, add_ten)) };
+    let it = Item { w: 3 };
+    println_i64(h.inner + it.weight());
+    0
+}
+"#;
+    // h.inner = 15, it.weight() = 12 => 27
+    let (code, stdout) = compile_and_run(src, Backend::C, 1);
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "27\n");
+}
+
+#[test]
+#[should_panic(expected = "unlowered ExprKind::Closure")]
+fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
+    use ichor_ast::*;
+    use ichor_span::Span;
+    use ichor_typeck::{FnSig, Type, TypedProgram};
+    use std::collections::HashMap;
+
+    let sp = Span::new(0, 0);
+    let program = Program {
+        items: vec![Item::Function(FnDef {
+            attrs: vec![],
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: false,
+            is_const: false,
+            name: "main".to_string(),
+            generics: vec![],
+            params: vec![],
+            return_type: Some(TypeExpr {
+                kind: TypeExprKind::Named("i64".to_string()),
+                span: sp,
+            }),
+            fails: vec![],
+            needs: vec![],
+            where_bounds: vec![],
+            body: Block {
+                stmts: vec![Stmt {
+                    kind: StmtKind::Let {
+                        name: "f".to_string(),
+                        mutable: false,
+                        ty: None,
+                        init: Expr {
+                            id: 1,
+                            kind: ExprKind::Closure {
+                                params: vec![(
+                                    "x".to_string(),
+                                    Some(TypeExpr {
+                                        kind: TypeExprKind::Named("i64".to_string()),
+                                        span: sp,
+                                    }),
+                                )],
+                                body: Box::new(Expr {
+                                    id: 2,
+                                    kind: ExprKind::Ident("x".to_string()),
+                                    span: sp,
+                                }),
+                            },
+                            span: sp,
+                        },
+                    },
+                    span: sp,
+                }],
+                tail_expr: Some(Box::new(Expr {
+                    id: 3,
+                    kind: ExprKind::IntLit(0),
+                    span: sp,
+                })),
+                span: sp,
+            },
+            span: sp,
+        })],
+    };
+
+    let mut functions = HashMap::new();
+    functions.insert(
+        "main".to_string(),
+        FnSig {
+            name: "main".to_string(),
+            is_unsafe: false,
+            is_extern: false,
+            extern_abi: None,
+            is_async: false,
+            params: vec![],
+            return_type: Type::I64,
+            multiversion: None,
+            fast_math: false,
+            span: sp,
+        },
+    );
+
+    let mut expr_types = HashMap::new();
+    expr_types.insert(
+        1,
+        Type::FnPtr {
+            params: vec![Type::I64],
+            ret: Box::new(Type::I64),
+            effects: Vec::new(),
+        },
+    );
+    expr_types.insert(2, Type::I64);
+    expr_types.insert(3, Type::I64);
+
+    let typed = TypedProgram {
+        structs: HashMap::new(),
+        enums: HashMap::new(),
+        functions,
+        statics: HashMap::new(),
+        trait_impls: HashMap::new(),
+        effects: HashMap::new(),
+        effect_impls: HashMap::new(),
+        fn_needs: HashMap::new(),
+        expr_types,
+        pattern_binding_types: HashMap::new(),
+        method_resolutions: HashMap::new(),
+        warnings: Vec::new(),
+        lowered_program: None,
+    };
+
+    let _ = ichor_mir::lower_program(&program, &typed);
+}

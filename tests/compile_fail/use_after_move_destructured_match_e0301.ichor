@@ -1,0 +1,27 @@
+// category: use-after-free
+// description: Using a destructured non-Copy match binding after moving it must emit E0301
+// expect-error: E0301
+
+struct Payload {
+    v: i64,
+}
+
+enum Wrap {
+    Has(Payload),
+    Empty,
+}
+
+fn consume(p: Payload) -> i64 {
+    return p.v;
+}
+
+fn bad(w: Wrap) -> i64 {
+    match w {
+        Wrap::Has(p) => {
+            let a = consume(p);
+            let b = consume(p);
+            a + b
+        },
+        Wrap::Empty => 0,
+    }
+}

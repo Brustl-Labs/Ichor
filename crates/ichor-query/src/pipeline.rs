@@ -74,6 +74,16 @@ pub struct FrontendCheckOutput {
     pub module_ids: HashMap<PathBuf, ModuleId>,
 }
 
+/// Output of incremental module graph discovery (used by LSP and frontend pipelines).
+#[derive(Debug, Clone)]
+pub struct ModuleGraphDiscovery {
+    pub entry_id: ModuleId,
+    pub topo_order: Vec<ModuleId>,
+    pub module_files: Vec<PathBuf>,
+    pub entry_import_diagnostics: Vec<Diagnostic>,
+    pub cycle_diagnostics: Vec<Diagnostic>,
+}
+
 /// Default import resolver searching relative to `current_file` ancestors, `ICHOR_STD_PATH`, and CWD.
 pub fn default_resolve_import(
     current_file: &Path,
@@ -2077,7 +2087,9 @@ fn resolve_symbols_from_signatures(
         statics,
         trait_impls,
         expr_types: HashMap::new(),
+        pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),
+        warnings: Vec::new(),
         lowered_program: None,
         effects: env.effects.clone(),
         effect_impls: env.effect_impls.clone(),
@@ -2112,6 +2124,8 @@ pub struct IncrementalFrontend {
     // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
     parsed_asts: RwLock<HashMap<ModuleId, Arc<Program>>>,
     fn_expr_types: RwLock<HashMap<(ModuleId, String), HashMap<usize, Type>>>,
+    // In-memory source overlays (e.g., unsaved editor buffers in ichor-lsp) consulted before disk:
+    source_overlays: RwLock<HashMap<String, String>>,
     ensure_parsed_ast_calls: AtomicU64,
 }
 
@@ -2131,6 +2145,7 @@ impl IncrementalFrontend {
             module_uses_normative: RwLock::new(HashMap::new()),
             parsed_asts: RwLock::new(HashMap::new()),
             fn_expr_types: RwLock::new(HashMap::new()),
+            source_overlays: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
         }
     }
@@ -2164,6 +2179,7 @@ impl IncrementalFrontend {
                     module_uses_normative: RwLock::new(data.module_uses_normative),
                     parsed_asts: RwLock::new(HashMap::new()),
                     fn_expr_types: RwLock::new(HashMap::new()),
+                    source_overlays: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
                 }
             }
@@ -2174,6 +2190,50 @@ impl IncrementalFrontend {
                 fresh
             }
         }
+    }
+
+    /// Registers or updates an in-memory source overlay for `path`.
+    ///
+    /// Overlays take precedence over disk contents during `FileSource` queries, allowing
+    /// IDE/LSP sessions to analyze unsaved multi-file edits without writing to disk.
+    pub fn set_source_overlay(&self, path: &Path, text: String) {
+        let (_, key) = canonical_path_str(path);
+        let raw = path.to_string_lossy().to_string();
+        let mut overlays = self.source_overlays.write().unwrap();
+        overlays.insert(key.clone(), text.clone());
+        if raw != key {
+            overlays.insert(raw, text);
+        }
+    }
+
+    /// Removes an in-memory source overlay for `path`, falling back to disk contents.
+    pub fn remove_source_overlay(&self, path: &Path) {
+        let (_, key) = canonical_path_str(path);
+        let raw = path.to_string_lossy().to_string();
+        let mut overlays = self.source_overlays.write().unwrap();
+        overlays.remove(&key);
+        if raw != key {
+            overlays.remove(&raw);
+        }
+    }
+
+    /// Clears all in-memory source overlays.
+    pub fn clear_source_overlays(&self) {
+        self.source_overlays.write().unwrap().clear();
+    }
+
+    /// Reads the source text for `path`, checking in-memory overlays before falling back to disk.
+    pub fn read_source(&self, path: &Path) -> Result<String, String> {
+        let (_, key) = canonical_path_str(path);
+        let raw = path.to_string_lossy();
+        {
+            let overlays = self.source_overlays.read().unwrap();
+            if let Some(src) = overlays.get(&key).or_else(|| overlays.get(raw.as_ref())) {
+                return Ok(src.clone());
+            }
+        }
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
     }
 
     /// Persists the current query dependency graph and fingerprints to `cache_dir/query-cache.bin`.
@@ -2411,10 +2471,7 @@ impl IncrementalFrontend {
 
         // 1. Input query: FileSource(mod_id)
         let (source_opt, src_fp, _src_changed_at) = match validate_ichor_extension(&file_path)
-            .and_then(|()| {
-                std::fs::read_to_string(&file_path)
-                    .map_err(|e| format!("failed to read `{}`: {}", file_path.display(), e))
-            }) {
+            .and_then(|()| self.read_source(&file_path)) {
             Ok(src) => {
                 let fp = fingerprint_bytes(src.as_bytes());
                 let (changed_at, _unchanged) =
@@ -2590,18 +2647,32 @@ impl IncrementalFrontend {
                 let mut imps = Vec::new();
                 let mut diags = Vec::new();
                 for item in &prog_arc.items {
-                    if let Item::Import(imp) = item {
-                        match resolver(&file_path, &imp.path, imp.span) {
-                            Ok(target_path) => {
-                                let (target_id, _) = self.intern_module(&target_path);
-                                imps.push(target_id);
-                            }
-                            Err(d) => {
-                                if !is_builtin_std_import(&imp.path, &imp.kind) {
-                                    diags.push(d.with_file(file_str.clone()));
+                    match item {
+                        Item::Import(imp) => {
+                            match resolver(&file_path, &imp.path, imp.span) {
+                                Ok(target_path) => {
+                                    let (target_id, _) = self.intern_module(&target_path);
+                                    if !imps.contains(&target_id) {
+                                        imps.push(target_id);
+                                    }
+                                }
+                                Err(d) => {
+                                    if !is_builtin_std_import(&imp.path, &imp.kind) {
+                                        diags.push(d.with_file(file_str.clone()));
+                                    }
                                 }
                             }
                         }
+                        Item::Mod(m) if m.items.is_none() => {
+                            let mod_seg = [m.name.clone()];
+                            if let Ok(target_path) = resolver(&file_path, &mod_seg, m.span) {
+                                let (target_id, _) = self.intern_module(&target_path);
+                                if !imps.contains(&target_id) {
+                                    imps.push(target_id);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok((imps, diags))
@@ -2784,7 +2855,7 @@ impl IncrementalFrontend {
             return Some(ast);
         }
         let file_str = self.module_path(mod_id);
-        let src = std::fs::read_to_string(&file_str).ok()?;
+        let src = self.read_source(Path::new(&file_str)).ok()?;
         let t_lex = Instant::now();
         let (toks, _) = ichor_lexer::lex_lossy(&src);
         if let Some(acc) = lex_us {
@@ -3495,6 +3566,130 @@ impl IncrementalFrontend {
             topo_order,
             module_files,
             module_ids,
+        }
+    }
+
+    /// Incrementally discovers the transitive module dependency graph starting from `entry_path`
+    /// using the red-green `FileSource` / `LexModule` / `ParseModule` / `ModuleImports` queries
+    /// (honoring in-memory source overlays) and returns modules in deterministic topological order.
+    pub fn discover_module_graph(
+        &self,
+        entry_path: &Path,
+        resolver: &ImportResolver<'_>,
+    ) -> ModuleGraphDiscovery {
+        let lex_us = AtomicU64::new(0);
+        let parse_us = AtomicU64::new(0);
+
+        let (entry_id, _) = self.intern_module(entry_path);
+
+        let mut discovered: HashSet<ModuleId> = HashSet::new();
+        discovered.insert(entry_id);
+        let mut frontier: Vec<ModuleId> = vec![entry_id];
+
+        while !frontier.is_empty() {
+            let mut next_frontier = Vec::new();
+            for mid in frontier {
+                let imps = self
+                    .process_module_parse_and_imports(mid, resolver, &lex_us, &parse_us)
+                    .unwrap_or_default();
+                for dep in imps {
+                    if discovered.insert(dep) {
+                        next_frontier.push(dep);
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        let mut topo_order: Vec<ModuleId> = Vec::new();
+        let mut cycle_diagnostics: Vec<Diagnostic> = Vec::new();
+        {
+            let imports_map = self.module_imports.read().unwrap();
+            let paths_map = self.id_to_path.read().unwrap();
+            let mut visited: HashSet<ModuleId> = HashSet::new();
+            let mut active: Vec<ModuleId> = Vec::new();
+
+            fn dfs_topo(
+                mid: ModuleId,
+                imports_map: &HashMap<ModuleId, Vec<ModuleId>>,
+                paths_map: &HashMap<ModuleId, String>,
+                visited: &mut HashSet<ModuleId>,
+                active: &mut Vec<ModuleId>,
+                topo_order: &mut Vec<ModuleId>,
+                cycle_diags: &mut Vec<Diagnostic>,
+            ) {
+                if visited.contains(&mid) {
+                    return;
+                }
+                if let Some(pos) = active.iter().position(|&id| id == mid) {
+                    let mut chain: Vec<String> = active[pos..]
+                        .iter()
+                        .map(|id| paths_map.get(id).cloned().unwrap_or_default())
+                        .collect();
+                    let cur_path = paths_map.get(&mid).cloned().unwrap_or_default();
+                    chain.push(cur_path.clone());
+                    cycle_diags.push(
+                        Diagnostic::error(
+                            "E0122",
+                            format!(
+                                "circular module import involving `{}` ({})",
+                                cur_path,
+                                chain.join(" -> ")
+                            ),
+                            Span::dummy(),
+                        )
+                        .with_file(cur_path),
+                    );
+                    return;
+                }
+                active.push(mid);
+                if let Some(deps) = imports_map.get(&mid) {
+                    for &dep in deps {
+                        dfs_topo(
+                            dep,
+                            imports_map,
+                            paths_map,
+                            visited,
+                            active,
+                            topo_order,
+                            cycle_diags,
+                        );
+                    }
+                }
+                active.pop();
+                visited.insert(mid);
+                topo_order.push(mid);
+            }
+
+            dfs_topo(
+                entry_id,
+                &imports_map,
+                &paths_map,
+                &mut visited,
+                &mut active,
+                &mut topo_order,
+                &mut cycle_diagnostics,
+            );
+        }
+
+        let entry_import_diagnostics = self
+            .runtime
+            .get_memo(&QueryKey::ModuleImports(entry_id))
+            .map(|m| m.diagnostics)
+            .unwrap_or_default();
+
+        let paths_map = self.id_to_path.read().unwrap();
+        let module_files: Vec<PathBuf> = topo_order
+            .iter()
+            .filter_map(|mid| paths_map.get(mid).map(PathBuf::from))
+            .collect();
+
+        ModuleGraphDiscovery {
+            entry_id,
+            topo_order,
+            module_files,
+            entry_import_diagnostics,
+            cycle_diagnostics,
         }
     }
 }

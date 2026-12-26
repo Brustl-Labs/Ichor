@@ -41,8 +41,264 @@ pub fn generate_llvm_ir_with_options(
     target: &TargetConfig,
     overflow_checks: bool,
 ) -> String {
-    let mut out = String::with_capacity(24576);
-    let mut fn_buf = String::with_capacity(16384);
+    let all_indices: Vec<usize> = (0..mir.functions.len()).collect();
+    generate_llvm_ir_for_cgu(mir, target, overflow_checks, 0, 1, &all_indices)
+}
+
+/// Generates independent textual LLVM 18 IR modules for each CGU in parallel using
+/// `std::thread::scope`. Falls back to a single module when `mir.functions` is below the
+/// multi-CGU threshold (unless overridden via `codegen_units`).
+pub fn generate_llvm_ir_cgus(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+    codegen_units: Option<usize>,
+) -> Vec<String> {
+    let partitions = crate::cgu::partition_functions(&mir.functions, codegen_units);
+    let total_cgus = partitions.len();
+    if total_cgus <= 1 {
+        return vec![generate_llvm_ir_with_options(mir, target, overflow_checks)];
+    }
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = partitions
+            .iter()
+            .enumerate()
+            .map(|(cgu_idx, fn_indices)| {
+                s.spawn(move || {
+                    generate_llvm_ir_for_cgu(
+                        mir,
+                        target,
+                        overflow_checks,
+                        cgu_idx,
+                        total_cgus,
+                        fn_indices,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("LLVM IR CGU thread panicked"))
+            .collect()
+    })
+}
+
+fn collect_operand_fn_refs(
+    op: &Operand,
+    fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
+    refs: &mut BTreeSet<String>,
+) {
+    match op {
+        Operand::FnAddr(name) => {
+            if fn_sigs.contains_key(name) {
+                refs.insert(name.clone());
+            }
+        }
+        Operand::Copy(place) => collect_place_fn_refs(place, fn_sigs, refs),
+        _ => {}
+    }
+}
+
+fn collect_place_fn_refs(
+    place: &Place,
+    fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
+    refs: &mut BTreeSet<String>,
+) {
+    match place {
+        Place::Field { base, .. } => collect_place_fn_refs(base, fn_sigs, refs),
+        Place::Index { base, index, .. } => {
+            collect_place_fn_refs(base, fn_sigs, refs);
+            collect_operand_fn_refs(index, fn_sigs, refs);
+        }
+        _ => {}
+    }
+}
+
+fn collect_rvalue_fn_refs(
+    rval: &Rvalue,
+    fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
+    refs: &mut BTreeSet<String>,
+) {
+    match rval {
+        Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) => {
+            collect_operand_fn_refs(op, fn_sigs, refs);
+        }
+        Rvalue::Binary(_, l, r) => {
+            collect_operand_fn_refs(l, fn_sigs, refs);
+            collect_operand_fn_refs(r, fn_sigs, refs);
+        }
+        Rvalue::Ref { place, .. } => collect_place_fn_refs(place, fn_sigs, refs),
+        Rvalue::BoxNew { value, .. } | Rvalue::ArrayRepeat { value, .. } => {
+            collect_operand_fn_refs(value, fn_sigs, refs);
+        }
+        Rvalue::StructInit { fields, .. } => {
+            for (_, op) in fields {
+                collect_operand_fn_refs(op, fn_sigs, refs);
+            }
+        }
+        Rvalue::ArrayInit { elems, .. } => {
+            for op in elems {
+                collect_operand_fn_refs(op, fn_sigs, refs);
+            }
+        }
+        Rvalue::SimdOp(_) => {}
+    }
+}
+
+fn collect_referenced_user_fns(
+    func: &MirFunction,
+    fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
+    refs: &mut BTreeSet<String>,
+) {
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Assign(place, rval) => {
+                    collect_place_fn_refs(place, fn_sigs, refs);
+                    collect_rvalue_fn_refs(rval, fn_sigs, refs);
+                }
+                MirStmt::Call { callee, args, .. } => {
+                    if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
+                        if fn_sigs.contains_key(target_fn) {
+                            refs.insert(target_fn.to_string());
+                        }
+                    } else if let Some(wname) = callee
+                        .strip_prefix("sync_scope_spawn_typed::")
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"))
+                    {
+                        if fn_sigs.contains_key(wname) {
+                            refs.insert(wname.to_string());
+                        }
+                    } else if fn_sigs.contains_key(callee) {
+                        refs.insert(callee.clone());
+                    }
+                    for arg in args {
+                        collect_operand_fn_refs(arg, fn_sigs, refs);
+                    }
+                }
+                MirStmt::CallIndirect { callee, args, .. } => {
+                    collect_operand_fn_refs(callee, fn_sigs, refs);
+                    for arg in args {
+                        collect_operand_fn_refs(arg, fn_sigs, refs);
+                    }
+                }
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    ..
+                } => {
+                    collect_operand_fn_refs(base_ptr, fn_sigs, refs);
+                    collect_operand_fn_refs(offset, fn_sigs, refs);
+                    if let Some(m) = mask {
+                        collect_operand_fn_refs(m, fn_sigs, refs);
+                    }
+                    collect_operand_fn_refs(value, fn_sigs, refs);
+                }
+                MirStmt::BoundsCheck { index, .. } => {
+                    collect_operand_fn_refs(index, fn_sigs, refs);
+                }
+                MirStmt::Drop { place, .. } => {
+                    collect_place_fn_refs(place, fn_sigs, refs);
+                }
+            }
+        }
+        match &bb.terminator {
+            Terminator::Branch { cond, .. } => collect_operand_fn_refs(cond, fn_sigs, refs),
+            Terminator::Return(Some(op)) => collect_operand_fn_refs(op, fn_sigs, refs),
+            _ => {}
+        }
+    }
+}
+
+fn format_user_fn_declare(mir: &MirProgram, func: &MirFunction, sym_name: &str) -> String {
+    let ret_is_agg = is_aggregate(&func.return_type);
+    let ret_str = if func.return_type == Type::Unit || ret_is_agg {
+        "void".to_string()
+    } else {
+        format!("noundef {}", llvm_type(&func.return_type))
+    };
+
+    let mut param_parts = Vec::new();
+    if ret_is_agg {
+        let l = layout_of(&func.return_type, &mir.layouts);
+        param_parts.push(format!(
+            "ptr noalias noundef nonnull align {} dereferenceable({})",
+            l.align,
+            l.size.max(1)
+        ));
+    }
+
+    for &pid in &func.params {
+        let decl = &func.locals[pid];
+        if is_aggregate(&decl.ty) {
+            let l = layout_of(&decl.ty, &mir.layouts);
+            param_parts.push(format!(
+                "ptr noundef nonnull readonly align {} dereferenceable({})",
+                l.align,
+                l.size.max(1)
+            ));
+        } else {
+            match &decl.ty {
+                Type::Ref { mutable, inner } => {
+                    let inner_l = layout_of(inner, &mir.layouts);
+                    let mut attrs = String::from("ptr");
+                    if decl.alias.noalias || *mutable {
+                        attrs.push_str(" noalias");
+                    }
+                    attrs.push_str(" noundef nonnull");
+                    if decl.alias.readonly || !*mutable {
+                        attrs.push_str(" readonly");
+                    }
+                    let deref_bytes = decl
+                        .alias
+                        .dereferenceable_bytes
+                        .unwrap_or(inner_l.size)
+                        .max(1);
+                    let _ = write!(
+                        attrs,
+                        " align {} dereferenceable({})",
+                        inner_l.align, deref_bytes
+                    );
+                    param_parts.push(attrs);
+                }
+                Type::Box(inner) => {
+                    let inner_l = layout_of(inner, &mir.layouts);
+                    let deref_bytes = decl
+                        .alias
+                        .dereferenceable_bytes
+                        .unwrap_or(inner_l.size)
+                        .max(1);
+                    param_parts.push(format!(
+                        "ptr noalias noundef nonnull align {} dereferenceable({})",
+                        inner_l.align, deref_bytes
+                    ));
+                }
+                _ => {
+                    param_parts.push(format!("{} noundef", llvm_type(&decl.ty)));
+                }
+            }
+        }
+    }
+
+    format!("declare {} @{}({})", ret_str, sym_name, param_parts.join(", "))
+}
+
+fn generate_llvm_ir_for_cgu(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+    cgu_idx: usize,
+    total_cgus: usize,
+    fn_indices: &[usize],
+) -> String {
+    let is_multi_cgu = total_cgus > 1;
+    let is_primary_cgu = cgu_idx == 0;
+
+    let mut out = String::with_capacity(if is_multi_cgu { 8192 } else { 24576 });
+    let mut fn_buf = String::with_capacity(if is_multi_cgu { 8192 } else { 16384 });
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
     let mut str_globals: Vec<String> = Vec::new();
     let mut next_str_id: usize = 0;
@@ -64,7 +320,15 @@ pub fn generate_llvm_ir_with_options(
     });
     let need_cpu_init = has_multiversion || has_cpu_feature_query;
 
-    let _ = writeln!(out, "; ModuleID = 'ichor_module'");
+    let cgu_functions: Vec<&MirFunction> = fn_indices.iter().map(|&i| &mir.functions[i]).collect();
+    let local_fn_names: HashSet<&str> = cgu_functions.iter().map(|f| f.name.as_str()).collect();
+    let cgu_has_multiversion = cgu_functions.iter().any(|f| f.multiversion.is_some());
+
+    if is_multi_cgu {
+        let _ = writeln!(out, "; ModuleID = 'ichor_module_cgu_{}'", cgu_idx);
+    } else {
+        let _ = writeln!(out, "; ModuleID = 'ichor_module'");
+    }
     let _ = writeln!(out, "target datalayout = \"{}\"", TARGET_DATALAYOUT);
     let _ = writeln!(out, "target triple = \"{}\"\n", TARGET_TRIPLE);
 
@@ -158,19 +422,42 @@ pub fn generate_llvm_ir_with_options(
 
     // Module-level static definitions (`mir.statics`)
     for st in &mir.statics {
-        let linkage = if st.mutable {
-            "internal global"
-        } else {
-            "internal constant"
-        };
         let ll_ty = llvm_type(&st.ty);
         let align = layout_of(&st.ty, &mir.layouts).align;
-        let init = format_static_init(st);
-        let _ = writeln!(
-            out,
-            "@ichor_static_{} = {} {} {}, align {}",
-            st.name, linkage, ll_ty, init, align
-        );
+        if is_multi_cgu {
+            if is_primary_cgu {
+                let kind = if st.mutable { "global" } else { "constant" };
+                let init = format_static_init(st);
+                let _ = writeln!(
+                    out,
+                    "@ichor_static_{} = {} {} {}, align {}",
+                    st.name, kind, ll_ty, init, align
+                );
+            } else {
+                let kind = if st.mutable {
+                    "external global"
+                } else {
+                    "external constant"
+                };
+                let _ = writeln!(
+                    out,
+                    "@ichor_static_{} = {} {}, align {}",
+                    st.name, kind, ll_ty, align
+                );
+            }
+        } else {
+            let linkage = if st.mutable {
+                "internal global"
+            } else {
+                "internal constant"
+            };
+            let init = format_static_init(st);
+            let _ = writeln!(
+                out,
+                "@ichor_static_{} = {} {} {}, align {}",
+                st.name, linkage, ll_ty, init, align
+            );
+        }
     }
     if !mir.statics.is_empty() {
         out.push('\n');
@@ -193,29 +480,43 @@ pub fn generate_llvm_ir_with_options(
     out.push_str("@.msg_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \", align 1\n");
     out.push_str("@.msg_newline = private unnamed_addr constant [1 x i8] c\"\\0A\", align 1\n");
     if need_cpu_init {
-        out.push_str(
-            "@.env_disable_avx2 = private unnamed_addr constant [19 x i8] c\"ICHOR_DISABLE_AVX2\\00\", align 1\n",
-        );
-        out.push_str(
-            "@.env_cpu_features = private unnamed_addr constant [19 x i8] c\"ICHOR_CPU_FEATURES\\00\", align 1\n",
-        );
-        out.push_str("@ichor_cpu_features = internal global i32 0, align 4\n");
-        for func in &mir.functions {
-            if func.multiversion.is_some() {
-                let _ = writeln!(
-                    out,
-                    "@ichor_mv_ptr_{} = internal global ptr @ichor_fn_{}.baseline, align 8",
-                    func.name, func.name
-                );
+        if is_primary_cgu {
+            out.push_str(
+                "@.env_disable_avx2 = private unnamed_addr constant [19 x i8] c\"ICHOR_DISABLE_AVX2\\00\", align 1\n",
+            );
+            out.push_str(
+                "@.env_cpu_features = private unnamed_addr constant [19 x i8] c\"ICHOR_CPU_FEATURES\\00\", align 1\n",
+            );
+            let global_vis = if is_multi_cgu { "global" } else { "internal global" };
+            let _ = writeln!(out, "@ichor_cpu_features = {} i32 0, align 4", global_vis);
+            for func in &mir.functions {
+                if func.multiversion.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "@ichor_mv_ptr_{} = {} ptr @ichor_fn_{}.baseline, align 8",
+                        func.name, global_vis, func.name
+                    );
+                }
+            }
+            out.push_str(
+                "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ichor_init_cpu_features, ptr null }]\n",
+            );
+        } else {
+            out.push_str("@ichor_cpu_features = external global i32, align 4\n");
+            for func in &cgu_functions {
+                if func.multiversion.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "@ichor_mv_ptr_{} = external global ptr, align 8",
+                        func.name
+                    );
+                }
             }
         }
-        out.push_str(
-            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ichor_init_cpu_features, ptr null }]\n",
-        );
     }
     out.push('\n');
 
-    // Built-in print helper definitions
+    // Built-in print helper definitions (kept internal per CGU for zero-overhead inlining)
     emit_print_helpers(&mut fn_buf);
 
     let struct_map: HashMap<String, StructInfo> = mir
@@ -237,23 +538,107 @@ pub fn generate_llvm_ir_with_options(
         .map(|ef| (ef.name.clone(), (ef.params.as_slice(), &ef.return_type)))
         .collect();
 
-    // Emit typed pthread trampolines for `spawn_scoped` and `spawn_detached`
-    emit_typed_spawn_trampolines(&mut fn_buf, mir, &fn_sigs);
+    // Emit cross-CGU `declare` statements for user functions referenced across CGU boundaries.
+    if is_multi_cgu {
+        let mut cross_cgu_refs: BTreeSet<String> = BTreeSet::new();
+        for func in &cgu_functions {
+            collect_referenced_user_fns(func, &fn_sigs, &mut cross_cgu_refs);
+        }
+        if is_primary_cgu && mir.functions.iter().any(|f| f.name == "main") {
+            cross_cgu_refs.insert("main".to_string());
+        }
+        let fn_by_name: HashMap<&str, &MirFunction> = mir
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect();
+        let mut emitted_any_decl = false;
+        for fname in &cross_cgu_refs {
+            if !local_fn_names.contains(fname.as_str()) {
+                if let Some(target_fn) = fn_by_name.get(fname.as_str()) {
+                    let decl = format_user_fn_declare(
+                        mir,
+                        target_fn,
+                        &format!("ichor_fn_{}", target_fn.name),
+                    );
+                    let _ = writeln!(out, "{}", decl);
+                    emitted_any_decl = true;
+                }
+            }
+        }
+        // In CGU 0, declare remote multiversion clones referenced by `@ichor_mv_ptr_*` and
+        // `@ichor_init_cpu_features`.
+        if is_primary_cgu && need_cpu_init {
+            for func in &mir.functions {
+                if let Some(targets) = &func.multiversion {
+                    if !local_fn_names.contains(func.name.as_str()) {
+                        let want_avx2 =
+                            targets.iter().any(|t| matches!(t.as_str(), "avx2" | "fma" | "avx"));
+                        let want_sse42 = targets.iter().any(|t| t == "sse4_2");
+                        let _ = writeln!(
+                            out,
+                            "{}",
+                            format_user_fn_declare(
+                                mir,
+                                func,
+                                &format!("ichor_fn_{}.baseline", func.name)
+                            )
+                        );
+                        if want_sse42 {
+                            let _ = writeln!(
+                                out,
+                                "{}",
+                                format_user_fn_declare(
+                                    mir,
+                                    func,
+                                    &format!("ichor_fn_{}.sse4_2", func.name)
+                                )
+                            );
+                        }
+                        if want_avx2 {
+                            let _ = writeln!(
+                                out,
+                                "{}",
+                                format_user_fn_declare(
+                                    mir,
+                                    func,
+                                    &format!("ichor_fn_{}.avx2", func.name)
+                                )
+                            );
+                        }
+                        emitted_any_decl = true;
+                    }
+                }
+            }
+        }
+        if emitted_any_decl {
+            out.push('\n');
+        }
+    }
+
+    // Emit typed pthread trampolines for `spawn_scoped` and `spawn_detached` used in this CGU
+    emit_typed_spawn_trampolines(&mut fn_buf, mir, &cgu_functions, &fn_sigs);
 
     // Attribute groups:
     // #0 = default function attributes (with optional static target-cpu/target-features)
     // #1 = baseline x86-64 (+sse2,-sse4.2,-avx,-avx2,-fma)
     // #2 = sse4_2 (+sse4.2,-avx,-avx2,-fma)
     // #3 = avx2 (+avx2,+fma,+bmi,+bmi2)
-    let mut mv_functions: Vec<&MirFunction> = Vec::new();
+    let all_mv_functions: Vec<&MirFunction> = mir
+        .functions
+        .iter()
+        .filter(|f| f.multiversion.is_some())
+        .collect();
 
-    for func in &mir.functions {
+    for func in &cgu_functions {
         if let Some(targets) = &func.multiversion {
-            mv_functions.push(func);
             let want_avx2 = targets.iter().any(|t| matches!(t.as_str(), "avx2" | "fma" | "avx"));
             let want_sse42 = targets.iter().any(|t| t == "sse4_2");
+            // In multi-CGU mode, clones residing in CGU > 0 must have external visibility so
+            // CGU 0's `@ichor_mv_ptr_*` initializer and `@ichor_init_cpu_features` can reference them.
+            let clones_internal = !is_multi_cgu || is_primary_cgu;
 
-            // Always emit baseline clone (#1)
+            // Always emit baseline clone (#1) in the same CGU as its dispatcher
             {
                 let mut emitter = FnEmitter {
                     out: &mut fn_buf,
@@ -269,7 +654,11 @@ pub fn generate_llvm_ir_with_options(
                     overflow_checks,
                     next_reg: 0,
                 };
-                emitter.emit_function_named(&format!("ichor_fn_{}.baseline", func.name), "#1", true);
+                emitter.emit_function_named(
+                    &format!("ichor_fn_{}.baseline", func.name),
+                    "#1",
+                    clones_internal,
+                );
             }
             if want_sse42 {
                 let mut emitter = FnEmitter {
@@ -286,7 +675,11 @@ pub fn generate_llvm_ir_with_options(
                     overflow_checks,
                     next_reg: 0,
                 };
-                emitter.emit_function_named(&format!("ichor_fn_{}.sse4_2", func.name), "#2", true);
+                emitter.emit_function_named(
+                    &format!("ichor_fn_{}.sse4_2", func.name),
+                    "#2",
+                    clones_internal,
+                );
             }
             if want_avx2 {
                 let mut emitter = FnEmitter {
@@ -303,7 +696,11 @@ pub fn generate_llvm_ir_with_options(
                     overflow_checks,
                     next_reg: 0,
                 };
-                emitter.emit_function_named(&format!("ichor_fn_{}.avx2", func.name), "#3", true);
+                emitter.emit_function_named(
+                    &format!("ichor_fn_{}.avx2", func.name),
+                    "#3",
+                    clones_internal,
+                );
             }
 
             // Emit runtime dispatch wrapper @ichor_fn_<name>
@@ -327,61 +724,63 @@ pub fn generate_llvm_ir_with_options(
         }
     }
 
-    if need_cpu_init {
-        emit_cpu_init_ctor(&mut fn_buf, &mv_functions);
+    if need_cpu_init && is_primary_cgu {
+        emit_cpu_init_ctor(&mut fn_buf, &all_mv_functions, !is_multi_cgu);
     }
 
-    // Emit C main entry point calling @ichor_fn_main
-    if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        if needs_sys || needs_std_rt || needs_rt {
-            fn_buf.push_str("define i32 @main(i32 %argc, ptr %argv) #0 {\nentry:\n");
-            if needs_sys {
-                intrinsics.insert("declare void @ichor_sys_set_args(i32, ptr)".to_string());
-                fn_buf.push_str("  call void @ichor_sys_set_args(i32 %argc, ptr %argv)\n");
-            }
-            if needs_std_rt {
-                intrinsics.insert("declare void @ichor_std_rt_set_args(i32, ptr)".to_string());
-                fn_buf.push_str("  call void @ichor_std_rt_set_args(i32 %argc, ptr %argv)\n");
-            }
-            if needs_rt {
-                if !declared_externs.contains("ichor_rt_init_args") {
-                    intrinsics.insert("declare void @ichor_rt_init_args(i32, ptr)".to_string());
+    // Emit C main entry point calling @ichor_fn_main (only in CGU 0)
+    if is_primary_cgu {
+        if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
+            if needs_sys || needs_std_rt || needs_rt {
+                fn_buf.push_str("define i32 @main(i32 %argc, ptr %argv) #0 {\nentry:\n");
+                if needs_sys {
+                    intrinsics.insert("declare void @ichor_sys_set_args(i32, ptr)".to_string());
+                    fn_buf.push_str("  call void @ichor_sys_set_args(i32 %argc, ptr %argv)\n");
                 }
-                fn_buf.push_str("  call void @ichor_rt_init_args(i32 %argc, ptr %argv)\n");
+                if needs_std_rt {
+                    intrinsics.insert("declare void @ichor_std_rt_set_args(i32, ptr)".to_string());
+                    fn_buf.push_str("  call void @ichor_std_rt_set_args(i32 %argc, ptr %argv)\n");
+                }
+                if needs_rt {
+                    if !declared_externs.contains("ichor_rt_init_args") {
+                        intrinsics.insert("declare void @ichor_rt_init_args(i32, ptr)".to_string());
+                    }
+                    fn_buf.push_str("  call void @ichor_rt_init_args(i32 %argc, ptr %argv)\n");
+                }
+            } else {
+                fn_buf.push_str("define i32 @main() #0 {\nentry:\n");
             }
-        } else {
-            fn_buf.push_str("define i32 @main() #0 {\nentry:\n");
+            match &main_fn.return_type {
+                Type::Unit => {
+                    fn_buf.push_str("  call void @ichor_fn_main()\n");
+                    fn_buf.push_str("  ret i32 0\n");
+                }
+                Type::I32 | Type::U32 => {
+                    fn_buf.push_str("  %r = call i32 @ichor_fn_main()\n");
+                    fn_buf.push_str("  ret i32 %r\n");
+                }
+                Type::I64 | Type::U64 => {
+                    fn_buf.push_str("  %r = call i64 @ichor_fn_main()\n");
+                    fn_buf.push_str("  %r32 = trunc i64 %r to i32\n");
+                    fn_buf.push_str("  ret i32 %r32\n");
+                }
+                Type::I8 | Type::U8 | Type::Bool => {
+                    fn_buf.push_str("  %r = call i8 @ichor_fn_main()\n");
+                    fn_buf.push_str("  %r32 = zext i8 %r to i32\n");
+                    fn_buf.push_str("  ret i32 %r32\n");
+                }
+                Type::I16 | Type::U16 => {
+                    fn_buf.push_str("  %r = call i16 @ichor_fn_main()\n");
+                    fn_buf.push_str("  %r32 = zext i16 %r to i32\n");
+                    fn_buf.push_str("  ret i32 %r32\n");
+                }
+                _ => {
+                    fn_buf.push_str("  call void @ichor_fn_main()\n");
+                    fn_buf.push_str("  ret i32 0\n");
+                }
+            }
+            fn_buf.push_str("}\n\n");
         }
-        match &main_fn.return_type {
-            Type::Unit => {
-                fn_buf.push_str("  call void @ichor_fn_main()\n");
-                fn_buf.push_str("  ret i32 0\n");
-            }
-            Type::I32 | Type::U32 => {
-                fn_buf.push_str("  %r = call i32 @ichor_fn_main()\n");
-                fn_buf.push_str("  ret i32 %r\n");
-            }
-            Type::I64 | Type::U64 => {
-                fn_buf.push_str("  %r = call i64 @ichor_fn_main()\n");
-                fn_buf.push_str("  %r32 = trunc i64 %r to i32\n");
-                fn_buf.push_str("  ret i32 %r32\n");
-            }
-            Type::I8 | Type::U8 | Type::Bool => {
-                fn_buf.push_str("  %r = call i8 @ichor_fn_main()\n");
-                fn_buf.push_str("  %r32 = zext i8 %r to i32\n");
-                fn_buf.push_str("  ret i32 %r32\n");
-            }
-            Type::I16 | Type::U16 => {
-                fn_buf.push_str("  %r = call i16 @ichor_fn_main()\n");
-                fn_buf.push_str("  %r32 = zext i16 %r to i32\n");
-                fn_buf.push_str("  ret i32 %r32\n");
-            }
-            _ => {
-                fn_buf.push_str("  call void @ichor_fn_main()\n");
-                fn_buf.push_str("  ret i32 0\n");
-            }
-        }
-        fn_buf.push_str("}\n\n");
     }
 
     // Insert dynamically required string literal globals
@@ -406,7 +805,7 @@ pub fn generate_llvm_ir_with_options(
     // Emit attribute groups
     let default_attrs = build_default_fn_attrs(target);
     let _ = writeln!(out, "attributes #0 = {{ {} }}", default_attrs);
-    if has_multiversion {
+    if cgu_has_multiversion {
         out.push_str(
             "attributes #1 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse2,-sse4.2,-avx,-avx2,-fma\" }\n",
         );
@@ -512,7 +911,7 @@ fn emit_multiversion_dispatcher(out: &mut String, mir: &MirProgram, func: &MirFu
     out.push_str("}\n\n");
 }
 
-fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction]) {
+fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction], is_internal: bool) {
     // Bitmask layout in @ichor_cpu_features:
     // bit 0 (1):  sse4_2
     // bit 1 (2):  avx
@@ -520,9 +919,10 @@ fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction]) {
     // bit 3 (8):  avx2
     // bit 4 (16): bmi1
     // bit 5 (32): bmi2
+    let linkage = if is_internal { "internal " } else { "" };
+    let _ = write!(out, "define {}void @ichor_init_cpu_features() nounwind {{\n", linkage);
     out.push_str(
-        "define internal void @ichor_init_cpu_features() nounwind {\n\
-entry:\n\
+        "entry:\n\
   ; Query CPUID leaf 1 (SSE4.2, OSXSAVE, AVX, FMA)\n\
   %leaf1 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n\
   %ecx1 = extractvalue { i32, i32, i32, i32 } %leaf1, 2\n\
@@ -883,10 +1283,11 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
 fn emit_typed_spawn_trampolines(
     out: &mut String,
     mir: &MirProgram,
+    cgu_functions: &[&MirFunction],
     fn_sigs: &HashMap<String, (&[LocalId], &Type, Vec<Type>)>,
 ) {
     let mut emitted_tramps: HashSet<String> = HashSet::new();
-    for func in &mir.functions {
+    for func in cgu_functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let MirStmt::Call { callee, .. } = stmt {
@@ -3566,8 +3967,9 @@ impl<'a> FnEmitter<'a> {
 }
 
 /// Compiles Ichor MIR to a native x86_64 executable by emitting textual LLVM 18 IR
-/// and invoking the host `clang` driver with static target-cpu / target-feature flags,
-/// optional ThinLTO, and optional PGO flags.
+/// across one or more parallel CGUs and invoking the host `clang` driver with static
+/// target-cpu / target-feature flags, optional ThinLTO, and optional PGO flags.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_via_llvm(
     mir: &MirProgram,
     output_path: &Path,
@@ -3577,18 +3979,29 @@ pub fn compile_via_llvm(
     pgo: &PgoMode,
     target: &TargetConfig,
     resolved_linker: &crate::linker::ResolvedLinker,
+    codegen_units: Option<usize>,
+    thinlto_cache_dir: Option<&Path>,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
-    let ll_ir = generate_llvm_ir_with_options(mir, target, overflow_checks);
-    let tmp_ll = output_path.with_extension("ichor.ll");
-    let tmp_o = output_path.with_extension("ichor.o");
-    std::fs::write(&tmp_ll, &ll_ir).map_err(|e| {
-        Diagnostic::error(
-            "E0410",
-            format!("failed to write temporary LLVM IR file: {}", e),
-            Span::dummy(),
-        )
-    })?;
+
+    // Validate static target-feature flags upfront before spawning parallel CGU work.
+    let mut parsed_feature_flags: Vec<String> = Vec::with_capacity(target.target_features.len());
+    for raw in &target.target_features {
+        match parse_target_feature(raw) {
+            Ok((enabled, _, clang_name)) => {
+                if enabled {
+                    parsed_feature_flags.push(format!("-m{}", clang_name));
+                } else {
+                    parsed_feature_flags.push(format!("-mno-{}", clang_name));
+                }
+            }
+            Err(msg) => {
+                return Err(Diagnostic::error("E0413", msg, Span::dummy()));
+            }
+        }
+    }
+
+    let ir_cgus = generate_llvm_ir_cgus(mir, target, overflow_checks, codegen_units);
 
     let opt_flag = match opt_level {
         0 => "-O0",
@@ -3598,82 +4011,15 @@ pub fn compile_via_llvm(
     };
 
     let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
-
-    let mut compile_cmd = Command::new("clang");
-    compile_cmd.arg("-Wno-override-module").arg(opt_flag);
-
-    // Static target-cpu selection
-    if let Some(cpu) = &target.target_cpu {
-        compile_cmd.arg(format!("-march={}", cpu));
+    let march_flag: Option<String> = if let Some(cpu) = &target.target_cpu {
+        Some(format!("-march={}", cpu))
     } else if opt_level >= 3 && !has_multiversion && target.target_features.is_empty() {
-        compile_cmd.arg("-march=native");
-    }
-
-    // Static target-feature flags
-    for raw in &target.target_features {
-        match parse_target_feature(raw) {
-            Ok((enabled, _, clang_name)) => {
-                if enabled {
-                    compile_cmd.arg(format!("-m{}", clang_name));
-                } else {
-                    compile_cmd.arg(format!("-mno-{}", clang_name));
-                }
-            }
-            Err(msg) => {
-                let _ = std::fs::remove_file(&tmp_ll);
-                return Err(Diagnostic::error("E0413", msg, Span::dummy()));
-            }
-        }
-    }
-
-    // Deterministic floating-point by default; only enable FP contraction on explicit opt-in
-    if target.fast_math {
-        compile_cmd.arg("-ffp-contract=fast");
+        Some("-march=native".to_string())
     } else {
-        compile_cmd.arg("-ffp-contract=off");
-    }
+        None
+    };
 
-    if lto == LtoMode::Thin {
-        compile_cmd.arg("-flto=thin");
-    }
-
-    match pgo {
-        PgoMode::None => {}
-        PgoMode::Generate(dir) => {
-            compile_cmd.arg(format!("-fprofile-generate={}", dir.display()));
-        }
-        PgoMode::Use(path) => {
-            compile_cmd.arg(format!("-fprofile-use={}", path.display()));
-        }
-    }
-
-    let compile_status = compile_cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_ll).output();
-    let _ = std::fs::remove_file(&tmp_ll);
-
-    match compile_status {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let _ = std::fs::remove_file(&tmp_o);
-            return Err(Diagnostic::error(
-                "E0411",
-                format!(
-                    "LLVM backend compilation failed (clang): {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                Span::dummy(),
-            ));
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_o);
-            return Err(Diagnostic::error(
-                "E0412",
-                format!("failed to invoke `clang` for LLVM IR backend: {}", e),
-                Span::dummy(),
-            ));
-        }
-    }
-
-    // Compile only the required C11 runtime bridge slices on demand
+    // Determine required C11 runtime bridge slices
     let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
     let needs_sync = crate::c_backend::program_uses_sync_intrinsics(mir);
     let needs_std_rt = crate::c_backend::program_uses_std_rt_intrinsics(mir);
@@ -3681,94 +4027,197 @@ pub fn compile_via_llvm(
     let needs_rt = crate::c_backend::program_uses_rt_bridge(mir);
     let needs_bridge = needs_sys || needs_sync || needs_std_rt || needs_eco || needs_rt;
 
-    let tmp_rt_o = if needs_bridge {
-        let mut rt_src = String::with_capacity(32768);
-        if needs_sys {
-            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
-        } else if needs_sync {
-            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-        } else if needs_eco {
-            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
-        }
-        if needs_std_rt {
-            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
-        }
-        rt_src.push_str("#include <stdint.h>\n");
-        rt_src.push_str("#include <stdbool.h>\n");
-        rt_src.push_str("#include <stdio.h>\n");
-        rt_src.push_str("#include <stdlib.h>\n");
-        rt_src.push_str("#include <string.h>\n\n");
-        rt_src.push_str("#define ICHOR_RT_API\n\n");
-        if needs_sys {
-            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if needs_sync {
-            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if needs_std_rt {
-            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if needs_eco {
-            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if needs_rt {
-            rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
-            rt_src.push('\n');
-        }
+    let mut temp_guard = crate::cgu::TempFileGuard::new();
+    let mut cgu_paths: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(ir_cgus.len());
+    for idx in 0..ir_cgus.len() {
+        let ll_path = temp_guard.track(crate::cgu::unique_temp_path(
+            output_path,
+            &format!("cgu{}.ll", idx),
+        ));
+        let o_path = temp_guard.track(crate::cgu::unique_temp_path(
+            output_path,
+            &format!("cgu{}.o", idx),
+        ));
+        cgu_paths.push((ll_path, o_path));
+    }
 
-        let rt_c_path = output_path.with_extension("ichor_rt.c");
-        let rt_o_path = output_path.with_extension("ichor_rt.o");
-        if let Err(e) = std::fs::write(&rt_c_path, &rt_src) {
-            let _ = std::fs::remove_file(&tmp_o);
-            return Err(Diagnostic::error(
-                "E0410",
-                format!("failed to write temporary C11 runtime bridge file: {}", e),
-                Span::dummy(),
-            ));
-        }
-
-        let mut rt_cmd = Command::new("clang");
-        rt_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-        if lto == LtoMode::Thin {
-            rt_cmd.arg("-flto=thin");
-        }
-        if needs_sync {
-            rt_cmd.arg("-pthread");
-        }
-        let rt_status = rt_cmd.arg("-c").arg("-o").arg(&rt_o_path).arg(&rt_c_path).output();
-        let _ = std::fs::remove_file(&rt_c_path);
-
-        match rt_status {
-            Ok(out) if out.status.success() => Some(rt_o_path),
-            Ok(out) => {
-                let _ = std::fs::remove_file(&tmp_o);
-                let _ = std::fs::remove_file(&rt_o_path);
-                return Err(Diagnostic::error(
-                    "E0411",
-                    format!(
-                        "LLVM C11 runtime bridge compilation failed (clang): {}",
-                        String::from_utf8_lossy(&out.stderr)
-                    ),
-                    Span::dummy(),
-                ));
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_o);
-                let _ = std::fs::remove_file(&rt_o_path);
-                return Err(Diagnostic::error(
-                    "E0412",
-                    format!("failed to invoke `clang` for C11 runtime bridge: {}", e),
-                    Span::dummy(),
-                ));
-            }
-        }
+    let rt_paths = if needs_bridge {
+        let rt_c = temp_guard.track(crate::cgu::unique_temp_path(output_path, "ichor_rt.c"));
+        let rt_o = temp_guard.track(crate::cgu::unique_temp_path(output_path, "ichor_rt.o"));
+        Some((rt_c, rt_o))
     } else {
         None
     };
+
+    // Compile all N `.ll` CGUs (and optional C11 runtime bridge) to `.o` in parallel.
+    let (cgu_results, rt_result): (Vec<Result<(), Diagnostic>>, Result<(), Diagnostic>) =
+        std::thread::scope(|s| {
+            let march_ref = march_flag.as_deref();
+            let feat_ref = &parsed_feature_flags;
+
+            let cgu_handles: Vec<_> = ir_cgus
+                .iter()
+                .zip(cgu_paths.iter())
+                .map(|(ll_ir, (ll_path, o_path))| {
+                    s.spawn(move || {
+                        std::fs::write(ll_path, ll_ir).map_err(|e| {
+                            Diagnostic::error(
+                                "E0410",
+                                format!("failed to write temporary LLVM IR file: {}", e),
+                                Span::dummy(),
+                            )
+                        })?;
+
+                        let mut compile_cmd = Command::new("clang");
+                        compile_cmd.arg("-Wno-override-module").arg(opt_flag);
+                        if let Some(m) = march_ref {
+                            compile_cmd.arg(m);
+                        }
+                        for f in feat_ref {
+                            compile_cmd.arg(f);
+                        }
+                        if target.fast_math {
+                            compile_cmd.arg("-ffp-contract=fast");
+                        } else {
+                            compile_cmd.arg("-ffp-contract=off");
+                        }
+                        if lto == LtoMode::Thin {
+                            compile_cmd.arg("-flto=thin");
+                        }
+                        match pgo {
+                            PgoMode::None => {}
+                            PgoMode::Generate(dir) => {
+                                compile_cmd
+                                    .arg(format!("-fprofile-generate={}", dir.display()));
+                            }
+                            PgoMode::Use(path) => {
+                                compile_cmd.arg(format!("-fprofile-use={}", path.display()));
+                            }
+                        }
+
+                        let compile_status =
+                            compile_cmd.arg("-c").arg("-o").arg(o_path).arg(ll_path).output();
+                        let _ = std::fs::remove_file(ll_path);
+
+                        match compile_status {
+                            Ok(out) if out.status.success() => Ok(()),
+                            Ok(out) => Err(Diagnostic::error(
+                                "E0411",
+                                format!(
+                                    "LLVM backend compilation failed (clang): {}",
+                                    String::from_utf8_lossy(&out.stderr)
+                                ),
+                                Span::dummy(),
+                            )),
+                            Err(e) => Err(Diagnostic::error(
+                                "E0412",
+                                format!("failed to invoke `clang` for LLVM IR backend: {}", e),
+                                Span::dummy(),
+                            )),
+                        }
+                    })
+                })
+                .collect();
+
+            let rt_handle = rt_paths.as_ref().map(|(rt_c_path, rt_o_path)| {
+                s.spawn(move || {
+                    let mut rt_src = String::with_capacity(32768);
+                    if needs_sys {
+                        rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
+                    } else if needs_sync {
+                        rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+                    } else if needs_eco {
+                        rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
+                    }
+                    if needs_std_rt {
+                        rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
+                    }
+                    rt_src.push_str("#include <stdint.h>\n");
+                    rt_src.push_str("#include <stdbool.h>\n");
+                    rt_src.push_str("#include <stdio.h>\n");
+                    rt_src.push_str("#include <stdlib.h>\n");
+                    rt_src.push_str("#include <string.h>\n\n");
+                    rt_src.push_str("#define ICHOR_RT_API\n\n");
+                    if needs_sys {
+                        rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+                        rt_src.push('\n');
+                    }
+                    if needs_sync {
+                        rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+                        rt_src.push('\n');
+                    }
+                    if needs_std_rt {
+                        rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
+                        rt_src.push('\n');
+                    }
+                    if needs_eco {
+                        rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
+                        rt_src.push('\n');
+                    }
+                    if needs_rt {
+                        rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+                        rt_src.push('\n');
+                    }
+
+                    std::fs::write(rt_c_path, &rt_src).map_err(|e| {
+                        Diagnostic::error(
+                            "E0410",
+                            format!("failed to write temporary C11 runtime bridge file: {}", e),
+                            Span::dummy(),
+                        )
+                    })?;
+
+                    let mut rt_cmd = Command::new("clang");
+                    rt_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
+                    if lto == LtoMode::Thin {
+                        rt_cmd.arg("-flto=thin");
+                    }
+                    if needs_sync {
+                        rt_cmd.arg("-pthread");
+                    }
+                    let rt_status = rt_cmd
+                        .arg("-c")
+                        .arg("-o")
+                        .arg(rt_o_path)
+                        .arg(rt_c_path)
+                        .output();
+                    let _ = std::fs::remove_file(rt_c_path);
+
+                    match rt_status {
+                        Ok(out) if out.status.success() => Ok(()),
+                        Ok(out) => Err(Diagnostic::error(
+                            "E0411",
+                            format!(
+                                "LLVM C11 runtime bridge compilation failed (clang): {}",
+                                String::from_utf8_lossy(&out.stderr)
+                            ),
+                            Span::dummy(),
+                        )),
+                        Err(e) => Err(Diagnostic::error(
+                            "E0412",
+                            format!("failed to invoke `clang` for C11 runtime bridge: {}", e),
+                            Span::dummy(),
+                        )),
+                    }
+                })
+            });
+
+            let cgu_res: Vec<Result<(), Diagnostic>> = cgu_handles
+                .into_iter()
+                .map(|h| h.join().expect("LLVM CGU compile thread panicked"))
+                .collect();
+            let rt_res = match rt_handle {
+                Some(h) => h.join().expect("LLVM runtime bridge thread panicked"),
+                None => Ok(()),
+            };
+            (cgu_res, rt_res)
+        });
+
+    for res in cgu_results {
+        res?;
+    }
+    rt_result?;
 
     let codegen_us = codegen_start.elapsed().as_micros();
 
@@ -3778,11 +4227,17 @@ pub fn compile_via_llvm(
     } else {
         "clang"
     };
-    let link_args =
-        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
+    let link_threads = crate::linker::default_link_threads();
+    let link_args = resolved_linker.build_driver_link_args(link_driver, link_threads);
     let mut link_cmd = Command::new(link_driver);
     if lto == LtoMode::Thin {
         link_cmd.arg("-flto=thin");
+        let default_cache = std::env::temp_dir().join("ichor-thinlto-cache");
+        let effective_cache = thinlto_cache_dir.unwrap_or(default_cache.as_path());
+        let _ = std::fs::create_dir_all(effective_cache);
+        for arg in resolved_linker.build_thinlto_link_args(link_threads, Some(effective_cache)) {
+            link_cmd.arg(arg);
+        }
     }
     if let PgoMode::Generate(dir) = pgo {
         link_cmd.arg(format!("-fprofile-generate={}", dir.display()));
@@ -3790,8 +4245,10 @@ pub fn compile_via_llvm(
     for arg in &link_args {
         link_cmd.arg(arg);
     }
-    link_cmd.arg(&tmp_o);
-    if let Some(ref rt_o) = tmp_rt_o {
+    for (_, o_path) in &cgu_paths {
+        link_cmd.arg(o_path);
+    }
+    if let Some((_, ref rt_o)) = rt_paths {
         link_cmd.arg(rt_o);
     }
     if needs_sync {
@@ -3802,10 +4259,7 @@ pub fn compile_via_llvm(
     }
     let link_status = link_cmd.arg("-lm").arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
-    let _ = std::fs::remove_file(&tmp_o);
-    if let Some(ref rt_o) = tmp_rt_o {
-        let _ = std::fs::remove_file(rt_o);
-    }
+    drop(temp_guard);
 
     match link_status {
         Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
@@ -3827,5 +4281,235 @@ pub fn compile_via_llvm(
             ),
             Span::dummy(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_mir_with_calls_and_mv() -> MirProgram {
+        let mut functions = Vec::new();
+
+        // Create 4 helper functions calling each other + 1 multiversion function + main
+        for i in 0..4 {
+            let mut stmts = Vec::new();
+            if i + 1 < 4 {
+                stmts.push(MirStmt::Call {
+                    dest: Some(0),
+                    callee: format!("helper_{}", i + 1),
+                    args: vec![Operand::Copy(Place::Local(1))],
+                });
+            } else {
+                stmts.push(MirStmt::Call {
+                    dest: Some(0),
+                    callee: "mv_kernel".to_string(),
+                    args: vec![Operand::Copy(Place::Local(1))],
+                });
+            }
+            functions.push(MirFunction {
+                name: format!("helper_{}", i),
+                params: vec![1],
+                return_type: Type::I64,
+                multiversion: None,
+                fast_math: false,
+                locals: vec![
+                    LocalDecl {
+                        id: 0,
+                        name: "_ret".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 1,
+                        name: "x".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                ],
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    stmts,
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            });
+        }
+
+        // Multiversion function
+        functions.push(MirFunction {
+            name: "mv_kernel".to_string(),
+            params: vec![1],
+            return_type: Type::I64,
+            multiversion: Some(vec!["avx2".to_string(), "sse4_2".to_string()]),
+            fast_math: false,
+            locals: vec![
+                LocalDecl {
+                    id: 0,
+                    name: "_ret".to_string(),
+                    ty: Type::I64,
+                    alias: AliasMeta::default(),
+                },
+                LocalDecl {
+                    id: 1,
+                    name: "x".to_string(),
+                    ty: Type::I64,
+                    alias: AliasMeta::default(),
+                },
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(0),
+                    Rvalue::Use(Operand::Copy(Place::Local(1))),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        });
+
+        // main function
+        functions.push(MirFunction {
+            name: "main".to_string(),
+            params: Vec::new(),
+            return_type: Type::I64,
+            multiversion: None,
+            fast_math: false,
+            locals: vec![LocalDecl {
+                id: 0,
+                name: "_ret".to_string(),
+                ty: Type::I64,
+                alias: AliasMeta::default(),
+            }],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(0),
+                    callee: "helper_0".to_string(),
+                    args: vec![Operand::ConstInt(42, Type::I64)],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        });
+
+        MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: vec![MirStatic {
+                name: "COUNTER".to_string(),
+                mutable: true,
+                ty: Type::I64,
+                init_int: 7,
+                init_float: 0.0,
+                init_bool: false,
+            }],
+            functions,
+        }
+    }
+
+    #[test]
+    fn parallel_llvm_ir_cgus_emit_cross_cgu_decls_and_cgu0_globals() {
+        let mir = make_mir_with_calls_and_mv();
+        let cgus = generate_llvm_ir_cgus(&mir, &TargetConfig::default(), false, Some(3));
+        assert_eq!(cgus.len(), 3);
+
+        // CGU 0 defines @main, @ichor_cpu_features, @ichor_mv_ptr_mv_kernel,
+        // @ichor_init_cpu_features, @llvm.global_ctors, and @ichor_static_COUNTER with external visibility.
+        let cgu0 = &cgus[0];
+        assert!(cgu0.contains("define i32 @main(") || cgu0.contains("define i32 @main()"));
+        assert!(cgu0.contains("@ichor_cpu_features = global i32 0, align 4"));
+        assert!(cgu0.contains("@ichor_mv_ptr_mv_kernel = global ptr @ichor_fn_mv_kernel.baseline"));
+        assert!(cgu0.contains("define void @ichor_init_cpu_features() nounwind"));
+        assert!(cgu0.contains("@llvm.global_ctors = appending global"));
+        assert!(cgu0.contains("@ichor_static_COUNTER = global i64 7, align 8"));
+
+        // Non-zero CGUs must NOT define @main, @llvm.global_ctors, or @ichor_init_cpu_features,
+        // and must reference globals via `external global`.
+        for (idx, ir) in cgus.iter().enumerate().skip(1) {
+            assert!(
+                !ir.contains("define i32 @main"),
+                "CGU {} must not define @main",
+                idx
+            );
+            assert!(
+                !ir.contains("@llvm.global_ctors"),
+                "CGU {} must not define @llvm.global_ctors",
+                idx
+            );
+            assert!(
+                !ir.contains("define void @ichor_init_cpu_features"),
+                "CGU {} must not define @ichor_init_cpu_features",
+                idx
+            );
+            assert!(
+                ir.contains("@ichor_cpu_features = external global i32, align 4"),
+                "CGU {} must declare @ichor_cpu_features as external global",
+                idx
+            );
+            assert!(
+                ir.contains("@ichor_static_COUNTER = external global i64, align 8"),
+                "CGU {} must declare @ichor_static_COUNTER as external global",
+                idx
+            );
+            assert!(
+                ir.contains("llvm.loop.vectorize.enable"),
+                "CGU {} must preserve loop vectorize metadata",
+                idx
+            );
+        }
+
+        // Multiversion clones must remain in the exact same CGU as their dispatcher.
+        let mv_cgu_count = cgus
+            .iter()
+            .filter(|ir| ir.contains("define noundef i64 @ichor_fn_mv_kernel("))
+            .count();
+        assert_eq!(mv_cgu_count, 1);
+        for ir in &cgus {
+            if ir.contains("define noundef i64 @ichor_fn_mv_kernel(") {
+                assert!(ir.contains("@ichor_fn_mv_kernel.baseline("));
+                assert!(ir.contains("@ichor_fn_mv_kernel.sse4_2("));
+                assert!(ir.contains("@ichor_fn_mv_kernel.avx2("));
+            }
+        }
+
+        // At least one cross-CGU `declare` for a user function should be emitted.
+        assert!(
+            cgus.iter().any(|ir| ir.contains("declare noundef i64 @ichor_fn_")),
+            "expected cross-CGU user function declare statements"
+        );
+    }
+
+    #[test]
+    fn compile_via_llvm_multi_cgu_links_and_runs_multiversion_program() {
+        let mir = make_mir_with_calls_and_mv();
+        let resolved = crate::linker::resolve_linker(None).expect("resolve host linker");
+        let out_bin = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_llvm_multi_cgu_bin"),
+            "exe",
+        );
+
+        let result = compile_via_llvm(
+            &mir,
+            &out_bin,
+            2,
+            false,
+            LtoMode::None,
+            &PgoMode::None,
+            &TargetConfig::default(),
+            &resolved,
+            Some(3),
+            None,
+        );
+        assert!(result.is_ok(), "multi-CGU LLVM compile failed: {:?}", result.err());
+        let status = Command::new(&out_bin)
+            .status()
+            .expect("run multi-CGU LLVM executable");
+        assert_eq!(status.code(), Some(42));
+        let _ = std::fs::remove_file(&out_bin);
     }
 }

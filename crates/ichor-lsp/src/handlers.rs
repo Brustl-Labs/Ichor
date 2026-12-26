@@ -5,10 +5,10 @@ use ichor_ast::Item;
 use ichor_lexer::TokenKind;
 use ichor_span::{Diagnostic, Severity};
 
-use crate::db::{AnalysisDb, CancellationToken};
+use crate::db::{AnalysisDb, CancellationToken, DocumentState};
 use crate::index::{
-    builtin_signature, is_valid_identifier, unwrap_struct_name, SymbolKey, SymbolKindTag,
-    ALL_BUILTINS, ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
+    builtin_signature, format_impl_title, format_type_expr, is_valid_identifier, unwrap_struct_name,
+    FileIndex, SymbolKey, SymbolKindTag, ALL_BUILTINS, ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
 };
 use crate::protocol::*;
 use crate::text::{uri_to_path, LineIndex};
@@ -119,7 +119,7 @@ pub fn handle_hover(
         if let Some(def) = db.find_definition(uri, &occ.key, token)? {
             let mut value = format!("```ichor\n{}\n```", def.detail);
             if let Some(ty) = &occ.inferred_type {
-                if def.kind == SymbolKindTag::Function {
+                if matches!(def.kind, SymbolKindTag::Function | SymbolKindTag::Method) {
                     value.push_str(&format!("\n\nEvaluates to `{}`", ty));
                 }
             }
@@ -235,133 +235,343 @@ pub fn handle_document_symbol(
     };
 
     let mut symbols = Vec::new();
-
     for item in &parsed.program.items {
-        match item {
-            Item::Import(imp) => {
-                let r = doc.line_index.span_to_range(&doc.text, imp.span);
-                symbols.push(DocumentSymbol {
-                    name: imp.path.join("::"),
-                    detail: Some("import".to_string()),
-                    kind: SYMBOL_KIND_MODULE,
-                    range: r,
-                    selection_range: r,
-                    children: None,
-                });
-            }
-            Item::Struct(s) => {
-                let struct_def = analyzed
-                    .index
-                    .defs
-                    .iter()
-                    .find(|d| d.kind == SymbolKindTag::Struct && d.name == s.name);
-                let sel_span = struct_def.map(|d| d.name_span).unwrap_or(s.span);
-                let children: Vec<DocumentSymbol> = analyzed
-                    .index
-                    .defs
-                    .iter()
-                    .filter(|d| {
-                        d.kind == SymbolKindTag::Field
-                            && d.container.as_deref() == Some(s.name.as_str())
-                    })
-                    .map(|d| DocumentSymbol {
-                        name: d.name.clone(),
-                        detail: Some(d.detail.clone()),
-                        kind: SYMBOL_KIND_FIELD,
-                        range: doc.line_index.span_to_range(&doc.text, d.full_span),
-                        selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
-                        children: None,
-                    })
-                    .collect();
-                symbols.push(DocumentSymbol {
-                    name: s.name.clone(),
-                    detail: Some(format!("struct ({} fields)", s.fields.len())),
-                    kind: SYMBOL_KIND_STRUCT,
-                    range: doc.line_index.span_to_range(&doc.text, s.span),
-                    selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
-                    children: if children.is_empty() {
-                        None
-                    } else {
-                        Some(children)
-                    },
-                });
-            }
-            Item::Function(f) => {
-                let fn_def = analyzed
-                    .index
-                    .defs
-                    .iter()
-                    .find(|d| d.kind == SymbolKindTag::Function && d.name == f.name);
-                let sel_span = fn_def.map(|d| d.name_span).unwrap_or(f.span);
-                let detail = fn_def.map(|d| d.detail.clone());
-                let children: Vec<DocumentSymbol> = analyzed
-                    .index
-                    .defs
-                    .iter()
-                    .filter(|d| {
-                        matches!(d.kind, SymbolKindTag::Param | SymbolKindTag::Local)
-                            && d.container.as_deref() == Some(f.name.as_str())
-                    })
-                    .map(|d| DocumentSymbol {
-                        name: d.name.clone(),
-                        detail: Some(d.detail.clone()),
-                        kind: SYMBOL_KIND_VARIABLE,
-                        range: doc.line_index.span_to_range(&doc.text, d.full_span),
-                        selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
-                        children: None,
-                    })
-                    .collect();
-                symbols.push(DocumentSymbol {
-                    name: f.name.clone(),
-                    detail,
-                    kind: SYMBOL_KIND_FUNCTION,
-                    range: doc.line_index.span_to_range(&doc.text, f.span),
-                    selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
-                    children: if children.is_empty() {
-                        None
-                    } else {
-                        Some(children)
-                    },
-                });
-            }
-            Item::ExternFn(ef) => {
-                let r = doc.line_index.span_to_range(&doc.text, ef.span);
-                symbols.push(DocumentSymbol {
-                    name: ef.name.clone(),
-                    detail: Some(format!("extern \"{}\" fn", ef.abi)),
-                    kind: SYMBOL_KIND_FUNCTION,
-                    range: r,
-                    selection_range: r,
-                    children: None,
-                });
-            }
-            Item::Static(st) => {
-                let r = doc.line_index.span_to_range(&doc.text, st.span);
-                symbols.push(DocumentSymbol {
-                    name: st.name.clone(),
-                    detail: Some(if st.mutable {
-                        "static mut".to_string()
-                    } else {
-                        "static".to_string()
-                    }),
-                    kind: SYMBOL_KIND_VARIABLE,
-                    range: r,
-                    selection_range: r,
-                    children: None,
-                });
-            }
-            Item::TraitImpl(_)
-            | Item::Const(_)
-            | Item::Mod(_)
-            | Item::TypeAlias(_)
-            | Item::Enum(_)
-            | Item::Trait(_)
-            | Item::Impl(_)
-            | Item::Effect(_) => {}
-        }
+        symbols.push(item_to_document_symbol(item, &analyzed.index, &doc));
     }
 
     Ok(symbols)
+}
+
+fn item_to_document_symbol(item: &Item, index: &FileIndex, doc: &DocumentState) -> DocumentSymbol {
+    match item {
+        Item::Import(imp) => {
+            let r = doc.line_index.span_to_range(&doc.text, imp.span);
+            DocumentSymbol {
+                name: imp.path.join("::"),
+                detail: Some("import".to_string()),
+                kind: SYMBOL_KIND_MODULE,
+                range: r,
+                selection_range: r,
+                children: None,
+            }
+        }
+        Item::Mod(m) => {
+            let mod_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Module && d.name == m.name);
+            let sel_span = mod_def.map(|d| d.name_span).unwrap_or(m.span);
+            let children = m.items.as_ref().map(|sub_items| {
+                sub_items
+                    .iter()
+                    .map(|sub| item_to_document_symbol(sub, index, doc))
+                    .collect::<Vec<_>>()
+            });
+            let children = children.filter(|c| !c.is_empty());
+            DocumentSymbol {
+                name: m.name.clone(),
+                detail: Some("mod".to_string()),
+                kind: SYMBOL_KIND_MODULE,
+                range: doc.line_index.span_to_range(&doc.text, m.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children,
+            }
+        }
+        Item::Struct(s) => {
+            let struct_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Struct && d.name == s.name);
+            let sel_span = struct_def.map(|d| d.name_span).unwrap_or(s.span);
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| {
+                    d.kind == SymbolKindTag::Field
+                        && d.container.as_deref() == Some(s.name.as_str())
+                })
+                .map(|d| DocumentSymbol {
+                    name: d.name.clone(),
+                    detail: Some(d.detail.clone()),
+                    kind: SYMBOL_KIND_FIELD,
+                    range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                    selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                    children: None,
+                })
+                .collect();
+            DocumentSymbol {
+                name: s.name.clone(),
+                detail: Some(format!("struct ({} fields)", s.fields.len())),
+                kind: SYMBOL_KIND_STRUCT,
+                range: doc.line_index.span_to_range(&doc.text, s.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+        Item::Enum(e) => {
+            let enum_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Enum && d.name == e.name);
+            let sel_span = enum_def.map(|d| d.name_span).unwrap_or(e.span);
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| {
+                    d.kind == SymbolKindTag::EnumVariant
+                        && d.container.as_deref() == Some(e.name.as_str())
+                })
+                .map(|d| DocumentSymbol {
+                    name: d.name.clone(),
+                    detail: Some(d.detail.clone()),
+                    kind: SYMBOL_KIND_ENUM_MEMBER,
+                    range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                    selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                    children: None,
+                })
+                .collect();
+            DocumentSymbol {
+                name: e.name.clone(),
+                detail: Some(format!("enum ({} variants)", e.variants.len())),
+                kind: SYMBOL_KIND_ENUM,
+                range: doc.line_index.span_to_range(&doc.text, e.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+        Item::Trait(t) => {
+            let trait_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Trait && d.name == t.name);
+            let sel_span = trait_def.map(|d| d.name_span).unwrap_or(t.span);
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| {
+                    d.kind == SymbolKindTag::Method
+                        && d.container.as_deref() == Some(t.name.as_str())
+                })
+                .map(|d| DocumentSymbol {
+                    name: d.name.clone(),
+                    detail: Some(d.detail.clone()),
+                    kind: SYMBOL_KIND_METHOD,
+                    range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                    selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                    children: None,
+                })
+                .collect();
+            DocumentSymbol {
+                name: t.name.clone(),
+                detail: Some(format!("trait ({} methods)", t.methods.len())),
+                kind: SYMBOL_KIND_INTERFACE,
+                range: doc.line_index.span_to_range(&doc.text, t.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+        Item::Impl(imp) => {
+            let impl_title = format_impl_title(imp);
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| d.container.as_deref() == Some(impl_title.as_str()))
+                .map(|d| {
+                    let kind = match d.kind {
+                        SymbolKindTag::Method => SYMBOL_KIND_METHOD,
+                        SymbolKindTag::Const => SYMBOL_KIND_CONSTANT,
+                        SymbolKindTag::TypeAlias => SYMBOL_KIND_TYPE_PARAMETER,
+                        _ => SYMBOL_KIND_FUNCTION,
+                    };
+                    DocumentSymbol {
+                        name: d.name.clone(),
+                        detail: Some(d.detail.clone()),
+                        kind,
+                        range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                        selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                        children: None,
+                    }
+                })
+                .collect();
+            DocumentSymbol {
+                name: impl_title,
+                detail: Some(format!("impl ({} methods)", imp.methods.len())),
+                kind: SYMBOL_KIND_OBJECT,
+                range: doc.line_index.span_to_range(&doc.text, imp.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, imp.target_type.span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+        Item::TraitImpl(ti) => {
+            let label = format!(
+                "{}impl {}{} for {}",
+                if ti.is_unsafe { "unsafe " } else { "" },
+                if ti.is_negative { "!" } else { "" },
+                ti.trait_kind,
+                ti.target_type
+            );
+            let r = doc.line_index.span_to_range(&doc.text, ti.span);
+            DocumentSymbol {
+                name: label,
+                detail: Some("marker trait impl".to_string()),
+                kind: SYMBOL_KIND_OBJECT,
+                range: r,
+                selection_range: r,
+                children: None,
+            }
+        }
+        Item::Function(f) => {
+            let fn_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Function && d.name == f.name);
+            let sel_span = fn_def.map(|d| d.name_span).unwrap_or(f.span);
+            let detail = fn_def.map(|d| d.detail.clone());
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| {
+                    matches!(d.kind, SymbolKindTag::Param | SymbolKindTag::Local)
+                        && d.container.as_deref() == Some(f.name.as_str())
+                })
+                .map(|d| DocumentSymbol {
+                    name: d.name.clone(),
+                    detail: Some(d.detail.clone()),
+                    kind: SYMBOL_KIND_VARIABLE,
+                    range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                    selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                    children: None,
+                })
+                .collect();
+            DocumentSymbol {
+                name: f.name.clone(),
+                detail,
+                kind: SYMBOL_KIND_FUNCTION,
+                range: doc.line_index.span_to_range(&doc.text, f.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+        Item::ExternFn(ef) => {
+            let ef_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Function && d.name == ef.name);
+            let sel_span = ef_def.map(|d| d.name_span).unwrap_or(ef.span);
+            DocumentSymbol {
+                name: ef.name.clone(),
+                detail: Some(format!("extern \"{}\" fn", ef.abi)),
+                kind: SYMBOL_KIND_FUNCTION,
+                range: doc.line_index.span_to_range(&doc.text, ef.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: None,
+            }
+        }
+        Item::Static(st) => {
+            let st_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Static && d.name == st.name);
+            let sel_span = st_def.map(|d| d.name_span).unwrap_or(st.span);
+            DocumentSymbol {
+                name: st.name.clone(),
+                detail: Some(if st.mutable {
+                    "static mut".to_string()
+                } else {
+                    "static".to_string()
+                }),
+                kind: SYMBOL_KIND_VARIABLE,
+                range: doc.line_index.span_to_range(&doc.text, st.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: None,
+            }
+        }
+        Item::Const(c) => {
+            let c_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Const && d.name == c.name);
+            let sel_span = c_def.map(|d| d.name_span).unwrap_or(c.span);
+            DocumentSymbol {
+                name: c.name.clone(),
+                detail: Some(format!("const: {}", format_type_expr(&c.ty))),
+                kind: SYMBOL_KIND_CONSTANT,
+                range: doc.line_index.span_to_range(&doc.text, c.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: None,
+            }
+        }
+        Item::TypeAlias(ta) => {
+            let ta_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::TypeAlias && d.name == ta.name);
+            let sel_span = ta_def.map(|d| d.name_span).unwrap_or(ta.span);
+            DocumentSymbol {
+                name: ta.name.clone(),
+                detail: Some(format!("type = {}", format_type_expr(&ta.ty))),
+                kind: SYMBOL_KIND_TYPE_PARAMETER,
+                range: doc.line_index.span_to_range(&doc.text, ta.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: None,
+            }
+        }
+        Item::Effect(ef) => {
+            let ef_def = index
+                .defs
+                .iter()
+                .find(|d| d.kind == SymbolKindTag::Effect && d.name == ef.name);
+            let sel_span = ef_def.map(|d| d.name_span).unwrap_or(ef.span);
+            let children: Vec<DocumentSymbol> = index
+                .defs
+                .iter()
+                .filter(|d| {
+                    d.kind == SymbolKindTag::Method
+                        && d.container.as_deref() == Some(ef.name.as_str())
+                })
+                .map(|d| DocumentSymbol {
+                    name: d.name.clone(),
+                    detail: Some(d.detail.clone()),
+                    kind: SYMBOL_KIND_METHOD,
+                    range: doc.line_index.span_to_range(&doc.text, d.full_span),
+                    selection_range: doc.line_index.span_to_range(&doc.text, d.name_span),
+                    children: None,
+                })
+                .collect();
+            DocumentSymbol {
+                name: ef.name.clone(),
+                detail: Some(format!("effect ({} ops)", ef.operations.len())),
+                kind: SYMBOL_KIND_INTERFACE,
+                range: doc.line_index.span_to_range(&doc.text, ef.span),
+                selection_range: doc.line_index.span_to_range(&doc.text, sel_span),
+                children: if children.is_empty() {
+                    None
+                } else {
+                    Some(children)
+                },
+            }
+        }
+    }
 }
 
 pub fn handle_workspace_symbol(
@@ -390,8 +600,18 @@ pub fn handle_workspace_symbol(
             let lsp_kind = match def.kind {
                 SymbolKindTag::Function => SYMBOL_KIND_FUNCTION,
                 SymbolKindTag::Struct => SYMBOL_KIND_STRUCT,
+                SymbolKindTag::Enum => SYMBOL_KIND_ENUM,
+                SymbolKindTag::EnumVariant => SYMBOL_KIND_ENUM_MEMBER,
+                SymbolKindTag::Trait => SYMBOL_KIND_INTERFACE,
+                SymbolKindTag::Method => SYMBOL_KIND_METHOD,
                 SymbolKindTag::Field => SYMBOL_KIND_FIELD,
-                SymbolKindTag::Local | SymbolKindTag::Param | SymbolKindTag::Module => continue,
+                SymbolKindTag::Const => SYMBOL_KIND_CONSTANT,
+                SymbolKindTag::Static => SYMBOL_KIND_VARIABLE,
+                SymbolKindTag::TypeAlias => SYMBOL_KIND_TYPE_PARAMETER,
+                SymbolKindTag::Effect => SYMBOL_KIND_INTERFACE,
+                SymbolKindTag::Module => SYMBOL_KIND_MODULE,
+                SymbolKindTag::Impl => SYMBOL_KIND_OBJECT,
+                SymbolKindTag::Local | SymbolKindTag::Param => continue,
             };
             if query_lower.is_empty() || def.name.to_lowercase().contains(&query_lower) {
                 results.push(SymbolInformation {
@@ -440,9 +660,12 @@ pub fn handle_completion(
     let prefix_text = &doc.text[..offset];
     let current_line = prefix_text.rsplit('\n').next().unwrap_or(prefix_text);
 
-    // 1. Import path completion: `import std::collections::...`
+    // 1. Import/use path completion: `import std::collections::...` or `use model::...`
     let trimmed = current_line.trim_start();
-    if let Some(after_import) = trimmed.strip_prefix("import ") {
+    if let Some(after_import) = trimmed
+        .strip_prefix("import ")
+        .or_else(|| trimmed.strip_prefix("use "))
+    {
         let mut raw_segs: Vec<&str> = after_import.split("::").collect();
         let partial = raw_segs.pop().unwrap_or("").trim();
         let prefix_segs: Vec<String> = raw_segs
@@ -503,25 +726,39 @@ pub fn handle_completion(
                 });
 
             if let Some(sname) = recv_struct {
+                let mut items: Vec<CompletionItem> = Vec::new();
                 if let Some(sinfo) = analyzed.typed.structs.get(&sname) {
-                    let items: Vec<CompletionItem> = sinfo
-                        .fields
-                        .iter()
-                        .filter(|(fname, _)| partial_ident.is_empty() || fname.starts_with(partial_ident))
-                        .map(|(fname, fty)| CompletionItem {
+                    for (fname, fty) in &sinfo.fields {
+                        if !partial_ident.is_empty() && !fname.starts_with(partial_ident) {
+                            continue;
+                        }
+                        items.push(CompletionItem {
                             label: fname.clone(),
                             kind: Some(COMPLETION_KIND_FIELD),
                             detail: Some(format!("{}.{}: {}", sname, fname, fty)),
                             documentation: None,
                             insert_text: Some(fname.clone()),
                             sort_text: Some(format!("0_{}", fname)),
-                        })
-                        .collect();
-                    return Ok(CompletionList {
-                        is_incomplete: false,
-                        items,
+                        });
+                    }
+                }
+                for mdef in db.find_methods_for_type(uri, &sname, token)? {
+                    if !partial_ident.is_empty() && !mdef.name.starts_with(partial_ident) {
+                        continue;
+                    }
+                    items.push(CompletionItem {
+                        label: mdef.name.clone(),
+                        kind: Some(COMPLETION_KIND_METHOD),
+                        detail: Some(mdef.detail.clone()),
+                        documentation: None,
+                        insert_text: Some(mdef.name.clone()),
+                        sort_text: Some(format!("1_{}", mdef.name)),
                     });
                 }
+                return Ok(CompletionList {
+                    is_incomplete: false,
+                    items,
+                });
             }
         }
         return Ok(CompletionList {
@@ -607,6 +844,50 @@ pub fn handle_completion(
                 insert_text: Some(sname.clone()),
                 sort_text: Some(format!("2_{}", sname)),
             });
+        }
+    }
+
+    let mut enum_names: Vec<&String> = analyzed.typed.enums.keys().collect();
+    enum_names.sort();
+    for ename in enum_names {
+        if !partial_ident.is_empty() && !ename.starts_with(partial_ident) {
+            continue;
+        }
+        if seen.insert(ename.clone()) {
+            let einfo = &analyzed.typed.enums[ename];
+            items.push(CompletionItem {
+                label: ename.clone(),
+                kind: Some(COMPLETION_KIND_ENUM),
+                detail: Some(format!("enum {} ({} variants)", ename, einfo.variants.len())),
+                documentation: None,
+                insert_text: Some(ename.clone()),
+                sort_text: Some(format!("2_{}", ename)),
+            });
+        }
+    }
+
+    for def in &analyzed.index.defs {
+        if !partial_ident.is_empty() && !def.name.starts_with(partial_ident) {
+            continue;
+        }
+        let kind_opt = match def.kind {
+            SymbolKindTag::Trait | SymbolKindTag::Effect => Some(COMPLETION_KIND_INTERFACE),
+            SymbolKindTag::Const => Some(COMPLETION_KIND_CONSTANT),
+            SymbolKindTag::Static => Some(COMPLETION_KIND_VARIABLE),
+            SymbolKindTag::TypeAlias => Some(COMPLETION_KIND_TYPE_PARAM),
+            _ => None,
+        };
+        if let Some(kind) = kind_opt {
+            if seen.insert(def.name.clone()) {
+                items.push(CompletionItem {
+                    label: def.name.clone(),
+                    kind: Some(kind),
+                    detail: Some(def.detail.clone()),
+                    documentation: None,
+                    insert_text: Some(def.name.clone()),
+                    sort_text: Some(format!("2_{}", def.name)),
+                });
+            }
         }
     }
 

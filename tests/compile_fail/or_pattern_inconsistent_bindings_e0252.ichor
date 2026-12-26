@@ -1,0 +1,14 @@
+// category: type-safety
+// description: Or-pattern alternatives binding different variables must emit E0252
+// expect-error: E0252
+
+enum Choice {
+    Val(i64),
+    None,
+}
+
+fn bad_or(c: Choice) -> i64 {
+    match c {
+        Choice::Val(x) | Choice::None => x,
+    }
+}

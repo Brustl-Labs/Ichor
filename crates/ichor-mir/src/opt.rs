@@ -5,23 +5,69 @@ use ichor_typeck::Type;
 
 use crate::{BasicBlock, BlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirStmt, Operand, Place, Rvalue, SimdOp, Terminator};
 
+/// Configuration for MIR-level optimization passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirOptConfig {
+    pub opt_level: u8,
+    pub overflow_checks: bool,
+}
+
+impl Default for MirOptConfig {
+    fn default() -> Self {
+        Self {
+            opt_level: 2,
+            overflow_checks: false,
+        }
+    }
+}
+
 /// Performs MIR-level optimizations: constant folding, algebraic simplification,
 /// intra-block constant/copy propagation, temporary coalescing, dead-store elimination,
 /// range-check elimination, CFG jump threading, and bounded small-function inlining.
 pub fn optimize_mir(mir: &mut MirProgram) {
-    optimize_mir_with_options(mir, false);
+    optimize_mir_with_config(
+        mir,
+        MirOptConfig {
+            opt_level: 2,
+            overflow_checks: false,
+        },
+    );
 }
 
 pub fn optimize_mir_with_options(mir: &mut MirProgram, overflow_checks: bool) {
-    for func in &mut mir.functions {
-        optimize_function(func, overflow_checks);
+    optimize_mir_with_config(
+        mir,
+        MirOptConfig {
+            opt_level: 2,
+            overflow_checks,
+        },
+    );
+}
+
+/// Performs MIR-level optimizations controlled by `MirOptConfig`:
+/// - `opt_level == 0`: skips all MIR optimization passes.
+/// - `opt_level == 1`: runs per-function passes and limits inlining to 1 round of tiny single-block callees.
+/// - `opt_level >= 2`: runs full per-function passes and up to 2 rounds of bounded inlining.
+pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
+    if config.opt_level == 0 {
+        return;
     }
 
-    // Run up to 2 rounds of bounded inlining (handles small helper chains like a -> b -> c)
-    for _ in 0..2 {
-        if inline_small_functions(mir) {
+    for func in &mut mir.functions {
+        optimize_function(func, config.overflow_checks);
+    }
+
+    let (inline_rounds, max_inline_blocks, max_inline_stmts) = if config.opt_level == 1 {
+        (1usize, 1usize, 8usize)
+    } else {
+        (2usize, 8usize, 20usize)
+    };
+
+    // Run bounded inlining rounds (level 1: single-block tiny helpers; level 2+: helper chains like a -> b -> c)
+    for _ in 0..inline_rounds {
+        if inline_small_functions(mir, max_inline_blocks, max_inline_stmts) {
             for func in &mut mir.functions {
-                optimize_function(func, overflow_checks);
+                optimize_function(func, config.overflow_checks);
             }
         } else {
             break;
@@ -128,6 +174,65 @@ fn operand_type(op: &Operand, locals: &[LocalDecl]) -> Option<Type> {
     }
 }
 
+fn int_bit_width(ty: &Type) -> Option<u32> {
+    match ty {
+        Type::I8 | Type::U8 => Some(8),
+        Type::I16 | Type::U16 => Some(16),
+        Type::I32 | Type::U32 => Some(32),
+        Type::I64 | Type::U64 => Some(64),
+        _ => None,
+    }
+}
+
+fn normalize_int(v: i64, ty: &Type) -> i64 {
+    match ty {
+        Type::I8 => (v as i8) as i64,
+        Type::U8 => (v as u8) as i64,
+        Type::I16 => (v as i16) as i64,
+        Type::U16 => (v as u16) as i64,
+        Type::I32 => (v as i32) as i64,
+        Type::U32 => (v as u32) as i64,
+        Type::I64 | Type::U64 => v,
+        _ => v,
+    }
+}
+
+fn as_unsigned_width(v: i64, ty: &Type) -> u64 {
+    match ty {
+        Type::U8 => (v as u8) as u64,
+        Type::U16 => (v as u16) as u64,
+        Type::U32 => (v as u32) as u64,
+        Type::U64 => v as u64,
+        _ => v as u64,
+    }
+}
+
+fn signed_min_for_type(ty: &Type) -> Option<i64> {
+    match ty {
+        Type::I8 => Some(i8::MIN as i64),
+        Type::I16 => Some(i16::MIN as i64),
+        Type::I32 => Some(i32::MIN as i64),
+        Type::I64 => Some(i64::MIN),
+        _ => None,
+    }
+}
+
+fn wrapping_neg_int(v: i64, ty: &Type) -> i64 {
+    normalize_int(normalize_int(v, ty).wrapping_neg(), ty)
+}
+
+fn wrapping_binop_int(op: BinaryOp, a: i64, b: i64, ty: &Type) -> Option<i64> {
+    let a = normalize_int(a, ty);
+    let b = normalize_int(b, ty);
+    let res = match op {
+        BinaryOp::Add => a.wrapping_add(b),
+        BinaryOp::Sub => a.wrapping_sub(b),
+        BinaryOp::Mul => a.wrapping_mul(b),
+        _ => return None,
+    };
+    Some(normalize_int(res, ty))
+}
+
 fn checked_neg_int(v: i64, ty: &Type) -> Option<i64> {
     match ty {
         Type::I8 => (v as i8).checked_neg().map(|r| r as i64),
@@ -135,7 +240,7 @@ fn checked_neg_int(v: i64, ty: &Type) -> Option<i64> {
         Type::I32 => (v as i32).checked_neg().map(|r| r as i64),
         Type::I64 => v.checked_neg(),
         Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-            if v == 0 {
+            if as_unsigned_width(v, ty) == 0 {
                 Some(0)
             } else {
                 None
@@ -185,7 +290,7 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                 }
                 return false;
             }
-            *rval = Rvalue::Use(Operand::ConstInt(v.wrapping_neg(), ty.clone()));
+            *rval = Rvalue::Use(Operand::ConstInt(wrapping_neg_int(*v, ty), ty.clone()));
             return true;
         }
         Rvalue::Unary(UnaryOp::Not, Operand::ConstBool(b)) => {
@@ -198,74 +303,132 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
         }
         Rvalue::Binary(op, Operand::ConstInt(a, ty), Operand::ConstInt(b, _)) => {
             let is_unsigned = ty.is_unsigned();
+            let bit_width = int_bit_width(ty).unwrap_or(64);
             let folded = match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
                     if overflow_checks {
                         checked_binop_int(*op, *a, *b, ty)
                             .map(|res| Operand::ConstInt(res, ty.clone()))
                     } else {
-                        let res = match op {
-                            BinaryOp::Add => a.wrapping_add(*b),
-                            BinaryOp::Sub => a.wrapping_sub(*b),
-                            BinaryOp::Mul => a.wrapping_mul(*b),
+                        wrapping_binop_int(*op, *a, *b, ty)
+                            .map(|res| Operand::ConstInt(res, ty.clone()))
+                    }
+                }
+                BinaryOp::Div => {
+                    if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        if ub != 0 {
+                            Some(Operand::ConstInt(
+                                normalize_int((ua / ub) as i64, ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        if sb != 0 && !(signed_min_for_type(ty) == Some(sa) && sb == -1) {
+                            Some(Operand::ConstInt(
+                                normalize_int(sa.wrapping_div(sb), ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                BinaryOp::Rem => {
+                    if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        if ub != 0 {
+                            Some(Operand::ConstInt(
+                                normalize_int((ua % ub) as i64, ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        if sb != 0 && !(signed_min_for_type(ty) == Some(sa) && sb == -1) {
+                            Some(Operand::ConstInt(
+                                normalize_int(sa.wrapping_rem(sb), ty),
+                                ty.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                    let res = if is_unsigned {
+                        let ua = as_unsigned_width(*a, ty);
+                        let ub = as_unsigned_width(*b, ty);
+                        match op {
+                            BinaryOp::Eq => ua == ub,
+                            BinaryOp::Ne => ua != ub,
+                            BinaryOp::Lt => ua < ub,
+                            BinaryOp::Le => ua <= ub,
+                            BinaryOp::Gt => ua > ub,
+                            BinaryOp::Ge => ua >= ub,
                             _ => unreachable!(),
-                        };
-                        Some(Operand::ConstInt(res, ty.clone()))
-                    }
-                }
-                BinaryOp::Div if *b != 0 => {
-                    if is_unsigned {
-                        Some(Operand::ConstInt(((*a as u64) / (*b as u64)) as i64, ty.clone()))
-                    } else if !(*a == i64::MIN && *b == -1) {
-                        Some(Operand::ConstInt(a.wrapping_div(*b), ty.clone()))
+                        }
                     } else {
-                        None
-                    }
+                        let sa = normalize_int(*a, ty);
+                        let sb = normalize_int(*b, ty);
+                        match op {
+                            BinaryOp::Eq => sa == sb,
+                            BinaryOp::Ne => sa != sb,
+                            BinaryOp::Lt => sa < sb,
+                            BinaryOp::Le => sa <= sb,
+                            BinaryOp::Gt => sa > sb,
+                            BinaryOp::Ge => sa >= sb,
+                            _ => unreachable!(),
+                        }
+                    };
+                    Some(Operand::ConstBool(res))
                 }
-                BinaryOp::Rem if *b != 0 => {
-                    if is_unsigned {
-                        Some(Operand::ConstInt(((*a as u64) % (*b as u64)) as i64, ty.clone()))
-                    } else if !(*a == i64::MIN && *b == -1) {
-                        Some(Operand::ConstInt(a.wrapping_rem(*b), ty.clone()))
-                    } else {
-                        None
-                    }
+                BinaryOp::BitAnd => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(Operand::ConstInt(normalize_int(na & nb, ty), ty.clone()))
                 }
-                BinaryOp::Eq => Some(Operand::ConstBool(a == b)),
-                BinaryOp::Ne => Some(Operand::ConstBool(a != b)),
-                BinaryOp::Lt => Some(Operand::ConstBool(if is_unsigned {
-                    (*a as u64) < (*b as u64)
-                } else {
-                    a < b
-                })),
-                BinaryOp::Le => Some(Operand::ConstBool(if is_unsigned {
-                    (*a as u64) <= (*b as u64)
-                } else {
-                    a <= b
-                })),
-                BinaryOp::Gt => Some(Operand::ConstBool(if is_unsigned {
-                    (*a as u64) > (*b as u64)
-                } else {
-                    a > b
-                })),
-                BinaryOp::Ge => Some(Operand::ConstBool(if is_unsigned {
-                    (*a as u64) >= (*b as u64)
-                } else {
-                    a >= b
-                })),
-                BinaryOp::BitAnd => Some(Operand::ConstInt(*a & *b, ty.clone())),
-                BinaryOp::BitOr => Some(Operand::ConstInt(*a | *b, ty.clone())),
-                BinaryOp::BitXor => Some(Operand::ConstInt(*a ^ *b, ty.clone())),
+                BinaryOp::BitOr => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(Operand::ConstInt(normalize_int(na | nb, ty), ty.clone()))
+                }
+                BinaryOp::BitXor => {
+                    let na = normalize_int(*a, ty);
+                    let nb = normalize_int(*b, ty);
+                    Some(Operand::ConstInt(normalize_int(na ^ nb, ty), ty.clone()))
+                }
                 BinaryOp::Shl => {
-                    let sh = (*b as u32) & 63;
-                    Some(Operand::ConstInt(a.wrapping_shl(sh), ty.clone()))
+                    let sh = (*b as u32) & (bit_width - 1);
+                    let na = normalize_int(*a, ty);
+                    Some(Operand::ConstInt(
+                        normalize_int(na.wrapping_shl(sh), ty),
+                        ty.clone(),
+                    ))
                 }
                 BinaryOp::Shr => {
-                    let sh = (*b as u32) & 63;
+                    let sh = (*b as u32) & (bit_width - 1);
                     if is_unsigned {
-                        Some(Operand::ConstInt(((*a as u64) >> sh) as i64, ty.clone()))
+                        let ua = as_unsigned_width(*a, ty);
+                        Some(Operand::ConstInt(
+                            normalize_int((ua >> sh) as i64, ty),
+                            ty.clone(),
+                        ))
                     } else {
-                        Some(Operand::ConstInt(a.wrapping_shr(sh), ty.clone()))
+                        let sa = normalize_int(*a, ty);
+                        Some(Operand::ConstInt(
+                            normalize_int(sa.wrapping_shr(sh), ty),
+                            ty.clone(),
+                        ))
                     }
                 }
                 _ => None,
@@ -292,8 +455,9 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
         Rvalue::Binary(op, lhs, rhs) => {
             // rhs is constant int
             if let Operand::ConstInt(v, ty) = rhs {
-                let v = *v;
                 let ty = ty.clone();
+                let v = normalize_int(*v, &ty);
+                let bit_width = int_bit_width(&ty).unwrap_or(64);
                 match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr if v == 0 => {
                         *rval = Rvalue::Use(lhs.clone());
@@ -308,21 +472,24 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                         return true;
                     }
                     BinaryOp::Mul if !overflow_checks && v > 1 && (v as u64).is_power_of_two() => {
-                        let shift = v.trailing_zeros() as i64;
-                        *rval = Rvalue::Binary(
-                            BinaryOp::Shl,
-                            lhs.clone(),
-                            Operand::ConstInt(shift, ty),
-                        );
-                        return true;
+                        let shift = v.trailing_zeros();
+                        if shift < bit_width {
+                            *rval = Rvalue::Binary(
+                                BinaryOp::Shl,
+                                lhs.clone(),
+                                Operand::ConstInt(shift as i64, ty),
+                            );
+                            return true;
+                        }
                     }
                     _ => {}
                 }
             }
             // lhs is constant int (commutative ops)
             if let Operand::ConstInt(v, ty) = lhs {
-                let v = *v;
                 let ty = ty.clone();
+                let v = normalize_int(*v, &ty);
+                let bit_width = int_bit_width(&ty).unwrap_or(64);
                 match op {
                     BinaryOp::Add | BinaryOp::BitOr | BinaryOp::BitXor if v == 0 => {
                         *rval = Rvalue::Use(rhs.clone());
@@ -337,13 +504,15 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                         return true;
                     }
                     BinaryOp::Mul if !overflow_checks && v > 1 && (v as u64).is_power_of_two() => {
-                        let shift = v.trailing_zeros() as i64;
-                        *rval = Rvalue::Binary(
-                            BinaryOp::Shl,
-                            rhs.clone(),
-                            Operand::ConstInt(shift, ty),
-                        );
-                        return true;
+                        let shift = v.trailing_zeros();
+                        if shift < bit_width {
+                            *rval = Rvalue::Binary(
+                                BinaryOp::Shl,
+                                rhs.clone(),
+                                Operand::ConstInt(shift as i64, ty),
+                            );
+                            return true;
+                        }
                     }
                     _ => {}
                 }
@@ -619,9 +788,15 @@ fn propagate_copies_and_consts(func: &mut MirFunction, addr_taken: &[bool]) -> b
 fn is_scalar_type(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::I64
+        Type::I8
+            | Type::U8
+            | Type::I16
+            | Type::U16
             | Type::I32
+            | Type::U32
+            | Type::I64
             | Type::U64
+            | Type::F32
             | Type::F64
             | Type::Bool
             | Type::Unit
@@ -1349,18 +1524,18 @@ fn simplify_cfg(func: &mut MirFunction) -> bool {
     changed
 }
 
-fn is_inlineable_callee(func: &MirFunction) -> bool {
+fn is_inlineable_callee(func: &MirFunction, max_blocks: usize, max_stmts: usize) -> bool {
     if func.name == "main" {
         return false;
     }
-    if func.blocks.is_empty() || func.blocks.len() > 8 {
+    if func.blocks.is_empty() || func.blocks.len() > max_blocks {
         return false;
     }
     let total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
     if func.multiversion.is_some() {
         return false;
     }
-    if total_stmts > 20 {
+    if total_stmts > max_stmts {
         return false;
     }
     if !is_scalar_type(&func.return_type) {
@@ -1761,11 +1936,11 @@ fn remap_terminator(term: &Terminator, local_base: usize, block_base: usize) -> 
     }
 }
 
-fn inline_small_functions(mir: &mut MirProgram) -> bool {
+fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: usize) -> bool {
     let callees: HashMap<String, MirFunction> = mir
         .functions
         .iter()
-        .filter(|f| is_inlineable_callee(f))
+        .filter(|f| is_inlineable_callee(f, max_blocks, max_stmts))
         .map(|f| (f.name.clone(), f.clone()))
         .collect();
 
@@ -1930,3 +2105,722 @@ fn inline_small_functions(mir: &mut MirProgram) -> bool {
 
     any_inlined
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AliasMeta;
+
+    fn mk_local(id: LocalId, name: &str, ty: Type) -> LocalDecl {
+        LocalDecl {
+            id,
+            name: name.to_string(),
+            ty,
+            alias: AliasMeta::default(),
+        }
+    }
+
+    fn mk_program(functions: Vec<MirFunction>) -> MirProgram {
+        MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions,
+        }
+    }
+
+    fn mk_simple_fn(
+        name: &str,
+        params: Vec<LocalId>,
+        return_type: Type,
+        locals: Vec<LocalDecl>,
+        blocks: Vec<BasicBlock>,
+    ) -> MirFunction {
+        MirFunction {
+            name: name.to_string(),
+            params,
+            return_type,
+            multiversion: None,
+            fast_math: false,
+            locals,
+            blocks,
+        }
+    }
+
+    fn fold_bin(op: BinaryOp, a: i64, b: i64, ty: Type, overflow_checks: bool) -> (bool, Rvalue) {
+        let mut rval = Rvalue::Binary(
+            op,
+            Operand::ConstInt(a, ty.clone()),
+            Operand::ConstInt(b, ty),
+        );
+        let changed = fold_and_simplify_rvalue(&mut rval, &[], overflow_checks);
+        (changed, rval)
+    }
+
+    fn fold_neg(v: i64, ty: Type, overflow_checks: bool) -> (bool, Rvalue) {
+        let mut rval = Rvalue::Unary(UnaryOp::Neg, Operand::ConstInt(v, ty));
+        let changed = fold_and_simplify_rvalue(&mut rval, &[], overflow_checks);
+        (changed, rval)
+    }
+
+    #[test]
+    fn wrapping_add_sub_mul_all_eight_widths() {
+        // I8
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, 127, 1, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(-128, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, -128, 1, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(127, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 16, 16, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::I8)))
+        ));
+
+        // U8: 200u8 + 100u8 wraps to 44u8 (never 300)
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, 200, 100, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(44, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, 0, 1, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(255, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 20, 20, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(144, Type::U8)))
+        ));
+
+        // I16
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, i16::MAX as i64, 1, Type::I16, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I16))) if v == i16::MIN as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, i16::MIN as i64, 1, Type::I16, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I16))) if v == i16::MAX as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 256, 128, Type::I16, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I16))) if v == i16::MIN as i64
+        ));
+
+        // U16
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, u16::MAX as i64, 1, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::U16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, 0, 1, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(65535, Type::U16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 256, 257, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(256, Type::U16)))
+        ));
+
+        // I32
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, i32::MAX as i64, 1, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I32))) if v == i32::MIN as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, i32::MIN as i64, 1, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I32))) if v == i32::MAX as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 65536, 65536, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::I32)))
+        ));
+
+        // U32
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, u32::MAX as i64, 1, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::U32)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, 0, 1, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::U32))) if v == u32::MAX as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 65536, 65537, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(65536, Type::U32)))
+        ));
+
+        // I64
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, i64::MAX, 1, Type::I64, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I64))) if v == i64::MIN
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, i64::MIN, 1, Type::I64, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I64))) if v == i64::MAX
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 1 << 32, 1 << 32, Type::I64, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::I64)))
+        ));
+
+        // U64
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, u64::MAX as i64, 1, Type::U64, false),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::U64)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, 0, 1, Type::U64, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::U64))) if v == u64::MAX as i64
+        ));
+    }
+
+    #[test]
+    fn overflow_checks_preserve_overflowing_ops_and_fold_safe_ops() {
+        // Overflowing narrow and 64-bit arithmetic stays unfolded
+        for (op, a, b, ty) in [
+            (BinaryOp::Add, 127, 1, Type::I8),
+            (BinaryOp::Add, 200, 100, Type::U8),
+            (BinaryOp::Sub, 0, 1, Type::U8),
+            (BinaryOp::Add, i16::MAX as i64, 1, Type::I16),
+            (BinaryOp::Add, u16::MAX as i64, 1, Type::U16),
+            (BinaryOp::Add, i32::MAX as i64, 1, Type::I32),
+            (BinaryOp::Sub, 0, 1, Type::U32),
+            (BinaryOp::Mul, 100_000, 100_000, Type::I32),
+            (BinaryOp::Add, i64::MAX, 1, Type::I64),
+            (BinaryOp::Sub, 0, 1, Type::U64),
+        ] {
+            let (changed, rval) = fold_bin(op, a, b, ty.clone(), true);
+            assert!(!changed, "expected overflowing {:?} on {:?} to remain unfolded", op, ty);
+            assert!(matches!(rval, Rvalue::Binary(..)));
+        }
+
+        // Non-overflowing arithmetic still folds with overflow_checks = true
+        assert!(matches!(
+            fold_bin(BinaryOp::Add, 100, 50, Type::U8, true),
+            (true, Rvalue::Use(Operand::ConstInt(150, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Sub, 10, 3, Type::I16, true),
+            (true, Rvalue::Use(Operand::ConstInt(7, Type::I16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Mul, 7, 6, Type::I32, true),
+            (true, Rvalue::Use(Operand::ConstInt(42, Type::I32)))
+        ));
+    }
+
+    #[test]
+    fn negation_wrapping_and_checked_all_widths() {
+        // Unchecked negation wraps signed minimums to themselves and unsigned to 2^W - v
+        assert!(matches!(
+            fold_neg(i8::MIN as i64, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I8))) if v == i8::MIN as i64
+        ));
+        assert!(matches!(
+            fold_neg(i16::MIN as i64, Type::I16, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I16))) if v == i16::MIN as i64
+        ));
+        assert!(matches!(
+            fold_neg(i32::MIN as i64, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I32))) if v == i32::MIN as i64
+        ));
+        assert!(matches!(
+            fold_neg(i64::MIN, Type::I64, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I64))) if v == i64::MIN
+        ));
+        assert!(matches!(
+            fold_neg(1, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(255, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_neg(1, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(65535, Type::U16)))
+        ));
+        assert!(matches!(
+            fold_neg(1, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::U32))) if v == u32::MAX as i64
+        ));
+        assert!(matches!(
+            fold_neg(1, Type::U64, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::U64))) if v == u64::MAX as i64
+        ));
+
+        // Checked negation preserves signed minimums and non-zero unsigned
+        for (v, ty) in [
+            (i8::MIN as i64, Type::I8),
+            (i16::MIN as i64, Type::I16),
+            (i32::MIN as i64, Type::I32),
+            (i64::MIN, Type::I64),
+            (1, Type::U8),
+            (1, Type::U16),
+            (1, Type::U32),
+            (1, Type::U64),
+        ] {
+            let (changed, _) = fold_neg(v, ty.clone(), true);
+            assert!(!changed, "checked neg of {} ({:?}) must stay unfolded", v, ty);
+        }
+
+        // Checked negation of safe values folds
+        assert!(matches!(
+            fold_neg(42, Type::I8, true),
+            (true, Rvalue::Use(Operand::ConstInt(-42, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_neg(0, Type::U8, true),
+            (true, Rvalue::Use(Operand::ConstInt(0, Type::U8)))
+        ));
+    }
+
+    #[test]
+    fn div_and_rem_guard_type_min_and_zero_extend_unsigned() {
+        // Signed MIN / -1 and MIN % -1 must stay unfolded for all signed widths in both modes
+        for (min_val, ty) in [
+            (i8::MIN as i64, Type::I8),
+            (i16::MIN as i64, Type::I16),
+            (i32::MIN as i64, Type::I32),
+            (i64::MIN, Type::I64),
+        ] {
+            for overflow_checks in [false, true] {
+                let (c_div, _) = fold_bin(BinaryOp::Div, min_val, -1, ty.clone(), overflow_checks);
+                let (c_rem, _) = fold_bin(BinaryOp::Rem, min_val, -1, ty.clone(), overflow_checks);
+                assert!(!c_div, "MIN / -1 must stay unfolded for {:?}", ty);
+                assert!(!c_rem, "MIN % -1 must stay unfolded for {:?}", ty);
+            }
+        }
+
+        // Division by zero stays unfolded (including narrow-wrapped zero like 256 as u8)
+        assert!(!fold_bin(BinaryOp::Div, 10, 0, Type::I32, false).0);
+        assert!(!fold_bin(BinaryOp::Div, 10, 256, Type::U8, false).0);
+        assert!(!fold_bin(BinaryOp::Rem, 10, 256, Type::U8, false).0);
+
+        // Unsigned operands zero-extend at their type width (e.g. -1i64 as U8 == 255)
+        assert!(matches!(
+            fold_bin(BinaryOp::Div, -1, 2, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(127, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Rem, -1, 10, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(5, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Div, -1, 2, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(32767, Type::U16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Div, -1, 2, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(2147483647, Type::U32)))
+        ));
+        // Signed normal div/rem
+        assert!(matches!(
+            fold_bin(BinaryOp::Div, -128, 2, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(-64, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Rem, -15, 4, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(-3, Type::I32)))
+        ));
+    }
+
+    #[test]
+    fn shifts_mask_by_bit_width_and_normalize() {
+        // Shift counts >= bit_width wrap modulo bit_width
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 8, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(1, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 7, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(-128, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 16, Type::I16, false),
+            (true, Rvalue::Use(Operand::ConstInt(1, Type::I16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 32, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(1, Type::I32)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 31, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(v, Type::I32))) if v == i32::MIN as i64
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shl, 1, 64, Type::U64, false),
+            (true, Rvalue::Use(Operand::ConstInt(1, Type::U64)))
+        ));
+
+        // Unsigned Shr zero-extends at type width before shifting
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, -1, 1, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(127, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, 128, 8, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(128, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, -1, 1, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(32767, Type::U16)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, -1, 1, Type::U32, false),
+            (true, Rvalue::Use(Operand::ConstInt(2147483647, Type::U32)))
+        ));
+
+        // Signed Shr sign-extends at type width
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, -128, 1, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(-64, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Shr, -1, 32, Type::I32, false),
+            (true, Rvalue::Use(Operand::ConstInt(-1, Type::I32)))
+        ));
+    }
+
+    #[test]
+    fn comparisons_and_bitwise_normalize_operands() {
+        // Unsigned U8: -1i64 normalizes to 255 > 1
+        assert!(matches!(
+            fold_bin(BinaryOp::Gt, -1, 1, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstBool(true)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Eq, 256, 0, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstBool(true)))
+        ));
+        // Signed I8: 255 normalizes to -1 < 0
+        assert!(matches!(
+            fold_bin(BinaryOp::Lt, 255, 0, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstBool(true)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::Ne, 128, -128, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstBool(false)))
+        ));
+        // Bitwise results stay normalized
+        assert!(matches!(
+            fold_bin(BinaryOp::BitOr, 0x100, 0x0f, Type::U8, false),
+            (true, Rvalue::Use(Operand::ConstInt(0x0f, Type::U8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::BitXor, 0xff, 0x00, Type::I8, false),
+            (true, Rvalue::Use(Operand::ConstInt(-1, Type::I8)))
+        ));
+        assert!(matches!(
+            fold_bin(BinaryOp::BitAnd, -1, 0x1234, Type::U16, false),
+            (true, Rvalue::Use(Operand::ConstInt(0x1234, Type::U16)))
+        ));
+    }
+
+    #[test]
+    fn opt_level_zero_skips_all_passes() {
+        let func = mk_simple_fn(
+            "f",
+            vec![],
+            Type::U8,
+            vec![mk_local(0, "x", Type::U8), mk_local(1, "dead", Type::U8)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::ConstInt(200, Type::U8),
+                            Operand::ConstInt(100, Type::U8),
+                        ),
+                    ),
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::ConstInt(7, Type::U8)),
+                    ),
+                ],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let mut mir = mk_program(vec![func]);
+        optimize_mir_with_config(
+            &mut mir,
+            MirOptConfig {
+                opt_level: 0,
+                overflow_checks: false,
+            },
+        );
+        let bb = &mir.functions[0].blocks[0];
+        assert_eq!(bb.stmts.len(), 2, "opt_level 0 must not eliminate dead stores");
+        assert!(
+            matches!(bb.stmts[0], MirStmt::Assign(_, Rvalue::Binary(BinaryOp::Add, ..))),
+            "opt_level 0 must not fold constants"
+        );
+    }
+
+    #[test]
+    fn passes_copy_prop_coalesce_dse_cfg_and_rce() {
+        // Test constant/copy propagation, DSE (respecting overflow_checks), RCE, and CFG simplification
+        let func = mk_simple_fn(
+            "passes",
+            vec![],
+            Type::I32,
+            vec![
+                mk_local(0, "a", Type::I32),
+                mk_local(1, "b", Type::I32),
+                mk_local(2, "dead", Type::I32),
+                mk_local(3, "cond", Type::Bool),
+            ],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(2, Type::I32)),
+                        ),
+                        MirStmt::BoundsCheck {
+                            index: Operand::Copy(Place::Local(0)),
+                            len: 4,
+                        },
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::ConstInt(3, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::ConstInt(i32::MAX as i64, Type::I32),
+                                Operand::ConstInt(1, Type::I32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Use(Operand::ConstBool(true)),
+                        ),
+                    ],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(3)),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Terminator::Goto(3),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::ConstInt(0, Type::I32))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        // With overflow_checks = false: dead overflowing store is eliminated, RCE removes check,
+        // CFG folds branch and threads jump bb0 -> bb3, and return value propagates to 5.
+        let mut mir_unchecked = mk_program(vec![func.clone()]);
+        optimize_mir_with_config(
+            &mut mir_unchecked,
+            MirOptConfig {
+                opt_level: 2,
+                overflow_checks: false,
+            },
+        );
+        let f_un = &mir_unchecked.functions[0];
+        assert!(
+            !f_un.blocks[0]
+                .stmts
+                .iter()
+                .any(|s| matches!(s, MirStmt::BoundsCheck { .. })),
+            "RCE should remove constant in-bounds check"
+        );
+        assert_eq!(
+            f_un.blocks[0].stmts.len(),
+            1,
+            "DSE should remove dead stores (a, dead, cond) and leave only live b = 5"
+        );
+        assert!(
+            matches!(
+                f_un.blocks[0].stmts[0],
+                MirStmt::Assign(Place::Local(1), Rvalue::Use(Operand::ConstInt(5, Type::I32)))
+            ),
+            "copy propagation + constant folding should simplify b to 5"
+        );
+        assert!(
+            matches!(f_un.blocks[0].terminator, Terminator::Goto(3)),
+            "CFG should fold constant branch and thread jump to bb3"
+        );
+
+        // With overflow_checks = true: dead overflowing Add must be retained so it traps at runtime.
+        let mut mir_checked = mk_program(vec![func]);
+        optimize_mir_with_config(
+            &mut mir_checked,
+            MirOptConfig {
+                opt_level: 2,
+                overflow_checks: true,
+            },
+        );
+        let f_ck = &mir_checked.functions[0];
+        assert!(
+            f_ck.blocks[0].stmts.iter().any(|s| matches!(
+                s,
+                MirStmt::Assign(Place::Local(2), Rvalue::Binary(BinaryOp::Add, ..))
+            )),
+            "DSE must retain potentially trapping arithmetic when overflow_checks is true"
+        );
+    }
+
+    #[test]
+    fn opt_level_1_limits_inlining_compared_to_opt_level_2() {
+        // Multi-block helper (2 blocks) + tiny single-block helper + caller
+        let tiny_helper = mk_simple_fn(
+            "tiny",
+            vec![0],
+            Type::I32,
+            vec![mk_local(0, "x", Type::I32), mk_local(1, "r", Type::I32)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(1),
+                    Rvalue::Binary(
+                        BinaryOp::Add,
+                        Operand::Copy(Place::Local(0)),
+                        Operand::ConstInt(1, Type::I32),
+                    ),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let multi_block_helper = mk_simple_fn(
+            "multi_block",
+            vec![0],
+            Type::I32,
+            vec![
+                mk_local(0, "x", Type::I32),
+                mk_local(1, "c", Type::Bool),
+            ],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Binary(
+                            BinaryOp::Gt,
+                            Operand::Copy(Place::Local(0)),
+                            Operand::ConstInt(0, Type::I32),
+                        ),
+                    )],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(1)),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::ConstInt(0, Type::I32))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        let caller = mk_simple_fn(
+            "caller",
+            vec![0],
+            Type::I32,
+            vec![
+                mk_local(0, "x", Type::I32),
+                mk_local(1, "a", Type::I32),
+                mk_local(2, "b", Type::I32),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(1),
+                        callee: "tiny".to_string(),
+                        args: vec![Operand::Copy(Place::Local(0))],
+                    },
+                    MirStmt::Call {
+                        dest: Some(2),
+                        callee: "multi_block".to_string(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    },
+                ],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(2)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let base_prog = mk_program(vec![tiny_helper, multi_block_helper, caller]);
+
+        let has_call = |prog: &MirProgram, target: &str| -> bool {
+            let caller_fn = prog.functions.iter().find(|f| f.name == "caller").unwrap();
+            caller_fn.blocks.iter().any(|bb| {
+                bb.stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::Call { callee, .. } if callee == target))
+            })
+        };
+
+        // opt_level = 1: inlines tiny single-block helper, keeps multi-block helper as a call
+        let mut prog_o1 = base_prog.clone();
+        optimize_mir_with_config(
+            &mut prog_o1,
+            MirOptConfig {
+                opt_level: 1,
+                overflow_checks: false,
+            },
+        );
+        assert!(!has_call(&prog_o1, "tiny"), "opt_level 1 should inline tiny single-block helper");
+        assert!(has_call(&prog_o1, "multi_block"), "opt_level 1 should not inline multi-block helper");
+
+        // opt_level = 2: inlines both tiny and multi-block helpers
+        let mut prog_o2 = base_prog;
+        optimize_mir_with_config(
+            &mut prog_o2,
+            MirOptConfig {
+                opt_level: 2,
+                overflow_checks: false,
+            },
+        );
+        assert!(!has_call(&prog_o2, "tiny"), "opt_level 2 should inline tiny helper");
+        assert!(!has_call(&prog_o2, "multi_block"), "opt_level 2 should inline multi-block helper");
+    }
+}
+

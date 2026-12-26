@@ -7,6 +7,7 @@ use ichor_span::{
 };
 
 pub mod concurrency;
+mod exhaustiveness;
 pub mod lower;
 mod eco_builtins;
 pub use concurrency::{
@@ -331,7 +332,9 @@ pub struct TypedProgram {
     pub statics: HashMap<String, StaticInfo>,
     pub trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo>,
     pub expr_types: HashMap<usize, Type>,
+    pub pattern_binding_types: HashMap<(Span, String), Type>,
     pub method_resolutions: HashMap<usize, (String, Option<bool>)>,
+    pub warnings: Vec<Diagnostic>,
     pub lowered_program: Option<Program>,
     pub effects: HashMap<String, EffectInfo>,
     pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
@@ -687,6 +690,87 @@ fn extract_type_name(ty: &TypeExpr) -> Option<String> {
     }
 }
 
+fn mangle_resolved_type(ty: &Type) -> String {
+    match ty {
+        Type::I8 => "i8".to_string(),
+        Type::U8 => "u8".to_string(),
+        Type::I16 => "i16".to_string(),
+        Type::U16 => "u16".to_string(),
+        Type::I32 => "i32".to_string(),
+        Type::U32 => "u32".to_string(),
+        Type::I64 => "i64".to_string(),
+        Type::U64 => "u64".to_string(),
+        Type::F32 => "f32".to_string(),
+        Type::F64 => "f64".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Char => "char".to_string(),
+        Type::Str => "str".to_string(),
+        Type::Unit => "unit".to_string(),
+        Type::Never => "never".to_string(),
+        Type::Struct(n) | Type::Enum(n) | Type::TypeParam(n) => n.clone(),
+        Type::Generic { name, args } => mangle_generic_type(name, args),
+        Type::Tuple(elems) => {
+            let mut s = "tup".to_string();
+            for e in elems {
+                s.push('_');
+                s.push_str(&mangle_resolved_type(e));
+            }
+            s
+        }
+        Type::Slice(inner) => format!("slice_{}", mangle_resolved_type(inner)),
+        Type::Ref {
+            mutable: false,
+            inner,
+        } => format!("ref_{}", mangle_resolved_type(inner)),
+        Type::Ref {
+            mutable: true,
+            inner,
+        } => format!("mutref_{}", mangle_resolved_type(inner)),
+        Type::RawPtr {
+            mutable: false,
+            inner,
+        } => format!("ptr_{}", mangle_resolved_type(inner)),
+        Type::RawPtr {
+            mutable: true,
+            inner,
+        } => format!("mutptr_{}", mangle_resolved_type(inner)),
+        Type::Box(inner) => format!("Box_{}", mangle_resolved_type(inner)),
+        Type::Array { elem, len } => format!("arr_{}_{}", mangle_resolved_type(elem), len),
+        Type::Simd { elem, lanes } => format!("simd_{}_{}", mangle_resolved_type(elem), lanes),
+        Type::FnPtr {
+            params,
+            ret,
+            effects,
+        } => {
+            let mut s = "fn".to_string();
+            for p in params {
+                s.push('_');
+                s.push_str(&mangle_resolved_type(p));
+            }
+            s.push_str("_to_");
+            s.push_str(&mangle_resolved_type(ret));
+            if !effects.is_empty() {
+                s.push_str("_needs");
+                for ef in effects {
+                    s.push('_');
+                    s.push_str(ef);
+                }
+            }
+            s
+        }
+        Type::Error => "err".to_string(),
+    }
+}
+
+fn mangle_generic_type(name: &str, args: &[Type]) -> String {
+    let mut s = name.to_string();
+    for a in args {
+        s.push_str("__");
+        s.push_str(&mangle_resolved_type(a));
+    }
+    s
+}
+
 fn types_compatible(actual: &Type, expected: &Type) -> bool {
     if actual == expected || actual.is_error() || expected.is_error() {
         return true;
@@ -745,10 +829,12 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
                     || (a1.len() == a2.len()
                         && a1.iter().zip(a2.iter()).all(|(x, y)| types_compatible(x, y))))
         }
-        (Type::Struct(n1), Type::Generic { name: n2, .. })
-        | (Type::Generic { name: n1, .. }, Type::Struct(n2))
-        | (Type::Enum(n1), Type::Generic { name: n2, .. })
-        | (Type::Generic { name: n1, .. }, Type::Enum(n2)) => n1 == n2,
+        (Type::Struct(n1), Type::Generic { name: n2, args })
+        | (Type::Generic { name: n2, args }, Type::Struct(n1))
+        | (Type::Enum(n1), Type::Generic { name: n2, args })
+        | (Type::Generic { name: n2, args }, Type::Enum(n1)) => {
+            n1 == n2 || (!args.is_empty() && n1 == &mangle_generic_type(n2, args))
+        }
         (
             Type::FnPtr {
                 params: p1,
@@ -1875,7 +1961,9 @@ fn check_program_impl(
                 statics,
                 trait_impls,
                 expr_types: HashMap::new(),
+                pattern_binding_types: HashMap::new(),
                 method_resolutions: HashMap::new(),
+                warnings: Vec::new(),
                 lowered_program,
                 effects: env.effects,
                 effect_impls: env.effect_impls,
@@ -1979,6 +2067,8 @@ fn check_program_impl(
 
     // Pass 2: check static/const initializers, impl methods, and function bodies
     let mut expr_types = HashMap::new();
+    let mut pattern_binding_types = HashMap::new();
+    let mut warnings = Vec::new();
     for &(idx, item) in &flat_items {
         if let Item::Static(st) = item {
             if should_report(idx) {
@@ -2014,6 +2104,8 @@ fn check_program_impl(
                         ));
                     }
                     expr_types.extend(checker.expr_types);
+                    pattern_binding_types.extend(checker.pattern_binding_types);
+                    warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
             }
@@ -2041,6 +2133,8 @@ fn check_program_impl(
                         ));
                     }
                     expr_types.extend(checker.expr_types);
+                    pattern_binding_types.extend(checker.pattern_binding_types);
+                    warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
             }
@@ -2091,6 +2185,8 @@ fn check_program_impl(
                         checker.check_method(m, sig);
                     }
                     expr_types.extend(checker.expr_types);
+                    pattern_binding_types.extend(checker.pattern_binding_types);
+                    warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
             }
@@ -2112,7 +2208,13 @@ fn check_program_impl(
             .unwrap_or(1)
             .min(fns.len());
         let chunk_size = (fns.len() + num_threads - 1) / num_threads;
-        let results: Vec<(HashMap<usize, Type>, HashMap<usize, (String, Option<bool>)>, Vec<Diagnostic>)> = std::thread::scope(|scope| {
+        let results: Vec<(
+            HashMap<usize, Type>,
+            HashMap<(Span, String), Type>,
+            HashMap<usize, (String, Option<bool>)>,
+            Vec<Diagnostic>,
+            Vec<Diagnostic>,
+        )> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in fns.chunks(chunk_size) {
                 let structs_ref = &structs;
@@ -2122,7 +2224,9 @@ fn check_program_impl(
                 let env_ref = &env;
                 handles.push(scope.spawn(move || {
                     let mut local_types = HashMap::new();
+                    let mut local_pat_types = HashMap::new();
                     let mut local_methods = HashMap::new();
+                    let mut local_warnings = Vec::new();
                     let mut local_errs = Vec::new();
                     for f in chunk {
                         let mut checker = FnChecker::new_with_env(
@@ -2136,17 +2240,21 @@ fn check_program_impl(
                         );
                         checker.check_fn(f);
                         local_types.extend(checker.expr_types);
+                        local_pat_types.extend(checker.pattern_binding_types);
                         local_methods.extend(checker.method_resolutions);
+                        local_warnings.extend(checker.warnings);
                         local_errs.extend(checker.errors);
                     }
-                    (local_types, local_methods, local_errs)
+                    (local_types, local_pat_types, local_methods, local_warnings, local_errs)
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (lt, lm, le) in results {
+        for (lt, lp, lm, lw, le) in results {
             expr_types.extend(lt);
+            pattern_binding_types.extend(lp);
             method_resolutions.extend(lm);
+            warnings.extend(lw);
             errors.extend(le);
         }
     } else {
@@ -2162,7 +2270,9 @@ fn check_program_impl(
             );
             checker.check_fn(f);
             expr_types.extend(checker.expr_types);
+            pattern_binding_types.extend(checker.pattern_binding_types);
             method_resolutions.extend(checker.method_resolutions);
+            warnings.extend(checker.warnings);
             errors.extend(checker.errors);
         }
     }
@@ -2179,7 +2289,9 @@ fn check_program_impl(
             statics,
             trait_impls,
             expr_types,
+            pattern_binding_types,
             method_resolutions,
+            warnings,
             lowered_program,
             effects: env.effects,
             effect_impls: env.effect_impls,
@@ -2762,7 +2874,9 @@ struct FnChecker<'a> {
     return_type_span: Option<Span>,
     scopes: Vec<HashMap<String, Type>>,
     expr_types: HashMap<usize, Type>,
+    pattern_binding_types: HashMap<(Span, String), Type>,
     method_resolutions: HashMap<usize, (String, Option<bool>)>,
+    warnings: Vec<Diagnostic>,
     errors: Vec<Diagnostic>,
     loop_depth: usize,
     unsafe_depth: usize,
@@ -2824,7 +2938,9 @@ impl<'a> FnChecker<'a> {
             return_type_span: None,
             scopes: vec![HashMap::new()],
             expr_types: HashMap::new(),
+            pattern_binding_types: HashMap::new(),
             method_resolutions: HashMap::new(),
+            warnings: Vec::new(),
             errors: Vec::new(),
             loop_depth: 0,
             unsafe_depth: if is_unsafe { 1 } else { 0 },
@@ -2930,11 +3046,25 @@ impl<'a> FnChecker<'a> {
 
     fn check_block(&mut self, block: &Block, expected_tail: Option<&Type>) -> Type {
         self.scopes.push(HashMap::new());
+        let mut diverges = false;
         for stmt in &block.stmts {
             self.check_stmt(stmt);
+            match &stmt.kind {
+                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue | StmtKind::BreakVal(_) => {
+                    diverges = true;
+                }
+                StmtKind::Expr(e) => {
+                    if self.expr_types.get(&e.id) == Some(&Type::Never) {
+                        diverges = true;
+                    }
+                }
+                _ => {}
+            }
         }
         let ty = if let Some(tail) = &block.tail_expr {
             self.check_expr(tail, expected_tail)
+        } else if diverges {
+            Type::Never
         } else {
             Type::Unit
         };
@@ -2943,40 +3073,69 @@ impl<'a> FnChecker<'a> {
     }
 
     fn bind_pattern(&mut self, pat: &Pattern, ty: &Type) {
+        let mut bindings: HashMap<String, (Type, Span)> = HashMap::new();
+        self.collect_pattern_bindings(pat, ty, &mut bindings);
+        for (name, (bty, _)) in bindings {
+            self.insert(name, bty);
+        }
+    }
+
+    fn collect_pattern_bindings(
+        &mut self,
+        pat: &Pattern,
+        ty: &Type,
+        out: &mut HashMap<String, (Type, Span)>,
+    ) {
+        let peeled = match ty {
+            Type::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
         match &pat.kind {
             PatternKind::Wildcard => {}
             PatternKind::Binding { name, .. } => {
                 // Don't bind unit enum variants or None as local variables
-                let is_unit_variant = name == "None"
-                    || self.env.is_some_and(|e| {
-                        e.enums.values().any(|en| {
+                let is_unit_variant = match peeled {
+                    Type::Enum(en_name) => self
+                        .env
+                        .and_then(|e| e.enums.get(en_name))
+                        .is_some_and(|en| {
                             en.variants
                                 .iter()
                                 .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
-                        })
-                    });
+                        }),
+                    Type::Generic { name: gname, .. } if gname == "Option" => name == "None",
+                    Type::Error => {
+                        name == "None"
+                            || self.env.is_some_and(|e| {
+                                e.enums.values().any(|en| {
+                                    en.variants
+                                        .iter()
+                                        .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
+                                })
+                            })
+                    }
+                    _ => false,
+                };
                 if !is_unit_variant {
-                    self.insert(name.clone(), ty.clone());
+                    self.pattern_binding_types
+                        .insert((pat.span, name.clone()), ty.clone());
+                    out.insert(name.clone(), (ty.clone(), pat.span));
                 }
             }
             PatternKind::Tuple(pats) => {
-                let elem_tys: Vec<Type> = match ty {
+                let elem_tys: Vec<Type> = match peeled {
                     Type::Tuple(ts) => ts.clone(),
-                    Type::Ref { inner, .. } => match inner.as_ref() {
-                        Type::Tuple(ts) => ts.clone(),
-                        _ => vec![Type::Error; pats.len()],
-                    },
                     _ => vec![Type::Error; pats.len()],
                 };
                 for (i, p) in pats.iter().enumerate() {
                     let pt = elem_tys.get(i).cloned().unwrap_or(Type::Error);
-                    self.bind_pattern(p, &pt);
+                    self.collect_pattern_bindings(p, &pt, out);
                 }
             }
             PatternKind::Slice(pats) => {
                 let elem = self.iter_elem_type(ty);
                 for p in pats {
-                    self.bind_pattern(p, &elem);
+                    self.collect_pattern_bindings(p, &elem, out);
                 }
             }
             PatternKind::TupleVariant {
@@ -2985,7 +3144,7 @@ impl<'a> FnChecker<'a> {
             } => {
                 let variant_name = segments.last().map(|s| s.as_str()).unwrap_or("");
                 let mut field_tys: Vec<Type> = Vec::new();
-                if let Type::Generic { name, args: gargs } = ty {
+                if let Type::Generic { name, args: gargs } = peeled {
                     if name == "Option" && variant_name == "Some" && !gargs.is_empty() {
                         field_tys.push(gargs[0].clone());
                     } else if name == "Result" && variant_name == "Ok" && !gargs.is_empty() {
@@ -2996,7 +3155,7 @@ impl<'a> FnChecker<'a> {
                 }
                 if field_tys.is_empty() {
                     if let Some(env) = self.env {
-                        let ty_enum = match ty {
+                        let ty_enum = match peeled {
                             Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
                             _ => None,
                         };
@@ -3015,11 +3174,13 @@ impl<'a> FnChecker<'a> {
                         } else if let Some(st) = self.structs.get(variant_name) {
                             field_tys = st.fields.iter().map(|(_, t)| t.clone()).collect();
                         }
+                    } else if let Some(st) = self.structs.get(variant_name) {
+                        field_tys = st.fields.iter().map(|(_, t)| t.clone()).collect();
                     }
                 }
                 for (i, p) in args.iter().enumerate() {
                     let pt = field_tys.get(i).cloned().unwrap_or(Type::Error);
-                    self.bind_pattern(p, &pt);
+                    self.collect_pattern_bindings(p, &pt, out);
                 }
             }
             PatternKind::StructVariant {
@@ -3034,7 +3195,7 @@ impl<'a> FnChecker<'a> {
                         field_map.insert(fname.clone(), fty.clone());
                     }
                 } else if let Some(env) = self.env {
-                    let ty_enum = match ty {
+                    let ty_enum = match peeled {
                         Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
                         _ => None,
                     };
@@ -3057,15 +3218,95 @@ impl<'a> FnChecker<'a> {
                 for (fname, opt_subpat) in fields {
                     let fty = field_map.get(fname).cloned().unwrap_or(Type::Error);
                     if let Some(sub) = opt_subpat {
-                        self.bind_pattern(sub, &fty);
+                        self.collect_pattern_bindings(sub, &fty, out);
                     } else {
-                        self.insert(fname.clone(), fty);
+                        self.pattern_binding_types
+                            .insert((pat.span, fname.clone()), fty.clone());
+                        out.insert(fname.clone(), (fty, pat.span));
                     }
                 }
             }
             PatternKind::Or(alts) => {
-                if let Some(first) = alts.first() {
-                    self.bind_pattern(first, ty);
+                let mut alt_bindings: Vec<(Span, HashMap<String, (Type, Span)>)> = Vec::new();
+                for alt in alts {
+                    let mut b = HashMap::new();
+                    self.collect_pattern_bindings(alt, ty, &mut b);
+                    alt_bindings.push((alt.span, b));
+                }
+                if let Some((first_span, first_map)) = alt_bindings.first() {
+                    for (alt_span, alt_map) in alt_bindings.iter().skip(1) {
+                        for (name, (first_ty, first_bind_span)) in first_map {
+                            match alt_map.get(name) {
+                                None => {
+                                    self.errors.push(
+                                        Diagnostic::error(
+                                            "E0252",
+                                            format!(
+                                                "variable `{}` is not bound in all alternatives of `|` pattern",
+                                                name
+                                            ),
+                                            *alt_span,
+                                        )
+                                        .with_primary_label(format!(
+                                            "pattern doesn't bind `{}`",
+                                            name
+                                        ))
+                                        .with_secondary_span(
+                                            *first_bind_span,
+                                            format!("`{}` bound here", name),
+                                        ),
+                                    );
+                                }
+                                Some((alt_ty, alt_bind_span)) => {
+                                    if !types_compatible(alt_ty, first_ty) {
+                                        self.errors.push(
+                                            Diagnostic::error(
+                                                "E0252",
+                                                format!(
+                                                    "mismatched types for binding `{}` in `|` pattern: expected `{}`, found `{}`",
+                                                    name, first_ty, alt_ty
+                                                ),
+                                                *alt_bind_span,
+                                            )
+                                            .with_primary_label(format!(
+                                                "expected `{}`, found `{}`",
+                                                first_ty, alt_ty
+                                            ))
+                                            .with_secondary_span(
+                                                *first_bind_span,
+                                                format!("first bound with type `{}` here", first_ty),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for (name, (_, alt_bind_span)) in alt_map {
+                            if !first_map.contains_key(name) {
+                                self.errors.push(
+                                    Diagnostic::error(
+                                        "E0252",
+                                        format!(
+                                            "variable `{}` is not bound in all alternatives of `|` pattern",
+                                            name
+                                        ),
+                                        *alt_bind_span,
+                                    )
+                                    .with_primary_label(format!(
+                                        "`{}` is not bound in earlier alternative",
+                                        name
+                                    ))
+                                    .with_secondary_span(
+                                        *first_span,
+                                        format!("pattern doesn't bind `{}`", name),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for (name, entry) in first_map {
+                        out.insert(name.clone(), entry.clone());
+                    }
                 }
             }
             PatternKind::IntLit(_)
@@ -3689,6 +3930,62 @@ impl<'a> FnChecker<'a> {
                 self.check_simd_associated_call(ty, method, args, expr.span)
             }
             ExprKind::StructLit { name, fields, .. } => {
+                // Support struct-style enum variant construction: `Enum::Variant { field: val }`
+                if let Some((enum_name, var_name)) = name.split_once("::") {
+                    if let Some(en) = self.env.and_then(|e| e.enums.get(enum_name)) {
+                        if let Some(vinfo) = en
+                            .variants
+                            .iter()
+                            .find(|v| v.name == var_name && v.is_struct)
+                        {
+                            if fields.len() != vinfo.fields.len() {
+                                self.errors.push(Diagnostic::error(
+                                    "E0217",
+                                    format!(
+                                        "enum variant `{}` expects {} fields, found {}",
+                                        name,
+                                        vinfo.fields.len(),
+                                        fields.len()
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                            let mut seen = std::collections::HashSet::new();
+                            for (fname, fexpr) in fields {
+                                if !seen.insert(fname.clone()) {
+                                    self.errors.push(Diagnostic::error(
+                                        "E0218",
+                                        format!("duplicate field `{}` in variant `{}`", fname, name),
+                                        fexpr.span,
+                                    ));
+                                }
+                                if let Some((_, expected_fty)) =
+                                    vinfo.fields.iter().find(|(n, _)| n == fname)
+                                {
+                                    let actual = self.check_expr(fexpr, Some(expected_fty));
+                                    if !types_compatible(expected_fty, &actual) {
+                                        self.errors.push(Diagnostic::error(
+                                            "E0219",
+                                            format!(
+                                                "field `{}` of variant `{}` expects `{}`, found `{}`",
+                                                fname, name, expected_fty, actual
+                                            ),
+                                            fexpr.span,
+                                        ));
+                                    }
+                                } else {
+                                    self.check_expr(fexpr, None);
+                                    self.errors.push(Diagnostic::error(
+                                        "E0220",
+                                        format!("unknown field `{}` on variant `{}`", fname, name),
+                                        fexpr.span,
+                                    ));
+                                }
+                            }
+                            return Type::Enum(enum_name.to_string());
+                        }
+                    }
+                }
                 let Some(info) = self.structs.get(name) else {
                     let suggestions = suggest_near_names(
                         name,
@@ -4230,6 +4527,8 @@ impl<'a> FnChecker<'a> {
                 let scrut_ty = self.check_expr(scrutinee, None);
                 self.check_match_exhaustiveness(&scrut_ty, arms, expr.span);
                 let mut result_ty: Option<Type> = None;
+                let mut first_arm_span: Option<Span> = None;
+                let mut all_never = !arms.is_empty();
                 for arm in arms {
                     self.scopes.push(HashMap::new());
                     self.bind_pattern(&arm.pat, &scrut_ty);
@@ -4245,11 +4544,43 @@ impl<'a> FnChecker<'a> {
                     }
                     let arm_ty = self.check_expr(&arm.body, expected.or(result_ty.as_ref()));
                     self.scopes.pop();
-                    if result_ty.is_none() && arm_ty != Type::Never {
-                        result_ty = Some(arm_ty);
+                    if arm_ty != Type::Never {
+                        all_never = false;
+                        if !arm_ty.is_error() {
+                            if let Some(ref unified_ty) = result_ty {
+                                if !types_compatible(&arm_ty, unified_ty) {
+                                    let mut diag = Diagnostic::error(
+                                        "E0203",
+                                        format!(
+                                            "`match` arms have incompatible types: expected `{}`, found `{}`",
+                                            unified_ty, arm_ty
+                                        ),
+                                        arm.body.span,
+                                    )
+                                    .with_primary_label(format!(
+                                        "expected `{}`, found `{}`",
+                                        unified_ty, arm_ty
+                                    ));
+                                    if let Some(fspan) = first_arm_span {
+                                        diag = diag.with_secondary_span(
+                                            fspan,
+                                            format!("expected `{}` because of this arm", unified_ty),
+                                        );
+                                    }
+                                    self.errors.push(diag);
+                                }
+                            } else {
+                                result_ty = Some(arm_ty);
+                                first_arm_span = Some(arm.body.span);
+                            }
+                        }
                     }
                 }
-                result_ty.unwrap_or(Type::Unit)
+                if all_never {
+                    Type::Never
+                } else {
+                    result_ty.unwrap_or(Type::Unit)
+                }
             }
             ExprKind::IfExpr {
                 cond,
@@ -4266,10 +4597,40 @@ impl<'a> FnChecker<'a> {
                 }
                 let then_ty = self.check_block(then_block, expected);
                 if let Some(eb) = else_branch {
-                    let else_ty = self.check_expr(eb, expected.or(Some(&then_ty)));
+                    let else_expected = if then_ty == Type::Never || then_ty.is_error() {
+                        expected
+                    } else {
+                        expected.or(Some(&then_ty))
+                    };
+                    let else_ty = self.check_expr(eb, else_expected);
                     if then_ty == Type::Never {
                         else_ty
+                    } else if else_ty == Type::Never {
+                        then_ty
                     } else {
+                        if !then_ty.is_error()
+                            && !else_ty.is_error()
+                            && !types_compatible(&else_ty, &then_ty)
+                        {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0203",
+                                    format!(
+                                        "`if` and `else` have incompatible types: expected `{}`, found `{}`",
+                                        then_ty, else_ty
+                                    ),
+                                    eb.span,
+                                )
+                                .with_primary_label(format!(
+                                    "expected `{}`, found `{}`",
+                                    then_ty, else_ty
+                                ))
+                                .with_secondary_span(
+                                    then_block.span,
+                                    format!("expected `{}` because of `then` branch", then_ty),
+                                ),
+                            );
+                        }
                         then_ty
                     }
                 } else {
@@ -4312,6 +4673,9 @@ impl<'a> FnChecker<'a> {
                                         false
                                     }
                                 }
+                                Type::Generic { name: rname, .. } => {
+                                    (is_opt && rname == "Option") || (is_res && rname == "Result")
+                                }
                                 _ => false,
                             };
                             if !ret_compatible
@@ -4329,6 +4693,43 @@ impl<'a> FnChecker<'a> {
                             }
                             unwrapped = Some(ok_ty);
                         }
+                    }
+                } else if let Type::Generic { name, args } = &inner_ty {
+                    let is_opt = name == "Option";
+                    let is_res = name == "Result";
+                    if is_opt || is_res {
+                        let ok_ty = args.first().cloned().unwrap_or(Type::Unit);
+                        let ret_compatible = match &self.expected_return {
+                            Type::Generic { name: rname, .. } => {
+                                (is_opt && rname == "Option") || (is_res && rname == "Result")
+                            }
+                            Type::Enum(ren) => {
+                                if let Some(rei) = self.env.and_then(|e| e.enums.get(ren)) {
+                                    if is_opt {
+                                        rei.variants.iter().any(|v| v.name == "None")
+                                    } else {
+                                        rei.variants.iter().any(|v| v.name == "Err")
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !ret_compatible
+                            && self.current_fails.is_empty()
+                            && self.in_try_depth == 0
+                        {
+                            self.errors.push(Diagnostic::error(
+                                "E0245",
+                                format!(
+                                    "`?` on `{}` requires a compatible return type, found `{}`",
+                                    inner_ty, self.expected_return
+                                ),
+                                expr.span,
+                            ));
+                        }
+                        unwrapped = Some(ok_ty);
                     }
                 }
                 if let Some(ok_ty) = unwrapped {
@@ -6456,85 +6857,18 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_match_exhaustiveness(&mut self, scrut_ty: &Type, arms: &[MatchArm], span: Span) {
-        if scrut_ty.is_error() {
-            return;
-        }
-        let has_catch_all = arms
-            .iter()
-            .any(|arm| arm.guard.is_none() && pattern_is_irrefutable(&arm.pat, self.env));
-        if has_catch_all {
-            return;
-        }
-        match scrut_ty {
-            Type::Enum(ename) => {
-                if let Some(en) = self.env.and_then(|e| e.enums.get(ename)) {
-                    let mut covered = std::collections::HashSet::new();
-                    for arm in arms {
-                        if arm.guard.is_none() {
-                            collect_covered_variants(&arm.pat, &mut covered);
-                        }
-                    }
-                    let missing: Vec<&str> = en
-                        .variants
-                        .iter()
-                        .map(|v| v.name.as_str())
-                        .filter(|v| !covered.contains(*v))
-                        .collect();
-                    if !missing.is_empty() {
-                        self.errors.push(Diagnostic::error(
-                            "E0244",
-                            format!(
-                                "non-exhaustive `match` on enum `{}`: missing variant(s) {}",
-                                ename,
-                                missing.join(", ")
-                            ),
-                            span,
-                        ));
-                    }
-                }
-            }
-            Type::Generic { name, .. } if name == "Option" => {
-                let mut covered = std::collections::HashSet::new();
-                for arm in arms {
-                    if arm.guard.is_none() {
-                        collect_covered_variants(&arm.pat, &mut covered);
-                    }
-                }
-                if !covered.contains("Some") || !covered.contains("None") {
-                    self.errors.push(Diagnostic::error(
-                        "E0244",
-                        "non-exhaustive `match` on `Option`: must cover both `Some` and `None`",
-                        span,
-                    ));
-                }
-            }
-            Type::Bool => {
-                let mut has_true = false;
-                let mut has_false = false;
-                for arm in arms {
-                    if arm.guard.is_none() {
-                        collect_covered_bools(&arm.pat, &mut has_true, &mut has_false);
-                    }
-                }
-                if !has_true || !has_false {
-                    self.errors.push(Diagnostic::error(
-                        "E0244",
-                        "non-exhaustive `match` on `bool`: must cover both `true` and `false`",
-                        span,
-                    ));
-                }
-            }
-            _ => {
-                self.errors.push(Diagnostic::error(
-                    "E0244",
-                    format!(
-                        "non-exhaustive `match` on type `{}`: add a wildcard `_` arm",
-                        scrut_ty
-                    ),
-                    span,
-                ));
-            }
-        }
+        let ctx = exhaustiveness::ExhaustivenessCtx {
+            structs: self.structs,
+            env: self.env,
+        };
+        exhaustiveness::check_match_exhaustiveness(
+            &ctx,
+            scrut_ty,
+            arms,
+            span,
+            &mut self.errors,
+            &mut self.warnings,
+        );
     }
 
     fn check_path_call(
@@ -7170,65 +7504,6 @@ impl<'a> FnChecker<'a> {
                 ));
             }
         }
-    }
-}
-
-fn pattern_is_irrefutable(pat: &Pattern, env: Option<&TypeEnv>) -> bool {
-    match &pat.kind {
-        PatternKind::Wildcard => true,
-        PatternKind::Binding { name, .. } => {
-            if name == "None" {
-                return false;
-            }
-            !env.is_some_and(|e| {
-                e.enums.values().any(|en| {
-                    en.variants
-                        .iter()
-                        .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
-                })
-            })
-        }
-        PatternKind::Tuple(ps) => ps.iter().all(|p| pattern_is_irrefutable(p, env)),
-        PatternKind::Or(alts) => alts.iter().any(|p| pattern_is_irrefutable(p, env)),
-        _ => false,
-    }
-}
-
-fn collect_covered_variants(pat: &Pattern, out: &mut std::collections::HashSet<String>) {
-    match &pat.kind {
-        PatternKind::Binding { name, .. } => {
-            out.insert(name.clone());
-        }
-        PatternKind::Path(segs) => {
-            if let Some(last) = segs.last() {
-                out.insert(last.clone());
-            }
-        }
-        PatternKind::TupleVariant { path: segments, .. }
-        | PatternKind::StructVariant { path: segments, .. } => {
-            if let Some(last) = segments.last() {
-                out.insert(last.clone());
-            }
-        }
-        PatternKind::Or(alts) => {
-            for a in alts {
-                collect_covered_variants(a, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_covered_bools(pat: &Pattern, has_true: &mut bool, has_false: &mut bool) {
-    match &pat.kind {
-        PatternKind::BoolLit(true) => *has_true = true,
-        PatternKind::BoolLit(false) => *has_false = true,
-        PatternKind::Or(alts) => {
-            for a in alts {
-                collect_covered_bools(a, has_true, has_false);
-            }
-        }
-        _ => {}
     }
 }
 

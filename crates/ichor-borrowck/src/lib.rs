@@ -434,56 +434,161 @@ impl<'a> BorrowChecker<'a> {
 
     fn bind_pattern_vars(&mut self, pat: &Pattern, ty: &Type, decl_span: Span) {
         let scope_depth = self.scopes.len().saturating_sub(1);
+        let peeled = match ty {
+            Type::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
         match &pat.kind {
             PatternKind::Binding { name, mutable } => {
+                let is_unit_variant = match peeled {
+                    Type::Enum(en_name) => self.typed.enums.get(en_name).is_some_and(|en| {
+                        en.variants
+                            .iter()
+                            .any(|v| !v.is_tuple && !v.is_struct && v.name == *name)
+                    }),
+                    Type::Generic { name: gname, .. } if gname == "Option" => name == "None",
+                    _ => false,
+                };
+                if is_unit_variant {
+                    return;
+                }
+                let resolved_ty = self
+                    .typed
+                    .pattern_binding_types
+                    .get(&(pat.span, name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| ty.clone());
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(
                         name.clone(),
                         VarInfo {
                             mutable: *mutable,
-                            ty: ty.clone(),
+                            is_arena: is_arena_type(&resolved_ty),
+                            ty: resolved_ty,
                             state: VarState::Initialized,
                             moved_paths: BTreeMap::new(),
                             borrows: Vec::new(),
                             origins: BTreeSet::new(),
                             scope_depth,
                             is_local: true,
-                            is_arena: is_arena_type(ty),
                             decl_span,
                         },
                     );
                 }
             }
-            PatternKind::Tuple(ps) | PatternKind::Slice(ps) => {
+            PatternKind::Tuple(ps) => {
+                let elem_tys: Vec<Type> = match peeled {
+                    Type::Tuple(ts) => ts.clone(),
+                    _ => vec![Type::Unit; ps.len()],
+                };
+                for (i, p) in ps.iter().enumerate() {
+                    let pt = elem_tys.get(i).cloned().unwrap_or(Type::Unit);
+                    self.bind_pattern_vars(p, &pt, decl_span);
+                }
+            }
+            PatternKind::Slice(ps) => {
+                let elem_ty = match peeled {
+                    Type::Array { elem, .. } | Type::Slice(elem) => elem.as_ref().clone(),
+                    _ => Type::Unit,
+                };
                 for p in ps {
-                    self.bind_pattern_vars(p, &Type::Unit, decl_span);
+                    self.bind_pattern_vars(p, &elem_ty, decl_span);
                 }
             }
-            PatternKind::TupleVariant { fields, .. } => {
-                for p in fields {
-                    self.bind_pattern_vars(p, &Type::Unit, decl_span);
+            PatternKind::TupleVariant { path, fields } => {
+                let variant_name = path.last().map(|s| s.as_str()).unwrap_or("");
+                let mut field_tys: Vec<Type> = Vec::new();
+                if let Type::Generic { name, args } = peeled {
+                    if name == "Option" && variant_name == "Some" && !args.is_empty() {
+                        field_tys.push(args[0].clone());
+                    } else if name == "Result" && variant_name == "Ok" && !args.is_empty() {
+                        field_tys.push(args[0].clone());
+                    } else if name == "Result" && variant_name == "Err" && args.len() >= 2 {
+                        field_tys.push(args[1].clone());
+                    }
+                }
+                if field_tys.is_empty() {
+                    let ty_enum = match peeled {
+                        Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+                        _ => None,
+                    };
+                    let path_enum = if path.len() >= 2 {
+                        Some(path[path.len() - 2].as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(en) = ty_enum
+                        .and_then(|n| self.typed.enums.get(n))
+                        .or_else(|| path_enum.and_then(|n| self.typed.enums.get(n)))
+                    {
+                        if let Some(v) = en.variants.iter().find(|v| v.name == variant_name) {
+                            field_tys = v.tuple_fields.clone();
+                        }
+                    } else if let Some(st) = self.typed.structs.get(variant_name) {
+                        field_tys = st.fields.iter().map(|(_, t)| t.clone()).collect();
+                    }
+                }
+                for (i, p) in fields.iter().enumerate() {
+                    let ft = field_tys.get(i).cloned().unwrap_or(Type::Unit);
+                    self.bind_pattern_vars(p, &ft, decl_span);
                 }
             }
-            PatternKind::StructVariant { fields, .. } => {
+            PatternKind::StructVariant { path, fields, .. } => {
+                let target = path.last().map(|s| s.as_str()).unwrap_or("");
+                let mut field_map: HashMap<String, Type> = HashMap::new();
+                if let Some(st) = self.typed.structs.get(target) {
+                    for (fname, fty) in &st.fields {
+                        field_map.insert(fname.clone(), fty.clone());
+                    }
+                } else {
+                    let ty_enum = match peeled {
+                        Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+                        _ => None,
+                    };
+                    let path_enum = if path.len() >= 2 {
+                        Some(path[path.len() - 2].as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(en) = ty_enum
+                        .and_then(|n| self.typed.enums.get(n))
+                        .or_else(|| path_enum.and_then(|n| self.typed.enums.get(n)))
+                    {
+                        if let Some(v) = en.variants.iter().find(|v| v.name == target) {
+                            for (fname, fty) in &v.struct_fields {
+                                field_map.insert(fname.clone(), fty.clone());
+                            }
+                        }
+                    }
+                }
                 for (fname, sub) in fields {
+                    let fty = field_map.get(fname).cloned().unwrap_or(Type::Unit);
                     if let Some(p) = sub {
-                        self.bind_pattern_vars(p, &Type::Unit, decl_span);
-                    } else if let Some(scope) = self.scopes.last_mut() {
-                        scope.insert(
-                            fname.clone(),
-                            VarInfo {
-                                mutable: false,
-                                ty: Type::Unit,
-                                state: VarState::Initialized,
-                                moved_paths: BTreeMap::new(),
-                                borrows: Vec::new(),
-                                origins: BTreeSet::new(),
-                                scope_depth,
-                                is_local: true,
-                                is_arena: false,
-                                decl_span,
-                            },
-                        );
+                        self.bind_pattern_vars(p, &fty, decl_span);
+                    } else {
+                        let resolved_ty = self
+                            .typed
+                            .pattern_binding_types
+                            .get(&(pat.span, fname.clone()))
+                            .cloned()
+                            .unwrap_or(fty);
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(
+                                fname.clone(),
+                                VarInfo {
+                                    mutable: false,
+                                    is_arena: is_arena_type(&resolved_ty),
+                                    ty: resolved_ty,
+                                    state: VarState::Initialized,
+                                    moved_paths: BTreeMap::new(),
+                                    borrows: Vec::new(),
+                                    origins: BTreeSet::new(),
+                                    scope_depth,
+                                    is_local: true,
+                                    decl_span,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -2351,13 +2456,18 @@ impl<'a> BorrowChecker<'a> {
                 self.scopes.pop();
             }
             ExprKind::Match { scrutinee, arms } => {
+                let scrut_ty = self
+                    .expr_types
+                    .get(&scrutinee.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
                 self.check_expr(scrutinee, true);
                 let saved = self.scopes.clone();
                 let mut merged: Option<Vec<HashMap<String, VarInfo>>> = None;
                 for arm in arms {
                     self.scopes = saved.clone();
                     self.scopes.push(HashMap::new());
-                    self.bind_pattern_vars(&arm.pat, &Type::Unit, arm.pat.span);
+                    self.bind_pattern_vars(&arm.pat, &scrut_ty, arm.pat.span);
                     if let Some(g) = &arm.guard {
                         self.check_expr(g, false);
                     }
@@ -2704,4 +2814,214 @@ fn block_diverges(block: &Block) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ichor_typeck::{EnumInfo, EnumVariantInfo, FnSig, StructInfo};
+
+    #[test]
+    fn destructured_non_copy_match_binding_enforces_use_after_move() {
+        let mut structs = HashMap::new();
+        structs.insert(
+            "Payload".to_string(),
+            StructInfo {
+                name: "Payload".to_string(),
+                attrs: StructAttrs::default(),
+                fields: vec![("v".to_string(), Type::I64)],
+                field_spans: HashMap::new(),
+                span: Span::dummy(),
+            },
+        );
+        let mut enums = HashMap::new();
+        enums.insert(
+            "Wrap".to_string(),
+            EnumInfo {
+                name: "Wrap".to_string(),
+                generics: Vec::new(),
+                variants: vec![EnumVariantInfo {
+                    name: "Has".to_string(),
+                    tag: 0,
+                    fields: vec![("0".to_string(), Type::Struct("Payload".to_string()))],
+                    tuple_fields: vec![Type::Struct("Payload".to_string())],
+                    struct_fields: Vec::new(),
+                    is_struct: false,
+                    is_tuple: true,
+                }],
+                span: Span::dummy(),
+            },
+        );
+        let mut functions = HashMap::new();
+        functions.insert(
+            "consume".to_string(),
+            FnSig {
+                name: "consume".to_string(),
+                is_unsafe: false,
+                is_extern: false,
+                extern_abi: None,
+                is_async: false,
+                params: vec![("p".to_string(), false, Type::Struct("Payload".to_string()))],
+                return_type: Type::Unit,
+                multiversion: None,
+                fast_math: false,
+                span: Span::dummy(),
+            },
+        );
+        functions.insert(
+            "bad".to_string(),
+            FnSig {
+                name: "bad".to_string(),
+                is_unsafe: false,
+                is_extern: false,
+                extern_abi: None,
+                is_async: false,
+                params: vec![("w".to_string(), false, Type::Enum("Wrap".to_string()))],
+                return_type: Type::Unit,
+                multiversion: None,
+                fast_math: false,
+                span: Span::dummy(),
+            },
+        );
+
+        let pat_span = Span::new(10, 11);
+        let mut expr_types = HashMap::new();
+        expr_types.insert(1, Type::Enum("Wrap".to_string()));
+        expr_types.insert(2, Type::Struct("Payload".to_string()));
+        expr_types.insert(3, Type::Unit);
+        expr_types.insert(4, Type::Struct("Payload".to_string()));
+        expr_types.insert(5, Type::Unit);
+        expr_types.insert(6, Type::Unit);
+        expr_types.insert(7, Type::Unit);
+
+        let mut pattern_binding_types = HashMap::new();
+        pattern_binding_types.insert((pat_span, "p".to_string()), Type::Struct("Payload".to_string()));
+
+        let typed = TypedProgram {
+            structs,
+            enums,
+            functions,
+            statics: HashMap::new(),
+            trait_impls: HashMap::new(),
+            effects: HashMap::new(),
+            effect_impls: HashMap::new(),
+            fn_needs: HashMap::new(),
+            expr_types,
+            pattern_binding_types,
+            method_resolutions: HashMap::new(),
+            warnings: Vec::new(),
+            lowered_program: None,
+        };
+
+        let prog = Program {
+            items: vec![Item::Function(FnDef {
+                name: "bad".to_string(),
+                visibility: Visibility::Private,
+                is_unsafe: false,
+                is_async: false,
+                is_const: false,
+                generics: Vec::new(),
+                where_bounds: Vec::new(),
+                params: vec![Param {
+                    name: "w".to_string(),
+                    mutable: false,
+                    mode: ParamMode::default(),
+                    ty: TypeExpr {
+                        kind: TypeExprKind::Named("Wrap".to_string()),
+                        span: Span::dummy(),
+                    },
+                    span: Span::dummy(),
+                }],
+                return_type: None,
+                fails: Vec::new(),
+                needs: Vec::new(),
+                attrs: Vec::new(),
+                body: Block {
+                    stmts: vec![Stmt {
+                        kind: StmtKind::Expr(Expr {
+                            id: 7,
+                            kind: ExprKind::Match {
+                                scrutinee: Box::new(Expr {
+                                    id: 1,
+                                    kind: ExprKind::Ident("w".to_string()),
+                                    span: Span::new(1, 2),
+                                }),
+                                arms: vec![MatchArm {
+                                    pat: Pattern {
+                                        kind: PatternKind::TupleVariant {
+                                            path: vec!["Wrap".into(), "Has".into()],
+                                            fields: vec![Pattern {
+                                                kind: PatternKind::Binding {
+                                                    name: "p".into(),
+                                                    mutable: false,
+                                                },
+                                                span: pat_span,
+                                            }],
+                                        },
+                                        span: Span::new(5, 12),
+                                    },
+                                    guard: None,
+                                    body: Expr {
+                                        id: 6,
+                                        kind: ExprKind::BlockExpr(Block {
+                                            stmts: vec![
+                                                Stmt {
+                                                    kind: StmtKind::Expr(Expr {
+                                                        id: 3,
+                                                        kind: ExprKind::Call {
+                                                            callee: "consume".to_string(),
+                                                            type_args: Vec::new(),
+                                                            args: vec![Expr {
+                                                                id: 2,
+                                                                kind: ExprKind::Ident("p".to_string()),
+                                                                span: Span::new(20, 21),
+                                                            }],
+                                                        },
+                                                        span: Span::new(15, 22),
+                                                    }),
+                                                    span: Span::new(15, 22),
+                                                },
+                                                Stmt {
+                                                    kind: StmtKind::Expr(Expr {
+                                                        id: 5,
+                                                        kind: ExprKind::Call {
+                                                            callee: "consume".to_string(),
+                                                            type_args: Vec::new(),
+                                                            args: vec![Expr {
+                                                                id: 4,
+                                                                kind: ExprKind::Ident("p".to_string()),
+                                                                span: Span::new(30, 31),
+                                                            }],
+                                                        },
+                                                        span: Span::new(25, 32),
+                                                    }),
+                                                    span: Span::new(25, 32),
+                                                },
+                                            ],
+                                            tail_expr: None,
+                                            span: Span::new(14, 33),
+                                        }),
+                                        span: Span::new(14, 33),
+                                    },
+                                    span: Span::new(5, 33),
+                                }],
+                            },
+                            span: Span::new(0, 35),
+                        }),
+                        span: Span::new(0, 35),
+                    }],
+                    tail_expr: None,
+                    span: Span::new(0, 35),
+                },
+                span: Span::new(0, 35),
+            })],
+        };
+
+        let errs = check_borrows(&prog, &typed).expect_err("expected E0301 use-after-move");
+        assert!(
+            errs.iter().any(|d| d.code == "E0301"),
+            "expected E0301, got: {:?}",
+            errs
+        );
+    }
 }
