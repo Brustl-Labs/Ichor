@@ -26,6 +26,7 @@ python3 tools/spec_check.py --json
 | `08_header_closures` | Ch. 2.7 & 9.1 — Unambiguous trailing closures in `if`, `while`, `for`, and `match` headers |
 | `09_control_flow_and_patterns` | Ch. 9 — Control flow, exhaustive `match` patterns, guards, ranges, or-patterns, `unsafe`, `async`/`await` |
 | `10_collections_and_iterators` | Ch. 10 — Borrow-by-default `Vec.get`/`Map.get`, `Vec.iter()`/`Map.iter()`, explicit `*_cloned` |
+| `11_concurrency` | Concurrency Spec — `unsafe impl`, negative marker traits `impl !Trait for Type`, structured `scope { ... }` blocks |
 
 ## Fixture Header Convention
 

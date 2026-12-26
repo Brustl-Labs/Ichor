@@ -1,0 +1,11 @@
+// Positive fixture: Chapter 3 — `use` import alias and EOF glob import without trailing `;`.
+
+use std::collections::Vec
+use std::collections::{Map, Set}
+use std::io::File as IoFile
+
+fn helper(x: i64) -> i64 {
+    x + 1
+}
+
+import std::simd::*

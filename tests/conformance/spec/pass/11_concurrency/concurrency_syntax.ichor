@@ -1,0 +1,30 @@
+// Positive fixture: Concurrency Spec — `unsafe impl`, negative marker traits `impl !Trait for Type`,
+// and structured `scope { ... }` blocks alongside `scope` used as a normal identifier.
+
+struct SingleThreadedCell {
+    val: i64,
+}
+
+impl !Sync for SingleThreadedCell {}
+
+struct SyncHandle {
+    raw: *const i64,
+}
+
+// SAFETY: Spec syntax fixture demonstrating audited `unsafe impl` marker overrides.
+unsafe impl Send for SyncHandle {}
+unsafe impl Sync for SyncHandle {}
+
+fn worker(x: &i64) -> i64 {
+    *x + 1
+}
+
+fn run_concurrency_syntax() -> i64 {
+    let scope = 42
+    let data = scope
+    scope {
+        spawn_scoped(worker, &data);
+        spawn_scoped(worker, &data);
+    }
+    scope
+}
