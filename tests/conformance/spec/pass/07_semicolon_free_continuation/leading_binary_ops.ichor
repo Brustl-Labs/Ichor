@@ -1,0 +1,27 @@
+// Positive fixture: Chapter 2.6 — Leading binary operator continuations (`||`, `&&`, `+`, `|`).
+
+fn leading_continuations(a: bool, b: bool, c: bool, x: i64, y: i64, z: i64) -> i64 {
+    let any_true = a
+        || b
+        || c
+
+    let all_true = a
+        && b
+        && c
+
+    let sum = x
+        + y
+        + z
+
+    let bits = (x << 8)
+        | (y << 4)
+        | z
+
+    if any_true
+        || all_true
+    {
+        sum + bits
+    } else {
+        0
+    }
+}

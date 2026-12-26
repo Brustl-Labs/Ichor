@@ -77,6 +77,45 @@ class SpecCheckTests(unittest.TestCase):
         iter_rparen = rparen_indices[1]
         self.assertEqual(kinds[iter_rparen + 1], "DOT")
 
+    def test_lexer_scope_open_disambiguation(self) -> None:
+        toks = sc.lex_ichor("fn f() { let scope = 1\n scope { work() }\n if scope { done() } }")
+        kinds = [(t.kind, t.lexeme) for t in toks]
+        # `let scope = 1` keeps `scope` as IDENT
+        self.assertIn(("IDENT", "scope"), kinds)
+        # `scope { work() }` emits SCOPE_OPEN
+        self.assertEqual(sum(1 for k, _ in kinds if k == "SCOPE_OPEN"), 1)
+        # `if scope { done() }` keeps `scope` as IDENT (preceded by KW_IF)
+        if_idx = [i for i, (k, _) in enumerate(kinds) if k == "KW_IF"][0]
+        self.assertEqual(kinds[if_idx + 1], ("IDENT", "scope"))
+
+    def test_lexer_eof_glob_import_stmt_end(self) -> None:
+        toks = sc.lex_ichor("import std::simd::*")
+        kinds = [t.kind for t in toks]
+        self.assertEqual(kinds[-2:], ["STMT_END", sc.EOF_TOKEN])
+
+    def test_lexer_leading_binary_op_continuation_and_closures(self) -> None:
+        src = (
+            "fn f(a: bool, b: bool, x: i64, y: i64) -> i64 {\n"
+            "    if a\n"
+            "        || b\n"
+            "        && a\n"
+            "    {\n"
+            "        let s = x\n"
+            "            + y\n"
+            "            | 1\n"
+            "        let g = |v| v + s\n"
+            "        g(1)\n"
+            "    } else {\n"
+            "        0\n"
+            "    }\n"
+            "}\n"
+        )
+        toks = sc.lex_ichor(src)
+        kinds = [t.kind for t in toks]
+        for op in ("PIPE_PIPE", "AMP_AMP", "PLUS", "PIPE"):
+            idx = kinds.index(op)
+            self.assertNotEqual(kinds[idx - 1], "STMT_END", f"unexpected STMT_END before {op}")
+
     def test_ichor_grammar_is_zero_conflict_and_conformance_passes(self) -> None:
         grammar_text = (REPO_ROOT / "docs" / "grammar" / "ichor.ebnf").read_text(encoding="utf-8")
         grammar = sc.parse_ebnf(grammar_text)
@@ -89,9 +128,11 @@ class SpecCheckTests(unittest.TestCase):
         conf = sc.run_conformance(REPO_ROOT, table)
         self.assertEqual(conf["coverage_gaps"], [], f"Coverage gaps: {conf['coverage_gaps']}")
         self.assertEqual(conf["failures"], [], f"Conformance failures: {conf['failures']}")
-        self.assertGreaterEqual(conf["pass_total"], 10)
-        self.assertGreaterEqual(conf["fail_total"], 10)
-        self.assertGreaterEqual(conf["compat_total"], 30)
+        self.assertGreaterEqual(conf["pass_total"], 15)
+        self.assertGreaterEqual(conf["fail_total"], 19)
+        self.assertGreaterEqual(conf["compat_total"], 158)
+        self.assertEqual(conf["doc_ok"], conf["doc_total"])
+        self.assertEqual(conf["doc_total"], 19)
 
 
 if __name__ == "__main__":
