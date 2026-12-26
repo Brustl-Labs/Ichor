@@ -2275,9 +2275,14 @@ pub fn compile_via_llvm(
     }
 
     let link_start = std::time::Instant::now();
+    let link_driver = if lto == LtoMode::None && !matches!(pgo, PgoMode::Generate(_)) {
+        crate::linker::find_link_driver(resolved_linker)
+    } else {
+        "clang"
+    };
     let link_args =
-        resolved_linker.build_driver_link_args("clang", crate::linker::default_link_threads());
-    let mut link_cmd = Command::new("clang");
+        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
+    let mut link_cmd = Command::new(link_driver);
     if lto == LtoMode::Thin {
         link_cmd.arg("-flto=thin");
     }
@@ -2301,7 +2306,8 @@ pub fn compile_via_llvm(
         Ok(out) => Err(Diagnostic::error(
             "E0411",
             format!(
-                "LLVM backend linking failed (clang with {}): {}",
+                "LLVM backend linking failed ({} with {}): {}",
+                link_driver,
                 resolved_linker.display_name,
                 String::from_utf8_lossy(&out.stderr)
             ),
@@ -2309,7 +2315,10 @@ pub fn compile_via_llvm(
         )),
         Err(e) => Err(Diagnostic::error(
             "E0412",
-            format!("failed to invoke `clang` for LLVM IR linking: {}", e),
+            format!(
+                "failed to invoke `{}` for LLVM IR linking: {}",
+                link_driver, e
+            ),
             Span::dummy(),
         )),
     }

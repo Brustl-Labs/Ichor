@@ -1109,7 +1109,7 @@ pub fn compile_via_cranelift(
     let codegen_us = codegen_start.elapsed().as_micros();
 
     let link_start = std::time::Instant::now();
-    let driver = crate::linker::find_c_driver();
+    let driver = crate::linker::find_link_driver(resolved_linker);
     let link_args =
         resolved_linker.build_driver_link_args(driver, crate::linker::default_link_threads());
     let mut cmd = Command::new(driver);

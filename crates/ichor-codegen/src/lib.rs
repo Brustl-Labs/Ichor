@@ -14,7 +14,8 @@ use ichor_span::{Diagnostic, Span};
 
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
-    resolve_linker, LinkerKind, ResolvedLinker, TargetPlatform, LINKER_ENV_VAR,
+    find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
+    TargetPlatform, LINKER_ENV_VAR,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -922,9 +922,10 @@ pub fn compile_via_c(
     }
 
     let link_start = std::time::Instant::now();
+    let link_driver = crate::linker::find_link_driver(resolved_linker);
     let link_args =
-        resolved_linker.build_driver_link_args(compiler, crate::linker::default_link_threads());
-    let mut link_cmd = Command::new(compiler);
+        resolved_linker.build_driver_link_args(link_driver, crate::linker::default_link_threads());
+    let mut link_cmd = Command::new(link_driver);
     for arg in &link_args {
         link_cmd.arg(arg);
     }
@@ -942,7 +943,7 @@ pub fn compile_via_c(
             "E0402",
             format!(
                 "C backend linking failed ({} with {}): {}",
-                compiler,
+                link_driver,
                 resolved_linker.display_name,
                 String::from_utf8_lossy(&out.stderr)
             ),
@@ -950,7 +951,7 @@ pub fn compile_via_c(
         )),
         Err(e) => Err(Diagnostic::error(
             "E0403",
-            format!("failed to invoke C linker driver `{}`: {}", compiler, e),
+            format!("failed to invoke C linker driver `{}`: {}", link_driver, e),
             Span::dummy(),
         )),
     }

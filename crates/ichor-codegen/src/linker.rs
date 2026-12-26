@@ -99,6 +99,7 @@ pub struct ResolvedLinker {
     pub executable_path: PathBuf,
     pub platform: TargetPlatform,
     pub is_explicit: bool,
+    pub is_explicit_path: bool,
     pub fallback_warning: Option<String>,
 }
 
@@ -242,10 +243,56 @@ pub fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Finds a C compiler driver (`clang`, `cc`, `gcc`) via fast `PATH` lookup.
-/// Prefers `clang` because it supports `--ld-path=` and all `-fuse-ld=` targets cleanly.
+/// Prefers `clang` for C compilation where consistent diagnostics and flags are desired.
 pub fn find_c_driver() -> &'static str {
     for cc in ["clang", "cc", "gcc"] {
         if find_in_path(cc).is_some() {
+            return cc;
+        }
+    }
+    "cc"
+}
+
+/// Selects the fastest compatible C linker driver for `resolved`.
+///
+/// On Linux, `cc` / `gcc` has ~25-35ms lower process-startup latency than `clang`, which
+/// matters significantly for sub-100ms debug builds. We prefer `cc` / `gcc` whenever the
+/// resolved linker has a standard `-fuse-ld=<name>` alias and its corresponding `ld.<name>`
+/// binary is present on `PATH`, and prefer `clang` when `--ld-path=<path>` is required
+/// (explicit path overrides, custom linkers, or missing `ld.<name>` symlinks).
+pub fn find_link_driver(resolved: &ResolvedLinker) -> &'static str {
+    find_link_driver_with_lookup(resolved, find_in_path)
+}
+
+/// Testable core of `find_link_driver` accepting an injectable `PATH` lookup function.
+pub fn find_link_driver_with_lookup<F>(resolved: &ResolvedLinker, path_lookup: F) -> &'static str
+where
+    F: Fn(&str) -> Option<PathBuf>,
+{
+    let prefer_clang = match resolved.platform {
+        TargetPlatform::Linux => {
+            if resolved.is_explicit_path || matches!(resolved.kind, LinkerKind::Custom(_)) {
+                true
+            } else {
+                match resolved.kind {
+                    LinkerKind::Mold => path_lookup("ld.mold").is_none(),
+                    LinkerKind::Lld => path_lookup("ld.lld").is_none(),
+                    LinkerKind::Gold | LinkerKind::Bfd => false,
+                    _ => true,
+                }
+            }
+        }
+        _ => true,
+    };
+
+    let candidates: [&str; 3] = if prefer_clang {
+        ["clang", "cc", "gcc"]
+    } else {
+        ["cc", "gcc", "clang"]
+    };
+
+    for cc in candidates {
+        if path_lookup(cc).is_some() {
             return cc;
         }
     }
@@ -352,6 +399,7 @@ where
                 executable_path: p,
                 platform,
                 is_explicit: true,
+                is_explicit_path: true,
                 fallback_warning: None,
             });
         }
@@ -370,6 +418,7 @@ where
                     executable_path: found_path,
                     platform,
                     is_explicit: true,
+                    is_explicit_path: false,
                     fallback_warning: None,
                 });
             }
@@ -406,6 +455,7 @@ where
             executable_path: path,
             platform: TargetPlatform::Linux,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -418,6 +468,7 @@ where
                 executable_path: path,
                 platform: TargetPlatform::Linux,
                 is_explicit: false,
+                is_explicit_path: false,
                 fallback_warning: None,
             });
         }
@@ -430,6 +481,7 @@ where
             executable_path: path,
             platform: TargetPlatform::Linux,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -442,6 +494,7 @@ where
                 executable_path: path,
                 platform: TargetPlatform::Linux,
                 is_explicit: false,
+                is_explicit_path: false,
                 fallback_warning: Some(
                     "warning: fast linker (`mold` or `lld`) not found; falling back to `ld.bfd` (install `mold` or `lld` for faster linking)"
                         .to_string(),
@@ -469,6 +522,7 @@ where
             executable_path: path,
             platform: TargetPlatform::MacOs,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -479,6 +533,7 @@ where
             executable_path: path,
             platform: TargetPlatform::MacOs,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -489,6 +544,7 @@ where
             executable_path: path,
             platform: TargetPlatform::MacOs,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -512,6 +568,7 @@ where
                 executable_path: path,
                 platform: TargetPlatform::Windows,
                 is_explicit: false,
+                is_explicit_path: false,
                 fallback_warning: None,
             });
         }
@@ -523,6 +580,7 @@ where
             executable_path: path,
             platform: TargetPlatform::Windows,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -547,6 +605,7 @@ where
             executable_path: path,
             platform,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -557,6 +616,7 @@ where
             executable_path: path,
             platform,
             is_explicit: false,
+            is_explicit_path: false,
             fallback_warning: None,
         });
     }
@@ -805,6 +865,51 @@ mod tests {
         assert_eq!(
             win.build_driver_link_args("clang", 8),
             vec!["-fuse-ld=lld", "-Wl,/threads:8"]
+        );
+    }
+
+    #[test]
+    fn link_driver_prefers_cc_for_standard_linux_linkers_and_clang_for_custom_paths() {
+        let mold = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["mold", "ld.mold"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            find_link_driver_with_lookup(&mold, mock_lookup(&["cc", "clang", "ld.mold"])),
+            "cc"
+        );
+        // Without ld.mold in PATH, fall back to preferring clang
+        assert_eq!(
+            find_link_driver_with_lookup(&mold, mock_lookup(&["cc", "clang", "mold"])),
+            "clang"
+        );
+
+        let gold = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            None,
+            mock_lookup(&["ld.gold"]),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            find_link_driver_with_lookup(&gold, mock_lookup(&["cc", "clang"])),
+            "cc"
+        );
+
+        let explicit_path = discover_linker_with_lookup(
+            TargetPlatform::Linux,
+            Some("/opt/custom/bin/mold"),
+            mock_lookup(&[]),
+            |p| p == Path::new("/opt/custom/bin/mold"),
+        )
+        .unwrap();
+        assert!(explicit_path.is_explicit_path);
+        assert_eq!(
+            find_link_driver_with_lookup(&explicit_path, mock_lookup(&["cc", "clang", "ld.mold"])),
+            "clang"
         );
     }
 }
