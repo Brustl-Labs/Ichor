@@ -177,12 +177,21 @@ pub fn emit_elf64_bytes(mir: &MirProgram) -> Result<Vec<u8>, Diagnostic> {
     emit_rt_print_bool(&mut asm, false);
     let rt_println_bool = asm.pos();
     emit_rt_print_bool(&mut asm, true);
+    let rt_assert = asm.pos();
+    emit_rt_assert(&mut asm);
+    let rt_assert_eq = asm.pos();
+    emit_rt_assert_eq(&mut asm);
+    let rt_panic = asm.pos();
+    emit_rt_panic(&mut asm, b"explicit panic\n");
 
     let mut fn_offsets: HashMap<String, usize> = HashMap::new();
     fn_offsets.insert("print_i64".into(), rt_print_i64);
     fn_offsets.insert("println_i64".into(), rt_println_i64);
     fn_offsets.insert("print_bool".into(), rt_print_bool);
     fn_offsets.insert("println_bool".into(), rt_println_bool);
+    fn_offsets.insert("assert".into(), rt_assert);
+    fn_offsets.insert("assert_eq".into(), rt_assert_eq);
+    fn_offsets.insert("panic".into(), rt_panic);
 
     if uses_heap {
         let rt_alloc = asm.pos();
@@ -1969,7 +1978,9 @@ fn emit_load_operand_into(
     match op {
         Operand::ConstInt(v, _) => asm.emit_mov_r_imm64(dst, *v as u64),
         Operand::ConstBool(b) => asm.emit_mov_r_imm64(dst, if *b { 1 } else { 0 }),
-        Operand::Unit | Operand::ConstFloat(_, _) => asm.emit_xor_r32_r32(dst, dst),
+        Operand::Unit | Operand::ConstFloat(_, _) | Operand::ConstStr(_) => {
+            asm.emit_xor_r32_r32(dst, dst)
+        }
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),
             Loc::Stack(off) => asm.emit_mov_r_mem(dst, Reg::Rbp, off),
@@ -2204,6 +2215,46 @@ fn emit_rt_print_i64(asm: &mut X64Emitter, newline: bool) {
 
     // epilogue
     asm.emit(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+}
+
+fn emit_rt_panic(asm: &mut X64Emitter, msg: &[u8]) {
+    // push rbp; mov rbp, rsp; sub rsp, 48
+    asm.emit(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x30]);
+    for (i, &b) in msg.iter().enumerate() {
+        let disp = (-(48 - i as i8)) as u8;
+        asm.emit(&[0xC6, 0x45, disp, b]);
+    }
+    // lea rsi, [rbp - 48]
+    asm.emit(&[0x48, 0x8D, 0x75, 0xD0]);
+    // sys_write(2, rsi, msg.len())
+    asm.emit_mov_r_imm64(Reg::Rax, 1);
+    asm.emit_mov_r_imm64(Reg::Rdi, 2);
+    asm.emit_mov_r_imm64(Reg::Rdx, msg.len() as u64);
+    asm.emit(&[0x0F, 0x05]);
+    // sys_exit(101)
+    asm.emit_mov_r_imm64(Reg::Rax, 60);
+    asm.emit_mov_r_imm64(Reg::Rdi, 101);
+    asm.emit(&[0x0F, 0x05]);
+}
+
+fn emit_rt_assert(asm: &mut X64Emitter) {
+    // test rdi, rdi; jnz .ok
+    asm.emit(&[0x48, 0x85, 0xFF]);
+    let jnz_ok = asm.emit_jcc_placeholder(0x85);
+    emit_rt_panic(asm, b"assertion failed\n");
+    let ok_pos = asm.pos();
+    asm.patch_rel32(jnz_ok, ok_pos);
+    asm.emit(&[0xC3]); // ret
+}
+
+fn emit_rt_assert_eq(asm: &mut X64Emitter) {
+    // cmp rdi, rsi; je .ok
+    asm.emit(&[0x48, 0x39, 0xF7]);
+    let je_ok = asm.emit_jcc_placeholder(0x84);
+    emit_rt_panic(asm, b"assertion failed: left != right\n");
+    let ok_pos = asm.pos();
+    asm.patch_rel32(je_ok, ok_pos);
+    asm.emit(&[0xC3]); // ret
 }
 
 fn emit_rt_print_bool(asm: &mut X64Emitter, newline: bool) {

@@ -1,9 +1,12 @@
 pub mod guide;
 pub mod inspect;
 pub mod scaffold;
+pub mod test_runner;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use guide::{
@@ -20,12 +23,18 @@ pub use scaffold::{
     format_new_project_summary, scaffold_new_project, NewProjectOptions, NewProjectResult,
     ScaffoldMode,
 };
+pub use test_runner::{
+    render_test_report_json, render_test_report_pretty, run_tests, TestCaseResult, TestCaseStatus,
+    TestOutputFormat, TestRunError, TestRunOptions, TestRunReport, TestRunSummary, TestTarget,
+};
 
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
-    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once,
-    parse_target_feature, resolve_linker, Backend, CodegenOptions, CodegenResult, LinkerKind,
-    LtoMode, PgoMode, ResolvedLinker, TargetConfig, TargetPlatform, LINKER_ENV_VAR,
+    compile_module_to_object, cranelift_supports_mir, default_link_threads,
+    discover_linker_with_lookup, emit_fallback_warning_once, link_objects_via_cranelift,
+    mir_uses_c_runtime_intrinsics, parse_target_feature, resolve_linker, Backend, CodegenOptions,
+    CodegenResult, ExternalFnSig, LinkerKind, LtoMode, PgoMode, ResolvedLinker, TargetConfig,
+    TargetPlatform, LINKER_ENV_VAR,
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
@@ -35,8 +44,8 @@ pub use ichor_manifest::{
     ResolveOptions, ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
 pub use ichor_query::{
-    check_project_incremental, FrontendCheckOptions, FrontendCheckOutput, IncrementalFrontend,
-    ModuleId, QueryKey, QueryStats,
+    check_project_incremental, Fingerprint, FrontendCheckOptions, FrontendCheckOutput, Hasher128,
+    IncrementalFrontend, ModuleId, QueryKey, QueryStats,
 };
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
@@ -141,13 +150,16 @@ pub struct CompileOptions {
     /// Optional explicit linker override (`--linker=<name|path>`).
     /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
     pub linker: Option<String>,
+    /// When `false` (default for `ichor build`/`ichor run`), `#[test]` functions and
+    /// test-only imports (`#[cfg(test)]`/`#[test]`) are stripped from compiled outputs.
+    pub test_mode: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             emit: EmitKind::Binary,
             output_path: None,
             cache_dir: None,
@@ -155,6 +167,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            test_mode: false,
         }
     }
 }
@@ -171,6 +184,8 @@ pub struct PhaseTimings {
     pub linker_used: Option<String>,
     pub total_us: u128,
     pub cache_hit: bool,
+    pub modules_cached: usize,
+    pub modules_recompiled: usize,
 }
 
 impl PhaseTimings {
@@ -181,9 +196,17 @@ impl PhaseTimings {
                 self.total_us as f64 / 1000.0
             );
         }
+        let mod_suffix = if self.modules_cached + self.modules_recompiled > 0 {
+            format!(
+                " (modules: cached={} recompiled={})",
+                self.modules_cached, self.modules_recompiled
+            )
+        } else {
+            String::new()
+        };
         if let Some(ref linker) = self.linker_used {
             return format!(
-                "timings: lex={:.3}ms parse={:.3}ms typeck={:.3}ms borrowck={:.3}ms mir={:.3}ms codegen={:.3}ms link={:.3}ms (linker={}) total={:.3}ms",
+                "timings: lex={:.3}ms parse={:.3}ms typeck={:.3}ms borrowck={:.3}ms mir={:.3}ms codegen={:.3}ms link={:.3}ms (linker={}) total={:.3}ms{}",
                 self.lex_us as f64 / 1000.0,
                 self.parse_us as f64 / 1000.0,
                 self.typeck_us as f64 / 1000.0,
@@ -193,10 +216,11 @@ impl PhaseTimings {
                 self.link_us as f64 / 1000.0,
                 linker,
                 self.total_us as f64 / 1000.0,
+                mod_suffix,
             );
         }
         format!(
-            "timings: lex={:.3}ms parse={:.3}ms typeck={:.3}ms borrowck={:.3}ms mir={:.3}ms codegen={:.3}ms total={:.3}ms",
+            "timings: lex={:.3}ms parse={:.3}ms typeck={:.3}ms borrowck={:.3}ms mir={:.3}ms codegen={:.3}ms total={:.3}ms{}",
             self.lex_us as f64 / 1000.0,
             self.parse_us as f64 / 1000.0,
             self.typeck_us as f64 / 1000.0,
@@ -204,6 +228,7 @@ impl PhaseTimings {
             self.mir_us as f64 / 1000.0,
             self.codegen_us as f64 / 1000.0,
             self.total_us as f64 / 1000.0,
+            mod_suffix,
         )
     }
 }
@@ -218,9 +243,9 @@ pub struct CompileResult {
 
 /// Per-item provenance tracking for capability enforcement and multi-file diagnostics.
 #[derive(Debug, Clone)]
-struct ItemOrigin {
-    file_path: String,
-    is_std: bool,
+pub(crate) struct ItemOrigin {
+    pub(crate) file_path: String,
+    pub(crate) is_std: bool,
 }
 
 /// Resolves a module path like `["std", "alloc", "allocator"]` or `["dep_pkg", "sub"]`
@@ -327,9 +352,13 @@ fn resolve_import_path(
 
 /// Recursively loads, lexes, parses, and merges a `.ichor` file and all its transitive `import`s,
 /// tracking per-item source file origin for capability checking.
-fn load_program_with_imports(
+///
+/// When `include_tests` is `false`, `#[test]` functions and test-only imports (`#[cfg(test)]` /
+/// `#[test]`) are stripped before returning so standard builds carry zero test overhead.
+pub(crate) fn load_program_with_imports(
     entry_path: &Path,
     graph: Option<&PackageGraph>,
+    include_tests: bool,
     timings: &mut PhaseTimings,
 ) -> Result<(Program, Vec<ItemOrigin>, String), Vec<Diagnostic>> {
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -343,6 +372,7 @@ fn load_program_with_imports(
     fn visit(
         file_path: &Path,
         is_std: bool,
+        include_tests: bool,
         graph: Option<&PackageGraph>,
         visited: &mut HashSet<PathBuf>,
         active_stack: &mut HashSet<PathBuf>,
@@ -398,6 +428,9 @@ fn load_program_with_imports(
         for item in prog.items {
             match item {
                 Item::Import(imp) => {
+                    if !include_tests && imp.is_test_only() {
+                        continue;
+                    }
                     let target_is_std =
                         is_std || imp.path.first().map(|s| s.as_str()) == Some("std");
                     let target = resolve_import_path(file_path, &imp.path, imp.span, graph)
@@ -405,6 +438,7 @@ fn load_program_with_imports(
                     visit(
                         &target,
                         target_is_std,
+                        include_tests,
                         graph,
                         visited,
                         active_stack,
@@ -414,6 +448,12 @@ fn load_program_with_imports(
                         combined_source,
                         timings,
                     )?;
+                }
+                Item::Function(f) => {
+                    if !include_tests && f.is_test_only() {
+                        continue;
+                    }
+                    own_items.push(Item::Function(f));
                 }
                 other => own_items.push(other),
             }
@@ -434,6 +474,7 @@ fn load_program_with_imports(
     visit(
         entry_path,
         false,
+        include_tests,
         graph,
         &mut visited,
         &mut active_stack,
@@ -449,7 +490,7 @@ fn load_program_with_imports(
 
 /// Verifies manifest-level and AST-level capabilities for all loaded items against the
 /// resolved `PackageGraph`.
-fn check_program_capabilities(
+pub(crate) fn check_program_capabilities(
     ast: &Program,
     origins: &[ItemOrigin],
     graph: &PackageGraph,
@@ -1084,6 +1125,8 @@ pub fn check_file_with_cache(
         linker_used: None,
         total_us: out.timings.total_us,
         cache_hit: false,
+        modules_cached: 0,
+        modules_recompiled: 0,
     };
     if out.diagnostics.is_empty() {
         Ok((timings, out.stats))
@@ -1111,7 +1154,7 @@ pub fn check_file_incremental(
     check_project_incremental(path, &resolver, &query_opts)
 }
 
-fn check_file_with_graph_and_options(
+pub(crate) fn check_file_with_graph_and_options(
     path: &Path,
     graph: Option<&PackageGraph>,
     options: &CheckOptions,
@@ -1167,7 +1210,7 @@ pub fn compile_file(
     compile_file_with_graph(path, options, graph.as_ref())
 }
 
-fn compile_file_with_graph(
+pub(crate) fn compile_file_with_graph(
     path: &Path,
     options: &CompileOptions,
     graph: Option<&PackageGraph>,
@@ -1182,13 +1225,36 @@ fn compile_file_with_graph(
         return compile_source(&src, options);
     }
 
-    let (ast, origins, combined_source) = load_program_with_imports(path, graph, &mut timings)?;
+    let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
+
+    // Module-level incremental MIR & Cranelift `.o` cache path for `--dev --cache`
+    // (`--dev` defaults to `Backend::Auto` + `opt_level == 0`, and explicit `--backend=cranelift` is also supported).
+    let use_incremental_cranelift = options.emit == EmitKind::Binary
+        && options.cache_dir.is_some()
+        && !options.test_mode
+        && (options.backend == Backend::Cranelift
+            || (options.backend == Backend::Auto
+                && options.opt_level == 0
+                && options.target.target_cpu.is_none()
+                && options.target.target_features.is_empty()));
+    if use_incremental_cranelift {
+        if let Some(res) = try_compile_incremental_cranelift(
+            path,
+            options,
+            graph,
+            effective_linker.as_deref(),
+            total_start,
+        )? {
+            return Ok(res);
+        }
+    }
+
+    let (ast, origins, combined_source) =
+        load_program_with_imports(path, graph, options.test_mode, &mut timings)?;
 
     if let Some(g) = graph {
         check_program_capabilities(&ast, &origins, g)?;
     }
-
-    let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), graph);
 
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
@@ -1342,6 +1408,546 @@ fn compile_file_with_graph(
     })
 }
 
+fn is_valid_cached_object(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 64 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_err() {
+            return false;
+        }
+        magic == [0x7f, b'E', b'L', b'F']
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("obj.o");
+    let tmp = dest.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, tid));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn hash_backend_opt_target(
+    h: &mut Hasher128,
+    backend: Backend,
+    opt_level: u8,
+    target: &TargetConfig,
+) {
+    let b_tag: u64 = match backend {
+        Backend::Native => 1,
+        Backend::C => 2,
+        Backend::Auto => 3,
+        Backend::Cranelift => 4,
+        Backend::Llvm => 5,
+    };
+    h.write_u64(b_tag);
+    h.write_u8(opt_level);
+    h.write_bool(target.target_cpu.is_some());
+    if let Some(cpu) = &target.target_cpu {
+        h.write_str(cpu);
+    }
+    h.write_usize(target.target_features.len());
+    for feat in &target.target_features {
+        h.write_str(feat);
+    }
+    h.write_bool(target.fast_math);
+}
+
+fn compute_incremental_full_bin_key(
+    frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
+    compiler_version: &str,
+    backend: Backend,
+    opt_level: u8,
+    target: &TargetConfig,
+    linker: Option<&str>,
+) -> u64 {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-full-bin-v1");
+    h.write_str(compiler_version);
+    h.write_usize(topo_order.len());
+    for &mid in topo_order {
+        if let Some(p) = frontend.module_path_str(mid) {
+            h.write_str(&p);
+        }
+        let fp = frontend
+            .module_source_fingerprint(mid)
+            .unwrap_or(Fingerprint::ZERO);
+        h.write_fingerprint(fp);
+    }
+    hash_backend_opt_target(&mut h, backend, opt_level, target);
+    h.write_bool(linker.is_some());
+    if let Some(l) = linker {
+        h.write_str(l);
+    }
+    let fp = h.finish();
+    fp.0 ^ fp.1
+}
+
+fn compute_global_sig_fingerprint(
+    frontend: &IncrementalFrontend,
+    entry_id: ModuleId,
+    topo_order: &[ModuleId],
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-global-sig-v1");
+    let nr_fp = frontend
+        .name_resolution_fingerprint(entry_id)
+        .unwrap_or(Fingerprint::ZERO);
+    h.write_fingerprint(nr_fp);
+    h.write_usize(topo_order.len());
+    for &mid in topo_order {
+        if let Some(p) = frontend.module_path_str(mid) {
+            h.write_str(&p);
+        }
+        let sig_fp = frontend
+            .module_signature_fingerprint(mid)
+            .unwrap_or(Fingerprint::ZERO);
+        h.write_fingerprint(sig_fp);
+    }
+    h.finish()
+}
+
+fn compute_module_object_key(
+    compiler_version: &str,
+    module_path: &str,
+    source_fp: Fingerprint,
+    global_sig_fp: Fingerprint,
+    backend: Backend,
+    opt_level: u8,
+    target: &TargetConfig,
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-clif-obj-v1");
+    h.write_str(compiler_version);
+    h.write_str(module_path);
+    h.write_fingerprint(source_fp);
+    h.write_fingerprint(global_sig_fp);
+    hash_backend_opt_target(&mut h, backend, opt_level, target);
+    h.finish()
+}
+
+fn check_incremental_capabilities(
+    frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
+    std_paths: &HashSet<PathBuf>,
+    graph: &PackageGraph,
+) -> Result<(), Vec<Diagnostic>> {
+    let mut diags = ichor_manifest::check_manifest_capability_grants(graph);
+    let mut extern_fn_names: HashSet<String> = HashSet::new();
+    let mut module_asts = Vec::with_capacity(topo_order.len());
+
+    for &mid in topo_order {
+        if let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) {
+            for item in &ast.items {
+                if let Item::ExternFn(ef) = item {
+                    extern_fn_names.insert(ef.name.clone());
+                }
+            }
+            module_asts.push((mid, ast));
+        }
+    }
+
+    for (mid, ast) in module_asts {
+        let Some(mod_path_str) = frontend.module_path_str(mid) else {
+            continue;
+        };
+        let mod_path = Path::new(&mod_path_str);
+        if std_paths.contains(mod_path) {
+            continue;
+        }
+        if let Some(pkg) = graph.owner_of_file(mod_path) {
+            for item in &ast.items {
+                ichor_manifest::check_item_capabilities(
+                    item,
+                    pkg,
+                    &mod_path_str,
+                    &extern_fn_names,
+                    &mut diags,
+                );
+            }
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_single_module_object(
+    frontend: &IncrementalFrontend,
+    mid: ModuleId,
+    obj_path: &Path,
+    typed_skeleton: &ichor_typeck::TypedProgram,
+    external_fns: &[ExternalFnSig],
+    opt_level: u8,
+    mir_us: &AtomicU64,
+    codegen_us: &AtomicU64,
+) -> Result<bool, Diagnostic> {
+    let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) else {
+        return Ok(false);
+    };
+    let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+    let mod_typed = ichor_typeck::TypedProgram {
+        structs: typed_skeleton.structs.clone(),
+        functions: typed_skeleton.functions.clone(),
+        statics: typed_skeleton.statics.clone(),
+        trait_impls: typed_skeleton.trait_impls.clone(),
+        expr_types,
+    };
+
+    let t_mir = Instant::now();
+    let mut mir = ichor_mir::lower_program(&ast, &mod_typed);
+    if opt_level > 0 {
+        ichor_mir::optimize_mir(&mut mir);
+    }
+    mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    if mir_uses_c_runtime_intrinsics(&mir) || !cranelift_supports_mir(&mir) {
+        return Ok(false);
+    }
+
+    let t_cg = Instant::now();
+    let obj_bytes = compile_module_to_object(&mir, external_fns, opt_level)?;
+    write_file_atomic(obj_path, &obj_bytes).map_err(|e| {
+        Diagnostic::error(
+            "E0433",
+            format!("failed to write cached Cranelift object file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+    codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_dirty_module_objects(
+    frontend: &IncrementalFrontend,
+    dirty: &[(ModuleId, PathBuf)],
+    typed_skeleton: &ichor_typeck::TypedProgram,
+    external_fns: &[ExternalFnSig],
+    opt_level: u8,
+    mir_us: &AtomicU64,
+    codegen_us: &AtomicU64,
+) -> Result<bool, Vec<Diagnostic>> {
+    if dirty.is_empty() {
+        return Ok(true);
+    }
+    if dirty.len() == 1 {
+        let (mid, ref obj_path) = dirty[0];
+        return compile_single_module_object(
+            frontend,
+            mid,
+            obj_path,
+            typed_skeleton,
+            external_fns,
+            opt_level,
+            mir_us,
+            codegen_us,
+        )
+        .map_err(|d| vec![d]);
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(dirty.len());
+    let chunk_size = (dirty.len() + num_threads - 1) / num_threads;
+
+    let results: Vec<Result<bool, Diagnostic>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in dirty.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut chunk_res = Vec::with_capacity(chunk.len());
+                for (mid, obj_path) in chunk {
+                    chunk_res.push(compile_single_module_object(
+                        frontend,
+                        *mid,
+                        obj_path,
+                        typed_skeleton,
+                        external_fns,
+                        opt_level,
+                        mir_us,
+                        codegen_us,
+                    ));
+                }
+                chunk_res
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+
+    let mut all_supported = true;
+    for r in results {
+        match r {
+            Ok(true) => {}
+            Ok(false) => all_supported = false,
+            Err(d) => return Err(vec![d]),
+        }
+    }
+    Ok(all_supported)
+}
+
+/// Attempts module-level incremental MIR lowering and per-module Cranelift `.o` caching
+/// backed by `ichor-query`. Returns `Ok(None)` to fall back cleanly to the whole-program
+/// pipeline when C runtime intrinsics, `extern`/`static`, `async fn`, or SIMD features require it.
+fn try_compile_incremental_cranelift(
+    path: &Path,
+    options: &CompileOptions,
+    graph: Option<&PackageGraph>,
+    effective_linker: Option<&str>,
+    total_start: Instant,
+) -> Result<Option<CompileResult>, Vec<Diagnostic>> {
+    // Validate linker override upfront so invalid linkers consistently fail with E0436.
+    let resolved_linker = resolve_linker(effective_linker).map_err(|d| vec![d])?;
+    emit_fallback_warning_once(&resolved_linker);
+
+    let cache_dir = options.cache_dir.as_ref().expect("cache_dir checked");
+    let out_path = options
+        .output_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("a.out"));
+    let compiler_version = active_toolchain_version().to_string();
+
+    let frontend = IncrementalFrontend::load_or_new(cache_dir, &compiler_version);
+    let query_opts = FrontendCheckOptions {
+        cache_dir: Some(cache_dir.clone()),
+        compiler_version: compiler_version.clone(),
+        max_errors_per_file: DEFAULT_MAX_ERRORS_PER_FILE,
+        parallel: true,
+    };
+
+    let std_paths = std::sync::RwLock::new(HashSet::<PathBuf>::new());
+    let resolver = |cur: &Path, mod_path: &[String], span: Span| {
+        let resolved = resolve_import_path(cur, mod_path, span, graph)?;
+        let cur_canon = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+        let parent_is_std = std_paths.read().unwrap().contains(&cur_canon);
+        if parent_is_std || mod_path.first().map(|s| s.as_str()) == Some("std") {
+            let target_canon =
+                std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+            std_paths.write().unwrap().insert(target_canon);
+        }
+        Ok(resolved)
+    };
+
+    let check_out = frontend.check_project(path, &resolver, &query_opts);
+    if !check_out.diagnostics.is_empty() {
+        let _ = frontend.save_to_dir(cache_dir);
+        return Err(check_out.diagnostics);
+    }
+
+    if let Some(g) = graph {
+        let std_set = std_paths.read().unwrap();
+        check_incremental_capabilities(&frontend, &check_out.topo_order, &std_set, g)?;
+    }
+
+    // Preserve zero-change full-binary cache fast path
+    let full_bin_key = compute_incremental_full_bin_key(
+        &frontend,
+        &check_out.topo_order,
+        &compiler_version,
+        options.backend,
+        options.opt_level,
+        &options.target,
+        effective_linker,
+    );
+    let cached_bin = cache_dir.join(format!("{:016x}.bin", full_bin_key));
+    if cached_bin.exists() && std::fs::copy(&cached_bin, &out_path).is_ok() {
+        let _ = frontend.save_to_dir(cache_dir);
+        let timings = PhaseTimings {
+            cache_hit: true,
+            total_us: total_start.elapsed().as_micros(),
+            ..Default::default()
+        };
+        return Ok(Some(CompileResult {
+            emitted_text: None,
+            output_binary: Some(out_path),
+            backend_used: Some(Backend::Cranelift),
+            timings,
+        }));
+    }
+
+    // Fall back cleanly if any module declares externs, statics, or async functions
+    if frontend.has_non_cranelift_signatures(&check_out.topo_order) {
+        return Ok(None);
+    }
+
+    let objects_dir = cache_dir.join("objects");
+    let _ = std::fs::create_dir_all(&objects_dir);
+
+    let global_sig_fp =
+        compute_global_sig_fingerprint(&frontend, check_out.entry_id, &check_out.topo_order);
+
+    let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
+    let mut dirty_modules: Vec<(ModuleId, PathBuf)> = Vec::new();
+    let mut cached_obj_paths: Vec<PathBuf> = Vec::new();
+
+    for &mid in &check_out.topo_order {
+        let mod_path = frontend.module_path_str(mid).unwrap_or_default();
+        let src_fp = frontend
+            .module_source_fingerprint(mid)
+            .unwrap_or(Fingerprint::ZERO);
+        let obj_key = compute_module_object_key(
+            &compiler_version,
+            &mod_path,
+            src_fp,
+            global_sig_fp,
+            options.backend,
+            options.opt_level,
+            &options.target,
+        );
+        let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
+        if is_valid_cached_object(&obj_path) {
+            cached_obj_paths.push(obj_path.clone());
+        } else {
+            dirty_modules.push((mid, obj_path.clone()));
+        }
+        all_modules.push((mid, obj_path));
+    }
+
+    let mut modules_cached = cached_obj_paths.len();
+    let mut modules_recompiled = dirty_modules.len();
+
+    let mir_us = AtomicU64::new(0);
+    let codegen_us = AtomicU64::new(0);
+
+    let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
+    let mut external_fns_opt: Option<Vec<ExternalFnSig>> = None;
+
+    if !dirty_modules.is_empty() {
+        let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
+        let external_fns: Vec<ExternalFnSig> = typed_skeleton
+            .functions
+            .values()
+            .map(|sig| ExternalFnSig {
+                name: sig.name.clone(),
+                params: sig.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
+                return_type: sig.return_type.clone(),
+            })
+            .collect();
+
+        let supported = compile_dirty_module_objects(
+            &frontend,
+            &dirty_modules,
+            &typed_skeleton,
+            &external_fns,
+            options.opt_level,
+            &mir_us,
+            &codegen_us,
+        )?;
+        if !supported {
+            return Ok(None);
+        }
+
+        typed_skeleton_opt = Some(typed_skeleton);
+        external_fns_opt = Some(external_fns);
+    }
+
+    let all_obj_paths: Vec<PathBuf> = all_modules.iter().map(|(_, p)| p.clone()).collect();
+    let link_us = match link_objects_via_cranelift(&all_obj_paths, &out_path, &resolved_linker) {
+        Ok(us) => us,
+        Err(first_err) if modules_cached > 0 => {
+            // Safe recovery if a cached `.o` was corrupted on disk despite header validation:
+            // invalidate cached objects, recompile all modules cleanly, and retry linking once.
+            for p in &cached_obj_paths {
+                let _ = std::fs::remove_file(p);
+            }
+            let typed_skeleton = typed_skeleton_opt
+                .unwrap_or_else(|| frontend.build_resolved_symbols(&check_out.topo_order));
+            let external_fns = external_fns_opt.unwrap_or_else(|| {
+                typed_skeleton
+                    .functions
+                    .values()
+                    .map(|sig| ExternalFnSig {
+                        name: sig.name.clone(),
+                        params: sig.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
+                        return_type: sig.return_type.clone(),
+                    })
+                    .collect()
+            });
+            let supported = compile_dirty_module_objects(
+                &frontend,
+                &all_modules,
+                &typed_skeleton,
+                &external_fns,
+                options.opt_level,
+                &mir_us,
+                &codegen_us,
+            )?;
+            if !supported {
+                return Ok(None);
+            }
+            modules_cached = 0;
+            modules_recompiled = all_modules.len();
+            link_objects_via_cranelift(&all_obj_paths, &out_path, &resolved_linker)
+                .map_err(|_| vec![first_err])?
+        }
+        Err(e) => return Err(vec![e]),
+    };
+
+    // Persist full-binary cache and query-cache.bin
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let _ = std::fs::copy(&out_path, &cached_bin);
+        let _ = frontend.save_to_dir(cache_dir);
+    }
+
+    let timings = PhaseTimings {
+        lex_us: check_out.timings.lex_us,
+        parse_us: check_out.timings.parse_us,
+        typeck_us: check_out.timings.typeck_us,
+        borrowck_us: check_out.timings.borrowck_us,
+        mir_us: mir_us.load(Ordering::Relaxed) as u128,
+        codegen_us: codegen_us.load(Ordering::Relaxed) as u128,
+        link_us,
+        linker_used: Some(resolved_linker.display_name),
+        total_us: total_start.elapsed().as_micros(),
+        cache_hit: false,
+        modules_cached,
+        modules_recompiled,
+    };
+
+    Ok(Some(CompileResult {
+        emitted_text: None,
+        output_binary: Some(out_path),
+        backend_used: Some(Backend::Cranelift),
+        timings,
+    }))
+}
+
 /// Runs only the static checking frontend (lex, parse, typeck, borrowck) with full error recovery.
 pub fn check_source(source: &str) -> Result<PhaseTimings, Vec<Diagnostic>> {
     check_source_impl(source, None, &CheckOptions::default())
@@ -1459,7 +2065,14 @@ pub fn compile_source(
     }
 
     let t = Instant::now();
-    let ast = ichor_parser::parse(&tokens)?;
+    let mut ast = ichor_parser::parse(&tokens)?;
+    if !options.test_mode {
+        ast.items.retain(|item| match item {
+            Item::Function(f) => !f.is_test_only(),
+            Item::Import(imp) => !imp.is_test_only(),
+            _ => true,
+        });
+    }
     timings.parse_us = t.elapsed().as_micros();
     if options.emit == EmitKind::Ast {
         timings.total_us = total_start.elapsed().as_micros();

@@ -71,6 +71,10 @@ cmd_test() {
     echo "==> [verify:test] Running compile-fail regression tests"
     python3 scripts/run_compile_fail.py --require-compiler
 
+    echo "==> [verify:test] Running golden UI regression suite (compile-pass, compile-fail, run-pass, run-fail)"
+    python3 scripts/run_ui_tests.py --require-compiler
+    python3 -m unittest -v scripts/test_ui_runner.py
+
     echo "==> [verify:test] Running normative grammar & conformance regression tests"
     python3 tools/spec_check.py
     python3 -m unittest -v tools/test_spec_check.py

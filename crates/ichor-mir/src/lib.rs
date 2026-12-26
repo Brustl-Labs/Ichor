@@ -145,6 +145,7 @@ pub enum Operand {
     ConstInt(i64, Type),
     ConstFloat(f64, Type),
     ConstBool(bool),
+    ConstStr(String),
     Unit,
     Copy(Place),
     Move(LocalId),
@@ -1182,6 +1183,7 @@ impl<'a> MirBuilder<'a> {
             ExprKind::IntLit(v) => Operand::ConstInt(*v, ty),
             ExprKind::FloatLit(v) => Operand::ConstFloat(*v, ty),
             ExprKind::BoolLit(b) => Operand::ConstBool(*b),
+            ExprKind::StringLit(s) => Operand::ConstStr(s.clone()),
             ExprKind::UnitLit | ExprKind::Error => Operand::Unit,
             ExprKind::Ident(name) => {
                 if let Some(lid) = self.lookup_var(name) {
@@ -1660,7 +1662,6 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             ExprKind::CharLit(c) => Operand::ConstInt(*c as i64, Type::Char),
-            ExprKind::StringLit(_) => Operand::ConstInt(0, ty),
             ExprKind::StringInterp { exprs, .. } => {
                 for e in exprs {
                     self.lower_expr(e);

@@ -1,7 +1,9 @@
 pub mod c_backend;
 pub mod cranelift_backend;
+pub mod ecosystem_runtime_c;
 pub mod linker;
 pub mod llvm_backend;
+pub mod rt_bridge_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
@@ -12,6 +14,9 @@ use std::time::Instant;
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
 
+pub use cranelift_backend::{
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+};
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
     find_link_driver, find_link_driver_with_lookup, resolve_linker, LinkerKind, ResolvedLinker,
@@ -109,7 +114,7 @@ impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
@@ -315,6 +320,11 @@ pub fn compile_to_executable(
     }
 }
 
+/// Returns `true` if `mir` requires C runtime intrinsics (`extern`, `static`, `RawPtr`, `mem_*`, `sys_*`, etc.).
+pub fn mir_uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
+    uses_c_runtime_intrinsics(mir)
+}
+
 fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
     if !mir.extern_fns.is_empty() || !mir.statics.is_empty() {
         return true;
@@ -327,18 +337,38 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
         }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
-                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("mem_")
-                        || callee.starts_with("sys_")
-                        || callee.starts_with("sync_")
-                        || callee.starts_with("task_rt_")
-                        || callee.starts_with("__ichor_fn_addr_")
-                    {
+                match stmt {
+                    ichor_mir::MirStmt::Call { callee, args, .. } => {
+                        if callee.starts_with("mem_")
+                            || callee.starts_with("sys_")
+                            || callee.starts_with("sync_")
+                            || callee.starts_with("task_rt_")
+                            || callee.starts_with("eco_")
+                            || callee.starts_with("__ichor_fn_addr_")
+                            || args.iter().any(|a| matches!(a, ichor_mir::Operand::ConstStr(_)))
+                        {
+                            return true;
+                        }
+                    }
+                    ichor_mir::MirStmt::Assign(_, ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstStr(_))) => {
                         return true;
                     }
+                    _ => {}
                 }
             }
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codegen_options_default_uses_opt0_and_auto_backend() {
+        let opts = CodegenOptions::default();
+        assert_eq!(opts.backend, Backend::Auto);
+        assert_eq!(opts.opt_level, 0);
+    }
 }

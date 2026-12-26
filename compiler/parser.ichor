@@ -1,0 +1,1053 @@
+// compiler/parser.ichor
+// Recursive-descent parser for `.ichor` source files in the self-hosted Ichor compiler.
+// Parses imports, structs, functions, extern "C" declarations, statics, types, blocks,
+// statements, and full precedence-climbing expressions into an `Ast` arena.
+
+import std::sys::ffi;
+import std::io::stdio;
+import compiler::buf;
+import compiler::lexer;
+import compiler::ast;
+
+struct Parser {
+    pos: i64,
+    err: i64,
+    err_line: i64,
+}
+
+fn parser_new() -> Parser {
+    return Parser { pos: 0, err: 0, err_line: 0 };
+}
+
+fn p_kind(p: &Parser, ts: &TokStream) -> i64 {
+    if p.pos >= ts.count {
+        return tk_eof();
+    }
+    return ib_get(&ts.kinds, p.pos);
+}
+
+fn p_kind_at(p: &Parser, ts: &TokStream, offset: i64) -> i64 {
+    let idx = p.pos + offset;
+    if idx >= ts.count || idx < 0 {
+        return tk_eof();
+    }
+    return ib_get(&ts.kinds, idx);
+}
+
+fn p_line(p: &Parser, ts: &TokStream) -> i64 {
+    if p.pos >= ts.count {
+        return 0;
+    }
+    return ib_get(&ts.lines, p.pos);
+}
+
+fn p_tok_off(ts: &TokStream, idx: i64) -> i64 {
+    return ib_get(&ts.starts, idx);
+}
+
+fn p_tok_len(ts: &TokStream, idx: i64) -> i64 {
+    return ib_get(&ts.lens, idx);
+}
+
+fn p_tok_ival(ts: &TokStream, idx: i64) -> i64 {
+    return ib_get(&ts.ivals, idx);
+}
+
+fn p_fail(p: &mut Parser, ts: &TokStream, msg: *const u8) {
+    if p.err == 0 {
+        p.err = 1;
+        p.err_line = p_line(&*p, ts);
+        stderr_write_cstr("ichorc: parse error on line ");
+        let mut lb = bb_new();
+        bb_push_i64(&mut lb, p.err_line);
+        stderr_write(lb.ptr, lb.len);
+        bb_free(lb);
+        stderr_write_cstr(": ");
+        stderr_writeln_cstr(msg);
+    }
+}
+
+fn p_eat(p: &mut Parser, ts: &TokStream, kind: i64) -> bool {
+    if p_kind(&*p, ts) == kind {
+        p.pos += 1;
+        return true;
+    }
+    return false;
+}
+
+fn p_expect(p: &mut Parser, ts: &TokStream, kind: i64, msg: *const u8) -> bool {
+    if p_kind(&*p, ts) == kind {
+        p.pos += 1;
+        return true;
+    }
+    p_fail(&mut *p, ts, msg);
+    return false;
+}
+
+fn p_intern_tok(ts: &TokStream, ast: &mut Ast, idx: i64) -> i64 {
+    let off = p_tok_off(ts, idx);
+    let len = p_tok_len(ts, idx);
+    return ast_intern(&mut *ast, ts.str_pool.ptr + (off as u64), len);
+}
+
+// ============================================================================
+// Type Parsing
+// ============================================================================
+
+fn parse_type(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
+    let k = p_kind(&*p, ts);
+
+    // () unit type
+    if k == tk_lparen() {
+        p.pos += 1;
+        p_expect(&mut *p, ts, tk_rparen(), "expected `)` in unit type");
+        return ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    }
+
+    // &T or &mut T
+    if k == tk_amp() {
+        p.pos += 1;
+        let mut is_mut = 0;
+        if p_eat(&mut *p, ts, tk_mut()) {
+            is_mut = 1;
+        }
+        let inner = parse_type(&mut *p, ts, &mut *ast);
+        return ast_add_ty(&mut *ast, ty_ref(), inner, is_mut);
+    }
+
+    // *const T or *mut T
+    if k == tk_star() {
+        p.pos += 1;
+        let mut is_mut = 0;
+        if p_eat(&mut *p, ts, tk_mut()) {
+            is_mut = 1;
+        } else {
+            p_expect(&mut *p, ts, tk_const(), "expected `const` or `mut` after `*`");
+        }
+        let inner = parse_type(&mut *p, ts, &mut *ast);
+        return ast_add_ty(&mut *ast, ty_raw_ptr(), inner, is_mut);
+    }
+
+    // [T; N]
+    if k == tk_lbracket() {
+        p.pos += 1;
+        let elem = parse_type(&mut *p, ts, &mut *ast);
+        p_expect(&mut *p, ts, tk_semi(), "expected `;` in array type");
+        let len_idx = p.pos;
+        if !p_expect(&mut *p, ts, tk_int(), "expected integer length in array type") {
+            return ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+        }
+        let arr_len = p_tok_ival(ts, len_idx);
+        p_expect(&mut *p, ts, tk_rbracket(), "expected `]` in array type");
+        return ast_add_ty(&mut *ast, ty_array(), elem, arr_len);
+    }
+
+    // Named type or Box<T>
+    if k == tk_ident() {
+        let idx = p.pos;
+        p.pos += 1;
+        let off = p_tok_off(ts, idx);
+        let len = p_tok_len(ts, idx);
+        if bytes_eq_cstr(ts.str_pool.ptr + (off as u64), len, "Box") && p_kind(&*p, ts) == tk_lt() {
+            p.pos += 1;
+            let inner = parse_type(&mut *p, ts, &mut *ast);
+            p_expect(&mut *p, ts, tk_gt(), "expected `>` closing `Box<T>`");
+            return ast_add_ty(&mut *ast, ty_box(), inner, 0);
+        }
+        let a_off = p_intern_tok(ts, &mut *ast, idx);
+        return ast_add_ty(&mut *ast, ty_named(), a_off, len);
+    }
+
+    p_fail(&mut *p, ts, "expected type");
+    return ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+}
+
+// ============================================================================
+// Expression Parsing (Precedence Climbing)
+// ============================================================================
+
+fn bin_prec(k: i64) -> i64 {
+    if k == tk_pipepipe() { return 1; }
+    if k == tk_ampamp() { return 2; }
+    if k == tk_pipe() { return 3; }
+    if k == tk_caret() { return 4; }
+    if k == tk_amp() { return 5; }
+    if k == tk_eqeq() || k == tk_bangeq() { return 6; }
+    if k == tk_lt() || k == tk_le() || k == tk_gt() || k == tk_ge() { return 7; }
+    if k == tk_shl() || k == tk_shr() { return 8; }
+    if k == tk_plus() || k == tk_minus() { return 9; }
+    if k == tk_star() || k == tk_slash() || k == tk_percent() { return 10; }
+    if k == tk_as() { return 11; }
+    return 0;
+}
+
+fn is_struct_lit_start(p: &Parser, ts: &TokStream, allow_struct: bool) -> bool {
+    if !allow_struct {
+        return false;
+    }
+    if p_kind(p, ts) != tk_lbrace() {
+        return false;
+    }
+    let k1 = p_kind_at(p, ts, 1);
+    let k2 = p_kind_at(p, ts, 2);
+    if k1 == tk_rbrace() {
+        return true;
+    }
+    if k1 == tk_ident() && k2 == tk_colon() {
+        return true;
+    }
+    return false;
+}
+
+fn parse_primary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bool) -> i64 {
+    let k = p_kind(&*p, ts);
+
+    if k == tk_int() {
+        let idx = p.pos;
+        p.pos += 1;
+        return ast_add_ex(&mut *ast, ex_int(), p_tok_ival(ts, idx), 0, 0, 0);
+    }
+
+    if k == tk_float() {
+        let idx = p.pos;
+        p.pos += 1;
+        let off = p_intern_tok(ts, &mut *ast, idx);
+        let len = p_tok_len(ts, idx);
+        return ast_add_ex(&mut *ast, ex_float(), off, len, 0, 0);
+    }
+
+    if k == tk_true() {
+        p.pos += 1;
+        return ast_add_ex(&mut *ast, ex_bool(), 1, 0, 0, 0);
+    }
+
+    if k == tk_false() {
+        p.pos += 1;
+        return ast_add_ex(&mut *ast, ex_bool(), 0, 0, 0, 0);
+    }
+
+    if k == tk_str() {
+        let idx = p.pos;
+        p.pos += 1;
+        let off = p_intern_tok(ts, &mut *ast, idx);
+        let len = p_tok_len(ts, idx);
+        return ast_add_ex(&mut *ast, ex_str(), off, len, 0, 0);
+    }
+
+    if k == tk_unsafe() {
+        p.pos += 1;
+        let blk = parse_block(&mut *p, ts, &mut *ast);
+        return ast_add_ex(&mut *ast, ex_unsafe(), blk, 0, 0, 0);
+    }
+
+    if k == tk_provide() {
+        p.pos += 1;
+        let mut e_offs = ib_new();
+        let mut e_lens = ib_new();
+        let mut e_vals = ib_new();
+        while p_kind(&*p, ts) != tk_lbrace() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+            let eidx = p.pos;
+            if !p_expect(&mut *p, ts, tk_ident(), "expected effect name in `provide`") {
+                break;
+            }
+            let eoff = p_intern_tok(ts, &mut *ast, eidx);
+            let elen = p_tok_len(ts, eidx);
+            p_expect(&mut *p, ts, tk_eq(), "expected `=` after effect name in `provide`");
+            let hval = parse_expr(&mut *p, ts, &mut *ast, 1, false);
+            ib_push(&mut e_offs, eoff);
+            ib_push(&mut e_lens, elen);
+            ib_push(&mut e_vals, hval);
+            if !p_eat(&mut *p, ts, tk_comma()) {
+                break;
+            }
+        }
+        let b_start = ast.provide_bind_count;
+        let b_count = e_offs.len;
+        let mut bi = 0;
+        while bi < b_count {
+            ib_push(&mut ast.provide_binds, ib_get(&e_offs, bi));
+            ib_push(&mut ast.provide_binds, ib_get(&e_lens, bi));
+            ib_push(&mut ast.provide_binds, ib_get(&e_vals, bi));
+            ast.provide_bind_count += 1;
+            bi += 1;
+        }
+        ib_free(e_offs);
+        ib_free(e_lens);
+        ib_free(e_vals);
+        let blk = parse_block(&mut *p, ts, &mut *ast);
+        return ast_add_ex(&mut *ast, ex_provide(), b_start, b_count, blk, 0);
+    }
+
+    if k == tk_race() {
+        p.pos += 1;
+        p_expect(&mut *p, ts, tk_lbrace(), "expected `\{` after `race`");
+        let mut arms = ib_new();
+        while p_kind(&*p, ts) != tk_rbrace() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+            if p_kind(&*p, ts) == tk_lbrace() {
+                let ablk = parse_block(&mut *p, ts, &mut *ast);
+                ib_push(&mut arms, ablk);
+            } else {
+                let aex = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+                let idx_pos = ast.idx_list.len;
+                let ablk = ast_add_blk(&mut *ast, idx_pos, 0, aex);
+                ib_push(&mut arms, ablk);
+            }
+            if !p_eat(&mut *p, ts, tk_comma()) {
+                p_eat(&mut *p, ts, tk_semi());
+            }
+        }
+        p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing `race`");
+        let start = ast.idx_list.len;
+        let mut ri = 0;
+        while ri < arms.len {
+            ib_push(&mut ast.idx_list, ib_get(&arms, ri));
+            ri += 1;
+        }
+        let count = arms.len;
+        ib_free(arms);
+        return ast_add_ex(&mut *ast, ex_race(), start, count, 0, 0);
+    }
+
+    if k == tk_verify() {
+        p.pos += 1;
+        let mut noff = 0;
+        let mut nlen = 0;
+        if p_kind(&*p, ts) == tk_ident() && p_kind_at(&*p, ts, 1) == tk_lbrace() {
+            let nidx = p.pos;
+            p.pos += 1;
+            noff = p_intern_tok(ts, &mut *ast, nidx);
+            nlen = p_tok_len(ts, nidx);
+        }
+        let blk = parse_block(&mut *p, ts, &mut *ast);
+        return ast_add_ex(&mut *ast, ex_verify(), blk, noff, nlen, 0);
+    }
+
+    if k == tk_lparen() {
+        p.pos += 1;
+        if p_eat(&mut *p, ts, tk_rparen()) {
+            return ast_add_ex(&mut *ast, ex_unit(), 0, 0, 0, 0);
+        }
+        let inner = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+        p_expect(&mut *p, ts, tk_rparen(), "expected `)`");
+        return inner;
+    }
+
+    if k == tk_lbracket() {
+        p.pos += 1;
+        if p_eat(&mut *p, ts, tk_rbracket()) {
+            return ast_add_ex(&mut *ast, ex_array_lit(), 0, 0, 0, 0);
+        }
+        let first = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+        if p_eat(&mut *p, ts, tk_semi()) {
+            let len_idx = p.pos;
+            p_expect(&mut *p, ts, tk_int(), "expected integer repeat count");
+            let count = p_tok_ival(ts, len_idx);
+            p_expect(&mut *p, ts, tk_rbracket(), "expected `]`");
+            return ast_add_ex(&mut *ast, ex_array_rep(), first, count, 0, 0);
+        }
+        let mut tmp = ib_new();
+        ib_push(&mut tmp, first);
+        while p_eat(&mut *p, ts, tk_comma()) {
+            if p_kind(&*p, ts) == tk_rbracket() {
+                break;
+            }
+            let elem = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+            ib_push(&mut tmp, elem);
+        }
+        p_expect(&mut *p, ts, tk_rbracket(), "expected `]`");
+        let start = ast.idx_list.len;
+        let mut i = 0;
+        while i < tmp.len {
+            ib_push(&mut ast.idx_list, ib_get(&tmp, i));
+            i += 1;
+        }
+        let count = tmp.len;
+        ib_free(tmp);
+        return ast_add_ex(&mut *ast, ex_array_lit(), start, count, 0, 0);
+    }
+
+    if k == tk_ident() {
+        let idx = p.pos;
+        p.pos += 1;
+        let a_off = p_intern_tok(ts, &mut *ast, idx);
+        let a_len = p_tok_len(ts, idx);
+
+        // Function call: ident(arg1, arg2, ...)
+        if p_kind(&*p, ts) == tk_lparen() {
+            p.pos += 1;
+            let mut args = ib_new();
+            while p_kind(&*p, ts) != tk_rparen() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+                let arg = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+                ib_push(&mut args, arg);
+                if !p_eat(&mut *p, ts, tk_comma()) {
+                    break;
+                }
+            }
+            p_expect(&mut *p, ts, tk_rparen(), "expected `)` after call arguments");
+            let start = ast.idx_list.len;
+            let mut i = 0;
+            while i < args.len {
+                ib_push(&mut ast.idx_list, ib_get(&args, i));
+                i += 1;
+            }
+            let count = args.len;
+            ib_free(args);
+            return ast_add_ex(&mut *ast, ex_call(), a_off, a_len, start, count);
+        }
+
+        // Struct literal: Name { field: val, ... }
+        if is_struct_lit_start(&*p, ts, allow_struct) {
+            p.pos += 1;
+            let mut f_offs = ib_new();
+            let mut f_lens = ib_new();
+            let mut f_vals = ib_new();
+            while p_kind(&*p, ts) != tk_rbrace() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+                let fidx = p.pos;
+                if !p_expect(&mut *p, ts, tk_ident(), "expected field name in struct literal") {
+                    break;
+                }
+                let foff = p_intern_tok(ts, &mut *ast, fidx);
+                let flen = p_tok_len(ts, fidx);
+                p_expect(&mut *p, ts, tk_colon(), "expected `:` after struct field name");
+                let fval = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+                ib_push(&mut f_offs, foff);
+                ib_push(&mut f_lens, flen);
+                ib_push(&mut f_vals, fval);
+                if !p_eat(&mut *p, ts, tk_comma()) {
+                    break;
+                }
+            }
+            p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing struct literal");
+            let start = ast.init_field_count;
+            let mut i = 0;
+            while i < f_offs.len {
+                ib_push(&mut ast.init_fields, ib_get(&f_offs, i));
+                ib_push(&mut ast.init_fields, ib_get(&f_lens, i));
+                ib_push(&mut ast.init_fields, ib_get(&f_vals, i));
+                ast.init_field_count += 1;
+                i += 1;
+            }
+            let count = f_offs.len;
+            ib_free(f_offs);
+            ib_free(f_lens);
+            ib_free(f_vals);
+            return ast_add_ex(&mut *ast, ex_struct_lit(), a_off, a_len, start, count);
+        }
+
+        return ast_add_ex(&mut *ast, ex_ident(), a_off, a_len, 0, 0);
+    }
+
+    p_fail(&mut *p, ts, "expected expression");
+    return ast_add_ex(&mut *ast, ex_unit(), 0, 0, 0, 0);
+}
+
+fn parse_postfix(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bool) -> i64 {
+    let mut expr = parse_primary(&mut *p, ts, &mut *ast, allow_struct);
+    while p.err == 0 {
+        let k = p_kind(&*p, ts);
+        if k == tk_dot() {
+            p.pos += 1;
+            let fidx = p.pos;
+            if !p_expect(&mut *p, ts, tk_ident(), "expected field name after `.`") {
+                break;
+            }
+            let foff = p_intern_tok(ts, &mut *ast, fidx);
+            let flen = p_tok_len(ts, fidx);
+            expr = ast_add_ex(&mut *ast, ex_field(), expr, foff, flen, 0);
+        } else if k == tk_lbracket() {
+            p.pos += 1;
+            let idx_ex = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+            p_expect(&mut *p, ts, tk_rbracket(), "expected `]` after index");
+            expr = ast_add_ex(&mut *ast, ex_index(), expr, idx_ex, 0, 0);
+        } else {
+            break;
+        }
+    }
+    return expr;
+}
+
+fn parse_unary(p: &mut Parser, ts: &TokStream, ast: &mut Ast, allow_struct: bool) -> i64 {
+    let k = p_kind(&*p, ts);
+    if k == tk_minus() || k == tk_bang() {
+        p.pos += 1;
+        let inner = parse_unary(&mut *p, ts, &mut *ast, allow_struct);
+        return ast_add_ex(&mut *ast, ex_unary(), k, inner, 0, 0);
+    }
+    if k == tk_star() {
+        p.pos += 1;
+        let inner = parse_unary(&mut *p, ts, &mut *ast, allow_struct);
+        return ast_add_ex(&mut *ast, ex_deref(), inner, 0, 0, 0);
+    }
+    if k == tk_amp() {
+        p.pos += 1;
+        let mut is_mut = 0;
+        if p_eat(&mut *p, ts, tk_mut()) {
+            is_mut = 1;
+        }
+        let inner = parse_unary(&mut *p, ts, &mut *ast, allow_struct);
+        return ast_add_ex(&mut *ast, ex_borrow(), is_mut, inner, 0, 0);
+    }
+    return parse_postfix(&mut *p, ts, &mut *ast, allow_struct);
+}
+
+fn parse_expr(p: &mut Parser, ts: &TokStream, ast: &mut Ast, min_prec: i64, allow_struct: bool) -> i64 {
+    let mut lhs = parse_unary(&mut *p, ts, &mut *ast, allow_struct);
+    while p.err == 0 {
+        let op = p_kind(&*p, ts);
+        let prec = bin_prec(op);
+        if prec == 0 || prec < min_prec {
+            break;
+        }
+        p.pos += 1;
+        if op == tk_as() {
+            let ty_id = parse_type(&mut *p, ts, &mut *ast);
+            lhs = ast_add_ex(&mut *ast, ex_cast(), lhs, ty_id, 0, 0);
+        } else {
+            let rhs = parse_expr(&mut *p, ts, &mut *ast, prec + 1, allow_struct);
+            lhs = ast_add_ex(&mut *ast, ex_binary(), op, lhs, rhs, 0);
+        }
+    }
+    return lhs;
+}
+
+// ============================================================================
+// Statement & Block Parsing
+// ============================================================================
+
+fn parse_if_stmt(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
+    p_expect(&mut *p, ts, tk_if(), "expected `if`");
+    let cond = parse_expr(&mut *p, ts, &mut *ast, 1, false);
+    let then_blk = parse_block(&mut *p, ts, &mut *ast);
+    let mut else_blk = -1;
+    if p_eat(&mut *p, ts, tk_else()) {
+        if p_kind(&*p, ts) == tk_if() {
+            let nested = parse_if_stmt(&mut *p, ts, &mut *ast);
+            let start = ast.idx_list.len;
+            ib_push(&mut ast.idx_list, nested);
+            else_blk = ast_add_blk(&mut *ast, start, 1, -1);
+        } else {
+            else_blk = parse_block(&mut *p, ts, &mut *ast);
+        }
+    }
+    return ast_add_st(&mut *ast, st_if(), cond, then_blk, else_blk, 0, 0);
+}
+
+fn parse_block(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
+    p_expect(&mut *p, ts, tk_lbrace(), "expected `\{`");
+    let mut stmts = ib_new();
+    let mut tail_ex = -1;
+
+    while p_kind(&*p, ts) != tk_rbrace() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+        let k = p_kind(&*p, ts);
+
+        if k == tk_let() {
+            p.pos += 1;
+            let mut is_mut = 0;
+            if p_eat(&mut *p, ts, tk_mut()) {
+                is_mut = 1;
+            }
+            let nidx = p.pos;
+            p_expect(&mut *p, ts, tk_ident(), "expected variable name after `let`");
+            let noff = p_intern_tok(ts, &mut *ast, nidx);
+            let nlen = p_tok_len(ts, nidx);
+            let mut ty_id = -1;
+            if p_eat(&mut *p, ts, tk_colon()) {
+                ty_id = parse_type(&mut *p, ts, &mut *ast);
+            }
+            p_expect(&mut *p, ts, tk_eq(), "expected `=` in `let` statement");
+            let init = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+            p_expect(&mut *p, ts, tk_semi(), "expected `;` after `let` statement");
+            let sid = ast_add_st(&mut *ast, st_let(), noff, nlen, ty_id, init, is_mut);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if k == tk_if() {
+            let sid = parse_if_stmt(&mut *p, ts, &mut *ast);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if k == tk_while() {
+            p.pos += 1;
+            let cond = parse_expr(&mut *p, ts, &mut *ast, 1, false);
+            let body = parse_block(&mut *p, ts, &mut *ast);
+            let sid = ast_add_st(&mut *ast, st_while(), cond, body, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if k == tk_return() {
+            p.pos += 1;
+            let mut val = -1;
+            if p_kind(&*p, ts) != tk_semi() && p_kind(&*p, ts) != tk_rbrace() {
+                val = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+            }
+            p_expect(&mut *p, ts, tk_semi(), "expected `;` after `return`");
+            let sid = ast_add_st(&mut *ast, st_return(), val, 0, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if k == tk_break() {
+            p.pos += 1;
+            p_expect(&mut *p, ts, tk_semi(), "expected `;` after `break`");
+            let sid = ast_add_st(&mut *ast, st_break(), 0, 0, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if k == tk_continue() {
+            p.pos += 1;
+            p_expect(&mut *p, ts, tk_semi(), "expected `;` after `continue`");
+            let sid = ast_add_st(&mut *ast, st_continue(), 0, 0, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        let expr = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+        let nk = p_kind(&*p, ts);
+        if nk == tk_eq() || nk == tk_pluseq() || nk == tk_minuseq() || nk == tk_stareq() || nk == tk_slasheq() {
+            p.pos += 1;
+            let rhs = parse_expr(&mut *p, ts, &mut *ast, 1, true);
+            p_expect(&mut *p, ts, tk_semi(), "expected `;` after assignment");
+            let mut op = 0;
+            if nk == tk_pluseq() { op = tk_plus(); }
+            else if nk == tk_minuseq() { op = tk_minus(); }
+            else if nk == tk_stareq() { op = tk_star(); }
+            else if nk == tk_slasheq() { op = tk_slash(); }
+            let sid = ast_add_st(&mut *ast, st_assign(), expr, rhs, op, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        if p_eat(&mut *p, ts, tk_semi()) {
+            let sid = ast_add_st(&mut *ast, st_expr(), expr, 0, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        // Block expressions (`unsafe`, `provide`, `race`, `verify`) without trailing semicolon
+        let ek = ast_ex_kind(&*ast, expr);
+        if (ek == ex_unsafe() || ek == ex_provide() || ek == ex_race() || ek == ex_verify()) && p_kind(&*p, ts) != tk_rbrace() {
+            let sid = ast_add_st(&mut *ast, st_expr(), expr, 0, 0, 0, 0);
+            ib_push(&mut stmts, sid);
+            continue;
+        }
+
+        // Tail expression
+        tail_ex = expr;
+        break;
+    }
+
+    p_expect(&mut *p, ts, tk_rbrace(), "expected `\}` closing block");
+    let start = ast.idx_list.len;
+    let mut i = 0;
+    while i < stmts.len {
+        ib_push(&mut ast.idx_list, ib_get(&stmts, i));
+        i += 1;
+    }
+    let count = stmts.len;
+    ib_free(stmts);
+    return ast_add_blk(&mut *ast, start, count, tail_ex);
+}
+
+// ============================================================================
+// Top-Level Item Parsing
+// ============================================================================
+
+fn parse_param_list(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
+    p_expect(&mut *p, ts, tk_lparen(), "expected `(`");
+    let mut p_offs = ib_new();
+    let mut p_lens = ib_new();
+    let mut p_tys = ib_new();
+    let mut p_muts = ib_new();
+
+    while p_kind(&*p, ts) != tk_rparen() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+        let mut is_mut = 0;
+        if p_eat(&mut *p, ts, tk_mut()) {
+            is_mut = 1;
+        }
+        let pidx = p.pos;
+        if !p_expect(&mut *p, ts, tk_ident(), "expected parameter name") {
+            break;
+        }
+        let poff = p_intern_tok(ts, &mut *ast, pidx);
+        let plen = p_tok_len(ts, pidx);
+        p_expect(&mut *p, ts, tk_colon(), "expected `:` after parameter name");
+        let ty_id = parse_type(&mut *p, ts, &mut *ast);
+        ib_push(&mut p_offs, poff);
+        ib_push(&mut p_lens, plen);
+        ib_push(&mut p_tys, ty_id);
+        ib_push(&mut p_muts, is_mut);
+        if !p_eat(&mut *p, ts, tk_comma()) {
+            break;
+        }
+    }
+    p_expect(&mut *p, ts, tk_rparen(), "expected `)`");
+
+    let count = p_offs.len;
+    let mut i = 0;
+    while i < count {
+        ib_push(&mut ast.fn_params, ib_get(&p_offs, i));
+        ib_push(&mut ast.fn_params, ib_get(&p_lens, i));
+        ib_push(&mut ast.fn_params, ib_get(&p_tys, i));
+        ib_push(&mut ast.fn_params, ib_get(&p_muts, i));
+        ast.fn_param_count += 1;
+        i += 1;
+    }
+    ib_free(p_offs);
+    ib_free(p_lens);
+    ib_free(p_tys);
+    ib_free(p_muts);
+    return count;
+}
+
+fn parse_extern_fn(p: &mut Parser, ts: &TokStream, ast: &mut Ast) {
+    p_expect(&mut *p, ts, tk_fn(), "expected `fn` in extern declaration");
+    let nidx = p.pos;
+    if !p_expect(&mut *p, ts, tk_ident(), "expected extern function name") {
+        return;
+    }
+    let noff = p_intern_tok(ts, &mut *ast, nidx);
+    let nlen = p_tok_len(ts, nidx);
+    let p_start = ast.fn_param_count;
+    let p_count = parse_param_list(&mut *p, ts, &mut *ast);
+    let mut ret_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    if p_eat(&mut *p, ts, tk_arrow()) {
+        ret_ty = parse_type(&mut *p, ts, &mut *ast);
+    }
+    p_expect(&mut *p, ts, tk_semi(), "expected `;` after extern fn declaration");
+
+    ib_push(&mut ast.externs, noff);
+    ib_push(&mut ast.externs, nlen);
+    ib_push(&mut ast.externs, p_start);
+    ib_push(&mut ast.externs, p_count);
+    ib_push(&mut ast.externs, ret_ty);
+    ast.extern_count += 1;
+}
+
+fn parse_tokens_into_ast(ts: &TokStream, ast: &mut Ast, imp_start_out: &mut i64, imp_count_out: &mut i64) -> i64 {
+    let mut p = parser_new();
+    let imp_start = ast.import_count;
+    let mut pending_derive_offs = ib_new();
+    let mut pending_derive_lens = ib_new();
+    let mut pending_fn_flags = 0;
+
+    while p_kind(&p, ts) != tk_eof() && p.err == 0 {
+        let mut k = p_kind(&p, ts);
+
+        // Parse @attr or @derive(Trait1, Trait2, ...) or @test
+        if k == tk_at() {
+            p.pos += 1;
+            if p_kind(&p, ts) == tk_ident() {
+                let aidx = p.pos;
+                p.pos += 1;
+                let aoff = p_tok_off(ts, aidx);
+                let alen = p_tok_len(ts, aidx);
+                let is_derive = bytes_eq_cstr(ts.str_pool.ptr + (aoff as u64), alen, "derive");
+                let is_test = bytes_eq_cstr(ts.str_pool.ptr + (aoff as u64), alen, "test");
+                if is_test {
+                    pending_fn_flags = pending_fn_flags | 1;
+                }
+                if p_eat(&mut p, ts, tk_lparen()) {
+                    if is_derive {
+                        while p_kind(&p, ts) != tk_rparen() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
+                            let tidx = p.pos;
+                            if !p_expect(&mut p, ts, tk_ident(), "expected trait name in `@derive(...)`") {
+                                break;
+                            }
+                            let toff = p_intern_tok(ts, &mut *ast, tidx);
+                            let tlen = p_tok_len(ts, tidx);
+                            ib_push(&mut pending_derive_offs, toff);
+                            ib_push(&mut pending_derive_lens, tlen);
+                            if !p_eat(&mut p, ts, tk_comma()) {
+                                break;
+                            }
+                        }
+                        p_expect(&mut p, ts, tk_rparen(), "expected `)` closing `@derive(...)`");
+                    } else {
+                        while p_kind(&p, ts) != tk_rparen() && p_kind(&p, ts) != tk_eof() {
+                            p.pos += 1;
+                        }
+                        p_eat(&mut p, ts, tk_rparen());
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Optional `pub` visibility modifier
+        if k == tk_pub() {
+            p.pos += 1;
+            k = p_kind(&p, ts);
+        }
+
+        // Top-level `effect Name { fn op(...) [-> Ret]; ... }`
+        if k == tk_effect() {
+            p.pos += 1;
+            let nidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected effect name") {
+                break;
+            }
+            let noff = p_intern_tok(ts, &mut *ast, nidx);
+            let nlen = p_tok_len(ts, nidx);
+            p_expect(&mut p, ts, tk_lbrace(), "expected `\{` in effect definition");
+            let op_start = ast.effect_op_count;
+            while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
+                if !p_expect(&mut p, ts, tk_fn(), "expected `fn` in effect block") {
+                    break;
+                }
+                let oidx = p.pos;
+                if !p_expect(&mut p, ts, tk_ident(), "expected effect operation name") {
+                    break;
+                }
+                let ooff = p_intern_tok(ts, &mut *ast, oidx);
+                let olen = p_tok_len(ts, oidx);
+                let ps = ast.fn_param_count;
+                let pc = parse_param_list(&mut p, ts, &mut *ast);
+                let mut rty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                if p_eat(&mut p, ts, tk_arrow()) {
+                    rty = parse_type(&mut p, ts, &mut *ast);
+                }
+                p_eat(&mut p, ts, tk_semi());
+                ib_push(&mut ast.effect_ops, ooff);
+                ib_push(&mut ast.effect_ops, olen);
+                ib_push(&mut ast.effect_ops, ps);
+                ib_push(&mut ast.effect_ops, pc);
+                ib_push(&mut ast.effect_ops, rty);
+                ast.effect_op_count += 1;
+            }
+            p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing effect definition");
+            let op_count = ast.effect_op_count - op_start;
+            ib_push(&mut ast.effects, noff);
+            ib_push(&mut ast.effects, nlen);
+            ib_push(&mut ast.effects, op_start);
+            ib_push(&mut ast.effects, op_count);
+            ast.effect_count += 1;
+            ib_truncate(&mut pending_derive_offs, 0);
+            ib_truncate(&mut pending_derive_lens, 0);
+            pending_fn_flags = 0;
+            continue;
+        }
+
+        // Top-level `verify [name] { ... }`
+        if k == tk_verify() {
+            p.pos += 1;
+            let mut noff = 0;
+            let mut nlen = 0;
+            if p_kind(&p, ts) == tk_ident() {
+                let nidx = p.pos;
+                p.pos += 1;
+                noff = p_intern_tok(ts, &mut *ast, nidx);
+                nlen = p_tok_len(ts, nidx);
+            }
+            let vblk = parse_block(&mut p, ts, &mut *ast);
+            ib_push(&mut ast.verify_blocks, noff);
+            ib_push(&mut ast.verify_blocks, nlen);
+            ib_push(&mut ast.verify_blocks, vblk);
+            ast.verify_block_count += 1;
+            ib_truncate(&mut pending_derive_offs, 0);
+            ib_truncate(&mut pending_derive_lens, 0);
+            pending_fn_flags = 0;
+            continue;
+        }
+
+        // import a::b::c;
+        if k == tk_import() {
+            p.pos += 1;
+            let mut path_buf = bb_new();
+            let first = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected module name after `import`") {
+                bb_free(path_buf);
+                break;
+            }
+            bb_push_bytes(&mut path_buf, ts.str_pool.ptr + (p_tok_off(ts, first) as u64), p_tok_len(ts, first));
+            while p_eat(&mut p, ts, tk_coloncolon()) {
+                bb_push_byte(&mut path_buf, 47); // '/'
+                let seg = p.pos;
+                if !p_expect(&mut p, ts, tk_ident(), "expected module segment after `::`") {
+                    break;
+                }
+                bb_push_bytes(&mut path_buf, ts.str_pool.ptr + (p_tok_off(ts, seg) as u64), p_tok_len(ts, seg));
+            }
+            p_expect(&mut p, ts, tk_semi(), "expected `;` after `import`");
+            let poff = ast_intern(&mut *ast, path_buf.ptr, path_buf.len);
+            let plen = path_buf.len;
+            bb_free(path_buf);
+            ib_push(&mut ast.imports, poff);
+            ib_push(&mut ast.imports, plen);
+            ast.import_count += 1;
+            continue;
+        }
+
+        // struct Name { field: Type, ... }
+        if k == tk_struct() {
+            p.pos += 1;
+            let nidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected struct name") {
+                break;
+            }
+            let noff = p_intern_tok(ts, &mut *ast, nidx);
+            let nlen = p_tok_len(ts, nidx);
+            p_expect(&mut p, ts, tk_lbrace(), "expected `\{` in struct definition");
+            let mut f_offs = ib_new();
+            let mut f_lens = ib_new();
+            let mut f_tys = ib_new();
+            while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
+                let fidx = p.pos;
+                if !p_expect(&mut p, ts, tk_ident(), "expected struct field name") {
+                    break;
+                }
+                let foff = p_intern_tok(ts, &mut *ast, fidx);
+                let flen = p_tok_len(ts, fidx);
+                p_expect(&mut p, ts, tk_colon(), "expected `:` after struct field name");
+                let fty = parse_type(&mut p, ts, &mut *ast);
+                ib_push(&mut f_offs, foff);
+                ib_push(&mut f_lens, flen);
+                ib_push(&mut f_tys, fty);
+                if !p_eat(&mut p, ts, tk_comma()) {
+                    break;
+                }
+            }
+            p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing struct definition");
+            let f_start = ast.struct_field_count;
+            let f_count = f_offs.len;
+            let mut i = 0;
+            while i < f_count {
+                ib_push(&mut ast.struct_fields, ib_get(&f_offs, i));
+                ib_push(&mut ast.struct_fields, ib_get(&f_lens, i));
+                ib_push(&mut ast.struct_fields, ib_get(&f_tys, i));
+                ast.struct_field_count += 1;
+                i += 1;
+            }
+            ib_free(f_offs);
+            ib_free(f_lens);
+            ib_free(f_tys);
+            let s_idx = ast.struct_count;
+            ib_push(&mut ast.structs, noff);
+            ib_push(&mut ast.structs, nlen);
+            ib_push(&mut ast.structs, f_start);
+            ib_push(&mut ast.structs, f_count);
+            ast.struct_count += 1;
+            let mut di = 0;
+            while di < pending_derive_offs.len {
+                ib_push(&mut ast.struct_derives, s_idx);
+                ib_push(&mut ast.struct_derives, ib_get(&pending_derive_offs, di));
+                ib_push(&mut ast.struct_derives, ib_get(&pending_derive_lens, di));
+                ast.struct_derive_count += 1;
+                di += 1;
+            }
+            ib_truncate(&mut pending_derive_offs, 0);
+            ib_truncate(&mut pending_derive_lens, 0);
+            pending_fn_flags = 0;
+            continue;
+        }
+
+        // extern ["C"] fn ...; or extern ["C"] { fn ...; ... }
+        if k == tk_extern() {
+            p.pos += 1;
+            if p_kind(&p, ts) == tk_str() {
+                p.pos += 1;
+            }
+            if p_eat(&mut p, ts, tk_lbrace()) {
+                while p_kind(&p, ts) != tk_rbrace() && p_kind(&p, ts) != tk_eof() && p.err == 0 {
+                    parse_extern_fn(&mut p, ts, &mut *ast);
+                }
+                p_expect(&mut p, ts, tk_rbrace(), "expected `\}` closing extern block");
+            } else {
+                parse_extern_fn(&mut p, ts, &mut *ast);
+            }
+            continue;
+        }
+
+        // static [mut] NAME: Type = expr;
+        if k == tk_static() {
+            p.pos += 1;
+            let mut is_mut = 0;
+            if p_eat(&mut p, ts, tk_mut()) {
+                is_mut = 1;
+            }
+            let nidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected static name") {
+                break;
+            }
+            let noff = p_intern_tok(ts, &mut *ast, nidx);
+            let nlen = p_tok_len(ts, nidx);
+            p_expect(&mut p, ts, tk_colon(), "expected `:` in static definition");
+            let ty_id = parse_type(&mut p, ts, &mut *ast);
+            p_expect(&mut p, ts, tk_eq(), "expected `=` in static definition");
+            let init_ex = parse_expr(&mut p, ts, &mut *ast, 1, true);
+            p_expect(&mut p, ts, tk_semi(), "expected `;` after static definition");
+            ib_push(&mut ast.statics, noff);
+            ib_push(&mut ast.statics, nlen);
+            ib_push(&mut ast.statics, ty_id);
+            ib_push(&mut ast.statics, init_ex);
+            ib_push(&mut ast.statics, is_mut);
+            ast.static_count += 1;
+            continue;
+        }
+
+        // [unsafe] fn name(...) [-> Ret] { ... }
+        if k == tk_fn() || k == tk_unsafe() {
+            let mut is_unsafe = 0;
+            if p_eat(&mut p, ts, tk_unsafe()) {
+                is_unsafe = 1;
+            }
+            if !p_expect(&mut p, ts, tk_fn(), "expected `fn`") {
+                break;
+            }
+            let nidx = p.pos;
+            if !p_expect(&mut p, ts, tk_ident(), "expected function name") {
+                break;
+            }
+            let noff = p_intern_tok(ts, &mut *ast, nidx);
+            let nlen = p_tok_len(ts, nidx);
+            let p_start = ast.fn_param_count;
+            let p_count = parse_param_list(&mut p, ts, &mut *ast);
+            let mut ret_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+            if p_eat(&mut p, ts, tk_arrow()) {
+                ret_ty = parse_type(&mut p, ts, &mut *ast);
+            }
+            let fn_idx = ast.fn_count;
+            if p_eat(&mut p, ts, tk_needs()) {
+                while p_kind(&p, ts) == tk_ident() && p.err == 0 {
+                    let eidx = p.pos;
+                    p.pos += 1;
+                    let eoff = p_intern_tok(ts, &mut *ast, eidx);
+                    let elen = p_tok_len(ts, eidx);
+                    ib_push(&mut ast.fn_needs, fn_idx);
+                    ib_push(&mut ast.fn_needs, eoff);
+                    ib_push(&mut ast.fn_needs, elen);
+                    ast.fn_need_count += 1;
+                    if !p_eat(&mut p, ts, tk_comma()) {
+                        break;
+                    }
+                }
+            }
+            let body_blk = parse_block(&mut p, ts, &mut *ast);
+            ib_push(&mut ast.fns, noff);
+            ib_push(&mut ast.fns, nlen);
+            ib_push(&mut ast.fns, p_start);
+            ib_push(&mut ast.fns, p_count);
+            ib_push(&mut ast.fns, ret_ty);
+            ib_push(&mut ast.fns, body_blk);
+            ib_push(&mut ast.fns, is_unsafe);
+            ib_push(&mut ast.fn_flags, pending_fn_flags);
+            ast.fn_count += 1;
+            ib_truncate(&mut pending_derive_offs, 0);
+            ib_truncate(&mut pending_derive_lens, 0);
+            pending_fn_flags = 0;
+            continue;
+        }
+
+        p_fail(&mut p, ts, "expected top-level `import`, `struct`, `fn`, `effect`, `verify`, `extern`, or `static`");
+        break;
+    }
+
+    ib_free(pending_derive_offs);
+    ib_free(pending_derive_lens);
+    *imp_start_out = imp_start;
+    *imp_count_out = ast.import_count - imp_start;
+    return p.err;
+}

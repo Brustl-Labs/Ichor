@@ -66,6 +66,7 @@ TIMINGS_FULL_RE = re.compile(
     r"codegen=(?P<codegen>[0-9.]+)ms\s+"
     r"(?:link=(?P<link>[0-9.]+)ms(?:\s+\(linker=(?P<linker>[^)]+)\))?\s+)?"
     r"total=(?P<total>[0-9.]+)ms"
+    r"(?:\s+\(modules:\s*cached=(?P<modules_cached>\d+)\s+recompiled=(?P<modules_recompiled>\d+)\))?"
 )
 TIMINGS_CACHE_HIT_RE = re.compile(
     r"timings:\s*total=(?P<total>[0-9.]+)ms\s*\(incremental cache hit\)"
@@ -97,6 +98,9 @@ CSV_COLUMNS = [
     "phase_mir_ms",
     "phase_codegen_ms",
     "phase_total_ms",
+    "cache_hits",
+    "modules_cached",
+    "modules_recompiled",
     "regression_status",
     "regression_delta_pct",
 ]
@@ -223,6 +227,12 @@ def parse_ichor_timings(stderr_text: str) -> Optional[Dict[str, Any]]:
             out["link_ms"] = float(m.group("link"))
         if m.group("linker") is not None:
             out["linker"] = m.group("linker")
+        if m.group("modules_cached") is not None:
+            mc = int(m.group("modules_cached"))
+            mr = int(m.group("modules_recompiled"))
+            out["modules_cached"] = mc
+            out["modules_recompiled"] = mr
+            out["cache_hit"] = mc > 0
         return out
     m_hit = TIMINGS_CACHE_HIT_RE.search(stderr_text)
     if m_hit:
@@ -258,6 +268,12 @@ def aggregate_phase_timings(records: Sequence[Dict[str, Any]]) -> Optional[Dict[
         vals = [float(r[k]) for r in records if k in r]
         out[k] = round(float(statistics.median(vals)), 3) if vals else None
     out["cache_hits"] = sum(1 for r in records if r.get("cache_hit"))
+    mc_vals = [int(r["modules_cached"]) for r in records if "modules_cached" in r]
+    mr_vals = [int(r["modules_recompiled"]) for r in records if "modules_recompiled" in r]
+    if mc_vals:
+        out["modules_cached"] = int(round(float(statistics.median(mc_vals))))
+    if mr_vals:
+        out["modules_recompiled"] = int(round(float(statistics.median(mr_vals))))
     return out
 
 
@@ -508,6 +524,7 @@ def measure_profile(
     return {
         "profile": profile_name,
         "description": profile_cfg.get("description", ""),
+        "incremental": is_incremental,
         "ichor_cmd": ichor_cmd,
         "rustc_cmd": rustc_cmd,
         "ichor": ichor_stats.to_dict(),
@@ -547,13 +564,45 @@ def evaluate_regressions(
     findings: List[RegressionFinding] = []
 
     for profile_name, cur in current_results.items():
+        is_incremental = bool(cur.get("incremental", False)) or profile_name.startswith(
+            "incremental"
+        )
+        phases = cur.get("ichor_phases_ms")
+        zero_cache_hits = is_incremental and (
+            phases is None or int(phases.get("cache_hits", 0)) == 0
+        )
+
         base = baseline_results.get(profile_name)
         if base is None:
+            if zero_cache_hits:
+                findings.append(
+                    RegressionFinding(
+                        profile=profile_name,
+                        metric="cache_hits",
+                        baseline_value=1.0,
+                        current_value=0.0,
+                        delta_pct=-100.0,
+                        status="FAIL",
+                        confirmed=True,
+                    )
+                )
             continue
 
         base_val = _extract_metric(base, compare_metric)
         cur_val = _extract_metric(cur, compare_metric)
         if base_val <= 0:
+            if zero_cache_hits:
+                findings.append(
+                    RegressionFinding(
+                        profile=profile_name,
+                        metric="cache_hits",
+                        baseline_value=1.0,
+                        current_value=0.0,
+                        delta_pct=-100.0,
+                        status="FAIL",
+                        confirmed=True,
+                    )
+                )
             continue
 
         delta_pct = ((cur_val - base_val) / base_val) * 100.0
@@ -563,6 +612,23 @@ def evaluate_regressions(
         ratio_delta_pct = (
             ((cur_ratio - base_ratio) / base_ratio) * 100.0 if base_ratio > 0 else None
         )
+
+        if zero_cache_hits:
+            findings.append(
+                RegressionFinding(
+                    profile=profile_name,
+                    metric=compare_metric,
+                    baseline_value=base_val,
+                    current_value=cur_val,
+                    delta_pct=delta_pct,
+                    status="FAIL",
+                    confirmed=True,
+                    ratio_baseline=base_ratio if base_ratio > 0 else None,
+                    ratio_current=cur_ratio if cur_ratio > 0 else None,
+                    ratio_delta_pct=ratio_delta_pct,
+                )
+            )
+            continue
 
         if delta_pct <= warn_threshold_pct:
             findings.append(
@@ -677,6 +743,9 @@ def write_csv_report(
                     "phase_mir_ms": phases.get("mir_ms", ""),
                     "phase_codegen_ms": phases.get("codegen_ms", ""),
                     "phase_total_ms": phases.get("total_ms", ""),
+                    "cache_hits": phases.get("cache_hits", ""),
+                    "modules_cached": phases.get("modules_cached", ""),
+                    "modules_recompiled": phases.get("modules_recompiled", ""),
                     "regression_status": reg.get("status", ""),
                     "regression_delta_pct": (
                         reg["delta_pct"] if "delta_pct" in reg else ""
@@ -724,20 +793,27 @@ def format_markdown_summary(report: Dict[str, Any]) -> str:
             "",
             "### Ichor Phase Breakdown (Median ms)",
             "",
-            "| Profile | Lex | Parse | Typeck | Borrowck | MIR | Codegen | Total |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Profile | Lex | Parse | Typeck | Borrowck | MIR | Codegen | Total | Cache Hits |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for prof, res in report["results"].items():
         p = res.get("ichor_phases_ms")
         if p:
+            cache_hits = p.get("cache_hits", 0)
+            if "modules_cached" in p:
+                mc = int(p["modules_cached"])
+                mr = int(p.get("modules_recompiled", 0))
+                cache_str = f"{cache_hits} ({mc}/{mc + mr} mod)"
+            else:
+                cache_str = str(cache_hits)
             lines.append(
                 f"| `{prof}` | {p['lex_ms']:.3f} | {p['parse_ms']:.3f} | "
                 f"{p['typeck_ms']:.3f} | {p['borrowck_ms']:.3f} | "
-                f"{p['mir_ms']:.3f} | {p['codegen_ms']:.3f} | {p['total_ms']:.3f} |"
+                f"{p['mir_ms']:.3f} | {p['codegen_ms']:.3f} | {p['total_ms']:.3f} | {cache_str} |"
             )
         else:
-            lines.append(f"| `{prof}` | - | - | - | - | - | - | - |")
+            lines.append(f"| `{prof}` | - | - | - | - | - | - | - | - |")
 
     reg = report.get("regression")
     if reg and reg.get("findings"):

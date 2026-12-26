@@ -1,0 +1,287 @@
+// std/db/sqlite.ichor
+// Safe, ergonomic SQLite3 embedded database bindings over the eco_sqlite_* C ABI bridge.
+// Supports :memory: and file-backed databases, DDL/DML exec, parameterized prepared statements,
+// typed column access, and RAII-style scoped transactions with auto-rollback on uncommitted finish.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::db::sql;
+
+struct SqliteConn {
+    handle: u64,
+    err: i64,
+}
+
+struct SqliteStmt {
+    handle: u64,
+    err: i64,
+}
+
+struct SqliteTx {
+    db_handle: u64,
+    state: i64,
+    err: i64,
+}
+
+fn sqlite_is_available() -> bool {
+    return eco_sqlite_is_available();
+}
+
+fn sqlite_open_memory() -> SqliteConn {
+    if !eco_sqlite_is_available() {
+        return SqliteConn { handle: 0 as u64, err: sql_err_unavailable() };
+    }
+    let h = eco_sqlite_open(0 as u64, 0);
+    if h == (0 as u64) {
+        return SqliteConn { handle: 0 as u64, err: -1 };
+    }
+    return SqliteConn { handle: h, err: sql_ok() };
+}
+
+fn sqlite_open(path: &Slice) -> SqliteConn {
+    if !eco_sqlite_is_available() {
+        return SqliteConn { handle: 0 as u64, err: sql_err_unavailable() };
+    }
+    let h = eco_sqlite_open(path.ptr, path.len);
+    if h == (0 as u64) {
+        return SqliteConn { handle: 0 as u64, err: -1 };
+    }
+    return SqliteConn { handle: h, err: sql_ok() };
+}
+
+fn sqlite_conn_is_open(conn: &SqliteConn) -> bool {
+    return conn.err == sql_ok() && conn.handle != (0 as u64);
+}
+
+fn sqlite_close(conn: &mut SqliteConn) -> i64 {
+    if conn.handle == (0 as u64) {
+        return sql_ok();
+    }
+    let rc = eco_sqlite_close(conn.handle);
+    conn.handle = 0 as u64;
+    return rc;
+}
+
+fn sqlite_exec(conn: &SqliteConn, sql_text: &Slice) -> i64 {
+    if conn.handle == (0 as u64) {
+        return -1;
+    }
+    return eco_sqlite_exec(conn.handle, sql_text.ptr, sql_text.len);
+}
+
+fn sqlite_prepare(conn: &SqliteConn, sql_text: &Slice) -> SqliteStmt {
+    if conn.handle == (0 as u64) {
+        return SqliteStmt { handle: 0 as u64, err: -1 };
+    }
+    let st = eco_sqlite_prepare(conn.handle, sql_text.ptr, sql_text.len);
+    if st == (0 as u64) {
+        let code = eco_sqlite_errcode(conn.handle);
+        return SqliteStmt { handle: 0 as u64, err: code };
+    }
+    return SqliteStmt { handle: st, err: sql_ok() };
+}
+
+fn sqlite_stmt_is_ok(stmt: &SqliteStmt) -> bool {
+    return stmt.err == sql_ok() && stmt.handle != (0 as u64);
+}
+
+fn sqlite_bind_i64(stmt: &SqliteStmt, idx: i64, val: i64) -> i64 {
+    return eco_sqlite_bind_i64(stmt.handle, idx, val);
+}
+
+fn sqlite_bind_f64(stmt: &SqliteStmt, idx: i64, val: f64) -> i64 {
+    return eco_sqlite_bind_f64(stmt.handle, idx, val);
+}
+
+fn sqlite_bind_text(stmt: &SqliteStmt, idx: i64, val: &Slice) -> i64 {
+    return eco_sqlite_bind_text(stmt.handle, idx, val.ptr, val.len);
+}
+
+fn sqlite_bind_blob(stmt: &SqliteStmt, idx: i64, val: &Slice) -> i64 {
+    return eco_sqlite_bind_blob(stmt.handle, idx, val.ptr, val.len);
+}
+
+fn sqlite_bind_null(stmt: &SqliteStmt, idx: i64) -> i64 {
+    return eco_sqlite_bind_null(stmt.handle, idx);
+}
+
+fn sqlite_bind_value(stmt: &SqliteStmt, idx: i64, val: &SqlValue) -> i64 {
+    if val.kind == sql_type_integer() {
+        return sqlite_bind_i64(stmt, idx, val.int_val);
+    }
+    if val.kind == sql_type_float() {
+        return sqlite_bind_f64(stmt, idx, val.float_val);
+    }
+    if val.kind == sql_type_text() {
+        return sqlite_bind_text(stmt, idx, &val.bytes_val);
+    }
+    if val.kind == sql_type_blob() {
+        return sqlite_bind_blob(stmt, idx, &val.bytes_val);
+    }
+    return sqlite_bind_null(stmt, idx);
+}
+
+fn sqlite_step(stmt: &SqliteStmt) -> i64 {
+    return eco_sqlite_step(stmt.handle);
+}
+
+fn sqlite_reset(stmt: &SqliteStmt) -> i64 {
+    return eco_sqlite_reset(stmt.handle);
+}
+
+fn sqlite_clear_bindings(stmt: &SqliteStmt) -> i64 {
+    return eco_sqlite_clear_bindings(stmt.handle);
+}
+
+fn sqlite_finalize(stmt: &mut SqliteStmt) -> i64 {
+    if stmt.handle == (0 as u64) {
+        return sql_ok();
+    }
+    let rc = eco_sqlite_finalize(stmt.handle);
+    stmt.handle = 0 as u64;
+    return rc;
+}
+
+fn sqlite_col_count(stmt: &SqliteStmt) -> i64 {
+    return eco_sqlite_col_count(stmt.handle);
+}
+
+fn sqlite_col_type(stmt: &SqliteStmt, col: i64) -> i64 {
+    return eco_sqlite_col_type(stmt.handle, col);
+}
+
+fn sqlite_col_i64(stmt: &SqliteStmt, col: i64) -> i64 {
+    return eco_sqlite_col_i64(stmt.handle, col);
+}
+
+fn sqlite_col_f64(stmt: &SqliteStmt, col: i64) -> f64 {
+    return eco_sqlite_col_f64(stmt.handle, col);
+}
+
+fn sqlite_col_bytes(stmt: &SqliteStmt, col: i64) -> i64 {
+    return eco_sqlite_col_bytes(stmt.handle, col);
+}
+
+fn sqlite_col_text_into(stmt: &SqliteStmt, col: i64, dst: &mut BytesMut) -> i64 {
+    let n = eco_sqlite_col_bytes(stmt.handle, col);
+    if n <= 0 {
+        return 0;
+    }
+    if bytes_mut_try_reserve(&mut *dst, n) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let copied = eco_sqlite_col_copy_text(stmt.handle, col, wptr, n);
+    if copied > 0 {
+        bytes_mut_set_len(&mut *dst, cur_len + copied);
+    }
+    return copied;
+}
+
+fn sqlite_col_blob_into(stmt: &SqliteStmt, col: i64, dst: &mut BytesMut) -> i64 {
+    let n = eco_sqlite_col_bytes(stmt.handle, col);
+    if n <= 0 {
+        return 0;
+    }
+    if bytes_mut_try_reserve(&mut *dst, n) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let copied = eco_sqlite_col_copy_blob(stmt.handle, col, wptr, n);
+    if copied > 0 {
+        bytes_mut_set_len(&mut *dst, cur_len + copied);
+    }
+    return copied;
+}
+
+fn sqlite_changes(conn: &SqliteConn) -> i64 {
+    return eco_sqlite_changes(conn.handle);
+}
+
+fn sqlite_last_insert_rowid(conn: &SqliteConn) -> i64 {
+    return eco_sqlite_last_insert_rowid(conn.handle);
+}
+
+fn sqlite_errcode(conn: &SqliteConn) -> i64 {
+    return eco_sqlite_errcode(conn.handle);
+}
+
+// ============================================================================
+// Scoped / RAII-style Transaction Guard
+// ============================================================================
+
+fn sqlite_exec_begin_raw(db_handle: u64) -> i64 {
+    let mut b = bytes_mut_with_capacity(16);
+    // "BEGIN"
+    buf_put_ascii4(&mut b.buf, 66, 69, 71, 73);
+    bytes_mut_put_u8(&mut b.buf, 78);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(db_handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_exec_commit_raw(db_handle: u64) -> i64 {
+    let mut b = bytes_mut_with_capacity(16);
+    // "COMMIT"
+    buf_put_ascii4(&mut b.buf, 67, 79, 77, 77);
+    buf_put_ascii2(&mut b.buf, 73, 84);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(db_handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_exec_rollback_raw(db_handle: u64) -> i64 {
+    let mut b = bytes_mut_with_capacity(16);
+    // "ROLLBACK"
+    buf_put_ascii4(&mut b.buf, 82, 79, 76, 76);
+    buf_put_ascii4(&mut b.buf, 66, 65, 67, 75);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(db_handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_tx_begin(conn: &SqliteConn) -> SqliteTx {
+    if conn.handle == (0 as u64) {
+        return SqliteTx { db_handle: 0 as u64, state: sql_tx_inactive(), err: -1 };
+    }
+    let rc = sqlite_exec_begin_raw(conn.handle);
+    if rc != sql_ok() {
+        return SqliteTx { db_handle: conn.handle, state: sql_tx_inactive(), err: rc };
+    }
+    return SqliteTx { db_handle: conn.handle, state: sql_tx_active(), err: sql_ok() };
+}
+
+fn sqlite_tx_commit(tx: &mut SqliteTx) -> i64 {
+    if tx.state != sql_tx_active() {
+        return -1;
+    }
+    let rc = sqlite_exec_commit_raw(tx.db_handle);
+    if rc == sql_ok() {
+        tx.state = sql_tx_committed();
+    }
+    return rc;
+}
+
+fn sqlite_tx_rollback(tx: &mut SqliteTx) -> i64 {
+    if tx.state != sql_tx_active() {
+        return sql_ok();
+    }
+    let rc = sqlite_exec_rollback_raw(tx.db_handle);
+    tx.state = sql_tx_rolled_back();
+    return rc;
+}
+
+// Finishes a scoped transaction: automatically rolls back if not explicitly committed.
+fn sqlite_tx_finish(tx: &mut SqliteTx) -> i64 {
+    if tx.state == sql_tx_active() {
+        return sqlite_tx_rollback(&mut *tx);
+    }
+    return sql_ok();
+}

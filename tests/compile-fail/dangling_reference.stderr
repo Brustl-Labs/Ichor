@@ -1,0 +1,6 @@
+error[E0309]: cannot return reference to local variable `local`
+ --> $TESTS/compile-fail/dangling_reference.ichor:4:12
+   |
+ 4 |     return &local; //~ ERROR: cannot return reference to local variable `local`
+   |            ^^^^^^
+   = note: local variable `local` is declared here and dropped on return; return an owned value instead ($TESTS/compile-fail/dangling_reference.ichor:3:5)

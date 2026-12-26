@@ -1,0 +1,284 @@
+// compiler/ast.ichor
+// Arena-allocated AST representation for the self-hosted Ichor compiler.
+// Uses flat `I64Buf` tables and a shared `ByteBuf` string pool for deterministic,
+// zero-GC, ownership-friendly compilation.
+
+import compiler::buf;
+
+// ============================================================================
+// Type Node Kinds
+// ============================================================================
+fn ty_unit() -> i64 { return 0; }
+fn ty_named() -> i64 { return 1; }      // a = name_off, b = name_len
+fn ty_ref() -> i64 { return 2; }        // a = inner_ty, b = is_mut (0/1)
+fn ty_raw_ptr() -> i64 { return 3; }    // a = inner_ty, b = is_mut (0/1)
+fn ty_box() -> i64 { return 4; }        // a = inner_ty
+fn ty_array() -> i64 { return 5; }      // a = elem_ty, b = len
+
+// ============================================================================
+// Expression Node Kinds
+// ============================================================================
+fn ex_int() -> i64 { return 1; }        // a = ival
+fn ex_float() -> i64 { return 2; }      // a = str_off, b = str_len
+fn ex_bool() -> i64 { return 3; }       // a = 0/1
+fn ex_str() -> i64 { return 4; }        // a = str_off, b = str_len
+fn ex_unit() -> i64 { return 5; }
+fn ex_ident() -> i64 { return 6; }      // a = name_off, b = name_len
+fn ex_unary() -> i64 { return 7; }      // a = op_tok, b = operand_ex
+fn ex_binary() -> i64 { return 8; }     // a = op_tok, b = lhs_ex, c = rhs_ex
+fn ex_borrow() -> i64 { return 9; }     // a = is_mut, b = operand_ex
+fn ex_deref() -> i64 { return 10; }     // a = operand_ex
+fn ex_call() -> i64 { return 11; }      // a = name_off, b = name_len, c = arg_list_start, d = arg_count
+fn ex_struct_lit() -> i64 { return 12; }// a = name_off, b = name_len, c = field_list_start, d = field_count
+fn ex_field() -> i64 { return 13; }     // a = base_ex, b = name_off, c = name_len
+fn ex_index() -> i64 { return 14; }     // a = base_ex, b = idx_ex
+fn ex_cast() -> i64 { return 15; }      // a = inner_ex, b = ty_id
+fn ex_unsafe() -> i64 { return 16; }    // a = blk_id
+fn ex_array_lit() -> i64 { return 17; } // a = elem_list_start, b = elem_count
+fn ex_array_rep() -> i64 { return 18; } // a = val_ex, b = len
+fn ex_provide() -> i64 { return 19; }   // a = bind_start, b = bind_count, c = blk_id
+fn ex_race() -> i64 { return 20; }      // a = arm_blk_list_start, b = arm_count
+fn ex_verify() -> i64 { return 21; }    // a = blk_id, b = name_off, c = name_len
+
+// ============================================================================
+// Statement Node Kinds
+// ============================================================================
+fn st_let() -> i64 { return 1; }        // a = name_off, b = name_len, c = ty_id (-1 if inferred), d = init_ex, e = is_mut
+fn st_assign() -> i64 { return 2; }     // a = target_ex, b = val_ex, c = op_tok (0 for '=', or + - * /)
+fn st_expr() -> i64 { return 3; }       // a = expr_id
+fn st_if() -> i64 { return 4; }         // a = cond_ex, b = then_blk, c = else_blk (-1 if none)
+fn st_while() -> i64 { return 5; }      // a = cond_ex, b = body_blk
+fn st_return() -> i64 { return 6; }     // a = expr_id (-1 if void)
+fn st_break() -> i64 { return 7; }
+fn st_continue() -> i64 { return 8; }
+
+// ============================================================================
+// Ast Arena
+// ============================================================================
+struct Ast {
+    pool: ByteBuf,
+
+    // Type nodes: 3 i64s per node (kind, a, b)
+    ty_data: I64Buf,
+    ty_count: i64,
+
+    // Expr nodes: 6 i64s per node (kind, a, b, c, d, resolved_ty)
+    ex_data: I64Buf,
+    ex_count: i64,
+
+    // Stmt nodes: 6 i64s per node (kind, a, b, c, d, e)
+    st_data: I64Buf,
+    st_count: i64,
+
+    // Blocks: 3 i64s per block (stmt_list_start, stmt_count, tail_ex)
+    blk_data: I64Buf,
+    blk_count: i64,
+
+    // Flat index lists (for args, stmts in blocks, etc.)
+    idx_list: I64Buf,
+
+    // Struct literal field init pairs: 3 i64s per entry (name_off, name_len, val_ex)
+    init_fields: I64Buf,
+    init_field_count: i64,
+
+    // Struct field definitions: 3 i64s per entry (name_off, name_len, ty_id)
+    struct_fields: I64Buf,
+    struct_field_count: i64,
+
+    // Function parameters: 4 i64s per entry (name_off, name_len, ty_id, is_mut)
+    fn_params: I64Buf,
+    fn_param_count: i64,
+
+    // Struct definitions: 4 i64s per struct (name_off, name_len, field_start, field_count)
+    structs: I64Buf,
+    struct_count: i64,
+
+    // Function definitions: 7 i64s per fn (name_off, name_len, param_start, param_count, ret_ty, body_blk, is_unsafe)
+    fns: I64Buf,
+    fn_count: i64,
+
+    // Extern fn declarations: 5 i64s per extern (name_off, name_len, param_start, param_count, ret_ty)
+    externs: I64Buf,
+    extern_count: i64,
+
+    // Static definitions: 5 i64s per static (name_off, name_len, ty_id, init_ex, is_mut)
+    statics: I64Buf,
+    static_count: i64,
+
+    // Import declarations: 2 i64s per import (path_off, path_len) stored as "a/b/c" in pool
+    imports: I64Buf,
+    import_count: i64,
+
+    // Struct @derive entries: 3 i64s per entry (struct_idx, trait_off, trait_len)
+    struct_derives: I64Buf,
+    struct_derive_count: i64,
+
+    // Per-function flags: 1 i64 per fn (bit 0 = @test)
+    fn_flags: I64Buf,
+
+    // Function `needs` clauses: 3 i64s per entry (fn_idx, eff_off, eff_len)
+    fn_needs: I64Buf,
+    fn_need_count: i64,
+
+    // Effect declarations: 4 i64s per effect (name_off, name_len, op_start, op_count)
+    effects: I64Buf,
+    effect_count: i64,
+
+    // Effect operations: 5 i64s per op (name_off, name_len, param_start, param_count, ret_ty)
+    effect_ops: I64Buf,
+    effect_op_count: i64,
+
+    // `provide` bindings: 3 i64s per binding (eff_off, eff_len, handler_ex)
+    provide_binds: I64Buf,
+    provide_bind_count: i64,
+
+    // Top-level `verify` blocks: 3 i64s per block (name_off, name_len, blk_id)
+    verify_blocks: I64Buf,
+    verify_block_count: i64,
+}
+
+fn ast_new() -> Ast {
+    return Ast {
+        pool: bb_with_cap(4096),
+        ty_data: ib_new(),
+        ty_count: 0,
+        ex_data: ib_new(),
+        ex_count: 0,
+        st_data: ib_new(),
+        st_count: 0,
+        blk_data: ib_new(),
+        blk_count: 0,
+        idx_list: ib_new(),
+        init_fields: ib_new(),
+        init_field_count: 0,
+        struct_fields: ib_new(),
+        struct_field_count: 0,
+        fn_params: ib_new(),
+        fn_param_count: 0,
+        structs: ib_new(),
+        struct_count: 0,
+        fns: ib_new(),
+        fn_count: 0,
+        externs: ib_new(),
+        extern_count: 0,
+        statics: ib_new(),
+        static_count: 0,
+        imports: ib_new(),
+        import_count: 0,
+        struct_derives: ib_new(),
+        struct_derive_count: 0,
+        fn_flags: ib_new(),
+        fn_needs: ib_new(),
+        fn_need_count: 0,
+        effects: ib_new(),
+        effect_count: 0,
+        effect_ops: ib_new(),
+        effect_op_count: 0,
+        provide_binds: ib_new(),
+        provide_bind_count: 0,
+        verify_blocks: ib_new(),
+        verify_block_count: 0,
+    };
+}
+
+fn ast_free(a: Ast) {
+    bb_free(a.pool);
+    ib_free(a.ty_data);
+    ib_free(a.ex_data);
+    ib_free(a.st_data);
+    ib_free(a.blk_data);
+    ib_free(a.idx_list);
+    ib_free(a.init_fields);
+    ib_free(a.struct_fields);
+    ib_free(a.fn_params);
+    ib_free(a.structs);
+    ib_free(a.fns);
+    ib_free(a.externs);
+    ib_free(a.statics);
+    ib_free(a.imports);
+    ib_free(a.struct_derives);
+    ib_free(a.fn_flags);
+    ib_free(a.fn_needs);
+    ib_free(a.effects);
+    ib_free(a.effect_ops);
+    ib_free(a.provide_binds);
+    ib_free(a.verify_blocks);
+}
+
+fn ast_intern(a: &mut Ast, src_ptr: u64, src_len: i64) -> i64 {
+    let off = a.pool.len;
+    bb_push_bytes(&mut a.pool, src_ptr, src_len);
+    return off;
+}
+
+fn ast_intern_cstr(a: &mut Ast, s: *const u8) -> i64 {
+    let off = a.pool.len;
+    bb_push_cstr(&mut a.pool, s);
+    return off;
+}
+
+fn ast_add_ty(a: &mut Ast, kind: i64, f1: i64, f2: i64) -> i64 {
+    let id = a.ty_count;
+    ib_push(&mut a.ty_data, kind);
+    ib_push(&mut a.ty_data, f1);
+    ib_push(&mut a.ty_data, f2);
+    a.ty_count += 1;
+    return id;
+}
+
+fn ast_ty_kind(a: &Ast, id: i64) -> i64 { return ib_get(&a.ty_data, id * 3); }
+fn ast_ty_a(a: &Ast, id: i64) -> i64 { return ib_get(&a.ty_data, id * 3 + 1); }
+fn ast_ty_b(a: &Ast, id: i64) -> i64 { return ib_get(&a.ty_data, id * 3 + 2); }
+
+fn ast_add_ex(a: &mut Ast, kind: i64, f1: i64, f2: i64, f3: i64, f4: i64) -> i64 {
+    let id = a.ex_count;
+    ib_push(&mut a.ex_data, kind);
+    ib_push(&mut a.ex_data, f1);
+    ib_push(&mut a.ex_data, f2);
+    ib_push(&mut a.ex_data, f3);
+    ib_push(&mut a.ex_data, f4);
+    ib_push(&mut a.ex_data, -1);
+    a.ex_count += 1;
+    return id;
+}
+
+fn ast_ex_kind(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6); }
+fn ast_ex_a(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6 + 1); }
+fn ast_ex_b(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6 + 2); }
+fn ast_ex_c(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6 + 3); }
+fn ast_ex_d(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6 + 4); }
+fn ast_ex_ty(a: &Ast, id: i64) -> i64 { return ib_get(&a.ex_data, id * 6 + 5); }
+fn ast_ex_set_ty(a: &mut Ast, id: i64, ty_id: i64) { ib_set(&mut a.ex_data, id * 6 + 5, ty_id); }
+
+fn ast_add_st(a: &mut Ast, kind: i64, f1: i64, f2: i64, f3: i64, f4: i64, f5: i64) -> i64 {
+    let id = a.st_count;
+    ib_push(&mut a.st_data, kind);
+    ib_push(&mut a.st_data, f1);
+    ib_push(&mut a.st_data, f2);
+    ib_push(&mut a.st_data, f3);
+    ib_push(&mut a.st_data, f4);
+    ib_push(&mut a.st_data, f5);
+    a.st_count += 1;
+    return id;
+}
+
+fn ast_st_kind(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6); }
+fn ast_st_a(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6 + 1); }
+fn ast_st_b(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6 + 2); }
+fn ast_st_c(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6 + 3); }
+fn ast_st_d(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6 + 4); }
+fn ast_st_e(a: &Ast, id: i64) -> i64 { return ib_get(&a.st_data, id * 6 + 5); }
+fn ast_st_set_c(a: &mut Ast, id: i64, val: i64) { ib_set(&mut a.st_data, id * 6 + 3, val); }
+
+fn ast_add_blk(a: &mut Ast, start: i64, count: i64, tail_ex: i64) -> i64 {
+    let id = a.blk_count;
+    ib_push(&mut a.blk_data, start);
+    ib_push(&mut a.blk_data, count);
+    ib_push(&mut a.blk_data, tail_ex);
+    a.blk_count += 1;
+    return id;
+}
+
+fn ast_blk_start(a: &Ast, id: i64) -> i64 { return ib_get(&a.blk_data, id * 3); }
+fn ast_blk_count(a: &Ast, id: i64) -> i64 { return ib_get(&a.blk_data, id * 3 + 1); }
+fn ast_blk_tail(a: &Ast, id: i64) -> i64 { return ib_get(&a.blk_data, id * 3 + 2); }

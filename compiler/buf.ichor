@@ -1,0 +1,224 @@
+// compiler/buf.ichor
+// Growable byte buffer (`ByteBuf`) and 64-bit integer buffer (`I64Buf`)
+// for the self-hosted Ichor compiler, built on `std::mem` and `std::sys::ffi`.
+
+import std::sys::ffi;
+import std::mem;
+
+struct ByteBuf {
+    ptr: u64,
+    len: i64,
+    cap: i64,
+}
+
+fn bb_new() -> ByteBuf {
+    return ByteBuf { ptr: 0 as u64, len: 0, cap: 0 };
+}
+
+fn bb_with_cap(cap: i64) -> ByteBuf {
+    if cap <= 0 {
+        return bb_new();
+    }
+    let p = mem_rt_alloc(cap);
+    return ByteBuf { ptr: p, len: 0, cap: cap };
+}
+
+fn bb_free(b: ByteBuf) {
+    if b.ptr != (0 as u64) {
+        mem_rt_free(b.ptr);
+    }
+}
+
+fn bb_clear(b: &mut ByteBuf) {
+    b.len = 0;
+}
+
+fn bb_reserve(b: &mut ByteBuf, extra: i64) {
+    let needed = b.len + extra;
+    if needed <= b.cap {
+        return;
+    }
+    let mut new_cap = b.cap;
+    if new_cap < 64 {
+        new_cap = 64;
+    }
+    while new_cap < needed {
+        new_cap = new_cap * 2;
+    }
+    let new_ptr = mem_rt_realloc(b.ptr, new_cap);
+    b.ptr = new_ptr;
+    b.cap = new_cap;
+}
+
+fn bb_push_byte(b: &mut ByteBuf, ch: i64) {
+    bb_reserve(&mut *b, 1);
+    mem_rt_write_u8(b.ptr, b.len, ch);
+    b.len += 1;
+}
+
+fn bb_push_bytes(b: &mut ByteBuf, src_ptr: u64, src_len: i64) {
+    if src_len <= 0 {
+        return;
+    }
+    bb_reserve(&mut *b, src_len);
+    mem_rt_copy(b.ptr + (b.len as u64), src_ptr, src_len);
+    b.len += src_len;
+}
+
+fn bb_push_cstr(b: &mut ByteBuf, s: *const u8) {
+    let n = cstr_len(s);
+    let p = cstr_ptr_u64(s);
+    bb_push_bytes(b, p, n);
+}
+
+fn bb_push_buf(b: &mut ByteBuf, other: &ByteBuf) {
+    bb_push_bytes(b, other.ptr, other.len);
+}
+
+fn bb_push_slice(b: &mut ByteBuf, other: &ByteBuf, off: i64, len: i64) {
+    if len <= 0 {
+        return;
+    }
+    bb_push_bytes(b, other.ptr + (off as u64), len);
+}
+
+fn bb_byte_at(b: &ByteBuf, idx: i64) -> i64 {
+    return mem_rt_read_u8(b.ptr, idx);
+}
+
+fn bb_push_i64(b: &mut ByteBuf, val: i64) {
+    if val == 0 {
+        bb_push_byte(&mut *b, 48);
+        return;
+    }
+    let mut v = val;
+    if v < 0 {
+        bb_push_byte(&mut *b, 45);
+        // Handle i64::MIN safely
+        if v == -9223372036854775807 - 1 {
+            bb_push_cstr(&mut *b, "9223372036854775808");
+            return;
+        }
+        v = 0 - v;
+    }
+    let mut digits = [0; 32];
+    let mut count = 0;
+    while v > 0 {
+        digits[count] = 48 + (v % 10);
+        v = v / 10;
+        count += 1;
+    }
+    let mut i = count - 1;
+    while i >= 0 {
+        bb_push_byte(&mut *b, digits[i]);
+        i -= 1;
+    }
+}
+
+fn bb_push_c_escaped(b: &mut ByteBuf, src_ptr: u64, src_len: i64) {
+    let mut i = 0;
+    while i < src_len {
+        let ch = mem_rt_read_u8(src_ptr, i);
+        if ch == 92 {
+            bb_push_cstr(&mut *b, "\\\\");
+        } else if ch == 34 {
+            bb_push_cstr(&mut *b, "\\\"");
+        } else if ch == 10 {
+            bb_push_cstr(&mut *b, "\\n");
+        } else if ch == 13 {
+            bb_push_cstr(&mut *b, "\\r");
+        } else if ch == 9 {
+            bb_push_cstr(&mut *b, "\\t");
+        } else if ch == 0 {
+            bb_push_cstr(&mut *b, "\\0");
+        } else {
+            bb_push_byte(&mut *b, ch);
+        }
+        i += 1;
+    }
+}
+
+fn bb_eq_cstr(b: &ByteBuf, s: *const u8) -> bool {
+    return bytes_eq_cstr(b.ptr, b.len, s);
+}
+
+fn bb_slice_eq_cstr(b: &ByteBuf, off: i64, len: i64, s: *const u8) -> bool {
+    return bytes_eq_cstr(b.ptr + (off as u64), len, s);
+}
+
+fn bb_slice_eq(a: &ByteBuf, a_off: i64, a_len: i64, b: &ByteBuf, b_off: i64, b_len: i64) -> bool {
+    return bytes_eq_raw(a.ptr + (a_off as u64), a_len, b.ptr + (b_off as u64), b_len);
+}
+
+fn bb_starts_with_cstr(b: &ByteBuf, off: i64, len: i64, prefix: *const u8) -> bool {
+    let plen = cstr_len(prefix);
+    if len < plen {
+        return false;
+    }
+    return bytes_eq_cstr(b.ptr + (off as u64), plen, prefix);
+}
+
+fn bb_ends_with_cstr(b: &ByteBuf, suffix: *const u8) -> bool {
+    let slen = cstr_len(suffix);
+    if b.len < slen {
+        return false;
+    }
+    return bytes_eq_cstr(b.ptr + ((b.len - slen) as u64), slen, suffix);
+}
+
+// ============================================================================
+// I64Buf: Growable array of i64 (used for token streams and AST arenas)
+// ============================================================================
+
+struct I64Buf {
+    ptr: u64,
+    len: i64,
+    cap: i64,
+}
+
+fn ib_new() -> I64Buf {
+    return I64Buf { ptr: 0 as u64, len: 0, cap: 0 };
+}
+
+fn ib_free(v: I64Buf) {
+    if v.ptr != (0 as u64) {
+        mem_rt_free(v.ptr);
+    }
+}
+
+fn ib_reserve(v: &mut I64Buf, extra: i64) {
+    let needed = v.len + extra;
+    if needed <= v.cap {
+        return;
+    }
+    let mut new_cap = v.cap;
+    if new_cap < 32 {
+        new_cap = 32;
+    }
+    while new_cap < needed {
+        new_cap = new_cap * 2;
+    }
+    let new_ptr = mem_rt_realloc(v.ptr, new_cap * 8);
+    v.ptr = new_ptr;
+    v.cap = new_cap;
+}
+
+fn ib_push(v: &mut I64Buf, val: i64) -> i64 {
+    ib_reserve(&mut *v, 1);
+    let idx = v.len;
+    mem_rt_write_i64(v.ptr, idx, val);
+    v.len += 1;
+    return idx;
+}
+
+fn ib_get(v: &I64Buf, idx: i64) -> i64 {
+    return mem_rt_read_i64(v.ptr, idx);
+}
+
+fn ib_set(v: &mut I64Buf, idx: i64, val: i64) {
+    mem_rt_write_i64(v.ptr, idx, val);
+}
+
+fn ib_truncate(v: &mut I64Buf, new_len: i64) {
+    v.len = new_len;
+}

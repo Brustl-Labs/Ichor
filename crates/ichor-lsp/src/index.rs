@@ -813,10 +813,10 @@ fn visit_expr(
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
         | ExprKind::UnitLit
         | ExprKind::Error
         | ExprKind::CharLit(_)
-        | ExprKind::StringLit(_)
         | ExprKind::StringInterp { .. }
         | ExprKind::PathExpr(_)
         | ExprKind::Move(_)

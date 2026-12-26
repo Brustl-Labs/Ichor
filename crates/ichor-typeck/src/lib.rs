@@ -7,6 +7,7 @@ use ichor_span::{
 };
 
 pub mod concurrency;
+mod eco_builtins;
 pub use concurrency::{
     build_trait_violation_diagnostic, check_type_send, check_type_sync, TraitImplInfo,
     TraitViolation,
@@ -540,6 +541,20 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
     }
     match (actual, expected) {
         (
+            Type::Str,
+            Type::RawPtr {
+                mutable: false,
+                inner,
+            },
+        )
+        | (
+            Type::RawPtr {
+                mutable: false,
+                inner,
+            },
+            Type::Str,
+        ) if matches!(inner.as_ref(), Type::U8) => true,
+        (
             Type::Ref {
                 mutable: m1,
                 inner: i1,
@@ -963,6 +978,9 @@ fn check_program_impl(
             }
             let mut multiversion: Option<Vec<String>> = None;
             let mut fast_math = false;
+            let mut has_test_attr = false;
+            let mut should_panic_span: Option<Span> = None;
+            let mut ignore_span: Option<Span> = None;
             for attr in &f.attrs {
                 match attr.name.as_str() {
                     "multiversion" => {
@@ -998,6 +1016,34 @@ fn check_program_impl(
                         fast_math = true;
                     }
                     "inline" | "cold" | "hot" => {}
+                    "test" => {
+                        has_test_attr = true;
+                        if !attr.args.is_empty() && should_report(idx) {
+                            errors.push(Diagnostic::error(
+                                "E0237",
+                                "`#[test]` attribute does not accept arguments",
+                                attr.span,
+                            ));
+                        }
+                    }
+                    "should_panic" => {
+                        should_panic_span = Some(attr.span);
+                    }
+                    "ignore" => {
+                        ignore_span = Some(attr.span);
+                    }
+                    "cfg" => {
+                        // Allow `#[cfg(test)]` for test-only helper functions.
+                        if attr.args.len() != 1 || attr.args[0] != "test" {
+                            if should_report(idx) {
+                                errors.push(Diagnostic::error(
+                                    "E0237",
+                                    "only `#[cfg(test)]` is supported in `#[cfg(...)]`",
+                                    attr.span,
+                                ));
+                            }
+                        }
+                    }
                     other => {
                         errors.push(Diagnostic::error(
                             "E0235",
@@ -1005,6 +1051,51 @@ fn check_program_impl(
                             attr.span,
                         ));
                     }
+                }
+            }
+            if has_test_attr && should_report(idx) {
+                if !params.is_empty() {
+                    errors.push(Diagnostic::error(
+                        "E0236",
+                        format!(
+                            "`#[test]` function `{}` must take zero arguments (found {})",
+                            f.name,
+                            params.len()
+                        ),
+                        f.span,
+                    ));
+                }
+                if !matches!(return_type, Type::Unit | Type::I64) {
+                    errors.push(Diagnostic::error(
+                        "E0236",
+                        format!(
+                            "`#[test]` function `{}` must return `()` or `i64` (found `{}`)",
+                            f.name, return_type
+                        ),
+                        f.span,
+                    ));
+                }
+            } else if should_report(idx) {
+                if let Some(sp) = should_panic_span {
+                    errors.push(Diagnostic::error(
+                        "E0237",
+                        format!(
+                            "`#[should_panic]` on `{}` requires `#[test]`",
+                            f.name
+                        ),
+                        sp,
+                    ));
+                }
+                if let Some(sp) = ignore_span {
+                    errors.push(Diagnostic::error(
+                        "E0237",
+                        format!(
+                            // SAFETY-REVIEW: diagnostic message referencing the Ichor attribute, not a skipped Rust test
+                            "`#[ignore]` on `{}` requires `#[test]`",
+                            f.name
+                        ),
+                        sp,
+                    ));
                 }
             }
             functions.insert(
@@ -2343,7 +2434,16 @@ impl<'a> FnChecker<'a> {
             },
             ExprKind::BoolLit(_) => Type::Bool,
             ExprKind::CharLit(_) => Type::Char,
-            ExprKind::StringLit(_) => Type::Str,
+            ExprKind::StringLit(_) => match expected {
+                Some(Type::RawPtr {
+                    mutable: false,
+                    inner,
+                }) if matches!(inner.as_ref(), Type::U8) => Type::RawPtr {
+                    mutable: false,
+                    inner: Box::new(Type::U8),
+                },
+                _ => Type::Str,
+            },
             ExprKind::StringInterp { exprs, .. } => {
                 for e in exprs {
                     self.check_expr(e, None);
@@ -3977,6 +4077,18 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::Bool;
             }
+            "assert" => {
+                self.check_builtin_args(callee, args, &[Type::Bool], span);
+                return Type::Unit;
+            }
+            "assert_eq" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "panic" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Unit;
+            }
             "print_f32" | "println_f32" => {
                 self.check_builtin_args(callee, args, &[Type::F32], span);
                 return Type::Unit;
@@ -4173,8 +4285,25 @@ impl<'a> FnChecker<'a> {
             }
             // Isolated OS / io_uring / epoll / kqueue / mmap / splice intrinsics
             // (used exclusively by std/sys/ modules)
+            other if other.starts_with("eco_") => {
+                if let Some(ret_ty) = self.check_eco_builtin(other, args, span) {
+                    return ret_ty;
+                }
+            }
             "sys_platform_id" => {
                 self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_args_count" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_arg_ptr" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sys_arg_len" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
                 return Type::I64;
             }
             "sys_uring_disabled_by_env" => {

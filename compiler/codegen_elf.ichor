@@ -1,0 +1,669 @@
+// compiler/codegen_elf.ichor
+// Direct Linux x86_64 ELF64 native binary code generator for the self-hosted Ichor compiler.
+// Emits standalone executable ELF64 binaries directly from `Ast` with zero C compiler or linker.
+
+import std::sys::ffi;
+import std::io::stdio;
+import std::fs::file;
+import std::process;
+import compiler::buf;
+import compiler::lexer;
+import compiler::ast;
+import compiler::sema;
+
+fn elf_push_u16(b: &mut ByteBuf, v: i64) {
+    bb_push_byte(&mut *b, v & 255);
+    bb_push_byte(&mut *b, (v >> 8) & 255);
+}
+
+fn elf_push_u32(b: &mut ByteBuf, v: i64) {
+    bb_push_byte(&mut *b, v & 255);
+    bb_push_byte(&mut *b, (v >> 8) & 255);
+    bb_push_byte(&mut *b, (v >> 16) & 255);
+    bb_push_byte(&mut *b, (v >> 24) & 255);
+}
+
+fn elf_push_u64(b: &mut ByteBuf, v: i64) {
+    elf_push_u32(&mut *b, v);
+    elf_push_u32(&mut *b, v >> 32);
+}
+
+fn elf_patch_u32(b: &mut ByteBuf, off: i64, v: i64) {
+    mem_rt_write_u8(b.ptr, off, v & 255);
+    mem_rt_write_u8(b.ptr, off + 1, (v >> 8) & 255);
+    mem_rt_write_u8(b.ptr, off + 2, (v >> 16) & 255);
+    mem_rt_write_u8(b.ptr, off + 3, (v >> 24) & 255);
+}
+
+fn elf_patch_u64(b: &mut ByteBuf, off: i64, v: i64) {
+    elf_patch_u32(&mut *b, off, v);
+    elf_patch_u32(&mut *b, off + 4, v >> 32);
+}
+
+struct ElfCtx {
+    loc_offs: I64Buf,
+    loc_lens: I64Buf,
+    loc_count: i64,
+
+    // Call rel32 fixups: (patch_byte_off, target_fn_idx)
+    // Special target_fn_idx = -2 for __ichor_print_i64
+    call_patch_offs: I64Buf,
+    call_patch_fns: I64Buf,
+    call_patch_count: i64,
+
+    // Active loop break/continue patch lists
+    break_patches: I64Buf,
+    cont_target: i64,
+    in_loop: i64,
+}
+
+fn ectx_new() -> ElfCtx {
+    return ElfCtx {
+        loc_offs: ib_new(),
+        loc_lens: ib_new(),
+        loc_count: 0,
+        call_patch_offs: ib_new(),
+        call_patch_fns: ib_new(),
+        call_patch_count: 0,
+        break_patches: ib_new(),
+        cont_target: 0,
+        in_loop: 0,
+    };
+}
+
+fn ectx_free(c: ElfCtx) {
+    ib_free(c.loc_offs);
+    ib_free(c.loc_lens);
+    ib_free(c.call_patch_offs);
+    ib_free(c.call_patch_fns);
+    ib_free(c.break_patches);
+}
+
+fn ectx_add_local(c: &mut ElfCtx, off: i64, len: i64) -> i64 {
+    let idx = c.loc_count;
+    ib_push(&mut c.loc_offs, off);
+    ib_push(&mut c.loc_lens, len);
+    c.loc_count += 1;
+    return idx;
+}
+
+fn ectx_lookup_local(c: &ElfCtx, ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = c.loc_count - 1;
+    while i >= 0 {
+        if bb_slice_eq(&ast.pool, ib_get(&c.loc_offs, i), ib_get(&c.loc_lens, i), &ast.pool, off, len) {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn elf_collect_locals_blk(c: &mut ElfCtx, ast: &Ast, blk_id: i64) {
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        if sk == st_let() {
+            if ectx_lookup_local(&*c, ast, sa, sb) < 0 {
+                ectx_add_local(&mut *c, sa, sb);
+            }
+        } else if sk == st_if() {
+            elf_collect_locals_blk(&mut *c, ast, sb);
+            if sc >= 0 {
+                elf_collect_locals_blk(&mut *c, ast, sc);
+            }
+        } else if sk == st_while() {
+            elf_collect_locals_blk(&mut *c, ast, sb);
+        } else if sk == st_expr() {
+            let ek = ast_ex_kind(ast, sa);
+            if ek == ex_unsafe() || ek == ex_verify() {
+                elf_collect_locals_blk(&mut *c, ast, ast_ex_a(ast, sa));
+            } else if ek == ex_provide() {
+                elf_collect_locals_blk(&mut *c, ast, ast_ex_c(ast, sa));
+            } else if ek == ex_race() {
+                let a_start = ast_ex_a(ast, sa);
+                let a_count = ast_ex_b(ast, sa);
+                let mut ri = 0;
+                while ri < a_count {
+                    elf_collect_locals_blk(&mut *c, ast, ib_get(&ast.idx_list, a_start + ri));
+                    ri += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn elf_emit_mov_rax_imm64(b: &mut ByteBuf, val: i64) {
+    bb_push_byte(&mut *b, 72);  // 0x48
+    bb_push_byte(&mut *b, 184); // 0xB8 movabs rax, imm64
+    elf_push_u64(&mut *b, val);
+}
+
+fn elf_emit_load_local(b: &mut ByteBuf, idx: i64) {
+    let disp = 0 - ((idx + 1) * 8);
+    bb_push_byte(&mut *b, 72);  // 0x48
+    bb_push_byte(&mut *b, 139); // 0x8B mov rax, [rbp + disp32]
+    bb_push_byte(&mut *b, 133); // 0x85
+    elf_push_u32(&mut *b, disp);
+}
+
+fn elf_emit_store_local(b: &mut ByteBuf, idx: i64) {
+    let disp = 0 - ((idx + 1) * 8);
+    bb_push_byte(&mut *b, 72);  // 0x48
+    bb_push_byte(&mut *b, 137); // 0x89 mov [rbp + disp32], rax
+    bb_push_byte(&mut *b, 133); // 0x85
+    elf_push_u32(&mut *b, disp);
+}
+
+fn elf_emit_call_fixup(b: &mut ByteBuf, c: &mut ElfCtx, fn_idx: i64) {
+    bb_push_byte(&mut *b, 232); // 0xE8 call rel32
+    let patch_off = b.len;
+    elf_push_u32(&mut *b, 0);
+    ib_push(&mut c.call_patch_offs, patch_off);
+    ib_push(&mut c.call_patch_fns, fn_idx);
+    c.call_patch_count += 1;
+}
+
+// Emit native Linux x86_64 `__ichor_print_i64(rdi = val, rsi = newline_flag)` using SYS_write.
+fn elf_emit_print_i64_stub(b: &mut ByteBuf) -> i64 {
+    let stub_off = b.len;
+    // push rbp; mov rbp, rsp; sub rsp, 48
+    bb_push_byte(&mut *b, 85);  // push rbp
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 229); // mov rbp, rsp
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 236); bb_push_byte(&mut *b, 48); // sub rsp, 48
+
+    // r8 = rbp (end of buffer pointer, grows downward)
+    bb_push_byte(&mut *b, 73); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 232); // mov r8, rbp
+    // if rsi != 0: dec r8; mov byte [r8], 10 ('\n')
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 246); // test rsi, rsi
+    bb_push_byte(&mut *b, 116); bb_push_byte(&mut *b, 7); // jz +7
+    bb_push_byte(&mut *b, 73); bb_push_byte(&mut *b, 255); bb_push_byte(&mut *b, 200); // dec r8 (3B)
+    bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 198); bb_push_byte(&mut *b, 0); bb_push_byte(&mut *b, 10); // mov byte [r8], 10 (4B)
+
+    // r9 = 0 (neg flag); mov rax, rdi; test rax, rax; jge +6; neg rax; mov r9d, 1
+    bb_push_byte(&mut *b, 77); bb_push_byte(&mut *b, 49); bb_push_byte(&mut *b, 201); // xor r9, r9
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 248); // mov rax, rdi
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+    bb_push_byte(&mut *b, 125); bb_push_byte(&mut *b, 9); // jge +9
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 216); // neg rax (3B)
+    bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 185); elf_push_u32(&mut *b, 1); // mov r9d, 1 (6B)
+
+    // mov r10d, 10 (divisor)
+    bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 186); elf_push_u32(&mut *b, 10);
+
+    // digit loop: xor rdx, rdx; div r10; add dl, 48; dec r8; mov [r8], dl; test rax, rax; jnz loop
+    let loop_off = b.len;
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 49); bb_push_byte(&mut *b, 210); // xor rdx, rdx
+    bb_push_byte(&mut *b, 73); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 242); // div r10
+    bb_push_byte(&mut *b, 128); bb_push_byte(&mut *b, 194); bb_push_byte(&mut *b, 48); // add dl, 48
+    bb_push_byte(&mut *b, 73); bb_push_byte(&mut *b, 255); bb_push_byte(&mut *b, 200); // dec r8
+    bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 136); bb_push_byte(&mut *b, 16); // mov [r8], dl
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+    bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 133); // jnz rel32
+    let back_rel = loop_off - (b.len + 4);
+    elf_push_u32(&mut *b, back_rel);
+
+    // if r9 != 0: dec r8; mov byte [r8], 45 ('-')
+    bb_push_byte(&mut *b, 77); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 201); // test r9, r9
+    bb_push_byte(&mut *b, 116); bb_push_byte(&mut *b, 7); // jz +7
+    bb_push_byte(&mut *b, 73); bb_push_byte(&mut *b, 255); bb_push_byte(&mut *b, 200); // dec r8 (3B)
+    bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 198); bb_push_byte(&mut *b, 0); bb_push_byte(&mut *b, 45); // mov byte [r8], '-' (4B)
+
+    // SYS_write(1, r8, rbp - r8)
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 234); // mov rdx, rbp
+    bb_push_byte(&mut *b, 76); bb_push_byte(&mut *b, 41); bb_push_byte(&mut *b, 194);  // sub rdx, r8
+    bb_push_byte(&mut *b, 76); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 198); // mov rsi, r8
+    bb_push_byte(&mut *b, 191); elf_push_u32(&mut *b, 1); // mov edi, 1 (stdout)
+    bb_push_byte(&mut *b, 184); elf_push_u32(&mut *b, 1); // mov eax, 1 (SYS_write)
+    bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 5);  // syscall
+
+    // epilogue: mov rsp, rbp; pop rbp; ret
+    bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 236);
+    bb_push_byte(&mut *b, 93);
+    bb_push_byte(&mut *b, 195);
+    return stub_off;
+}
+
+fn elf_emit_expr(b: &mut ByteBuf, c: &mut ElfCtx, ast: &Ast, ex_id: i64) {
+    if ex_id < 0 {
+        elf_emit_mov_rax_imm64(&mut *b, 0);
+        return;
+    }
+    let kind = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b_arg = ast_ex_b(ast, ex_id);
+    let c_arg = ast_ex_c(ast, ex_id);
+    let d = ast_ex_d(ast, ex_id);
+
+    if kind == ex_int() || kind == ex_bool() {
+        elf_emit_mov_rax_imm64(&mut *b, a);
+    } else if kind == ex_unit() {
+        elf_emit_mov_rax_imm64(&mut *b, 0);
+    } else if kind == ex_ident() {
+        let lidx = ectx_lookup_local(&*c, ast, a, b_arg);
+        if lidx >= 0 {
+            elf_emit_load_local(&mut *b, lidx);
+        } else {
+            elf_emit_mov_rax_imm64(&mut *b, 0);
+        }
+    } else if kind == ex_unary() {
+        elf_emit_expr(&mut *b, &mut *c, ast, b_arg);
+        if a == tk_minus() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 216); // neg rax
+        } else {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+            bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 148); bb_push_byte(&mut *b, 192); // sete al
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 182); bb_push_byte(&mut *b, 192); // movzx rax, al
+        }
+    } else if kind == ex_binary() {
+        elf_emit_expr(&mut *b, &mut *c, ast, b_arg);
+        bb_push_byte(&mut *b, 80); // push rax (lhs)
+        elf_emit_expr(&mut *b, &mut *c, ast, c_arg);
+        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax (rhs)
+        bb_push_byte(&mut *b, 88); // pop rax (lhs)
+
+        if a == tk_plus() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 1); bb_push_byte(&mut *b, 200); // add rax, rcx
+        } else if a == tk_minus() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 41); bb_push_byte(&mut *b, 200); // sub rax, rcx
+        } else if a == tk_star() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 175); bb_push_byte(&mut *b, 193); // imul rax, rcx
+        } else if a == tk_slash() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+        } else if a == tk_percent() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153); // cqo
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249); // idiv rcx
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 208); // mov rax, rdx
+        } else if a == tk_amp() || a == tk_ampamp() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 33); bb_push_byte(&mut *b, 200); // and rax, rcx
+        } else if a == tk_pipe() || a == tk_pipepipe() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 9); bb_push_byte(&mut *b, 200); // or rax, rcx
+        } else if a == tk_caret() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 49); bb_push_byte(&mut *b, 200); // xor rax, rcx
+        } else if a == tk_shl() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 224); // shl rax, cl
+        } else if a == tk_shr() {
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 211); bb_push_byte(&mut *b, 248); // sar rax, cl
+        } else {
+            // Comparison: cmp rax, rcx; setCC al; movzx rax, al
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 57); bb_push_byte(&mut *b, 200); // cmp rax, rcx
+            bb_push_byte(&mut *b, 15);
+            if a == tk_eqeq() { bb_push_byte(&mut *b, 148); }      // sete
+            else if a == tk_bangeq() { bb_push_byte(&mut *b, 149); } // setne
+            else if a == tk_lt() { bb_push_byte(&mut *b, 156); }    // setl
+            else if a == tk_le() { bb_push_byte(&mut *b, 158); }    // setle
+            else if a == tk_gt() { bb_push_byte(&mut *b, 159); }    // setg
+            else { bb_push_byte(&mut *b, 157); }                    // setge
+            bb_push_byte(&mut *b, 192);
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 182); bb_push_byte(&mut *b, 192);
+        }
+    } else if kind == ex_cast() {
+        elf_emit_expr(&mut *b, &mut *c, ast, a);
+    } else if kind == ex_unsafe() || kind == ex_verify() {
+        elf_emit_block(&mut *b, &mut *c, ast, a);
+        let tail = ast_blk_tail(ast, a);
+        if tail >= 0 {
+            elf_emit_expr(&mut *b, &mut *c, ast, tail);
+        }
+    } else if kind == ex_provide() {
+        let mut bi = 0;
+        while bi < b_arg {
+            let hex = ib_get(&ast.provide_binds, (a + bi) * 3 + 2);
+            elf_emit_expr(&mut *b, &mut *c, ast, hex);
+            bi += 1;
+        }
+        elf_emit_block(&mut *b, &mut *c, ast, c_arg);
+        let tail = ast_blk_tail(ast, c_arg);
+        if tail >= 0 {
+            elf_emit_expr(&mut *b, &mut *c, ast, tail);
+        }
+    } else if kind == ex_race() {
+        if b_arg > 0 {
+            let first_blk = ib_get(&ast.idx_list, a);
+            elf_emit_block(&mut *b, &mut *c, ast, first_blk);
+            let tail = ast_blk_tail(ast, first_blk);
+            if tail >= 0 {
+                elf_emit_expr(&mut *b, &mut *c, ast, tail);
+            }
+        }
+    } else if kind == ex_call() {
+        if (bb_slice_eq_cstr(&ast.pool, a, b_arg, "print_i64") || bb_slice_eq_cstr(&ast.pool, a, b_arg, "println_i64")) && d >= 1 {
+            elf_emit_expr(&mut *b, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 199); // mov rdi, rax
+            if bb_slice_eq_cstr(&ast.pool, a, b_arg, "println_i64") {
+                bb_push_byte(&mut *b, 190); elf_push_u32(&mut *b, 1); // mov esi, 1
+            } else {
+                bb_push_byte(&mut *b, 190); elf_push_u32(&mut *b, 0); // mov esi, 0
+            }
+            elf_emit_call_fixup(&mut *b, &mut *c, -2);
+            return;
+        }
+        if bb_slice_eq_cstr(&ast.pool, a, b_arg, "assert") && d >= 1 {
+            elf_emit_expr(&mut *b, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+            bb_push_byte(&mut *b, 117); bb_push_byte(&mut *b, 12); // jnz +12
+            bb_push_byte(&mut *b, 191); elf_push_u32(&mut *b, 1);  // mov edi, 1 (5B)
+            bb_push_byte(&mut *b, 184); elf_push_u32(&mut *b, 60); // mov eax, 60 (5B)
+            bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 5);   // syscall (2B)
+            return;
+        }
+        let fidx = sema_find_fn(ast, a, b_arg);
+        if fidx >= 0 {
+            let mut ai = d - 1;
+            while ai >= 0 {
+                elf_emit_expr(&mut *b, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai));
+                bb_push_byte(&mut *b, 80); // push rax
+                ai -= 1;
+            }
+            if d >= 1 { bb_push_byte(&mut *b, 95); } // pop rdi
+            if d >= 2 { bb_push_byte(&mut *b, 94); } // pop rsi
+            if d >= 3 { bb_push_byte(&mut *b, 90); } // pop rdx
+            if d >= 4 { bb_push_byte(&mut *b, 89); } // pop rcx
+            if d >= 5 { bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 88); } // pop r8
+            if d >= 6 { bb_push_byte(&mut *b, 65); bb_push_byte(&mut *b, 89); } // pop r9
+            elf_emit_call_fixup(&mut *b, &mut *c, fidx);
+        } else {
+            elf_emit_mov_rax_imm64(&mut *b, 0);
+        }
+    } else {
+        elf_emit_mov_rax_imm64(&mut *b, 0);
+    }
+}
+
+fn elf_emit_block(b: &mut ByteBuf, c: &mut ElfCtx, ast: &Ast, blk_id: i64) {
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        let sd = ast_st_d(ast, sid);
+
+        if sk == st_let() {
+            elf_emit_expr(&mut *b, &mut *c, ast, sd);
+            let lidx = ectx_lookup_local(&*c, ast, sa, sb);
+            if lidx >= 0 {
+                elf_emit_store_local(&mut *b, lidx);
+            }
+        } else if sk == st_assign() {
+            if ast_ex_kind(ast, sa) == ex_ident() {
+                let lidx = ectx_lookup_local(&*c, ast, ast_ex_a(ast, sa), ast_ex_b(ast, sa));
+                if lidx >= 0 {
+                    if sc == 0 {
+                        elf_emit_expr(&mut *b, &mut *c, ast, sb);
+                    } else {
+                        elf_emit_expr(&mut *b, &mut *c, ast, sb);
+                        bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax
+                        elf_emit_load_local(&mut *b, lidx);
+                        if sc == tk_plus() {
+                            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 1); bb_push_byte(&mut *b, 200);
+                        } else if sc == tk_minus() {
+                            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 41); bb_push_byte(&mut *b, 200);
+                        } else if sc == tk_star() {
+                            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 175); bb_push_byte(&mut *b, 193);
+                        } else if sc == tk_slash() {
+                            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 153);
+                            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 247); bb_push_byte(&mut *b, 249);
+                        }
+                    }
+                    elf_emit_store_local(&mut *b, lidx);
+                }
+            }
+        } else if sk == st_expr() {
+            elf_emit_expr(&mut *b, &mut *c, ast, sa);
+        } else if sk == st_if() {
+            elf_emit_expr(&mut *b, &mut *c, ast, sa);
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+            bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 132); // jz rel32
+            let jz_off = b.len;
+            elf_push_u32(&mut *b, 0);
+
+            elf_emit_block(&mut *b, &mut *c, ast, sb);
+            if sc >= 0 {
+                bb_push_byte(&mut *b, 233); // jmp rel32 (skip else)
+                let jmp_off = b.len;
+                elf_push_u32(&mut *b, 0);
+                let else_pos = b.len;
+                elf_patch_u32(&mut *b, jz_off, else_pos - (jz_off + 4));
+                elf_emit_block(&mut *b, &mut *c, ast, sc);
+                let end_pos = b.len;
+                elf_patch_u32(&mut *b, jmp_off, end_pos - (jmp_off + 4));
+            } else {
+                let end_pos = b.len;
+                elf_patch_u32(&mut *b, jz_off, end_pos - (jz_off + 4));
+            }
+        } else if sk == st_while() {
+            let prev_in = c.in_loop;
+            let prev_ct = c.cont_target;
+            let brk_mark = c.break_patches.len;
+            let loop_start = b.len;
+            c.in_loop = 1;
+            c.cont_target = loop_start;
+
+            elf_emit_expr(&mut *b, &mut *c, ast, sa);
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 133); bb_push_byte(&mut *b, 192); // test rax, rax
+            bb_push_byte(&mut *b, 15); bb_push_byte(&mut *b, 132); // jz rel32
+            let exit_jz = b.len;
+            elf_push_u32(&mut *b, 0);
+
+            elf_emit_block(&mut *b, &mut *c, ast, sb);
+
+            bb_push_byte(&mut *b, 233); // jmp loop_start
+            let back_rel = loop_start - (b.len + 4);
+            elf_push_u32(&mut *b, back_rel);
+
+            let after_loop = b.len;
+            elf_patch_u32(&mut *b, exit_jz, after_loop - (exit_jz + 4));
+            let mut bp = brk_mark;
+            while bp < c.break_patches.len {
+                let poff = ib_get(&c.break_patches, bp);
+                elf_patch_u32(&mut *b, poff, after_loop - (poff + 4));
+                bp += 1;
+            }
+            ib_truncate(&mut c.break_patches, brk_mark);
+            c.in_loop = prev_in;
+            c.cont_target = prev_ct;
+        } else if sk == st_break() {
+            if c.in_loop != 0 {
+                bb_push_byte(&mut *b, 233);
+                let poff = b.len;
+                elf_push_u32(&mut *b, 0);
+                ib_push(&mut c.break_patches, poff);
+            }
+        } else if sk == st_continue() {
+            if c.in_loop != 0 {
+                bb_push_byte(&mut *b, 233);
+                let rel = c.cont_target - (b.len + 4);
+                elf_push_u32(&mut *b, rel);
+            }
+        } else if sk == st_return() {
+            if sa >= 0 {
+                elf_emit_expr(&mut *b, &mut *c, ast, sa);
+            } else {
+                elf_emit_mov_rax_imm64(&mut *b, 0);
+            }
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 236); // mov rsp, rbp
+            bb_push_byte(&mut *b, 93);  // pop rbp
+            bb_push_byte(&mut *b, 195); // ret
+        }
+        i += 1;
+    }
+}
+
+fn codegen_emit_elf64(ast: &Ast) -> ByteBuf {
+    let mut b = bb_with_cap(4096);
+    let base_vaddr = 4194304; // 0x00400000
+    let entry_vaddr = base_vaddr + 120; // 0x00400078
+
+    // ---- 64-byte ELF64 Header ----
+    bb_push_byte(&mut b, 127); bb_push_byte(&mut b, 69); bb_push_byte(&mut b, 76); bb_push_byte(&mut b, 70); // \x7fELF
+    bb_push_byte(&mut b, 2); // EI_CLASS = ELFCLASS64
+    bb_push_byte(&mut b, 1); // EI_DATA = ELFDATA2LSB
+    bb_push_byte(&mut b, 1); // EI_VERSION = EV_CURRENT
+    bb_push_byte(&mut b, 0); // EI_OSABI = ELFOSABI_NONE
+    elf_push_u64(&mut b, 0); // padding (8 bytes)
+    elf_push_u16(&mut b, 2); // e_type = ET_EXEC
+    elf_push_u16(&mut b, 62); // e_machine = EM_X86_64
+    elf_push_u32(&mut b, 1); // e_version = 1
+    elf_push_u64(&mut b, entry_vaddr); // e_entry
+    elf_push_u64(&mut b, 64); // e_phoff
+    elf_push_u64(&mut b, 0);  // e_shoff
+    elf_push_u32(&mut b, 0);  // e_flags
+    elf_push_u16(&mut b, 64); // e_ehsize
+    elf_push_u16(&mut b, 56); // e_phentsize
+    elf_push_u16(&mut b, 1);  // e_phnum
+    elf_push_u16(&mut b, 0);  // e_shentsize
+    elf_push_u16(&mut b, 0);  // e_shnum
+    elf_push_u16(&mut b, 0);  // e_shstrndx
+
+    // ---- 56-byte PT_LOAD Program Header (offset 64..119) ----
+    elf_push_u32(&mut b, 1); // p_type = PT_LOAD
+    elf_push_u32(&mut b, 5); // p_flags = PF_R | PF_X
+    elf_push_u64(&mut b, 0); // p_offset
+    elf_push_u64(&mut b, base_vaddr); // p_vaddr
+    elf_push_u64(&mut b, base_vaddr); // p_paddr
+    let filesz_off = b.len;
+    elf_push_u64(&mut b, 0); // p_filesz (patched at end)
+    let memsz_off = b.len;
+    elf_push_u64(&mut b, 0); // p_memsz (patched at end)
+    elf_push_u64(&mut b, 4096); // p_align = 0x1000
+
+    // ---- _start entry stub (offset 120 = 0x78) ----
+    let mut ctx = ectx_new();
+    let mut main_idx = -1;
+    let mut m = 0;
+    while m < ast.fn_count {
+        let noff = ib_get(&ast.fns, m * 7);
+        let nlen = ib_get(&ast.fns, m * 7 + 1);
+        if bb_slice_eq_cstr(&ast.pool, noff, nlen, "main") {
+            main_idx = m;
+            break;
+        }
+        m += 1;
+    }
+    if main_idx >= 0 {
+        elf_emit_call_fixup(&mut b, &mut ctx, main_idx);
+        let rty = ib_get(&ast.fns, main_idx * 7 + 4);
+        if rty < 0 || ast_ty_kind(ast, rty) == ty_unit() {
+            bb_push_byte(&mut b, 49); bb_push_byte(&mut b, 255); // xor edi, edi (exit 0)
+        } else {
+            bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 199); // mov rdi, rax
+        }
+    } else {
+        bb_push_byte(&mut b, 49); bb_push_byte(&mut b, 255); // xor edi, edi
+    }
+    bb_push_byte(&mut b, 184); elf_push_u32(&mut b, 60); // mov eax, 60 (SYS_exit)
+    bb_push_byte(&mut b, 15); bb_push_byte(&mut b, 5);   // syscall
+
+    // ---- Built-in print_i64 stub ----
+    let print_stub_off = elf_emit_print_i64_stub(&mut b);
+
+    // ---- Emit all user functions ----
+    let mut fn_offs = ib_new();
+    let mut f = 0;
+    while f < ast.fn_count {
+        ib_push(&mut fn_offs, b.len);
+        let p_start = ib_get(&ast.fns, f * 7 + 2);
+        let p_count = ib_get(&ast.fns, f * 7 + 3);
+        let body_blk = ib_get(&ast.fns, f * 7 + 5);
+
+        ib_truncate(&mut ctx.loc_offs, 0);
+        ib_truncate(&mut ctx.loc_lens, 0);
+        ctx.loc_count = 0;
+
+        let mut p = 0;
+        while p < p_count {
+            let pidx = p_start + p;
+            ectx_add_local(&mut ctx, ib_get(&ast.fn_params, pidx * 4), ib_get(&ast.fn_params, pidx * 4 + 1));
+            p += 1;
+        }
+        elf_collect_locals_blk(&mut ctx, ast, body_blk);
+
+        // Align stack frame to 16 bytes
+        let mut frame_size = ctx.loc_count * 8;
+        if (frame_size & 15) != 0 {
+            frame_size += 8;
+        }
+        if frame_size < 16 {
+            frame_size = 16;
+        }
+
+        // Prologue: push rbp; mov rbp, rsp; sub rsp, frame_size
+        bb_push_byte(&mut b, 85);
+        bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 229);
+        bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 129); bb_push_byte(&mut b, 236);
+        elf_push_u32(&mut b, frame_size);
+
+        // Spill up to 6 System V AMD64 arg registers into local slots
+        if p_count >= 1 { bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 189); elf_push_u32(&mut b, -8); }  // mov [rbp-8], rdi
+        if p_count >= 2 { bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 181); elf_push_u32(&mut b, -16); } // mov [rbp-16], rsi
+        if p_count >= 3 { bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 149); elf_push_u32(&mut b, -24); } // mov [rbp-24], rdx
+        if p_count >= 4 { bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 141); elf_push_u32(&mut b, -32); } // mov [rbp-32], rcx
+        if p_count >= 5 { bb_push_byte(&mut b, 76); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 133); elf_push_u32(&mut b, -40); } // mov [rbp-40], r8
+        if p_count >= 6 { bb_push_byte(&mut b, 76); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 141); elf_push_u32(&mut b, -48); } // mov [rbp-48], r9
+
+        elf_emit_block(&mut b, &mut ctx, ast, body_blk);
+        let tail = ast_blk_tail(ast, body_blk);
+        if tail >= 0 {
+            elf_emit_expr(&mut b, &mut ctx, ast, tail);
+        }
+
+        // Epilogue
+        bb_push_byte(&mut b, 72); bb_push_byte(&mut b, 137); bb_push_byte(&mut b, 236);
+        bb_push_byte(&mut b, 93);
+        bb_push_byte(&mut b, 195);
+        f += 1;
+    }
+
+    // Patch all call rel32 fixups
+    let mut cp = 0;
+    while cp < ctx.call_patch_count {
+        let poff = ib_get(&ctx.call_patch_offs, cp);
+        let target_fn = ib_get(&ctx.call_patch_fns, cp);
+        let mut target_off = print_stub_off;
+        if target_fn >= 0 {
+            target_off = ib_get(&fn_offs, target_fn);
+        }
+        let rel = target_off - (poff + 4);
+        elf_patch_u32(&mut b, poff, rel);
+        cp += 1;
+    }
+
+    // Patch ELF p_filesz and p_memsz
+    let total_len = b.len;
+    elf_patch_u64(&mut b, filesz_off, total_len);
+    elf_patch_u64(&mut b, memsz_off, total_len);
+
+    ib_free(fn_offs);
+    ectx_free(ctx);
+    return b;
+}
+
+fn codegen_write_elf64_bin(elf_bytes: &ByteBuf, out_path: &ByteBuf) -> i64 {
+    let werr = fs_write_file(out_path.ptr, out_path.len, elf_bytes.ptr, elf_bytes.len);
+    if werr != 0 {
+        stderr_writeln_cstr("ichorc: error: failed to write ELF64 binary");
+        return 1;
+    }
+    let mut cmd = bb_new();
+    bb_push_cstr(&mut cmd, "chmod +x \"");
+    bb_push_buf(&mut cmd, out_path);
+    bb_push_cstr(&mut cmd, "\"");
+    let rc = process_exec(cmd.ptr, cmd.len);
+    bb_free(cmd);
+    if rc != 0 {
+        stderr_writeln_cstr("ichorc: error: failed to set executable permission on ELF64 binary");
+        return 1;
+    }
+    return 0;
+}

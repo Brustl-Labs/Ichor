@@ -241,7 +241,8 @@ impl<'a> Parser<'a> {
                 Ok(vec![Item::Mod(m)])
             }
             TokenKind::Import => {
-                let imp = self.parse_import()?;
+                let mut imp = self.parse_import()?;
+                imp.attrs = fn_attrs;
                 Ok(vec![Item::Import(imp)])
             }
             TokenKind::Struct => {
@@ -387,6 +388,8 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(&TokenKind::RParen, "`)`")?;
+                } else if self.eat(&TokenKind::Eq) {
+                    args.push(self.parse_attr_arg_string()?);
                 }
                 let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
                 fn_attrs.push(Attribute {
@@ -614,6 +617,7 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::Star) {
                 let end = self.prev_span();
                 return Ok(ImportDecl {
+                    attrs: Vec::new(),
                     path,
                     kind: ImportKind::Glob,
                     span: first_span.merge(end),
@@ -628,6 +632,7 @@ impl<'a> Parser<'a> {
                 }
                 let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
                 return Ok(ImportDecl {
+                    attrs: Vec::new(),
                     path,
                     kind: ImportKind::Group(group),
                     span: first_span.merge(end),
@@ -642,12 +647,14 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::As) {
             let (alias, alias_span) = self.expect_ident()?;
             Ok(ImportDecl {
+                attrs: Vec::new(),
                 path,
                 kind: ImportKind::Alias(alias),
                 span: first_span.merge(alias_span),
             })
         } else {
             Ok(ImportDecl {
+                attrs: Vec::new(),
                 path,
                 kind: ImportKind::Simple,
                 span: first_span.merge(last_span),
@@ -2721,8 +2728,29 @@ impl<'a> Parser<'a> {
 
         // Range operator (lowest binary precedence, non-associative) handled below when min_prec == 0
         loop {
-            // Stop binary continuation if a newline precedes a non-continuation operator outside parens/brackets
-            if self.grouping_depth == 0 && self.peek().newline_before {
+            // Stop binary continuation if a newline precedes a token that can start a new statement
+            if self.grouping_depth == 0
+                && self.peek().newline_before
+                && !matches!(
+                    self.peek().kind,
+                    TokenKind::AmpAmp
+                        | TokenKind::PipePipe
+                        | TokenKind::Pipe
+                        | TokenKind::Plus
+                        | TokenKind::Slash
+                        | TokenKind::Percent
+                        | TokenKind::EqEq
+                        | TokenKind::BangEq
+                        | TokenKind::Lt
+                        | TokenKind::Le
+                        | TokenKind::Gt
+                        | TokenKind::Ge
+                        | TokenKind::Shl
+                        | TokenKind::Shr
+                        | TokenKind::Caret
+                        | TokenKind::As
+                )
+            {
                 break;
             }
             if self.check(&TokenKind::As) {
