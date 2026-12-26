@@ -1,0 +1,16 @@
+// OWN-04: Moving and re-initializing an owned value inside a while loop
+fn consume(b: Box<i64>) -> i64 {
+    return *b;
+}
+
+fn main() {
+    let mut b = box_new(1);
+    let mut i = 0;
+    let mut sum = 0;
+    while i < 3 {
+        sum = sum + consume(b);
+        b = box_new(i + 2);
+        i = i + 1;
+    }
+    println_i64(sum + *b);
+}

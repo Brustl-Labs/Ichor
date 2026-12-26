@@ -1,0 +1,14 @@
+// OWN-07: Lifetime-free exclusive `mut view T` mutation
+struct Counter {
+    value: i64,
+}
+
+fn bump(c: mut view Counter, delta: i64) {
+    c.value = c.value + delta;
+}
+
+fn main() {
+    let mut c = Counter { value: 1 };
+    bump(&mut c, 41);
+    println_i64(c.value);
+}

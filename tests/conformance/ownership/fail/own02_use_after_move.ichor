@@ -1,0 +1,9 @@
+// expect-error: E0301
+// expect-substring: a
+// OWN-02: Use-after-move of owned Box<T>
+fn main() {
+    let a = box_new(10);
+    let b = a;
+    println_i64(*a);
+    println_i64(*b);
+}
