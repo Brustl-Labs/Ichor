@@ -5,6 +5,7 @@ pub enum TokenKind {
     // Keywords
     Fn,
     Struct,
+    Import,
     Let,
     Mut,
     If,
@@ -58,6 +59,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    ColonColon,
     Semi,
     Dot,
 
@@ -140,8 +142,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 pos += 1;
             }
             b':' => {
-                tokens.push(Token { kind: TokenKind::Colon, span: Span::new(pos, pos + 1) });
-                pos += 1;
+                if pos + 1 < len && bytes[pos + 1] == b':' {
+                    tokens.push(Token { kind: TokenKind::ColonColon, span: Span::new(pos, pos + 2) });
+                    pos += 2;
+                } else {
+                    tokens.push(Token { kind: TokenKind::Colon, span: Span::new(pos, pos + 1) });
+                    pos += 1;
+                }
             }
             b';' => {
                 tokens.push(Token { kind: TokenKind::Semi, span: Span::new(pos, pos + 1) });
@@ -260,6 +267,35 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             }
             b'0'..=b'9' => {
                 let start = pos;
+                if b == b'0' && pos + 1 < len && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X') {
+                    pos += 2;
+                    let hex_start = pos;
+                    while pos < len && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_') {
+                        pos += 1;
+                    }
+                    let raw = &source[hex_start..pos];
+                    let clean: String = raw.chars().filter(|&c| c != '_').collect();
+                    if clean.is_empty() {
+                        errors.push(Diagnostic::error(
+                            "E0103",
+                            "empty hexadecimal integer literal",
+                            Span::new(start, pos),
+                        ));
+                    } else {
+                        match u64::from_str_radix(&clean, 16) {
+                            Ok(val) => tokens.push(Token {
+                                kind: TokenKind::IntLit(val as i64),
+                                span: Span::new(start, pos),
+                            }),
+                            Err(_) => errors.push(Diagnostic::error(
+                                "E0103",
+                                format!("invalid hexadecimal literal `0x{}`", raw),
+                                Span::new(start, pos),
+                            )),
+                        }
+                    }
+                    continue;
+                }
                 let mut is_float = false;
                 while pos < len && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
                     pos += 1;
@@ -309,6 +345,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 let kind = match ident {
                     "fn" => TokenKind::Fn,
                     "struct" => TokenKind::Struct,
+                    "import" => TokenKind::Import,
                     "let" => TokenKind::Let,
                     "mut" => TokenKind::Mut,
                     "if" => TokenKind::If,

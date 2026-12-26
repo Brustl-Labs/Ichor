@@ -857,6 +857,55 @@ impl<'a> FnChecker<'a> {
                 let inner = self.check_expr(&args[0], None);
                 return Type::Box(Box::new(inner));
             }
+            "mem_alloc" => {
+                self.check_builtin_args(callee, args, &[Type::I64, Type::I64], span);
+                return Type::U64;
+            }
+            "mem_realloc" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::U64;
+            }
+            "mem_dealloc" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "mem_read_i64" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "mem_write_i64" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "mem_read_u64" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::U64;
+            }
+            "mem_write_u64" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::U64], span);
+                return Type::Unit;
+            }
+            "mem_read_u8" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "mem_write_u8" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "mem_copy_bytes" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                return Type::Unit;
+            }
+            "mem_zero_bytes" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::Unit;
+            }
             _ => {}
         }
 
@@ -900,6 +949,44 @@ impl<'a> FnChecker<'a> {
         }
 
         sig.return_type.clone()
+    }
+
+    fn check_builtin_args(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        expected: &[Type],
+        span: Span,
+    ) {
+        if args.len() != expected.len() {
+            self.errors.push(Diagnostic::error(
+                "E0225",
+                format!(
+                    "`{}` expects {} argument(s), found {}",
+                    callee,
+                    expected.len(),
+                    args.len()
+                ),
+                span,
+            ));
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return;
+        }
+        for (arg, exp) in args.iter().zip(expected.iter()) {
+            let actual = self.check_expr(arg, Some(exp));
+            if &actual != exp {
+                self.errors.push(Diagnostic::error(
+                    "E0226",
+                    format!(
+                        "`{}` expects `{}`, found `{}`",
+                        callee, exp, actual
+                    ),
+                    arg.span,
+                ));
+            }
+        }
     }
 }
 

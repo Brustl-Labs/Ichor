@@ -1,0 +1,131 @@
+// std/collections/arena_test.ichor
+// Unit tests for std/collections/arena.ichor: bump allocation, multi-chunk growth,
+// slice allocation, reset/reuse, budget/failing allocators, and bulk leak-free deallocation.
+
+import std::alloc::allocator;
+import std::collections::arena;
+
+fn test_arena_alloc_and_reset() -> i64 {
+    let mut a = arena_with_chunk_cap_in(8, allocator_tracking());
+    if arena_chunk_count(&a) != 0 || arena_used_bytes(&a) != 0 {
+        return 1;
+    }
+
+    // Allocate 30 single i64 values across multiple chunks
+    let mut first = arena_invalid_handle();
+    let mut last = arena_invalid_handle();
+    let mut i = 0;
+    while i < 30 {
+        let r = arena_try_alloc_i64(&mut a, i * 11 + 5);
+        if r.err != 0 {
+            return 2;
+        }
+        if i == 0 {
+            first = r.handle;
+        }
+        if i == 29 {
+            last = r.handle;
+        }
+        i += 1;
+    }
+    if arena_chunk_count(&a) < 2 || arena_used_bytes(&a) != 30 * 8 {
+        return 3;
+    }
+
+    let g_first = arena_get_i64(&a, &first, 0);
+    let g_last = arena_get_i64(&a, &last, 0);
+    if !g_first.found || g_first.value != 5 {
+        return 4;
+    }
+    if !g_last.found || g_last.value != 29 * 11 + 5 {
+        return 5;
+    }
+
+    // Allocate a slice and mutate it
+    let rs = arena_try_alloc_slice_i64(&mut a, 12);
+    if rs.err != 0 {
+        return 6;
+    }
+    let sh = rs.handle;
+    i = 0;
+    while i < 12 {
+        let z = arena_get_i64(&a, &sh, i);
+        if !z.found || z.value != 0 {
+            return 7;
+        }
+        if !arena_set_i64(&mut a, &sh, i, i * 100) {
+            return 8;
+        }
+        i += 1;
+    }
+    let g11 = arena_get_i64(&a, &sh, 11);
+    if !g11.found || g11.value != 1100 {
+        return 9;
+    }
+    // Out-of-bounds read/write rejected
+    let oob = arena_get_i64(&a, &sh, 12);
+    if oob.found || arena_set_i64(&mut a, &sh, -1, 42) {
+        return 10;
+    }
+
+    // Reset reuses existing chunks without growing chunk_count
+    let chunks_before = arena_chunk_count(&a);
+    arena_reset(&mut a);
+    if arena_used_bytes(&a) != 0 {
+        return 11;
+    }
+    let r_reuse = arena_try_alloc_i64(&mut a, 777);
+    if r_reuse.err != 0 || arena_chunk_count(&a) != chunks_before {
+        return 12;
+    }
+    let g_reuse = arena_get_i64(&a, &r_reuse.handle, 0);
+    if !g_reuse.found || g_reuse.value != 777 {
+        return 13;
+    }
+
+    let alloc = arena_free(a);
+    if allocator_has_leaks(&alloc) {
+        return 14;
+    }
+    return 0;
+}
+
+fn test_arena_errors() -> i64 {
+    let mut failing = arena_new_in(allocator_failing());
+    let r = arena_try_alloc_i64(&mut failing, 1);
+    if r.err != alloc_err_out_of_memory() {
+        return 20;
+    }
+    let af = arena_free(failing);
+    if allocator_has_leaks(&af) {
+        return 21;
+    }
+
+    let mut a = arena_new_in(allocator_tracking());
+    let r_neg = arena_try_alloc_slice_i64(&mut a, -3);
+    if r_neg.err != alloc_err_invalid_layout() {
+        return 22;
+    }
+    let r_zero = arena_try_alloc_slice_i64(&mut a, 0);
+    if r_zero.err != alloc_ok() {
+        return 23;
+    }
+    let at = arena_free(a);
+    if allocator_has_leaks(&at) {
+        return 24;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_arena_alloc_and_reset();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_arena_errors();
+    if c2 != 0 {
+        return c2;
+    }
+    println_i64(0);
+    return 0;
+}

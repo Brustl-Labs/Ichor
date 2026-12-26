@@ -1,0 +1,173 @@
+// std/collections/btree_map_test.ichor
+// Unit tests for std/collections/btree_map.ichor: ordered insertion with splits,
+// lookup, update, full rebalancing deletion, min/max, bounded range iteration, OOM, and leak checks.
+
+import std::alloc::allocator;
+import std::collections::btree_map;
+
+fn test_btree_insert_lookup_range_and_delete() -> i64 {
+    let mut m = btree_map_new_in(allocator_tracking());
+    if !btree_map_is_empty(&m) || btree_map_len(&m) != 0 {
+        return 1;
+    }
+    let g_empty = btree_map_get(&m, 10);
+    if g_empty.found {
+        return 2;
+    }
+
+    // Insert 150 keys in pseudo-random permutation order (forces multi-level splits!)
+    let mut i = 0;
+    while i < 150 {
+        let key = (i * 73 + 19) % 150;
+        let r = btree_map_try_insert(&mut m, key, key * 10);
+        if r.err != 0 || r.replaced {
+            return 3;
+        }
+        i += 1;
+    }
+    if btree_map_len(&m) != 150 {
+        return 4;
+    }
+
+    // Verify min & max
+    let mn = btree_map_min(&m);
+    let mx = btree_map_max(&m);
+    if !mn.found || mn.key != 0 || !mx.found || mx.key != 149 {
+        return 5;
+    }
+
+    // Verify lookup for all 150 keys
+    i = 0;
+    while i < 150 {
+        let g = btree_map_get(&m, i);
+        if !g.found || g.value != i * 10 {
+            return 6;
+        }
+        i += 1;
+    }
+
+    // Update existing key
+    let upd = btree_map_try_insert(&mut m, 75, 7575);
+    if upd.err != 0 || !upd.replaced || upd.prev_value != 750 || btree_map_len(&m) != 150 {
+        return 7;
+    }
+    let g75 = btree_map_get(&m, 75);
+    if !g75.found || g75.value != 7575 {
+        return 8;
+    }
+
+    // Full in-order iteration must yield 0..149 strictly sorted
+    let mut it = btree_map_iter(&m);
+    let mut expected = 0;
+    while true {
+        let e = btree_range_next(&m, &mut it);
+        if !e.found {
+            break;
+        }
+        if e.key != expected {
+            return 9;
+        }
+        expected += 1;
+    }
+    if expected != 150 {
+        return 10;
+    }
+
+    // Bounded range iteration [40, 80] must yield 41 keys in exact order
+    let mut rit = btree_map_range(&m, 40, 80);
+    let mut r_exp = 40;
+    while true {
+        let e = btree_range_next(&m, &mut rit);
+        if !e.found {
+            break;
+        }
+        if e.key != r_exp {
+            return 11;
+        }
+        r_exp += 1;
+    }
+    if r_exp != 81 {
+        return 12;
+    }
+
+    // Delete 100 keys (triggers borrow-left, borrow-right, internal node replacement, and merges!)
+    i = 0;
+    while i < 100 {
+        let key = (i * 37 + 5) % 150;
+        let rem = btree_map_remove(&mut m, key);
+        if !rem.found {
+            return 13;
+        }
+        i += 1;
+    }
+    if btree_map_len(&m) != 50 {
+        return 14;
+    }
+
+    // Deleting missing key returns none
+    let rem_miss = btree_map_remove(&mut m, 9999);
+    if rem_miss.found {
+        return 15;
+    }
+
+    // Remaining 50 entries must still iterate in strictly ascending order
+    let mut it2 = btree_map_iter(&m);
+    let mut prev_k = -1;
+    let mut count = 0;
+    while true {
+        let e = btree_range_next(&m, &mut it2);
+        if !e.found {
+            break;
+        }
+        if e.key <= prev_k {
+            return 16;
+        }
+        prev_k = e.key;
+        count += 1;
+    }
+    if count != 50 {
+        return 17;
+    }
+
+    // Delete all remaining keys and verify empty tree
+    i = 0;
+    while i < 150 {
+        let _ = btree_map_remove(&mut m, i);
+        i += 1;
+    }
+    if !btree_map_is_empty(&m) || btree_map_len(&m) != 0 {
+        return 18;
+    }
+
+    let alloc = btree_map_free(m);
+    if allocator_has_leaks(&alloc) {
+        return 19;
+    }
+    return 0;
+}
+
+fn test_btree_allocator_errors() -> i64 {
+    let mut mf = btree_map_new_in(allocator_failing());
+    let r = btree_map_try_insert(&mut mf, 1, 10);
+    if r.err == 0 {
+        return 30;
+    }
+    let af = btree_map_free(mf);
+    if allocator_has_leaks(&af) {
+        return 31;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_btree_insert_lookup_range_and_delete();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_btree_allocator_errors();
+    if c2 != 0 {
+        return c2;
+    }
+    println_i64(0);
+    return 0;
+}

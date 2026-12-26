@@ -1,0 +1,178 @@
+// std/collections/slot_map_test.ichor
+// Unit tests for std/collections/slot_map.ichor: generational key safety, stale key rejection,
+// slot reuse without ABA collisions, clear invalidation, iteration, OOM, and leak detection.
+
+import std::alloc::allocator;
+import std::collections::slot_map;
+
+fn test_slot_map_generations_and_stale_keys() -> i64 {
+    let mut sm = slot_map_new_in(allocator_tracking());
+    if !slot_map_is_empty(&sm) || slot_map_len(&sm) != 0 {
+        return 1;
+    }
+
+    let r1 = slot_map_try_insert(&mut sm, 100);
+    let r2 = slot_map_try_insert(&mut sm, 200);
+    let r3 = slot_map_try_insert(&mut sm, 300);
+    if r1.err != 0 || r2.err != 0 || r3.err != 0 {
+        return 2;
+    }
+    let k1 = r1.key;
+    let k2 = r2.key;
+    let k3 = r3.key;
+
+    if slot_map_len(&sm) != 3 {
+        return 3;
+    }
+    let g2 = slot_map_get(&sm, &k2);
+    if !g2.found || g2.value != 200 {
+        return 4;
+    }
+
+    // Update through valid key
+    if !slot_map_set(&mut sm, &k2, 250) {
+        return 5;
+    }
+    let g2b = slot_map_get(&sm, &k2);
+    if !g2b.found || g2b.value != 250 {
+        return 6;
+    }
+
+    // Remove k2 and verify stale key is strictly rejected
+    let rem = slot_map_remove(&mut sm, &k2);
+    if !rem.found || rem.value != 250 || slot_map_len(&sm) != 2 {
+        return 7;
+    }
+    if slot_map_contains_key(&sm, &k2) {
+        return 8;
+    }
+    let stale_get = slot_map_get(&sm, &k2);
+    if stale_get.found {
+        return 9;
+    }
+    if slot_map_set(&mut sm, &k2, 999) {
+        return 10;
+    }
+    let double_rem = slot_map_remove(&mut sm, &k2);
+    if double_rem.found {
+        return 11;
+    }
+
+    // Insert new element — must reuse k2's slot index with a HIGHER generation!
+    let r4 = slot_map_try_insert(&mut sm, 400);
+    if r4.err != 0 {
+        return 12;
+    }
+    let k4 = r4.key;
+    if k4.index != k2.index || k4.generation <= k2.generation {
+        return 13;
+    }
+    // Old k2 MUST STILL BE REJECTED even though its slot index is occupied again!
+    if slot_map_contains_key(&sm, &k2) {
+        return 14;
+    }
+    let stale_after_reuse = slot_map_get(&sm, &k2);
+    if stale_after_reuse.found {
+        return 15;
+    }
+    // New k4 must return 400
+    let g4 = slot_map_get(&sm, &k4);
+    if !g4.found || g4.value != 400 {
+        return 16;
+    }
+
+    // Iterate over live entries: 100 + 300 + 400 = 800
+    let mut it = slot_map_iter();
+    let mut count = 0;
+    let mut sum = 0;
+    while true {
+        let entry = slot_map_iter_next(&sm, &mut it);
+        if !entry.found {
+            break;
+        }
+        sum += entry.value;
+        count += 1;
+    }
+    if count != 3 || sum != 800 {
+        return 17;
+    }
+
+    // Clear must invalidate all live keys
+    slot_map_clear(&mut sm);
+    if !slot_map_is_empty(&sm) {
+        return 18;
+    }
+    if slot_map_contains_key(&sm, &k1) || slot_map_contains_key(&sm, &k3) || slot_map_contains_key(&sm, &k4) {
+        return 19;
+    }
+
+    let alloc = slot_map_free(sm);
+    if allocator_has_leaks(&alloc) {
+        return 20;
+    }
+    return 0;
+}
+
+fn test_slot_map_growth_and_errors() -> i64 {
+    // Growth beyond initial capacity
+    let mut sm = slot_map_new_in(allocator_tracking());
+    let mut i = 0;
+    while i < 64 {
+        let r = slot_map_try_insert(&mut sm, i * 2);
+        if r.err != 0 {
+            return 30;
+        }
+        i += 1;
+    }
+    if slot_map_len(&sm) != 64 {
+        return 31;
+    }
+    let alloc = slot_map_free(sm);
+    if allocator_has_leaks(&alloc) {
+        return 32;
+    }
+
+    // Failing allocator
+    let cr = slot_map_try_with_capacity_in(4, allocator_failing());
+    if cr.err != alloc_err_out_of_memory() {
+        return 33;
+    }
+    let af = slot_map_free(cr.map);
+    if allocator_has_leaks(&af) {
+        return 34;
+    }
+
+    // Budget allocator OOM rollback safety (3 arrays * 4 * 8 = 96 bytes for first growth;
+    // allow 96 bytes so first 4 succeed, 5th fails cleanly with zero leaks)
+    let mut smb = slot_map_new_in(allocator_budget(96));
+    i = 0;
+    while i < 4 {
+        let r = slot_map_try_insert(&mut smb, i + 10);
+        if r.err != 0 {
+            return 35;
+        }
+        i += 1;
+    }
+    let r5 = slot_map_try_insert(&mut smb, 99);
+    if r5.err != alloc_err_budget_exceeded() || slot_map_len(&smb) != 4 {
+        return 36;
+    }
+    let ab = slot_map_free(smb);
+    if allocator_has_leaks(&ab) {
+        return 37;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_slot_map_generations_and_stale_keys();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_slot_map_growth_and_errors();
+    if c2 != 0 {
+        return c2;
+    }
+    println_i64(0);
+    return 0;
+}

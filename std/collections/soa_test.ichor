@@ -1,0 +1,136 @@
+// std/collections/soa_test.ichor
+// Unit tests for std/collections/soa.ichor: columnar layout, CRUD, slices,
+// vectorized column kernels, swap_remove, iteration, OOM rollback, and leak checks.
+
+import std::alloc::allocator;
+import std::collections::soa;
+
+fn test_soa_crud_and_columns() -> i64 {
+    let mut s = soa_new_in(allocator_tracking());
+    if !soa_is_empty(&s) || soa_len(&s) != 0 {
+        return 1;
+    }
+    let empty_row = soa_get_row(&s, 0);
+    if empty_row.found {
+        return 2;
+    }
+
+    // Push 32 particle rows (pos_x=i, vel_x=2, mass=i*10, flags=1)
+    let mut i = 0;
+    while i < 32 {
+        let err = soa_try_push(&mut s, i, 2, i * 10, 1);
+        if err != 0 {
+            return 3;
+        }
+        i += 1;
+    }
+    if soa_len(&s) != 32 || soa_capacity(&s) < 32 {
+        return 4;
+    }
+
+    // Column sum before axpy: sum(0..31) = 496
+    if soa_sum_col0(&s) != 496 {
+        return 5;
+    }
+
+    // Apply col0 += 5 * col1 => each element increases by 10 => +320 => 816
+    soa_axpy_col0_col1(&mut s, 5);
+    if soa_sum_col0(&s) != 816 {
+        return 6;
+    }
+
+    // Direct column slice access
+    let sl0 = soa_col0_slice(&s);
+    let g0 = slice_i64_get(&sl0, 0);
+    if !g0.found || g0.value != 10 {
+        return 7;
+    }
+
+    // Row update & read
+    if !soa_set_row(&mut s, 3, 100, 200, 300, 400) {
+        return 8;
+    }
+    let r3 = soa_get_row(&s, 3);
+    if !r3.found || r3.c0 != 100 || r3.c1 != 200 || r3.c2 != 300 || r3.c3 != 400 {
+        return 9;
+    }
+
+    // Swap-remove row 0
+    let rem = soa_swap_remove(&mut s, 0);
+    if !rem.found || rem.c0 != 10 || soa_len(&s) != 31 {
+        return 10;
+    }
+    let new0 = soa_get_row(&s, 0);
+    if !new0.found || new0.c0 != 41 {
+        return 11;
+    }
+
+    // Iterate over all 31 rows
+    let mut it = soa_iter();
+    let mut count = 0;
+    while true {
+        let row = soa_iter_next(&s, &mut it);
+        if !row.found {
+            break;
+        }
+        count += 1;
+    }
+    if count != 31 {
+        return 12;
+    }
+
+    soa_clear(&mut s);
+    if !soa_is_empty(&s) {
+        return 13;
+    }
+
+    let alloc = soa_free(s);
+    if allocator_has_leaks(&alloc) {
+        return 14;
+    }
+    return 0;
+}
+
+fn test_soa_allocator_errors() -> i64 {
+    // 4 columns * 8 elems * 8 bytes = 256 bytes; allow 256 so first 8 succeed, 9th fails cleanly
+    let mut sb = soa_new_in(allocator_budget(256));
+    let mut i = 0;
+    while i < 8 {
+        if soa_try_push(&mut sb, i, i, i, i) != 0 {
+            return 20;
+        }
+        i += 1;
+    }
+    let err = soa_try_push(&mut sb, 9, 9, 9, 9);
+    if err != alloc_err_budget_exceeded() || soa_len(&sb) != 8 {
+        return 21;
+    }
+    let ab = soa_free(sb);
+    if allocator_has_leaks(&ab) {
+        return 22;
+    }
+
+    // Overflow & failing allocator
+    let cr = soa_try_with_capacity_in(4, allocator_failing());
+    if cr.err != alloc_err_out_of_memory() {
+        return 23;
+    }
+    let af = soa_free(cr.soa);
+    if allocator_has_leaks(&af) {
+        return 24;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_soa_crud_and_columns();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_soa_allocator_errors();
+    if c2 != 0 {
+        return c2;
+    }
+    println_i64(0);
+    return 0;
+}

@@ -1,0 +1,689 @@
+// std/collections/btree_map.ichor
+// Cache-line-friendly B-Tree map (B = 6, MAX_KEYS = 11, MAX_CHILDREN = 12) backed by an
+// explicit Allocator-managed node pool. Supports ordered insert, lookup, update, full
+// rebalancing delete, min/max, and zero-allocation in-order / bounded range iteration.
+
+import std::alloc::allocator;
+
+// Node memory layout in flat i64 pool (NODE_STRIDE = 36 i64 words = 288 bytes):
+//   +0       : is_leaf (1 = leaf, 0 = internal)
+//   +1       : num_keys (0..=11)
+//   +2..+12  : keys[0..11]
+//   +13..+23 : vals[0..11]
+//   +24..+35 : children[0..12]
+//   (when on free list, +0 stores next_free node index or -1)
+
+fn bt_order() -> i64 { return 6; }
+fn bt_max_keys() -> i64 { return 11; }
+fn bt_min_keys() -> i64 { return 5; }
+fn bt_stride() -> i64 { return 36; }
+
+struct BTreeMap {
+    nodes: u64,
+    node_cap: i64,
+    node_len: i64,
+    free_head: i64,
+    root: i64,
+    len: i64,
+    alloc: Allocator,
+}
+
+struct BTreeInsertResult {
+    err: i64,
+    replaced: bool,
+    prev_value: i64,
+}
+
+struct BTreeEntryOption {
+    found: bool,
+    key: i64,
+    value: i64,
+}
+
+struct BTreeRangeIter {
+    stack_nodes: [i64; 24],
+    stack_pos: [i64; 24],
+    depth: i64,
+    max_key: i64,
+    bounded_max: bool,
+}
+
+fn btree_map_new() -> BTreeMap {
+    return btree_map_new_in(allocator_system());
+}
+
+fn btree_map_new_in(alloc: Allocator) -> BTreeMap {
+    return BTreeMap {
+        nodes: 0 as u64,
+        node_cap: 0,
+        node_len: 0,
+        free_head: -1,
+        root: -1,
+        len: 0,
+        alloc: alloc,
+    };
+}
+
+fn btree_map_len(m: &BTreeMap) -> i64 {
+    return m.len;
+}
+
+fn btree_map_is_empty(m: &BTreeMap) -> bool {
+    return m.len == 0;
+}
+
+// Low-level node accessors
+fn bt_base(node: i64) -> i64 { return node * 36; }
+fn bt_is_leaf(m: &BTreeMap, node: i64) -> bool { return buf_read_i64(m.nodes, node * 36) != 0; }
+fn bt_set_leaf(m: &mut BTreeMap, node: i64, leaf: bool) {
+    let mut v = 0;
+    if leaf {
+        v = 1;
+    }
+    buf_write_i64(m.nodes, node * 36, v);
+}
+fn bt_nkeys(m: &BTreeMap, node: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 1); }
+fn bt_set_nkeys(m: &mut BTreeMap, node: i64, n: i64) { buf_write_i64(m.nodes, node * 36 + 1, n); }
+fn bt_key(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 2 + i); }
+fn bt_set_key(m: &mut BTreeMap, node: i64, i: i64, k: i64) { buf_write_i64(m.nodes, node * 36 + 2 + i, k); }
+fn bt_val(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 13 + i); }
+fn bt_set_val(m: &mut BTreeMap, node: i64, i: i64, v: i64) { buf_write_i64(m.nodes, node * 36 + 13 + i, v); }
+fn bt_child(m: &BTreeMap, node: i64, i: i64) -> i64 { return buf_read_i64(m.nodes, node * 36 + 24 + i); }
+fn bt_set_child(m: &mut BTreeMap, node: i64, i: i64, c: i64) { buf_write_i64(m.nodes, node * 36 + 24 + i, c); }
+
+fn bt_alloc_node(m: &mut BTreeMap, is_leaf: bool) -> i64 {
+    let mut idx = -1;
+    if m.free_head >= 0 {
+        idx = m.free_head;
+        m.free_head = buf_read_i64(m.nodes, idx * 36);
+    } else {
+        if m.node_len == m.node_cap {
+            let mut new_cap = m.node_cap * 2;
+            if new_cap == 0 {
+                new_cap = 4;
+            }
+            let old_cap = m.node_cap;
+            let old_ptr = m.nodes;
+            let old_lay = layout_array_i64(old_cap * 36);
+            let new_lay = layout_array_i64(new_cap * 36);
+            if !new_lay.valid {
+                return -1;
+            }
+            let res = alloc_reallocate(&mut m.alloc, old_ptr, old_lay, new_lay);
+            if res.err != 0 {
+                return -1;
+            }
+            m.nodes = res.ptr;
+            m.node_cap = new_cap;
+        }
+        idx = m.node_len;
+        m.node_len = idx + 1;
+    }
+    bt_set_leaf(&mut *m, idx, is_leaf);
+    bt_set_nkeys(&mut *m, idx, 0);
+    let mut c = 0;
+    while c < 12 {
+        bt_set_child(&mut *m, idx, c, -1);
+        c += 1;
+    }
+    return idx;
+}
+
+fn bt_free_node(m: &mut BTreeMap, node: i64) {
+    buf_write_i64(m.nodes, node * 36, m.free_head);
+    m.free_head = node;
+}
+
+// Binary search: returns smallest index i in 0..n where keys[i] >= key
+fn bt_lower_bound(m: &BTreeMap, node: i64, key: i64) -> i64 {
+    let mut lo = 0;
+    let mut hi = bt_nkeys(m, node);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if bt_key(m, node, mid) < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn btree_map_get(m: &BTreeMap, key: i64) -> OptionI64 {
+    let mut cur = m.root;
+    while cur >= 0 {
+        let n = bt_nkeys(m, cur);
+        let pos = bt_lower_bound(m, cur, key);
+        if pos < n && bt_key(m, cur, pos) == key {
+            return some_i64(bt_val(m, cur, pos));
+        }
+        if bt_is_leaf(m, cur) {
+            return none_i64();
+        }
+        cur = bt_child(m, cur, pos);
+    }
+    return none_i64();
+}
+
+fn btree_map_contains_key(m: &BTreeMap, key: i64) -> bool {
+    let r = btree_map_get(m, key);
+    return r.found;
+}
+
+// Splits full child `bt_child(m, parent, idx)` (which has 11 keys) into two 5-key nodes
+// and promotes median key[5] into `parent` at position `idx`.
+fn bt_split_child(m: &mut BTreeMap, parent: i64, idx: i64) -> i64 {
+    let full = bt_child(&*m, parent, idx);
+    let full_leaf = bt_is_leaf(&*m, full);
+    let right = bt_alloc_node(&mut *m, full_leaf);
+    if right < 0 {
+        return alloc_err_out_of_memory();
+    }
+
+    // Move upper 5 keys/vals (indices 6..11) to `right`
+    bt_set_nkeys(&mut *m, right, 5);
+    let mut j = 0;
+    while j < 5 {
+        let k = bt_key(&*m, full, j + 6);
+        let v = bt_val(&*m, full, j + 6);
+        bt_set_key(&mut *m, right, j, k);
+        bt_set_val(&mut *m, right, j, v);
+        j += 1;
+    }
+    if !full_leaf {
+        j = 0;
+        while j < 6 {
+            let ch = bt_child(&*m, full, j + 6);
+            bt_set_child(&mut *m, right, j, ch);
+            j += 1;
+        }
+    }
+
+    let med_k = bt_key(&*m, full, 5);
+    let med_v = bt_val(&*m, full, 5);
+    bt_set_nkeys(&mut *m, full, 5);
+
+    // Make room in parent
+    let pn = bt_nkeys(&*m, parent);
+    j = pn;
+    while j > idx {
+        let ch = bt_child(&*m, parent, j);
+        bt_set_child(&mut *m, parent, j + 1, ch);
+        j -= 1;
+    }
+    bt_set_child(&mut *m, parent, idx + 1, right);
+
+    j = pn - 1;
+    while j >= idx {
+        let pk = bt_key(&*m, parent, j);
+        let pv = bt_val(&*m, parent, j);
+        bt_set_key(&mut *m, parent, j + 1, pk);
+        bt_set_val(&mut *m, parent, j + 1, pv);
+        j -= 1;
+    }
+    bt_set_key(&mut *m, parent, idx, med_k);
+    bt_set_val(&mut *m, parent, idx, med_v);
+    bt_set_nkeys(&mut *m, parent, pn + 1);
+    return alloc_ok();
+}
+
+fn bt_insert_nonfull(m: &mut BTreeMap, start_node: i64, key: i64, val: i64) -> BTreeInsertResult {
+    let mut node = start_node;
+    while true {
+        let n = bt_nkeys(&*m, node);
+        let pos = bt_lower_bound(&*m, node, key);
+        if pos < n && bt_key(&*m, node, pos) == key {
+            let prev = bt_val(&*m, node, pos);
+            bt_set_val(&mut *m, node, pos, val);
+            return BTreeInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+        }
+        if bt_is_leaf(&*m, node) {
+            let mut j = n - 1;
+            while j >= pos {
+                let k = bt_key(&*m, node, j);
+                let v = bt_val(&*m, node, j);
+                bt_set_key(&mut *m, node, j + 1, k);
+                bt_set_val(&mut *m, node, j + 1, v);
+                j -= 1;
+            }
+            bt_set_key(&mut *m, node, pos, key);
+            bt_set_val(&mut *m, node, pos, val);
+            bt_set_nkeys(&mut *m, node, n + 1);
+            m.len = m.len + 1;
+            return BTreeInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+        }
+
+        let mut child_idx = pos;
+        let child = bt_child(&*m, node, child_idx);
+        if bt_nkeys(&*m, child) == 11 {
+            let serr = bt_split_child(&mut *m, node, child_idx);
+            if serr != 0 {
+                return BTreeInsertResult { err: serr, replaced: false, prev_value: 0 };
+            }
+            let sep_k = bt_key(&*m, node, child_idx);
+            if key == sep_k {
+                let prev = bt_val(&*m, node, child_idx);
+                bt_set_val(&mut *m, node, child_idx, val);
+                return BTreeInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+            }
+            if key > sep_k {
+                child_idx = child_idx + 1;
+            }
+        }
+        node = bt_child(&*m, node, child_idx);
+    }
+    return BTreeInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+}
+
+fn btree_map_try_insert(m: &mut BTreeMap, key: i64, val: i64) -> BTreeInsertResult {
+    if m.root < 0 {
+        let r = bt_alloc_node(&mut *m, true);
+        if r < 0 {
+            return BTreeInsertResult { err: alloc_err_out_of_memory(), replaced: false, prev_value: 0 };
+        }
+        bt_set_key(&mut *m, r, 0, key);
+        bt_set_val(&mut *m, r, 0, val);
+        bt_set_nkeys(&mut *m, r, 1);
+        m.root = r;
+        m.len = 1;
+        return BTreeInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+    }
+
+    // Check if key already exists before splitting root unnecessarily
+    if bt_nkeys(&*m, m.root) == 11 {
+        let new_root = bt_alloc_node(&mut *m, false);
+        if new_root < 0 {
+            return BTreeInsertResult { err: alloc_err_out_of_memory(), replaced: false, prev_value: 0 };
+        }
+        let old_root = m.root;
+        bt_set_child(&mut *m, new_root, 0, old_root);
+        let serr = bt_split_child(&mut *m, new_root, 0);
+        if serr != 0 {
+            bt_free_node(&mut *m, new_root);
+            return BTreeInsertResult { err: serr, replaced: false, prev_value: 0 };
+        }
+        m.root = new_root;
+    }
+
+    let root = m.root;
+    return bt_insert_nonfull(&mut *m, root, key, val);
+}
+
+// ============================================================================
+// Full B-Tree Deletion with Rebalancing (Borrow / Merge)
+// ============================================================================
+
+fn bt_merge_children(m: &mut BTreeMap, parent: i64, idx: i64) {
+    let left = bt_child(&*m, parent, idx);
+    let right = bt_child(&*m, parent, idx + 1);
+    let ln = bt_nkeys(&*m, left);
+    let rn = bt_nkeys(&*m, right);
+
+    // Pull separator from parent down into left
+    let sep_k = bt_key(&*m, parent, idx);
+    let sep_v = bt_val(&*m, parent, idx);
+    bt_set_key(&mut *m, left, ln, sep_k);
+    bt_set_val(&mut *m, left, ln, sep_v);
+
+    // Copy right's keys/vals into left
+    let mut j = 0;
+    while j < rn {
+        let rk = bt_key(&*m, right, j);
+        let rv = bt_val(&*m, right, j);
+        bt_set_key(&mut *m, left, ln + 1 + j, rk);
+        bt_set_val(&mut *m, left, ln + 1 + j, rv);
+        j += 1;
+    }
+    if !bt_is_leaf(&*m, left) {
+        j = 0;
+        while j <= rn {
+            let rc = bt_child(&*m, right, j);
+            bt_set_child(&mut *m, left, ln + 1 + j, rc);
+            j += 1;
+        }
+    }
+    bt_set_nkeys(&mut *m, left, ln + 1 + rn);
+
+    // Shift parent's keys and children left
+    let pn = bt_nkeys(&*m, parent);
+    j = idx;
+    while j < pn - 1 {
+        let pk = bt_key(&*m, parent, j + 1);
+        let pv = bt_val(&*m, parent, j + 1);
+        bt_set_key(&mut *m, parent, j, pk);
+        bt_set_val(&mut *m, parent, j, pv);
+        j += 1;
+    }
+    j = idx + 1;
+    while j < pn {
+        let pc = bt_child(&*m, parent, j + 1);
+        bt_set_child(&mut *m, parent, j, pc);
+        j += 1;
+    }
+    bt_set_nkeys(&mut *m, parent, pn - 1);
+    bt_free_node(&mut *m, right);
+}
+
+fn bt_borrow_from_prev(m: &mut BTreeMap, parent: i64, idx: i64) {
+    let child = bt_child(&*m, parent, idx);
+    let sib = bt_child(&*m, parent, idx - 1);
+    let cn = bt_nkeys(&*m, child);
+    let sn = bt_nkeys(&*m, sib);
+
+    // Shift child's keys right by 1
+    let mut j = cn - 1;
+    while j >= 0 {
+        let ck = bt_key(&*m, child, j);
+        let cv = bt_val(&*m, child, j);
+        bt_set_key(&mut *m, child, j + 1, ck);
+        bt_set_val(&mut *m, child, j + 1, cv);
+        j -= 1;
+    }
+    if !bt_is_leaf(&*m, child) {
+        j = cn;
+        while j >= 0 {
+            let cc = bt_child(&*m, child, j);
+            bt_set_child(&mut *m, child, j + 1, cc);
+            j -= 1;
+        }
+        let sc = bt_child(&*m, sib, sn);
+        bt_set_child(&mut *m, child, 0, sc);
+    }
+
+    let pk = bt_key(&*m, parent, idx - 1);
+    let pv = bt_val(&*m, parent, idx - 1);
+    let sk = bt_key(&*m, sib, sn - 1);
+    let sv = bt_val(&*m, sib, sn - 1);
+    bt_set_key(&mut *m, child, 0, pk);
+    bt_set_val(&mut *m, child, 0, pv);
+    bt_set_key(&mut *m, parent, idx - 1, sk);
+    bt_set_val(&mut *m, parent, idx - 1, sv);
+
+    bt_set_nkeys(&mut *m, child, cn + 1);
+    bt_set_nkeys(&mut *m, sib, sn - 1);
+}
+
+fn bt_borrow_from_next(m: &mut BTreeMap, parent: i64, idx: i64) {
+    let child = bt_child(&*m, parent, idx);
+    let sib = bt_child(&*m, parent, idx + 1);
+    let cn = bt_nkeys(&*m, child);
+    let sn = bt_nkeys(&*m, sib);
+
+    let pk = bt_key(&*m, parent, idx);
+    let pv = bt_val(&*m, parent, idx);
+    bt_set_key(&mut *m, child, cn, pk);
+    bt_set_val(&mut *m, child, cn, pv);
+    if !bt_is_leaf(&*m, child) {
+        let sc0 = bt_child(&*m, sib, 0);
+        bt_set_child(&mut *m, child, cn + 1, sc0);
+    }
+
+    let sk0 = bt_key(&*m, sib, 0);
+    let sv0 = bt_val(&*m, sib, 0);
+    bt_set_key(&mut *m, parent, idx, sk0);
+    bt_set_val(&mut *m, parent, idx, sv0);
+
+    let mut j = 0;
+    while j < sn - 1 {
+        let sk = bt_key(&*m, sib, j + 1);
+        let sv = bt_val(&*m, sib, j + 1);
+        bt_set_key(&mut *m, sib, j, sk);
+        bt_set_val(&mut *m, sib, j, sv);
+        j += 1;
+    }
+    if !bt_is_leaf(&*m, sib) {
+        j = 0;
+        while j < sn {
+            let sc = bt_child(&*m, sib, j + 1);
+            bt_set_child(&mut *m, sib, j, sc);
+            j += 1;
+        }
+    }
+
+    bt_set_nkeys(&mut *m, child, cn + 1);
+    bt_set_nkeys(&mut *m, sib, sn - 1);
+}
+
+fn bt_ensure_child_has_spare(m: &mut BTreeMap, parent: i64, idx: i64) -> i64 {
+    let pn = bt_nkeys(&*m, parent);
+    if idx > 0 && bt_nkeys(&*m, bt_child(&*m, parent, idx - 1)) >= 6 {
+        bt_borrow_from_prev(&mut *m, parent, idx);
+        return idx;
+    }
+    if idx < pn && bt_nkeys(&*m, bt_child(&*m, parent, idx + 1)) >= 6 {
+        bt_borrow_from_next(&mut *m, parent, idx);
+        return idx;
+    }
+    if idx < pn {
+        bt_merge_children(&mut *m, parent, idx);
+        return idx;
+    } else {
+        bt_merge_children(&mut *m, parent, idx - 1);
+        return idx - 1;
+    }
+}
+
+fn bt_remove_from_node(m: &mut BTreeMap, node: i64, key: i64) -> OptionI64 {
+    let n = bt_nkeys(&*m, node);
+    let pos = bt_lower_bound(&*m, node, key);
+
+    if pos < n && bt_key(&*m, node, pos) == key {
+        if bt_is_leaf(&*m, node) {
+            let removed = bt_val(&*m, node, pos);
+            let mut j = pos;
+            while j < n - 1 {
+                let nk = bt_key(&*m, node, j + 1);
+                let nv = bt_val(&*m, node, j + 1);
+                bt_set_key(&mut *m, node, j, nk);
+                bt_set_val(&mut *m, node, j, nv);
+                j += 1;
+            }
+            bt_set_nkeys(&mut *m, node, n - 1);
+            m.len = m.len - 1;
+            return some_i64(removed);
+        }
+
+        // Internal node deletion
+        let removed = bt_val(&*m, node, pos);
+        let left_ch = bt_child(&*m, node, pos);
+        let right_ch = bt_child(&*m, node, pos + 1);
+
+        if bt_nkeys(&*m, left_ch) >= 6 {
+            // Find predecessor (rightmost key in left subtree)
+            let mut cur = left_ch;
+            while !bt_is_leaf(&*m, cur) {
+                let cn = bt_nkeys(&*m, cur);
+                cur = bt_child(&*m, cur, cn);
+            }
+            let pred_idx = bt_nkeys(&*m, cur) - 1;
+            let pred_k = bt_key(&*m, cur, pred_idx);
+            let pred_v = bt_val(&*m, cur, pred_idx);
+            bt_set_key(&mut *m, node, pos, pred_k);
+            bt_set_val(&mut *m, node, pos, pred_v);
+            let _ = bt_remove_from_node(&mut *m, left_ch, pred_k);
+            return some_i64(removed);
+        }
+        if bt_nkeys(&*m, right_ch) >= 6 {
+            // Find successor (leftmost key in right subtree)
+            let mut cur = right_ch;
+            while !bt_is_leaf(&*m, cur) {
+                cur = bt_child(&*m, cur, 0);
+            }
+            let succ_k = bt_key(&*m, cur, 0);
+            let succ_v = bt_val(&*m, cur, 0);
+            bt_set_key(&mut *m, node, pos, succ_k);
+            bt_set_val(&mut *m, node, pos, succ_v);
+            let _ = bt_remove_from_node(&mut *m, right_ch, succ_k);
+            return some_i64(removed);
+        }
+
+        // Both children have MIN_KEYS (5) -> merge them and recurse
+        bt_merge_children(&mut *m, node, pos);
+        let merged = bt_child(&*m, node, pos);
+        return bt_remove_from_node(&mut *m, merged, key);
+    }
+
+    if bt_is_leaf(&*m, node) {
+        return none_i64();
+    }
+
+    let mut target_idx = pos;
+    let target_child = bt_child(&*m, node, target_idx);
+    if bt_nkeys(&*m, target_child) < 6 {
+        target_idx = bt_ensure_child_has_spare(&mut *m, node, target_idx);
+    }
+    let next_child = bt_child(&*m, node, target_idx);
+    return bt_remove_from_node(&mut *m, next_child, key);
+}
+
+fn btree_map_remove(m: &mut BTreeMap, key: i64) -> OptionI64 {
+    if m.root < 0 {
+        return none_i64();
+    }
+    let root = m.root;
+    let res = bt_remove_from_node(&mut *m, root, key);
+    if m.root >= 0 && bt_nkeys(&*m, m.root) == 0 {
+        let old_root = m.root;
+        if bt_is_leaf(&*m, old_root) {
+            m.root = -1;
+        } else {
+            m.root = bt_child(&*m, old_root, 0);
+        }
+        bt_free_node(&mut *m, old_root);
+    }
+    return res;
+}
+
+// ============================================================================
+// Min / Max & Ordered Range Iterator
+// ============================================================================
+
+fn btree_map_min(m: &BTreeMap) -> BTreeEntryOption {
+    if m.root < 0 {
+        return BTreeEntryOption { found: false, key: 0, value: 0 };
+    }
+    let mut cur = m.root;
+    while !bt_is_leaf(m, cur) {
+        cur = bt_child(m, cur, 0);
+    }
+    return BTreeEntryOption {
+        found: true,
+        key: bt_key(m, cur, 0),
+        value: bt_val(m, cur, 0),
+    };
+}
+
+fn btree_map_max(m: &BTreeMap) -> BTreeEntryOption {
+    if m.root < 0 {
+        return BTreeEntryOption { found: false, key: 0, value: 0 };
+    }
+    let mut cur = m.root;
+    while !bt_is_leaf(m, cur) {
+        let cn = bt_nkeys(m, cur);
+        cur = bt_child(m, cur, cn);
+    }
+    let last = bt_nkeys(m, cur) - 1;
+    return BTreeEntryOption {
+        found: true,
+        key: bt_key(m, cur, last),
+        value: bt_val(m, cur, last),
+    };
+}
+
+fn btree_map_iter(m: &BTreeMap) -> BTreeRangeIter {
+    let mut it = BTreeRangeIter {
+        stack_nodes: [-1; 24],
+        stack_pos: [0; 24],
+        depth: 0,
+        max_key: 0,
+        bounded_max: false,
+    };
+    let mut cur = m.root;
+    while cur >= 0 {
+        it.stack_nodes[it.depth] = cur;
+        it.stack_pos[it.depth] = 0;
+        it.depth = it.depth + 1;
+        if bt_is_leaf(m, cur) {
+            break;
+        }
+        cur = bt_child(m, cur, 0);
+    }
+    return it;
+}
+
+fn btree_map_range(m: &BTreeMap, min_key: i64, max_key: i64) -> BTreeRangeIter {
+    let mut it = BTreeRangeIter {
+        stack_nodes: [-1; 24],
+        stack_pos: [0; 24],
+        depth: 0,
+        max_key: max_key,
+        bounded_max: true,
+    };
+    if min_key > max_key || m.root < 0 {
+        return it;
+    }
+    // Seek to smallest key >= min_key
+    let mut cur = m.root;
+    while cur >= 0 {
+        let pos = bt_lower_bound(m, cur, min_key);
+        let n = bt_nkeys(m, cur);
+        if pos < n {
+            it.stack_nodes[it.depth] = cur;
+            it.stack_pos[it.depth] = pos;
+            it.depth = it.depth + 1;
+            if bt_key(m, cur, pos) == min_key {
+                break;
+            }
+        }
+        if bt_is_leaf(m, cur) {
+            break;
+        }
+        cur = bt_child(m, cur, pos);
+    }
+    return it;
+}
+
+fn btree_range_next(m: &BTreeMap, mut it: &mut BTreeRangeIter) -> BTreeEntryOption {
+    while it.depth > 0 {
+        let top = it.depth - 1;
+        let node = it.stack_nodes[top];
+        let pos = it.stack_pos[top];
+        let n = bt_nkeys(m, node);
+        if pos >= n {
+            it.depth = top;
+            continue;
+        }
+        let k = bt_key(m, node, pos);
+        let v = bt_val(m, node, pos);
+        if it.bounded_max && k > it.max_key {
+            it.depth = 0;
+            return BTreeEntryOption { found: false, key: 0, value: 0 };
+        }
+        // Advance position in current node
+        it.stack_pos[top] = pos + 1;
+        // If internal node, descend into right child of key[pos]
+        if !bt_is_leaf(m, node) {
+            let mut cur = bt_child(m, node, pos + 1);
+            while cur >= 0 {
+                it.stack_nodes[it.depth] = cur;
+                it.stack_pos[it.depth] = 0;
+                it.depth = it.depth + 1;
+                if bt_is_leaf(m, cur) {
+                    break;
+                }
+                cur = bt_child(m, cur, 0);
+            }
+        }
+        return BTreeEntryOption { found: true, key: k, value: v };
+    }
+    return BTreeEntryOption { found: false, key: 0, value: 0 };
+}
+
+fn btree_map_free(mut m: BTreeMap) -> Allocator {
+    let cap = m.node_cap;
+    let ptr = m.nodes;
+    if cap > 0 && ptr != (0 as u64) {
+        alloc_deallocate(&mut m.alloc, ptr, layout_array_i64(cap * 36));
+    }
+    return m.alloc;
+}

@@ -1,0 +1,158 @@
+// std/alloc/allocator_test.ichor
+// Unit tests for std/alloc/allocator.ichor: system, tracking, budget, failing allocators,
+// layout validation, overflow protection, zeroed allocation, and leak checks.
+
+import std::alloc::allocator;
+
+fn test_system_allocator() -> i64 {
+    let mut alloc = allocator_system();
+    let lay = layout_array_i64(8);
+    let r = alloc_allocate_zeroed(&mut alloc, lay);
+    if !alloc_result_is_ok(&r) {
+        return 1;
+    }
+    let mut i = 0;
+    while i < 8 {
+        if buf_read_i64(r.ptr, i) != 0 {
+            return 2;
+        }
+        buf_write_i64(r.ptr, i, (i + 1) * 10);
+        i += 1;
+    }
+
+    // Reallocate to 16 elements and verify existing data preserved
+    let lay2 = layout_array_i64(16);
+    let r2 = alloc_reallocate(&mut alloc, r.ptr, layout_array_i64(8), lay2);
+    if !alloc_result_is_ok(&r2) {
+        return 3;
+    }
+    i = 0;
+    while i < 8 {
+        if buf_read_i64(r2.ptr, i) != (i + 1) * 10 {
+            return 4;
+        }
+        i += 1;
+    }
+
+    alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(16));
+    if allocator_has_leaks(&alloc) {
+        return 5;
+    }
+    return 0;
+}
+
+fn test_tracking_allocator() -> i64 {
+    let mut alloc = allocator_tracking();
+    let r1 = alloc_allocate(&mut alloc, layout_array_i64(4));
+    let r2 = alloc_allocate(&mut alloc, layout_array_i64(8));
+    if !alloc_result_is_ok(&r1) || !alloc_result_is_ok(&r2) {
+        return 10;
+    }
+    if allocator_live_bytes(&alloc) != 96 {
+        return 11;
+    }
+    if allocator_peak_bytes(&alloc) != 96 {
+        return 12;
+    }
+    if allocator_alloc_count(&alloc) != 2 {
+        return 13;
+    }
+
+    alloc_deallocate(&mut alloc, r1.ptr, layout_array_i64(4));
+    if allocator_live_bytes(&alloc) != 64 {
+        return 14;
+    }
+    if allocator_peak_bytes(&alloc) != 96 {
+        return 15;
+    }
+
+    alloc_deallocate(&mut alloc, r2.ptr, layout_array_i64(8));
+    if allocator_has_leaks(&alloc) {
+        return 16;
+    }
+    return 0;
+}
+
+fn test_budget_and_failing_allocators() -> i64 {
+    // Budget allocator with 64-byte limit
+    let mut budget = allocator_budget(64);
+    let r1 = alloc_allocate(&mut budget, layout_array_i64(8));
+    if !alloc_result_is_ok(&r1) {
+        return 20;
+    }
+    // Second allocation exceeds budget
+    let r2 = alloc_allocate(&mut budget, layout_array_i64(1));
+    if r2.err != alloc_err_budget_exceeded() {
+        return 21;
+    }
+    // Realloc grow exceeds budget, leaving original allocation intact
+    let r3 = alloc_reallocate(&mut budget, r1.ptr, layout_array_i64(8), layout_array_i64(16));
+    if r3.err != alloc_err_budget_exceeded() {
+        return 22;
+    }
+    alloc_deallocate(&mut budget, r1.ptr, layout_array_i64(8));
+    if allocator_has_leaks(&budget) {
+        return 23;
+    }
+
+    // Failing allocator always returns OOM
+    let mut failing = allocator_failing();
+    let rf = alloc_allocate(&mut failing, layout_array_i64(4));
+    if rf.err != alloc_err_out_of_memory() {
+        return 24;
+    }
+    if allocator_has_leaks(&failing) {
+        return 25;
+    }
+    return 0;
+}
+
+fn test_layout_validation_and_overflow() -> i64 {
+    let mut alloc = allocator_tracking();
+    let bad_align = layout_new(16, 3);
+    let r1 = alloc_allocate(&mut alloc, bad_align);
+    if r1.err != alloc_err_invalid_layout() {
+        return 30;
+    }
+    let bad_neg = layout_array_i64(-5);
+    let r2 = alloc_allocate(&mut alloc, bad_neg);
+    if r2.err != alloc_err_invalid_layout() {
+        return 31;
+    }
+    let overflow_lay = layout_array_i64(2_000_000_000_000_000_000);
+    let r3 = alloc_allocate(&mut alloc, overflow_lay);
+    if r3.err != alloc_err_invalid_layout() {
+        return 32;
+    }
+    // Zero-sized allocation succeeds with null ptr and no leaks
+    let zero_lay = layout_array_i64(0);
+    let r4 = alloc_allocate(&mut alloc, zero_lay);
+    if !alloc_result_is_ok(&r4) || r4.ptr != (0 as u64) {
+        return 33;
+    }
+    if allocator_has_leaks(&alloc) {
+        return 34;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_system_allocator();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_tracking_allocator();
+    if c2 != 0 {
+        return c2;
+    }
+    let c3 = test_budget_and_failing_allocators();
+    if c3 != 0 {
+        return c3;
+    }
+    let c4 = test_layout_validation_and_overflow();
+    if c4 != 0 {
+        return c4;
+    }
+    println_i64(0);
+    return 0;
+}

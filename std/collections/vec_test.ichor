@@ -1,0 +1,181 @@
+// std/collections/vec_test.ichor
+// Unit tests for std/collections/vec.ichor: CRUD, growth, slices, iterators,
+// empty/overflow edge cases, budget/failing allocators, and leak detection.
+
+import std::alloc::allocator;
+import std::collections::vec;
+
+fn test_empty_and_basic_crud() -> i64 {
+    let mut v = vec_new_in(allocator_tracking());
+    if !vec_is_empty(&v) || vec_len(&v) != 0 || vec_capacity(&v) != 0 {
+        return 1;
+    }
+    let p_empty = vec_pop(&mut v);
+    if p_empty.found {
+        return 2;
+    }
+    let g_empty = vec_get(&v, 0);
+    if g_empty.found {
+        return 3;
+    }
+    if vec_set(&mut v, 0, 99) {
+        return 4;
+    }
+
+    // Push 100 elements to trigger multiple reallocations
+    let mut i = 0;
+    while i < 100 {
+        let err = vec_try_push(&mut v, i * 3 + 7);
+        if err != 0 {
+            return 5;
+        }
+        i += 1;
+    }
+    if vec_len(&v) != 100 || vec_capacity(&v) < 100 {
+        return 6;
+    }
+
+    // Verify reads and updates
+    i = 0;
+    while i < 100 {
+        let g = vec_get(&v, i);
+        if !g.found || g.value != i * 3 + 7 {
+            return 7;
+        }
+        i += 1;
+    }
+    if !vec_set(&mut v, 50, 9999) {
+        return 8;
+    }
+    let g50 = vec_get(&v, 50);
+    if !g50.found || g50.value != 9999 {
+        return 9;
+    }
+
+    // Slice view and subslice
+    let sl = vec_as_slice(&v);
+    if slice_i64_len(&sl) != 100 {
+        return 10;
+    }
+    let sub = slice_i64_subslice(&sl, 49, 52);
+    if slice_i64_len(&sub) != 3 {
+        return 11;
+    }
+    let sub1 = slice_i64_get(&sub, 1);
+    if !sub1.found || sub1.value != 9999 {
+        return 12;
+    }
+
+    // Iterator sum
+    let mut it = vec_iter(&v);
+    let mut count = 0;
+    let mut sum = 0;
+    while true {
+        let next = vec_iter_next(&mut it);
+        if !next.found {
+            break;
+        }
+        sum += next.value;
+        count += 1;
+    }
+    if count != 100 {
+        return 13;
+    }
+
+    // Swap-remove and pop
+    let sr = vec_swap_remove(&mut v, 0);
+    if !sr.found || sr.value != 7 || vec_len(&v) != 99 {
+        return 14;
+    }
+    let g0 = vec_get(&v, 0);
+    if !g0.found || g0.value != 99 * 3 + 7 {
+        return 15;
+    }
+
+    vec_truncate(&mut v, 10);
+    if vec_len(&v) != 10 {
+        return 16;
+    }
+    let shrink_err = vec_try_shrink_to_fit(&mut v);
+    if shrink_err != 0 || vec_capacity(&v) != 10 {
+        return 17;
+    }
+
+    vec_clear(&mut v);
+    if !vec_is_empty(&v) {
+        return 18;
+    }
+    let shrink0 = vec_try_shrink_to_fit(&mut v);
+    if shrink0 != 0 || vec_capacity(&v) != 0 {
+        return 19;
+    }
+
+    let alloc = vec_free(v);
+    if allocator_has_leaks(&alloc) {
+        return 20;
+    }
+    return 0;
+}
+
+fn test_allocator_errors_and_overflow() -> i64 {
+    // Budget allocator allowing 4 elements (32 bytes), failing on 5th
+    let mut v = vec_new_in(allocator_budget(32));
+    let mut i = 0;
+    while i < 4 {
+        if vec_try_push(&mut v, i + 1) != 0 {
+            return 30;
+        }
+        i += 1;
+    }
+    let oom_err = vec_try_push(&mut v, 5);
+    if oom_err != alloc_err_budget_exceeded() {
+        return 31;
+    }
+    // Existing elements must remain intact after failed growth
+    if vec_len(&v) != 4 {
+        return 32;
+    }
+    let g3 = vec_get(&v, 3);
+    if !g3.found || g3.value != 4 {
+        return 33;
+    }
+    let alloc = vec_free(v);
+    if allocator_has_leaks(&alloc) {
+        return 34;
+    }
+
+    // Capacity overflow check
+    let mut v2 = vec_new_in(allocator_tracking());
+    let ov = vec_try_reserve(&mut v2, 2_000_000_000_000_000_000);
+    if ov != alloc_err_overflow() {
+        return 35;
+    }
+    let alloc2 = vec_free(v2);
+    if allocator_has_leaks(&alloc2) {
+        return 36;
+    }
+
+    // Failing allocator
+    let cr = vec_try_with_capacity_in(8, allocator_failing());
+    if cr.err != alloc_err_out_of_memory() {
+        return 37;
+    }
+    let alloc3 = vec_free(cr.vec);
+    if allocator_has_leaks(&alloc3) {
+        return 38;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_empty_and_basic_crud();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_allocator_errors_and_overflow();
+    if c2 != 0 {
+        return c2;
+    }
+    println_i64(0);
+    return 0;
+}
