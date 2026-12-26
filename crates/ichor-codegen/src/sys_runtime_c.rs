@@ -21,8 +21,9 @@ pub const SYS_RUNTIME_BODY: &str = r#"
 #if defined(__linux__)
 #include <linux/io_uring.h>
 #include <sys/epoll.h>
+#include <sys/random.h>
 #include <sys/syscall.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__)
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
 #endif
 
@@ -84,6 +85,61 @@ static inline int64_t ichor_sys_monotonic_ns(void) {
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static inline uint64_t ichor_sys_random_u64(void) {
+    uint64_t val = 0;
+#if defined(__linux__)
+    size_t got = 0;
+    uint8_t* ptr = (uint8_t*)&val;
+    while (got < sizeof(val)) {
+        ssize_t n = getrandom(ptr + got, sizeof(val) - got, 0);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            int fd = open("/dev/urandom", O_RDONLY);
+            if (fd < 0) {
+                __builtin_trap();
+            }
+            while (got < sizeof(val)) {
+                ssize_t r = read(fd, ptr + got, sizeof(val) - got);
+                if (r > 0) {
+                    got += (size_t)r;
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    close(fd);
+                    __builtin_trap();
+                }
+            }
+            close(fd);
+        }
+    }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(&val, sizeof(val));
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        __builtin_trap();
+    }
+    size_t got = 0;
+    uint8_t* ptr = (uint8_t*)&val;
+    while (got < sizeof(val)) {
+        ssize_t r = read(fd, ptr + got, sizeof(val) - got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            __builtin_trap();
+        }
+    }
+    close(fd);
+#endif
+    return val;
 }
 
 static inline int64_t ichor_sys_open_bytes(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode) {

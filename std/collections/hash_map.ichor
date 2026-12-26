@@ -4,6 +4,8 @@
 // and pluggable fast hashing for benchmark/trusted workloads.
 
 import std::alloc::allocator;
+import std::num;
+import std::sys::random;
 
 // ============================================================================
 // Pluggable Hasher Strategies
@@ -21,8 +23,8 @@ struct HasherConfig {
 fn hasher_default_secure() -> HasherConfig {
     return HasherConfig {
         kind: 0,
-        k0: 0x0706050403020100 as u64,
-        k1: 0x0f0e0d0c0b0a0908 as u64,
+        k0: os_random_u64(),
+        k1: os_random_u64(),
     };
 }
 
@@ -65,17 +67,17 @@ fn hash_secure_i64(key: i64, k0: u64, k1: u64) -> u64 {
     v3 = v3 ^ m;
     let mut r = 0;
     while r < 2 {
-        v0 = v0 + v1;
+        v0 = wrapping_add_u64(v0, v1);
         v1 = rotl64(v1, 13 as u64);
         v1 = v1 ^ v0;
         v0 = rotl64(v0, 32 as u64);
-        v2 = v2 + v3;
+        v2 = wrapping_add_u64(v2, v3);
         v3 = rotl64(v3, 16 as u64);
         v3 = v3 ^ v2;
-        v0 = v0 + v3;
+        v0 = wrapping_add_u64(v0, v3);
         v3 = rotl64(v3, 21 as u64);
         v3 = v3 ^ v0;
-        v2 = v2 + v1;
+        v2 = wrapping_add_u64(v2, v1);
         v1 = rotl64(v1, 17 as u64);
         v1 = v1 ^ v2;
         v2 = rotl64(v2, 32 as u64);
@@ -87,17 +89,17 @@ fn hash_secure_i64(key: i64, k0: u64, k1: u64) -> u64 {
     v2 = v2 ^ (0xff as u64);
     r = 0;
     while r < 4 {
-        v0 = v0 + v1;
+        v0 = wrapping_add_u64(v0, v1);
         v1 = rotl64(v1, 13 as u64);
         v1 = v1 ^ v0;
         v0 = rotl64(v0, 32 as u64);
-        v2 = v2 + v3;
+        v2 = wrapping_add_u64(v2, v3);
         v3 = rotl64(v3, 16 as u64);
         v3 = v3 ^ v2;
-        v0 = v0 + v3;
+        v0 = wrapping_add_u64(v0, v3);
         v3 = rotl64(v3, 21 as u64);
         v3 = v3 ^ v0;
-        v2 = v2 + v1;
+        v2 = wrapping_add_u64(v2, v1);
         v1 = rotl64(v1, 17 as u64);
         v1 = v1 ^ v2;
         v2 = rotl64(v2, 32 as u64);
@@ -108,9 +110,9 @@ fn hash_secure_i64(key: i64, k0: u64, k1: u64) -> u64 {
 
 fn hash_fast_i64(key: i64, seed: u64) -> u64 {
     let mut x = (key as u64) ^ seed;
-    x = x + (0x9e3779b97f4a7c15 as u64);
-    x = (x ^ (x >> (30 as u64))) * (0xbf58476d1ce4e5b9 as u64);
-    x = (x ^ (x >> (27 as u64))) * (0x94d049bb133111eb as u64);
+    x = wrapping_add_u64(x, 0x9e3779b97f4a7c15 as u64);
+    x = wrapping_mul_u64(x ^ (x >> (30 as u64)), 0xbf58476d1ce4e5b9 as u64);
+    x = wrapping_mul_u64(x ^ (x >> (27 as u64)), 0x94d049bb133111eb as u64);
     return x ^ (x >> (31 as u64));
 }
 

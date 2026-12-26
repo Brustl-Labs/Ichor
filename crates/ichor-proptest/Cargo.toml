@@ -9,8 +9,10 @@ description = "Host-language property-based testing harness, generators, shrinki
 ichor-span = { path = "../ichor-span" }
 ichor-lexer = { path = "../ichor-lexer" }
 ichor-ast = { path = "../ichor-ast" }
+ichor-driver = { path = "../ichor-driver" }
 
 [dev-dependencies]
+ichor-std = { path = "../ichor-std" }
 ichor-parser = { path = "../ichor-parser" }
 ichor-typeck = { path = "../ichor-typeck" }
 ichor-borrowck = { path = "../ichor-borrowck" }

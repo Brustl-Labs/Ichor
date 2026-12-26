@@ -132,6 +132,13 @@ fn program_uses_heap(mir: &MirProgram) -> bool {
 /// Directly compiles Ichor MIR to a standalone static Linux x86_64 ELF64 executable
 /// in memory with zero external assembler, linker, or disk I/O.
 pub fn emit_elf64_bytes(mir: &MirProgram) -> Result<Vec<u8>, Diagnostic> {
+    emit_elf64_bytes_with_options(mir, false)
+}
+
+pub fn emit_elf64_bytes_with_options(
+    mir: &MirProgram,
+    overflow_checks: bool,
+) -> Result<Vec<u8>, Diagnostic> {
     if !supports_program(mir) {
         return Err(Diagnostic::error(
             "E0410",
@@ -213,7 +220,7 @@ pub fn emit_elf64_bytes(mir: &MirProgram) -> Result<Vec<u8>, Diagnostic> {
         }
         let off = asm.pos();
         fn_offsets.insert(func.name.clone(), off);
-        emit_function(&mut asm, func, &struct_map, &mut call_fixups)?;
+        emit_function(&mut asm, func, &struct_map, &mut call_fixups, overflow_checks)?;
     }
 
     // 4. Patch all function call fixups
@@ -249,7 +256,15 @@ pub fn emit_elf64_bytes(mir: &MirProgram) -> Result<Vec<u8>, Diagnostic> {
 /// Directly compiles Ichor MIR to a standalone static Linux x86_64 ELF64 executable
 /// with zero external assembler or linker invocations.
 pub fn compile_elf64(mir: &MirProgram, output_path: &Path) -> Result<(), Diagnostic> {
-    let elf_bytes = emit_elf64_bytes(mir)?;
+    compile_elf64_with_options(mir, output_path, false)
+}
+
+pub fn compile_elf64_with_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    overflow_checks: bool,
+) -> Result<(), Diagnostic> {
+    let elf_bytes = emit_elf64_bytes_with_options(mir, overflow_checks)?;
     std::fs::write(output_path, &elf_bytes).map_err(|e| {
         Diagnostic::error(
             "E0413",
@@ -566,7 +581,9 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                             );
                         }
                         Rvalue::Binary(op, l, r) => {
-                            if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+                            if matches!(op, BinaryOp::Div | BinaryOp::Rem)
+                                || (matches!(op, BinaryOp::Mul) && is_unsigned_operand(l, func))
+                            {
                                 uses_div = true;
                             }
                             if matches!(op, BinaryOp::Shl | BinaryOp::Shr)
@@ -631,6 +648,16 @@ fn analyze_and_allocate(func: &MirFunction, structs: &HashMap<String, StructInfo
                         }
                         Rvalue::SimdOp { .. } => {}
                     }
+                }
+                MirStmt::BoundsCheck { index, .. } => {
+                    bump_operand(
+                        index,
+                        w,
+                        bb.id,
+                        &mut weights,
+                        &mut local_reads,
+                        &mut local_blocks,
+                    );
                 }
                 MirStmt::SimdStore { .. } => {}
             }
@@ -900,6 +927,7 @@ fn stmt_mentions_local(stmt: &MirStmt, lid: LocalId) -> bool {
                 Rvalue::SimdOp { .. } => false,
             }
         }
+        MirStmt::BoundsCheck { index, .. } => operand_mentions_local(index, lid),
         MirStmt::SimdStore { .. } => false,
     }
 }
@@ -1082,6 +1110,7 @@ fn emit_function(
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
     call_fixups: &mut Vec<(usize, String)>,
+    overflow_checks: bool,
 ) -> Result<(), Diagnostic> {
     let layout = analyze_and_allocate(func, structs);
     let shrink_target = try_emit_shrink_wrapped_entry(asm, func, &layout);
@@ -1119,6 +1148,7 @@ fn emit_function(
 
     let mut bb_offsets: Vec<usize> = vec![0; func.blocks.len()];
     let mut jmp_fixups: Vec<(usize, BlockId)> = Vec::new();
+    let mut trap_fixups: Vec<usize> = Vec::new();
 
     if let Some(target_bb) = shrink_target {
         if target_bb != 1 {
@@ -1168,7 +1198,16 @@ fn emit_function(
         };
 
         for stmt in &bb.stmts[..emit_len] {
-            emit_stmt(asm, stmt, func, &layout, structs, call_fixups)?;
+            emit_stmt(
+                asm,
+                stmt,
+                func,
+                &layout,
+                structs,
+                call_fixups,
+                &mut trap_fixups,
+                overflow_checks,
+            )?;
         }
 
         match &bb.terminator {
@@ -1233,6 +1272,14 @@ fn emit_function(
 
     for (fp, target_bb) in jmp_fixups {
         asm.patch_rel32(fp, bb_offsets[target_bb]);
+    }
+
+    if !trap_fixups.is_empty() {
+        let trap_pos = asm.pos();
+        asm.emit_ud2();
+        for fp in trap_fixups {
+            asm.patch_rel32(fp, trap_pos);
+        }
     }
 
     Ok(())
@@ -1323,6 +1370,8 @@ fn emit_stmt(
     layout: &FnLayout,
     structs: &HashMap<String, StructInfo>,
     call_fixups: &mut Vec<(usize, String)>,
+    trap_fixups: &mut Vec<usize>,
+    overflow_checks: bool,
 ) -> Result<(), Diagnostic> {
     match stmt {
         MirStmt::Drop { place, ty, shallow } => match place {
@@ -1349,6 +1398,17 @@ fn emit_stmt(
                 }
             }
         },
+        MirStmt::BoundsCheck { index, len } => {
+            let idx_reg = eval_operand_to_reg_or_scratch(asm, index, Reg::Rax, layout, structs);
+            if *len <= i32::MAX as usize {
+                asm.emit_alu_ri(7, idx_reg, *len as i64); // cmp idx_reg, len
+            } else {
+                asm.emit_mov_r_imm64(Reg::R11, *len as u64);
+                asm.emit_alu_rr(0x39, idx_reg, Reg::R11); // cmp idx_reg, r11
+            }
+            let fp = asm.emit_jcc_placeholder(0x83); // jae trap_ud2
+            trap_fixups.push(fp);
+        }
         MirStmt::SimdStore { .. } => {}
         MirStmt::Call { dest, callee, args } => {
             let extra_stack = args.len().saturating_sub(6);
@@ -1474,7 +1534,16 @@ fn emit_stmt(
                 // Fast path: destination is a register local
                 if let Place::Local(dst_lid) = place {
                     if let Loc::Reg(dst_reg) = layout.locs[*dst_lid] {
-                        emit_rvalue_into(asm, rval, dst_reg, func, layout, structs);
+                        emit_rvalue_into(
+                            asm,
+                            rval,
+                            dst_reg,
+                            func,
+                            layout,
+                            structs,
+                            trap_fixups,
+                            overflow_checks,
+                        );
                         return Ok(());
                     }
                 }
@@ -1492,7 +1561,16 @@ fn emit_stmt(
                         }
                     }
                 }
-                emit_rvalue_into(asm, rval, Reg::Rax, func, layout, structs);
+                emit_rvalue_into(
+                    asm,
+                    rval,
+                    Reg::Rax,
+                    func,
+                    layout,
+                    structs,
+                    trap_fixups,
+                    overflow_checks,
+                );
                 emit_store_place_reg(asm, place, Reg::Rax, layout, structs);
             }
         },
@@ -1632,6 +1710,8 @@ fn emit_rvalue_into(
     func: &MirFunction,
     layout: &FnLayout,
     structs: &HashMap<String, StructInfo>,
+    trap_fixups: &mut Vec<usize>,
+    overflow_checks: bool,
 ) {
     match rval {
         Rvalue::Use(op) | Rvalue::Cast(op, _) => {
@@ -1640,13 +1720,34 @@ fn emit_rvalue_into(
         Rvalue::Unary(op, inner) => {
             emit_load_operand_into(asm, inner, dst, layout, structs);
             match op {
-                UnaryOp::Neg => asm.emit_neg_r(dst),
+                UnaryOp::Neg => {
+                    asm.emit_neg_r(dst);
+                    if overflow_checks {
+                        let jcc = if is_unsigned_operand(inner, func) {
+                            0x82 // jc (CF=1 iff operand != 0)
+                        } else {
+                            0x80 // jo (OF=1 iff operand == i64::MIN)
+                        };
+                        trap_fixups.push(asm.emit_jcc_placeholder(jcc));
+                    }
+                }
                 UnaryOp::Not => asm.emit_alu_ri(6, dst, 1), // xor dst, 1
                 UnaryOp::BitNot => asm.emit_alu_ri(6, dst, -1), // xor dst, -1
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {
-            emit_binary_into(asm, *op, lhs, rhs, dst, func, layout, structs);
+            emit_binary_into(
+                asm,
+                *op,
+                lhs,
+                rhs,
+                dst,
+                func,
+                layout,
+                structs,
+                trap_fixups,
+                overflow_checks,
+            );
         }
         Rvalue::Ref { place, .. } => {
             emit_place_addr_into(asm, place, dst, layout, structs);
@@ -1670,29 +1771,47 @@ fn emit_binary_into(
     func: &MirFunction,
     layout: &FnLayout,
     structs: &HashMap<String, StructInfo>,
+    trap_fixups: &mut Vec<usize>,
+    overflow_checks: bool,
 ) {
     let is_unsigned = is_unsigned_operand(lhs, func);
+
+    // Special case: unsigned Mul with overflow checks uses one-operand `mul r64` (rdx:rax = rax * r64, sets CF/OF if rdx != 0)
+    if overflow_checks && is_unsigned && matches!(op, BinaryOp::Mul) {
+        emit_load_operand_into(asm, rhs, Reg::R11, layout, structs);
+        emit_load_operand_into(asm, lhs, Reg::Rax, layout, structs);
+        asm.emit_mul_r(Reg::R11);
+        trap_fixups.push(asm.emit_jcc_placeholder(0x82)); // jc trap_ud2
+        asm.emit_mov_rr(dst, Reg::Rax);
+        return;
+    }
 
     // Special case: imul dst, lhs, imm32 (3-operand non-destructive multiply!)
     if matches!(op, BinaryOp::Mul) {
         if let Some(imm) = operand_imm32(rhs) {
-            if imm > 1 && (imm as u32).is_power_of_two() {
+            if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
                 emit_load_operand_into(asm, lhs, dst, layout, structs);
                 asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
                 return;
             }
             let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, layout, structs);
             asm.emit_imul_rri(dst, lhs_r, imm as i64);
+            if overflow_checks {
+                trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
+            }
             return;
         }
         if let Some(imm) = operand_imm32(lhs) {
-            if imm > 1 && (imm as u32).is_power_of_two() {
+            if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
                 emit_load_operand_into(asm, rhs, dst, layout, structs);
                 asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
                 return;
             }
             let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::Rax, layout, structs);
             asm.emit_imul_rri(dst, rhs_r, imm as i64);
+            if overflow_checks {
+                trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
+            }
             return;
         }
     }
@@ -1781,10 +1900,18 @@ fn emit_binary_into(
         _ => None,
     };
 
+    let check_add_sub_ovf = |asm: &mut X64Emitter, trap_fixups: &mut Vec<usize>| {
+        if overflow_checks && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            let jcc = if is_unsigned { 0x82 } else { 0x80 }; // jc (unsigned) / jo (signed)
+            trap_fixups.push(asm.emit_jcc_placeholder(jcc));
+        }
+    };
+
     if let Some((ext, rr_op)) = alu_ext {
         if let Some(imm) = operand_imm32(rhs) {
             // Fast 1-instruction `lea dst, [lhs + imm]` when lhs != dst and op is Add/Sub!
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            // Disabled when overflow_checks is enabled because `lea` does not update OF/CF.
+            if !overflow_checks && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                 if let Operand::Copy(Place::Local(l)) | Operand::Move(l) = lhs {
                     if let Loc::Reg(lr) = layout.locs[*l] {
                         if lr != dst {
@@ -1803,6 +1930,7 @@ fn emit_binary_into(
             }
             emit_load_operand_into(asm, lhs, dst, layout, structs);
             asm.emit_alu_ri(ext, dst, imm as i64);
+            check_add_sub_ovf(asm, trap_fixups);
             return;
         }
         // Commutative: imm on lhs
@@ -1813,6 +1941,7 @@ fn emit_binary_into(
             if let Some(imm) = operand_imm32(lhs) {
                 emit_load_operand_into(asm, rhs, dst, layout, structs);
                 asm.emit_alu_ri(ext, dst, imm as i64);
+                check_add_sub_ovf(asm, trap_fixups);
                 return;
             }
         }
@@ -1827,11 +1956,13 @@ fn emit_binary_into(
                 // Commutative! Just apply lhs onto dst!
                 let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, layout, structs);
                 asm.emit_alu_rr(rr_op, dst, lhs_r);
+                check_add_sub_ovf(asm, trap_fixups);
                 return;
             } else {
                 // Non-commutative (Sub): compute in Rax then move to dst
                 emit_load_operand_into(asm, lhs, Reg::Rax, layout, structs);
                 asm.emit_alu_rr(rr_op, Reg::Rax, dst);
+                check_add_sub_ovf(asm, trap_fixups);
                 asm.emit_mov_rr(dst, Reg::Rax);
                 return;
             }
@@ -1841,10 +1972,11 @@ fn emit_binary_into(
         emit_load_operand_into(asm, lhs, dst, layout, structs);
         let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, layout, structs);
         asm.emit_alu_rr(rr_op, dst, rhs_r);
+        check_add_sub_ovf(asm, trap_fixups);
         return;
     }
 
-    // Mul register-register
+    // Mul register-register (signed, or unsigned without overflow_checks)
     if matches!(op, BinaryOp::Mul) {
         if operand_is_reg(rhs, dst, layout) && !operand_is_reg(lhs, dst, layout) {
             let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, layout, structs);
@@ -1853,6 +1985,9 @@ fn emit_binary_into(
             emit_load_operand_into(asm, lhs, dst, layout, structs);
             let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, layout, structs);
             asm.emit_imul_rr(dst, rhs_r);
+        }
+        if overflow_checks {
+            trap_fixups.push(asm.emit_jcc_placeholder(0x80)); // jo trap_ud2
         }
     }
 }
@@ -2585,6 +2720,14 @@ impl X64Emitter {
 
     fn emit_div_r(&mut self, divisor: Reg) {
         self.emit(&[rex(true, 0, 0, divisor.hi()), 0xF7, 0xF0 | divisor.lo()]);
+    }
+
+    fn emit_mul_r(&mut self, factor: Reg) {
+        self.emit(&[rex(true, 0, 0, factor.hi()), 0xF7, 0xE0 | factor.lo()]);
+    }
+
+    fn emit_ud2(&mut self) {
+        self.emit(&[0x0F, 0x0B]);
     }
 
     fn emit_test_rr(&mut self, a: Reg, b: Reg) {

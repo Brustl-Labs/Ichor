@@ -743,6 +743,22 @@ fn transform_async_fn(
                 MirStmt::SimdStore { .. } => {
                     poll_blocks[cur_bb_id].stmts.push(stmt.clone());
                 }
+                MirStmt::BoundsCheck { index, len } => {
+                    let mut out_stmts = Vec::new();
+                    let new_idx = rewrite_operand(
+                        index,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut out_stmts,
+                    );
+                    out_stmts.push(MirStmt::BoundsCheck {
+                        index: new_idx,
+                        len: *len,
+                    });
+                    poll_blocks[cur_bb_id].stmts.extend(out_stmts);
+                }
             }
         }
 

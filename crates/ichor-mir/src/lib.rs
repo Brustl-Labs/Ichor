@@ -118,6 +118,10 @@ pub enum MirStmt {
         arr_len: usize,
         vec_ty: Type,
     },
+    BoundsCheck {
+        index: Operand,
+        len: usize,
+    },
     Drop {
         place: Place,
         ty: Type,
@@ -621,9 +625,17 @@ fn eval_static_init(expr: &Expr) -> (i64, f64, bool) {
 }
 
 /// Performs MIR-level optimizations (constant folding, copy propagation,
-/// temporary coalescing, dead store elimination, CFG simplification, and small-function inlining).
+/// temporary coalescing, dead store elimination, CFG simplification, range-check elimination,
+/// and small-function inlining).
 pub fn optimize_mir(mir: &mut MirProgram) {
     opt::optimize_mir(mir);
+}
+
+/// Performs MIR-level optimizations with explicit overflow-checking awareness.
+/// When `overflow_checks` is true, wrapping constant folding and trapping-unsafe
+/// algebraic simplifications are disabled so overflowing expressions trap at runtime.
+pub fn optimize_mir_with_options(mir: &mut MirProgram, overflow_checks: bool) {
+    opt::optimize_mir_with_options(mir, overflow_checks);
 }
 
 struct LoopTargets {
@@ -817,6 +829,10 @@ impl<'a> MirBuilder<'a> {
                 Some(DropNode::Leaf { flag })
             }
             Type::Struct(name) => {
+                if Type::is_lock_guard_struct(name) {
+                    let flag = self.alloc_drop_flag();
+                    return Some(DropNode::Leaf { flag });
+                }
                 let info = self.typed.structs.get(name)?;
                 let mut fields = Vec::new();
                 for (fname, fty) in &info.fields {
@@ -1411,6 +1427,14 @@ impl<'a> MirBuilder<'a> {
                 };
                 let base_place = self.lower_place(base);
                 let idx_op = self.lower_expr(index);
+                if let Some(len) = array_len {
+                    if !matches!(base_ty, Type::RawPtr { .. }) {
+                        self.push_stmt(MirStmt::BoundsCheck {
+                            index: idx_op.clone(),
+                            len,
+                        });
+                    }
+                }
                 Place::Index {
                     base: Box::new(base_place),
                     index: Box::new(idx_op),
