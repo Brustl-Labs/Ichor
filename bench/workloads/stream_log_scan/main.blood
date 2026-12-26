@@ -1,21 +1,28 @@
 // Domain 2: Zero-copy I/O & streaming (structured CLI log scanner & rolling checksum)
-// Blood reference implementation matching cli_logs_v1 (seed=2002).
+// Blood reference implementation reading deterministic dataset cli_logs_v1 from disk.
 
 namespace bench
 
-fn status_from_idx(idx: i64) -> i64 {
-    if idx == 0 { return 200 }
-    if idx == 1 { return 201 }
-    if idx == 2 { return 204 }
-    if idx == 3 { return 301 }
-    if idx == 4 { return 400 }
-    if idx == 5 { return 404 }
-    if idx == 6 { return 500 }
-    503
+fn parse_u64_range(bytes: &Vec<u8>, start: u64, end: u64) -> i64 {
+    let v: i64 = 0
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if b >= 48 && b <= 57 {
+            v = v * 10 + (b - 48).to_i64()
+        }
+        i += 1
+    }
+    v
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let state: i64 = 2002
+pub fn main() needs { std.sys.Env, std.fs.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: Vec<String> = std.sys.Env.args()
+    if args.len() < 2 {
+        std.sys.Process.exit(1)
+    }
+    let data: Vec<u8> = std.fs.Fs.read_bytes(&args[1])?
+
     let info_cnt: i64 = 0
     let warn_cnt: i64 = 0
     let err_cnt: i64 = 0
@@ -24,30 +31,66 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let total_bytes: i64 = 0
     let rolling: i64 = 2166136261 & 2147483647
 
-    let i: i64 = 0
-    while i < 150000 {
-        state = (state * 1103515245 + 12345) & 2147483647
-        let lvl: i64 = state & 3
-        state = (state * 1103515245 + 12345) & 2147483647
-        let st: i64 = status_from_idx(state & 7)
-        state = (state * 1103515245 + 12345) & 2147483647
-        let sz: i64 = (state % 4096) + 64
+    let total_len: u64 = data.len()
+    let pos: u64 = 0
+    while pos < total_len {
+        let line_start: u64 = pos
+        while pos < total_len && data[pos] != 10 {
+            pos += 1
+        }
+        let line_end: u64 = pos
+        if pos < total_len && data[pos] == 10 {
+            pos += 1
+        }
+        if line_end - line_start < 16 {
+            continue
+        }
 
-        if lvl == 0 {
+        let b0: u8 = data[line_start]
+        let b1: u8 = data[line_start + 1]
+        let b2: u8 = data[line_start + 2]
+        let b3: u8 = data[line_start + 3]
+        let lvl: i64 = 3
+        if b0 == 73 && b1 == 78 && b2 == 70 && b3 == 79 {
             info_cnt += 1
-        } else if lvl == 1 {
+            lvl = 0
+        } else if b0 == 87 && b1 == 65 && b2 == 82 && b3 == 78 {
             warn_cnt += 1
-        } else if lvl == 2 {
+            lvl = 1
+        } else if b0 == 69 && b1 == 82 && b2 == 82 && b3 == 32 {
             err_cnt += 1
+            lvl = 2
         } else {
             dbg_cnt += 1
+            lvl = 3
         }
+
+        let st: i64 = 0
+        let sz: i64 = 0
+        let tpos: u64 = line_start + 5
+        while tpos < line_end {
+            let tok_start: u64 = tpos
+            while tpos < line_end && data[tpos] != 32 {
+                tpos += 1
+            }
+            let tok_end: u64 = tpos
+            if tpos < line_end && data[tpos] == 32 {
+                tpos += 1
+            }
+            if tok_end - tok_start >= 3 && data[tok_start] == 115 && data[tok_start + 2] == 61 {
+                if data[tok_start + 1] == 116 {
+                    st = parse_u64_range(&data, tok_start + 3, tok_end)
+                } else if data[tok_start + 1] == 122 {
+                    sz = parse_u64_range(&data, tok_start + 3, tok_end)
+                }
+            }
+        }
+
         if st >= 500 {
             status_5xx += 1
         }
         total_bytes += sz
         rolling = ((rolling ^ (lvl * 1009 + st * 31 + sz)) * 16777619) & 2147483647
-        i += 1
     }
 
     std.sys.Stdio.write_out("${info_cnt}\n${warn_cnt}\n${err_cnt}\n${dbg_cnt}\n${status_5xx}\n${total_bytes}\n${rolling}\n")?

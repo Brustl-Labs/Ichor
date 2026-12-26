@@ -2844,6 +2844,18 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;
             }
+            "sys_args_count" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sys_arg_ptr" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sys_arg_len" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::I64;
+            }
             "sys_uring_disabled_by_env" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::Bool;
