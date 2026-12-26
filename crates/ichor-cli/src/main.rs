@@ -402,10 +402,10 @@ fn print_usage() {
          \t--max-errors=<N>                          Maximum reported errors per file (default: 50)\n\
          \t--color=auto|always|never                 ANSI terminal color mode (default: auto)\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
-         \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
+         \t--dev                                     Dev mode (auto backend: Native ELF64 or Cranelift, -O0; default)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
          \t--linker=<name|path>                      Override linker (mold|lld|ld.gold|ld.bfd|/path; env: ICHOR_LINKER)\n\
-         \t--opt=0|1|2|3                             Optimization level (default: 2)\n\
+         \t--opt=0|1|2|3                             Optimization level (default: 0)\n\
          \t-C target-cpu=<cpu>                       Static target CPU (e.g. native, x86-64)\n\
          \t-C target-feature=<features>              Static ISA features (+sse4_2,+avx,+avx2,+fma,+bmi1,+bmi2)\n\
          \t-C fast-math                              Opt-in to fast-math reordering and FMA contraction\n\
@@ -1652,7 +1652,7 @@ fn main() -> ExitCode {
             }
         } else if arg == "--dev" {
             if !explicit_backend {
-                options.backend = Backend::Cranelift;
+                options.backend = Backend::Auto;
             }
             if !explicit_opt {
                 options.opt_level = 0;
