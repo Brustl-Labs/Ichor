@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 pub use fmt::{format_path, format_source, FormatReport};
 
@@ -2096,6 +2096,7 @@ pub(crate) fn compile_file_with_graph(
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
+                touch_cache_file(&cached);
                 timings.cache_hit = true;
                 timings.total_us = total_start.elapsed().as_micros();
                 return Ok(CompileResult {
@@ -2239,7 +2240,8 @@ pub(crate) fn compile_file_with_graph(
                 options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
-            let _ = std::fs::copy(&out_path, cached);
+            let _ = std::fs::copy(&out_path, &cached);
+            prune_cache_dir_with_env(cache_dir, &[cached]);
         }
     }
 
@@ -2274,6 +2276,143 @@ fn is_valid_cached_object(path: &Path) -> bool {
     {
         true
     }
+}
+
+/// Default maximum total size (256 MiB) for `.ichor-cache/` build artifacts.
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Default maximum number of cached build artifact files in `.ichor-cache/`.
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 512;
+/// Environment variable overriding `DEFAULT_CACHE_MAX_BYTES`.
+pub const CACHE_MAX_BYTES_ENV_VAR: &str = "ICHOR_CACHE_MAX_BYTES";
+
+fn configured_cache_limits() -> (u64, usize) {
+    let max_bytes = std::env::var(CACHE_MAX_BYTES_ENV_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES);
+    (max_bytes, DEFAULT_CACHE_MAX_ENTRIES)
+}
+
+/// Updates the modification time of a cached artifact on a cache hit so recently reused
+/// `.bin`, `.o`, and `.nat` files stay warm for LRU eviction. All errors are benignly ignored.
+fn touch_cache_file(path: &Path) {
+    let now = SystemTime::now();
+    if let Ok(file) = std::fs::File::open(path) {
+        if file.set_modified(now).is_ok() {
+            return;
+        }
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(now);
+    }
+}
+
+/// Prunes old `.bin`, `objects/*.o`, and `native-objects/*.nat` cache artifacts from `cache_dir`
+/// in ascending modification-time order (LRU) until total size and entry count stay within
+/// `max_bytes` and `max_entries`.
+///
+/// Always skips `query-cache.bin`, any path in `protected_paths`, and temporary `.*.tmp` files.
+/// Treats `ErrorKind::NotFound` and other I/O errors as benign so pruning never fails a compile.
+pub fn prune_cache_dir(
+    cache_dir: &Path,
+    protected_paths: &[PathBuf],
+    max_bytes: u64,
+    max_entries: usize,
+) {
+    let mut protected_set: HashSet<PathBuf> = HashSet::with_capacity(protected_paths.len() * 2);
+    for p in protected_paths {
+        protected_set.insert(p.clone());
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            protected_set.insert(canon);
+        }
+    }
+
+    struct CacheEntry {
+        path: PathBuf,
+        size: u64,
+        mtime: SystemTime,
+    }
+
+    let mut evictable: Vec<CacheEntry> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut total_entries: usize = 0;
+
+    let scan_dirs: [(PathBuf, &str); 3] = [
+        (cache_dir.to_path_buf(), "bin"),
+        (cache_dir.join("objects"), "o"),
+        (cache_dir.join("native-objects"), "nat"),
+    ];
+
+    for (dir, required_ext) in scan_dirs {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Skip temporary atomic-write files (`.*.tmp`) and `query-cache.bin`
+            if file_name == ichor_query::CACHE_FILENAME
+                || (file_name.starts_with('.') && file_name.ends_with(".tmp"))
+            {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some(required_ext) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            total_entries = total_entries.saturating_add(1);
+
+            let is_protected = protected_set.contains(&path)
+                || std::fs::canonicalize(&path)
+                    .map(|c| protected_set.contains(&c))
+                    .unwrap_or(false);
+            if is_protected {
+                continue;
+            }
+
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            evictable.push(CacheEntry { path, size, mtime });
+        }
+    }
+
+    if total_bytes <= max_bytes && total_entries <= max_entries {
+        return;
+    }
+
+    evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+
+    for entry in evictable {
+        if total_bytes <= max_bytes && total_entries <= max_entries {
+            break;
+        }
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                total_entries = total_entries.saturating_sub(1);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                total_bytes = total_bytes.saturating_sub(entry.size);
+                total_entries = total_entries.saturating_sub(1);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn prune_cache_dir_with_env(cache_dir: &Path, protected_paths: &[PathBuf]) {
+    let (max_bytes, max_entries) = configured_cache_limits();
+    prune_cache_dir(cache_dir, protected_paths, max_bytes, max_entries);
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -2860,6 +2999,7 @@ fn try_compile_incremental_native_with_frontend(
         let art_path = native_dir.join(format!("{:016x}{:016x}.nat", art_key.0, art_key.1));
         if let Ok(bytes) = std::fs::read(&art_path) {
             if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
+                touch_cache_file(&art_path);
                 artifacts[slot] = Some(art);
                 cached_art_paths.push(art_path.clone());
                 all_modules.push((slot, mid, art_path));
@@ -2962,6 +3102,12 @@ fn try_compile_incremental_native_with_frontend(
     if std::fs::create_dir_all(cache_dir).is_ok() {
         let _ = link_or_copy_binary(out_path, cached_bin);
         let _ = frontend.save_to_dir(cache_dir);
+        let mut protected: Vec<PathBuf> = Vec::with_capacity(all_modules.len() + 1);
+        protected.push(cached_bin.to_path_buf());
+        for (_, _, p) in &all_modules {
+            protected.push(p.clone());
+        }
+        prune_cache_dir_with_env(cache_dir, &protected);
     }
 
     let timings = PhaseTimings {
@@ -3054,6 +3200,7 @@ fn try_compile_incremental_dev(
     );
     let cached_bin = cache_dir.join(format!("{:016x}.bin", full_bin_key));
     if cached_bin.exists() && link_or_copy_binary(&cached_bin, &out_path).is_ok() {
+        touch_cache_file(&cached_bin);
         let _ = frontend.save_to_dir(cache_dir);
         let timings = PhaseTimings {
             cache_hit: true,
@@ -3165,6 +3312,7 @@ fn try_compile_incremental_cranelift(
         );
         let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
         if is_valid_cached_object(&obj_path) {
+            touch_cache_file(&obj_path);
             cached_obj_paths.push(obj_path.clone());
         } else {
             dirty_modules.push((mid, obj_path.clone()));
@@ -3263,6 +3411,10 @@ fn try_compile_incremental_cranelift(
     if std::fs::create_dir_all(cache_dir).is_ok() {
         let _ = link_or_copy_binary(out_path, cached_bin);
         let _ = frontend.save_to_dir(cache_dir);
+        let mut protected: Vec<PathBuf> = Vec::with_capacity(all_obj_paths.len() + 1);
+        protected.push(cached_bin.to_path_buf());
+        protected.extend(all_obj_paths.iter().cloned());
+        prune_cache_dir_with_env(cache_dir, &protected);
     }
 
     let timings = PhaseTimings {
@@ -3382,6 +3534,7 @@ pub fn compile_source(
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
+                touch_cache_file(&cached);
                 timings.cache_hit = true;
                 timings.total_us = total_start.elapsed().as_micros();
                 return Ok(CompileResult {
@@ -3550,7 +3703,8 @@ pub fn compile_source(
                 options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
-            let _ = std::fs::copy(&out_path, cached);
+            let _ = std::fs::copy(&out_path, &cached);
+            prune_cache_dir_with_env(cache_dir, &[cached]);
         }
     }
 

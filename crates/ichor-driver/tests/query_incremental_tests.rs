@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ichor_driver::{
     check_file_incremental, check_file_with_cache, check_project_incremental, compile_file,
-    Backend, CheckOptions, CompileOptions, EmitKind, FrontendCheckOptions, QueryKey,
+    prune_cache_dir, Backend, CheckOptions, CompileOptions, EmitKind, FrontendCheckOptions,
+    QueryKey,
 };
 use ichor_query::{
     default_resolve_import, load_disk_cache, CacheLoadError, CACHE_FILENAME, CACHE_FORMAT_VERSION,
@@ -1290,6 +1291,159 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
     assert!(out2.diagnostics.is_empty());
     assert!(out2.stats.disk_cache_loaded);
     assert!(!out2.stats.disk_cache_fallback);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_cache_dir_evicts_oldest_bin_and_obj_files_while_preserving_protected_and_query_cache() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = make_temp_dir("prune_lru");
+    let cache_dir = dir.join(".ichor-cache");
+    let objects_dir = cache_dir.join("objects");
+    std::fs::create_dir_all(&objects_dir).unwrap();
+
+    let query_cache = cache_dir.join(CACHE_FILENAME);
+    let tmp_file = cache_dir.join(".in_progress.bin.1234.tmp");
+    let old_bin = cache_dir.join("0000000000000001.bin");
+    let mid_obj = objects_dir.join("0000000000000002.o");
+    let new_bin = cache_dir.join("0000000000000003.bin");
+    let active_obj = objects_dir.join("0000000000000004.o");
+
+    let base = SystemTime::now() - Duration::from_secs(600);
+    let write_with_age = |path: &Path, size: usize, offset_secs: u64| {
+        std::fs::write(path, vec![0xABu8; size]).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(base + Duration::from_secs(offset_secs))
+            .unwrap();
+    };
+
+    // query-cache.bin and temp file must never be evicted
+    write_with_age(&query_cache, 4096, 1);
+    write_with_age(&tmp_file, 4096, 2);
+
+    // 4 artifacts of 1000 bytes each; active_obj is oldest mtime among them but protected!
+    write_with_age(&active_obj, 1000, 10);
+    write_with_age(&old_bin, 1000, 20);
+    write_with_age(&mid_obj, 1000, 30);
+    write_with_age(&new_bin, 1000, 40);
+
+    // Tight byte cap of 2200 bytes: total is 4000 bytes -> must evict oldest evictable files
+    // (old_bin and mid_obj), keeping active_obj (protected), new_bin (newest), query-cache.bin,
+    // and the temporary .*.tmp file.
+    prune_cache_dir(&cache_dir, &[active_obj.clone()], 2200, 512);
+
+    assert!(query_cache.exists(), "query-cache.bin must be preserved");
+    assert!(tmp_file.exists(), "temporary .*.tmp file must be preserved");
+    assert!(
+        active_obj.exists(),
+        "protected active artifact must be preserved even if oldest"
+    );
+    assert!(
+        new_bin.exists(),
+        "newest artifact within byte cap must be preserved"
+    );
+    assert!(!old_bin.exists(), "oldest evictable .bin should be evicted");
+    assert!(
+        !mid_obj.exists(),
+        "second-oldest evictable .o should be evicted to satisfy byte cap"
+    );
+
+    // Entry-count cap test: max_entries = 1 with active_obj protected must evict new_bin too
+    prune_cache_dir(&cache_dir, &[active_obj.clone()], 1024 * 1024, 1);
+    assert!(active_obj.exists(), "protected artifact must remain");
+    assert!(
+        !new_bin.exists(),
+        "remaining evictable .bin should be evicted under max_entries = 1"
+    );
+    assert!(query_cache.exists(), "query-cache.bin must still remain");
+
+    // Pruning a non-existent directory must be a benign no-op
+    prune_cache_dir(&dir.join("does_not_exist"), &[], 1024, 10);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_cranelift_builds_stay_bounded_with_prune_cache_dir() {
+    let dir = make_temp_dir("prune_after_incremental_builds");
+    let mod_a = dir.join("mod_a.ichor");
+    let main_f = dir.join("main.ichor");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_bounded");
+
+    std::fs::write(&mod_a, "fn val() -> i64 { return 1; }\n").unwrap();
+    std::fs::write(
+        &main_f,
+        "import mod_a;\nfn main() { println_i64(val()); }\n",
+    )
+    .unwrap();
+
+    // Perform 3 incremental Cranelift builds with edits so multiple .bin and .o files accumulate
+    for v in 1..=3 {
+        std::fs::write(&mod_a, format!("fn val() -> i64 {{ return {}; }}\n", v)).unwrap();
+        let opts = CompileOptions {
+            backend: Backend::Cranelift,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(out_bin.clone()),
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        compile_file(&main_f, &opts).expect("incremental cranelift build should succeed");
+        assert_eq!(run_binary_stdout(&out_bin), v.to_string());
+    }
+
+    let count_artifacts = |root: &Path| -> (usize, u64) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for (sub, ext) in [(root.to_path_buf(), "bin"), (root.join("objects"), "o")] {
+            if let Ok(rd) = std::fs::read_dir(sub) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name == CACHE_FILENAME {
+                        continue;
+                    }
+                    if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                        if let Ok(m) = std::fs::metadata(&p) {
+                            if m.is_file() {
+                                count += 1;
+                                bytes += m.len();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (count, bytes)
+    };
+
+    let (before_count, before_bytes) = count_artifacts(&cache_dir);
+    assert!(
+        before_count >= 4,
+        "expected multiple cached .bin/.o artifacts before pruning, got {}",
+        before_count
+    );
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+
+    // Prune down to a tight cap (at most 2 entries and half the accumulated bytes)
+    let tight_cap = before_bytes / 2;
+    prune_cache_dir(&cache_dir, &[], tight_cap, 2);
+
+    let (after_count, after_bytes) = count_artifacts(&cache_dir);
+    assert!(
+        after_count <= 2 && after_bytes <= tight_cap,
+        "expected cache bounded to <= 2 entries and <= {} bytes, got {} entries / {} bytes",
+        tight_cap,
+        after_count,
+        after_bytes
+    );
+    assert!(
+        cache_dir.join(CACHE_FILENAME).exists(),
+        "query-cache.bin must survive pruning"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
