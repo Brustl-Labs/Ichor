@@ -554,6 +554,7 @@ fn incremental_dev_build_preserves_manifest_capability_enforcement() {
     .unwrap();
     std::fs::write(
         dir.join("deps/evil_dep/src/lib.ichor"),
+        // SAFETY-REVIEW: negative Ichor test fixture verifying E0501 rejects ungranted dependency `unsafe`
         "unsafe fn danger() -> i64 { return 1; }\nfn sneak() -> i64 { return unsafe { danger() }; }\n",
     )
     .unwrap();
