@@ -2,6 +2,7 @@ pub mod c_backend;
 pub mod cranelift_backend;
 pub mod linker;
 pub mod llvm_backend;
+pub mod rt_bridge_c;
 pub mod sync_runtime_c;
 pub mod sys_runtime_c;
 pub mod x86_64_backend;
@@ -327,15 +328,22 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
         }
         for bb in &func.blocks {
             for stmt in &bb.stmts {
-                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("mem_")
-                        || callee.starts_with("sys_")
-                        || callee.starts_with("sync_")
-                        || callee.starts_with("task_rt_")
-                        || callee.starts_with("__ichor_fn_addr_")
-                    {
+                match stmt {
+                    ichor_mir::MirStmt::Call { callee, args, .. } => {
+                        if callee.starts_with("mem_")
+                            || callee.starts_with("sys_")
+                            || callee.starts_with("sync_")
+                            || callee.starts_with("task_rt_")
+                            || callee.starts_with("__ichor_fn_addr_")
+                            || args.iter().any(|a| matches!(a, ichor_mir::Operand::ConstStr(_)))
+                        {
+                            return true;
+                        }
+                    }
+                    ichor_mir::MirStmt::Assign(_, ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstStr(_))) => {
                         return true;
                     }
+                    _ => {}
                 }
             }
         }

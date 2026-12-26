@@ -1,0 +1,49 @@
+// std/mem.ichor
+// Pragmatic raw memory and buffer interop layer built on `std::sys::ffi`.
+
+import std::sys::ffi;
+
+fn mem_rt_alloc(size: i64) -> u64 {
+    // SAFETY: Delegates to `malloc` via `ichor_rt_alloc` with non-positive size guard.
+    return unsafe { ichor_rt_alloc(size) };
+}
+
+fn mem_rt_realloc(ptr: u64, new_size: i64) -> u64 {
+    // SAFETY: Delegates to `realloc` via `ichor_rt_realloc` on a runtime-allocated pointer.
+    return unsafe { ichor_rt_realloc(ptr, new_size) };
+}
+
+fn mem_rt_free(ptr: u64) {
+    // SAFETY: `ichor_rt_free` ignores NULL and frees a runtime-allocated buffer.
+    unsafe { ichor_rt_free(ptr); }
+}
+
+fn mem_rt_read_u8(ptr: u64, idx: i64) -> i64 {
+    // SAFETY: Caller guarantees `ptr + idx` is within a valid allocated byte buffer.
+    return unsafe { ichor_rt_read_u8(ptr, idx) };
+}
+
+fn mem_rt_write_u8(ptr: u64, idx: i64, val: i64) {
+    // SAFETY: Caller guarantees `ptr + idx` is within a valid writable byte buffer.
+    unsafe { ichor_rt_write_u8(ptr, idx, val); }
+}
+
+fn mem_rt_read_i64(ptr: u64, idx: i64) -> i64 {
+    // SAFETY: Caller guarantees `ptr` is an aligned i64 buffer and `idx` is in-bounds.
+    return unsafe { ichor_rt_read_i64(ptr, idx) };
+}
+
+fn mem_rt_write_i64(ptr: u64, idx: i64, val: i64) {
+    // SAFETY: Caller guarantees `ptr` is an aligned writable i64 buffer and `idx` is in-bounds.
+    unsafe { ichor_rt_write_i64(ptr, idx, val); }
+}
+
+fn mem_rt_copy(dst: u64, src: u64, len: i64) {
+    // SAFETY: `ichor_rt_memcpy` uses `memmove` and guards against NULL or `len <= 0`.
+    unsafe { ichor_rt_memcpy(dst, src, len); }
+}
+
+fn mem_rt_zero(dst: u64, len: i64) {
+    // SAFETY: `ichor_rt_memset` guards against NULL or `len <= 0`.
+    unsafe { ichor_rt_memset(dst, 0, len); }
+}

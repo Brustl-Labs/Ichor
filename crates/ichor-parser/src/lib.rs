@@ -1016,6 +1016,7 @@ impl<'a> Parser<'a> {
             ExprKind::IntLit(v) => ExprKind::IntLit(*v),
             ExprKind::FloatLit(v) => ExprKind::FloatLit(*v),
             ExprKind::BoolLit(v) => ExprKind::BoolLit(*v),
+            ExprKind::StringLit(s) => ExprKind::StringLit(s.clone()),
             ExprKind::UnitLit => ExprKind::UnitLit,
             ExprKind::Ident(s) => ExprKind::Ident(s.clone()),
             ExprKind::Unary { op, expr } => ExprKind::Unary {
@@ -1511,6 +1512,11 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let id = self.alloc_id();
                 Ok(Expr { id, kind: ExprKind::BoolLit(false), span: tok.span })
+            }
+            TokenKind::StringLit(s) => {
+                self.bump();
+                let id = self.alloc_id();
+                Ok(Expr { id, kind: ExprKind::StringLit(s), span: tok.span })
             }
             TokenKind::Unsafe => self.parse_unsafe_block(),
             TokenKind::LParen => {

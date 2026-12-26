@@ -1,0 +1,405 @@
+// compiler/sema.ichor
+// Semantic & type checker for the self-hosted Ichor compiler.
+// Validates struct/function/extern definitions, enforces `unsafe` around `extern "C"` calls,
+// and resolves expression and local variable types for deterministic C11 codegen.
+
+import std::sys::ffi;
+import std::io::stdio;
+import compiler::buf;
+import compiler::lexer;
+import compiler::ast;
+
+struct Sema {
+    // Scoped local bindings: parallel arrays (name_off, name_len, ty_id)
+    loc_offs: I64Buf,
+    loc_lens: I64Buf,
+    loc_tys: I64Buf,
+    loc_count: i64,
+    unsafe_depth: i64,
+    errors: i64,
+}
+
+fn sema_new() -> Sema {
+    return Sema {
+        loc_offs: ib_new(),
+        loc_lens: ib_new(),
+        loc_tys: ib_new(),
+        loc_count: 0,
+        unsafe_depth: 0,
+        errors: 0,
+    };
+}
+
+fn sema_free(s: Sema) {
+    ib_free(s.loc_offs);
+    ib_free(s.loc_lens);
+    ib_free(s.loc_tys);
+}
+
+fn sema_push_local(s: &mut Sema, off: i64, len: i64, ty_id: i64) {
+    ib_push(&mut s.loc_offs, off);
+    ib_push(&mut s.loc_lens, len);
+    ib_push(&mut s.loc_tys, ty_id);
+    s.loc_count += 1;
+}
+
+fn sema_pop_to(s: &mut Sema, mark: i64) {
+    ib_truncate(&mut s.loc_offs, mark);
+    ib_truncate(&mut s.loc_lens, mark);
+    ib_truncate(&mut s.loc_tys, mark);
+    s.loc_count = mark;
+}
+
+fn sema_lookup_local(s: &Sema, ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = s.loc_count - 1;
+    while i >= 0 {
+        let lo = ib_get(&s.loc_offs, i);
+        let ll = ib_get(&s.loc_lens, i);
+        if bb_slice_eq(&ast.pool, lo, ll, &ast.pool, off, len) {
+            return ib_get(&s.loc_tys, i);
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+fn sema_find_struct(ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = 0;
+    while i < ast.struct_count {
+        let so = ib_get(&ast.structs, i * 4);
+        let sl = ib_get(&ast.structs, i * 4 + 1);
+        if bb_slice_eq(&ast.pool, so, sl, &ast.pool, off, len) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_find_struct_field_ty(ast: &Ast, struct_idx: i64, foff: i64, flen: i64) -> i64 {
+    let f_start = ib_get(&ast.structs, struct_idx * 4 + 2);
+    let f_count = ib_get(&ast.structs, struct_idx * 4 + 3);
+    let mut i = 0;
+    while i < f_count {
+        let idx = f_start + i;
+        let o = ib_get(&ast.struct_fields, idx * 3);
+        let l = ib_get(&ast.struct_fields, idx * 3 + 1);
+        if bb_slice_eq(&ast.pool, o, l, &ast.pool, foff, flen) {
+            return ib_get(&ast.struct_fields, idx * 3 + 2);
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_find_fn(ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = 0;
+    while i < ast.fn_count {
+        let fo = ib_get(&ast.fns, i * 7);
+        let fl = ib_get(&ast.fns, i * 7 + 1);
+        if bb_slice_eq(&ast.pool, fo, fl, &ast.pool, off, len) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_find_extern(ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = 0;
+    while i < ast.extern_count {
+        let eo = ib_get(&ast.externs, i * 5);
+        let el = ib_get(&ast.externs, i * 5 + 1);
+        if bb_slice_eq(&ast.pool, eo, el, &ast.pool, off, len) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_find_static(ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = 0;
+    while i < ast.static_count {
+        let so = ib_get(&ast.statics, i * 5);
+        let sl = ib_get(&ast.statics, i * 5 + 1);
+        if bb_slice_eq(&ast.pool, so, sl, &ast.pool, off, len) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sema_mk_named(ast: &mut Ast, name: *const u8) -> i64 {
+    let off = ast_intern_cstr(&mut *ast, name);
+    let len = cstr_len(name);
+    return ast_add_ty(&mut *ast, ty_named(), off, len);
+}
+
+fn sema_unwrap_ptr(ast: &Ast, ty_id: i64) -> i64 {
+    if ty_id < 0 {
+        return -1;
+    }
+    let k = ast_ty_kind(ast, ty_id);
+    if k == ty_ref() || k == ty_raw_ptr() || k == ty_box() {
+        return ast_ty_a(ast, ty_id);
+    }
+    return ty_id;
+}
+
+fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
+    if ex_id < 0 {
+        return ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    }
+    let kind = ast_ex_kind(&*ast, ex_id);
+    let a = ast_ex_a(&*ast, ex_id);
+    let b = ast_ex_b(&*ast, ex_id);
+    let c = ast_ex_c(&*ast, ex_id);
+    let d = ast_ex_d(&*ast, ex_id);
+
+    let mut res_ty = -1;
+
+    if kind == ex_int() {
+        res_ty = sema_mk_named(&mut *ast, "i64");
+    } else if kind == ex_float() {
+        res_ty = sema_mk_named(&mut *ast, "f64");
+    } else if kind == ex_bool() {
+        res_ty = sema_mk_named(&mut *ast, "bool");
+    } else if kind == ex_str() {
+        let u8_ty = sema_mk_named(&mut *ast, "u8");
+        res_ty = ast_add_ty(&mut *ast, ty_raw_ptr(), u8_ty, 0);
+    } else if kind == ex_unit() {
+        res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    } else if kind == ex_ident() {
+        let loc_ty = sema_lookup_local(&*s, &*ast, a, b);
+        if loc_ty >= 0 {
+            res_ty = loc_ty;
+        } else {
+            let st_idx = sema_find_static(&*ast, a, b);
+            if st_idx >= 0 {
+                res_ty = ib_get(&ast.statics, st_idx * 5 + 2);
+            } else {
+                res_ty = sema_mk_named(&mut *ast, "i64");
+            }
+        }
+    } else if kind == ex_unary() {
+        let inner_ty = sema_check_expr(&mut *s, &mut *ast, b);
+        if a == tk_bang() {
+            res_ty = sema_mk_named(&mut *ast, "bool");
+        } else {
+            res_ty = inner_ty;
+        }
+    } else if kind == ex_binary() {
+        let lhs_ty = sema_check_expr(&mut *s, &mut *ast, b);
+        sema_check_expr(&mut *s, &mut *ast, c);
+        if a == tk_eqeq() || a == tk_bangeq() || a == tk_lt() || a == tk_le() || a == tk_gt() || a == tk_ge() || a == tk_ampamp() || a == tk_pipepipe() {
+            res_ty = sema_mk_named(&mut *ast, "bool");
+        } else {
+            res_ty = lhs_ty;
+        }
+    } else if kind == ex_borrow() {
+        let inner_ty = sema_check_expr(&mut *s, &mut *ast, b);
+        res_ty = ast_add_ty(&mut *ast, ty_ref(), inner_ty, a);
+    } else if kind == ex_deref() {
+        let inner_ty = sema_check_expr(&mut *s, &mut *ast, a);
+        res_ty = sema_unwrap_ptr(&*ast, inner_ty);
+    } else if kind == ex_cast() {
+        sema_check_expr(&mut *s, &mut *ast, a);
+        res_ty = b;
+    } else if kind == ex_unsafe() {
+        s.unsafe_depth += 1;
+        res_ty = sema_check_block(&mut *s, &mut *ast, a);
+        s.unsafe_depth -= 1;
+    } else if kind == ex_struct_lit() {
+        let mut i = 0;
+        while i < d {
+            let val_ex = ib_get(&ast.init_fields, (c + i) * 3 + 2);
+            sema_check_expr(&mut *s, &mut *ast, val_ex);
+            i += 1;
+        }
+        res_ty = ast_add_ty(&mut *ast, ty_named(), a, b);
+    } else if kind == ex_field() {
+        let base_ty = sema_check_expr(&mut *s, &mut *ast, a);
+        let unwrapped = sema_unwrap_ptr(&*ast, base_ty);
+        if unwrapped >= 0 && ast_ty_kind(&*ast, unwrapped) == ty_named() {
+            let sn_off = ast_ty_a(&*ast, unwrapped);
+            let sn_len = ast_ty_b(&*ast, unwrapped);
+            let sidx = sema_find_struct(&*ast, sn_off, sn_len);
+            if sidx >= 0 {
+                res_ty = sema_find_struct_field_ty(&*ast, sidx, b, c);
+            }
+        }
+        if res_ty < 0 {
+            res_ty = sema_mk_named(&mut *ast, "i64");
+        }
+    } else if kind == ex_index() {
+        let base_ty = sema_check_expr(&mut *s, &mut *ast, a);
+        sema_check_expr(&mut *s, &mut *ast, b);
+        let unwrapped = sema_unwrap_ptr(&*ast, base_ty);
+        if unwrapped >= 0 && ast_ty_kind(&*ast, unwrapped) == ty_array() {
+            res_ty = ast_ty_a(&*ast, unwrapped);
+        } else {
+            res_ty = sema_mk_named(&mut *ast, "i64");
+        }
+    } else if kind == ex_array_rep() {
+        let val_ty = sema_check_expr(&mut *s, &mut *ast, a);
+        res_ty = ast_add_ty(&mut *ast, ty_array(), val_ty, b);
+    } else if kind == ex_array_lit() {
+        let mut elem_ty = sema_mk_named(&mut *ast, "i64");
+        let mut i = 0;
+        while i < b {
+            let e_ex = ib_get(&ast.idx_list, a + i);
+            let t = sema_check_expr(&mut *s, &mut *ast, e_ex);
+            if i == 0 {
+                elem_ty = t;
+            }
+            i += 1;
+        }
+        res_ty = ast_add_ty(&mut *ast, ty_array(), elem_ty, b);
+    } else if kind == ex_call() {
+        let mut first_arg_ty = -1;
+        let mut i = 0;
+        while i < d {
+            let arg_ex = ib_get(&ast.idx_list, c + i);
+            let aty = sema_check_expr(&mut *s, &mut *ast, arg_ex);
+            if i == 0 {
+                first_arg_ty = aty;
+            }
+            i += 1;
+        }
+
+        if bb_slice_eq_cstr(&ast.pool, a, b, "box_new") {
+            if first_arg_ty < 0 {
+                first_arg_ty = sema_mk_named(&mut *ast, "i64");
+            }
+            res_ty = ast_add_ty(&mut *ast, ty_box(), first_arg_ty, 0);
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "print_i64")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "println_i64")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "print_f64")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "println_f64")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "print_bool")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "println_bool")
+        {
+            res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+        } else {
+            let fidx = sema_find_fn(&*ast, a, b);
+            if fidx >= 0 {
+                res_ty = ib_get(&ast.fns, fidx * 7 + 4);
+            } else {
+                let eidx = sema_find_extern(&*ast, a, b);
+                if eidx >= 0 {
+                    if s.unsafe_depth == 0 {
+                        stderr_write_cstr("ichorc: error[E0403]: call to extern FFI function `");
+                        stderr_write(ast.pool.ptr + (a as u64), b);
+                        stderr_writeln_cstr("` requires an `unsafe` block");
+                        s.errors += 1;
+                    }
+                    res_ty = ib_get(&ast.externs, eidx * 5 + 4);
+                } else {
+                    stderr_write_cstr("ichorc: error[E0204]: undefined function `");
+                    stderr_write(ast.pool.ptr + (a as u64), b);
+                    stderr_writeln_cstr("`");
+                    s.errors += 1;
+                    res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                }
+            }
+        }
+    }
+
+    if res_ty < 0 {
+        res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    }
+    ast_ex_set_ty(&mut *ast, ex_id, res_ty);
+    return res_ty;
+}
+
+fn sema_check_block(s: &mut Sema, ast: &mut Ast, blk_id: i64) -> i64 {
+    let mark = s.loc_count;
+    let start = ast_blk_start(&*ast, blk_id);
+    let count = ast_blk_count(&*ast, blk_id);
+    let tail = ast_blk_tail(&*ast, blk_id);
+
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(&*ast, sid);
+        let sa = ast_st_a(&*ast, sid);
+        let sb = ast_st_b(&*ast, sid);
+        let sc = ast_st_c(&*ast, sid);
+        let sd = ast_st_d(&*ast, sid);
+
+        if sk == st_let() {
+            let init_ty = sema_check_expr(&mut *s, &mut *ast, sd);
+            let mut bind_ty = sc;
+            if bind_ty < 0 {
+                bind_ty = init_ty;
+                ast_st_set_c(&mut *ast, sid, bind_ty);
+            }
+            sema_push_local(&mut *s, sa, sb, bind_ty);
+        } else if sk == st_assign() {
+            sema_check_expr(&mut *s, &mut *ast, sa);
+            sema_check_expr(&mut *s, &mut *ast, sb);
+        } else if sk == st_expr() {
+            sema_check_expr(&mut *s, &mut *ast, sa);
+        } else if sk == st_if() {
+            sema_check_expr(&mut *s, &mut *ast, sa);
+            sema_check_block(&mut *s, &mut *ast, sb);
+            if sc >= 0 {
+                sema_check_block(&mut *s, &mut *ast, sc);
+            }
+        } else if sk == st_while() {
+            sema_check_expr(&mut *s, &mut *ast, sa);
+            sema_check_block(&mut *s, &mut *ast, sb);
+        } else if sk == st_return() {
+            if sa >= 0 {
+                sema_check_expr(&mut *s, &mut *ast, sa);
+            }
+        }
+        i += 1;
+    }
+
+    let mut tail_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    if tail >= 0 {
+        tail_ty = sema_check_expr(&mut *s, &mut *ast, tail);
+    }
+    sema_pop_to(&mut *s, mark);
+    return tail_ty;
+}
+
+fn sema_check_program(ast: &mut Ast) -> i64 {
+    let mut s = sema_new();
+
+    // Check every function body
+    let mut i = 0;
+    while i < ast.fn_count {
+        let p_start = ib_get(&ast.fns, i * 7 + 2);
+        let p_count = ib_get(&ast.fns, i * 7 + 3);
+        let body_blk = ib_get(&ast.fns, i * 7 + 5);
+        let is_unsafe = ib_get(&ast.fns, i * 7 + 6);
+
+        let mark = s.loc_count;
+        let mut p = 0;
+        while p < p_count {
+            let pidx = p_start + p;
+            let poff = ib_get(&ast.fn_params, pidx * 4);
+            let plen = ib_get(&ast.fn_params, pidx * 4 + 1);
+            let pty = ib_get(&ast.fn_params, pidx * 4 + 2);
+            sema_push_local(&mut s, poff, plen, pty);
+            p += 1;
+        }
+        if is_unsafe != 0 {
+            s.unsafe_depth += 1;
+        }
+        sema_check_block(&mut s, &mut *ast, body_blk);
+        if is_unsafe != 0 {
+            s.unsafe_depth -= 1;
+        }
+        sema_pop_to(&mut s, mark);
+        i += 1;
+    }
+
+    let errs = s.errors;
+    sema_free(s);
+    return errs;
+}

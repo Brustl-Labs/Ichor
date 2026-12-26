@@ -1,0 +1,174 @@
+// compiler/main.ichor
+// Self-Hosted Ichor Compiler (`ichorc`) CLI Driver.
+//
+// Usage:
+//   ichorc build <file.ichor> [-o <out>] [--emit=c] [--opt=0|1|2|3]
+//   ichorc check <file.ichor>
+//   ichorc version
+//   ichorc help
+
+import std::sys::ffi;
+import std::io::stdio;
+import std::fs::file;
+import std::env;
+import std::process;
+import compiler::buf;
+import compiler::ast;
+import compiler::loader;
+import compiler::sema;
+import compiler::codegen_c;
+
+fn arg_to_buf(idx: i64) -> ByteBuf {
+    let n = env_arg_len(idx);
+    if n <= 0 {
+        return bb_new();
+    }
+    let mut b = bb_with_cap(n + 1);
+    let copied = env_arg_copy(idx, b.ptr, n);
+    b.len = copied;
+    return b;
+}
+
+fn print_help() {
+    stdout_writeln_cstr("ichorc 0.1.0 (Self-Hosted Ichor Compiler)");
+    stdout_writeln_cstr("Usage:");
+    stdout_writeln_cstr("  ichorc build <file.ichor> [-o <out>] [--emit=c] [--opt=0|1|2|3]");
+    stdout_writeln_cstr("  ichorc check <file.ichor>");
+    stdout_writeln_cstr("  ichorc version");
+    stdout_writeln_cstr("  ichorc help");
+}
+
+fn main() -> i64 {
+    let argc = env_args_count();
+    if argc < 2 {
+        print_help();
+        return 1;
+    }
+
+    let cmd = arg_to_buf(1);
+    if bb_eq_cstr(&cmd, "help") || bb_eq_cstr(&cmd, "-h") || bb_eq_cstr(&cmd, "--help") {
+        print_help();
+        bb_free(cmd);
+        return 0;
+    }
+    if bb_eq_cstr(&cmd, "version") || bb_eq_cstr(&cmd, "--version") {
+        stdout_writeln_cstr("ichorc 0.1.0 (self-hosted .ichor compiler)");
+        bb_free(cmd);
+        return 0;
+    }
+
+    let is_build = bb_eq_cstr(&cmd, "build");
+    let is_check = bb_eq_cstr(&cmd, "check");
+    bb_free(cmd);
+
+    if !is_build && !is_check {
+        stderr_writeln_cstr("ichorc: error: unknown subcommand (expected `build`, `check`, `version`, or `help`)");
+        return 1;
+    }
+
+    let mut input_path = bb_new();
+    let mut output_path = bb_new();
+    let mut emit_c_only = false;
+    let mut opt_level = 2;
+
+    let mut i = 2;
+    while i < argc {
+        let a = arg_to_buf(i);
+        if bb_eq_cstr(&a, "-o") {
+            bb_free(a);
+            if i + 1 >= argc {
+                stderr_writeln_cstr("ichorc: error: `-o` requires an output path");
+                bb_free(input_path);
+                bb_free(output_path);
+                return 1;
+            }
+            i += 1;
+            bb_free(output_path);
+            output_path = arg_to_buf(i);
+        } else if bb_eq_cstr(&a, "--emit=c") {
+            emit_c_only = true;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=0") {
+            opt_level = 0;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=1") {
+            opt_level = 1;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=2") {
+            opt_level = 2;
+            bb_free(a);
+        } else if bb_eq_cstr(&a, "--opt=3") {
+            opt_level = 3;
+            bb_free(a);
+        } else {
+            bb_free(input_path);
+            input_path = a;
+        }
+        i += 1;
+    }
+
+    if input_path.len == 0 {
+        stderr_writeln_cstr("ichorc: error: missing input `.ichor` file");
+        bb_free(input_path);
+        bb_free(output_path);
+        return 1;
+    }
+
+    let mut ast = ast_new();
+    let mut loader = loader_new();
+    let lerr = load_file_recursive(&mut loader, &input_path, &mut ast);
+    loader_free(loader);
+    if lerr != 0 {
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        return 1;
+    }
+
+    let serr = sema_check_program(&mut ast);
+    if serr != 0 {
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        return 1;
+    }
+
+    if is_check {
+        ast_free(ast);
+        bb_free(input_path);
+        bb_free(output_path);
+        return 0;
+    }
+
+    let c_src = codegen_emit_c(&ast);
+    ast_free(ast);
+
+    if emit_c_only {
+        if output_path.len > 0 {
+            let werr = fs_write_file(output_path.ptr, output_path.len, c_src.ptr, c_src.len);
+            bb_free(c_src);
+            bb_free(input_path);
+            bb_free(output_path);
+            if werr != 0 {
+                stderr_writeln_cstr("ichorc: error: failed to write C output file");
+                return 1;
+            }
+            return 0;
+        }
+        stdout_write(c_src.ptr, c_src.len);
+        bb_free(c_src);
+        bb_free(input_path);
+        bb_free(output_path);
+        return 0;
+    }
+
+    if output_path.len == 0 {
+        bb_push_cstr(&mut output_path, "a.out");
+    }
+
+    let cerr = codegen_compile_c_to_bin(&c_src, &output_path, opt_level);
+    bb_free(c_src);
+    bb_free(input_path);
+    bb_free(output_path);
+    return cerr;
+}

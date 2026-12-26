@@ -1149,6 +1149,10 @@ impl<'a> FnChecker<'a> {
                 _ => Type::F64,
             },
             ExprKind::BoolLit(_) => Type::Bool,
+            ExprKind::StringLit(_) => Type::RawPtr {
+                mutable: false,
+                inner: Box::new(Type::U8),
+            },
             ExprKind::UnitLit => Type::Unit,
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(t) => t,

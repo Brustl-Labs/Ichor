@@ -1959,7 +1959,9 @@ fn emit_load_operand_into(
     match op {
         Operand::ConstInt(v, _) => asm.emit_mov_r_imm64(dst, *v as u64),
         Operand::ConstBool(b) => asm.emit_mov_r_imm64(dst, if *b { 1 } else { 0 }),
-        Operand::Unit | Operand::ConstFloat(_, _) => asm.emit_xor_r32_r32(dst, dst),
+        Operand::Unit | Operand::ConstFloat(_, _) | Operand::ConstStr(_) => {
+            asm.emit_xor_r32_r32(dst, dst)
+        }
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => match layout.locs[*lid] {
             Loc::Reg(r) => asm.emit_mov_rr(dst, r),
             Loc::Stack(off) => asm.emit_mov_r_mem(dst, Reg::Rbp, off),
