@@ -1,0 +1,190 @@
+// std/collections/hash_map_test.ichor
+// Unit tests for std/collections/hash_map.ichor: secure keyed hash vs fast hash,
+// CRUD, rehashing, tombstones, iteration, empty map, OOM rollback, and leak checks.
+
+import std::alloc::allocator;
+import std::collections::hash_map;
+
+fn test_secure_hash_map_crud_and_rehash() -> i64 {
+    let mut m = hash_map_new_in(allocator_tracking());
+    if !hash_map_is_empty(&m) || hash_map_len(&m) != 0 {
+        return 1;
+    }
+    let g_empty = hash_map_get(&m, 42);
+    if g_empty.found {
+        return 2;
+    }
+
+    // Insert 200 entries (triggers multiple rehashes from cap=8 -> 16 -> 32 -> 64 -> 128 -> 256)
+    let mut i = 0;
+    while i < 200 {
+        let r = hash_map_try_insert(&mut m, i * 17 - 1000, i * i);
+        if r.err != 0 || r.replaced {
+            return 3;
+        }
+        i += 1;
+    }
+    if hash_map_len(&m) != 200 {
+        return 4;
+    }
+
+    // Verify all 200 keys
+    i = 0;
+    while i < 200 {
+        let g = hash_map_get(&m, i * 17 - 1000);
+        if !g.found || g.value != i * i {
+            return 5;
+        }
+        i += 1;
+    }
+
+    // Update existing key
+    let upd = hash_map_try_insert(&mut m, 10 * 17 - 1000, 99999);
+    if upd.err != 0 || !upd.replaced || upd.prev_value != 100 || hash_map_len(&m) != 200 {
+        return 6;
+    }
+    let g10 = hash_map_get(&m, 10 * 17 - 1000);
+    if !g10.found || g10.value != 99999 {
+        return 7;
+    }
+
+    // Remove half of the entries to exercise tombstones and tombstone-reclaiming rehash
+    i = 0;
+    while i < 100 {
+        let rem = hash_map_remove(&mut m, i * 17 - 1000);
+        if !rem.found {
+            return 8;
+        }
+        i += 1;
+    }
+    if hash_map_len(&m) != 100 {
+        return 9;
+    }
+    if hash_map_contains_key(&m, 5 * 17 - 1000) {
+        return 10;
+    }
+
+    // Re-insert 50 new keys over tombstones (disjoint from [-1000..2383])
+    i = 5000;
+    while i < 5050 {
+        let r = hash_map_try_insert(&mut m, i, i + 1);
+        if r.err != 0 || r.replaced {
+            return 11;
+        }
+        i += 1;
+    }
+    if hash_map_len(&m) != 150 {
+        return 12;
+    }
+
+    // Iterate and verify entry count
+    let mut it = hash_map_iter();
+    let mut count = 0;
+    while true {
+        let e = hash_map_iter_next(&m, &mut it);
+        if !e.found {
+            break;
+        }
+        count += 1;
+    }
+    if count != 150 {
+        return 13;
+    }
+
+    hash_map_clear(&mut m);
+    if !hash_map_is_empty(&m) {
+        return 14;
+    }
+
+    let alloc = hash_map_free(m);
+    if allocator_has_leaks(&alloc) {
+        return 15;
+    }
+    return 0;
+}
+
+fn test_fast_hash_and_keyed_independence() -> i64 {
+    // Verify pluggable fast hash strategy works identically
+    let mut mf = hash_map_with_hasher_in(hasher_fast(), allocator_tracking());
+    let mut i = 0;
+    while i < 128 {
+        let r = hash_map_try_insert(&mut mf, i, i * 7);
+        if r.err != 0 {
+            return 20;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 128 {
+        let g = hash_map_get(&mf, i);
+        if !g.found || g.value != i * 7 {
+            return 21;
+        }
+        i += 1;
+    }
+    let af = hash_map_free(mf);
+    if allocator_has_leaks(&af) {
+        return 22;
+    }
+
+    // Verify different SipHash keys produce different digests (DoS resistance)
+    let h1 = hash_secure_i64(12345, 0x1111111111111111 as u64, 0x2222222222222222 as u64);
+    let h2 = hash_secure_i64(12345, 0x3333333333333333 as u64, 0x4444444444444444 as u64);
+    if h1 == h2 {
+        return 23;
+    }
+    return 0;
+}
+
+fn test_hash_map_allocator_errors() -> i64 {
+    let cr = hash_map_try_with_capacity_in(8, hasher_default_secure(), allocator_failing());
+    if cr.err != alloc_err_out_of_memory() {
+        return 30;
+    }
+    let af = hash_map_free(cr.map);
+    if allocator_has_leaks(&af) {
+        return 31;
+    }
+
+    // Budget allocator: cap=8 needs 8 + 64 + 64 = 136 bytes; allow 136 so first 7 inserts succeed,
+    // 8th insert triggers rehash to cap=16 (272 bytes) and fails cleanly preserving all 7 entries!
+    let mut mb = hash_map_new_in(allocator_budget(136));
+    let mut i = 0;
+    while i < 7 {
+        let r = hash_map_try_insert(&mut mb, i, i * 10);
+        if r.err != 0 {
+            return 32;
+        }
+        i += 1;
+    }
+    let r8 = hash_map_try_insert(&mut mb, 7, 70);
+    if r8.err != alloc_err_budget_exceeded() || hash_map_len(&mb) != 7 {
+        return 33;
+    }
+    let g6 = hash_map_get(&mb, 6);
+    if !g6.found || g6.value != 60 {
+        return 34;
+    }
+    let ab = hash_map_free(mb);
+    if allocator_has_leaks(&ab) {
+        return 35;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_secure_hash_map_crud_and_rehash();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_fast_hash_and_keyed_independence();
+    if c2 != 0 {
+        return c2;
+    }
+    let c3 = test_hash_map_allocator_errors();
+    if c3 != 0 {
+        return c3;
+    }
+    println_i64(0);
+    return 0;
+}

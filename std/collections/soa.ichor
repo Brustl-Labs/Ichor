@@ -1,0 +1,319 @@
+// std/collections/soa.ichor
+// Column-oriented Structure-of-Arrays (SoA4) container backed by an explicit Allocator.
+// Stores 4 parallel contiguous i64 columns (col0..col3) for optimal cache-line utilization
+// and SIMD auto-vectorization in tight column loops.
+
+import std::alloc::allocator;
+
+struct SoA {
+    col0: u64,
+    col1: u64,
+    col2: u64,
+    col3: u64,
+    len: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
+struct SoACreateResult {
+    soa: SoA,
+    err: i64,
+}
+
+struct SoARowOption {
+    found: bool,
+    c0: i64,
+    c1: i64,
+    c2: i64,
+    c3: i64,
+}
+
+struct SoAIter {
+    index: i64,
+}
+
+fn soa_row_none() -> SoARowOption {
+    return SoARowOption { found: false, c0: 0, c1: 0, c2: 0, c3: 0 };
+}
+
+fn soa_new() -> SoA {
+    return soa_new_in(allocator_system());
+}
+
+fn soa_new_in(alloc: Allocator) -> SoA {
+    return SoA {
+        col0: 0 as u64,
+        col1: 0 as u64,
+        col2: 0 as u64,
+        col3: 0 as u64,
+        len: 0,
+        cap: 0,
+        alloc: alloc,
+    };
+}
+
+fn soa_try_with_capacity_in(cap: i64, alloc: Allocator) -> SoACreateResult {
+    let mut s = soa_new_in(alloc);
+    if cap < 0 {
+        return SoACreateResult { soa: s, err: alloc_err_invalid_layout() };
+    }
+    if cap == 0 {
+        return SoACreateResult { soa: s, err: alloc_ok() };
+    }
+    let err = soa_try_reserve(&mut s, cap);
+    return SoACreateResult { soa: s, err: err };
+}
+
+fn soa_len(s: &SoA) -> i64 {
+    return s.len;
+}
+
+fn soa_capacity(s: &SoA) -> i64 {
+    return s.cap;
+}
+
+fn soa_is_empty(s: &SoA) -> bool {
+    return s.len == 0;
+}
+
+fn soa_try_reserve(s: &mut SoA, additional: i64) -> i64 {
+    if additional < 0 {
+        return alloc_err_invalid_layout();
+    }
+    if additional == 0 {
+        return alloc_ok();
+    }
+    let max_elems = 1_152_921_504_606_846_975;
+    if additional > max_elems - s.len {
+        return alloc_err_overflow();
+    }
+    let needed = s.len + additional;
+    if needed <= s.cap {
+        return alloc_ok();
+    }
+
+    let mut new_cap = s.cap;
+    if new_cap == 0 {
+        new_cap = 8;
+    }
+    while new_cap < needed {
+        if new_cap > max_elems / 2 {
+            new_cap = needed;
+            break;
+        }
+        new_cap = new_cap * 2;
+    }
+
+    let new_lay = layout_array_i64(new_cap);
+    if !new_lay.valid {
+        return alloc_err_overflow();
+    }
+
+    // Allocate all 4 columns with full rollback on any OOM error
+    let r0 = alloc_allocate(&mut s.alloc, new_lay);
+    if r0.err != 0 {
+        return r0.err;
+    }
+    let r1 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
+    if r1.err != 0 {
+        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
+        return r1.err;
+    }
+    let r2 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
+    if r2.err != 0 {
+        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
+        alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap));
+        return r2.err;
+    }
+    let r3 = alloc_allocate(&mut s.alloc, layout_array_i64(new_cap));
+    if r3.err != 0 {
+        alloc_deallocate(&mut s.alloc, r0.ptr, layout_array_i64(new_cap));
+        alloc_deallocate(&mut s.alloc, r1.ptr, layout_array_i64(new_cap));
+        alloc_deallocate(&mut s.alloc, r2.ptr, layout_array_i64(new_cap));
+        return r3.err;
+    }
+
+    let old_cap = s.cap;
+    let old_c0 = s.col0;
+    let old_c1 = s.col1;
+    let old_c2 = s.col2;
+    let old_c3 = s.col3;
+    if old_cap > 0 {
+        let copy_bytes = s.len * 8;
+        buf_copy_bytes(r0.ptr, old_c0, copy_bytes);
+        buf_copy_bytes(r1.ptr, old_c1, copy_bytes);
+        buf_copy_bytes(r2.ptr, old_c2, copy_bytes);
+        buf_copy_bytes(r3.ptr, old_c3, copy_bytes);
+        alloc_deallocate(&mut s.alloc, old_c0, layout_array_i64(old_cap));
+        alloc_deallocate(&mut s.alloc, old_c1, layout_array_i64(old_cap));
+        alloc_deallocate(&mut s.alloc, old_c2, layout_array_i64(old_cap));
+        alloc_deallocate(&mut s.alloc, old_c3, layout_array_i64(old_cap));
+    }
+
+    s.col0 = r0.ptr;
+    s.col1 = r1.ptr;
+    s.col2 = r2.ptr;
+    s.col3 = r3.ptr;
+    s.cap = new_cap;
+    return alloc_ok();
+}
+
+fn soa_try_push(s: &mut SoA, c0: i64, c1: i64, c2: i64, c3: i64) -> i64 {
+    if s.len == s.cap {
+        let err = soa_try_reserve(&mut *s, 1);
+        if err != 0 {
+            return err;
+        }
+    }
+    let idx = s.len;
+    buf_write_i64(s.col0, idx, c0);
+    buf_write_i64(s.col1, idx, c1);
+    buf_write_i64(s.col2, idx, c2);
+    buf_write_i64(s.col3, idx, c3);
+    s.len = idx + 1;
+    return alloc_ok();
+}
+
+fn soa_get_row(s: &SoA, idx: i64) -> SoARowOption {
+    if idx < 0 || idx >= s.len {
+        return soa_row_none();
+    }
+    return SoARowOption {
+        found: true,
+        c0: buf_read_i64(s.col0, idx),
+        c1: buf_read_i64(s.col1, idx),
+        c2: buf_read_i64(s.col2, idx),
+        c3: buf_read_i64(s.col3, idx),
+    };
+}
+
+fn soa_set_row(s: &mut SoA, idx: i64, c0: i64, c1: i64, c2: i64, c3: i64) -> bool {
+    if idx < 0 || idx >= s.len {
+        return false;
+    }
+    buf_write_i64(s.col0, idx, c0);
+    buf_write_i64(s.col1, idx, c1);
+    buf_write_i64(s.col2, idx, c2);
+    buf_write_i64(s.col3, idx, c3);
+    return true;
+}
+
+fn soa_get_col0(s: &SoA, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= s.len {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(s.col0, idx));
+}
+
+fn soa_get_col1(s: &SoA, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= s.len {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(s.col1, idx));
+}
+
+fn soa_get_col2(s: &SoA, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= s.len {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(s.col2, idx));
+}
+
+fn soa_get_col3(s: &SoA, idx: i64) -> OptionI64 {
+    if idx < 0 || idx >= s.len {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(s.col3, idx));
+}
+
+fn soa_col0_slice(s: &SoA) -> SliceI64 {
+    return slice_i64_new(s.col0, s.len);
+}
+
+fn soa_col1_slice(s: &SoA) -> SliceI64 {
+    return slice_i64_new(s.col1, s.len);
+}
+
+fn soa_col2_slice(s: &SoA) -> SliceI64 {
+    return slice_i64_new(s.col2, s.len);
+}
+
+fn soa_col3_slice(s: &SoA) -> SliceI64 {
+    return slice_i64_new(s.col3, s.len);
+}
+
+// Cache-friendly contiguous column reduction (touches only col0!)
+fn soa_sum_col0(s: &SoA) -> i64 {
+    let mut acc = 0;
+    let mut i = 0;
+    while i < s.len {
+        acc += buf_read_i64(s.col0, i);
+        i += 1;
+    }
+    return acc;
+}
+
+// Vectorization-friendly column kernel: col0[i] = col0[i] + scale * col1[i]
+fn soa_axpy_col0_col1(s: &mut SoA, scale: i64) {
+    let mut i = 0;
+    while i < s.len {
+        let a = buf_read_i64(s.col0, i);
+        let b = buf_read_i64(s.col1, i);
+        buf_write_i64(s.col0, i, a + scale * b);
+        i += 1;
+    }
+}
+
+fn soa_swap_remove(s: &mut SoA, idx: i64) -> SoARowOption {
+    if idx < 0 || idx >= s.len {
+        return soa_row_none();
+    }
+    let out = SoARowOption {
+        found: true,
+        c0: buf_read_i64(s.col0, idx),
+        c1: buf_read_i64(s.col1, idx),
+        c2: buf_read_i64(s.col2, idx),
+        c3: buf_read_i64(s.col3, idx),
+    };
+    let last = s.len - 1;
+    if idx != last {
+        buf_write_i64(s.col0, idx, buf_read_i64(s.col0, last));
+        buf_write_i64(s.col1, idx, buf_read_i64(s.col1, last));
+        buf_write_i64(s.col2, idx, buf_read_i64(s.col2, last));
+        buf_write_i64(s.col3, idx, buf_read_i64(s.col3, last));
+    }
+    s.len = last;
+    return out;
+}
+
+fn soa_clear(s: &mut SoA) {
+    s.len = 0;
+}
+
+fn soa_iter() -> SoAIter {
+    return SoAIter { index: 0 };
+}
+
+fn soa_iter_next(s: &SoA, it: &mut SoAIter) -> SoARowOption {
+    if it.index >= s.len {
+        return soa_row_none();
+    }
+    let row = soa_get_row(s, it.index);
+    it.index = it.index + 1;
+    return row;
+}
+
+fn soa_free(mut s: SoA) -> Allocator {
+    let cap = s.cap;
+    let c0 = s.col0;
+    let c1 = s.col1;
+    let c2 = s.col2;
+    let c3 = s.col3;
+    if cap > 0 {
+        alloc_deallocate(&mut s.alloc, c0, layout_array_i64(cap));
+        alloc_deallocate(&mut s.alloc, c1, layout_array_i64(cap));
+        alloc_deallocate(&mut s.alloc, c2, layout_array_i64(cap));
+        alloc_deallocate(&mut s.alloc, c3, layout_array_i64(cap));
+    }
+    return s.alloc;
+}

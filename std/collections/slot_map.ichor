@@ -1,0 +1,295 @@
+// std/collections/slot_map.ichor
+// Generational-key safe map (SlotMap) backed by an explicit Allocator.
+// Provides O(1) insert, lookup, update, and remove while strictly rejecting stale keys
+// after removal or clear (preventing use-after-remove / ABA hazards).
+
+import std::alloc::allocator;
+
+struct SlotKey {
+    index: i64,
+    generation: i64,
+}
+
+struct SlotInsertResult {
+    key: SlotKey,
+    err: i64,
+}
+
+struct SlotEntryOption {
+    found: bool,
+    key: SlotKey,
+    value: i64,
+}
+
+struct SlotMap {
+    values: u64,
+    gens: u64,
+    next_free: u64,
+    slots_len: i64,
+    cap: i64,
+    len: i64,
+    free_head: i64,
+    alloc: Allocator,
+}
+
+struct SlotMapCreateResult {
+    map: SlotMap,
+    err: i64,
+}
+
+struct SlotMapIter {
+    index: i64,
+}
+
+fn slot_key_invalid() -> SlotKey {
+    return SlotKey { index: -1, generation: 0 };
+}
+
+fn slot_map_new() -> SlotMap {
+    return slot_map_new_in(allocator_system());
+}
+
+fn slot_map_new_in(alloc: Allocator) -> SlotMap {
+    return SlotMap {
+        values: 0 as u64,
+        gens: 0 as u64,
+        next_free: 0 as u64,
+        slots_len: 0,
+        cap: 0,
+        len: 0,
+        free_head: -1,
+        alloc: alloc,
+    };
+}
+
+fn slot_map_try_with_capacity_in(cap: i64, alloc: Allocator) -> SlotMapCreateResult {
+    let mut sm = slot_map_new_in(alloc);
+    if cap < 0 {
+        return SlotMapCreateResult { map: sm, err: alloc_err_invalid_layout() };
+    }
+    if cap == 0 {
+        return SlotMapCreateResult { map: sm, err: alloc_ok() };
+    }
+    let err = slot_map_try_reserve(&mut sm, cap);
+    return SlotMapCreateResult { map: sm, err: err };
+}
+
+fn slot_map_len(sm: &SlotMap) -> i64 {
+    return sm.len;
+}
+
+fn slot_map_capacity(sm: &SlotMap) -> i64 {
+    return sm.cap;
+}
+
+fn slot_map_is_empty(sm: &SlotMap) -> bool {
+    return sm.len == 0;
+}
+
+fn slot_map_try_reserve(sm: &mut SlotMap, additional: i64) -> i64 {
+    if additional < 0 {
+        return alloc_err_invalid_layout();
+    }
+    if additional == 0 {
+        return alloc_ok();
+    }
+    let max_elems = 1_152_921_504_606_846_975;
+    if additional > max_elems - sm.slots_len {
+        return alloc_err_overflow();
+    }
+    let needed = sm.slots_len + additional;
+    if needed <= sm.cap {
+        return alloc_ok();
+    }
+
+    let mut new_cap = sm.cap;
+    if new_cap == 0 {
+        new_cap = 4;
+    }
+    while new_cap < needed {
+        if new_cap > max_elems / 2 {
+            new_cap = needed;
+            break;
+        }
+        new_cap = new_cap * 2;
+    }
+
+    let old_cap = sm.cap;
+    let old_lay = layout_array_i64(old_cap);
+    let new_lay = layout_array_i64(new_cap);
+    if !new_lay.valid {
+        return alloc_err_overflow();
+    }
+
+    // Allocate new buffers independently so OOM rolls back cleanly with zero corruption
+    let r_vals = alloc_allocate(&mut sm.alloc, new_lay);
+    if r_vals.err != 0 {
+        return r_vals.err;
+    }
+    let r_gens = alloc_allocate_zeroed(&mut sm.alloc, layout_array_i64(new_cap));
+    if r_gens.err != 0 {
+        alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap));
+        return r_gens.err;
+    }
+    let r_next = alloc_allocate(&mut sm.alloc, layout_array_i64(new_cap));
+    if r_next.err != 0 {
+        alloc_deallocate(&mut sm.alloc, r_vals.ptr, layout_array_i64(new_cap));
+        alloc_deallocate(&mut sm.alloc, r_gens.ptr, layout_array_i64(new_cap));
+        return r_next.err;
+    }
+
+    let old_vals = sm.values;
+    let old_gens = sm.gens;
+    let old_next = sm.next_free;
+    if old_cap > 0 {
+        let copy_bytes = sm.slots_len * 8;
+        buf_copy_bytes(r_vals.ptr, old_vals, copy_bytes);
+        buf_copy_bytes(r_gens.ptr, old_gens, copy_bytes);
+        buf_copy_bytes(r_next.ptr, old_next, copy_bytes);
+        alloc_deallocate(&mut sm.alloc, old_vals, old_lay);
+        alloc_deallocate(&mut sm.alloc, old_gens, layout_array_i64(old_cap));
+        alloc_deallocate(&mut sm.alloc, old_next, layout_array_i64(old_cap));
+    }
+
+    sm.values = r_vals.ptr;
+    sm.gens = r_gens.ptr;
+    sm.next_free = r_next.ptr;
+    sm.cap = new_cap;
+    return alloc_ok();
+}
+
+fn slot_map_try_insert(sm: &mut SlotMap, value: i64) -> SlotInsertResult {
+    // Reuse a vacant slot from the O(1) free list if available
+    if sm.free_head >= 0 {
+        let idx = sm.free_head;
+        let next = buf_read_i64(sm.next_free, idx);
+        sm.free_head = next;
+
+        let old_gen = buf_read_i64(sm.gens, idx);
+        let new_gen = old_gen + 1;
+        buf_write_i64(sm.gens, idx, new_gen);
+        buf_write_i64(sm.values, idx, value);
+        sm.len = sm.len + 1;
+        return SlotInsertResult {
+            key: SlotKey { index: idx, generation: new_gen },
+            err: alloc_ok(),
+        };
+    }
+
+    if sm.slots_len == sm.cap {
+        let err = slot_map_try_reserve(&mut *sm, 1);
+        if err != 0 {
+            return SlotInsertResult { key: slot_key_invalid(), err: err };
+        }
+    }
+
+    let idx = sm.slots_len;
+    sm.slots_len = idx + 1;
+    // Generation 1 (odd = occupied)
+    buf_write_i64(sm.gens, idx, 1);
+    buf_write_i64(sm.values, idx, value);
+    buf_write_i64(sm.next_free, idx, -1);
+    sm.len = sm.len + 1;
+    return SlotInsertResult {
+        key: SlotKey { index: idx, generation: 1 },
+        err: alloc_ok(),
+    };
+}
+
+fn slot_map_contains_key(sm: &SlotMap, key: &SlotKey) -> bool {
+    if key.index < 0 || key.index >= sm.slots_len {
+        return false;
+    }
+    if (key.generation & 1) == 0 {
+        return false;
+    }
+    return buf_read_i64(sm.gens, key.index) == key.generation;
+}
+
+fn slot_map_get(sm: &SlotMap, key: &SlotKey) -> OptionI64 {
+    if !slot_map_contains_key(sm, key) {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(sm.values, key.index));
+}
+
+fn slot_map_set(sm: &mut SlotMap, key: &SlotKey, value: i64) -> bool {
+    if !slot_map_contains_key(&*sm, key) {
+        return false;
+    }
+    buf_write_i64(sm.values, key.index, value);
+    return true;
+}
+
+fn slot_map_remove(sm: &mut SlotMap, key: &SlotKey) -> OptionI64 {
+    if !slot_map_contains_key(&*sm, key) {
+        return none_i64();
+    }
+    let idx = key.index;
+    let val = buf_read_i64(sm.values, idx);
+    let next_gen = key.generation + 1; // even = vacant
+    buf_write_i64(sm.gens, idx, next_gen);
+    sm.len = sm.len - 1;
+
+    // Retire slot if generation approaches i64::MAX to prevent wraparound collisions
+    if next_gen < 9_223_372_036_854_775_800 {
+        buf_write_i64(sm.next_free, idx, sm.free_head);
+        sm.free_head = idx;
+    }
+    return some_i64(val);
+}
+
+fn slot_map_clear(sm: &mut SlotMap) {
+    let mut i = 0;
+    while i < sm.slots_len {
+        let g = buf_read_i64(sm.gens, i);
+        if (g & 1) == 1 {
+            let next_gen = g + 1;
+            buf_write_i64(sm.gens, i, next_gen);
+            if next_gen < 9_223_372_036_854_775_800 {
+                buf_write_i64(sm.next_free, i, sm.free_head);
+                sm.free_head = i;
+            }
+        }
+        i += 1;
+    }
+    sm.len = 0;
+}
+
+fn slot_map_iter() -> SlotMapIter {
+    return SlotMapIter { index: 0 };
+}
+
+fn slot_map_iter_next(sm: &SlotMap, it: &mut SlotMapIter) -> SlotEntryOption {
+    while it.index < sm.slots_len {
+        let idx = it.index;
+        it.index = idx + 1;
+        let g = buf_read_i64(sm.gens, idx);
+        if (g & 1) == 1 {
+            let v = buf_read_i64(sm.values, idx);
+            return SlotEntryOption {
+                found: true,
+                key: SlotKey { index: idx, generation: g },
+                value: v,
+            };
+        }
+    }
+    return SlotEntryOption {
+        found: false,
+        key: slot_key_invalid(),
+        value: 0,
+    };
+}
+
+fn slot_map_free(mut sm: SlotMap) -> Allocator {
+    let cap = sm.cap;
+    let vals = sm.values;
+    let gens = sm.gens;
+    let next = sm.next_free;
+    if cap > 0 {
+        alloc_deallocate(&mut sm.alloc, vals, layout_array_i64(cap));
+        alloc_deallocate(&mut sm.alloc, gens, layout_array_i64(cap));
+        alloc_deallocate(&mut sm.alloc, next, layout_array_i64(cap));
+    }
+    return sm.alloc;
+}

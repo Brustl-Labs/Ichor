@@ -253,12 +253,21 @@ impl<'a> BorrowChecker<'a> {
 
                 self.check_block(then_block, false);
                 let after_then = self.scopes.clone();
+                let then_diverges = block_diverges(then_block);
 
                 if let Some(eb) = else_block {
-                    self.scopes = saved_scopes;
+                    self.scopes = saved_scopes.clone();
                     self.check_block(eb, false);
                     let after_else = self.scopes.clone();
-                    self.scopes = merge_branch_states(after_then, after_else);
+                    let else_diverges = block_diverges(eb);
+                    self.scopes = match (then_diverges, else_diverges) {
+                        (true, true) => saved_scopes,
+                        (true, false) => after_else,
+                        (false, true) => after_then,
+                        (false, false) => merge_branch_states(after_then, after_else),
+                    };
+                } else if then_diverges {
+                    self.scopes = saved_scopes;
                 } else {
                     self.scopes = merge_branch_states(after_then, saved_scopes);
                 }
@@ -838,4 +847,23 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         }
         _ => {}
     }
+}
+
+fn block_diverges(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+            StmtKind::If {
+                then_block,
+                else_block: Some(eb),
+                ..
+            } => {
+                if block_diverges(then_block) && block_diverges(eb) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

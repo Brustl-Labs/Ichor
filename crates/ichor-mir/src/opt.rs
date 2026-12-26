@@ -499,11 +499,18 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
                     reads[*lid] += 1;
                 }
             }
-            Place::Field { base, .. } => {
-                visit_place_reads(base, reads, is_write_target);
+            Place::Field {
+                base, through_ptr, ..
+            } => {
+                visit_place_reads(base, reads, is_write_target && !*through_ptr);
             }
-            Place::Index { base, index, .. } => {
-                visit_place_reads(base, reads, is_write_target);
+            Place::Index {
+                base,
+                index,
+                through_ptr,
+                ..
+            } => {
+                visit_place_reads(base, reads, is_write_target && !*through_ptr);
                 visit_operand_reads(index, reads);
             }
         }

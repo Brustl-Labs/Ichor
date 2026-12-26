@@ -1,0 +1,439 @@
+// std/collections/hash_map.ichor
+// Open-addressing hash map with 7-bit control-byte fingerprints (SwissTable-inspired),
+// backed by an explicit Allocator, with default DoS-resistant keyed hashing (SipHash-2-4-style)
+// and pluggable fast hashing for benchmark/trusted workloads.
+
+import std::alloc::allocator;
+
+// ============================================================================
+// Pluggable Hasher Strategies
+// kind:
+//   0 = Secure keyed SipHash-2-4-style ARX hash (DoS-resistant default)
+//   1 = Fast SplitMix64/FxHash-style mixer (peak throughput for trusted keys)
+// ============================================================================
+
+struct HasherConfig {
+    kind: i64,
+    k0: u64,
+    k1: u64,
+}
+
+fn hasher_default_secure() -> HasherConfig {
+    return HasherConfig {
+        kind: 0,
+        k0: 0x0706050403020100 as u64,
+        k1: 0x0f0e0d0c0b0a0908 as u64,
+    };
+}
+
+fn hasher_secure(k0: u64, k1: u64) -> HasherConfig {
+    return HasherConfig {
+        kind: 0,
+        k0: k0,
+        k1: k1,
+    };
+}
+
+fn hasher_fast() -> HasherConfig {
+    return HasherConfig {
+        kind: 1,
+        k0: 0x517cc1b727220a95 as u64,
+        k1: 0x9e3779b97f4a7c15 as u64,
+    };
+}
+
+fn hasher_fast_seeded(seed: u64) -> HasherConfig {
+    return HasherConfig {
+        kind: 1,
+        k0: seed,
+        k1: 0x9e3779b97f4a7c15 as u64,
+    };
+}
+
+fn rotl64(x: u64, r: u64) -> u64 {
+    return (x << r) | (x >> ((64 as u64) - r));
+}
+
+fn hash_secure_i64(key: i64, k0: u64, k1: u64) -> u64 {
+    let m = key as u64;
+    let mut v0 = (0x736f6d6570736575 as u64) ^ k0;
+    let mut v1 = (0x646f72616e646f6d as u64) ^ k1;
+    let mut v2 = (0x6c7967656e657261 as u64) ^ k0;
+    let mut v3 = (0x7465646279746573 as u64) ^ k1;
+
+    // Absorb 8-byte message block + length tag
+    v3 = v3 ^ m;
+    let mut r = 0;
+    while r < 2 {
+        v0 = v0 + v1;
+        v1 = rotl64(v1, 13 as u64);
+        v1 = v1 ^ v0;
+        v0 = rotl64(v0, 32 as u64);
+        v2 = v2 + v3;
+        v3 = rotl64(v3, 16 as u64);
+        v3 = v3 ^ v2;
+        v0 = v0 + v3;
+        v3 = rotl64(v3, 21 as u64);
+        v3 = v3 ^ v0;
+        v2 = v2 + v1;
+        v1 = rotl64(v1, 17 as u64);
+        v1 = v1 ^ v2;
+        v2 = rotl64(v2, 32 as u64);
+        r += 1;
+    }
+    v0 = v0 ^ m;
+
+    // Finalization (4 SipRounds)
+    v2 = v2 ^ (0xff as u64);
+    r = 0;
+    while r < 4 {
+        v0 = v0 + v1;
+        v1 = rotl64(v1, 13 as u64);
+        v1 = v1 ^ v0;
+        v0 = rotl64(v0, 32 as u64);
+        v2 = v2 + v3;
+        v3 = rotl64(v3, 16 as u64);
+        v3 = v3 ^ v2;
+        v0 = v0 + v3;
+        v3 = rotl64(v3, 21 as u64);
+        v3 = v3 ^ v0;
+        v2 = v2 + v1;
+        v1 = rotl64(v1, 17 as u64);
+        v1 = v1 ^ v2;
+        v2 = rotl64(v2, 32 as u64);
+        r += 1;
+    }
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+fn hash_fast_i64(key: i64, seed: u64) -> u64 {
+    let mut x = (key as u64) ^ seed;
+    x = x + (0x9e3779b97f4a7c15 as u64);
+    x = (x ^ (x >> (30 as u64))) * (0xbf58476d1ce4e5b9 as u64);
+    x = (x ^ (x >> (27 as u64))) * (0x94d049bb133111eb as u64);
+    return x ^ (x >> (31 as u64));
+}
+
+fn hash_key(cfg: &HasherConfig, key: i64) -> u64 {
+    if cfg.kind == 1 {
+        return hash_fast_i64(key, cfg.k0);
+    }
+    return hash_secure_i64(key, cfg.k0, cfg.k1);
+}
+
+// Control byte tags:
+//   0        = EMPTY
+//   1        = TOMBSTONE
+//   128..255 = FULL (0x80 | 7-bit h2 fingerprint)
+fn ctrl_tag(h: u64) -> i64 {
+    let h2 = ((h >> (57 as u64)) & (0x7f as u64)) as i64;
+    return 128 | h2;
+}
+
+// ============================================================================
+// HashMap Structure & Results
+// ============================================================================
+
+struct HashMap {
+    ctrl: u64,
+    keys: u64,
+    vals: u64,
+    cap: i64,
+    len: i64,
+    tombstones: i64,
+    hasher: HasherConfig,
+    alloc: Allocator,
+}
+
+struct HashMapCreateResult {
+    map: HashMap,
+    err: i64,
+}
+
+struct MapInsertResult {
+    err: i64,
+    replaced: bool,
+    prev_value: i64,
+}
+
+struct MapEntryOption {
+    found: bool,
+    key: i64,
+    value: i64,
+}
+
+struct HashMapIter {
+    index: i64,
+}
+
+fn hash_map_new() -> HashMap {
+    return hash_map_with_hasher_in(hasher_default_secure(), allocator_system());
+}
+
+fn hash_map_new_in(alloc: Allocator) -> HashMap {
+    return hash_map_with_hasher_in(hasher_default_secure(), alloc);
+}
+
+fn hash_map_with_hasher_in(hasher: HasherConfig, alloc: Allocator) -> HashMap {
+    return HashMap {
+        ctrl: 0 as u64,
+        keys: 0 as u64,
+        vals: 0 as u64,
+        cap: 0,
+        len: 0,
+        tombstones: 0,
+        hasher: hasher,
+        alloc: alloc,
+    };
+}
+
+fn next_pow2(n: i64) -> i64 {
+    let mut p = 8;
+    while p < n && p < 536_870_912 {
+        p = p * 2;
+    }
+    return p;
+}
+
+fn hash_map_try_with_capacity_in(
+    min_cap: i64,
+    hasher: HasherConfig,
+    alloc: Allocator,
+) -> HashMapCreateResult {
+    let mut m = hash_map_with_hasher_in(hasher, alloc);
+    if min_cap < 0 {
+        return HashMapCreateResult { map: m, err: alloc_err_invalid_layout() };
+    }
+    if min_cap == 0 {
+        return HashMapCreateResult { map: m, err: alloc_ok() };
+    }
+    let target = next_pow2((min_cap * 8) / 7 + 1);
+    let err = hash_map_try_rehash(&mut m, target);
+    return HashMapCreateResult { map: m, err: err };
+}
+
+fn hash_map_len(m: &HashMap) -> i64 {
+    return m.len;
+}
+
+fn hash_map_capacity(m: &HashMap) -> i64 {
+    return m.cap;
+}
+
+fn hash_map_is_empty(m: &HashMap) -> bool {
+    return m.len == 0;
+}
+
+fn hash_map_try_rehash(m: &mut HashMap, new_cap: i64) -> i64 {
+    if new_cap <= 0 || (new_cap & (new_cap - 1)) != 0 {
+        return alloc_err_invalid_layout();
+    }
+    let ctrl_lay = layout_array_u8(new_cap);
+    let kv_lay = layout_array_i64(new_cap);
+    if !ctrl_lay.valid || !kv_lay.valid {
+        return alloc_err_overflow();
+    }
+
+    let r_ctrl = alloc_allocate_zeroed(&mut m.alloc, ctrl_lay);
+    if r_ctrl.err != 0 {
+        return r_ctrl.err;
+    }
+    let r_keys = alloc_allocate(&mut m.alloc, layout_array_i64(new_cap));
+    if r_keys.err != 0 {
+        alloc_deallocate(&mut m.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
+        return r_keys.err;
+    }
+    let r_vals = alloc_allocate(&mut m.alloc, layout_array_i64(new_cap));
+    if r_vals.err != 0 {
+        alloc_deallocate(&mut m.alloc, r_ctrl.ptr, layout_array_u8(new_cap));
+        alloc_deallocate(&mut m.alloc, r_keys.ptr, layout_array_i64(new_cap));
+        return r_vals.err;
+    }
+
+    let mask = (new_cap - 1) as u64;
+    let old_cap = m.cap;
+    let old_ctrl = m.ctrl;
+    let old_keys = m.keys;
+    let old_vals = m.vals;
+
+    let mut i = 0;
+    while i < old_cap {
+        let c = buf_read_u8(old_ctrl, i);
+        if c >= 128 {
+            let k = buf_read_i64(old_keys, i);
+            let v = buf_read_i64(old_vals, i);
+            let h = hash_key(&m.hasher, k);
+            let tag = ctrl_tag(h);
+            let mut slot = (h & mask) as i64;
+            while buf_read_u8(r_ctrl.ptr, slot) != 0 {
+                slot = (slot + 1) & (new_cap - 1);
+            }
+            buf_write_u8(r_ctrl.ptr, slot, tag);
+            buf_write_i64(r_keys.ptr, slot, k);
+            buf_write_i64(r_vals.ptr, slot, v);
+        }
+        i += 1;
+    }
+
+    if old_cap > 0 {
+        alloc_deallocate(&mut m.alloc, old_ctrl, layout_array_u8(old_cap));
+        alloc_deallocate(&mut m.alloc, old_keys, layout_array_i64(old_cap));
+        alloc_deallocate(&mut m.alloc, old_vals, layout_array_i64(old_cap));
+    }
+
+    m.ctrl = r_ctrl.ptr;
+    m.keys = r_keys.ptr;
+    m.vals = r_vals.ptr;
+    m.cap = new_cap;
+    m.tombstones = 0;
+    return alloc_ok();
+}
+
+fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult {
+    // Grow or rehash if load (len + tombstones + 1) exceeds 7/8 of capacity
+    if m.cap == 0 || (m.len + m.tombstones + 1) * 8 > m.cap * 7 {
+        let mut new_cap = m.cap * 2;
+        if m.cap == 0 {
+            new_cap = 8;
+        } else if m.len * 2 < m.cap {
+            // Reclaim tombstones in-place without doubling
+            new_cap = m.cap;
+        }
+        let err = hash_map_try_rehash(&mut *m, new_cap);
+        if err != 0 {
+            return MapInsertResult { err: err, replaced: false, prev_value: 0 };
+        }
+    }
+
+    let h = hash_key(&m.hasher, key);
+    let tag = ctrl_tag(h);
+    let mask = m.cap - 1;
+    let mut slot = (h & (mask as u64)) as i64;
+    let mut first_tombstone = -1;
+
+    while true {
+        let c = buf_read_u8(m.ctrl, slot);
+        if c == 0 {
+            let mut target = slot;
+            if first_tombstone >= 0 {
+                target = first_tombstone;
+                m.tombstones = m.tombstones - 1;
+            }
+            buf_write_u8(m.ctrl, target, tag);
+            buf_write_i64(m.keys, target, key);
+            buf_write_i64(m.vals, target, value);
+            m.len = m.len + 1;
+            return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+        }
+        if c == 1 {
+            if first_tombstone < 0 {
+                first_tombstone = slot;
+            }
+        } else if c == tag {
+            if buf_read_i64(m.keys, slot) == key {
+                let prev = buf_read_i64(m.vals, slot);
+                buf_write_i64(m.vals, slot, value);
+                return MapInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+            }
+        }
+        slot = (slot + 1) & mask;
+    }
+    return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+}
+
+fn hash_map_get(m: &HashMap, key: i64) -> OptionI64 {
+    if m.len == 0 || m.cap == 0 {
+        return none_i64();
+    }
+    let h = hash_key(&m.hasher, key);
+    let tag = ctrl_tag(h);
+    let mask = m.cap - 1;
+    let mut slot = (h & (mask as u64)) as i64;
+    let mut probes = 0;
+
+    while probes < m.cap {
+        let c = buf_read_u8(m.ctrl, slot);
+        if c == 0 {
+            return none_i64();
+        }
+        if c == tag && buf_read_i64(m.keys, slot) == key {
+            return some_i64(buf_read_i64(m.vals, slot));
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    return none_i64();
+}
+
+fn hash_map_contains_key(m: &HashMap, key: i64) -> bool {
+    let r = hash_map_get(m, key);
+    return r.found;
+}
+
+fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
+    if m.len == 0 || m.cap == 0 {
+        return none_i64();
+    }
+    let h = hash_key(&m.hasher, key);
+    let tag = ctrl_tag(h);
+    let mask = m.cap - 1;
+    let mut slot = (h & (mask as u64)) as i64;
+    let mut probes = 0;
+
+    while probes < m.cap {
+        let c = buf_read_u8(m.ctrl, slot);
+        if c == 0 {
+            return none_i64();
+        }
+        if c == tag && buf_read_i64(m.keys, slot) == key {
+            let val = buf_read_i64(m.vals, slot);
+            buf_write_u8(m.ctrl, slot, 1); // TOMBSTONE
+            m.len = m.len - 1;
+            m.tombstones = m.tombstones + 1;
+            return some_i64(val);
+        }
+        slot = (slot + 1) & mask;
+        probes += 1;
+    }
+    return none_i64();
+}
+
+fn hash_map_clear(m: &mut HashMap) {
+    if m.cap > 0 {
+        buf_zero_bytes(m.ctrl, m.cap);
+    }
+    m.len = 0;
+    m.tombstones = 0;
+}
+
+fn hash_map_iter() -> HashMapIter {
+    return HashMapIter { index: 0 };
+}
+
+fn hash_map_iter_next(m: &HashMap, it: &mut HashMapIter) -> MapEntryOption {
+    while it.index < m.cap {
+        let idx = it.index;
+        it.index = idx + 1;
+        if buf_read_u8(m.ctrl, idx) >= 128 {
+            return MapEntryOption {
+                found: true,
+                key: buf_read_i64(m.keys, idx),
+                value: buf_read_i64(m.vals, idx),
+            };
+        }
+    }
+    return MapEntryOption { found: false, key: 0, value: 0 };
+}
+
+fn hash_map_free(mut m: HashMap) -> Allocator {
+    let cap = m.cap;
+    let ctrl = m.ctrl;
+    let keys = m.keys;
+    let vals = m.vals;
+    if cap > 0 {
+        alloc_deallocate(&mut m.alloc, ctrl, layout_array_u8(cap));
+        alloc_deallocate(&mut m.alloc, keys, layout_array_i64(cap));
+        alloc_deallocate(&mut m.alloc, vals, layout_array_i64(cap));
+    }
+    return m.alloc;
+}

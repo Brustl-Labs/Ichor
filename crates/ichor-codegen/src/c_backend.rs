@@ -64,8 +64,9 @@ pub fn generate_c(mir: &MirProgram) -> String {
         out.push('\n');
     }
 
-    // Define structs
-    for s in &mir.structs {
+    // Define structs in topological order (value-embedded struct fields defined before containers)
+    let ordered_structs = topo_sort_structs(&mir.structs, &struct_map);
+    for s in &ordered_structs {
         let _ = writeln!(out, "struct ichor_struct_{} {{", s.name);
         if s.fields.is_empty() {
             out.push_str("    uint8_t _empty;\n");
@@ -83,7 +84,48 @@ pub fn generate_c(mir: &MirProgram) -> String {
     out.push_str("static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
     out.push_str("static inline void ichor_println_f64(double v) { printf(\"%.6f\\n\", v); }\n");
     out.push_str("static inline void ichor_print_bool(bool v) { printf(\"%s\", v ? \"true\" : \"false\"); }\n");
-    out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n\n");
+    out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
+    // Isolated low-level heap memory intrinsics (used exclusively by std/alloc/allocator.ichor)
+    out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
+    out.push_str("    (void)align;\n");
+    out.push_str("    if (size <= 0) return 0;\n");
+    out.push_str("    void* p = malloc((size_t)size);\n");
+    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
+    out.push_str("}\n");
+    out.push_str("static inline uint64_t ichor_mem_realloc(uint64_t ptr, int64_t old_size, int64_t new_size, int64_t align) {\n");
+    out.push_str("    (void)old_size; (void)align;\n");
+    out.push_str("    if (new_size <= 0) return 0;\n");
+    out.push_str("    void* p = realloc((void*)(uintptr_t)ptr, (size_t)new_size);\n");
+    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_dealloc(uint64_t ptr, int64_t size, int64_t align) {\n");
+    out.push_str("    (void)size; (void)align;\n");
+    out.push_str("    if (ptr != 0) free((void*)(uintptr_t)ptr);\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t ichor_mem_read_i64(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return ((const int64_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_i64(uint64_t ptr, int64_t idx, int64_t val) {\n");
+    out.push_str("    ((int64_t*)(uintptr_t)ptr)[idx] = val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline uint64_t ichor_mem_read_u64(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return ((const uint64_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {\n");
+    out.push_str("    ((uint64_t*)(uintptr_t)ptr)[idx] = val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline int64_t ichor_mem_read_u8(uint64_t ptr, int64_t idx) {\n");
+    out.push_str("    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx];\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_write_u8(uint64_t ptr, int64_t idx, int64_t val) {\n");
+    out.push_str("    ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val;\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_copy_bytes(uint64_t dst, uint64_t src, int64_t len) {\n");
+    out.push_str("    if (len > 0) memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len);\n");
+    out.push_str("}\n");
+    out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
+    out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
+    out.push_str("}\n\n");
 
     // Forward declare all user functions
     for func in &mir.functions {
@@ -111,6 +153,50 @@ pub fn generate_c(mir: &MirProgram) -> String {
         out.push_str("}\n");
     }
 
+    out
+}
+
+fn topo_sort_structs(
+    structs: &[StructInfo],
+    struct_map: &HashMap<String, StructInfo>,
+) -> Vec<StructInfo> {
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(structs.len());
+
+    fn visit_ty(
+        ty: &Type,
+        struct_map: &HashMap<String, StructInfo>,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<StructInfo>,
+    ) {
+        match ty {
+            Type::Struct(name) => visit_struct(name, struct_map, visited, out),
+            Type::Array { elem, .. } => visit_ty(elem, struct_map, visited, out),
+            // Pointers (Ref / Box) only need the forward declaration
+            _ => {}
+        }
+    }
+
+    fn visit_struct(
+        name: &str,
+        struct_map: &HashMap<String, StructInfo>,
+        visited: &mut std::collections::HashSet<String>,
+        out: &mut Vec<StructInfo>,
+    ) {
+        if !visited.insert(name.to_string()) {
+            return;
+        }
+        if let Some(info) = struct_map.get(name) {
+            for (_, fty) in &info.fields {
+                visit_ty(fty, struct_map, visited, out);
+            }
+            out.push(info.clone());
+        }
+    }
+
+    for s in structs {
+        visit_struct(&s.name, struct_map, &mut visited, &mut out);
+    }
     out
 }
 
@@ -298,6 +384,17 @@ fn emit_stmt(
                 "println_f64" => "ichor_println_f64".to_string(),
                 "print_bool" => "ichor_print_bool".to_string(),
                 "println_bool" => "ichor_println_bool".to_string(),
+                "mem_alloc" => "ichor_mem_alloc".to_string(),
+                "mem_realloc" => "ichor_mem_realloc".to_string(),
+                "mem_dealloc" => "ichor_mem_dealloc".to_string(),
+                "mem_read_i64" => "ichor_mem_read_i64".to_string(),
+                "mem_write_i64" => "ichor_mem_write_i64".to_string(),
+                "mem_read_u64" => "ichor_mem_read_u64".to_string(),
+                "mem_write_u64" => "ichor_mem_write_u64".to_string(),
+                "mem_read_u8" => "ichor_mem_read_u8".to_string(),
+                "mem_write_u8" => "ichor_mem_write_u8".to_string(),
+                "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
+                "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
                 other => format!("ichor_fn_{}", other),
             };
             let arg_str: Vec<String> = args.iter().map(emit_operand).collect();

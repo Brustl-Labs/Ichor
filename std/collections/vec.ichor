@@ -1,0 +1,229 @@
+// std/collections/vec.ichor
+// Growable contiguous buffer backed by an explicit Allocator, with fallible `try_*` APIs,
+// slice views, iterator support, and deterministic leak-free cleanup.
+
+import std::alloc::allocator;
+
+struct Vec {
+    ptr: u64,
+    len: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
+struct VecCreateResult {
+    vec: Vec,
+    err: i64,
+}
+
+struct VecIter {
+    ptr: u64,
+    index: i64,
+    len: i64,
+}
+
+fn vec_new() -> Vec {
+    return Vec {
+        ptr: 0 as u64,
+        len: 0,
+        cap: 0,
+        alloc: allocator_system(),
+    };
+}
+
+fn vec_new_in(alloc: Allocator) -> Vec {
+    return Vec {
+        ptr: 0 as u64,
+        len: 0,
+        cap: 0,
+        alloc: alloc,
+    };
+}
+
+fn vec_try_with_capacity_in(cap: i64, alloc: Allocator) -> VecCreateResult {
+    let mut v = vec_new_in(alloc);
+    if cap < 0 {
+        return VecCreateResult { vec: v, err: alloc_err_invalid_layout() };
+    }
+    if cap == 0 {
+        return VecCreateResult { vec: v, err: alloc_ok() };
+    }
+    let err = vec_try_reserve(&mut v, cap);
+    return VecCreateResult { vec: v, err: err };
+}
+
+fn vec_len(v: &Vec) -> i64 {
+    return v.len;
+}
+
+fn vec_capacity(v: &Vec) -> i64 {
+    return v.cap;
+}
+
+fn vec_is_empty(v: &Vec) -> bool {
+    return v.len == 0;
+}
+
+fn vec_try_reserve(v: &mut Vec, additional: i64) -> i64 {
+    if additional < 0 {
+        return alloc_err_invalid_layout();
+    }
+    if additional == 0 {
+        return alloc_ok();
+    }
+    // Overflow check for len + additional
+    let max_elems = 1_152_921_504_606_846_975;
+    if additional > max_elems - v.len {
+        return alloc_err_overflow();
+    }
+    let needed = v.len + additional;
+    if needed <= v.cap {
+        return alloc_ok();
+    }
+
+    let mut new_cap = v.cap;
+    if new_cap == 0 {
+        new_cap = 4;
+    }
+    while new_cap < needed {
+        if new_cap > max_elems / 2 {
+            new_cap = needed;
+            break;
+        }
+        new_cap = new_cap * 2;
+    }
+
+    let old_ptr = v.ptr;
+    let old_lay = layout_array_i64(v.cap);
+    let new_lay = layout_array_i64(new_cap);
+    if !new_lay.valid {
+        return alloc_err_overflow();
+    }
+    let res = alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay);
+    if res.err != 0 {
+        return res.err;
+    }
+    v.ptr = res.ptr;
+    v.cap = new_cap;
+    return alloc_ok();
+}
+
+fn vec_try_push(v: &mut Vec, value: i64) -> i64 {
+    if v.len == v.cap {
+        let err = vec_try_reserve(&mut *v, 1);
+        if err != 0 {
+            return err;
+        }
+    }
+    buf_write_i64(v.ptr, v.len, value);
+    v.len = v.len + 1;
+    return alloc_ok();
+}
+
+fn vec_pop(v: &mut Vec) -> OptionI64 {
+    if v.len == 0 {
+        return none_i64();
+    }
+    v.len = v.len - 1;
+    let val = buf_read_i64(v.ptr, v.len);
+    return some_i64(val);
+}
+
+fn vec_get(v: &Vec, index: i64) -> OptionI64 {
+    if index < 0 || index >= v.len {
+        return none_i64();
+    }
+    return some_i64(buf_read_i64(v.ptr, index));
+}
+
+fn vec_set(v: &mut Vec, index: i64, value: i64) -> bool {
+    if index < 0 || index >= v.len {
+        return false;
+    }
+    buf_write_i64(v.ptr, index, value);
+    return true;
+}
+
+fn vec_swap_remove(v: &mut Vec, index: i64) -> OptionI64 {
+    if index < 0 || index >= v.len {
+        return none_i64();
+    }
+    let removed = buf_read_i64(v.ptr, index);
+    let last_idx = v.len - 1;
+    if index != last_idx {
+        let last_val = buf_read_i64(v.ptr, last_idx);
+        buf_write_i64(v.ptr, index, last_val);
+    }
+    v.len = last_idx;
+    return some_i64(removed);
+}
+
+fn vec_clear(v: &mut Vec) {
+    v.len = 0;
+}
+
+fn vec_truncate(v: &mut Vec, new_len: i64) {
+    if new_len < 0 {
+        v.len = 0;
+        return;
+    }
+    if new_len < v.len {
+        v.len = new_len;
+    }
+}
+
+fn vec_try_shrink_to_fit(v: &mut Vec) -> i64 {
+    if v.len == v.cap {
+        return alloc_ok();
+    }
+    if v.len == 0 {
+        if v.ptr != (0 as u64) && v.cap > 0 {
+            let old_ptr = v.ptr;
+            let old_cap = v.cap;
+            alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap));
+        }
+        v.ptr = 0 as u64;
+        v.cap = 0;
+        return alloc_ok();
+    }
+    let old_ptr = v.ptr;
+    let old_lay = layout_array_i64(v.cap);
+    let new_lay = layout_array_i64(v.len);
+    let res = alloc_reallocate(&mut v.alloc, old_ptr, old_lay, new_lay);
+    if res.err != 0 {
+        return res.err;
+    }
+    v.ptr = res.ptr;
+    v.cap = v.len;
+    return alloc_ok();
+}
+
+fn vec_as_slice(v: &Vec) -> SliceI64 {
+    return slice_i64_new(v.ptr, v.len);
+}
+
+fn vec_iter(v: &Vec) -> VecIter {
+    return VecIter {
+        ptr: v.ptr,
+        index: 0,
+        len: v.len,
+    };
+}
+
+fn vec_iter_next(it: &mut VecIter) -> OptionI64 {
+    if it.index >= it.len || it.ptr == (0 as u64) {
+        return none_i64();
+    }
+    let val = buf_read_i64(it.ptr, it.index);
+    it.index = it.index + 1;
+    return some_i64(val);
+}
+
+fn vec_free(mut v: Vec) -> Allocator {
+    if v.ptr != (0 as u64) && v.cap > 0 {
+        let old_ptr = v.ptr;
+        let old_cap = v.cap;
+        alloc_deallocate(&mut v.alloc, old_ptr, layout_array_i64(old_cap));
+    }
+    return v.alloc;
+}

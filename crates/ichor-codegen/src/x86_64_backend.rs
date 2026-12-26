@@ -43,7 +43,22 @@ pub fn supports_program(mir: &MirProgram) -> bool {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let MirStmt::Call { callee, .. } = stmt {
-                    if matches!(callee.as_str(), "print_f64" | "println_f64") {
+                    if matches!(
+                        callee.as_str(),
+                        "print_f64"
+                            | "println_f64"
+                            | "mem_alloc"
+                            | "mem_realloc"
+                            | "mem_dealloc"
+                            | "mem_read_i64"
+                            | "mem_write_i64"
+                            | "mem_read_u64"
+                            | "mem_write_u64"
+                            | "mem_read_u8"
+                            | "mem_write_u8"
+                            | "mem_copy_bytes"
+                            | "mem_zero_bytes"
+                    ) {
                         return false;
                     }
                 }

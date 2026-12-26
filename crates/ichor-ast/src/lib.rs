@@ -9,6 +9,13 @@ pub struct Program {
 pub enum Item {
     Function(FnDef),
     Struct(StructDef),
+    Import(ImportDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub path: Vec<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

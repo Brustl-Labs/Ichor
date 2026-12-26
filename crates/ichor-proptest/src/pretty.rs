@@ -25,6 +25,11 @@ pub fn pretty_print_program(program: &Program) -> String {
         match item {
             Item::Struct(s) => write_struct(s, &mut out),
             Item::Function(f) => write_fn(f, &mut out),
+            Item::Import(imp) => {
+                out.push_str("import ");
+                out.push_str(&imp.path.join("::"));
+                out.push(';');
+            }
         }
     }
     out.push('\n');
@@ -385,6 +390,7 @@ fn item_eq(a: &Item, b: &Item) -> bool {
                 && opt_type_eq(&x.return_type, &y.return_type)
                 && block_eq(&x.body, &y.body)
         }
+        (Item::Import(x), Item::Import(y)) => x.path == y.path,
         _ => false,
     }
 }

@@ -1,0 +1,15 @@
+fn lcg_checksum(iters: i64) -> i64 {
+    let mut state = 1234567;
+    let mut acc = 0;
+    let mut i = 0;
+    while i < iters {
+        state = (state * 1103515245 + 12345) & 2147483647;
+        acc = (acc + (state & 1023)) & 2147483647;
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    println_i64(lcg_checksum(50000000));
+}
