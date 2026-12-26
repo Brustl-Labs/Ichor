@@ -41,3 +41,6 @@ jobs:
 
       - name: Run Blood benchmark harness tests
         run: python3 -m unittest -v benchmarks/test_compare_blood.py
+
+      - name: Run manifest ABBA benchmark & parity gate tests
+        run: python3 -m unittest -v bench/test_bench.py

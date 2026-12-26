@@ -6,5 +6,7 @@ Cargo.lock
 *.c.tmp
 .ichor-cache/
 benchmarks/bin/
+bench/datasets/
+__pycache__/
 fuzz/target/
 fuzz/out/
