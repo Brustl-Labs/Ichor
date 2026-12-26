@@ -1,0 +1,116 @@
+// std/net/tcp_test.ichor
+// Tests dual-stack IPv4 (127.0.0.1), IPv6 (::1), and DNS (localhost) listen & connect,
+// loopback wrappers, timeout validation, and error handling.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::net::tcp;
+
+fn test_tcp_roundtrip_host(listen_host: &Slice, connect_host: &Slice) -> i64 {
+    let mut listener = tcp_listen(listen_host, 0);
+    if !tcp_listener_is_ok(&listener) {
+        return 1;
+    }
+    let port = tcp_listener_port(&listener);
+    if port <= 0 {
+        tcp_listener_close(&mut listener);
+        return 2;
+    }
+
+    let mut client = tcp_connect(connect_host, port);
+    if !tcp_stream_is_ok(&client) {
+        tcp_listener_close(&mut listener);
+        return 3;
+    }
+    let mut server = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&server) {
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 4;
+    }
+
+    if tcp_set_timeout_ms(&client, 2000) != 0 { return 5; }
+    if tcp_set_timeout_ms(&server, 2000) != 0 { return 6; }
+
+    let mut ping = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut ping.buf, 80, 73, 78, 71); // PING
+    let ping_s = bytes_mut_as_slice(&ping.buf);
+
+    if tcp_write_all(&client, &ping_s) != 4 {
+        return 7;
+    }
+
+    let mut rx = bytes_mut_with_capacity(16);
+    if tcp_read_exact(&server, &mut rx.buf, 4) != 4 {
+        return 8;
+    }
+    let rx_s = bytes_mut_as_slice(&rx.buf);
+    if !slice_eq(&rx_s, &ping_s) {
+        return 9;
+    }
+
+    // Echo back
+    if tcp_write_all(&server, &rx_s) != 4 {
+        return 10;
+    }
+    let mut cli_rx = bytes_mut_with_capacity(16);
+    if tcp_read_exact(&client, &mut cli_rx.buf, 4) != 4 {
+        return 11;
+    }
+    let cli_rx_s = bytes_mut_as_slice(&cli_rx.buf);
+    if !slice_eq(&cli_rx_s, &ping_s) {
+        return 12;
+    }
+
+    bytes_mut_free(cli_rx.buf);
+    bytes_mut_free(rx.buf);
+    bytes_mut_free(ping.buf);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+    tcp_listener_close(&mut listener);
+    return 0;
+}
+
+fn test_tcp_suite() -> i64 {
+    // 1. IPv4 explicit bind & connect ("127.0.0.1")
+    let mut h_v4 = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut h_v4.buf, 49, 50, 55, 46); // 127.
+    buf_put_ascii4(&mut h_v4.buf, 48, 46, 48, 46); // 0.0.
+    bytes_mut_put_u8(&mut h_v4.buf, 49);           // 1
+    let v4_s = bytes_mut_as_slice(&h_v4.buf);
+    let r_v4 = test_tcp_roundtrip_host(&v4_s, &v4_s);
+    if r_v4 != 0 { return 100 + r_v4; }
+
+    // 2. IPv6 explicit bind & connect ("::1")
+    let mut h_v6 = bytes_mut_with_capacity(8);
+    buf_put_ascii3(&mut h_v6.buf, 58, 58, 49); // ::1
+    let v6_s = bytes_mut_as_slice(&h_v6.buf);
+    let r_v6 = test_tcp_roundtrip_host(&v6_s, &v6_s);
+    if r_v6 != 0 { return 200 + r_v6; }
+
+    // 3. DNS resolution ("localhost")
+    let mut h_dns = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut h_dns.buf, 108, 111, 99, 97); // loca
+    buf_put_ascii4(&mut h_dns.buf, 108, 104, 111, 115); // lhos
+    bytes_mut_put_u8(&mut h_dns.buf, 116);              // t
+    let dns_s = bytes_mut_as_slice(&h_dns.buf);
+    let r_dns = test_tcp_roundtrip_host(&dns_s, &dns_s);
+    if r_dns != 0 { return 300 + r_dns; }
+
+    // 4. Error handling: invalid port / invalid fd
+    let bad_conn = tcp_connect(&v4_s, 0);
+    if tcp_stream_is_ok(&bad_conn) { return 401; }
+    let bad_to = tcp_set_timeout_ms(&bad_conn, 100);
+    if bad_to >= 0 { return 402; }
+
+    bytes_mut_free(h_dns.buf);
+    bytes_mut_free(h_v6.buf);
+    bytes_mut_free(h_v4.buf);
+    return 0;
+}
+
+fn main() {
+    println_i64(test_tcp_suite());
+}

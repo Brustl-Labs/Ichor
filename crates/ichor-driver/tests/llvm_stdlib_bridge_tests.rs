@@ -277,6 +277,7 @@ fn test_stdlib_sync_and_tasks_on_llvm_o3() {
 #[test]
 fn test_stdlib_net_and_sqlite_on_llvm_o3() {
     for suite in [
+        "std/net/tcp_test.ichor",
         "std/net/http_test.ichor",
         "std/net/grpc_test.ichor",
         "std/db/sqlite_test.ichor",
