@@ -1,0 +1,35 @@
+namespace bench
+
+fn sieve_once() -> i64 {
+    let is_prime: Vec<i64> = Vec.filled(10000, 1)
+    is_prime[0] = 0
+    is_prime[1] = 0
+    let p: i64 = 2
+    while p * p < 10000 {
+        if is_prime[p.to_u64()] == 1 {
+            let m: i64 = p * p
+            while m < 10000 {
+                is_prime[m.to_u64()] = 0
+                m += p
+            }
+        }
+        p += 1
+    }
+    let count: i64 = 0
+    let i: i64 = 0
+    while i < 10000 {
+        count += is_prime[i.to_u64()]
+        i += 1
+    }
+    count
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    let iter: i64 = 0
+    while iter < 1500 {
+        total += sieve_once()
+        iter += 1
+    }
+    std.sys.Stdio.write_out("${total}\n")?
+}
