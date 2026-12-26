@@ -221,6 +221,29 @@ fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Simd { elem, lanes } => {
             format!("Simd<{}, {}>", format_type_expr(elem), lanes)
         }
+        TypeExprKind::Path(segs) => segs.join("::"),
+        TypeExprKind::Generic { name, args } => {
+            let arg_strs: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    ichor_ast::TypeArg::Type(t) => format_type_expr(t),
+                    ichor_ast::TypeArg::ConstInt(n) => n.to_string(),
+                })
+                .collect();
+            format!("{}<{}>", name, arg_strs.join(", "))
+        }
+        TypeExprKind::Tuple(elems) => {
+            let elem_strs: Vec<String> = elems.iter().map(format_type_expr).collect();
+            format!("({})", elem_strs.join(", "))
+        }
+        TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
+        TypeExprKind::FnPtr { params, ret } => {
+            let pstrs: Vec<String> = params.iter().map(format_type_expr).collect();
+            match ret {
+                Some(r) => format!("fn({}) -> {}", pstrs.join(", "), format_type_expr(r)),
+                None => format!("fn({})", pstrs.join(", ")),
+            }
+        }
         TypeExprKind::Error => "<error>".to_string(),
     }
 }
@@ -782,6 +805,13 @@ fn inspect_single_file(
                     is_std,
                 });
             }
+            Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
 

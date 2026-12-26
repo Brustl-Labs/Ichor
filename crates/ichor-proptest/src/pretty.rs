@@ -82,6 +82,13 @@ pub fn pretty_print_program(program: &Program) -> String {
                 out.push_str(&imp.path.join("::"));
                 out.push(';');
             }
+            Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
     out.push('\n');
@@ -200,6 +207,15 @@ pub fn write_type(ty: &TypeExpr, out: &mut String) {
             out.push('>');
         }
         TypeExprKind::Error => out.push_str("/*error*/"),
+        TypeExprKind::Path(segs) => out.push_str(&segs.join("::")),
+        TypeExprKind::Generic { name, .. } => out.push_str(name),
+        TypeExprKind::Tuple(_) => out.push_str("()"),
+        TypeExprKind::Slice(inner) => {
+            out.push('[');
+            write_type(inner, out);
+            out.push(']');
+        }
+        TypeExprKind::FnPtr { .. } => out.push_str("fn()"),
     }
 }
 
@@ -290,6 +306,29 @@ fn write_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
         }
         StmtKind::Break => out.push_str("break;"),
         StmtKind::Continue => out.push_str("continue;"),
+        StmtKind::BreakVal(opt) => {
+            out.push_str("break");
+            if let Some(e) = opt {
+                out.push(' ');
+                write_expr(e, out);
+            }
+            out.push(';');
+        }
+        StmtKind::LetPat { init, .. } => {
+            out.push_str("let _ = ");
+            write_expr(init, out);
+            out.push(';');
+        }
+        StmtKind::For { iter, body, .. } => {
+            out.push_str("for _ in ");
+            write_expr(iter, out);
+            out.push(' ');
+            write_block(body, indent, out);
+        }
+        StmtKind::Loop { body, .. } => {
+            out.push_str("loop ");
+            write_block(body, indent, out);
+        }
         StmtKind::Error => out.push_str("/*error*/;"),
     }
 }
@@ -347,6 +386,7 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             match op {
                 UnaryOp::Neg => out.push('-'),
                 UnaryOp::Not => out.push('!'),
+                UnaryOp::BitNot => out.push('~'),
             }
             write_expr_atom(expr, out);
             out.push(')');
@@ -455,6 +495,109 @@ pub fn write_expr(expr: &Expr, out: &mut String) {
             out.push_str("(await ");
             write_expr(inner, out);
             out.push(')');
+        }
+        ExprKind::CharLit(c) => out.push_str(&format!("'{}'", c)),
+        ExprKind::StringInterp { .. } => out.push_str("\"\""),
+        ExprKind::PathExpr(segs) => out.push_str(&segs.join("::")),
+        ExprKind::Move(inner) => {
+            out.push_str("move ");
+            write_expr(inner, out);
+        }
+        ExprKind::MutArg(inner) => {
+            out.push_str("mut ");
+            write_expr(inner, out);
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            write_expr(receiver, out);
+            out.push('.');
+            out.push_str(method);
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(a, out);
+            }
+            out.push(')');
+        }
+        ExprKind::PathCall { path, args, .. } => {
+            out.push_str(&path.join("::"));
+            out.push('(');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(a, out);
+            }
+            out.push(')');
+        }
+        ExprKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_expr(e, out);
+            }
+            out.push(')');
+        }
+        ExprKind::TupleIndex { base, index } => {
+            write_expr(base, out);
+            out.push('.');
+            out.push_str(&index.to_string());
+        }
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            write_expr(start, out);
+            out.push_str(if *inclusive { "..=" } else { ".." });
+            write_expr(end, out);
+        }
+        ExprKind::Closure { body, .. } => {
+            out.push_str("|| ");
+            write_expr(body, out);
+        }
+        ExprKind::Match { scrutinee, .. } => {
+            out.push_str("match ");
+            write_expr(scrutinee, out);
+            out.push_str(" {}");
+        }
+        ExprKind::IfExpr {
+            cond, then_block, ..
+        } => {
+            out.push_str("if ");
+            write_expr(cond, out);
+            out.push(' ');
+            write_block(then_block, 0, out);
+        }
+        ExprKind::LoopExpr(block) => {
+            out.push_str("loop ");
+            write_block(block, 0, out);
+        }
+        ExprKind::BlockExpr(block) => write_block(block, 0, out),
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            out.push_str("try ");
+            write_block(try_block, 0, out);
+            out.push_str(" catch _ ");
+            write_block(catch_block, 0, out);
+        }
+        ExprKind::Provide { body, .. } => {
+            out.push_str("provide {} ");
+            write_block(body, 0, out);
+        }
+        ExprKind::TryOp(inner) => {
+            write_expr(inner, out);
+            out.push('?');
         }
     }
 }

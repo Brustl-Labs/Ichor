@@ -101,6 +101,15 @@ fn supports_type(ty: &Type) -> bool {
         | Type::F64
         | Type::RawPtr { .. }
         | Type::Simd { .. }
+        | Type::Char
+        | Type::Str
+        | Type::Never
+        | Type::Enum(_)
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_)
         | Type::Error => false,
     }
 }
@@ -1723,6 +1732,7 @@ fn emit_rvalue_into(
                     }
                 }
                 UnaryOp::Not => asm.emit_alu_ri(6, dst, 1), // xor dst, 1
+                UnaryOp::BitNot => asm.emit_alu_ri(6, dst, -1), // xor dst, -1
             }
         }
         Rvalue::Binary(op, lhs, rhs) => {

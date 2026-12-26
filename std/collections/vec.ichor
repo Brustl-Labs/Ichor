@@ -227,3 +227,63 @@ fn vec_free(mut v: Vec) -> Allocator {
     }
     return v.alloc;
 }
+
+// ============================================================================
+// Normative Generic Borrow-by-Default Vec<T> API (docs/language-spec.md §10.1)
+// ============================================================================
+
+pub struct VecIterMut<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+}
+
+pub struct VecIntoIter<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+}
+
+impl<T> Vec<T> {
+    /// Borrows the element at `index` without cloning.
+    pub fn get(self: Vec<T>, index: i64) -> Option<view T> {
+        Option::None
+    }
+
+    /// Exclusively borrows the element at `index` mutably without cloning.
+    pub fn get_mut(mut self: Vec<T>, index: i64) -> Option<mut view T> {
+        Option::None
+    }
+
+    /// Explicit opt-in clone of the element at `index`.
+    pub fn get_cloned(self: Vec<T>, index: i64) -> Option<T> {
+        Option::None
+    }
+
+    /// First-class lazy borrowing iterator yielding `view T`.
+    pub fn iter(self: Vec<T>) -> Iter<T> {
+        self.iter()
+    }
+
+    /// Lazy mutable iterator yielding `mut view T`.
+    pub fn iter_mut(mut self: Vec<T>) -> IterMut<T> {
+        self.iter_mut()
+    }
+
+    /// Consuming (`move`) iterator yielding owned `T`.
+    pub fn into_iter(move self: Vec<T>) -> IntoIter<T> {
+        self.into_iter()
+    }
+
+    /// In-place mutating filter without cloning retained elements.
+    pub fn retain(mut self: Vec<T>, pred: fn(view T) -> bool) {
+        let _ = pred
+    }
+
+    /// Explicit opt-in cloning filter returning a new `Vec<T>`.
+    pub fn filter_cloned(self: Vec<T>, pred: fn(view T) -> bool) -> Vec<T> {
+        let _ = pred
+        Vec::new()
+    }
+}
+

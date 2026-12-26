@@ -1,5 +1,9 @@
 // Positive fixture: Chapter 2.6 & 8 — Semicolon-free blocks, line continuation, and optional `;` compatibility.
 
+fn combine(a: i64, b: i64) -> i64 {
+    a + b
+}
+
 fn compute_pipeline(items: Vec<i64>) -> i64 {
     // Trailing binary operator continuation
     let sum = 10 +

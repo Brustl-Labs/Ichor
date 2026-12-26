@@ -1,5 +1,47 @@
 // Positive fixture: Chapter 7 — Typed error propagation (`fails`, `?`, `try`/`catch`) and algebraic effects (`effect`, `needs`, `provide`).
 
+pub struct Config {
+    pub port: i64
+}
+
+impl Config {
+    pub fn default() -> Config {
+        Config { port: 8080 }
+    }
+}
+
+pub struct IoError {
+    pub code: i64
+}
+
+pub struct ParseError {
+    pub line: i64
+}
+
+pub struct ConsoleLogger {}
+
+impl ConsoleLogger {
+    pub fn new() -> ConsoleLogger {
+        ConsoleLogger {}
+    }
+}
+
+pub struct SystemClock {}
+
+impl SystemClock {
+    pub fn new() -> SystemClock {
+        SystemClock {}
+    }
+}
+
+fn read_file(path: str) -> str fails IoError {
+    path
+}
+
+fn parse_toml(raw: str) -> Config fails ParseError {
+    Config::default()
+}
+
 pub effect Logger {
     fn info(msg: str)
     fn error(msg: str)

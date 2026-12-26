@@ -14,15 +14,36 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Async => "async".into(),
         TokenKind::Await => "await".into(),
         TokenKind::Struct => "struct".into(),
+        TokenKind::Enum => "enum".into(),
+        TokenKind::Trait => "trait".into(),
+        TokenKind::Impl => "impl".into(),
+        TokenKind::Effect => "effect".into(),
+        TokenKind::Type => "type".into(),
+        TokenKind::Mod => "mod".into(),
         TokenKind::Import => "import".into(),
+        TokenKind::Pub => "pub".into(),
+        TokenKind::Pkg => "pkg".into(),
+        TokenKind::Super => "super".into(),
         TokenKind::Let => "let".into(),
         TokenKind::Mut => "mut".into(),
+        TokenKind::Move => "move".into(),
+        TokenKind::View => "view".into(),
         TokenKind::If => "if".into(),
         TokenKind::Else => "else".into(),
         TokenKind::While => "while".into(),
+        TokenKind::For => "for".into(),
+        TokenKind::In => "in".into(),
+        TokenKind::Loop => "loop".into(),
+        TokenKind::Match => "match".into(),
         TokenKind::Return => "return".into(),
         TokenKind::Break => "break".into(),
         TokenKind::Continue => "continue".into(),
+        TokenKind::Provide => "provide".into(),
+        TokenKind::Try => "try".into(),
+        TokenKind::Catch => "catch".into(),
+        TokenKind::Fails => "fails".into(),
+        TokenKind::Needs => "needs".into(),
+        TokenKind::Where => "where".into(),
         TokenKind::True => "true".into(),
         TokenKind::False => "false".into(),
         TokenKind::As => "as".into(),
@@ -33,7 +54,11 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Ident(s) => s.clone(),
         TokenKind::IntLit(v) => v.to_string(),
         TokenKind::FloatLit(v) => format_float_literal(*v),
+        TokenKind::CharLit(c) => format!("'{}'", c),
         TokenKind::StringLit(s) => format!("\"{}\"", s),
+        TokenKind::InterpStart(s) => format!("\"{}{{", s),
+        TokenKind::InterpMid(s) => format!("}}{}{{", s),
+        TokenKind::InterpEnd(s) => format!("}}{}\"", s),
         TokenKind::Plus => "+".into(),
         TokenKind::Minus => "-".into(),
         TokenKind::Star => "*".into(),
@@ -52,16 +77,23 @@ pub fn format_token_kind(kind: &TokenKind) -> String {
         TokenKind::Pipe => "|".into(),
         TokenKind::PipePipe => "||".into(),
         TokenKind::Caret => "^".into(),
+        TokenKind::Tilde => "~".into(),
         TokenKind::Shl => "<<".into(),
         TokenKind::Shr => ">>".into(),
         TokenKind::PlusEq => "+=".into(),
         TokenKind::MinusEq => "-=".into(),
         TokenKind::StarEq => "*=".into(),
         TokenKind::SlashEq => "/=".into(),
+        TokenKind::PercentEq => "%=".into(),
         TokenKind::Arrow => "->".into(),
+        TokenKind::FatArrow => "=>".into(),
+        TokenKind::Question => "?".into(),
+        TokenKind::DotDot => "..".into(),
+        TokenKind::DotDotEq => "..=".into(),
         TokenKind::LParen => "(".into(),
         TokenKind::RParen => ")".into(),
         TokenKind::LBrace => "{".into(),
+        TokenKind::ClosureOpen => "{".into(),
         TokenKind::RBrace => "}".into(),
         TokenKind::LBracket => "[".into(),
         TokenKind::RBracket => "]".into(),
@@ -82,7 +114,10 @@ pub fn format_token_stream(tokens: &[TokenKind]) -> String {
     let mut out = String::new();
     for (i, tok) in tokens.iter().enumerate() {
         if i > 0 {
-            if i % 8 == 0 {
+            let needs_newline = i % 8 == 0
+                || (matches!(tokens[i - 1], TokenKind::LBrace)
+                    && matches!(tok, TokenKind::Pipe | TokenKind::PipePipe));
+            if needs_newline {
                 out.push('\n');
             } else {
                 out.push(' ');
@@ -217,7 +252,7 @@ impl Strategy for InvalidLexInputStrategy {
     fn new_tree(&self, rng: &mut TestRng) -> Self::Tree {
         let bad = match rng.gen_inclusive_usize(0, 3) {
             0 => {
-                let ch = *rng.choose(&['$', '~', '`', '?', '\\']);
+                let ch = *rng.choose(&['$', '`', '\\']);
                 let prefix = gen_ident(rng);
                 format!("fn {}() {{ {} }}", prefix, ch)
             }
@@ -233,8 +268,8 @@ impl Strategy for InvalidLexInputStrategy {
                 format!("fn main() {{ let x = {}; }}", digits)
             }
             _ => {
-                let ch1 = *rng.choose(&['$', '~', '\\']);
-                let ch2 = *rng.choose(&['~', '`', '?']);
+                let ch1 = *rng.choose(&['$', '`', '\\']);
+                let ch2 = *rng.choose(&['$', '`', '\\']);
                 format!("let a = 1; {} /* {}", ch1, ch2)
             }
         };

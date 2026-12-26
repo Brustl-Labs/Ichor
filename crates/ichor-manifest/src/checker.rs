@@ -211,6 +211,14 @@ fn collect_callees_in_stmt<'a>(stmt: &'a Stmt, out: &mut Vec<&'a str>) {
         StmtKind::Scope { body } => {
             collect_callees_in_block(body, out);
         }
+        StmtKind::LetPat { init, .. } => collect_callees_in_expr(init, out),
+        StmtKind::For { iter, body, .. } => {
+            collect_callees_in_expr(iter, out);
+            collect_callees_in_block(body, out);
+        }
+        StmtKind::Loop { body, .. } => collect_callees_in_block(body, out),
+        StmtKind::BreakVal(Some(e)) => collect_callees_in_expr(e, out),
+        StmtKind::BreakVal(None) => {}
     }
 }
 
@@ -231,7 +239,11 @@ fn collect_callees_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
         | ExprKind::Borrow { expr: inner, .. }
         | ExprKind::Deref(inner)
         | ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Await(inner) => collect_callees_in_expr(inner, out),
+        | ExprKind::Await(inner)
+        | ExprKind::Move(inner)
+        | ExprKind::MutArg(inner)
+        | ExprKind::TryOp(inner)
+        | ExprKind::TupleIndex { base: inner, .. } => collect_callees_in_expr(inner, out),
         ExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
                 collect_callees_in_expr(v, out);
@@ -253,12 +265,72 @@ fn collect_callees_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
                 collect_callees_in_expr(a, out);
             }
         }
+        ExprKind::StringInterp { exprs, .. } | ExprKind::Tuple(exprs) => {
+            for e in exprs {
+                collect_callees_in_expr(e, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_callees_in_expr(receiver, out);
+            for a in args {
+                collect_callees_in_expr(a, out);
+            }
+        }
+        ExprKind::PathCall { args, .. } => {
+            for a in args {
+                collect_callees_in_expr(a, out);
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            collect_callees_in_expr(start, out);
+            collect_callees_in_expr(end, out);
+        }
+        ExprKind::Closure { body, .. } => collect_callees_in_expr(body, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_callees_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_callees_in_expr(g, out);
+                }
+                collect_callees_in_expr(&arm.body, out);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_callees_in_expr(cond, out);
+            collect_callees_in_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_callees_in_expr(eb, out);
+            }
+        }
+        ExprKind::LoopExpr(block) | ExprKind::BlockExpr(block) => {
+            collect_callees_in_block(block, out);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_callees_in_block(try_block, out);
+            collect_callees_in_block(catch_block, out);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, e) in bindings {
+                collect_callees_in_expr(e, out);
+            }
+            collect_callees_in_block(body, out);
+        }
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
         | ExprKind::StringLit(_)
         | ExprKind::UnitLit
         | ExprKind::Ident(_)
+        | ExprKind::PathExpr(_)
         | ExprKind::Error => {}
     }
 }
@@ -566,7 +638,29 @@ impl<'a> ItemCapChecker<'a> {
                     );
                 }
             }
-            Item::Struct(_) | Item::Import(_) => {}
+            Item::Struct(_)
+            | Item::Import(_)
+            | Item::Enum(_)
+            | Item::TypeAlias(_)
+            | Item::Trait(_)
+            | Item::Effect(_) => {}
+            Item::Const(c) => self.check_expr(&c.init),
+            Item::Mod(m) => {
+                if let Some(items) = &m.items {
+                    for sub in items {
+                        self.check_item(sub);
+                    }
+                }
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if m.is_unsafe {
+                        // SAFETY-REVIEW: diagnostic message string literal enforcing unsafe capability gate
+                        self.emit_unsafe_denied(&format!("declare `unsafe fn {}`", m.name), m.span);
+                    }
+                    self.check_block(&m.body);
+                }
+            }
         }
     }
 
@@ -606,6 +700,14 @@ impl<'a> ItemCapChecker<'a> {
             StmtKind::Scope { body } => {
                 self.check_block(body);
             }
+            StmtKind::LetPat { init, .. } => self.check_expr(init),
+            StmtKind::For { iter, body, .. } => {
+                self.check_expr(iter);
+                self.check_block(body);
+            }
+            StmtKind::Loop { body, .. } => self.check_block(body),
+            StmtKind::BreakVal(Some(e)) => self.check_expr(e),
+            StmtKind::BreakVal(None) => {}
             StmtKind::Error => {}
         }
     }
@@ -672,13 +774,75 @@ impl<'a> ItemCapChecker<'a> {
                     self.check_expr(a);
                 }
             }
-            ExprKind::Await(inner) => self.check_expr(inner),
+            ExprKind::Await(inner)
+            | ExprKind::Move(inner)
+            | ExprKind::MutArg(inner)
+            | ExprKind::TryOp(inner)
+            | ExprKind::TupleIndex { base: inner, .. } => self.check_expr(inner),
+            ExprKind::StringInterp { exprs, .. } | ExprKind::Tuple(exprs) => {
+                for e in exprs {
+                    self.check_expr(e);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.check_expr(receiver);
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::PathCall { args, .. } => {
+                for a in args {
+                    self.check_expr(a);
+                }
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.check_expr(start);
+                self.check_expr(end);
+            }
+            ExprKind::Closure { body, .. } => self.check_expr(body),
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_expr(scrutinee);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g);
+                    }
+                    self.check_expr(&arm.body);
+                }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.check_expr(cond);
+                self.check_block(then_block);
+                if let Some(eb) = else_branch {
+                    self.check_expr(eb);
+                }
+            }
+            ExprKind::LoopExpr(block) | ExprKind::BlockExpr(block) => self.check_block(block),
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                self.check_block(try_block);
+                self.check_block(catch_block);
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, e) in bindings {
+                    self.check_expr(e);
+                }
+                self.check_block(body);
+            }
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_)
             | ExprKind::StringLit(_)
             | ExprKind::UnitLit
             | ExprKind::Ident(_)
+            | ExprKind::PathExpr(_)
             | ExprKind::Error => {}
         }
     }

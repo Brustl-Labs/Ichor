@@ -79,6 +79,29 @@ cmd_test() {
     python3 tools/spec_check.py
     python3 -m unittest -v tools/test_spec_check.py
 
+    local ichor_bin="$REPO_ROOT/target/release/ichor"
+    if [[ ! -x "$ichor_bin" ]]; then
+        ichor_bin="$REPO_ROOT/target/debug/ichor"
+    fi
+
+    echo "==> [verify:test] Running ichor check normative conformance gate (spec/pass, spec/fail, generic collections)"
+    for fixture in "$REPO_ROOT"/tests/conformance/spec/pass/*/*.ichor; do
+        "$ichor_bin" check "$fixture" --format compact
+    done
+    "$ichor_bin" check "$REPO_ROOT/std/collections/vec_generic_test.ichor" --format compact
+    for fixture in "$REPO_ROOT"/tests/conformance/spec/fail/*/*.ichor; do
+        local out=""
+        if out="$("$ichor_bin" check "$fixture" --format compact 2>&1)"; then
+            echo "error: expected negative conformance fixture to fail: $fixture" >&2
+            return 1
+        fi
+        if ! printf '%s\n' "$out" | grep -Eq 'error\[E0[1-5][0-9]{2}'; then
+            echo "error: negative conformance fixture did not emit structured E01xx-E05xx diagnostic: $fixture" >&2
+            printf '%s\n' "$out" >&2
+            return 1
+        fi
+    done
+
     echo "==> [verify:test] Running property-based test suite (cases=${proptest_cases})"
     ICHOR_PROPTEST_CASES="$proptest_cases" ICHOR_PROPTEST_PERSIST=0 cargo test -p ichor-proptest
 }

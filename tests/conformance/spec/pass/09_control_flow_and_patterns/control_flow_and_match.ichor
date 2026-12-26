@@ -7,6 +7,10 @@ enum Event {
     Quit,
 }
 
+async fn fetch_async() -> i64 {
+    0
+}
+
 async fn handle_event(ev: Event, ptr: *const i64) -> i64 {
     let score = match ev {
         Event::Click { x, y: 0 } => x

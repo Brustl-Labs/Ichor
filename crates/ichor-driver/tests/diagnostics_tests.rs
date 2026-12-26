@@ -27,7 +27,7 @@ fn workspace_root() -> PathBuf {
 fn multi_error_recovery_reports_three_syntax_errors_and_semantic_error_in_one_pass() {
     let src = r#"
 fn broken_syntax() {
-    let a = 1
+    let = 1;
     let b = ;
     let c: = 3;
 }
@@ -450,7 +450,7 @@ fn cli_check_supports_all_formats_and_no_color() {
     let bad_file = tmp_dir.join("errors.ichor");
     std::fs::write(
         &bad_file,
-        "fn f() {\n    let a = 1\n    let b = ;\n    let c: = 3;\n}\nfn g() -> i64 {\n    let count = 1;\n    return conut;\n}\n",
+        "fn f() {\n    let = 1;\n    let b = ;\n    let c: = 3;\n}\nfn g() -> i64 {\n    let count = 1;\n    return conut;\n}\n",
     )
     .unwrap();
 
