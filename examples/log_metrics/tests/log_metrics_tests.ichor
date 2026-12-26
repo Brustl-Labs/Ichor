@@ -1,0 +1,54 @@
+/// Unit & integration tests for `examples/log_metrics`.
+import std::prelude;
+import std::hash;
+import std::time;
+import std::collections::hash_set;
+import std::test;
+
+@test
+fn test_string_parsing_and_slicing() {
+    let line = "ts=1700000100 level=INFO service=auth latency_ms=42 status=200";
+    let idx = str_find(line, "latency_ms=");
+    assert_true(idx > 0, "find latency_ms=");
+    let val_start = idx + str_len("latency_ms=");
+    let next_sp = str_find_byte_from(line, 32, val_start);
+    let val = str_slice(line, val_start, next_sp);
+    let parsed = str_parse_i64(val);
+    assert_true(parsed.ok, "parse latency ok");
+    assert_eq_i64(parsed.value, 42, "latency value");
+}
+
+@test
+fn test_fnv_hash_determinism() {
+    let h1 = hash_str_fnv1a("billing");
+    let h2 = hash_str_fnv1a("billing");
+    let h3 = hash_str_fnv1a("auth");
+    assert_true(h1 == h2, "fnv deterministic");
+    assert_true(h1 != h3, "fnv distinct keys");
+}
+
+@test
+fn test_hash_set_status_codes() {
+    let mut statuses = hash_set_fast();
+    assert_true(hash_set_insert(&mut statuses, 200), "insert 200");
+    assert_true(!hash_set_insert(&mut statuses, 200), "duplicate 200");
+    assert_true(hash_set_insert(&mut statuses, 503), "insert 503");
+    assert_true(hash_set_insert(&mut statuses, 429), "insert 429");
+    assert_eq_i64(hash_set_len(&statuses), 3, "3 unique statuses");
+    assert_true(hash_set_contains(&statuses, 503), "contains 503");
+    assert_true(hash_set_remove(&mut statuses, 429), "remove 429");
+    assert_eq_i64(hash_set_len(&statuses), 2, "2 unique statuses after remove");
+    hash_set_free(statuses);
+}
+
+@test
+fn test_duration_and_monotonic_clock() {
+    let sum = duration_add(duration_from_millis(750), duration_from_millis(500));
+    assert_eq_i64(duration_as_millis(sum), 1250, "750ms + 500ms = 1250ms");
+    let diff = duration_saturating_sub(duration_from_millis(500), duration_from_millis(750));
+    assert_true(duration_is_zero(diff), "saturating sub clamps at zero");
+
+    let t0 = instant_now();
+    let elapsed = instant_elapsed(t0);
+    assert_true(duration_as_nanos(elapsed) >= 0, "monotonic elapsed non-negative");
+}

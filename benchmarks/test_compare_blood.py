@@ -291,6 +291,48 @@ out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR)
             with self.assertRaises(cb.ParityError):
                 cb.run_suite(args)
 
+    def test_log_metrics_and_incremental_compile_benchmark(self) -> None:
+        ichor_bin = cb.detect_ichor_binary(auto_build=True)
+        with tempfile.TemporaryDirectory(prefix="test_cmp_blood_inc_") as tmp:
+            tmpdir = Path(tmp)
+            fake_blood = tmpdir / "blood"
+            log_file = tmpdir / "blood_calls.log"
+            self._write_fake_blood(fake_blood, "1645175", log_file)
+
+            args = cb.parse_args(
+                [
+                    "--ichor-bin",
+                    str(ichor_bin),
+                    "--no-build",
+                    "--ichor-backends",
+                    "native",
+                    "--blood-bin",
+                    str(fake_blood),
+                    "--blood-modes",
+                    "release",
+                    "--iterations",
+                    "2",
+                    "--warmup",
+                    "1",
+                    "--throughput-fns",
+                    "0",
+                    "--workloads",
+                    "log_metrics",
+                    "--include-incremental",
+                ]
+            )
+            report = cb.run_suite(args)
+            self.assertEqual(len(report["measurements"]), 2)
+            for m in report["measurements"]:
+                self.assertEqual(m["workload"], "log_metrics")
+                self.assertEqual(m["verified_stdout"], "1645175")
+                self.assertIsNotNone(m["incremental_compile_ms"])
+                self.assertEqual(m["incremental_compile_ms"]["n"], 2)
+            md = cb.format_markdown(report)
+            self.assertIn("Incr Compile (ms)", md)
+            self.assertIn("log_metrics", md)
+            self.assertIsNotNone(report["speedups"][0]["incremental_compile_speedup_x"])
+
 
 if __name__ == "__main__":
     unittest.main()
