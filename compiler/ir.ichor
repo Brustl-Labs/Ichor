@@ -1,0 +1,789 @@
+// compiler/ir.ichor
+// Shared validated, scope-resolved lowering IR for direct native (ELF64) and WebAssembly backends.
+// Uses flat `I64Buf` tables and a `ByteBuf` string pool consistent with `compiler/ast.ichor`.
+
+import std::sys::ffi;
+import compiler::buf;
+import compiler::lexer;
+import compiler::ast;
+import compiler::sema;
+
+// ============================================================================
+// IR Value Types
+// ============================================================================
+fn ir_ty_void() -> i64 { return 0; }
+fn ir_ty_i64() -> i64 { return 1; }
+fn ir_ty_bool() -> i64 { return 2; }
+
+// ============================================================================
+// IR Unary Operators
+// ============================================================================
+fn ir_un_neg() -> i64 { return 1; }
+fn ir_un_not() -> i64 { return 2; }
+
+// ============================================================================
+// IR Binary Operators (eager; `&&` and `||` are lowered to `ir_ex_if`)
+// ============================================================================
+fn ir_bin_add() -> i64 { return 1; }
+fn ir_bin_sub() -> i64 { return 2; }
+fn ir_bin_mul() -> i64 { return 3; }
+fn ir_bin_div() -> i64 { return 4; }
+fn ir_bin_rem() -> i64 { return 5; }
+fn ir_bin_bitand() -> i64 { return 6; }
+fn ir_bin_bitor() -> i64 { return 7; }
+fn ir_bin_bitxor() -> i64 { return 8; }
+fn ir_bin_shl() -> i64 { return 9; }
+fn ir_bin_shr() -> i64 { return 10; }
+fn ir_bin_eq() -> i64 { return 11; }
+fn ir_bin_ne() -> i64 { return 12; }
+fn ir_bin_lt() -> i64 { return 13; }
+fn ir_bin_le() -> i64 { return 14; }
+fn ir_bin_gt() -> i64 { return 15; }
+fn ir_bin_ge() -> i64 { return 16; }
+
+// ============================================================================
+// IR Expression Node Kinds (5 i64s per node: kind, a, b, c, ty)
+// ============================================================================
+fn ir_ex_const() -> i64 { return 1; }   // a = ival
+fn ir_ex_local() -> i64 { return 2; }   // a = slot_idx
+fn ir_ex_unary() -> i64 { return 3; }   // a = un_op, b = operand_ex
+fn ir_ex_binary() -> i64 { return 4; }  // a = bin_op, b = lhs_ex, c = rhs_ex
+fn ir_ex_if() -> i64 { return 5; }      // a = cond_ex, b = then_ex, c = else_ex
+fn ir_ex_call() -> i64 { return 6; }    // a = fn_idx, b = arg_start, c = arg_count
+fn ir_ex_print() -> i64 { return 7; }   // a = val_ex, b = newline (0/1)
+fn ir_ex_assert() -> i64 { return 8; }  // a = cond_ex
+fn ir_ex_assume() -> i64 { return 9; }  // a = cond_ex
+fn ir_ex_block() -> i64 { return 10; }  // a = blk_id
+
+// ============================================================================
+// IR Statement Node Kinds (5 i64s per node: kind, a, b, c, d)
+// ============================================================================
+fn ir_st_let() -> i64 { return 1; }      // a = slot_idx, b = init_ex
+fn ir_st_assign() -> i64 { return 2; }   // a = slot_idx, b = val_ex, c = compound_bin_op (0 for '=')
+fn ir_st_expr() -> i64 { return 3; }     // a = ex_id
+fn ir_st_if() -> i64 { return 4; }       // a = cond_ex, b = then_blk, c = else_blk (-1 if none)
+fn ir_st_while() -> i64 { return 5; }    // a = cond_ex, b = body_blk
+fn ir_st_return() -> i64 { return 6; }   // a = ex_id (-1 if void)
+fn ir_st_break() -> i64 { return 7; }
+fn ir_st_continue() -> i64 { return 8; }
+
+// ============================================================================
+// IrModule Arena
+// ============================================================================
+struct IrModule {
+    pool: ByteBuf,
+
+    // Functions: 6 i64s per fn (name_off, name_len, param_count, local_count, ret_ty, body_blk)
+    fns: I64Buf,
+    fn_count: i64,
+
+    // Blocks: 3 i64s per block (stmt_start, stmt_count, tail_ex)
+    blks: I64Buf,
+    blk_count: i64,
+
+    // Statements: 5 i64s per stmt (kind, a, b, c, d)
+    stmts: I64Buf,
+    stmt_count: i64,
+
+    // Expressions: 5 i64s per expr (kind, a, b, c, ty)
+    exprs: I64Buf,
+    expr_count: i64,
+
+    // Flat index list for block statements and call arguments
+    idx_list: I64Buf,
+
+    main_fn_idx: i64,
+    uses_print: i64,
+    uses_assert: i64,
+
+    error_count: i64,
+    error_msg: ByteBuf,
+}
+
+fn ir_new() -> IrModule {
+    return IrModule {
+        pool: bb_with_cap(1024),
+        fns: ib_new(),
+        fn_count: 0,
+        blks: ib_new(),
+        blk_count: 0,
+        stmts: ib_new(),
+        stmt_count: 0,
+        exprs: ib_new(),
+        expr_count: 0,
+        idx_list: ib_new(),
+        main_fn_idx: -1,
+        uses_print: 0,
+        uses_assert: 0,
+        error_count: 0,
+        error_msg: bb_new(),
+    };
+}
+
+fn ir_free(m: IrModule) {
+    bb_free(m.pool);
+    ib_free(m.fns);
+    ib_free(m.blks);
+    ib_free(m.stmts);
+    ib_free(m.exprs);
+    ib_free(m.idx_list);
+    bb_free(m.error_msg);
+}
+
+fn ir_error(m: &mut IrModule, msg: *const u8) {
+    m.error_count += 1;
+    bb_push_cstr(&mut m.error_msg, "ichorc: error: ");
+    bb_push_cstr(&mut m.error_msg, msg);
+    bb_push_cstr(&mut m.error_msg, "\n");
+}
+
+fn ir_error_named(m: &mut IrModule, prefix: *const u8, pool: &ByteBuf, off: i64, len: i64, suffix: *const u8) {
+    m.error_count += 1;
+    bb_push_cstr(&mut m.error_msg, "ichorc: error: ");
+    bb_push_cstr(&mut m.error_msg, prefix);
+    bb_push_slice(&mut m.error_msg, pool, off, len);
+    bb_push_cstr(&mut m.error_msg, suffix);
+    bb_push_cstr(&mut m.error_msg, "\n");
+}
+
+fn ir_intern_slice(m: &mut IrModule, src: &ByteBuf, off: i64, len: i64) -> i64 {
+    let dst_off = m.pool.len;
+    bb_push_slice(&mut m.pool, src, off, len);
+    return dst_off;
+}
+
+fn ir_add_ex(m: &mut IrModule, kind: i64, a: i64, b: i64, c: i64, ty: i64) -> i64 {
+    let id = m.expr_count;
+    ib_push(&mut m.exprs, kind);
+    ib_push(&mut m.exprs, a);
+    ib_push(&mut m.exprs, b);
+    ib_push(&mut m.exprs, c);
+    ib_push(&mut m.exprs, ty);
+    m.expr_count += 1;
+    return id;
+}
+
+fn ir_ex_kind(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5); }
+fn ir_ex_a(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 1); }
+fn ir_ex_b(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 2); }
+fn ir_ex_c(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 3); }
+fn ir_ex_ty(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 4); }
+
+fn ir_add_st(m: &mut IrModule, kind: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let id = m.stmt_count;
+    ib_push(&mut m.stmts, kind);
+    ib_push(&mut m.stmts, a);
+    ib_push(&mut m.stmts, b);
+    ib_push(&mut m.stmts, c);
+    ib_push(&mut m.stmts, d);
+    m.stmt_count += 1;
+    return id;
+}
+
+fn ir_st_kind(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5); }
+fn ir_st_a(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 1); }
+fn ir_st_b(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 2); }
+fn ir_st_c(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 3); }
+fn ir_st_d(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 4); }
+
+fn ir_add_blk(m: &mut IrModule, stmt_start: i64, stmt_count: i64, tail_ex: i64) -> i64 {
+    let id = m.blk_count;
+    ib_push(&mut m.blks, stmt_start);
+    ib_push(&mut m.blks, stmt_count);
+    ib_push(&mut m.blks, tail_ex);
+    m.blk_count += 1;
+    return id;
+}
+
+fn ir_blk_start(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3); }
+fn ir_blk_count(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3 + 1); }
+fn ir_blk_tail(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3 + 2); }
+
+fn ir_fn_name_off(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6); }
+fn ir_fn_name_len(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 1); }
+fn ir_fn_param_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 2); }
+fn ir_fn_local_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 3); }
+fn ir_fn_ret_ty(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 4); }
+fn ir_fn_body_blk(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 5); }
+
+// ============================================================================
+// Lexical Scope Context for Lowering
+// ============================================================================
+struct IrLowerCtx {
+    scope_offs: I64Buf,
+    scope_lens: I64Buf,
+    scope_slots: I64Buf,
+    scope_count: i64,
+    next_slot: i64,
+}
+
+fn ir_ctx_new() -> IrLowerCtx {
+    return IrLowerCtx {
+        scope_offs: ib_new(),
+        scope_lens: ib_new(),
+        scope_slots: ib_new(),
+        scope_count: 0,
+        next_slot: 0,
+    };
+}
+
+fn ir_ctx_free(c: IrLowerCtx) {
+    ib_free(c.scope_offs);
+    ib_free(c.scope_lens);
+    ib_free(c.scope_slots);
+}
+
+fn ir_ctx_reset(c: &mut IrLowerCtx) {
+    ib_truncate(&mut c.scope_offs, 0);
+    ib_truncate(&mut c.scope_lens, 0);
+    ib_truncate(&mut c.scope_slots, 0);
+    c.scope_count = 0;
+    c.next_slot = 0;
+}
+
+fn ir_ctx_alloc_local(c: &mut IrLowerCtx, off: i64, len: i64) -> i64 {
+    let slot = c.next_slot;
+    c.next_slot += 1;
+    ib_push(&mut c.scope_offs, off);
+    ib_push(&mut c.scope_lens, len);
+    ib_push(&mut c.scope_slots, slot);
+    c.scope_count += 1;
+    return slot;
+}
+
+fn ir_ctx_pop_scope(c: &mut IrLowerCtx, mark: i64) {
+    ib_truncate(&mut c.scope_offs, mark);
+    ib_truncate(&mut c.scope_lens, mark);
+    ib_truncate(&mut c.scope_slots, mark);
+    c.scope_count = mark;
+}
+
+fn ir_ctx_lookup(c: &IrLowerCtx, ast: &Ast, off: i64, len: i64) -> i64 {
+    let mut i = c.scope_count - 1;
+    while i >= 0 {
+        let lo = ib_get(&c.scope_offs, i);
+        let ll = ib_get(&c.scope_lens, i);
+        if bb_slice_eq(&ast.pool, lo, ll, &ast.pool, off, len) {
+            return ib_get(&c.scope_slots, i);
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// ============================================================================
+// Feature Validation Helpers
+// ============================================================================
+
+// Returns true iff the named struct is a zero-field marker struct used solely as
+// a statically monomorphized algebraic effect handler (`impl Effect for Handler`).
+fn ir_is_effect_handler_marker_struct(ast: &Ast, off: i64, len: i64) -> bool {
+    let sidx = sema_find_struct(ast, off, len);
+    if sidx < 0 {
+        return false;
+    }
+    let field_count = ib_get(&ast.structs, sidx * 4 + 3);
+    if field_count != 0 {
+        return false;
+    }
+    let mut ii = 0;
+    while ii < ast.effect_impl_count {
+        let base = ii * 7;
+        let hoff = ib_get(&ast.effect_impls, base + 2);
+        let hlen = ib_get(&ast.effect_impls, base + 3);
+        if bb_slice_eq(&ast.pool, hoff, hlen, &ast.pool, off, len) {
+            return true;
+        }
+        ii += 1;
+    }
+    return false;
+}
+
+// Validates an AST type node and maps it to an IR type (`ir_ty_void`, `ir_ty_i64`, `ir_ty_bool`).
+// Records a structured error on unsupported types.
+fn ir_validate_type(m: &mut IrModule, ast: &Ast, ty_id: i64) -> i64 {
+    if ty_id < 0 {
+        return ir_ty_void();
+    }
+    let tk = ast_ty_kind(ast, ty_id);
+    if tk == ty_unit() {
+        return ir_ty_void();
+    }
+    if tk == ty_named() {
+        let off = ast_ty_a(ast, ty_id);
+        let len = ast_ty_b(ast, ty_id);
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i64") {
+            return ir_ty_i64();
+        }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "bool") {
+            return ir_ty_bool();
+        }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "()") {
+            return ir_ty_void();
+        }
+        if ir_is_effect_handler_marker_struct(ast, off, len) {
+            return ir_ty_i64();
+        }
+        ir_error_named(&mut *m, "direct backend does not support type `", &ast.pool, off, len, "`");
+        return ir_ty_i64();
+    }
+    if tk == ty_ref() {
+        ir_error(&mut *m, "direct backend does not support reference types (`&T` / `&mut T`)");
+        return ir_ty_i64();
+    }
+    if tk == ty_raw_ptr() {
+        ir_error(&mut *m, "direct backend does not support raw pointer types (`*const T` / `*mut T`)");
+        return ir_ty_i64();
+    }
+    if tk == ty_box() {
+        ir_error(&mut *m, "direct backend does not support heap `Box<T>` types");
+        return ir_ty_i64();
+    }
+    if tk == ty_array() {
+        ir_error(&mut *m, "direct backend does not support array types (`[T; N]`)");
+        return ir_ty_i64();
+    }
+    ir_error(&mut *m, "direct backend encountered unsupported type kind");
+    return ir_ty_i64();
+}
+
+fn ir_validate_top_level(m: &mut IrModule, ast: &Ast) {
+    if ast.extern_count > 0 {
+        let off = ib_get(&ast.externs, 0);
+        let len = ib_get(&ast.externs, 1);
+        ir_error_named(&mut *m, "direct backend does not support `extern` declaration `", &ast.pool, off, len, "`");
+    }
+    if ast.static_count > 0 {
+        let off = ib_get(&ast.statics, 0);
+        let len = ib_get(&ast.statics, 1);
+        ir_error_named(&mut *m, "direct backend does not support `static` declaration `", &ast.pool, off, len, "`");
+    }
+    if ast.struct_derive_count > 0 {
+        let toff = ib_get(&ast.struct_derives, 1);
+        let tlen = ib_get(&ast.struct_derives, 2);
+        ir_error_named(&mut *m, "direct backend does not support `@derive(", &ast.pool, toff, tlen, ")` on structs");
+    }
+    let mut si = 0;
+    while si < ast.struct_count {
+        let soff = ib_get(&ast.structs, si * 4);
+        let slen = ib_get(&ast.structs, si * 4 + 1);
+        if !ir_is_effect_handler_marker_struct(ast, soff, slen) {
+            ir_error_named(&mut *m, "direct backend does not support `struct` declaration `", &ast.pool, soff, slen, "`");
+        }
+        si += 1;
+    }
+}
+
+// ============================================================================
+// AST -> IR Lowering
+// ============================================================================
+
+fn ir_tok_to_binop(op: i64) -> i64 {
+    if op == tk_plus() { return ir_bin_add(); }
+    if op == tk_minus() { return ir_bin_sub(); }
+    if op == tk_star() { return ir_bin_mul(); }
+    if op == tk_slash() { return ir_bin_div(); }
+    if op == tk_percent() { return ir_bin_rem(); }
+    if op == tk_amp() { return ir_bin_bitand(); }
+    if op == tk_pipe() { return ir_bin_bitor(); }
+    if op == tk_caret() { return ir_bin_bitxor(); }
+    if op == tk_shl() { return ir_bin_shl(); }
+    if op == tk_shr() { return ir_bin_shr(); }
+    if op == tk_eqeq() { return ir_bin_eq(); }
+    if op == tk_bangeq() { return ir_bin_ne(); }
+    if op == tk_lt() { return ir_bin_lt(); }
+    if op == tk_le() { return ir_bin_le(); }
+    if op == tk_gt() { return ir_bin_gt(); }
+    if op == tk_ge() { return ir_bin_ge(); }
+    return 0;
+}
+
+fn ir_binop_result_ty(binop: i64) -> i64 {
+    if binop == ir_bin_eq() || binop == ir_bin_ne() || binop == ir_bin_lt()
+        || binop == ir_bin_le() || binop == ir_bin_gt() || binop == ir_bin_ge()
+    {
+        return ir_ty_bool();
+    }
+    return ir_ty_i64();
+}
+
+fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) -> i64 {
+    if ex_id < 0 {
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_void());
+    }
+    let kind = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b = ast_ex_b(ast, ex_id);
+    let c_arg = ast_ex_c(ast, ex_id);
+    let d = ast_ex_d(ast, ex_id);
+
+    if kind == ex_int() {
+        return ir_add_ex(&mut *m, ir_ex_const(), a, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_bool() {
+        return ir_add_ex(&mut *m, ir_ex_const(), a, 0, 0, ir_ty_bool());
+    }
+    if kind == ex_unit() {
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_void());
+    }
+    if kind == ex_ident() {
+        let slot = ir_ctx_lookup(&*c, ast, a, b);
+        if slot < 0 {
+            ir_error_named(&mut *m, "direct backend could not resolve identifier `", &ast.pool, a, b, "`");
+            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        }
+        return ir_add_ex(&mut *m, ir_ex_local(), slot, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_unary() {
+        let operand = ir_lower_expr(&mut *m, &mut *c, ast, b);
+        if a == tk_minus() {
+            return ir_add_ex(&mut *m, ir_ex_unary(), ir_un_neg(), operand, 0, ir_ty_i64());
+        }
+        if a == tk_bang() {
+            return ir_add_ex(&mut *m, ir_ex_unary(), ir_un_not(), operand, 0, ir_ty_bool());
+        }
+        ir_error(&mut *m, "direct backend does not support this unary operator");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_binary() {
+        // Short-circuit `&&` and `||`: lower to explicit conditional control flow
+        // that evaluates RHS only when needed and produces normalized boolean 0 or 1.
+        if a == tk_ampamp() {
+            let lhs = ir_lower_expr(&mut *m, &mut *c, ast, b);
+            let rhs = ir_lower_expr(&mut *m, &mut *c, ast, c_arg);
+            let zero = ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+            let rhs_norm = ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_ne(), rhs, zero, ir_ty_bool());
+            let false_lit = ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_bool());
+            return ir_add_ex(&mut *m, ir_ex_if(), lhs, rhs_norm, false_lit, ir_ty_bool());
+        }
+        if a == tk_pipepipe() {
+            let lhs = ir_lower_expr(&mut *m, &mut *c, ast, b);
+            let rhs = ir_lower_expr(&mut *m, &mut *c, ast, c_arg);
+            let zero = ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+            let rhs_norm = ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_ne(), rhs, zero, ir_ty_bool());
+            let true_lit = ir_add_ex(&mut *m, ir_ex_const(), 1, 0, 0, ir_ty_bool());
+            return ir_add_ex(&mut *m, ir_ex_if(), lhs, true_lit, rhs_norm, ir_ty_bool());
+        }
+        let binop = ir_tok_to_binop(a);
+        if binop == 0 {
+            ir_error(&mut *m, "direct backend does not support this binary operator");
+            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        }
+        let lhs = ir_lower_expr(&mut *m, &mut *c, ast, b);
+        let rhs = ir_lower_expr(&mut *m, &mut *c, ast, c_arg);
+        let rty = ir_binop_result_ty(binop);
+        return ir_add_ex(&mut *m, ir_ex_binary(), binop, lhs, rhs, rty);
+    }
+    if kind == ex_unsafe() || kind == ex_verify() {
+        let blk = ir_lower_block(&mut *m, &mut *c, ast, a);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_provide() {
+        let mut prefix_stmts = ib_new();
+        let mut bi = 0;
+        while bi < b {
+            let hex = ib_get(&ast.provide_binds, (a + bi) * 3 + 2);
+            let h_ir = ir_lower_expr(&mut *m, &mut *c, ast, hex);
+            let sid = ir_add_st(&mut *m, ir_st_expr(), h_ir, 0, 0, 0);
+            ib_push(&mut prefix_stmts, sid);
+            bi += 1;
+        }
+        let blk = ir_lower_block_with_prefix(&mut *m, &mut *c, ast, c_arg, &prefix_stmts);
+        ib_free(prefix_stmts);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_race() {
+        if b > 0 {
+            let first_blk = ib_get(&ast.idx_list, a);
+            let blk = ir_lower_block(&mut *m, &mut *c, ast, first_blk);
+            return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+        }
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_void());
+    }
+    if kind == ex_call() {
+        if bb_slice_eq_cstr(&ast.pool, a, b, "print_i64") && d == 1 {
+            m.uses_print = 1;
+            let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            return ir_add_ex(&mut *m, ir_ex_print(), val_ir, 0, 0, ir_ty_void());
+        }
+        if bb_slice_eq_cstr(&ast.pool, a, b, "println_i64") && d == 1 {
+            m.uses_print = 1;
+            let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            return ir_add_ex(&mut *m, ir_ex_print(), val_ir, 1, 0, ir_ty_void());
+        }
+        if bb_slice_eq_cstr(&ast.pool, a, b, "assert") && d == 1 {
+            m.uses_assert = 1;
+            let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            return ir_add_ex(&mut *m, ir_ex_assert(), cond_ir, 0, 0, ir_ty_void());
+        }
+        if bb_slice_eq_cstr(&ast.pool, a, b, "assume") && d == 1 {
+            let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            return ir_add_ex(&mut *m, ir_ex_assume(), cond_ir, 0, 0, ir_ty_void());
+        }
+        let fidx = sema_find_fn(ast, a, b);
+        if fidx < 0 {
+            ir_error_named(&mut *m, "direct backend does not support call to `", &ast.pool, a, b, "`");
+            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        }
+        let mut tmp_args = ib_new();
+        let mut ai = 0;
+        while ai < d {
+            let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai));
+            ib_push(&mut tmp_args, arg_ir);
+            ai += 1;
+        }
+        let arg_start = m.idx_list.len;
+        let mut ti = 0;
+        while ti < tmp_args.len {
+            ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
+            ti += 1;
+        }
+        ib_free(tmp_args);
+        let rty_ast = ib_get(&ast.fns, fidx * 7 + 4);
+        let mut rty = ir_ty_i64();
+        if rty_ast < 0 || ast_ty_kind(ast, rty_ast) == ty_unit() {
+            rty = ir_ty_void();
+        }
+        return ir_add_ex(&mut *m, ir_ex_call(), fidx, arg_start, d, rty);
+    }
+    if kind == ex_path_call() {
+        let base = a * 7;
+        let arg_start_ast = ib_get(&ast.effect_calls, base + 4);
+        let arg_count = ib_get(&ast.effect_calls, base + 5);
+        let fidx = ib_get(&ast.effect_calls, base + 6);
+        if fidx < 0 {
+            ir_error(&mut *m, "direct backend could not resolve effect operation call");
+            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        }
+        let mut tmp_args = ib_new();
+        let mut ai = 0;
+        while ai < arg_count {
+            let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, arg_start_ast + ai));
+            ib_push(&mut tmp_args, arg_ir);
+            ai += 1;
+        }
+        let arg_start = m.idx_list.len;
+        let mut ti = 0;
+        while ti < tmp_args.len {
+            ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
+            ti += 1;
+        }
+        ib_free(tmp_args);
+        let rty_ast = ib_get(&ast.fns, fidx * 7 + 4);
+        let mut rty = ir_ty_i64();
+        if rty_ast < 0 || ast_ty_kind(ast, rty_ast) == ty_unit() {
+            rty = ir_ty_void();
+        }
+        return ir_add_ex(&mut *m, ir_ex_call(), fidx, arg_start, arg_count, rty);
+    }
+
+    // Explicit rejection of unsupported expression kinds
+    if kind == ex_float() {
+        ir_error(&mut *m, "direct backend does not support floating-point literals (`ex_float`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_str() {
+        ir_error(&mut *m, "direct backend does not support string literals (`ex_str`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_borrow() {
+        ir_error(&mut *m, "direct backend does not support borrow expressions (`ex_borrow`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_deref() {
+        ir_error(&mut *m, "direct backend does not support pointer dereference (`ex_deref`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_struct_lit() {
+        if d == 0 && ir_is_effect_handler_marker_struct(ast, a, b) {
+            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        }
+        ir_error_named(&mut *m, "direct backend does not support struct literal `", &ast.pool, a, b, "` (`ex_struct_lit`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_field() {
+        ir_error(&mut *m, "direct backend does not support field access (`ex_field`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_index() {
+        ir_error(&mut *m, "direct backend does not support indexing expressions (`ex_index`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_array_lit() {
+        ir_error(&mut *m, "direct backend does not support array literals (`ex_array_lit`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_array_rep() {
+        ir_error(&mut *m, "direct backend does not support array repeat expressions (`ex_array_rep`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_cast() {
+        ir_error(&mut *m, "direct backend does not support `as` cast conversions (`ex_cast`)");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+
+    ir_error(&mut *m, "direct backend encountered unsupported expression kind");
+    return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+}
+
+fn ir_lower_block_with_prefix(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, blk_id: i64, prefix_stmts: &I64Buf) -> i64 {
+    let scope_mark = c.scope_count;
+    let mut tmp_stmts = ib_new();
+    let mut pi = 0;
+    while pi < prefix_stmts.len {
+        ib_push(&mut tmp_stmts, ib_get(prefix_stmts, pi));
+        pi += 1;
+    }
+
+    let start = ast_blk_start(ast, blk_id);
+    let count = ast_blk_count(ast, blk_id);
+    let mut i = 0;
+    while i < count {
+        let sid = ib_get(&ast.idx_list, start + i);
+        let sk = ast_st_kind(ast, sid);
+        let sa = ast_st_a(ast, sid);
+        let sb = ast_st_b(ast, sid);
+        let sc = ast_st_c(ast, sid);
+        let sd = ast_st_d(ast, sid);
+
+        if sk == st_let() {
+            if sc >= 0 {
+                ir_validate_type(&mut *m, ast, sc);
+            }
+            // Lower initializer BEFORE introducing the new shadowed binding in scope.
+            let init_ir = ir_lower_expr(&mut *m, &mut *c, ast, sd);
+            let slot = ir_ctx_alloc_local(&mut *c, sa, sb);
+            let ir_s = ir_add_st(&mut *m, ir_st_let(), slot, init_ir, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_assign() {
+            if ast_ex_kind(ast, sa) != ex_ident() {
+                ir_error(&mut *m, "direct backend does not support non-identifier assignment targets");
+            } else {
+                let noff = ast_ex_a(ast, sa);
+                let nlen = ast_ex_b(ast, sa);
+                let slot = ir_ctx_lookup(&*c, ast, noff, nlen);
+                if slot < 0 {
+                    ir_error_named(&mut *m, "direct backend could not resolve assignment target `", &ast.pool, noff, nlen, "`");
+                } else {
+                    let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sb);
+                    let mut cop = 0;
+                    if sc != 0 {
+                        cop = ir_tok_to_binop(sc);
+                    }
+                    let ir_s = ir_add_st(&mut *m, ir_st_assign(), slot, val_ir, cop, 0);
+                    ib_push(&mut tmp_stmts, ir_s);
+                }
+            }
+        } else if sk == st_expr() {
+            let ex_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+            let ir_s = ir_add_st(&mut *m, ir_st_expr(), ex_ir, 0, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_if() {
+            let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+            let then_ir = ir_lower_block(&mut *m, &mut *c, ast, sb);
+            let mut else_ir = -1;
+            if sc >= 0 {
+                else_ir = ir_lower_block(&mut *m, &mut *c, ast, sc);
+            }
+            let ir_s = ir_add_st(&mut *m, ir_st_if(), cond_ir, then_ir, else_ir, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_while() {
+            let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+            let body_ir = ir_lower_block(&mut *m, &mut *c, ast, sb);
+            let ir_s = ir_add_st(&mut *m, ir_st_while(), cond_ir, body_ir, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_return() {
+            let mut val_ir = -1;
+            if sa >= 0 {
+                val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+            }
+            let ir_s = ir_add_st(&mut *m, ir_st_return(), val_ir, 0, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_break() {
+            let ir_s = ir_add_st(&mut *m, ir_st_break(), 0, 0, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else if sk == st_continue() {
+            let ir_s = ir_add_st(&mut *m, ir_st_continue(), 0, 0, 0, 0);
+            ib_push(&mut tmp_stmts, ir_s);
+        } else {
+            ir_error(&mut *m, "direct backend encountered unsupported statement kind");
+        }
+        i += 1;
+    }
+
+    let tail_ast = ast_blk_tail(ast, blk_id);
+    let mut tail_ir = -1;
+    if tail_ast >= 0 {
+        tail_ir = ir_lower_expr(&mut *m, &mut *c, ast, tail_ast);
+    }
+
+    ir_ctx_pop_scope(&mut *c, scope_mark);
+
+    let stmt_start = m.idx_list.len;
+    let stmt_count = tmp_stmts.len;
+    let mut ti = 0;
+    while ti < stmt_count {
+        ib_push(&mut m.idx_list, ib_get(&tmp_stmts, ti));
+        ti += 1;
+    }
+    ib_free(tmp_stmts);
+
+    return ir_add_blk(&mut *m, stmt_start, stmt_count, tail_ir);
+}
+
+fn ir_lower_block(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, blk_id: i64) -> i64 {
+    let empty = ib_new();
+    let res = ir_lower_block_with_prefix(&mut *m, &mut *c, ast, blk_id, &empty);
+    ib_free(empty);
+    return res;
+}
+
+fn ir_lower_program(ast: &Ast) -> IrModule {
+    let mut m = ir_new();
+    ir_validate_top_level(&mut m, ast);
+
+    let mut ctx = ir_ctx_new();
+    let mut f = 0;
+    while f < ast.fn_count {
+        let noff_ast = ib_get(&ast.fns, f * 7);
+        let nlen = ib_get(&ast.fns, f * 7 + 1);
+        let p_start = ib_get(&ast.fns, f * 7 + 2);
+        let p_count = ib_get(&ast.fns, f * 7 + 3);
+        let ret_ty_ast = ib_get(&ast.fns, f * 7 + 4);
+        let body_blk_ast = ib_get(&ast.fns, f * 7 + 5);
+
+        let noff = ir_intern_slice(&mut m, &ast.pool, noff_ast, nlen);
+        if bb_slice_eq_cstr(&ast.pool, noff_ast, nlen, "main") {
+            m.main_fn_idx = f;
+        }
+
+        let ret_ty = ir_validate_type(&mut m, ast, ret_ty_ast);
+
+        ir_ctx_reset(&mut ctx);
+        let mut p = 0;
+        while p < p_count {
+            let pidx = p_start + p;
+            let poff = ib_get(&ast.fn_params, pidx * 4);
+            let plen = ib_get(&ast.fn_params, pidx * 4 + 1);
+            let pty = ib_get(&ast.fn_params, pidx * 4 + 2);
+            ir_validate_type(&mut m, ast, pty);
+            ir_ctx_alloc_local(&mut ctx, poff, plen);
+            p += 1;
+        }
+
+        let body_blk = ir_lower_block(&mut m, &mut ctx, ast, body_blk_ast);
+        let local_count = ctx.next_slot;
+
+        ib_push(&mut m.fns, noff);
+        ib_push(&mut m.fns, nlen);
+        ib_push(&mut m.fns, p_count);
+        ib_push(&mut m.fns, local_count);
+        ib_push(&mut m.fns, ret_ty);
+        ib_push(&mut m.fns, body_blk);
+        m.fn_count += 1;
+        f += 1;
+    }
+
+    ir_ctx_free(ctx);
+    return m;
+}

@@ -920,6 +920,262 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
         "self-hosted WASM assert must emit `i64.eqz; if void; unreachable; end` trap sequence"
     );
 
+    // Also verify Wasm assert(false) traps at runtime under Node.js
+    if let Ok(node_check) = Command::new("node").arg("--version").output() {
+        if node_check.status.success() {
+            let script = format!(
+                "const fs=require('fs');const b=fs.readFileSync({});WebAssembly.instantiate(b).then(m=>{{try{{m.instance.exports.main();process.exit(3);}}catch(e){{if(e instanceof WebAssembly.RuntimeError)process.exit(0);process.exit(4);}}}});",
+                serde_json_escape(&fail_wasm.display().to_string())
+            );
+            let nrun = Command::new("node").args(["-e", &script]).output().expect("run node wasm trap");
+            assert!(
+                nrun.status.success(),
+                "expected WebAssembly.RuntimeError trap on assert(false), got {:?}: {}",
+                nrun.status.code(),
+                String::from_utf8_lossy(&nrun.stderr)
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_shared_ir_rejects_unsupported_constructs_without_writing_output() {
+    let dir = fresh_temp_dir("ir_reject_unsupported");
+    let stage2 = build_stage2_in(&dir);
+
+    let cases: &[(&str, &str)] = &[
+        ("ex_float.ichor", "fn main() { let x = 3.14; }\n"),
+        ("ex_str.ichor", "fn main() { let s = \"hello\"; }\n"),
+        ("ex_borrow.ichor", "fn main() { let x = 1; let r = &x; }\n"),
+        ("ex_deref.ichor", "fn f(p: &i64) -> i64 { return *p; }\nfn main() {}\n"),
+        ("ex_struct_lit.ichor", "struct S { a: i64 }\nfn main() { let s = S { a: 1 }; }\n"),
+        ("ex_field.ichor", "struct S { a: i64 }\nfn f(s: S) -> i64 { return s.a; }\nfn main() {}\n"),
+        ("ex_index.ichor", "fn main() { let a = [1, 2]; let x = a[0]; }\n"),
+        ("ex_array_lit.ichor", "fn main() { let a = [1, 2, 3]; }\n"),
+        ("ex_array_rep.ichor", "fn main() { let a = [0; 4]; }\n"),
+        ("ex_cast.ichor", "fn main() { let x = 1 as u64; }\n"),
+        ("non_ident_assign.ichor", "fn main() { let mut a = [1, 2]; a[0] = 3; }\n"),
+        ("top_extern.ichor", "extern \"C\" fn labs(x: i64) -> i64;\nfn main() {}\n"),
+        ("top_static.ichor", "static G: i64 = 42;\nfn main() {}\n"),
+        ("top_derive.ichor", "@derive(Copy)\nstruct D { x: i64 }\nfn main() {}\n"),
+        ("top_empty_struct.ichor", "struct Empty {}\nfn main() {}\n"),
+    ];
+
+    for (name, src) in cases {
+        let src_path = dir.join(name);
+        fs::write(&src_path, src).expect("write negative ir case");
+
+        for (backend_flag, ext) in [("--backend=native", "out"), ("--backend=wasm", "wasm")] {
+            let out_path = dir.join(format!("{}.{}", name, ext));
+            let _ = fs::remove_file(&out_path);
+            let res = Command::new(&stage2)
+                .args(["build", backend_flag])
+                .arg(&src_path)
+                .args(["-o"])
+                .arg(&out_path)
+                .output_retry()
+                .expect("run stage2 build on unsupported construct");
+
+            assert!(
+                !res.status.success(),
+                "{} with {} should have failed for `{}`",
+                name,
+                backend_flag,
+                src.trim()
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("ichorc: error:"),
+                "expected structured diagnostic for {} ({}), got:\n{}",
+                name,
+                backend_flag,
+                stderr
+            );
+            assert!(
+                !out_path.exists(),
+                "output artifact `{}` must not be created when IR lowering fails ({})",
+                out_path.display(),
+                backend_flag
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_shared_ir_parity_shadowing_abi_short_circuit_64bit_if_and_wasi() {
+    let dir = fresh_temp_dir("ir_parity_all");
+    let stage2 = build_stage2_in(&dir);
+
+    let src_path = dir.join("parity_suite.ichor");
+    let c_bin = dir.join("parity_c");
+    let elf_bin = dir.join("parity_elf");
+    let wasm_bin = dir.join("parity.wasm");
+
+    fs::write(
+        &src_path,
+        r#"
+fn sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;
+}
+
+fn weighted7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 {
+    return a * 10 + b + c + d + e + f + g * 100;
+}
+
+fn boom() -> bool {
+    assert(false);
+    return true;
+}
+
+fn trace_bool(tag: i64, val: bool) -> bool {
+    println_i64(tag);
+    return val;
+}
+
+fn test_shadowing() -> i64 {
+    let x = 10;
+    let mut out = 0;
+    if true {
+        let x = 15;
+        out += x;
+        if true {
+            let x = 30;
+            out += x;
+        }
+        out += x;
+    }
+    let y = 1;
+    if true {
+        let y = 3;
+        out += y;
+    }
+    return x + out + y;
+}
+
+fn main() -> i64 {
+    // 1. Nested shadowed let bindings: x=10, out=15+30+15+3=63, y=1 -> 74
+    println_i64(test_shadowing());
+
+    // 2. 7 and 8 parameter calls + nested calls inside binary expressions (16-byte alignment)
+    let v8 = sum8(1, 2, 3, 4, 5, 6, 7, 8);
+    let v7 = weighted7(1, 2, 3, 4, 5, 6, 7);
+    let nested = (sum8(1, 1, 1, 1, 1, 1, 1, 1) + weighted7(2, 0, 0, 0, 0, 0, 3))
+        * (sum8(0, 0, 0, 0, 0, 0, 2, 1) - 10);
+    println_i64(v8);
+    println_i64(v7);
+    println_i64(nested);
+
+    // 3. Short-circuit && and || must skip RHS (boom() would trap if evaluated!)
+    if false && boom() {
+        println_i64(999);
+    } else {
+        println_i64(101);
+    }
+    if true || boom() {
+        println_i64(102);
+    } else {
+        println_i64(999);
+    }
+    if true && trace_bool(201, true) {
+        println_i64(202);
+    }
+    if false || trace_bool(203, false) {
+        println_i64(999);
+    } else {
+        println_i64(204);
+    }
+
+    // 4. 64-bit if condition (lower 32 bits are zero)
+    let high_bit = 1 << 32;
+    if high_bit {
+        println_i64(301);
+    } else {
+        println_i64(999);
+    }
+
+    // 5. print_i64 & println_i64 formatting (0, negative, large, i64::MIN)
+    print_i64(0);
+    print_i64(-42);
+    println_i64(123456789012345);
+    println_i64(-9223372036854775807 - 1);
+    return 0;
+}
+"#,
+    )
+    .expect("write parity_suite.ichor");
+
+    // Compile & run with C backend (reference)
+    let cb = Command::new(&stage2)
+        .args(["build", "--backend=c", "--opt=1"])
+        .arg(&src_path)
+        .args(["-o"])
+        .arg(&c_bin)
+        .output_retry()
+        .expect("build parity C");
+    assert!(cb.status.success(), "C build failed:\n{}", String::from_utf8_lossy(&cb.stderr));
+    let crun = Command::new(&c_bin).output_retry().expect("run parity C");
+    assert!(crun.status.success(), "C run failed: {:?}", crun.status);
+    let expected_stdout = String::from_utf8_lossy(&crun.stdout).to_string();
+
+    let expected_lines = "74\n204\n730\n4272\n101\n102\n201\n202\n203\n204\n301\n0-42123456789012345\n-9223372036854775808\n";
+    assert_eq!(expected_stdout, expected_lines, "C reference output mismatch");
+
+    // Compile & run with ELF64 backend
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let eb = Command::new(&stage2)
+            .args(["build", "--backend=native"])
+            .arg(&src_path)
+            .args(["-o"])
+            .arg(&elf_bin)
+            .output_retry()
+            .expect("build parity ELF64");
+        assert!(eb.status.success(), "ELF64 build failed:\n{}", String::from_utf8_lossy(&eb.stderr));
+        let erun = Command::new(&elf_bin).output_retry().expect("run parity ELF64");
+        assert!(erun.status.success(), "ELF64 run failed: {:?}", erun.status);
+        assert_eq!(
+            String::from_utf8_lossy(&erun.stdout),
+            expected_stdout,
+            "ELF64 output must match C reference output"
+        );
+    }
+
+    // Compile & run with Wasm backend via WASI (node:wasi)
+    let wb = Command::new(&stage2)
+        .args(["build", "--backend=wasm"])
+        .arg(&src_path)
+        .args(["-o"])
+        .arg(&wasm_bin)
+        .output_retry()
+        .expect("build parity Wasm");
+    assert!(wb.status.success(), "Wasm build failed:\n{}", String::from_utf8_lossy(&wb.stderr));
+    let wbytes = fs::read(&wasm_bin).expect("read parity.wasm");
+    assert!(wbytes.starts_with(b"\0asm\x01\0\0\0"));
+
+    if let Ok(node_check) = Command::new("node").arg("--version").output() {
+        if node_check.status.success() {
+            let script = format!(
+                "const fs=require('fs');const {{WASI}}=require('node:wasi');const b=fs.readFileSync({});if(!WebAssembly.validate(b))process.exit(2);const wasi=new WASI({{version:'preview1'}});WebAssembly.instantiate(b,wasi.getImportObject()).then(r=>wasi.start(r.instance));",
+                serde_json_escape(&wasm_bin.display().to_string())
+            );
+            let wrun = Command::new("node").args(["-e", &script]).output().expect("run parity Wasm under WASI");
+            assert!(
+                wrun.status.success(),
+                "Wasm WASI run failed ({:?}):\n{}",
+                wrun.status.code(),
+                String::from_utf8_lossy(&wrun.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&wrun.stdout),
+                expected_stdout,
+                "Wasm WASI output must match C reference output"
+            );
+        }
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
 
