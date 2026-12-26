@@ -150,9 +150,18 @@ pub struct CompileOptions {
     /// Optional explicit linker override (`--linker=<name|path>`).
     /// Precedence: CLI `--linker` > `ICHOR_LINKER` env var > `ichor.toml` `[build].linker` > auto.
     pub linker: Option<String>,
+    /// Optional explicit integer overflow-check override (`None` = enabled when `opt_level == 0`).
+    pub overflow_checks: Option<bool>,
     /// When `false` (default for `ichor build`/`ichor run`), `#[test]` functions and
     /// test-only imports (`#[cfg(test)]`/`#[test]`) are stripped from compiled outputs.
     pub test_mode: bool,
+}
+
+impl CompileOptions {
+    /// Returns `true` when integer arithmetic overflow traps are active.
+    pub fn overflow_checks_enabled(&self) -> bool {
+        self.overflow_checks.unwrap_or(self.opt_level == 0)
+    }
 }
 
 impl Default for CompileOptions {
@@ -167,6 +176,7 @@ impl Default for CompileOptions {
             pgo: PgoMode::None,
             target: TargetConfig::default(),
             linker: None,
+            overflow_checks: None,
             test_mode: false,
         }
     }
@@ -1320,6 +1330,7 @@ pub(crate) fn compile_file_with_graph(
                 &combined_source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1355,10 +1366,12 @@ pub(crate) fn compile_file_with_graph(
     ichor_borrowck::check_borrows(&ast, &typed)?;
     timings.borrowck_us = t.elapsed().as_micros();
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
     if options.opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
+        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
     }
     timings.mir_us = t.elapsed().as_micros();
 
@@ -1384,7 +1397,7 @@ pub(crate) fn compile_file_with_graph(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source(&mir);
+        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1397,7 +1410,8 @@ pub(crate) fn compile_file_with_graph(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
+        let ll_ir =
+            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1410,7 +1424,9 @@ pub(crate) fn compile_file_with_graph(
 
     if options.emit == EmitKind::Clif {
         let t = Instant::now();
-        let clif_ir = ichor_codegen::emit_clif_ir(&mir, options.opt_level).map_err(|d| vec![d])?;
+        let clif_ir =
+            ichor_codegen::emit_clif_ir_with_options(&mir, options.opt_level, overflow_checks)
+                .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -1436,6 +1452,7 @@ pub(crate) fn compile_file_with_graph(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            overflow_checks: options.overflow_checks,
         },
     )
     .map_err(|d| vec![d])?;
@@ -1449,6 +1466,7 @@ pub(crate) fn compile_file_with_graph(
                 &combined_source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -1516,6 +1534,7 @@ fn hash_backend_opt_target(
     h: &mut Hasher128,
     backend: Backend,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
 ) {
     let b_tag: u64 = match backend {
@@ -1527,6 +1546,7 @@ fn hash_backend_opt_target(
     };
     h.write_u64(b_tag);
     h.write_u8(opt_level);
+    h.write_bool(overflow_checks);
     h.write_bool(target.target_cpu.is_some());
     if let Some(cpu) = &target.target_cpu {
         h.write_str(cpu);
@@ -1544,6 +1564,7 @@ fn compute_incremental_full_bin_key(
     compiler_version: &str,
     backend: Backend,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
     linker: Option<&str>,
 ) -> u64 {
@@ -1560,7 +1581,7 @@ fn compute_incremental_full_bin_key(
             .unwrap_or(Fingerprint::ZERO);
         h.write_fingerprint(fp);
     }
-    hash_backend_opt_target(&mut h, backend, opt_level, target);
+    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.write_bool(linker.is_some());
     if let Some(l) = linker {
         h.write_str(l);
@@ -1600,6 +1621,7 @@ fn compute_module_object_key(
     global_sig_fp: Fingerprint,
     backend: Backend,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
@@ -1608,7 +1630,7 @@ fn compute_module_object_key(
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
     h.write_fingerprint(global_sig_fp);
-    hash_backend_opt_target(&mut h, backend, opt_level, target);
+    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.finish()
 }
 
@@ -1669,6 +1691,7 @@ fn compile_single_module_object(
     typed_skeleton: &ichor_typeck::TypedProgram,
     external_fns: &[ExternalFnSig],
     opt_level: u8,
+    overflow_checks: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
 ) -> Result<bool, Diagnostic> {
@@ -1687,7 +1710,7 @@ fn compile_single_module_object(
     let t_mir = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &mod_typed);
     if opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
+        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
     }
     mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
 
@@ -1696,7 +1719,7 @@ fn compile_single_module_object(
     }
 
     let t_cg = Instant::now();
-    let obj_bytes = compile_module_to_object(&mir, external_fns, opt_level)?;
+    let obj_bytes = compile_module_to_object(&mir, external_fns, opt_level, overflow_checks)?;
     write_file_atomic(obj_path, &obj_bytes).map_err(|e| {
         Diagnostic::error(
             "E0433",
@@ -1716,6 +1739,7 @@ fn compile_dirty_module_objects(
     typed_skeleton: &ichor_typeck::TypedProgram,
     external_fns: &[ExternalFnSig],
     opt_level: u8,
+    overflow_checks: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
 ) -> Result<bool, Vec<Diagnostic>> {
@@ -1731,6 +1755,7 @@ fn compile_dirty_module_objects(
             typed_skeleton,
             external_fns,
             opt_level,
+            overflow_checks,
             mir_us,
             codegen_us,
         )
@@ -1756,6 +1781,7 @@ fn compile_dirty_module_objects(
                         typed_skeleton,
                         external_fns,
                         opt_level,
+                        overflow_checks,
                         mir_us,
                         codegen_us,
                     ));
@@ -1833,6 +1859,8 @@ fn try_compile_incremental_cranelift(
         check_incremental_capabilities(&frontend, &check_out.topo_order, &std_set, g)?;
     }
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     // Preserve zero-change full-binary cache fast path
     let full_bin_key = compute_incremental_full_bin_key(
         &frontend,
@@ -1840,6 +1868,7 @@ fn try_compile_incremental_cranelift(
         &compiler_version,
         options.backend,
         options.opt_level,
+        overflow_checks,
         &options.target,
         effective_linker,
     );
@@ -1886,6 +1915,7 @@ fn try_compile_incremental_cranelift(
             global_sig_fp,
             options.backend,
             options.opt_level,
+            overflow_checks,
             &options.target,
         );
         let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
@@ -1924,6 +1954,7 @@ fn try_compile_incremental_cranelift(
             &typed_skeleton,
             &external_fns,
             options.opt_level,
+            overflow_checks,
             &mir_us,
             &codegen_us,
         )?;
@@ -1963,6 +1994,7 @@ fn try_compile_incremental_cranelift(
                 &typed_skeleton,
                 &external_fns,
                 options.opt_level,
+                overflow_checks,
                 &mir_us,
                 &codegen_us,
             )?;
@@ -2092,6 +2124,7 @@ pub fn compile_source(
                 source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -2150,10 +2183,12 @@ pub fn compile_source(
     ichor_borrowck::check_borrows(&ast, &typed)?;
     timings.borrowck_us = t.elapsed().as_micros();
 
+    let overflow_checks = options.overflow_checks_enabled();
+
     let t = Instant::now();
     let mut mir = ichor_mir::lower_program(&ast, &typed);
     if options.opt_level > 0 {
-        ichor_mir::optimize_mir(&mut mir);
+        ichor_mir::optimize_mir_with_options(&mut mir, overflow_checks);
     }
     timings.mir_us = t.elapsed().as_micros();
 
@@ -2179,7 +2214,7 @@ pub fn compile_source(
 
     if options.emit == EmitKind::C {
         let t = Instant::now();
-        let c_code = ichor_codegen::emit_c_source(&mir);
+        let c_code = ichor_codegen::emit_c_source_with_options(&mir, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -2192,7 +2227,8 @@ pub fn compile_source(
 
     if options.emit == EmitKind::LlvmIr {
         let t = Instant::now();
-        let ll_ir = ichor_codegen::emit_llvm_ir_with_target(&mir, &options.target);
+        let ll_ir =
+            ichor_codegen::emit_llvm_ir_with_options(&mir, &options.target, overflow_checks);
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -2205,7 +2241,9 @@ pub fn compile_source(
 
     if options.emit == EmitKind::Clif {
         let t = Instant::now();
-        let clif_ir = ichor_codegen::emit_clif_ir(&mir, options.opt_level).map_err(|d| vec![d])?;
+        let clif_ir =
+            ichor_codegen::emit_clif_ir_with_options(&mir, options.opt_level, overflow_checks)
+                .map_err(|d| vec![d])?;
         timings.codegen_us = t.elapsed().as_micros();
         timings.total_us = total_start.elapsed().as_micros();
         return Ok(CompileResult {
@@ -2231,6 +2269,7 @@ pub fn compile_source(
             pgo: options.pgo.clone(),
             target: options.target.clone(),
             linker: effective_linker.clone(),
+            overflow_checks: options.overflow_checks,
         },
     )
     .map_err(|d| vec![d])?;
@@ -2245,6 +2284,7 @@ pub fn compile_source(
                 source,
                 options.backend,
                 options.opt_level,
+                options.overflow_checks_enabled(),
                 &options.target,
                 effective_linker.as_deref(),
             );
@@ -2331,6 +2371,7 @@ fn content_hash(
     source: &str,
     backend: Backend,
     opt_level: u8,
+    overflow_checks: bool,
     target: &TargetConfig,
     linker: Option<&str>,
 ) -> u64 {
@@ -2339,6 +2380,8 @@ fn content_hash(
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
+    h ^= u64::from(overflow_checks);
+    h = h.wrapping_mul(0x100000001b3);
     let b_tag = match backend {
         Backend::Native => 1u64,
         Backend::C => 2u64,

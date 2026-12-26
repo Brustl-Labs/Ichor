@@ -1,0 +1,7 @@
+// std/sys/random.ichor
+// Isolated OS CSPRNG wrapper.
+// All raw `sys_*` intrinsics are confined strictly to std/sys/.
+
+fn os_random_u64() -> u64 {
+    return sys_random_u64();
+}

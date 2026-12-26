@@ -389,6 +389,7 @@ fn execute_unit_test(
         pgo: compile_options.pgo.clone(),
         target: compile_options.target.clone(),
         linker: compile_options.linker.clone(),
+        overflow_checks: compile_options.overflow_checks,
     };
 
     if let Err(diag) = ichor_codegen::compile_to_executable(&mir, &bin_path, cg_opts) {

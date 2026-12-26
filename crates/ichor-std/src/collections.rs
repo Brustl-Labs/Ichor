@@ -1,8 +1,8 @@
 //! Bounded, memory-safe core collections (`IchorVec`, `IchorRingBuf`, `IchorMap`).
 
 use core::fmt;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectionError {
@@ -213,6 +213,7 @@ pub struct IchorMap<K, V> {
     len: usize,
     tombstones: usize,
     max_entries: usize,
+    hash_builder: RandomState,
 }
 
 impl<K: Eq + Hash, V> IchorMap<K, V> {
@@ -227,6 +228,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
             len: 0,
             tombstones: 0,
             max_entries,
+            hash_builder: RandomState::new(),
         }
     }
 
@@ -238,8 +240,8 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
         self.len == 0
     }
 
-    fn hash_key(key: &K) -> usize {
-        let mut hasher = DefaultHasher::new();
+    fn hash_key(&self, key: &K) -> usize {
+        let mut hasher = self.hash_builder.build_hasher();
         key.hash(&mut hasher);
         hasher.finish() as usize
     }
@@ -263,7 +265,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
         let mask = self.buckets.len() - 1;
         for bucket in old {
             if let Bucket::Occupied(k, v) = bucket {
-                let mut idx = Self::hash_key(&k) & mask;
+                let mut idx = self.hash_key(&k) & mask;
                 loop {
                     if matches!(self.buckets[idx], Bucket::Empty) {
                         self.buckets[idx] = Bucket::Occupied(k, v);
@@ -278,7 +280,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> Result<Option<V>, CollectionError> {
         self.maybe_rehash();
         let mask = self.buckets.len() - 1;
-        let mut idx = Self::hash_key(&key) & mask;
+        let mut idx = self.hash_key(&key) & mask;
         let mut first_tombstone: Option<usize> = None;
 
         for _ in 0..self.buckets.len() {
@@ -324,7 +326,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
 
     pub fn get(&self, key: &K) -> Option<&V> {
         let mask = self.buckets.len() - 1;
-        let mut idx = Self::hash_key(key) & mask;
+        let mut idx = self.hash_key(key) & mask;
         for _ in 0..self.buckets.len() {
             match &self.buckets[idx] {
                 Bucket::Empty => return None,
@@ -341,7 +343,7 @@ impl<K: Eq + Hash, V> IchorMap<K, V> {
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let mask = self.buckets.len() - 1;
-        let mut idx = Self::hash_key(key) & mask;
+        let mut idx = self.hash_key(key) & mask;
         for _ in 0..self.buckets.len() {
             match &self.buckets[idx] {
                 Bucket::Empty => return None,
@@ -409,5 +411,19 @@ mod tests {
             assert_eq!(map.get(&i), Some(&(i * 10)));
         }
         assert_eq!(map.len(), 10);
+    }
+
+    #[test]
+    fn map_uses_randomized_hasher_per_instance() {
+        let map_a: IchorMap<i64, i64> = IchorMap::with_max_entries(16);
+        let map_b: IchorMap<i64, i64> = IchorMap::with_max_entries(16);
+        let mut any_diff = false;
+        for k in 0..8i64 {
+            if map_a.hash_key(&k) != map_b.hash_key(&k) {
+                any_diff = true;
+                break;
+            }
+        }
+        assert!(any_diff, "separate IchorMap instances should use distinct randomized hash states");
     }
 }

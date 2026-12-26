@@ -256,6 +256,7 @@ fn collect_callees_in_expr<'a>(expr: &'a Expr, out: &mut Vec<&'a str>) {
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
+        | ExprKind::StringLit(_)
         | ExprKind::UnitLit
         | ExprKind::Ident(_)
         | ExprKind::Error => {}
