@@ -7,6 +7,11 @@ struct Channel {
     capacity: i64,
 }
 
+// SAFETY: `Channel` synchronizes concurrent multi-producer multi-consumer
+// transfers via mutex/condvar queues in the isolated C11 runtime.
+unsafe impl Send for Channel {}
+unsafe impl Sync for Channel {}
+
 struct RecvResult {
     ok: bool,
     closed: bool,

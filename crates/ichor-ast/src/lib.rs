@@ -11,7 +11,32 @@ pub enum Item {
     ExternFn(ExternFnDecl),
     Static(StaticDef),
     Struct(StructDef),
+    TraitImpl(TraitImplDef),
     Import(ImportDecl),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarkerTrait {
+    Send,
+    Sync,
+}
+
+impl std::fmt::Display for MarkerTrait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MarkerTrait::Send => write!(f, "Send"),
+            MarkerTrait::Sync => write!(f, "Sync"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitImplDef {
+    pub is_unsafe: bool,
+    pub is_negative: bool,
+    pub trait_kind: MarkerTrait,
+    pub target_type: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +175,9 @@ pub enum StmtKind {
     },
     While {
         cond: Expr,
+        body: Block,
+    },
+    Scope {
         body: Block,
     },
     Return(Option<Expr>),

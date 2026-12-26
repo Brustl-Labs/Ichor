@@ -306,6 +306,7 @@ pub fn build_file_index(
                     inferred_type: None,
                 });
             }
+            Item::TraitImpl(_) => {}
             Item::Struct(s) => {
                 let name_span = find_ident_span_in(tokens, &s.name, s.span);
                 let fields_desc: Vec<String> = s
@@ -611,6 +612,9 @@ fn visit_block(
                 visit_expr(cond, uri, tokens, typed, scopes, index);
                 visit_block(body, uri, fn_name, tokens, typed, is_external, scopes, index);
             }
+            StmtKind::Scope { body } => {
+                visit_block(body, uri, fn_name, tokens, typed, is_external, scopes, index);
+            }
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
                     visit_expr(e, uri, tokens, typed, scopes, index);
@@ -834,7 +838,7 @@ pub fn compute_folding_ranges(text: &str, line_index: &LineIndex, program: &Prog
                         walk_block(eb, text, line_index, ranges);
                     }
                 }
-                StmtKind::While { body, .. } => {
+                StmtKind::While { body, .. } | StmtKind::Scope { body } => {
                     walk_block(body, text, line_index, ranges);
                 }
                 _ => {}
@@ -891,14 +895,14 @@ pub fn compute_folding_ranges(text: &str, line_index: &LineIndex, program: &Prog
                                 walk_block(eb, text, line_index, &mut ranges);
                             }
                         }
-                        StmtKind::While { body, .. } => {
+                        StmtKind::While { body, .. } | StmtKind::Scope { body } => {
                             walk_block(body, text, line_index, &mut ranges);
                         }
                         _ => {}
                     }
                 }
             }
-            Item::ExternFn(_) | Item::Static(_) => {}
+            Item::ExternFn(_) | Item::Static(_) | Item::TraitImpl(_) => {}
         }
     }
     if let Some(st) = import_start {

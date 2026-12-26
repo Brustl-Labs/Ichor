@@ -1,0 +1,32 @@
+// Conformance PASS: Moving owned `Send` values into `spawn_detached` and `chan_send`.
+// Scenario 3: `Request` auto-derives `Send`; ownership transfers cleanly to the detached worker.
+
+import std::sync;
+
+struct Request {
+    id: i64,
+    payload: i64,
+    reply_ch_handle: u64,
+}
+
+fn detached_worker(req: Request) -> i64 {
+    let result = req.id * 100 + req.payload;
+    chan_send(req.reply_ch_handle, result);
+    return 0;
+}
+
+fn main() {
+    let ch = channel_bounded(4);
+    let req = Request {
+        id: 7,
+        payload: 42,
+        reply_ch_handle: channel_raw(&ch),
+    };
+
+    // Ownership of `req` moves into the detached thread
+    spawn_detached(detached_worker, req);
+
+    let recv = channel_recv(&ch);
+    channel_free(ch);
+    println_i64(recv.value);
+}

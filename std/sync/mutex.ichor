@@ -5,6 +5,11 @@ struct Mutex {
     handle: u64,
 }
 
+// SAFETY: `Mutex` serializes all accesses to its protected state via
+// `pthread_mutex_t` in the isolated C11 synchronization runtime.
+unsafe impl Send for Mutex {}
+unsafe impl Sync for Mutex {}
+
 fn mutex_new(init: i64) -> Mutex {
     return Mutex { handle: sync_mutex_create(init) };
 }

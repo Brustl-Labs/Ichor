@@ -1,0 +1,17 @@
+// Conformance FAIL (E0601): Struct containing non-atomic `Rc` cannot be transferred over `chan_send`.
+import std::sync;
+
+struct JobWithRc {
+    id: i64,
+    shared_rc: Rc,
+}
+
+fn main() {
+    let ch = channel_bounded(4);
+    let job = JobWithRc {
+        id: 1,
+        shared_rc: rc_new(42),
+    };
+    chan_send(&ch, job);
+    channel_free(ch);
+}

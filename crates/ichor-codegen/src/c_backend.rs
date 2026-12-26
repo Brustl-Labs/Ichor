@@ -254,9 +254,45 @@ pub fn generate_c(mir: &MirProgram) -> String {
     }
     out.push('\n');
 
+    // Emit typed pthread trampolines for `spawn_scoped` and `spawn_detached`
+    let mut fn_param_tys: HashMap<String, Type> = HashMap::new();
+    for func in &mir.functions {
+        if let Some(&pid) = func.params.first() {
+            fn_param_tys.insert(func.name.clone(), func.locals[pid].ty.clone());
+        }
+    }
+    let mut emitted_tramps = std::collections::HashSet::new();
+    for func in &mir.functions {
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let MirStmt::Call { callee, .. } = stmt {
+                    let worker = callee
+                        .strip_prefix("sync_scope_spawn_typed::")
+                        .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"));
+                    if let Some(wname) = worker {
+                        if emitted_tramps.insert(wname.to_string()) {
+                            if let Some(pty) = fn_param_tys.get(wname) {
+                                let cty = c_type(pty);
+                                let _ = writeln!(
+                                    out,
+                                    "static void* __ichor_tramp_{}(void* __raw) {{",
+                                    wname
+                                );
+                                let _ = writeln!(out, "    {} __val = *({}*)__raw;", cty, cty);
+                                out.push_str("    free(__raw);\n");
+                                let _ = writeln!(out, "    ichor_fn_{}(__val);", wname);
+                                out.push_str("    return NULL;\n}\n\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Emit function bodies
     for func in &mir.functions {
-        emit_fn_body(&mut out, func, &struct_map, &extern_names);
+        emit_fn_body(&mut out, func, &struct_map, &extern_names, &fn_param_tys);
     }
 
     // Emit C main entry point calling ichor_fn_main
@@ -436,6 +472,7 @@ fn emit_fn_body(
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
+    fn_param_tys: &HashMap<String, Type>,
 ) {
     emit_fn_sig(out, func);
     out.push_str(" {\n");
@@ -455,7 +492,7 @@ fn emit_fn_body(
     for bb in &func.blocks {
         let _ = writeln!(out, "bb{}:;", bb.id);
         for stmt in &bb.stmts {
-            emit_stmt(out, stmt, func, structs, extern_names);
+            emit_stmt(out, stmt, func, structs, extern_names, fn_param_tys);
         }
         match &bb.terminator {
             Terminator::Goto(target) => {
@@ -523,6 +560,7 @@ fn emit_stmt(
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
+    fn_param_tys: &HashMap<String, Type>,
 ) {
     match stmt {
         MirStmt::Drop(lid) => {
@@ -537,6 +575,78 @@ fn emit_stmt(
                         "    _l{} = (uint64_t)(uintptr_t)&ichor_fn_{};",
                         d, target_fn
                     );
+                }
+                return;
+            }
+            if let Some(wname) = callee.strip_prefix("sync_scope_spawn_typed::") {
+                if args.len() == 2 {
+                    if let Some(pty) = fn_param_tys.get(wname) {
+                        let cty = c_type(pty);
+                        let _ = writeln!(
+                            out,
+                            "    {{ {}* __sbox = ({}*)malloc(sizeof({})); *__sbox = {}; ichor_sync_scope_spawn({}, __ichor_tramp_{}, (void*)__sbox); }}",
+                            cty,
+                            cty,
+                            cty,
+                            emit_operand(&args[1]),
+                            emit_operand(&args[0]),
+                            wname
+                        );
+                    }
+                }
+                return;
+            }
+            if let Some(wname) = callee.strip_prefix("sync_detached_spawn_typed::") {
+                if args.len() == 1 {
+                    if let Some(pty) = fn_param_tys.get(wname) {
+                        let cty = c_type(pty);
+                        let _ = writeln!(
+                            out,
+                            "    {{ {}* __dbox = ({}*)malloc(sizeof({})); *__dbox = {}; ichor_sync_thread_spawn_detached(__ichor_tramp_{}, (void*)__dbox); }}",
+                            cty,
+                            cty,
+                            cty,
+                            emit_operand(&args[0]),
+                            wname
+                        );
+                    }
+                }
+                return;
+            }
+            if callee == "sync_chan_send_boxed" {
+                if args.len() == 2 {
+                    let val_expr = emit_operand(&args[1]);
+                    let val_ty_opt = match &args[1] {
+                        Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
+                            func.locals.get(*lid).map(|l| &l.ty)
+                        }
+                        _ => None,
+                    };
+                    if let Some(vty) = val_ty_opt {
+                        let cty = c_type(vty);
+                        if let Some(d) = dest {
+                            let _ = writeln!(
+                                out,
+                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); *__cbox = {}; _l{} = ichor_sync_chan_send({}, (int64_t)(uintptr_t)__cbox); }}",
+                                cty,
+                                cty,
+                                cty,
+                                val_expr,
+                                d,
+                                emit_operand(&args[0])
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); *__cbox = {}; ichor_sync_chan_send({}, (int64_t)(uintptr_t)__cbox); }}",
+                                cty,
+                                cty,
+                                cty,
+                                val_expr,
+                                emit_operand(&args[0])
+                            );
+                        }
+                    }
                 }
                 return;
             }

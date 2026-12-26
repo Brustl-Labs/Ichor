@@ -835,6 +835,7 @@ fn transform_async_fn(
         name: frame_name,
         attrs: StructAttrs::default(),
         fields: frame_fields,
+        field_spans: HashMap::new(),
         span: frame_span,
     };
 

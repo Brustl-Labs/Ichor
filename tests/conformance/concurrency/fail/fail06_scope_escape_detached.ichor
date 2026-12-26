@@ -1,0 +1,12 @@
+// Conformance FAIL (E0604): Stack-borrowed reference `&local` inside `scope` cannot
+// escape into a detached thread (`spawn_detached`).
+fn reader(v: &i64) -> i64 {
+    return *v;
+}
+
+fn main() {
+    let local: i64 = 42;
+    scope {
+        spawn_detached(reader, &local);
+    }
+}

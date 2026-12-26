@@ -1,0 +1,12 @@
+// Conformance FAIL (E0604): Stack-borrowed reference inside `scope` cannot escape into
+// a global `static mut` variable.
+static mut ESCAPED_PTR: *const i64 = 0 as *const i64;
+
+fn main() {
+    scope {
+        let local: i64 = 99;
+        unsafe {
+            ESCAPED_PTR = &local as *const i64;
+        }
+    }
+}
