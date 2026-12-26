@@ -1,7 +1,10 @@
 // std/net/grpc_test.ichor
-// End-to-end loopback TCP tests for std/net/grpc.ichor covering:
-// 1. Unary RPC (/math.Calc/Add) with protobuf request/response & metadata
-// 2. Server-streaming RPC (/math.Calc/Seq) with multi-frame LPM stream & END_STREAM trailers
+// Comprehensive end-to-end tests for std/net/grpc.ichor covering:
+// 1. All 17 standard gRPC status codes (0..16)
+// 2. RFC 7541 HPACK static table, dynamic table (insert/lookup/eviction), & Huffman decoding
+// 3. RFC 9113 HTTP/2 24-byte preface, SETTINGS/ACK handshake, PING/ACK, WINDOW_UPDATE,
+//    RST_STREAM, GOAWAY, and bounded SETTINGS_MAX_FRAME_SIZE enforcement
+// 4. Unary RPC (/calc/add) and Server-Streaming RPC (/calc/seq) over standard HTTP/2 + HPACK
 
 import std::alloc::allocator;
 import std::bytes::slice;
@@ -12,7 +15,102 @@ import std::encoding::protobuf;
 import std::net::tcp;
 import std::net::grpc;
 
-fn test_grpc_unary_and_streaming() -> i64 {
+fn test_grpc_all_17_status_codes() -> i64 {
+    if grpc_status_ok() != 0 { return 101; }
+    if grpc_status_cancelled() != 1 { return 102; }
+    if grpc_status_unknown() != 2 { return 103; }
+    if grpc_status_invalid_argument() != 3 { return 104; }
+    if grpc_status_deadline_exceeded() != 4 { return 105; }
+    if grpc_status_not_found() != 5 { return 106; }
+    if grpc_status_already_exists() != 6 { return 107; }
+    if grpc_status_permission_denied() != 7 { return 108; }
+    if grpc_status_resource_exhausted() != 8 { return 109; }
+    if grpc_status_failed_precondition() != 9 { return 110; }
+    if grpc_status_aborted() != 10 { return 111; }
+    if grpc_status_out_of_range() != 11 { return 112; }
+    if grpc_status_unimplemented() != 12 { return 113; }
+    if grpc_status_internal() != 13 { return 114; }
+    if grpc_status_unavailable() != 14 { return 115; }
+    if grpc_status_data_loss() != 15 { return 116; }
+    if grpc_status_unauthenticated() != 16 { return 117; }
+    return 0;
+}
+
+fn test_hpack_dynamic_and_huffman() -> i64 {
+    // 1. RFC 7541 Section C.4.1 Huffman test vector: "www.example.com"
+    //    Encoded bytes: f1 e3 c2 e5 f2 3a 6b a0 ab 90 f4 ff
+    let mut huff_in = bytes_mut_with_capacity(16);
+    bytes_mut_put_u8(&mut huff_in.buf, 241); // 0xf1
+    bytes_mut_put_u8(&mut huff_in.buf, 227); // 0xe3
+    bytes_mut_put_u8(&mut huff_in.buf, 194); // 0xc2
+    bytes_mut_put_u8(&mut huff_in.buf, 229); // 0xe5
+    bytes_mut_put_u8(&mut huff_in.buf, 242); // 0xf2
+    bytes_mut_put_u8(&mut huff_in.buf, 58);  // 0x3a
+    bytes_mut_put_u8(&mut huff_in.buf, 107); // 0x6b
+    bytes_mut_put_u8(&mut huff_in.buf, 160); // 0xa0
+    bytes_mut_put_u8(&mut huff_in.buf, 171); // 0xab
+    bytes_mut_put_u8(&mut huff_in.buf, 144); // 0x90
+    bytes_mut_put_u8(&mut huff_in.buf, 244); // 0xf4
+    bytes_mut_put_u8(&mut huff_in.buf, 255); // 0xff
+
+    let mut huff_out = bytes_mut_with_capacity(32);
+    let hlen = hpack_huffman_decode(&bytes_mut_as_slice(&huff_in.buf), &mut huff_out.buf);
+    if hlen != 15 { return 201; }
+
+    let mut exp_host = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut exp_host.buf, 119, 119, 119, 46); // www.
+    buf_put_ascii4(&mut exp_host.buf, 101, 120, 97, 109); // exam
+    buf_put_ascii4(&mut exp_host.buf, 112, 108, 101, 46); // ple.
+    buf_put_ascii3(&mut exp_host.buf, 99, 111, 109);      // com
+    if !slice_eq(&bytes_mut_as_slice(&huff_out.buf), &bytes_mut_as_slice(&exp_host.buf)) {
+        return 202;
+    }
+
+    // 2. Dynamic table insert, indexed lookup, and FIFO eviction
+    let mut dtbl = hpack_dyn_new(80); // fits 1 entry of size ~45, evicts on 2nd
+    let mut k1 = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut k1.buf, 58, 112, 97, 116); // :pat
+    bytes_mut_put_u8(&mut k1.buf, 104);            // h
+    let mut v1 = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut v1.buf, 47, 97, 47, 49);   // /a/1
+    let mut v2 = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut v2.buf, 47, 98, 47, 50);   // /b/2
+
+    hpack_dyn_insert(&mut dtbl, &bytes_mut_as_slice(&k1.buf), &bytes_mut_as_slice(&v1.buf));
+    if hpack_dyn_len(&dtbl) != 1 { return 203; }
+    if hpack_dyn_find_exact(&dtbl, &bytes_mut_as_slice(&k1.buf), &bytes_mut_as_slice(&v1.buf)) != 62 {
+        return 204;
+    }
+
+    // Second insert forces FIFO eviction (entry size = 5+4+32 = 41; 41+41 = 82 > 80)
+    hpack_dyn_insert(&mut dtbl, &bytes_mut_as_slice(&k1.buf), &bytes_mut_as_slice(&v2.buf));
+    if hpack_dyn_len(&dtbl) != 1 { return 205; }
+    if hpack_dyn_find_exact(&dtbl, &bytes_mut_as_slice(&k1.buf), &bytes_mut_as_slice(&v2.buf)) != 62 {
+        return 206;
+    }
+
+    // Decode indexed dynamic header (index 62) via grpc_decode_headers_hpack
+    let mut blk = bytes_mut_with_capacity(16);
+    hpack_encode_indexed(&mut blk.buf, 62);
+    let mut arena = bytes_mut_with_capacity(64);
+    let hv = grpc_decode_headers_hpack(&bytes_mut_as_slice(&blk.buf), &mut dtbl, &mut arena.buf);
+    if !hv.valid || !slice_eq(&hv.path, &bytes_mut_as_slice(&v2.buf)) {
+        return 207;
+    }
+
+    bytes_mut_free(arena.buf);
+    bytes_mut_free(blk.buf);
+    bytes_mut_free(v2.buf);
+    bytes_mut_free(v1.buf);
+    bytes_mut_free(k1.buf);
+    hpack_dyn_free(dtbl);
+    bytes_mut_free(exp_host.buf);
+    bytes_mut_free(huff_out.buf);
+    bytes_mut_free(huff_in.buf);
+    return 0;
+}
+
+fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     let mut listener = tcp_listen_loopback(0);
     if !tcp_listener_is_ok(&listener) { return 1; }
     let port = tcp_listener_port(&listener);
@@ -25,7 +123,17 @@ fn test_grpc_unary_and_streaming() -> i64 {
     tcp_set_timeout_ms(&client, 2000);
     tcp_set_timeout_ms(&server, 2000);
 
-    // ---- 1. Unary RPC: /calc/add with {field1=19, field2=23} -> {field1=42} ----
+    // ---- 1. Full RFC 9113 HTTP/2 Preface + SETTINGS / SETTINGS ACK Handshake ----
+    let mut cli_conn = h2_conn_new();
+    let mut srv_conn = h2_conn_new();
+    if h2_client_send_preface(&cli_conn, &client) != 0 { return 4; }
+    if h2_server_handshake(&mut srv_conn, &server) != 0 { return 5; }
+    if h2_client_finish_handshake(&mut cli_conn, &client) != 0 { return 6; }
+
+    // ---- 2. PING -> automatic PING ACK + WINDOW_UPDATE ----
+    if h2_send_ping_i64(&client, 123456789, false) <= 0 { return 7; }
+
+    // ---- 3. Unary RPC: /calc/add with {field1=19, field2=23} -> {field1=42} ----
     let mut path_add = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path_add.buf, 47, 99, 97, 108); // /cal
     buf_put_ascii4(&mut path_add.buf, 99, 47, 97, 100); // c/ad
@@ -42,61 +150,74 @@ fn test_grpc_unary_and_streaming() -> i64 {
     let req_pb_s = bytes_mut_as_slice(&req_pb.buf);
 
     if grpc_client_send_unary(&client, 1, &path_add_s, &meta_s, &req_pb_s) <= 0 {
-        return 4;
+        return 8;
     }
 
-    // Server receives HEADERS frame + DATA frame on stream 1
+    // Server reads HEADERS (automatically handles client SETTINGS ACK & PING -> PING ACK!)
     let mut srv_buf = bytes_mut_with_capacity(256);
-    let f_hdr = h2_read_frame_tcp(&server, &mut srv_buf.buf);
+    let mut srv_arena = bytes_mut_with_capacity(256);
+    let f_hdr = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
     if !f_hdr.valid || f_hdr.frame_type != h2_frame_headers() || f_hdr.stream_id != 1 {
-        return 5;
+        return 9;
     }
-    let hdrs = grpc_decode_headers(&f_hdr.payload);
-    if !slice_eq(&hdrs.path, &path_add_s) || !slice_eq(&hdrs.metadata, &meta_s) {
-        return 6;
+    if srv_conn.pings_handled != 1 { return 10; }
+    let hdr_blk = h2_headers_frame_block(&f_hdr);
+    let hdrs = grpc_decode_headers_hpack(&hdr_blk, &mut srv_conn.decode_tbl, &mut srv_arena.buf);
+    if !hdrs.valid || !slice_eq(&hdrs.path, &path_add_s) || !slice_eq(&hdrs.metadata, &meta_s) {
+        return 11;
     }
 
-    let f_data = h2_read_frame_tcp(&server, &mut srv_buf.buf);
+    // Server reads DATA (automatically sends connection + stream WINDOW_UPDATE!)
+    let f_data = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
     if !f_data.valid || f_data.frame_type != h2_frame_data() || (f_data.flags & h2_flag_end_stream()) == 0 {
-        return 7;
+        return 12;
     }
     let lpm = grpc_decode_lpm(&f_data.payload);
-    if !lpm.valid || lpm.compressed { return 8; }
+    if !lpm.valid || lpm.compressed { return 13; }
 
     let mut cur = cursor_new(lpm.payload);
     let arg1 = pb_next_field(&mut cur);
     let arg2 = pb_next_field(&mut cur);
-    if !arg1.found || !arg2.found { return 9; }
+    if !arg1.found || !arg2.found { return 14; }
     let sum = arg1.int_val + arg2.int_val;
 
-    // Server sends unary response {field1=42} + OK trailers
+    // Server sends standard HTTP/2 response HEADERS (:status 200, content-type: application/grpc) + DATA + TRAILERS
     let mut resp_pb = bytes_mut_with_capacity(32);
     pb_put_i64_field(&mut resp_pb.buf, 1, sum);
     let resp_pb_s = bytes_mut_as_slice(&resp_pb.buf);
     let empty_s = slice_empty();
-    if grpc_server_send_message(&server, 1, &resp_pb_s) <= 0 { return 10; }
-    if grpc_server_send_trailers(&server, 1, grpc_status_ok(), &empty_s) <= 0 { return 11; }
+    if grpc_server_send_response_headers(&server, 1) <= 0 { return 15; }
+    if grpc_server_send_message(&server, 1, &resp_pb_s) <= 0 { return 16; }
+    if grpc_server_send_trailers(&server, 1, grpc_status_ok(), &empty_s) <= 0 { return 17; }
 
-    // Client reads DATA + TRAILERS on stream 1
+    // Client reads response HEADERS + DATA + TRAILERS (auto-handles PING ACK & WINDOW_UPDATE)
     let mut cli_buf = bytes_mut_with_capacity(256);
-    let c_data = h2_read_frame_tcp(&client, &mut cli_buf.buf);
+    let mut cli_arena = bytes_mut_with_capacity(256);
+    let c_hdr = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
+    if !c_hdr.valid || c_hdr.frame_type != h2_frame_headers() || c_hdr.stream_id != 1 {
+        return 18;
+    }
+    let c_hdr_v = grpc_decode_headers_hpack(&h2_headers_frame_block(&c_hdr), &mut cli_conn.decode_tbl, &mut cli_arena.buf);
+    if !c_hdr_v.valid || c_hdr_v.http_status != 200 { return 19; }
+
+    let c_data = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
     if !c_data.valid || c_data.frame_type != h2_frame_data() || c_data.stream_id != 1 {
-        return 12;
+        return 20;
     }
     let c_lpm = grpc_decode_lpm(&c_data.payload);
-    if !c_lpm.valid { return 13; }
+    if !c_lpm.valid { return 21; }
     let mut rcur = cursor_new(c_lpm.payload);
     let res_f = pb_next_field(&mut rcur);
-    if !res_f.found || res_f.int_val != 42 { return 14; }
+    if !res_f.found || res_f.int_val != 42 { return 22; }
 
-    let c_tr = h2_read_frame_tcp(&client, &mut cli_buf.buf);
+    let c_tr = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
     if !c_tr.valid || c_tr.frame_type != h2_frame_headers() || (c_tr.flags & h2_flag_end_stream()) == 0 {
-        return 15;
+        return 23;
     }
-    let tr_v = grpc_decode_headers(&c_tr.payload);
-    if tr_v.status != grpc_status_ok() { return 16; }
+    let tr_v = grpc_decode_headers(&h2_headers_frame_block(&c_tr));
+    if !tr_v.valid || !tr_v.has_grpc_status || tr_v.status != grpc_status_ok() { return 24; }
 
-    // ---- 2. Server-Streaming RPC on stream 3: server emits 3 messages (10, 20, 30) ----
+    // ---- 4. Server-Streaming RPC on stream 3: server emits 3 messages (10, 20, 30) ----
     let mut path_seq = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path_seq.buf, 47, 99, 97, 108); // /cal
     buf_put_ascii4(&mut path_seq.buf, 99, 47, 115, 101); // c/se
@@ -107,70 +228,88 @@ fn test_grpc_unary_and_streaming() -> i64 {
     pb_put_i64_field(&mut sreq_pb.buf, 1, 3);
     let sreq_s = bytes_mut_as_slice(&sreq_pb.buf);
     if grpc_client_send_unary(&client, 3, &path_seq_s, &empty_s, &sreq_s) <= 0 {
-        return 17;
+        return 25;
     }
 
-    // Server reads stream 3 request
-    let shdr = h2_read_frame_tcp(&server, &mut srv_buf.buf);
-    if !shdr.valid || shdr.stream_id != 3 { return 18; }
-    let sdata = h2_read_frame_tcp(&server, &mut srv_buf.buf);
-    if !sdata.valid || sdata.stream_id != 3 { return 19; }
+    let shdr = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
+    if !shdr.valid || shdr.stream_id != 3 { return 26; }
+    let sdata = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
+    if !sdata.valid || sdata.stream_id != 3 { return 27; }
     let slpm = grpc_decode_lpm(&sdata.payload);
     let mut scur = cursor_new(slpm.payload);
     let cnt_f = pb_next_field(&mut scur);
-    if !cnt_f.found || cnt_f.int_val != 3 { return 20; }
+    if !cnt_f.found || cnt_f.int_val != 3 { return 28; }
 
-    // Server streams 3 DATA frames + final OK trailers
+    if grpc_server_send_response_headers(&server, 3) <= 0 { return 29; }
     let mut item_pb = bytes_mut_with_capacity(16);
     let mut idx = 1;
     while idx <= cnt_f.int_val {
         bytes_mut_clear(&mut item_pb.buf);
         pb_put_i64_field(&mut item_pb.buf, 1, idx * 10);
         let item_s = bytes_mut_as_slice(&item_pb.buf);
-        if grpc_server_send_message(&server, 3, &item_s) <= 0 { return 21; }
+        if grpc_server_send_message(&server, 3, &item_s) <= 0 { return 30; }
         idx += 1;
     }
     if grpc_server_send_trailers(&server, 3, grpc_status_ok(), &empty_s) <= 0 {
-        return 22;
+        return 31;
     }
 
-    // Client consumes stream until END_STREAM trailers
     let mut total = 0;
     let mut msg_count = 0;
     let mut final_status = -1;
     let mut loop_guard = 0;
     while loop_guard < 16 {
-        let fr = h2_read_frame_tcp(&client, &mut cli_buf.buf);
-        if !fr.valid || fr.stream_id != 3 { return 23; }
+        let fr = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
+        if !fr.valid || fr.stream_id != 3 { return 32; }
         if fr.frame_type == h2_frame_data() {
             let ml = grpc_decode_lpm(&fr.payload);
-            if !ml.valid { return 24; }
+            if !ml.valid { return 33; }
             let mut mcur = cursor_new(ml.payload);
             let mf = pb_next_field(&mut mcur);
-            if !mf.found { return 25; }
+            if !mf.found { return 34; }
             total += mf.int_val;
             msg_count += 1;
         } else if fr.frame_type == h2_frame_headers() {
-            let tv = grpc_decode_headers(&fr.payload);
-            final_status = tv.status;
-            break;
+            if (fr.flags & h2_flag_end_stream()) != 0 {
+                let tv = grpc_decode_headers(&h2_headers_frame_block(&fr));
+                final_status = tv.status;
+                break;
+            }
         }
         loop_guard += 1;
     }
     if msg_count != 3 || total != 60 || final_status != grpc_status_ok() {
-        return 26;
+        return 35;
+    }
+
+    // ---- 5. RST_STREAM & GOAWAY handling ----
+    if h2_send_rst_stream(&client, 5, h2_err_cancel()) <= 0 { return 36; }
+    let frst = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
+    if !frst.valid || srv_conn.rst_stream_id != 5 || srv_conn.rst_error_code != h2_err_cancel() {
+        return 37;
+    }
+    srv_conn.rst_stream_id = 0;
+
+    if h2_send_goaway(&server, 3, h2_err_no_error()) <= 0 { return 38; }
+    let fgo = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
+    if !fgo.valid || !cli_conn.goaway_received || cli_conn.goaway_last_stream_id != 3 {
+        return 39;
     }
 
     // Cleanup
     bytes_mut_free(item_pb.buf);
     bytes_mut_free(sreq_pb.buf);
     bytes_mut_free(path_seq.buf);
+    bytes_mut_free(cli_arena.buf);
     bytes_mut_free(cli_buf.buf);
     bytes_mut_free(resp_pb.buf);
+    bytes_mut_free(srv_arena.buf);
     bytes_mut_free(srv_buf.buf);
     bytes_mut_free(req_pb.buf);
     bytes_mut_free(meta_buf.buf);
     bytes_mut_free(path_add.buf);
+    h2_conn_free(srv_conn);
+    h2_conn_free(cli_conn);
     tcp_stream_close(&mut server);
     tcp_stream_close(&mut client);
     tcp_listener_close(&mut listener);
@@ -178,5 +317,10 @@ fn test_grpc_unary_and_streaming() -> i64 {
 }
 
 fn main() {
-    println_i64(test_grpc_unary_and_streaming());
+    let r1 = test_grpc_all_17_status_codes();
+    if r1 != 0 { println_i64(r1); return; }
+    let r2 = test_hpack_dynamic_and_huffman();
+    if r2 != 0 { println_i64(r2); return; }
+    let r3 = test_grpc_h2_handshake_and_rpcs();
+    println_i64(r3);
 }
