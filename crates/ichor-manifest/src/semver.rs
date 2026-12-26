@@ -21,16 +21,34 @@ impl Version {
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
-        let trimmed = s.trim().strip_prefix('v').unwrap_or(s.trim());
-        // Strip build metadata (+...)
-        let core_and_pre = trimmed.split('+').next().unwrap_or(trimmed);
+        if s.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid semver `{}`: control characters are not allowed", s));
+        }
+        let trimmed = s.trim();
+        let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+        // Validate and strip build metadata (+...)
+        let core_and_pre = match trimmed.split_once('+') {
+            Some((before_plus, build_meta)) => {
+                validate_semver_suffix(build_meta, "build metadata", s)?;
+                before_plus
+            }
+            None => trimmed,
+        };
         let (core, pre) = match core_and_pre.split_once('-') {
-            Some((c, p)) => (c, Some(p.to_string())),
+            Some((c, p)) => {
+                validate_semver_suffix(p, "prerelease", s)?;
+                (c, Some(p.to_string()))
+            }
             None => (core_and_pre, None),
         };
         let parts: Vec<&str> = core.split('.').collect();
         if parts.is_empty() || parts.len() > 3 {
             return Err(format!("invalid semver `{}`", s));
+        }
+        for part in &parts {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid semver `{}`", s));
+            }
         }
         let major = parts[0]
             .parse::<u64>()
@@ -56,6 +74,33 @@ impl Version {
             pre,
         })
     }
+}
+
+fn validate_semver_suffix(suffix: &str, kind: &str, full: &str) -> Result<(), String> {
+    if suffix.is_empty() {
+        return Err(format!("empty {} segment in semver `{}`", kind, full));
+    }
+    if suffix.contains("..") || suffix.contains('/') || suffix.contains('\\') {
+        return Err(format!(
+            "invalid {} segment in semver `{}`: path traversal characters are not allowed",
+            kind, full
+        ));
+    }
+    for ident in suffix.split('.') {
+        if ident.is_empty() {
+            return Err(format!(
+                "empty dot-separated identifier in {} segment of semver `{}`",
+                kind, full
+            ));
+        }
+        if !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!(
+                "invalid character in {} segment of semver `{}`: only ASCII alphanumerics, `.`, and `-` are allowed",
+                kind, full
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for Version {
@@ -334,5 +379,48 @@ mod tests {
         let (name, req) = parse_pkg_spec("http-client@^1.2").unwrap();
         assert_eq!(name, "http-client");
         assert_eq!(req.as_deref(), Some("^1.2"));
+    }
+
+    #[test]
+    fn semver_rejects_traversal_and_invalid_suffixes() {
+        let valid = [
+            "0.1.0",
+            "v1.2.3",
+            "1.0.0-alpha.1",
+            "1.0.0-rc.1+build.42",
+            "1.0.0-beta-2+sha-deadbeef",
+        ];
+        for v in valid {
+            assert!(Version::parse(v).is_ok(), "expected valid semver `{}`", v);
+        }
+
+        let invalid = [
+            "1.0.0-../../pwn",
+            "1.0.0+../../pwn",
+            "1.0.0-a/b",
+            "1.0.0-a\\b",
+            "1.0.0+a/b",
+            "1.0.0+a\\b",
+            "1.0.0-a..b",
+            "1.0.0+a..b",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-.alpha",
+            "1.0.0-alpha.",
+            "1.0.0+.build",
+            "1.0.0+build.",
+            "1.0.0-alpha+build+extra",
+            "1.0.0-alpha\n",
+            "1.0.0\r\n",
+            "+1.0.0",
+            "1.0.0-alpha beta",
+        ];
+        for v in invalid {
+            assert!(
+                Version::parse(v).is_err(),
+                "expected semver `{}` to be rejected",
+                v
+            );
+        }
     }
 }
