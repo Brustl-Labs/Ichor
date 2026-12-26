@@ -2515,11 +2515,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let req = read_full_http_request(&mut stream);
             let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
             let _ = stream.write_all(resp);
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             req
         });
         let ok_loopback = publish_to_registry_with_http_policy(
@@ -2626,6 +2626,47 @@ srv.handle_request()
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn read_full_http_request(stream: &mut TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end: Option<usize> = None;
+        let mut content_length: usize = 0;
+
+        loop {
+            if let Some(end) = header_end {
+                if raw.len() >= end + content_length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            header_end = Some(end);
+                            let header_str = String::from_utf8_lossy(&raw[..pos]);
+                            for line in header_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            content_length = len;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let end = header_end.unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..end]).to_string()
+    }
+
     #[test]
     fn http_helpers_reject_crlf_and_enforce_response_size_cap() {
         // 1. CRLF injection rejected in host, path, and metadata header
@@ -2642,8 +2683,7 @@ srv.handle_request()
         let server = thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
+                    let _ = read_full_http_request(&mut stream);
                     let body = vec![b'X'; 4096];
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2651,6 +2691,7 @@ srv.handle_request()
                     );
                     let _ = stream.write_all(header.as_bytes());
                     let _ = stream.write_all(&body);
+                    let _ = stream.flush();
                 }
             }
         });
