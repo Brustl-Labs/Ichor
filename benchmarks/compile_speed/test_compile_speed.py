@@ -319,6 +319,45 @@ class TestCsvAndEndToEnd(unittest.TestCase):
                 rows = list(csv.DictReader(fh))
             self.assertEqual(len(rows), 4)
 
+    def test_workflow_upload_artifact_name_valid_for_pr_and_slash_branches(self) -> None:
+        workflow_path = REPO_ROOT / ".github" / "workflows" / "compile-speed-benchmark.yml"
+        content = workflow_path.read_text(encoding="utf-8")
+
+        # Locate the upload-artifact step and extract its `name:` input.
+        import re
+
+        match = re.search(
+            r"uses:\s*actions/upload-artifact@[^\n]+\n\s*with:\s*\n\s*name:\s*([^\n]+)",
+            content,
+        )
+        self.assertIsNotNone(match, "Expected actions/upload-artifact step with a `name:` input")
+        assert match is not None
+        template = match.group(1).strip().strip("'\"")
+
+        # Simulate GitHub Actions expression evaluation on a pull_request event
+        # (where github.ref_name is "<pr>/merge" and branch names may contain "/").
+        gh_context = {
+            "github.ref_name": "8/merge",
+            "github.ref": "refs/pull/8/merge",
+            "github.head_ref": "stitch/ci-compile-speed-benchmark",
+            "github.event_name": "pull_request",
+            "github.run_id": "51917735782",
+            "github.run_attempt": "1",
+            "github.sha": "3481a0214c9baa8cb544411a97390417c6f3c3ed",
+        }
+        rendered = re.sub(
+            r"\$\{\{\s*([^}\s]+)\s*\}\}",
+            lambda m: gh_context.get(m.group(1), m.group(0)),
+            template,
+        )
+        invalid_chars = set('":<>|*?\r\n\\/')
+        bad_chars = [ch for ch in rendered if ch in invalid_chars]
+        self.assertEqual(
+            bad_chars,
+            [],
+            f"Artifact name {rendered!r} (from {template!r}) contains invalid characters: {bad_chars}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
