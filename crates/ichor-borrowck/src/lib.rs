@@ -226,6 +226,33 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn type_contains_ref(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.type_contains_ref_inner(ty, &mut visited)
+    }
+
+    fn type_contains_ref_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Ref { .. } => true,
+            Type::Box(inner) => self.type_contains_ref_inner(inner, visited),
+            Type::Array { elem, .. } => self.type_contains_ref_inner(elem, visited),
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                if let Some(sinfo) = self.typed.structs.get(name) {
+                    for (_, fty) in &sinfo.fields {
+                        if self.type_contains_ref_inner(fty, visited) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn check_fn(&mut self, f: &FnDef) {
         if let Some(sig) = self.typed.functions.get(&f.name) {
             for (idx, (name, mutable, ty)) in sig.params.iter().enumerate() {
@@ -1068,7 +1095,7 @@ impl<'a> BorrowChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(arg);
-                if matches!(arg_ty, Type::Ref { .. }) || !origins.is_empty() {
+                if self.type_contains_ref(&arg_ty) || !origins.is_empty() {
                     let mut diag = Diagnostic::error(
                         "E0604",
                         "borrowed reference cannot escape into detached task `spawn_detached`: detached thread may outlive the borrowed value",
@@ -1124,7 +1151,7 @@ impl<'a> BorrowChecker<'a> {
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(val_arg);
-                if matches!(val_ty, Type::Ref { .. }) || !origins.is_empty() {
+                if self.type_contains_ref(&val_ty) || !origins.is_empty() {
                     let mut diag = Diagnostic::error(
                         "E0604",
                         "borrowed reference cannot escape through channel `chan_send`: receiver may outlive the borrowed value",

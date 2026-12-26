@@ -842,7 +842,20 @@ impl<'a> MirBuilder<'a> {
                 self.push_stmt(MirStmt::Assign(place, Rvalue::Use(val)));
             }
             StmtKind::Expr(e) => {
-                self.lower_expr(e);
+                let val = self.lower_expr(e);
+                let ty = self
+                    .typed
+                    .expr_types
+                    .get(&e.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                if ty.needs_drop(&self.typed.structs) {
+                    if let Operand::Copy(Place::Local(tmp)) | Operand::Move(tmp) = val {
+                        if !self.live_drops.get(&tmp).copied().unwrap_or(false) {
+                            self.push_stmt(MirStmt::Drop(tmp));
+                        }
+                    }
+                }
             }
             StmtKind::If {
                 cond,
