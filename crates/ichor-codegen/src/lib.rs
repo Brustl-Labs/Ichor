@@ -109,7 +109,7 @@ impl Default for CodegenOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             lto: LtoMode::None,
             pgo: PgoMode::None,
             target: TargetConfig::default(),
@@ -341,4 +341,16 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codegen_options_default_uses_opt0_and_auto_backend() {
+        let opts = CodegenOptions::default();
+        assert_eq!(opts.backend, Backend::Auto);
+        assert_eq!(opts.opt_level, 0);
+    }
 }

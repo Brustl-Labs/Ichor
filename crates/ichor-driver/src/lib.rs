@@ -147,7 +147,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             backend: Backend::Auto,
-            opt_level: 2,
+            opt_level: 0,
             emit: EmitKind::Binary,
             output_path: None,
             cache_dir: None,
