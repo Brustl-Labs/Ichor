@@ -180,6 +180,7 @@ pub struct StructInfo {
 #[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
+    pub is_async: bool,
     pub params: Vec<(String, bool, Type)>,
     pub return_type: Type,
     pub multiversion: Option<Vec<String>>,
@@ -443,6 +444,7 @@ fn check_program_impl(
                 f.name.clone(),
                 FnSig {
                     name: f.name.clone(),
+                    is_async: f.is_async,
                     params,
                     return_type,
                     multiversion,
@@ -652,6 +654,7 @@ struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
     functions: &'a HashMap<String, FnSig>,
     expected_return: Type,
+    in_async_fn: bool,
     return_type_span: Option<Span>,
     scopes: Vec<HashMap<String, Type>>,
     expr_types: HashMap<usize, Type>,
@@ -665,14 +668,15 @@ impl<'a> FnChecker<'a> {
         functions: &'a HashMap<String, FnSig>,
         fn_name: &str,
     ) -> Self {
-        let expected_return = functions
+        let (expected_return, in_async_fn) = functions
             .get(fn_name)
-            .map(|s| s.return_type.clone())
-            .unwrap_or(Type::Unit);
+            .map(|s| (s.return_type.clone(), s.is_async))
+            .unwrap_or((Type::Unit, false));
         Self {
             structs,
             functions,
             expected_return,
+            in_async_fn,
             return_type_span: None,
             scopes: vec![HashMap::new()],
             expr_types: HashMap::new(),
@@ -1312,6 +1316,34 @@ impl<'a> FnChecker<'a> {
                     Err(e) => {
                         self.errors.push(e);
                         from_ty
+                    }
+                }
+            }
+            ExprKind::Await(inner) => {
+                if !self.in_async_fn {
+                    self.errors.push(Diagnostic::error(
+                        "E0260",
+                        "`await` is only allowed inside an `async fn`",
+                        expr.span,
+                    ));
+                }
+                let fut_ty = self.check_expr(inner, None);
+                match &fut_ty {
+                    Type::Struct(s) if s == "__YieldNow" => Type::Unit,
+                    Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+                        let target_fn = &s["__AsyncFrame_".len()..];
+                        self.functions
+                            .get(target_fn)
+                            .map(|sig| sig.return_type.clone())
+                            .unwrap_or(Type::Unit)
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0261",
+                            format!("cannot `await` value of non-Future type `{}`", other),
+                            inner.span,
+                        ));
+                        Type::Unit
                     }
                 }
             }
@@ -2638,6 +2670,215 @@ impl<'a> FnChecker<'a> {
                 );
                 return Type::I64;
             }
+            // Stackless async/await & function pointer intrinsics
+            "yield_now" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Struct("__YieldNow".to_string());
+            }
+            "block_on" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`block_on` expects 1 future argument, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let fut_ty = self.check_expr(&args[0], None);
+                match &fut_ty {
+                    Type::Struct(s) if s == "__YieldNow" => return Type::Unit,
+                    Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+                        let target_fn = &s["__AsyncFrame_".len()..];
+                        return self
+                            .functions
+                            .get(target_fn)
+                            .map(|sig| sig.return_type.clone())
+                            .unwrap_or(Type::Unit);
+                    }
+                    other => {
+                        self.errors.push(Diagnostic::error(
+                            "E0262",
+                            format!("`block_on` expects an async Future, found `{}`", other),
+                            args[0].span,
+                        ));
+                        return Type::Unit;
+                    }
+                }
+            }
+            "async_frame_size" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`async_frame_size` expects 1 async fn name, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::I64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(fn_name) => {
+                        match self.functions.get(fn_name) {
+                            Some(sig) if sig.is_async => {}
+                            Some(_) => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0263",
+                                    format!("`{}` is not an `async fn`", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                            None => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0227",
+                                    format!("undefined async function `{}`", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`async_frame_size` expects an `async fn` identifier",
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::I64;
+            }
+            "fn_addr" => {
+                if args.len() != 1 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`fn_addr` expects 1 function name, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::U64;
+                }
+                match &args[0].kind {
+                    ExprKind::Ident(fn_name) => {
+                        if let Some(sig) = self.functions.get(fn_name) {
+                            if sig.is_async {
+                                self.errors.push(Diagnostic::error(
+                                    "E0264",
+                                    format!("cannot take raw `fn_addr` of async fn `{}` directly", fn_name),
+                                    args[0].span,
+                                ));
+                            }
+                        } else {
+                            self.errors.push(Diagnostic::error(
+                                "E0227",
+                                format!("undefined function `{}` in `fn_addr`", fn_name),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.errors.push(Diagnostic::error(
+                            "E0226",
+                            "`fn_addr` expects a function identifier",
+                            args[0].span,
+                        ));
+                    }
+                }
+                return Type::U64;
+            }
+            // Isolated std/sync atomic, mutex, barrier, semaphore, latch, channel intrinsics
+            "sync_cache_line_size" | "sync_hw_concurrency" | "task_rt_monotonic_ns" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::I64;
+            }
+            "sync_cpu_relax" | "sync_thread_yield" | "task_rt_yield_now" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Unit;
+            }
+            "sync_sleep_ns" | "sync_atomic_fence" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_create" | "sync_mutex_create" | "sync_barrier_create"
+            | "sync_sem_create" | "sync_latch_create" | "sync_chan_bounded_create"
+            | "task_rt_create" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                return Type::U64;
+            }
+            "sync_chan_unbounded_create" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::U64;
+            }
+            "sync_atomic_destroy" | "sync_mutex_destroy" | "sync_mutex_lock"
+            | "sync_mutex_unlock" | "sync_barrier_destroy" | "sync_sem_destroy"
+            | "sync_sem_acquire" | "sync_latch_destroy" | "sync_latch_count_down"
+            | "sync_latch_wait" | "sync_chan_destroy" | "sync_chan_close"
+            | "task_rt_destroy" | "task_rt_cancel" | "task_rt_handle_destroy"
+            | "task_rt_cancel_token_cancel" | "task_rt_cancel_token_destroy" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_load" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_atomic_store" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_atomic_fetch_add" | "sync_atomic_fetch_sub" | "sync_atomic_swap"
+            | "sync_atomic_fetch_and" | "sync_atomic_fetch_or" | "sync_atomic_fetch_xor" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_atomic_cas" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                return Type::Bool;
+            }
+            "sync_mutex_try_lock" | "sync_barrier_wait" | "sync_sem_try_acquire"
+            | "sync_latch_try_wait" | "sync_chan_is_closed" | "task_rt_is_cancelled"
+            | "task_rt_cancel_token_is_cancelled" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::Bool;
+            }
+            "task_rt_current_cancelled" | "task_rt_coop_tick" => {
+                self.check_builtin_args(callee, args, &[], span);
+                return Type::Bool;
+            }
+            "sync_mutex_get" | "sync_sem_available" | "sync_latch_count" | "sync_chan_len"
+            | "task_rt_worker_count" | "task_rt_steal_count" | "task_rt_join" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::I64;
+            }
+            "sync_mutex_set" | "sync_sem_release" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::Unit;
+            }
+            "sync_chan_send" | "sync_chan_try_send" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                return Type::I64;
+            }
+            "sync_chan_recv" | "sync_chan_try_recv" | "task_rt_try_join" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
+                return Type::I64;
+            }
+            "task_rt_cancel_token_create" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_spawn" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
+                return Type::U64;
+            }
+            "task_rt_spawn_with_cancel" | "task_rt_spawn_poll" | "task_rt_spawn_blocking" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::U64, Type::U64],
+                    span,
+                );
+                return Type::U64;
+            }
             _ => {}
         }
 
@@ -2704,7 +2945,11 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        sig.return_type.clone()
+        if sig.is_async {
+            Type::Struct(format!("__AsyncFrame_{}", sig.name))
+        } else {
+            sig.return_type.clone()
+        }
     }
 
     fn check_builtin_args(

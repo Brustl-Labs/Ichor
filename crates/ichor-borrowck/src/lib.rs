@@ -885,7 +885,10 @@ impl<'a> BorrowChecker<'a> {
         args: &[Expr],
         holder: Option<&str>,
     ) -> BTreeSet<Origin> {
-        if matches!(callee, "size_of" | "align_of" | "offset_of") {
+        if matches!(
+            callee,
+            "size_of" | "align_of" | "offset_of" | "fn_addr" | "async_frame_size"
+        ) {
             return BTreeSet::new();
         }
         let sig = self.typed.functions.get(callee).cloned();
@@ -1171,7 +1174,9 @@ impl<'a> BorrowChecker<'a> {
                     self.errors.push(e);
                 }
             }
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Await(inner) => {
                 self.check_expr(inner, false);
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -1443,6 +1448,7 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         | ExprKind::Borrow { expr: e, .. }
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Await(e)
         | ExprKind::FieldAccess { base: e, .. }
         | ExprKind::ArrayRepeat { value: e, .. } => collect_expr_uses(e, out),
         ExprKind::Binary { lhs, rhs, .. } => {

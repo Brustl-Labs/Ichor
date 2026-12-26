@@ -1,0 +1,54 @@
+// std/sync/cache_padded.ichor
+// Cache-line-aligned wrappers (`@align(64)`) to prevent false sharing across CPU cores.
+
+import std::sync::atomic;
+
+@align(64)
+struct CachePaddedI64 {
+    value: i64,
+}
+
+@align(64)
+struct CachePaddedAtomic {
+    handle: u64,
+}
+
+fn cache_line_size() -> i64 {
+    return sync_cache_line_size();
+}
+
+fn cache_padded_i64_new(v: i64) -> CachePaddedI64 {
+    return CachePaddedI64 { value: v };
+}
+
+fn cache_padded_i64_get(c: &CachePaddedI64) -> i64 {
+    return c.value;
+}
+
+fn cache_padded_i64_set(c: &mut CachePaddedI64, v: i64) {
+    c.value = v;
+}
+
+fn cache_padded_atomic_new(init: i64) -> CachePaddedAtomic {
+    return CachePaddedAtomic { handle: sync_atomic_create(init) };
+}
+
+fn cache_padded_atomic_load(c: &CachePaddedAtomic, order: i64) -> i64 {
+    return sync_atomic_load(c.handle, order);
+}
+
+fn cache_padded_atomic_store(c: &CachePaddedAtomic, val: i64, order: i64) {
+    sync_atomic_store(c.handle, val, order);
+}
+
+fn cache_padded_atomic_fetch_add(c: &CachePaddedAtomic, delta: i64, order: i64) -> i64 {
+    return sync_atomic_fetch_add(c.handle, delta, order);
+}
+
+fn cache_padded_atomic_raw(c: &CachePaddedAtomic) -> u64 {
+    return c.handle;
+}
+
+fn cache_padded_atomic_free(c: CachePaddedAtomic) {
+    sync_atomic_destroy(c.handle);
+}

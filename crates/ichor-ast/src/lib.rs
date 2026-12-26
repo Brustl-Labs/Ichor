@@ -61,6 +61,7 @@ pub struct Attribute {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub attrs: Vec<Attribute>,
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
@@ -194,6 +195,7 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    Await(Box<Expr>),
     /// Poisoned expression node emitted during parser error recovery.
     Error,
 }

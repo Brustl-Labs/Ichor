@@ -141,6 +141,11 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0240", 240, "incompatible_soa_repr", "`@layout(SoA)` cannot be combined with explicit `@repr(...)`", DiagnosticCategory::Type),
     err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
     err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),
+    err("E0260", 260, "await_outside_async_fn", "`await` is only allowed inside an `async fn`", DiagnosticCategory::Type),
+    err("E0261", 261, "await_non_future", "Cannot `await` a value of non-Future type", DiagnosticCategory::Type),
+    err("E0262", 262, "block_on_non_future", "`block_on` expects an async Future value", DiagnosticCategory::Type),
+    err("E0263", 263, "async_frame_size_non_async", "`async_frame_size` requires an `async fn` target", DiagnosticCategory::Type),
+    err("E0264", 264, "fn_addr_async_fn", "Cannot take raw `fn_addr` of an `async fn` directly", DiagnosticCategory::Type),
 
     // --- Ownership & Borrow Checking (E0301..E0313) ---
     err("E0301", 301, "use_after_move", "Use or borrow of a moved value", DiagnosticCategory::Ownership),

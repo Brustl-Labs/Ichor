@@ -1,0 +1,527 @@
+// benchmarks/scheduler_eval/scheduler_eval.ichor
+// Reproducible 16-workload scheduler evaluation suite parallel to anomalyco/blood's
+// `bench/scheduler-eval` (w1-w8 core workloads + w9-w16 robustness scenarios).
+//
+// Prints 18 integer lines on success:
+//   Line  1..16: elapsed_ns for w1..w16 (positive integer; -1 indicates failure)
+//   Line 17:     w3_steal_count (verified work-stealing transfers across workers)
+//   Line 18:     0 (overall exit/pass status)
+
+import std::sync;
+import std::tasks;
+
+// ---- Helpers & worker functions ----
+
+fn w1_light_task(arg: u64) -> i64 {
+    let x = arg as i64;
+    return (x * 3 + 1) & 1023;
+}
+
+// w2: Recursive fork-join binary tree on M:N executor (tests worker-assisted join!)
+fn w2_fork_join(arg: u64) -> i64 {
+    let exec_h = mem_read_u64(arg, 0);
+    let depth = mem_read_i64(arg, 1);
+    if depth <= 0 {
+        return 1;
+    }
+    let left_arg = mem_alloc(16, 8);
+    mem_write_u64(left_arg, 0, exec_h);
+    mem_write_i64(left_arg, 1, depth - 1);
+
+    let right_arg = mem_alloc(16, 8);
+    mem_write_u64(right_arg, 0, exec_h);
+    mem_write_i64(right_arg, 1, depth - 1);
+
+    let hl = task_rt_spawn(exec_h, fn_addr(w2_fork_join), left_arg);
+    let hr = task_rt_spawn(exec_h, fn_addr(w2_fork_join), right_arg);
+    let rl = task_rt_join(hl);
+    let rr = task_rt_join(hr);
+    task_rt_handle_destroy(hl);
+    task_rt_handle_destroy(hr);
+    mem_dealloc(left_arg, 16, 8);
+    mem_dealloc(right_arg, 16, 8);
+    return rl + rr;
+}
+
+// w3: Unbalanced work-stealing (single producer worker spawns 256 compute tasks)
+fn w3_compute_leaf(arg: u64) -> i64 {
+    let mut s = (arg as i64) + 17;
+    let mut i = 0;
+    while i < 800 {
+        s = (s * 1103515245 + 12345) & 2147483647;
+        i += 1;
+    }
+    return s & 255;
+}
+
+fn w3_unbalanced_root(arg: u64) -> i64 {
+    let exec_h = arg;
+    let handles = mem_alloc(256 * 8, 8);
+    let mut i = 0;
+    while i < 256 {
+        let h = task_rt_spawn(exec_h, fn_addr(w3_compute_leaf), i as u64);
+        mem_write_u64(handles, i, h);
+        i += 1;
+    }
+    let mut sum = 0;
+    i = 0;
+    while i < 256 {
+        let h = mem_read_u64(handles, i);
+        sum = sum + task_rt_join(h);
+        task_rt_handle_destroy(h);
+        i += 1;
+    }
+    mem_dealloc(handles, 256 * 8, 8);
+    return sum;
+}
+
+// w4: Bounded channel ping-pong
+fn w4_pong_worker(arg: u64) -> i64 {
+    let ping_ch = mem_read_u64(arg, 0);
+    let pong_ch = mem_read_u64(arg, 1);
+    let rounds = mem_read_i64(arg, 2);
+    let slot = mem_alloc(8, 8);
+    let mut i = 0;
+    while i < rounds {
+        if sync_chan_recv(ping_ch, slot) != 0 { break; }
+        let v = mem_read_i64(slot, 0);
+        sync_chan_send(pong_ch, v + 1);
+        i += 1;
+    }
+    mem_dealloc(slot, 8, 8);
+    return i;
+}
+
+// w5: Long-running blocking server + short concurrent tasks (no fixed-pool starvation)
+fn w5_blocking_server(arg: u64) -> i64 {
+    sync_latch_wait(arg);
+    return 1;
+}
+
+// w6: MPMC bounded channel pipeline
+fn w6_producer(arg: u64) -> i64 {
+    let ch = mem_read_u64(arg, 0);
+    let count = mem_read_i64(arg, 1);
+    let mut i = 0;
+    while i < count {
+        if sync_chan_send(ch, i + 1) != 0 { return -1; }
+        i += 1;
+    }
+    return count;
+}
+
+fn w6_consumer(arg: u64) -> i64 {
+    let ch = mem_read_u64(arg, 0);
+    let count = mem_read_i64(arg, 1);
+    let slot = mem_alloc(8, 8);
+    let mut sum = 0;
+    let mut i = 0;
+    while i < count {
+        if sync_chan_recv(ch, slot) != 0 { mem_dealloc(slot, 8, 8); return -1; }
+        sum = sum + mem_read_i64(slot, 0);
+        i += 1;
+    }
+    mem_dealloc(slot, 8, 8);
+    return sum;
+}
+
+// w7: CachePadded atomic contention
+fn w7_atomic_worker(arg: u64) -> i64 {
+    let mut i = 0;
+    while i < 10000 {
+        sync_atomic_fetch_add(arg, 1, ordering_acq_rel());
+        i += 1;
+    }
+    return 1;
+}
+
+// w8: Barrier + Latch phased sync
+fn w8_barrier_worker(arg: u64) -> i64 {
+    let bar = mem_read_u64(arg, 0);
+    let latch = mem_read_u64(arg, 1);
+    let mut p = 0;
+    while p < 25 {
+        sync_barrier_wait(bar);
+        p += 1;
+    }
+    sync_latch_count_down(latch);
+    return 1;
+}
+
+// w9: Scope cancellation cascade
+fn w9_fail_task(arg: u64) -> i64 {
+    let _ = arg;
+    sleep_ns(1000000);
+    return -9;
+}
+
+fn w9_sibling_task(arg: u64) -> i64 {
+    let mut i = 0;
+    while i < 500 {
+        if task_is_current_cancelled() {
+            sync_atomic_fetch_add(arg, 1, ordering_acq_rel());
+            return -125;
+        }
+        sleep_ns(500000);
+        i += 1;
+    }
+    return 0;
+}
+
+// w10 & w11: Race & Timeout branches
+fn w10_fast(arg: u64) -> i64 {
+    let _ = arg;
+    sleep_ns(500000);
+    return 101;
+}
+
+fn w10_slow(arg: u64) -> i64 {
+    let _ = arg;
+    let mut i = 0;
+    while i < 400 {
+        if task_is_current_cancelled() { return -125; }
+        sleep_ns(500000);
+        i += 1;
+    }
+    return 202;
+}
+
+// w12: Cooperative yield fairness
+fn w12_coop_heavy(arg: u64) -> i64 {
+    let mut acc = arg as i64;
+    let mut yields = 0;
+    let mut i = 0;
+    while i < 1000 {
+        acc = (acc * 1103515245 + 12345) & 2147483647;
+        if coop_should_yield() {
+            task_yield_now();
+            yields += 1;
+        }
+        i += 1;
+    }
+    return yields + (acc & 1);
+}
+
+// w13: 10,000 stackless pollable tasks (zero per-task OS stack)
+fn w13_stackless_poll(state_ptr: u64) -> i64 {
+    let step = mem_read_i64(state_ptr, 0);
+    if step < 2 {
+        mem_write_i64(state_ptr, 0, step + 1);
+        return 0; // Pending
+    }
+    return 1; // Ready
+}
+
+// w14: Semaphore-throttled pool
+fn w14_sem_task(arg: u64) -> i64 {
+    let sem = mem_read_u64(arg, 0);
+    let active = mem_read_u64(arg, 1);
+    let viol = mem_read_u64(arg, 2);
+    sync_sem_acquire(sem);
+    let cur = sync_atomic_fetch_add(active, 1, ordering_acq_rel()) + 1;
+    if cur > 3 {
+        sync_atomic_fetch_add(viol, 1, ordering_acq_rel());
+    }
+    let mut k = 0;
+    let mut s = 1;
+    while k < 200 {
+        s = (s * 3 + 1) & 1023;
+        k += 1;
+    }
+    sync_atomic_fetch_sub(active, 1, ordering_acq_rel());
+    sync_sem_release(sem, 1);
+    return s;
+}
+
+// w16: Compiler-lowered stackless async fn mixed with executor
+async fn w16_async_step(x: i64) -> i64 {
+    let a = x + 7;
+    await yield_now();
+    return a * 3;
+}
+
+fn main() {
+    let mut failed = 0;
+
+    // ---- w1: Task spawn & join throughput (4,000 tasks) ----
+    let exec = executor_new(4);
+    let t1 = monotonic_ns();
+    let mut sc1 = scope_new(&exec);
+    let mut i = 0;
+    while i < 4000 {
+        scope_spawn(&mut sc1, fn_addr(w1_light_task), i as u64);
+        i += 1;
+    }
+    let jr1 = scope_join_all(sc1);
+    let w1_ns = monotonic_ns() - t1;
+    if !jr1.ok || jr1.completed != 4000 { failed = 1; }
+    println_i64(w1_ns);
+
+    // ---- w2: Parallel fork-join tree (depth 8 -> 256 leaves) ----
+    let t2 = monotonic_ns();
+    let w2_arg = mem_alloc(16, 8);
+    mem_write_u64(w2_arg, 0, executor_raw(&exec));
+    mem_write_i64(w2_arg, 1, 8);
+    let h2 = executor_spawn(&exec, fn_addr(w2_fork_join), w2_arg);
+    let w2_res = task_join(&h2);
+    task_handle_free(h2);
+    mem_dealloc(w2_arg, 16, 8);
+    let w2_ns = monotonic_ns() - t2;
+    if w2_res != 256 { failed = 2; }
+    println_i64(w2_ns);
+
+    // ---- w3: Unbalanced work-stealing ----
+    let steals_before = executor_steal_count(&exec);
+    let t3 = monotonic_ns();
+    let h3 = executor_spawn(&exec, fn_addr(w3_unbalanced_root), executor_raw(&exec));
+    let _w3_res = task_join(&h3);
+    task_handle_free(h3);
+    let w3_ns = monotonic_ns() - t3;
+    let w3_steals = executor_steal_count(&exec) - steals_before;
+    println_i64(w3_ns);
+
+    // ---- w4: Bounded channel ping-pong (2,000 round-trips) ----
+    let ping_ch = channel_bounded(1);
+    let pong_ch = channel_bounded(1);
+    let w4_arg = mem_alloc(24, 8);
+    mem_write_u64(w4_arg, 0, channel_raw(&ping_ch));
+    mem_write_u64(w4_arg, 1, channel_raw(&pong_ch));
+    mem_write_i64(w4_arg, 2, 2000);
+    let t4 = monotonic_ns();
+    let h4 = executor_spawn(&exec, fn_addr(w4_pong_worker), w4_arg);
+    let mut r4 = 0;
+    let mut ok4 = true;
+    while r4 < 2000 {
+        channel_send(&ping_ch, r4);
+        let rv = channel_recv(&pong_ch);
+        if !rv.ok || rv.value != r4 + 1 { ok4 = false; break; }
+        r4 += 1;
+    }
+    let w4_done = task_join(&h4);
+    task_handle_free(h4);
+    let w4_ns = monotonic_ns() - t4;
+    mem_dealloc(w4_arg, 24, 8);
+    channel_free(ping_ch);
+    channel_free(pong_ch);
+    if !ok4 || w4_done != 2000 { failed = 4; }
+    println_i64(w4_ns);
+
+    // ---- w5: Long-running blocking servers + concurrent short tasks (2 workers) ----
+    let exec_w5 = executor_new(2);
+    let gate = latch_new(1);
+    let t5 = monotonic_ns();
+    let mut sc5_blk = scope_new(&exec_w5);
+    let mut b5 = 0;
+    while b5 < 8 {
+        scope_spawn_blocking(&mut sc5_blk, fn_addr(w5_blocking_server), latch_raw(&gate));
+        b5 += 1;
+    }
+    let mut sc5_short = scope_new(&exec_w5);
+    let mut s5 = 0;
+    while s5 < 500 {
+        scope_spawn(&mut sc5_short, fn_addr(w1_light_task), s5 as u64);
+        s5 += 1;
+    }
+    let jr5_short = scope_join_all(sc5_short);
+    latch_count_down(&gate);
+    let jr5_blk = scope_join_all(sc5_blk);
+    let w5_ns = monotonic_ns() - t5;
+    latch_free(gate);
+    executor_destroy(exec_w5);
+    if !jr5_short.ok || jr5_short.completed != 500 || !jr5_blk.ok || jr5_blk.completed != 8 {
+        failed = 5;
+    }
+    println_i64(w5_ns);
+
+    // ---- w6: MPMC bounded channel pipeline (4P x 2000 -> 4C x 2000 = 8,000 msgs) ----
+    let ch6 = channel_bounded(64);
+    let arg6 = mem_alloc(16, 8);
+    mem_write_u64(arg6, 0, channel_raw(&ch6));
+    mem_write_i64(arg6, 1, 2000);
+    let t6 = monotonic_ns();
+    let mut sc6 = scope_new(&exec);
+    let mut k6 = 0;
+    while k6 < 4 {
+        scope_spawn(&mut sc6, fn_addr(w6_producer), arg6);
+        scope_spawn(&mut sc6, fn_addr(w6_consumer), arg6);
+        k6 += 1;
+    }
+    let jr6 = scope_join_all(sc6);
+    let w6_ns = monotonic_ns() - t6;
+    mem_dealloc(arg6, 16, 8);
+    channel_free(ch6);
+    if !jr6.ok || jr6.completed != 8 { failed = 6; }
+    println_i64(w6_ns);
+
+    // ---- w7: CachePadded + Atomic multi-core contention (8 x 10,000 = 80,000) ----
+    let cpa = cache_padded_atomic_new(0);
+    let t7 = monotonic_ns();
+    let mut sc7 = scope_new(&exec);
+    let mut k7 = 0;
+    while k7 < 8 {
+        scope_spawn(&mut sc7, fn_addr(w7_atomic_worker), cache_padded_atomic_raw(&cpa));
+        k7 += 1;
+    }
+    let jr7 = scope_join_all(sc7);
+    let w7_ns = monotonic_ns() - t7;
+    let total7 = cache_padded_atomic_load(&cpa, ordering_seq_cst());
+    cache_padded_atomic_free(cpa);
+    if !jr7.ok || total7 != 80000 { failed = 7; }
+    println_i64(w7_ns);
+
+    // ---- w8: Barrier + Latch phased sync (4 workers x 25 phases) ----
+    let bar8 = barrier_new(4);
+    let latch8 = latch_new(4);
+    let arg8 = mem_alloc(16, 8);
+    mem_write_u64(arg8, 0, barrier_raw(&bar8));
+    mem_write_u64(arg8, 1, latch_raw(&latch8));
+    let t8 = monotonic_ns();
+    let mut sc8 = scope_new(&exec);
+    let mut k8 = 0;
+    while k8 < 4 {
+        scope_spawn(&mut sc8, fn_addr(w8_barrier_worker), arg8);
+        k8 += 1;
+    }
+    latch_wait(&latch8);
+    let jr8 = scope_join_all(sc8);
+    let w8_ns = monotonic_ns() - t8;
+    mem_dealloc(arg8, 16, 8);
+    barrier_free(bar8);
+    latch_free(latch8);
+    if !jr8.ok || jr8.completed != 4 { failed = 8; }
+    println_i64(w8_ns);
+
+    // ---- w9: Robustness - Scope error cancellation cascade ----
+    let seen9 = atomic_new(0);
+    let t9 = monotonic_ns();
+    let mut sc9 = scope_new(&exec);
+    scope_spawn(&mut sc9, fn_addr(w9_fail_task), 0 as u64);
+    let mut k9 = 0;
+    while k9 < 8 {
+        scope_spawn(&mut sc9, fn_addr(w9_sibling_task), atomic_raw(&seen9));
+        k9 += 1;
+    }
+    let jr9 = scope_join_all(sc9);
+    let w9_ns = monotonic_ns() - t9;
+    let c9 = atomic_load(&seen9, ordering_seq_cst());
+    atomic_free(seen9);
+    if jr9.ok || jr9.first_err != -9 || c9 < 1 { failed = 9; }
+    println_i64(w9_ns);
+
+    // ---- w10: Robustness - Race dual-source query ----
+    let t10 = monotonic_ns();
+    let rr10 = race_two(&exec, fn_addr(w10_fast), 0 as u64, fn_addr(w10_slow), 0 as u64);
+    let w10_ns = monotonic_ns() - t10;
+    if rr10.winner_idx != 0 || rr10.value != 101 || !rr10.loser_cancelled { failed = 10; }
+    println_i64(w10_ns);
+
+    // ---- w11: Robustness - Timeout enforcement ----
+    let t11 = monotonic_ns();
+    let tr11 = with_timeout(&exec, fn_addr(w10_slow), 0 as u64, 3000000);
+    let w11_ns = monotonic_ns() - t11;
+    if !tr11.timed_out { failed = 11; }
+    println_i64(w11_ns);
+
+    // ---- w12: Robustness - Cooperative yield fairness ----
+    let t12 = monotonic_ns();
+    let mut sc12 = scope_new(&exec);
+    let mut k12 = 0;
+    while k12 < 16 {
+        scope_spawn(&mut sc12, fn_addr(w12_coop_heavy), k12 as u64);
+        k12 += 1;
+    }
+    let jr12 = scope_join_all(sc12);
+    let w12_ns = monotonic_ns() - t12;
+    if !jr12.ok || jr12.completed != 16 { failed = 12; }
+    println_i64(w12_ns);
+
+    // ---- w13: Robustness - 10,000 stackless pollable async tasks ----
+    let states13 = mem_alloc(10000 * 8, 8);
+    let mut k13 = 0;
+    while k13 < 10000 {
+        mem_write_i64(states13, k13, 0);
+        k13 += 1;
+    }
+    let t13 = monotonic_ns();
+    let mut sc13 = scope_new(&exec);
+    k13 = 0;
+    while k13 < 10000 {
+        let sptr = states13 + ((k13 * 8) as u64);
+        let fut = future_from_raw(fn_addr(w13_stackless_poll), sptr, 8);
+        scope_spawn_future(&mut sc13, fut);
+        k13 += 1;
+    }
+    let jr13 = scope_join_all(sc13);
+    let w13_ns = monotonic_ns() - t13;
+    mem_dealloc(states13, 10000 * 8, 8);
+    if !jr13.ok || jr13.completed != 10000 || jr13.sum != 10000 { failed = 13; }
+    println_i64(w13_ns);
+
+    // ---- w14: Robustness - Semaphore-throttled concurrency pool ----
+    let sem14 = semaphore_new(3);
+    let act14 = atomic_new(0);
+    let viol14 = atomic_new(0);
+    let arg14 = mem_alloc(24, 8);
+    mem_write_u64(arg14, 0, semaphore_raw(&sem14));
+    mem_write_u64(arg14, 1, atomic_raw(&act14));
+    mem_write_u64(arg14, 2, atomic_raw(&viol14));
+    let t14 = monotonic_ns();
+    let mut sc14 = scope_new(&exec);
+    let mut k14 = 0;
+    while k14 < 24 {
+        scope_spawn(&mut sc14, fn_addr(w14_sem_task), arg14);
+        k14 += 1;
+    }
+    let jr14 = scope_join_all(sc14);
+    let w14_ns = monotonic_ns() - t14;
+    let v14 = atomic_load(&viol14, ordering_seq_cst());
+    mem_dealloc(arg14, 24, 8);
+    semaphore_free(sem14);
+    atomic_free(act14);
+    atomic_free(viol14);
+    if !jr14.ok || v14 != 0 { failed = 14; }
+    println_i64(w14_ns);
+
+    // ---- w15: Robustness - Unbounded channel burst (4,000 msgs) + drain ----
+    let uch15 = channel_unbounded();
+    let t15 = monotonic_ns();
+    let mut k15 = 0;
+    while k15 < 4000 {
+        channel_send(&uch15, k15);
+        k15 += 1;
+    }
+    channel_close(&uch15);
+    let mut cnt15 = 0;
+    while true {
+        let r15 = channel_recv(&uch15);
+        if !r15.ok { break; }
+        cnt15 += 1;
+    }
+    let w15_ns = monotonic_ns() - t15;
+    channel_free(uch15);
+    if cnt15 != 4000 { failed = 15; }
+    println_i64(w15_ns);
+
+    // ---- w16: Robustness - Mixed stackless async/await + Scope + Channel ----
+    let t16 = monotonic_ns();
+    let mut sum16 = 0;
+    let mut k16 = 0;
+    while k16 < 200 {
+        sum16 = sum16 + block_on(w16_async_step(k16));
+        k16 += 1;
+    }
+    let mut sc16 = scope_new(&exec);
+    k16 = 0;
+    while k16 < 64 {
+        scope_spawn(&mut sc16, fn_addr(w1_light_task), k16 as u64);
+        k16 += 1;
+    }
+    let jr16 = scope_join_all(sc16);
+    let w16_ns = monotonic_ns() - t16;
+    if !jr16.ok || sum16 <= 0 { failed = 16; }
+    println_i64(w16_ns);
+
+    executor_destroy(exec);
+    println_i64(w3_steals);
+    println_i64(failed);
+}

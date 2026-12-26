@@ -1,0 +1,232 @@
+// std/tasks/tasks_test.ichor
+// Unit & stress tests for stackless async/await state machines, M:N work-stealing executor,
+// Scope error cancellation cascade, Race, Timeout, cooperative yield, and spawn_blocking (w5).
+
+import std::sync;
+import std::tasks;
+
+// 1. Compiler-lowered stackless async/await state machines (zero per-task OS stack)
+async fn leaf_async(x: i64) -> i64 {
+    let a = x + 10;
+    await yield_now();
+    let b = a * 2;
+    await yield_now();
+    return b + 3;
+}
+
+async fn loop_async(n: i64) -> i64 {
+    let mut acc = 0;
+    let mut i = 1;
+    while i <= n {
+        let step = await leaf_async(i);
+        acc = acc + step;
+        i += 1;
+    }
+    return acc;
+}
+
+fn test_stackless_async_await() -> i64 {
+    // State machine size must be determined at compile time and tiny (no OS stack)
+    let leaf_sz = async_frame_size(leaf_async);
+    let loop_sz = async_frame_size(loop_async);
+    if leaf_sz <= 0 || leaf_sz > 512 { return 1; }
+    if loop_sz <= leaf_sz || loop_sz > 1024 { return 2; }
+
+    // leaf_async(5) = (5+10)*2 + 3 = 33
+    let r1 = block_on(leaf_async(5));
+    if r1 != 33 { return 3; }
+
+    // loop_async(4) = sum_{i=1..4} ((i+10)*2 + 3) = 25 + 27 + 29 + 31 = 112
+    let r2 = block_on(loop_async(4));
+    if r2 != 112 { return 4; }
+    return 0;
+}
+
+// 2. Stackless pollable Future on M:N work-stealing executor
+fn poll_counter_future(state_ptr: u64) -> i64 {
+    let step = mem_read_i64(state_ptr, 0);
+    let target = mem_read_i64(state_ptr, 1);
+    let acc = mem_read_i64(state_ptr, 2);
+    if step < target {
+        mem_write_i64(state_ptr, 0, step + 1);
+        mem_write_i64(state_ptr, 2, acc + step + 1);
+        return 0; // Pending -> re-queued cooperatively without OS stack
+    }
+    return acc; // Ready(acc)
+}
+
+fn test_executor_stackless_futures() -> i64 {
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+
+    let states = mem_alloc(32 * 24, 8);
+    let mut i = 0;
+    while i < 32 {
+        let sptr = states + ((i * 24) as u64);
+        mem_write_i64(sptr, 0, 0);  // step = 0
+        mem_write_i64(sptr, 1, 10); // target = 10 -> sum(1..=10) = 55
+        mem_write_i64(sptr, 2, 0);  // acc = 0
+        let fut = future_from_raw(fn_addr(poll_counter_future), sptr, 24);
+        scope_spawn_future(&mut sc, fut);
+        i += 1;
+    }
+    let jr = scope_join_all(sc);
+    mem_dealloc(states, 32 * 24, 8);
+    executor_destroy(exec);
+    // 32 * 55 = 1760
+    if !jr.ok || jr.completed != 32 || jr.sum != 1760 { return 10; }
+    return 0;
+}
+
+// 3. Scope error propagation & sibling cancellation cascade
+fn failing_child(arg: u64) -> i64 {
+    let _ = arg;
+    sleep_ns(2000000); // 2ms
+    return -42; // error triggers sibling cancellation
+}
+
+fn cancellable_sibling(arg: u64) -> i64 {
+    let mut spins = 0;
+    while spins < 2000 {
+        if task_is_current_cancelled() {
+            sync_atomic_fetch_add(arg, 1, ordering_acq_rel());
+            return -125; // ECANCELED
+        }
+        sleep_ns(1000000); // 1ms
+        spins += 1;
+    }
+    return 999;
+}
+
+fn test_scope_cancellation_cascade() -> i64 {
+    let exec = executor_new(4);
+    let cancelled_seen = atomic_new(0);
+    let mut sc = scope_new(&exec);
+
+    scope_spawn(&mut sc, fn_addr(failing_child), 0 as u64);
+    let mut i = 0;
+    while i < 6 {
+        scope_spawn(&mut sc, fn_addr(cancellable_sibling), atomic_raw(&cancelled_seen));
+        i += 1;
+    }
+    let jr = scope_join_all(sc);
+    let seen = atomic_load(&cancelled_seen, ordering_seq_cst());
+    atomic_free(cancelled_seen);
+    executor_destroy(exec);
+
+    if jr.ok || jr.first_err != -42 || seen < 1 { return 20; }
+    return 0;
+}
+
+// 4. Race & Timeout structured concurrency
+fn fast_branch(arg: u64) -> i64 {
+    let _ = arg;
+    sleep_ns(1000000); // 1ms
+    return 777;
+}
+
+fn slow_branch(arg: u64) -> i64 {
+    let _ = arg;
+    let mut i = 0;
+    while i < 500 {
+        if task_is_current_cancelled() {
+            return -125;
+        }
+        sleep_ns(1000000); // 1ms
+        i += 1;
+    }
+    return 888;
+}
+
+fn test_race_and_timeout() -> i64 {
+    let exec = executor_new(4);
+
+    // Race: fast branch (idx 0) must win and slow branch must be cancelled cleanly
+    let rr = race_two(&exec, fn_addr(fast_branch), 0 as u64, fn_addr(slow_branch), 0 as u64);
+    if rr.winner_idx != 0 || rr.value != 777 || !rr.loser_cancelled {
+        executor_destroy(exec);
+        return 30;
+    }
+
+    // Timeout: slow branch exceeds 5ms deadline -> timed_out == true
+    let tr1 = with_timeout(&exec, fn_addr(slow_branch), 0 as u64, 5000000);
+    if !tr1.timed_out {
+        executor_destroy(exec);
+        return 31;
+    }
+
+    // Timeout: fast branch finishes well before 200ms deadline -> timed_out == false
+    let tr2 = with_timeout(&exec, fn_addr(fast_branch), 0 as u64, 200000000);
+    if tr2.timed_out || tr2.value != 777 {
+        executor_destroy(exec);
+        return 32;
+    }
+
+    executor_destroy(exec);
+    return 0;
+}
+
+// 5. w5-style blocking server tasks + work-stealing verification
+fn blocking_server_task(arg: u64) -> i64 {
+    let latch = arg;
+    // Wait until short tasks signal the latch -> would deadlock on a fixed-size pool!
+    sync_latch_wait(latch);
+    return 100;
+}
+
+fn short_compute_task(arg: u64) -> i64 {
+    let mut x = (arg as i64) + 1;
+    let mut i = 0;
+    while i < 500 {
+        x = (x * 1103515245 + 12345) & 2147483647;
+        i += 1;
+    }
+    return (x & 15) + 1;
+}
+
+fn test_w5_spawn_blocking_no_starvation() -> i64 {
+    // Only 2 work-stealing workers, but 8 blocking server tasks waiting on a latch
+    // that is only released AFTER 200 short tasks complete on the work-stealing pool!
+    let exec = executor_new(2);
+    let gate = latch_new(1);
+    let mut sc_blk = scope_new(&exec);
+
+    let mut b = 0;
+    while b < 8 {
+        scope_spawn_blocking(&mut sc_blk, fn_addr(blocking_server_task), latch_raw(&gate));
+        b += 1;
+    }
+
+    // Run 200 short tasks on the 2-worker M:N pool while all 8 blocking tasks are parked
+    let mut sc_short = scope_new(&exec);
+    let mut s = 0;
+    while s < 200 {
+        scope_spawn(&mut sc_short, fn_addr(short_compute_task), s as u64);
+        s += 1;
+    }
+    let jr_short = scope_join_all(sc_short);
+
+    // Now release the 8 blocking server tasks
+    latch_count_down(&gate);
+    let jr_blk = scope_join_all(sc_blk);
+    latch_free(gate);
+    executor_destroy(exec);
+
+    if !jr_short.ok || jr_short.completed != 200 { return 40; }
+    if !jr_blk.ok || jr_blk.completed != 8 || jr_blk.sum != 800 { return 41; }
+    return 0;
+}
+
+fn main() {
+    let r1 = test_stackless_async_await();
+    if r1 != 0 { println_i64(r1); return; }
+    let r2 = test_executor_stackless_futures();
+    if r2 != 0 { println_i64(r2); return; }
+    let r3 = test_scope_cancellation_cascade();
+    if r3 != 0 { println_i64(r3); return; }
+    let r4 = test_race_and_timeout();
+    if r4 != 0 { println_i64(r4); return; }
+    let r5 = test_w5_spawn_blocking_no_starvation();
+    if r5 != 0 { println_i64(r5); return; }
+    println_i64(0);
+}

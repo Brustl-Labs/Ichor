@@ -660,7 +660,8 @@ fn visit_expr(
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Borrow { expr: inner, .. }
-        | ExprKind::Deref(inner) => {
+        | ExprKind::Deref(inner)
+        | ExprKind::Await(inner) => {
             visit_expr(inner, uri, tokens, typed, scopes, index);
         }
         ExprKind::Binary { lhs, rhs, .. } => {

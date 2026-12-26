@@ -1,0 +1,30 @@
+// std/tasks/cancel.ichor
+// Hierarchical cancellation tokens for structured concurrency (Scope, Race, Timeout).
+
+struct CancelToken {
+    handle: u64,
+}
+
+fn cancel_token_new() -> CancelToken {
+    return CancelToken { handle: task_rt_cancel_token_create(0 as u64) };
+}
+
+fn cancel_token_child(parent: &CancelToken) -> CancelToken {
+    return CancelToken { handle: task_rt_cancel_token_create(parent.handle) };
+}
+
+fn cancel_token_raw(tok: &CancelToken) -> u64 {
+    return tok.handle;
+}
+
+fn cancel_token_cancel(tok: &CancelToken) {
+    task_rt_cancel_token_cancel(tok.handle);
+}
+
+fn cancel_token_is_cancelled(tok: &CancelToken) -> bool {
+    return task_rt_cancel_token_is_cancelled(tok.handle);
+}
+
+fn cancel_token_free(tok: CancelToken) {
+    task_rt_cancel_token_destroy(tok.handle);
+}

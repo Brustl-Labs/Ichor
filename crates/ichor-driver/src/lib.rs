@@ -182,6 +182,9 @@ fn resolve_import_path(
     for seg in module_path {
         rel.push(seg);
     }
+    let mut rel_mod = rel.clone();
+    rel_mod.push("mod");
+    rel_mod.set_extension(SOURCE_EXTENSION);
     rel.set_extension(SOURCE_EXTENSION);
 
     // 1. Check relative to current file's directory and every ancestor directory
@@ -190,6 +193,10 @@ fn resolve_import_path(
         let candidate = dir.join(&rel);
         if candidate.is_file() {
             return Ok(candidate);
+        }
+        let candidate_mod = dir.join(&rel_mod);
+        if candidate_mod.is_file() {
+            return Ok(candidate_mod);
         }
         dir_opt = dir.parent();
     }
@@ -200,16 +207,27 @@ fn resolve_import_path(
         if candidate.is_file() {
             return Ok(candidate);
         }
+        let candidate_mod = PathBuf::from(&std_root).join(&rel_mod);
+        if candidate_mod.is_file() {
+            return Ok(candidate_mod);
+        }
         // Also allow ICHOR_STD_PATH to point directly at the `std` directory
         if module_path.first().map(|s| s.as_str()) == Some("std") {
             let mut stripped = PathBuf::new();
             for seg in &module_path[1..] {
                 stripped.push(seg);
             }
+            let mut stripped_mod = stripped.clone();
+            stripped_mod.push("mod");
+            stripped_mod.set_extension(SOURCE_EXTENSION);
             stripped.set_extension(SOURCE_EXTENSION);
             let candidate2 = PathBuf::from(&std_root).join(&stripped);
             if candidate2.is_file() {
                 return Ok(candidate2);
+            }
+            let candidate2_mod = PathBuf::from(&std_root).join(&stripped_mod);
+            if candidate2_mod.is_file() {
+                return Ok(candidate2_mod);
             }
         }
     }
@@ -219,6 +237,10 @@ fn resolve_import_path(
         let candidate = cwd.join(&rel);
         if candidate.is_file() {
             return Ok(candidate);
+        }
+        let candidate_mod = cwd.join(&rel_mod);
+        if candidate_mod.is_file() {
+            return Ok(candidate_mod);
         }
     }
 

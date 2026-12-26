@@ -1,0 +1,302 @@
+// std/sync/sync_test.ichor
+// Unit and multi-core stress tests for std/sync primitives:
+//   - AtomicI64 (Relaxed/Acquire/Release/AcqRel/SeqCst, CAS, bitwise, multi-core stress)
+//   - CachePadded (@align(64) compile-time alignment verification)
+//   - Mutex (multi-core mutual exclusion stress)
+//   - Channel (bounded & unbounded MPMC stress + close/drain)
+//   - Barrier (reusable multi-phase barrier with leader detection)
+//   - Semaphore (bounded concurrency enforcement)
+//   - Latch (multi-worker countdown synchronization)
+
+import std::sync;
+import std::tasks;
+
+fn worker_atomic_inc(arg: u64) -> i64 {
+    let mut i = 0;
+    while i < 5000 {
+        sync_atomic_fetch_add(arg, 1, ordering_acq_rel());
+        i += 1;
+    }
+    return 1;
+}
+
+fn test_atomic_and_cache_padded() -> i64 {
+    // Compile-time cache-line alignment check (>= 64 bytes)
+    let align_cp = align_of(CachePaddedI64);
+    let size_cp = size_of(CachePaddedI64);
+    if align_cp < 64 || size_cp < 64 {
+        return 1;
+    }
+
+    let mut cp = cache_padded_i64_new(42);
+    if cache_padded_i64_get(&cp) != 42 { return 2; }
+    cache_padded_i64_set(&mut cp, 99);
+    if cache_padded_i64_get(&cp) != 99 { return 3; }
+
+    let a = atomic_new(10);
+    if atomic_load(&a, ordering_seq_cst()) != 10 { atomic_free(a); return 4; }
+    atomic_store(&a, 20, ordering_release());
+    if atomic_fetch_add(&a, 5, ordering_acq_rel()) != 20 { atomic_free(a); return 5; }
+    if atomic_fetch_sub(&a, 3, ordering_acq_rel()) != 25 { atomic_free(a); return 6; }
+    if !atomic_compare_exchange(&a, 22, 100, ordering_seq_cst(), ordering_acquire()) {
+        atomic_free(a);
+        return 7;
+    }
+    if atomic_compare_exchange(&a, 22, 200, ordering_seq_cst(), ordering_acquire()) {
+        atomic_free(a);
+        return 8;
+    }
+    if atomic_swap(&a, 0, ordering_acq_rel()) != 100 { atomic_free(a); return 9; }
+    atomic_fence(ordering_seq_cst());
+
+    // Multi-core atomic stress: 8 tasks * 5000 increments = 40000
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+    let raw = atomic_raw(&a);
+    let mut t = 0;
+    while t < 8 {
+        scope_spawn(&mut sc, fn_addr(worker_atomic_inc), raw);
+        t += 1;
+    }
+    let jr = scope_join_all(sc);
+    executor_destroy(exec);
+    let total = atomic_load(&a, ordering_seq_cst());
+    atomic_free(a);
+    if !jr.ok || total != 40000 { return 10; }
+    return 0;
+}
+
+fn worker_mutex_inc(arg: u64) -> i64 {
+    let mut i = 0;
+    while i < 2000 {
+        sync_mutex_lock(arg);
+        let v = sync_mutex_get(arg);
+        sync_mutex_set(arg, v + 1);
+        sync_mutex_unlock(arg);
+        i += 1;
+    }
+    return 1;
+}
+
+fn test_mutex_stress() -> i64 {
+    let m = mutex_new(0);
+    if !mutex_try_lock(&m) { mutex_free(m); return 20; }
+    mutex_unlock(&m);
+
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+    let raw = mutex_raw(&m);
+    let mut t = 0;
+    while t < 6 {
+        scope_spawn(&mut sc, fn_addr(worker_mutex_inc), raw);
+        t += 1;
+    }
+    let jr = scope_join_all(sc);
+    executor_destroy(exec);
+
+    mutex_lock(&m);
+    let final_val = mutex_get_locked(&m);
+    mutex_unlock(&m);
+    mutex_free(m);
+
+    if !jr.ok || final_val != 12000 { return 21; }
+    return 0;
+}
+
+fn chan_producer(arg: u64) -> i64 {
+    let ch = mem_read_u64(arg, 0);
+    let base = mem_read_i64(arg, 1);
+    let count = mem_read_i64(arg, 2);
+    let mut i = 0;
+    while i < count {
+        if sync_chan_send(ch, base + i) != 0 {
+            return -1;
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn chan_consumer(arg: u64) -> i64 {
+    let ch = mem_read_u64(arg, 0);
+    let count = mem_read_i64(arg, 1);
+    let slot = mem_alloc(8, 8);
+    let mut sum = 0;
+    let mut i = 0;
+    while i < count {
+        if sync_chan_recv(ch, slot) != 0 {
+            mem_dealloc(slot, 8, 8);
+            return -1;
+        }
+        sum = sum + mem_read_i64(slot, 0);
+        i += 1;
+    }
+    mem_dealloc(slot, 8, 8);
+    return sum;
+}
+
+fn test_channels_bounded_and_unbounded() -> i64 {
+    // 1. Bounded channel MPMC stress: 2 producers * 1000 items -> 2 consumers * 1000 items
+    let ch = channel_bounded(32);
+    let exec = executor_new(4);
+    let mut sc = scope_new(&exec);
+
+    let p0 = mem_alloc(24, 8);
+    mem_write_u64(p0, 0, channel_raw(&ch));
+    mem_write_i64(p0, 1, 1);
+    mem_write_i64(p0, 2, 1000);
+
+    let p1 = mem_alloc(24, 8);
+    mem_write_u64(p1, 0, channel_raw(&ch));
+    mem_write_i64(p1, 1, 1001);
+    mem_write_i64(p1, 2, 1000);
+
+    let c0 = mem_alloc(16, 8);
+    mem_write_u64(c0, 0, channel_raw(&ch));
+    mem_write_i64(c0, 1, 1000);
+
+    let c1 = mem_alloc(16, 8);
+    mem_write_u64(c1, 0, channel_raw(&ch));
+    mem_write_i64(c1, 1, 1000);
+
+    scope_spawn(&mut sc, fn_addr(chan_producer), p0);
+    scope_spawn(&mut sc, fn_addr(chan_producer), p1);
+    scope_spawn(&mut sc, fn_addr(chan_consumer), c0);
+    scope_spawn(&mut sc, fn_addr(chan_consumer), c1);
+    let jr = scope_join_all(sc);
+
+    mem_dealloc(p0, 24, 8);
+    mem_dealloc(p1, 24, 8);
+    mem_dealloc(c0, 16, 8);
+    mem_dealloc(c1, 16, 8);
+    channel_close(&ch);
+    if !channel_is_closed(&ch) { channel_free(ch); executor_destroy(exec); return 30; }
+    channel_free(ch);
+
+    // Expected sum: producers return 1000+1000=2000; consumers sum(1..=2000) = 2001000 -> total 2003000
+    if !jr.ok || jr.sum != 2003000 { executor_destroy(exec); return 31; }
+
+    // 2. Unbounded channel burst + drain + close
+    let uch = channel_unbounded();
+    let mut i = 1;
+    while i <= 500 {
+        if channel_send(&uch, i) != 0 { channel_free(uch); executor_destroy(exec); return 32; }
+        i += 1;
+    }
+    if channel_len(&uch) != 500 { channel_free(uch); executor_destroy(exec); return 33; }
+    channel_close(&uch);
+    let mut usum = 0;
+    let mut drained = 0;
+    while true {
+        let r = channel_recv(&uch);
+        if !r.ok { break; }
+        usum = usum + r.value;
+        drained += 1;
+    }
+    channel_free(uch);
+    executor_destroy(exec);
+    // sum(1..=500) = 125250
+    if drained != 500 || usum != 125250 { return 34; }
+    return 0;
+}
+
+fn barrier_worker(arg: u64) -> i64 {
+    let b = mem_read_u64(arg, 0);
+    let leaders = mem_read_u64(arg, 1);
+    let mut phase = 0;
+    while phase < 5 {
+        if sync_barrier_wait(b) {
+            sync_atomic_fetch_add(leaders, 1, ordering_acq_rel());
+        }
+        phase += 1;
+    }
+    return 1;
+}
+
+fn sem_and_latch_worker(arg: u64) -> i64 {
+    let sem = mem_read_u64(arg, 0);
+    let active = mem_read_u64(arg, 1);
+    let violation = mem_read_u64(arg, 2);
+    let latch = mem_read_u64(arg, 3);
+
+    sync_sem_acquire(sem);
+    let cur = sync_atomic_fetch_add(active, 1, ordering_acq_rel()) + 1;
+    if cur > 2 {
+        sync_atomic_fetch_add(violation, 1, ordering_acq_rel());
+    }
+    sleep_ns(200000); // 0.2ms
+    sync_atomic_fetch_sub(active, 1, ordering_acq_rel());
+    sync_sem_release(sem, 1);
+    sync_latch_count_down(latch);
+    return 1;
+}
+
+fn test_barrier_semaphore_latch() -> i64 {
+    let exec = executor_new(4);
+
+    // Barrier: 4 workers x 5 phases -> exactly 5 leaders
+    let bar = barrier_new(4);
+    let leaders = atomic_new(0);
+    let barg = mem_alloc(16, 8);
+    mem_write_u64(barg, 0, barrier_raw(&bar));
+    mem_write_u64(barg, 1, atomic_raw(&leaders));
+
+    let mut sc1 = scope_new(&exec);
+    let mut i = 0;
+    while i < 4 {
+        scope_spawn(&mut sc1, fn_addr(barrier_worker), barg);
+        i += 1;
+    }
+    let jr1 = scope_join_all(sc1);
+    let lcnt = atomic_load(&leaders, ordering_seq_cst());
+    mem_dealloc(barg, 16, 8);
+    barrier_free(bar);
+    atomic_free(leaders);
+    if !jr1.ok || lcnt != 5 { executor_destroy(exec); return 40; }
+
+    // Semaphore (2 permits) + Latch (8 workers)
+    let sem = semaphore_new(2);
+    let active = atomic_new(0);
+    let violation = atomic_new(0);
+    let latch = latch_new(8);
+
+    let sarg = mem_alloc(32, 8);
+    mem_write_u64(sarg, 0, semaphore_raw(&sem));
+    mem_write_u64(sarg, 1, atomic_raw(&active));
+    mem_write_u64(sarg, 2, atomic_raw(&violation));
+    mem_write_u64(sarg, 3, latch_raw(&latch));
+
+    let mut sc2 = scope_new(&exec);
+    let mut j = 0;
+    while j < 8 {
+        scope_spawn(&mut sc2, fn_addr(sem_and_latch_worker), sarg);
+        j += 1;
+    }
+    latch_wait(&latch);
+    let jr2 = scope_join_all(sc2);
+    let viols = atomic_load(&violation, ordering_seq_cst());
+    let rem_latch = latch_count(&latch);
+    let avail_sem = semaphore_available(&sem);
+
+    mem_dealloc(sarg, 32, 8);
+    semaphore_free(sem);
+    atomic_free(active);
+    atomic_free(violation);
+    latch_free(latch);
+    executor_destroy(exec);
+
+    if !jr2.ok || viols != 0 || rem_latch != 0 || avail_sem != 2 { return 41; }
+    return 0;
+}
+
+fn main() {
+    let r1 = test_atomic_and_cache_padded();
+    if r1 != 0 { println_i64(r1); return; }
+    let r2 = test_mutex_stress();
+    if r2 != 0 { println_i64(r2); return; }
+    let r3 = test_channels_bounded_and_unbounded();
+    if r3 != 0 { println_i64(r3); return; }
+    let r4 = test_barrier_semaphore_latch();
+    if r4 != 0 { println_i64(r4); return; }
+    println_i64(0);
+}
