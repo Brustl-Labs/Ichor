@@ -1,0 +1,225 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use crate::model::Severity;
+
+/// Semantic version of the central diagnostic code registry.
+pub const REGISTRY_VERSION: &str = "1.0.0";
+
+/// Semantic version of the machine-readable JSON diagnostic schema.
+pub const DIAGNOSTIC_SCHEMA_VERSION: &str = "1.0.0";
+
+/// Compiler phase category for a diagnostic code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    Lexer,
+    Parser,
+    Resolution,
+    Type,
+    Ownership,
+    Effect,
+    Codegen,
+    Io,
+}
+
+impl DiagnosticCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DiagnosticCategory::Lexer => "lexer",
+            DiagnosticCategory::Parser => "parser",
+            DiagnosticCategory::Resolution => "resolution",
+            DiagnosticCategory::Type => "type",
+            DiagnosticCategory::Ownership => "ownership",
+            DiagnosticCategory::Effect => "effect",
+            DiagnosticCategory::Codegen => "codegen",
+            DiagnosticCategory::Io => "io",
+        }
+    }
+}
+
+impl fmt::Display for DiagnosticCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Metadata entry in the central diagnostic code registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiagnosticCodeInfo {
+    /// Canonical string code (e.g. `"E0211"`).
+    pub code: &'static str,
+    /// Stable numeric identifier (e.g. `211`).
+    pub numeric_id: u16,
+    /// Stable `snake_case` symbolic name (e.g. `"undefined_variable"`).
+    pub name: &'static str,
+    /// Default severity level.
+    pub default_severity: Severity,
+    /// Concise human-readable summary of the diagnostic.
+    pub summary: &'static str,
+    /// Compiler phase category.
+    pub category: DiagnosticCategory,
+}
+
+const fn err(
+    code: &'static str,
+    numeric_id: u16,
+    name: &'static str,
+    summary: &'static str,
+    category: DiagnosticCategory,
+) -> DiagnosticCodeInfo {
+    DiagnosticCodeInfo {
+        code,
+        numeric_id,
+        name,
+        default_severity: Severity::Error,
+        summary,
+        category,
+    }
+}
+
+/// Central, versioned registry of every diagnostic code emitted by the Ichor compiler.
+pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
+    // --- Lexer (E0101..E0109) ---
+    err("E0101", 101, "unterminated_block_comment", "Unterminated block comment", DiagnosticCategory::Lexer),
+    err("E0102", 102, "invalid_float_literal", "Invalid floating-point literal", DiagnosticCategory::Lexer),
+    err("E0103", 103, "invalid_integer_literal", "Invalid integer literal", DiagnosticCategory::Lexer),
+    err("E0104", 104, "unexpected_character", "Unexpected character in source input", DiagnosticCategory::Lexer),
+
+    // --- Parser (E0110..E0119) ---
+    err("E0110", 110, "unexpected_token", "Expected a specific token during parsing", DiagnosticCategory::Parser),
+    err("E0111", 111, "expected_identifier", "Expected an identifier", DiagnosticCategory::Parser),
+    err("E0112", 112, "invalid_top_level_item", "Expected a top-level item (`fn`, `struct`, or `import`)", DiagnosticCategory::Parser),
+    err("E0113", 113, "invalid_array_length", "Array length must be a non-negative integer literal", DiagnosticCategory::Parser),
+    err("E0114", 114, "expected_type", "Expected a type expression", DiagnosticCategory::Parser),
+    err("E0115", 115, "missing_semicolon_or_invalid_attribute", "Expected `;` after expression or encountered invalid struct attribute", DiagnosticCategory::Parser),
+    err("E0116", 116, "invalid_array_repeat_count", "Array repeat count must be a non-negative integer literal", DiagnosticCategory::Parser),
+    err("E0117", 117, "expected_expression", "Expected an expression or valid numeric literal argument", DiagnosticCategory::Parser),
+    err("E0118", 118, "invalid_layout_argument", "Invalid `@layout(...)` attribute argument", DiagnosticCategory::Parser),
+
+    // --- Module Resolution & IO (E0120..E0129) ---
+    err("E0120", 120, "empty_import_path", "Empty module import path", DiagnosticCategory::Resolution),
+    err("E0121", 121, "unresolved_module", "Cannot resolve imported module path", DiagnosticCategory::Resolution),
+    err("E0122", 122, "circular_module_import", "Circular module import detected", DiagnosticCategory::Resolution),
+    err("E0123", 123, "source_file_read_error", "Failed to read or validate `.ichor` source file", DiagnosticCategory::Io),
+
+    // --- Resolution & Type Checking (E0200..E0249) ---
+    err("E0200", 200, "duplicate_struct_definition", "Duplicate struct definition in module", DiagnosticCategory::Resolution),
+    err("E0201", 201, "duplicate_function_definition", "Duplicate function definition in module", DiagnosticCategory::Resolution),
+    err("E0202", 202, "unknown_type", "Unknown or unresolved type name", DiagnosticCategory::Resolution),
+    err("E0203", 203, "mismatched_return_type", "Return expression type does not match function signature", DiagnosticCategory::Type),
+    err("E0204", 204, "missing_return_value", "Function may exit without returning declared value", DiagnosticCategory::Type),
+    err("E0205", 205, "let_type_mismatch", "Initializer type does not match `let` binding type annotation", DiagnosticCategory::Type),
+    err("E0206", 206, "assignment_type_mismatch", "Assigned value type does not match target variable type", DiagnosticCategory::Type),
+    err("E0207", 207, "non_bool_if_condition", "`if` condition must have type `bool`", DiagnosticCategory::Type),
+    err("E0208", 208, "non_bool_while_condition", "`while` condition must have type `bool`", DiagnosticCategory::Type),
+    err("E0209", 209, "missing_return_expression", "`return` statement requires a value for non-unit function", DiagnosticCategory::Type),
+    err("E0210", 210, "loop_control_outside_loop", "`break` or `continue` used outside of a loop", DiagnosticCategory::Type),
+    err("E0211", 211, "undefined_variable", "Reference to an undefined variable in current scope", DiagnosticCategory::Resolution),
+    err("E0212", 212, "invalid_unary_operand", "Unary operator cannot be applied to operand type", DiagnosticCategory::Type),
+    err("E0213", 213, "binary_operand_type_mismatch", "Mismatched operand types for binary operator", DiagnosticCategory::Type),
+    err("E0214", 214, "invalid_binary_operand_type", "Binary operator requires a different operand type category", DiagnosticCategory::Type),
+    err("E0215", 215, "cannot_dereference_type", "Cannot dereference non-reference/non-box type", DiagnosticCategory::Type),
+    err("E0216", 216, "unknown_struct", "Unknown struct type in struct literal", DiagnosticCategory::Resolution),
+    err("E0217", 217, "struct_field_count_mismatch", "Struct literal field count does not match definition", DiagnosticCategory::Type),
+    err("E0218", 218, "struct_field_type_mismatch", "Struct literal field value type does not match definition", DiagnosticCategory::Type),
+    err("E0219", 219, "unknown_struct_field", "Struct has no field with the given name", DiagnosticCategory::Resolution),
+    err("E0220", 220, "field_access_on_non_struct", "Cannot access a named field on a non-struct type", DiagnosticCategory::Type),
+    err("E0221", 221, "array_element_type_mismatch", "Array literal elements must all have the same type", DiagnosticCategory::Type),
+    err("E0222", 222, "non_integer_array_index", "Array index expression must have an integer type", DiagnosticCategory::Type),
+    err("E0223", 223, "cannot_index_type", "Cannot index into a non-array type", DiagnosticCategory::Type),
+    err("E0224", 224, "invalid_type_cast", "Invalid type cast between incompatible types", DiagnosticCategory::Type),
+    err("E0225", 225, "argument_count_mismatch", "Function called with wrong number of arguments", DiagnosticCategory::Type),
+    err("E0226", 226, "argument_type_mismatch", "Function argument type does not match parameter type", DiagnosticCategory::Type),
+    err("E0227", 227, "undefined_function", "Call to an undefined function or intrinsic", DiagnosticCategory::Resolution),
+    err("E0230", 230, "unsupported_simd_lane_type", "Unsupported SIMD vector lane element type", DiagnosticCategory::Type),
+    err("E0231", 231, "unsupported_simd_lane_count", "Unsupported SIMD vector lane count (must be power of two in 2..=64)", DiagnosticCategory::Type),
+    err("E0232", 232, "invalid_simd_shuffle_mask", "SIMD shuffle mask must be a constant integer array literal", DiagnosticCategory::Type),
+    err("E0233", 233, "simd_lane_out_of_bounds", "SIMD lane or memory access index is out of bounds", DiagnosticCategory::Type),
+    err("E0234", 234, "unsupported_multiversion_target", "Unsupported CPU target in `#[multiversion(...)]` attribute", DiagnosticCategory::Type),
+    err("E0235", 235, "unknown_function_attribute", "Unknown function attribute", DiagnosticCategory::Resolution),
+    err("E0240", 240, "incompatible_soa_repr", "`@layout(SoA)` cannot be combined with explicit `@repr(...)`", DiagnosticCategory::Type),
+    err("E0241", 241, "invalid_soa_field", "`@layout(SoA)` struct cannot contain reference or self-referential fields", DiagnosticCategory::Type),
+    err("E0242", 242, "invalid_struct_alignment", "`@align(...)` requires a positive power-of-two alignment", DiagnosticCategory::Type),
+
+    // --- Ownership & Borrow Checking (E0301..E0313) ---
+    err("E0301", 301, "use_after_move", "Use or borrow of a moved value", DiagnosticCategory::Ownership),
+    err("E0302", 302, "assign_to_immutable", "Cannot assign to or mutate an immutable variable", DiagnosticCategory::Ownership),
+    err("E0303", 303, "mutable_borrow_of_immutable", "Cannot mutably borrow a variable not declared `mut`", DiagnosticCategory::Ownership),
+    err("E0304", 304, "mutate_through_immutable_ref", "Cannot mutate through an immutable reference `&T`", DiagnosticCategory::Ownership),
+    err("E0305", 305, "conflicting_mutable_borrow", "Cannot borrow variable as mutable because it is already borrowed", DiagnosticCategory::Ownership),
+    err("E0306", 306, "conflicting_immutable_borrow", "Cannot use or borrow variable as immutable while mutably borrowed", DiagnosticCategory::Ownership),
+    err("E0307", 307, "assign_while_borrowed", "Cannot assign to or mutate a variable while it is borrowed", DiagnosticCategory::Ownership),
+    err("E0308", 308, "move_while_borrowed", "Cannot move out of a variable while it is borrowed", DiagnosticCategory::Ownership),
+    err("E0309", 309, "escaping_local_reference", "Cannot return a reference to a local variable", DiagnosticCategory::Ownership),
+    err("E0310", 310, "escaping_scope_view", "Borrowed view escapes its owning lexical scope", DiagnosticCategory::Ownership),
+    err("E0311", 311, "escaping_arena_view", "Arena-derived view escapes its owning arena scope or function", DiagnosticCategory::Ownership),
+    err("E0313", 313, "move_out_of_borrowed_view", "Cannot move a non-Copy value or field out of a borrowed view", DiagnosticCategory::Ownership),
+
+    // --- Codegen & Linking (E0400..E0439) ---
+    err("E0400", 400, "codegen_unsupported_backend", "Selected codegen backend is unavailable or unsupported", DiagnosticCategory::Codegen),
+    err("E0401", 401, "c_backend_write_error", "Failed to write generated C source file", DiagnosticCategory::Codegen),
+    err("E0402", 402, "c_compiler_failed", "External C compiler failed to compile generated C code", DiagnosticCategory::Codegen),
+    err("E0403", 403, "c_compiler_invoke_error", "Failed to invoke external C compiler", DiagnosticCategory::Codegen),
+    err("E0404", 404, "c_backend_missing_compiler", "No suitable C compiler found for C backend", DiagnosticCategory::Codegen),
+    err("E0410", 410, "native_codegen_error", "Native/LLVM backend code generation error", DiagnosticCategory::Codegen),
+    err("E0411", 411, "native_object_write_error", "Failed to write native/LLVM object or IR file", DiagnosticCategory::Codegen),
+    err("E0412", 412, "native_linker_failed", "Native/LLVM linker or toolchain invocation failed", DiagnosticCategory::Codegen),
+    err("E0413", 413, "native_io_error", "Native/LLVM backend I/O or verification error", DiagnosticCategory::Codegen),
+    err("E0420", 420, "cranelift_flag_error", "Cranelift settings flag configuration error", DiagnosticCategory::Codegen),
+    err("E0421", 421, "cranelift_target_error", "Cranelift host target ISA selection error", DiagnosticCategory::Codegen),
+    err("E0422", 422, "cranelift_isa_error", "Cranelift ISA builder error", DiagnosticCategory::Codegen),
+    err("E0423", 423, "cranelift_object_builder_error", "Cranelift object module builder error", DiagnosticCategory::Codegen),
+    err("E0424", 424, "cranelift_extern_decl_error", "Cranelift external runtime function declaration error", DiagnosticCategory::Codegen),
+    err("E0425", 425, "cranelift_fn_decl_error", "Cranelift function declaration error", DiagnosticCategory::Codegen),
+    err("E0426", 426, "cranelift_fn_define_error", "Cranelift function definition error", DiagnosticCategory::Codegen),
+    err("E0427", 427, "cranelift_main_decl_error", "Cranelift `main` entry declaration error", DiagnosticCategory::Codegen),
+    err("E0428", 428, "cranelift_main_define_error", "Cranelift `main` entry definition error", DiagnosticCategory::Codegen),
+    err("E0429", 429, "cranelift_emit_error", "Cranelift unsupported feature or object emission error", DiagnosticCategory::Codegen),
+    err("E0430", 430, "cranelift_shim_write_error", "Failed to write Cranelift runtime shim source", DiagnosticCategory::Codegen),
+    err("E0431", 431, "cranelift_shim_compile_failed", "Failed to compile Cranelift runtime shim", DiagnosticCategory::Codegen),
+    err("E0432", 432, "cranelift_shim_invoke_error", "Failed to invoke C compiler for Cranelift runtime shim", DiagnosticCategory::Codegen),
+    err("E0433", 433, "cranelift_obj_write_error", "Failed to write Cranelift object file", DiagnosticCategory::Codegen),
+    err("E0434", 434, "cranelift_link_failed", "Failed to link Cranelift object file", DiagnosticCategory::Codegen),
+    err("E0435", 435, "cranelift_link_invoke_error", "Failed to invoke linker for Cranelift object file", DiagnosticCategory::Codegen),
+
+    // --- Effect System (E0500..E0509) ---
+    err("E0500", 500, "unhandled_effect", "Effect performed without a matching handler in scope", DiagnosticCategory::Effect),
+    err("E0501", 501, "effect_signature_mismatch", "Effect operation arguments or return type do not match declaration", DiagnosticCategory::Effect),
+    err("E0502", 502, "unknown_effect", "Reference to an undeclared effect", DiagnosticCategory::Effect),
+];
+
+/// Looks up a diagnostic code in the central registry by its canonical string code (e.g. `"E0211"`).
+pub fn lookup_code(code: &str) -> Option<&'static DiagnosticCodeInfo> {
+    DIAGNOSTIC_REGISTRY.iter().find(|entry| entry.code == code)
+}
+
+/// Looks up a diagnostic code in the central registry by its `snake_case` name.
+pub fn lookup_by_name(name: &str) -> Option<&'static DiagnosticCodeInfo> {
+    DIAGNOSTIC_REGISTRY.iter().find(|entry| entry.name == name)
+}
+
+/// Returns `true` if `name` is valid `snake_case` (non-empty, lowercase ASCII letters, digits, underscores).
+pub fn is_valid_snake_case(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return false;
+            }
+            prev_underscore = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_underscore = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}

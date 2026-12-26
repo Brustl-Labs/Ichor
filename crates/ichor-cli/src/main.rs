@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    check_file, compile_file, default_output_path, load_source_file, parse_target_feature,
-    render_diagnostics, Backend, CompileOptions, EmitKind, LtoMode, PgoMode,
+    check_file_with_options, collect_and_sort, compile_file, default_output_path, load_source_file,
+    parse_target_feature, render_diagnostics_formatted, Backend, CheckOptions, ColorMode,
+    CompileOptions, EmitKind, LtoMode, OutputFormat, PgoMode, RenderOptions,
+    DEFAULT_MAX_ERRORS_PER_FILE,
 };
 
 fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), String> {
@@ -46,10 +48,13 @@ fn print_usage() {
          USAGE:\n\
          \tichor build <file.ichor> [OPTIONS]\n\
          \tichor run   <file.ichor> [OPTIONS]\n\
-         \tichor check <file.ichor> [--timings]\n\
+         \tichor check <file.ichor> [--format=tty|compact|json|sarif] [--max-errors=N] [--color=auto|always|never] [--timings]\n\
          \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
+         \t--format=tty|compact|json|sarif           Diagnostic output format (default: tty)\n\
+         \t--max-errors=<N>                          Maximum reported errors per file (default: 50)\n\
+         \t--color=auto|always|never                 ANSI terminal color mode (default: auto)\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
          \t--dev                                     Dev mode (Cranelift backend, -O0)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
@@ -94,6 +99,8 @@ fn main() -> ExitCode {
 
     let mut input_path: Option<PathBuf> = None;
     let mut options = CompileOptions::default();
+    let mut render_options = RenderOptions::default();
+    let mut max_errors_per_file = DEFAULT_MAX_ERRORS_PER_FILE;
     let mut explicit_backend = false;
     let mut explicit_opt = false;
     let mut show_timings = false;
@@ -108,6 +115,78 @@ fn main() -> ExitCode {
             options.output_path = Some(PathBuf::from(&args[i + 1]));
             i += 2;
             continue;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--format` requires a format argument (tty|compact|json|sarif)");
+                return ExitCode::FAILURE;
+            }
+            match OutputFormat::parse(&args[i + 1]) {
+                Ok(fmt) => render_options.format = fmt,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            match OutputFormat::parse(val) {
+                Ok(fmt) => render_options.format = fmt,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--max-errors" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--max-errors` requires a positive integer argument");
+                return ExitCode::FAILURE;
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 => max_errors_per_file = n,
+                _ => {
+                    eprintln!(
+                        "error: invalid `--max-errors` value `{}` (expected positive integer)",
+                        args[i + 1]
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--max-errors=") {
+            match val.parse::<usize>() {
+                Ok(n) if n > 0 => max_errors_per_file = n,
+                _ => {
+                    eprintln!(
+                        "error: invalid `--max-errors` value `{}` (expected positive integer)",
+                        val
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--color" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--color` requires a mode argument (auto|always|never)");
+                return ExitCode::FAILURE;
+            }
+            match ColorMode::parse(&args[i + 1]) {
+                Ok(c) => render_options.color = c,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--color=") {
+            match ColorMode::parse(val) {
+                Ok(c) => render_options.color = c,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
         } else if arg == "-C" {
             if i + 1 >= args.len() {
                 eprintln!("error: `-C` requires a codegen option argument");
@@ -222,16 +301,36 @@ fn main() -> ExitCode {
     };
     let filename = input.display().to_string();
 
+    let is_machine_format = matches!(
+        render_options.format,
+        OutputFormat::Json | OutputFormat::Sarif
+    );
+
     if subcmd == "check" {
-        return match check_file(&input) {
+        let check_opts = CheckOptions {
+            max_errors_per_file,
+        };
+        return match check_file_with_options(&input, &check_opts) {
             Ok(timings) => {
+                if is_machine_format {
+                    print!(
+                        "{}",
+                        render_diagnostics_formatted(&filename, &source, &[], &render_options)
+                    );
+                }
                 if show_timings {
                     eprintln!("{}", timings.format_summary());
                 }
                 ExitCode::SUCCESS
             }
             Err(diags) => {
-                eprint!("{}", render_diagnostics(&filename, &source, &diags));
+                let rendered =
+                    render_diagnostics_formatted(&filename, &source, &diags, &render_options);
+                if is_machine_format {
+                    print!("{}", rendered);
+                } else {
+                    eprint!("{}", rendered);
+                }
                 ExitCode::FAILURE
             }
         };
@@ -275,7 +374,14 @@ fn main() -> ExitCode {
             }
         }
         Err(diags) => {
-            eprint!("{}", render_diagnostics(&filename, &source, &diags));
+            let sorted = collect_and_sort(diags, max_errors_per_file);
+            let rendered =
+                render_diagnostics_formatted(&filename, &source, &sorted, &render_options);
+            if is_machine_format {
+                print!("{}", rendered);
+            } else {
+                eprint!("{}", rendered);
+            }
             ExitCode::FAILURE
         }
     }

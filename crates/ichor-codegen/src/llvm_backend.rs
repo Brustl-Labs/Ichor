@@ -577,7 +577,7 @@ fn emit_print_helpers(out: &mut String) {
 
 fn llvm_type(ty: &Type) -> String {
     match ty {
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit => "i8".into(),
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => "i8".into(),
         Type::I16 | Type::U16 => "i16".into(),
         Type::I32 | Type::U32 => "i32".into(),
         Type::I64 | Type::U64 => "i64".into(),

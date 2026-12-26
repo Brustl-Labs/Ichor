@@ -90,6 +90,8 @@ pub enum TypeExprKind {
     Box(Box<TypeExpr>),
     Array { elem: Box<TypeExpr>, len: usize },
     Simd { elem: Box<TypeExpr>, lanes: usize },
+    /// Poisoned type node emitted during parser error recovery.
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +132,8 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    /// Poisoned statement node emitted during parser error recovery.
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +194,8 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// Poisoned expression node emitted during parser error recovery.
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
