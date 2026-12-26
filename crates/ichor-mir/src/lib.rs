@@ -300,11 +300,33 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         | Type::F64
         | Type::Ref { .. }
         | Type::RawPtr { .. }
-        | Type::Box(_) => TypeLayout { size: 8, align: 8 },
-        Type::I32 | Type::U32 | Type::F32 => TypeLayout { size: 4, align: 4 },
+        | Type::Box(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_) => TypeLayout { size: 8, align: 8 },
+        Type::I32 | Type::U32 | Type::F32 | Type::Char => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => {
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Never | Type::Error => {
             TypeLayout { size: 1, align: 1 }
+        }
+        Type::Str | Type::Slice(_) | Type::Enum(_) | Type::Generic { .. } => {
+            TypeLayout { size: 16, align: 8 }
+        }
+        Type::Tuple(elems) => {
+            if elems.is_empty() {
+                TypeLayout { size: 1, align: 1 }
+            } else {
+                let mut offset = 0usize;
+                let mut max_align = 1usize;
+                for elem in elems {
+                    let el = layout_of(elem, structs);
+                    max_align = max_align.max(el.align);
+                    offset = align_up(offset, el.align) + el.size;
+                }
+                TypeLayout {
+                    size: align_up(offset, max_align).max(1),
+                    align: max_align,
+                }
+            }
         }
         Type::Simd { elem, lanes } => {
             let elem_l = layout_of(elem, structs);
@@ -959,6 +981,88 @@ impl<'a> MirBuilder<'a> {
                     self.terminate(Terminator::Goto(cont_bb));
                 }
             }
+            StmtKind::BreakVal(opt_expr) => {
+                if let Some(e) = opt_expr {
+                    self.lower_expr(e);
+                }
+                if let Some(lt) = self.loop_stack.last() {
+                    let break_bb = lt.break_bb;
+                    let depth = lt.scope_depth;
+                    self.emit_drops_from_depth(depth);
+                    self.terminate(Terminator::Goto(break_bb));
+                }
+            }
+            StmtKind::LetPat { pat, init, .. } => {
+                let ty = self
+                    .typed
+                    .expr_types
+                    .get(&init.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let val = self.lower_expr(init);
+                if let PatternKind::Binding { name, .. } = &pat.kind {
+                    let lid = self.alloc_local(name.clone(), ty.clone());
+                    self.push_stmt(MirStmt::Assign(Place::Local(lid), Rvalue::Use(val)));
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(name.clone(), lid);
+                    }
+                    if ty.needs_drop(&self.typed.structs) {
+                        if let Some(sd) = self.scope_drops.last_mut() {
+                            sd.push(lid);
+                        }
+                        self.live_drops.insert(lid, true);
+                    }
+                }
+            }
+            StmtKind::For { iter, body, .. } => {
+                self.lower_expr(iter);
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.blocks[cond_bb].is_loop_header = true;
+                self.terminate(Terminator::Goto(cond_bb));
+
+                self.current_bb = cond_bb;
+                self.terminate(Terminator::Branch {
+                    cond: Operand::ConstBool(false),
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.loop_stack.push(LoopTargets {
+                    continue_bb: cond_bb,
+                    break_bb: exit_bb,
+                    scope_depth: self.scope_drops.len(),
+                });
+                self.current_bb = body_bb;
+                self.lower_block(body);
+                if !self.is_current_terminated() {
+                    self.blocks[self.current_bb].loop_latch_target = Some(cond_bb);
+                    self.terminate(Terminator::Goto(cond_bb));
+                }
+                self.loop_stack.pop();
+                self.current_bb = exit_bb;
+            }
+            StmtKind::Loop { body, .. } => {
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.blocks[body_bb].is_loop_header = true;
+                self.terminate(Terminator::Goto(body_bb));
+
+                self.loop_stack.push(LoopTargets {
+                    continue_bb: body_bb,
+                    break_bb: exit_bb,
+                    scope_depth: self.scope_drops.len(),
+                });
+                self.current_bb = body_bb;
+                self.lower_block(body);
+                if !self.is_current_terminated() {
+                    self.blocks[self.current_bb].loop_latch_target = Some(body_bb);
+                    self.terminate(Terminator::Goto(body_bb));
+                }
+                self.loop_stack.pop();
+                self.current_bb = exit_bb;
+            }
         }
     }
 
@@ -1554,6 +1658,188 @@ impl<'a> MirBuilder<'a> {
                     }
                     _ => Operand::Unit,
                 }
+            }
+            ExprKind::CharLit(c) => Operand::ConstInt(*c as i64, Type::Char),
+            ExprKind::StringLit(_) => Operand::ConstInt(0, ty),
+            ExprKind::StringInterp { exprs, .. } => {
+                for e in exprs {
+                    self.lower_expr(e);
+                }
+                Operand::ConstInt(0, ty)
+            }
+            ExprKind::PathExpr(segs) => {
+                if segs.len() == 1 {
+                    if let Some(lid) = self.lookup_var(&segs[0]) {
+                        return if self.locals[lid].ty.is_copy() {
+                            Operand::Copy(Place::Local(lid))
+                        } else {
+                            self.live_drops.insert(lid, false);
+                            Operand::Move(lid)
+                        };
+                    }
+                }
+                Operand::ConstInt(0, ty)
+            }
+            ExprKind::Move(inner) | ExprKind::MutArg(inner) | ExprKind::TryOp(inner) => {
+                self.lower_expr(inner)
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut lowered = Vec::with_capacity(args.len() + 1);
+                lowered.push(self.lower_expr(receiver));
+                for a in args {
+                    lowered.push(self.lower_expr(a));
+                }
+                if ty == Type::Unit {
+                    self.push_stmt(MirStmt::Call {
+                        dest: None,
+                        callee: method.clone(),
+                        args: lowered,
+                    });
+                    Operand::Unit
+                } else {
+                    let tmp = self.alloc_temp(ty);
+                    self.push_stmt(MirStmt::Call {
+                        dest: Some(tmp),
+                        callee: method.clone(),
+                        args: lowered,
+                    });
+                    Operand::Copy(Place::Local(tmp))
+                }
+            }
+            ExprKind::PathCall { path, args, .. } => {
+                let lowered: Vec<Operand> = args.iter().map(|a| self.lower_expr(a)).collect();
+                let callee = path.join("::");
+                if ty == Type::Unit {
+                    self.push_stmt(MirStmt::Call {
+                        dest: None,
+                        callee,
+                        args: lowered,
+                    });
+                    Operand::Unit
+                } else {
+                    let tmp = self.alloc_temp(ty);
+                    self.push_stmt(MirStmt::Call {
+                        dest: Some(tmp),
+                        callee,
+                        args: lowered,
+                    });
+                    Operand::Copy(Place::Local(tmp))
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for e in elems {
+                    self.lower_expr(e);
+                }
+                Operand::Unit
+            }
+            ExprKind::TupleIndex { base, .. } => {
+                self.lower_expr(base);
+                Operand::ConstInt(0, ty)
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.lower_expr(start);
+                self.lower_expr(end);
+                Operand::Unit
+            }
+            ExprKind::Closure { .. } => Operand::ConstInt(0, ty),
+            ExprKind::Match { scrutinee, arms } => {
+                self.lower_expr(scrutinee);
+                let mut last = Operand::Unit;
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.lower_expr(g);
+                    }
+                    last = self.lower_expr(&arm.body);
+                }
+                last
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let cond_op = self.lower_expr(cond);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                let res_local = if ty != Type::Unit {
+                    Some(self.alloc_temp(ty))
+                } else {
+                    None
+                };
+
+                self.terminate(Terminator::Branch {
+                    cond: cond_op,
+                    then_bb,
+                    else_bb,
+                });
+
+                self.current_bb = then_bb;
+                let then_val = self.lower_block(then_block);
+                if let (Some(rl), Some(v)) = (res_local, then_val) {
+                    self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(v)));
+                }
+                if !self.is_current_terminated() {
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+
+                self.current_bb = else_bb;
+                let else_val = match else_branch {
+                    Some(eb) => Some(self.lower_expr(eb)),
+                    None => None,
+                };
+                if let (Some(rl), Some(v)) = (res_local, else_val) {
+                    self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(v)));
+                }
+                if !self.is_current_terminated() {
+                    self.terminate(Terminator::Goto(join_bb));
+                }
+
+                self.current_bb = join_bb;
+                match res_local {
+                    Some(rl) => Operand::Copy(Place::Local(rl)),
+                    None => Operand::Unit,
+                }
+            }
+            ExprKind::LoopExpr(block) => {
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+                self.blocks[body_bb].is_loop_header = true;
+                self.terminate(Terminator::Goto(body_bb));
+                self.loop_stack.push(LoopTargets {
+                    continue_bb: body_bb,
+                    break_bb: exit_bb,
+                    scope_depth: self.scope_drops.len(),
+                });
+                self.current_bb = body_bb;
+                self.lower_block(block);
+                if !self.is_current_terminated() {
+                    self.blocks[self.current_bb].loop_latch_target = Some(body_bb);
+                    self.terminate(Terminator::Goto(body_bb));
+                }
+                self.loop_stack.pop();
+                self.current_bb = exit_bb;
+                Operand::Unit
+            }
+            ExprKind::BlockExpr(block) => self.lower_block(block).unwrap_or(Operand::Unit),
+            ExprKind::TryCatch {
+                try_block,
+                catch_block,
+                ..
+            } => {
+                let v = self.lower_block(try_block);
+                self.lower_block(catch_block);
+                v.unwrap_or(Operand::Unit)
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, expr) in bindings {
+                    self.lower_expr(expr);
+                }
+                self.lower_block(body).unwrap_or(Operand::Unit)
             }
         }
     }

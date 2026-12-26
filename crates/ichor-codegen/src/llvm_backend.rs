@@ -577,13 +577,22 @@ fn emit_print_helpers(out: &mut String) {
 
 fn llvm_type(ty: &Type) -> String {
     match ty {
-        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Error => "i8".into(),
+        Type::I8 | Type::U8 | Type::Bool | Type::Unit | Type::Never | Type::Error => "i8".into(),
         Type::I16 | Type::U16 => "i16".into(),
-        Type::I32 | Type::U32 => "i32".into(),
+        Type::I32 | Type::U32 | Type::Char => "i32".into(),
         Type::I64 | Type::U64 => "i64".into(),
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
-        Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) => "ptr".into(),
+        Type::Ref { .. }
+        | Type::RawPtr { .. }
+        | Type::Box(_)
+        | Type::Str
+        | Type::Enum(_)
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_) => "ptr".into(),
         Type::Struct(name) => format!("%struct.{}", name),
         Type::Array { elem, len } => format!("[{} x {}]", (*len).max(1), llvm_type(elem)),
         Type::Simd { elem, lanes } => format!("<{} x {}>", lanes, llvm_type(elem)),
@@ -1623,6 +1632,9 @@ impl<'a> FnEmitter<'a> {
                         } else {
                             let _ = writeln!(self.out, "  {} = xor {} {}, -1", res, ll, v);
                         }
+                    }
+                    UnaryOp::BitNot => {
+                        let _ = writeln!(self.out, "  {} = xor {} {}, -1", res, ll, v);
                     }
                 }
                 let l = self.layout(dst_ty);

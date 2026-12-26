@@ -254,6 +254,20 @@ impl BinWriter {
                 self.write_type_expr(elem);
             }
             TypeExprKind::Error => self.write_u8(7),
+            TypeExprKind::Path(segs) => {
+                self.write_u8(8);
+                self.write_u32(segs.len() as u32);
+                for s in segs {
+                    self.write_str(s);
+                }
+            }
+            TypeExprKind::Generic { name, .. } => {
+                self.write_u8(0);
+                self.write_str(name);
+            }
+            TypeExprKind::Tuple(_) | TypeExprKind::Slice(_) | TypeExprKind::FnPtr { .. } => {
+                self.write_u8(7);
+            }
         }
     }
 
@@ -582,6 +596,14 @@ impl<'a> BinReader<'a> {
                 TypeExprKind::Simd { elem, lanes }
             }
             7 => TypeExprKind::Error,
+            8 => {
+                let count = self.read_u32()? as usize;
+                let mut segs = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    segs.push(self.read_str()?);
+                }
+                TypeExprKind::Path(segs)
+            }
             other => {
                 return Err(CacheLoadError::CorruptData(format!(
                     "invalid TypeExprKind tag {}",
@@ -611,6 +633,7 @@ impl<'a> BinReader<'a> {
         Ok(Param {
             name,
             mutable,
+            mode: if mutable { ParamMode::Mut } else { ParamMode::Borrow },
             ty,
             span,
         })
@@ -661,6 +684,7 @@ impl<'a> BinReader<'a> {
                 let fty = self.read_type_expr(0)?;
                 let fspan = self.read_span()?;
                 fields.push(FieldDef {
+                    visibility: Visibility::Private,
                     name: fname,
                     ty: fty,
                     span: fspan,
@@ -668,12 +692,16 @@ impl<'a> BinReader<'a> {
             }
             let span = self.read_span()?;
             structs.push(StructDef {
+                visibility: Visibility::Private,
                 name,
+                generics: Vec::new(),
                 attrs: StructAttrs {
                     repr,
                     align,
                     layout_soa,
+                    derives: Vec::new(),
                 },
+                kind: StructKind::Named,
                 fields,
                 span,
             });

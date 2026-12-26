@@ -1,0 +1,15 @@
+// expect-error: E0500
+// category: effect-safety
+// description: Calling a function that needs an effect without declaring or providing it must emit E0500
+
+effect Logger {
+    fn info(msg: str)
+}
+
+fn emit_log() needs Logger {
+    Logger::info("hello")
+}
+
+fn missing_capability() {
+    emit_log()
+}

@@ -276,6 +276,14 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Box(inner) => format!("Box<{}>", format_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("[{}; {}]", format_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("Simd<{}, {}>", format_type_expr(elem), lanes),
+        TypeExprKind::Path(segs) => segs.join("::"),
+        TypeExprKind::Generic { name, .. } => format!("{}<...>", name),
+        TypeExprKind::Tuple(elems) => {
+            let parts: Vec<String> = elems.iter().map(format_type_expr).collect();
+            format!("({})", parts.join(", "))
+        }
+        TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
+        TypeExprKind::FnPtr { .. } => "fn(...)".to_string(),
         TypeExprKind::Error => "<error>".to_string(),
     }
 }
@@ -306,7 +314,14 @@ pub fn build_file_index(
                     inferred_type: None,
                 });
             }
-            Item::TraitImpl(_) => {}
+            Item::TraitImpl(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
             Item::Struct(s) => {
                 let name_span = find_ident_span_in(tokens, &s.name, s.span);
                 let fields_desc: Vec<String> = s
@@ -516,7 +531,13 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, index: &mut FileIndex) {
         TypeExprKind::Array { elem, .. } | TypeExprKind::Simd { elem, .. } => {
             visit_type_expr(elem, uri, index);
         }
-        TypeExprKind::Unit | TypeExprKind::Error => {}
+        TypeExprKind::Unit
+        | TypeExprKind::Error
+        | TypeExprKind::Path(_)
+        | TypeExprKind::Generic { .. }
+        | TypeExprKind::Tuple(_)
+        | TypeExprKind::Slice(_)
+        | TypeExprKind::FnPtr { .. } => {}
     }
 }
 
@@ -620,7 +641,13 @@ fn visit_block(
                     visit_expr(e, uri, tokens, typed, scopes, index);
                 }
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Error
+            | StmtKind::LetPat { .. }
+            | StmtKind::For { .. }
+            | StmtKind::Loop { .. }
+            | StmtKind::BreakVal(_) => {}
         }
     }
     if let Some(tail) = &block.tail_expr {
@@ -787,7 +814,26 @@ fn visit_expr(
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::UnitLit
-        | ExprKind::Error => {}
+        | ExprKind::Error
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::StringInterp { .. }
+        | ExprKind::PathExpr(_)
+        | ExprKind::Move(_)
+        | ExprKind::MutArg(_)
+        | ExprKind::MethodCall { .. }
+        | ExprKind::PathCall { .. }
+        | ExprKind::Tuple(_)
+        | ExprKind::TupleIndex { .. }
+        | ExprKind::Range { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::LoopExpr(_)
+        | ExprKind::BlockExpr(_)
+        | ExprKind::TryCatch { .. }
+        | ExprKind::Provide { .. }
+        | ExprKind::TryOp(_) => {}
     }
 }
 
@@ -902,7 +948,16 @@ pub fn compute_folding_ranges(text: &str, line_index: &LineIndex, program: &Prog
                     }
                 }
             }
-            Item::ExternFn(_) | Item::Static(_) | Item::TraitImpl(_) => {}
+            Item::ExternFn(_)
+            | Item::Static(_)
+            | Item::TraitImpl(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
     if let Some(st) = import_start {

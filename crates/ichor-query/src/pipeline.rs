@@ -153,6 +153,184 @@ pub fn default_resolve_import(
     .with_file(current_file.display().to_string()))
 }
 
+fn is_builtin_std_import(path: &[String], kind: &ImportKind) -> bool {
+    if path.first().map(|s| s.as_str()) != Some("std") {
+        return false;
+    }
+    match path.get(1).map(|s| s.as_str()) {
+        Some("collections") => {
+            path.len() == 2
+                || matches!(
+                    path.get(2).map(|s| s.as_str()),
+                    Some("Vec" | "Map" | "Set" | "HashMap" | "String")
+                )
+                || !matches!(kind, ImportKind::Simple)
+        }
+        Some("io") => {
+            path.len() == 2
+                || matches!(path.get(2).map(|s| s.as_str()), Some("File" | "IoError"))
+                || !matches!(kind, ImportKind::Simple)
+        }
+        Some("simd") => true,
+        Some("sync") => {
+            path.len() == 2
+                || matches!(
+                    path.get(2).map(|s| s.as_str()),
+                    Some("Channel" | "Mutex" | "Atomic")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn program_uses_normative_features(prog: &Program) -> bool {
+    for item in &prog.items {
+        match item {
+            Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => return true,
+            Item::Import(imp) => {
+                if !matches!(imp.kind, ImportKind::Simple)
+                    || is_builtin_std_import(&imp.path, &imp.kind)
+                {
+                    return true;
+                }
+            }
+            Item::Struct(s) => {
+                if !s.generics.is_empty()
+                    || s.kind != StructKind::Named
+                    || !s.attrs.derives.is_empty()
+                    || s.fields.iter().any(|f| type_expr_is_normative(&f.ty))
+                {
+                    return true;
+                }
+            }
+            Item::Function(f) => {
+                if !f.generics.is_empty()
+                    || !f.fails.is_empty()
+                    || !f.needs.is_empty()
+                    || f.is_const
+                    || f.params
+                        .iter()
+                        .any(|p| p.mode == ParamMode::Move || type_expr_is_normative(&p.ty))
+                    || f.return_type.as_ref().is_some_and(type_expr_is_normative)
+                    || block_uses_normative(&f.body)
+                {
+                    return true;
+                }
+            }
+            Item::ExternFn(_) | Item::Static(_) | Item::TraitImpl(_) => {}
+        }
+    }
+    false
+}
+
+fn type_expr_is_normative(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Path(_)
+        | TypeExprKind::Generic { .. }
+        | TypeExprKind::Tuple(_)
+        | TypeExprKind::Slice(_)
+        | TypeExprKind::FnPtr { .. } => true,
+        TypeExprKind::Named(n) => matches!(n.as_str(), "char" | "str" | "String" | "Vec" | "Map"),
+        TypeExprKind::Ref { inner, .. }
+        | TypeExprKind::RawPtr { inner, .. }
+        | TypeExprKind::Box(inner)
+        | TypeExprKind::Array { elem: inner, .. }
+        | TypeExprKind::Simd { elem: inner, .. } => type_expr_is_normative(inner),
+        TypeExprKind::Unit | TypeExprKind::Error => false,
+    }
+}
+
+fn block_uses_normative(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        if stmt_uses_normative(stmt) {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(expr_uses_normative)
+}
+
+fn stmt_uses_normative(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::LetPat { .. }
+        | StmtKind::For { .. }
+        | StmtKind::Loop { .. }
+        | StmtKind::BreakVal(_) => true,
+        StmtKind::Let { ty, init, .. } => {
+            ty.as_ref().is_some_and(type_expr_is_normative) || expr_uses_normative(init)
+        }
+        StmtKind::Assign { target, value } => {
+            expr_uses_normative(target) || expr_uses_normative(value)
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) => expr_uses_normative(e),
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_uses_normative(cond)
+                || block_uses_normative(then_block)
+                || else_block.as_ref().is_some_and(block_uses_normative)
+        }
+        StmtKind::While { cond, body } => expr_uses_normative(cond) || block_uses_normative(body),
+        StmtKind::Scope { body } => block_uses_normative(body),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Error => false,
+    }
+}
+
+fn expr_uses_normative(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::StringInterp { .. }
+        | ExprKind::PathExpr(_)
+        | ExprKind::Move(_)
+        | ExprKind::MutArg(_)
+        | ExprKind::MethodCall { .. }
+        | ExprKind::PathCall { .. }
+        | ExprKind::Tuple(_)
+        | ExprKind::TupleIndex { .. }
+        | ExprKind::Range { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::LoopExpr(_)
+        | ExprKind::BlockExpr(_)
+        | ExprKind::TryCatch { .. }
+        | ExprKind::Provide { .. }
+        | ExprKind::TryOp(_) => true,
+        ExprKind::Unary { op, expr } => *op == UnaryOp::BitNot || expr_uses_normative(expr),
+        ExprKind::Binary { lhs, rhs, .. } => expr_uses_normative(lhs) || expr_uses_normative(rhs),
+        ExprKind::Borrow { expr, .. }
+        | ExprKind::Deref(expr)
+        | ExprKind::Await(expr)
+        | ExprKind::FieldAccess { base: expr, .. }
+        | ExprKind::ArrayRepeat { value: expr, .. }
+        | ExprKind::Cast { expr, .. } => expr_uses_normative(expr),
+        ExprKind::Call { args, .. } | ExprKind::SimdAssociatedCall { args, .. } => {
+            args.iter().any(expr_uses_normative)
+        }
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_normative(e)),
+        ExprKind::ArrayLit(elems) => elems.iter().any(expr_uses_normative),
+        ExprKind::Index { base, index } => expr_uses_normative(base) || expr_uses_normative(index),
+        ExprKind::UnsafeBlock(b) => block_uses_normative(b),
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::Error => false,
+    }
+}
+
 fn validate_ichor_extension(path: &Path) -> Result<(), String> {
     let ok = path
         .extension()
@@ -207,7 +385,14 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                 });
             }
             Item::TraitImpl(ti) => sig.trait_impls.push(ti.clone()),
-            Item::Import(_) => {}
+            Item::Import(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
 
@@ -223,12 +408,18 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     h.write_usize(sig.fn_sigs.len());
     for f in &sig.fn_sigs {
         let dummy_fn = FnDef {
+            visibility: Visibility::Private,
             attrs: f.attrs.clone(),
+            is_const: false,
             is_unsafe: f.is_unsafe,
             is_async: f.is_async,
             name: f.name.clone(),
+            generics: Vec::new(),
             params: f.params.clone(),
             return_type: f.return_type.clone(),
+            fails: Vec::new(),
+            needs: Vec::new(),
+            where_bounds: Vec::new(),
             body: Block {
                 stmts: Vec::new(),
                 tail_expr: None,
@@ -1018,7 +1209,11 @@ impl IncrementalFrontend {
                                 let (target_id, _) = self.intern_module(&target_path);
                                 imps.push(target_id);
                             }
-                            Err(d) => diags.push(d.with_file(file_str.clone())),
+                            Err(d) => {
+                                if !is_builtin_std_import(&imp.path, &imp.kind) {
+                                    diags.push(d.with_file(file_str.clone()));
+                                }
+                            }
                         }
                     }
                 }
@@ -1553,6 +1748,107 @@ impl IncrementalFrontend {
             for &mid in &topo_order {
                 let _ = self.query_module_signature(mid);
             }
+        }
+
+        // Check whether any module in the project uses normative language features
+        // (enums, traits, impl blocks, effects, type aliases, consts, inline mods,
+        // generics, fails/needs clauses, etc.). If so, delegate semantic checking to
+        // the full-program normative typechecker + borrowchecker.
+        let mut uses_normative = false;
+        let mut merged_items = Vec::new();
+        for &mid in &topo_order {
+            if let Some(prog) = self.ensure_parsed_ast(mid) {
+                if program_uses_normative_features(&prog) {
+                    uses_normative = true;
+                }
+                merged_items.extend(prog.items.iter().cloned());
+            }
+        }
+
+        if uses_normative {
+            let merged_prog = if topo_order.len() > 1 {
+                let mut next_expr_id = 0usize;
+                let mut reindexed_items = Vec::new();
+                for &mid in &topo_order {
+                    if let Ok(src) = std::fs::read_to_string(self.module_path(mid)) {
+                        let (tokens, _) = ichor_lexer::lex_lossy(&src);
+                        let (prog, updated_id, _) =
+                            ichor_parser::parse_lossy_with_id_offset(&tokens, next_expr_id);
+                        next_expr_id = updated_id;
+                        reindexed_items.extend(prog.items);
+                    }
+                }
+                Program {
+                    items: reindexed_items,
+                }
+            } else {
+                Program {
+                    items: merged_items,
+                }
+            };
+            let entry_file = self.module_path(entry_id);
+            let t_tc = Instant::now();
+            let (typed, tc_errs) = ichor_typeck::check_program_lossy(&merged_prog);
+            typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+            let t_bc = Instant::now();
+            let bc_errs = match ichor_borrowck::check_borrows(&merged_prog, &typed) {
+                Ok(()) => Vec::new(),
+                Err(errs) => errs,
+            };
+            borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+            let mut collector =
+                DiagnosticCollector::with_max_errors_per_file(opts.max_errors_per_file);
+            for &mid in &topo_order {
+                for key in [
+                    QueryKey::FileSource(mid),
+                    QueryKey::LexModule(mid),
+                    QueryKey::ParseModule(mid),
+                    QueryKey::ModuleImports(mid),
+                ] {
+                    if let Some(memo) = self.runtime.get_memo(&key) {
+                        collector.extend(memo.diagnostics);
+                    }
+                }
+            }
+            collector.extend(cycle_diags);
+            for d in tc_errs {
+                collector.push(d.with_file(entry_file.clone()));
+            }
+            for d in bc_errs {
+                collector.push(d.with_file(entry_file.clone()));
+            }
+
+            let diagnostics = collector.finalize();
+            let stats = self.runtime.snapshot_stats();
+
+            let paths_map = self.id_to_path.read().unwrap();
+            let mut module_files = Vec::with_capacity(topo_order.len());
+            let mut module_ids = HashMap::with_capacity(topo_order.len());
+            for &mid in &topo_order {
+                if let Some(p) = paths_map.get(&mid) {
+                    let pb = PathBuf::from(p);
+                    module_files.push(pb.clone());
+                    module_ids.insert(pb, mid);
+                }
+            }
+
+            let timings = FrontendTimings {
+                lex_us: lex_us.load(Ordering::Relaxed) as u128,
+                parse_us: parse_us.load(Ordering::Relaxed) as u128,
+                typeck_us: typeck_us.load(Ordering::Relaxed) as u128,
+                borrowck_us: borrowck_us.load(Ordering::Relaxed) as u128,
+                total_us: total_start.elapsed().as_micros(),
+            };
+
+            return FrontendCheckOutput {
+                diagnostics,
+                timings,
+                stats,
+                module_files,
+                module_ids,
+            };
         }
 
         // Phase 3: NameResolution (depends only on ModuleSignature fingerprints!)

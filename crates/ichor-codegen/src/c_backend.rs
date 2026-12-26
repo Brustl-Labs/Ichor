@@ -398,8 +398,16 @@ fn mangle_type(ty: &Type) -> String {
         Type::F32 => "f32".into(),
         Type::F64 => "f64".into(),
         Type::Bool => "bool".into(),
-        Type::Unit | Type::Error => "unit".into(),
+        Type::Char => "char".into(),
+        Type::Str => "str".into(),
+        Type::Unit | Type::Never | Type::Error => "unit".into(),
         Type::Struct(s) => format!("S_{}", s),
+        Type::Enum(e) => format!("E_{}", e),
+        Type::Generic { name, .. } => format!("G_{}", name),
+        Type::Tuple(elems) => format!("T_{}", elems.len()),
+        Type::Slice(inner) => format!("SL_{}", mangle_type(inner)),
+        Type::FnPtr { .. } => "fn".into(),
+        Type::TypeParam(p) => format!("TP_{}", p),
         Type::Ref { mutable: false, inner } => format!("R_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
         Type::RawPtr { mutable: false, inner } => format!("P_{}", mangle_type(inner)),
@@ -427,8 +435,16 @@ fn c_type(ty: &Type) -> String {
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
         Type::Bool => "bool".into(),
-        Type::Unit | Type::Error => "uint8_t".into(),
+        Type::Char => "uint32_t".into(),
+        Type::Unit | Type::Never | Type::Error => "uint8_t".into(),
         Type::Struct(s) => format!("ichor_struct_{}", s),
+        Type::Str
+        | Type::Enum(_)
+        | Type::Generic { .. }
+        | Type::Tuple(_)
+        | Type::Slice(_)
+        | Type::FnPtr { .. }
+        | Type::TypeParam(_) => "void*".into(),
         Type::Ref { mutable: false, inner } => format!("const {}*", c_type(inner)),
         Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
         Type::RawPtr { mutable: false, inner } => format!("const {}*", c_type(inner)),
@@ -697,6 +713,7 @@ fn emit_stmt(
                     let op_s = match op {
                         UnaryOp::Neg => "-",
                         UnaryOp::Not => "!",
+                        UnaryOp::BitNot => "~",
                     };
                     let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));
                 }

@@ -45,26 +45,86 @@ pub fn check_borrows_filtered(
     }
 }
 
+fn collect_fns_and_modes<'a>(
+    items: &'a [Item],
+    item_mask: Option<&[bool]>,
+    root_idx: Option<usize>,
+    fns: &mut Vec<&'a FnDef>,
+    param_modes: &mut HashMap<String, Vec<ParamMode>>,
+    uses_normative_modes: &mut bool,
+) {
+    for (idx, it) in items.iter().enumerate() {
+        let report_idx = root_idx.unwrap_or(idx);
+        let included = item_mask
+            .and_then(|m| m.get(report_idx).copied())
+            .unwrap_or(true);
+        match it {
+            Item::Function(f) => {
+                let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
+                if modes.iter().any(|m| *m == ParamMode::Move)
+                    || !f.generics.is_empty()
+                    || !f.fails.is_empty()
+                    || !f.needs.is_empty()
+                    || f.params
+                        .iter()
+                        .any(|p| matches!(p.ty.kind, TypeExprKind::Generic { .. }))
+                {
+                    *uses_normative_modes = true;
+                }
+                param_modes.insert(f.name.clone(), modes);
+                if included {
+                    fns.push(f);
+                }
+            }
+            Item::Impl(imp) => {
+                *uses_normative_modes = true;
+                for m in &imp.methods {
+                    if included {
+                        fns.push(m);
+                    }
+                }
+            }
+            Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Effect(_)
+            | Item::TypeAlias(_)
+            | Item::Const(_) => {
+                *uses_normative_modes = true;
+            }
+            Item::Mod(m) => {
+                *uses_normative_modes = true;
+                if let Some(sub) = &m.items {
+                    collect_fns_and_modes(
+                        sub,
+                        item_mask,
+                        Some(report_idx),
+                        fns,
+                        param_modes,
+                        uses_normative_modes,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn check_borrows_impl(
     program: &Program,
     typed: &TypedProgram,
     item_mask: Option<&[bool]>,
 ) -> Result<(), Vec<Diagnostic>> {
-    let fns: Vec<&FnDef> = program
-        .items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, it)| match it {
-            Item::Function(f)
-                if item_mask
-                    .and_then(|m| m.get(idx).copied())
-                    .unwrap_or(true) =>
-            {
-                Some(f)
-            }
-            _ => None,
-        })
-        .collect();
+    let mut fns: Vec<&FnDef> = Vec::new();
+    let mut param_modes: HashMap<String, Vec<ParamMode>> = HashMap::new();
+    let mut uses_normative_modes = false;
+    collect_fns_and_modes(
+        &program.items,
+        item_mask,
+        None,
+        &mut fns,
+        &mut param_modes,
+        &mut uses_normative_modes,
+    );
 
     let mut errors = Vec::new();
     if fns.len() >= 32 {
@@ -73,13 +133,15 @@ fn check_borrows_impl(
             .unwrap_or(1)
             .min(fns.len());
         let chunk_size = (fns.len() + num_threads - 1) / num_threads;
+        let pm_ref = &param_modes;
         let results: Vec<Vec<Diagnostic>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in fns.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     let mut local_errs = Vec::new();
                     for f in chunk {
-                        let mut checker = BorrowChecker::new(typed);
+                        let mut checker =
+                            BorrowChecker::with_modes(typed, &typed.expr_types, Some(pm_ref), uses_normative_modes);
                         checker.check_fn(f);
                         local_errs.extend(checker.errors);
                     }
@@ -93,7 +155,12 @@ fn check_borrows_impl(
         }
     } else {
         for f in fns {
-            let mut checker = BorrowChecker::new(typed);
+            let mut checker = BorrowChecker::with_modes(
+                typed,
+                &typed.expr_types,
+                Some(&param_modes),
+                uses_normative_modes,
+            );
             checker.check_fn(f);
             errors.extend(checker.errors);
         }
@@ -206,6 +273,8 @@ struct VarInfo {
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
     expr_types: &'a HashMap<usize, Type>,
+    param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
+    uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
     concurrency_scopes: Vec<String>,
     errors: Vec<Diagnostic>,
@@ -213,13 +282,24 @@ struct BorrowChecker<'a> {
 
 impl<'a> BorrowChecker<'a> {
     fn new(typed: &'a TypedProgram) -> Self {
-        Self::with_expr_types(typed, &typed.expr_types)
+        Self::with_modes(typed, &typed.expr_types, None, false)
     }
 
     fn with_expr_types(typed: &'a TypedProgram, expr_types: &'a HashMap<usize, Type>) -> Self {
+        Self::with_modes(typed, expr_types, None, false)
+    }
+
+    fn with_modes(
+        typed: &'a TypedProgram,
+        expr_types: &'a HashMap<usize, Type>,
+        param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
+        uses_normative_modes: bool,
+    ) -> Self {
         Self {
             typed,
             expr_types,
+            param_modes,
+            uses_normative_modes,
             scopes: vec![HashMap::new()],
             concurrency_scopes: Vec::new(),
             errors: Vec::new(),
@@ -257,8 +337,88 @@ impl<'a> BorrowChecker<'a> {
                     },
                 );
             }
+        } else {
+            // Method inside an `impl` block (not in top-level `typed.functions`)
+            for p in &f.params {
+                self.scopes[0].insert(
+                    p.name.clone(),
+                    VarInfo {
+                        mutable: p.mutable || p.mode == ParamMode::Mut,
+                        ty: Type::Unit,
+                        state: VarState::Initialized,
+                        borrows: Vec::new(),
+                        origins: BTreeSet::new(),
+                        scope_depth: 0,
+                        is_local: false,
+                        is_arena: false,
+                        decl_span: p.span,
+                    },
+                );
+            }
         }
         self.check_block(&f.body, true);
+    }
+
+    fn bind_pattern_vars(&mut self, pat: &Pattern, ty: &Type, decl_span: Span) {
+        let scope_depth = self.scopes.len().saturating_sub(1);
+        match &pat.kind {
+            PatternKind::Binding { name, mutable } => {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(
+                        name.clone(),
+                        VarInfo {
+                            mutable: *mutable,
+                            ty: ty.clone(),
+                            state: VarState::Initialized,
+                            borrows: Vec::new(),
+                            origins: BTreeSet::new(),
+                            scope_depth,
+                            is_local: true,
+                            is_arena: is_arena_type(ty),
+                            decl_span,
+                        },
+                    );
+                }
+            }
+            PatternKind::Tuple(ps) | PatternKind::Slice(ps) => {
+                for p in ps {
+                    self.bind_pattern_vars(p, &Type::Unit, decl_span);
+                }
+            }
+            PatternKind::TupleVariant { fields, .. } => {
+                for p in fields {
+                    self.bind_pattern_vars(p, &Type::Unit, decl_span);
+                }
+            }
+            PatternKind::StructVariant { fields, .. } => {
+                for (fname, sub) in fields {
+                    if let Some(p) = sub {
+                        self.bind_pattern_vars(p, &Type::Unit, decl_span);
+                    } else if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(
+                            fname.clone(),
+                            VarInfo {
+                                mutable: false,
+                                ty: Type::Unit,
+                                state: VarState::Initialized,
+                                borrows: Vec::new(),
+                                origins: BTreeSet::new(),
+                                scope_depth,
+                                is_local: true,
+                                is_arena: false,
+                                decl_span,
+                            },
+                        );
+                    }
+                }
+            }
+            PatternKind::Or(alts) => {
+                if let Some(first) = alts.first() {
+                    self.bind_pattern_vars(first, ty, decl_span);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn find_var(&self, name: &str) -> Option<(usize, &VarInfo)> {
@@ -436,6 +596,15 @@ impl<'a> BorrowChecker<'a> {
                     );
                 }
             }
+            StmtKind::LetPat { pat, init, .. } => {
+                let ty = self
+                    .expr_types
+                    .get(&init.id)
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                self.check_expr(init, false);
+                self.bind_pattern_vars(pat, &ty, stmt.span);
+            }
             StmtKind::Assign { target, value } => {
                 // If assigning to a simple variable `target`, check for scope/arena escape
                 // and update its inferred origins + active borrow ownership.
@@ -585,6 +754,22 @@ impl<'a> BorrowChecker<'a> {
                 // so merge `after_iter1` with `before_loop`.
                 self.scopes = merge_branch_states(after_iter1, before_loop);
             }
+            StmtKind::For { pat, iter, body } => {
+                self.check_expr(iter, false);
+                let before_loop = self.scopes.clone();
+                self.scopes.push(HashMap::new());
+                self.bind_pattern_vars(pat, &Type::Unit, pat.span);
+                self.check_block(body, false);
+                self.scopes.pop();
+                let after_loop = self.scopes.clone();
+                self.scopes = merge_branch_states(after_loop, before_loop);
+            }
+            StmtKind::Loop { body } => {
+                let before_loop = self.scopes.clone();
+                self.check_block(body, false);
+                let after_loop = self.scopes.clone();
+                self.scopes = merge_branch_states(after_loop, before_loop);
+            }
             StmtKind::Scope { body } => {
                 let scope_holder = format!("__scope_tasks_{}", self.concurrency_scopes.len());
                 self.concurrency_scopes.push(scope_holder.clone());
@@ -596,6 +781,11 @@ impl<'a> BorrowChecker<'a> {
                 if let Some(e) = opt_expr {
                     self.check_expr(e, false);
                     self.check_escaping_return(e);
+                }
+            }
+            StmtKind::BreakVal(opt_expr) => {
+                if let Some(e) = opt_expr {
+                    self.check_expr(e, false);
                 }
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
@@ -819,7 +1009,9 @@ impl<'a> BorrowChecker<'a> {
                 }
                 self.check_expr(inner, true);
             }
-            ExprKind::FieldAccess { base, .. } | ExprKind::Index { base, .. } => {
+            ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => {
                 if let ExprKind::Index { index, .. } = &target.kind {
                     self.check_expr(index, false);
                 }
@@ -1167,6 +1359,12 @@ impl<'a> BorrowChecker<'a> {
                 .unwrap_or(false);
             let contributes_to_return = returns_ref && param_is_ref;
 
+            let param_mode = self
+                .param_modes
+                .and_then(|pm| pm.get(callee))
+                .and_then(|modes| modes.get(idx).copied())
+                .unwrap_or(ParamMode::Borrow);
+
             if let ExprKind::Borrow {
                 mutable,
                 expr: inner,
@@ -1187,6 +1385,26 @@ impl<'a> BorrowChecker<'a> {
                         Some(h.clone()),
                         arg.span,
                     );
+                    temp_holders.push((h, contributes_to_return));
+                }
+            } else if let ExprKind::MutArg(inner) = &arg.kind {
+                if let Some(name) = root_place_name(inner) {
+                    let h = format!("__call_borrow_{}", arg.id);
+                    self.record_borrow(&name, BorrowKind::Mut, Some(h.clone()), arg.span);
+                    temp_holders.push((h, contributes_to_return));
+                } else {
+                    self.check_expr(inner, true);
+                }
+            } else if let ExprKind::Move(inner) = &arg.kind {
+                self.check_expr(inner, false);
+            } else if self.uses_normative_modes
+                && param_mode == ParamMode::Borrow
+                && !param_is_ref
+                && root_place_name(arg).is_some()
+            {
+                if let Some(name) = root_place_name(arg) {
+                    let h = format!("__call_borrow_{}", arg.id);
+                    self.record_borrow(&name, BorrowKind::Shared, Some(h.clone()), arg.span);
                     temp_holders.push((h, contributes_to_return));
                 }
             } else if reborrow_first && idx == 0 {
@@ -1341,8 +1559,16 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::IntLit(_)
             | ExprKind::FloatLit(_)
             | ExprKind::BoolLit(_)
+            | ExprKind::CharLit(_)
+            | ExprKind::StringLit(_)
+            | ExprKind::PathExpr(_)
             | ExprKind::UnitLit
             | ExprKind::Error => {}
+            ExprKind::StringInterp { exprs, .. } => {
+                for e in exprs {
+                    self.check_expr(e, false);
+                }
+            }
             ExprKind::Ident(name) => {
                 let mut err = None;
                 if let Some(info) = self.find_var_mut(name) {
@@ -1565,8 +1791,137 @@ impl<'a> BorrowChecker<'a> {
                 self.check_expr(base, true);
                 self.check_expr(index, false);
             }
-            ExprKind::UnsafeBlock(block) => {
+            ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) => {
                 self.check_block(block, false);
+            }
+            ExprKind::Move(inner) => {
+                self.check_expr(inner, false);
+            }
+            ExprKind::MutArg(inner) => {
+                self.check_expr(inner, true);
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let consumes = method == "into_iter";
+                self.check_expr(receiver, !consumes);
+                for a in args {
+                    self.check_expr(a, false);
+                }
+            }
+            ExprKind::PathCall { args, .. } => {
+                for a in args {
+                    self.check_expr(a, false);
+                }
+            }
+            ExprKind::Tuple(elems) => {
+                for e in elems {
+                    self.check_expr(e, false);
+                }
+            }
+            ExprKind::TupleIndex { base, .. } => {
+                self.check_expr(base, true);
+            }
+            ExprKind::Range { start, end, .. } => {
+                self.check_expr(start, false);
+                self.check_expr(end, false);
+            }
+            ExprKind::Closure { params, body } => {
+                self.scopes.push(HashMap::new());
+                let scope_depth = self.scopes.len() - 1;
+                for (pname, _) in params {
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(
+                            pname.clone(),
+                            VarInfo {
+                                mutable: false,
+                                ty: Type::Unit,
+                                state: VarState::Initialized,
+                                borrows: Vec::new(),
+                                origins: BTreeSet::new(),
+                                scope_depth,
+                                is_local: true,
+                                is_arena: false,
+                                decl_span: expr.span,
+                            },
+                        );
+                    }
+                }
+                self.check_expr(body, false);
+                self.scopes.pop();
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_expr(scrutinee, true);
+                let saved = self.scopes.clone();
+                let mut merged: Option<Vec<HashMap<String, VarInfo>>> = None;
+                for arm in arms {
+                    self.scopes = saved.clone();
+                    self.scopes.push(HashMap::new());
+                    self.bind_pattern_vars(&arm.pat, &Type::Unit, arm.pat.span);
+                    if let Some(g) = &arm.guard {
+                        self.check_expr(g, false);
+                    }
+                    self.check_expr(&arm.body, false);
+                    self.scopes.pop();
+                    merged = Some(match merged {
+                        None => self.scopes.clone(),
+                        Some(prev) => merge_branch_states(prev, self.scopes.clone()),
+                    });
+                }
+                if let Some(m) = merged {
+                    self.scopes = m;
+                }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.check_expr(cond, false);
+                let saved = self.scopes.clone();
+                self.check_block(then_block, false);
+                let after_then = self.scopes.clone();
+                if let Some(eb) = else_branch {
+                    self.scopes = saved;
+                    self.check_expr(eb, false);
+                    let after_else = self.scopes.clone();
+                    self.scopes = merge_branch_states(after_then, after_else);
+                } else {
+                    self.scopes = merge_branch_states(after_then, saved);
+                }
+            }
+            ExprKind::LoopExpr(body) => {
+                let saved = self.scopes.clone();
+                self.check_block(body, false);
+                let after = self.scopes.clone();
+                self.scopes = merge_branch_states(after, saved);
+            }
+            ExprKind::TryCatch {
+                try_block,
+                catch_pat,
+                catch_block,
+            } => {
+                let saved = self.scopes.clone();
+                self.check_block(try_block, false);
+                let after_try = self.scopes.clone();
+                self.scopes = saved;
+                self.scopes.push(HashMap::new());
+                self.bind_pattern_vars(catch_pat, &Type::Unit, catch_pat.span);
+                self.check_block(catch_block, false);
+                self.scopes.pop();
+                let after_catch = self.scopes.clone();
+                self.scopes = merge_branch_states(after_try, after_catch);
+            }
+            ExprKind::Provide { bindings, body } => {
+                for (_, be) in bindings {
+                    self.check_expr(be, false);
+                }
+                self.check_block(body, false);
+            }
+            ExprKind::TryOp(inner) => {
+                self.check_expr(inner, false);
             }
         }
     }
@@ -1651,7 +2006,7 @@ fn compute_last_uses(block: &Block) -> HashMap<String, usize> {
 
 fn collect_stmt_uses(stmt: &Stmt, out: &mut HashSet<String>) {
     match &stmt.kind {
-        StmtKind::Let { init, .. } => collect_expr_uses(init, out),
+        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => collect_expr_uses(init, out),
         StmtKind::Assign { target, value } => {
             collect_expr_uses(target, out);
             collect_expr_uses(value, out);
@@ -1672,10 +2027,14 @@ fn collect_stmt_uses(stmt: &Stmt, out: &mut HashSet<String>) {
             collect_expr_uses(cond, out);
             collect_block_uses(body, out);
         }
-        StmtKind::Scope { body } => {
+        StmtKind::For { iter, body, .. } => {
+            collect_expr_uses(iter, out);
             collect_block_uses(body, out);
         }
-        StmtKind::Return(opt) => {
+        StmtKind::Loop { body } | StmtKind::Scope { body } => {
+            collect_block_uses(body, out);
+        }
+        StmtKind::Return(opt) | StmtKind::BreakVal(opt) => {
             if let Some(e) = opt {
                 collect_expr_uses(e, out);
             }
@@ -1700,18 +2059,36 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
         }
         ExprKind::Unary { expr: e, .. }
         | ExprKind::Borrow { expr: e, .. }
+        | ExprKind::Move(e)
+        | ExprKind::MutArg(e)
         | ExprKind::Deref(e)
         | ExprKind::Cast { expr: e, .. }
         | ExprKind::Await(e)
+        | ExprKind::TryOp(e)
         | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleIndex { base: e, .. }
         | ExprKind::ArrayRepeat { value: e, .. } => collect_expr_uses(e, out),
-        ExprKind::Binary { lhs, rhs, .. } => {
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
             collect_expr_uses(lhs, out);
             collect_expr_uses(rhs, out);
         }
         ExprKind::Call { args, .. }
+        | ExprKind::PathCall { args, .. }
         | ExprKind::SimdAssociatedCall { args, .. }
-        | ExprKind::ArrayLit(args) => {
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args)
+        | ExprKind::StringInterp { exprs: args, .. } => {
+            for a in args {
+                collect_expr_uses(a, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_uses(receiver, out);
             for a in args {
                 collect_expr_uses(a, out);
             }
@@ -1725,8 +2102,43 @@ fn collect_expr_uses(expr: &Expr, out: &mut HashSet<String>) {
             collect_expr_uses(base, out);
             collect_expr_uses(index, out);
         }
-        ExprKind::UnsafeBlock(block) => {
+        ExprKind::UnsafeBlock(block) | ExprKind::BlockExpr(block) | ExprKind::LoopExpr(block) => {
             collect_block_uses(block, out);
+        }
+        ExprKind::Closure { body, .. } => collect_expr_uses(body, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_uses(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_uses(g, out);
+                }
+                collect_expr_uses(&arm.body, out);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_uses(cond, out);
+            collect_block_uses(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_expr_uses(eb, out);
+            }
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_block_uses(try_block, out);
+            collect_block_uses(catch_block, out);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, be) in bindings {
+                collect_expr_uses(be, out);
+            }
+            collect_block_uses(body, out);
         }
         _ => {}
     }

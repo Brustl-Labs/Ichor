@@ -1,0 +1,16 @@
+// expect-error: E0244
+// category: type-safety
+// description: Non-exhaustive match on enum must emit E0244
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn color_code(c: Color) -> i64 {
+    match c {
+        Color::Red => 1
+        Color::Green => 2
+    }
+}

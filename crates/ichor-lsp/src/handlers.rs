@@ -350,7 +350,14 @@ pub fn handle_document_symbol(
                     children: None,
                 });
             }
-            Item::TraitImpl(_) => {}
+            Item::TraitImpl(_)
+            | Item::Const(_)
+            | Item::Mod(_)
+            | Item::TypeAlias(_)
+            | Item::Enum(_)
+            | Item::Trait(_)
+            | Item::Impl(_)
+            | Item::Effect(_) => {}
         }
     }
 
