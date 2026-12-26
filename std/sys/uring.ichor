@@ -41,11 +41,58 @@ struct UringCreateResult {
     err: i64,
 }
 
+struct UringPbufRing {
+    handle: u64,
+    bgid: i64,
+    entries: i64,
+}
+
+struct UringPbufRingCreateResult {
+    pbuf_ring: UringPbufRing,
+    err: i64,
+}
+
+fn uring_sqe_flag_fixed_file() -> i64 { return 1; }
+fn uring_sqe_flag_buffer_select() -> i64 { return 32; }
+
+fn uring_setup_flag_sqpoll() -> i64 { return 2; }
+fn uring_setup_flag_coop_taskrun() -> i64 { return 256; }
+fn uring_setup_flag_single_issuer() -> i64 { return 4096; }
+fn uring_setup_flag_defer_taskrun() -> i64 { return 8192; }
+
+fn uring_cqe_flag_buffer() -> i64 { return 1; }
+fn uring_cqe_flag_more() -> i64 { return 2; }
+fn uring_cqe_flag_notif() -> i64 { return 8; }
+
+fn uring_cqe_has_buffer(flags: i64) -> bool { return (flags & 1) != 0; }
+fn uring_cqe_has_more(flags: i64) -> bool { return (flags & 2) != 0; }
+fn uring_cqe_is_notif(flags: i64) -> bool { return (flags & 8) != 0; }
+fn uring_cqe_buffer_id(flags: i64) -> i64 { return (flags >> 16) & 65535; }
+
+fn uring_poll_in() -> i64 { return 1; }
+fn uring_poll_out() -> i64 { return 4; }
+
+fn uring_tcp_socket_create(nonblock: bool) -> i64 {
+    return sys_tcp_socket_create(nonblock);
+}
+
+fn uring_tcp_listen_loopback(port: i64) -> i64 {
+    return sys_tcp_listen_loopback(port);
+}
+
+fn uring_tcp_local_port(fd: i64) -> i64 {
+    return sys_tcp_local_port(fd);
+}
+
+fn uring_sockaddr_ipv4_loopback(out_buf: u64, port: i64) -> i64 {
+    return sys_sockaddr_ipv4_loopback(out_buf, port);
+}
+
 fn uring_is_supported() -> bool {
     return sys_uring_probe();
 }
 
-fn uring_create(entries: i64) -> UringCreateResult {
+fn uring_create_with_config(entries: i64, config_flags: i64, sq_thread_idle_ms: i64) -> UringCreateResult {
     if sys_uring_disabled_by_env() {
         return UringCreateResult {
             ring: Uring {
@@ -59,7 +106,7 @@ fn uring_create(entries: i64) -> UringCreateResult {
             err: -38,
         };
     }
-    let h = sys_uring_create(entries);
+    let h = sys_uring_create_with_config(entries, config_flags, sq_thread_idle_ms);
     if h == (0 as u64) {
         let mut err = 0 - sys_last_errno();
         if err == 0 {
@@ -77,12 +124,16 @@ fn uring_create(entries: i64) -> UringCreateResult {
             err: err,
         };
     }
+    let mut slot_cap = sys_uring_sq_entries(h);
+    if slot_cap < 64 {
+        slot_cap = 64;
+    }
     let mut a = allocator_system();
     let cqe_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(4));
-    let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64 * 14));
+    let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(slot_cap * 16));
     if cqe_mem.err != 0 || bs_mem.err != 0 {
         if cqe_mem.err == 0 { alloc_deallocate(&mut a, cqe_mem.ptr, layout_array_i64(4)); }
-        if bs_mem.err == 0 { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(64 * 14)); }
+        if bs_mem.err == 0 { alloc_deallocate(&mut a, bs_mem.ptr, layout_array_i64(slot_cap * 16)); }
         sys_uring_destroy(h);
         return UringCreateResult {
             ring: Uring {
@@ -101,12 +152,32 @@ fn uring_create(entries: i64) -> UringCreateResult {
             handle: h,
             cqe_scratch: cqe_mem.ptr,
             buf_slots: bs_mem.ptr,
-            buf_slot_cap: 64,
+            buf_slot_cap: slot_cap,
             in_flight: 0,
             alloc: a,
         },
         err: 0,
     };
+}
+
+fn uring_create(entries: i64) -> UringCreateResult {
+    return uring_create_with_config(entries, 0, 0);
+}
+
+fn uring_create_sqpoll(entries: i64, sq_thread_idle_ms: i64) -> UringCreateResult {
+    return uring_create_with_config(entries, 1, sq_thread_idle_ms);
+}
+
+fn uring_setup_flags(r: &Uring) -> i64 {
+    return sys_uring_setup_flags(r.handle);
+}
+
+fn uring_sq_entries(r: &Uring) -> i64 {
+    return sys_uring_sq_entries(r.handle);
+}
+
+fn uring_set_next_sqe_flags(r: &mut Uring, sqe_flags: i64) -> i64 {
+    return sys_uring_set_next_sqe_flags(r.handle, sqe_flags);
 }
 
 fn uring_destroy(r: Uring) -> i64 {
@@ -115,7 +186,7 @@ fn uring_destroy(r: Uring) -> i64 {
         alloc_deallocate(&mut a, r.cqe_scratch, layout_array_i64(4));
     }
     if r.buf_slots != (0 as u64) {
-        alloc_deallocate(&mut a, r.buf_slots, layout_array_i64(r.buf_slot_cap * 14));
+        alloc_deallocate(&mut a, r.buf_slots, layout_array_i64(r.buf_slot_cap * 16));
     }
     if r.handle != (0 as u64) {
         return sys_uring_destroy(r.handle);
@@ -129,6 +200,49 @@ fn uring_register_buffers(r: &Uring, ptrs_arr: u64, lens_arr: u64, count: i64) -
 
 fn uring_unregister_buffers(r: &Uring) -> i64 {
     return sys_uring_unregister_buffers(r.handle);
+}
+
+fn uring_register_files(r: &Uring, fds_arr: u64, count: i64) -> i64 {
+    return sys_uring_register_files(r.handle, fds_arr, count);
+}
+
+fn uring_unregister_files(r: &Uring) -> i64 {
+    return sys_uring_unregister_files(r.handle);
+}
+
+fn uring_register_files_update(r: &Uring, offset: i64, fds_arr: u64, count: i64) -> i64 {
+    return sys_uring_register_files_update(r.handle, offset, fds_arr, count);
+}
+
+fn uring_pbuf_ring_create(r: &Uring, entries: i64, bgid: i64) -> UringPbufRingCreateResult {
+    let h = sys_uring_pbuf_ring_create(r.handle, entries, bgid);
+    if h == (0 as u64) {
+        let mut err = 0 - sys_last_errno();
+        if err == 0 { err = -22; }
+        return UringPbufRingCreateResult {
+            pbuf_ring: UringPbufRing { handle: 0 as u64, bgid: bgid, entries: 0 },
+            err: err,
+        };
+    }
+    return UringPbufRingCreateResult {
+        pbuf_ring: UringPbufRing { handle: h, bgid: bgid, entries: entries },
+        err: 0,
+    };
+}
+
+fn uring_pbuf_ring_add(p: &mut UringPbufRing, addr: u64, len: i64, bid: i64) -> i64 {
+    return sys_uring_pbuf_ring_add(p.handle, addr, len, bid);
+}
+
+fn uring_pbuf_ring_advance(p: &mut UringPbufRing) -> i64 {
+    return sys_uring_pbuf_ring_advance(p.handle);
+}
+
+fn uring_pbuf_ring_destroy(r: &Uring, p: UringPbufRing) -> i64 {
+    if p.handle == (0 as u64) {
+        return 0;
+    }
+    return sys_uring_pbuf_ring_destroy(r.handle, p.handle);
 }
 
 fn uring_prep_nop(r: &mut Uring, user_data: u64) -> i64 {
@@ -205,6 +319,152 @@ fn uring_prep_write_fixed(
     return rc;
 }
 
+fn uring_prep_accept(r: &mut Uring, fd: i64, flags: i64, sqe_flags: i64, user_data: u64) -> i64 {
+    let rc = sys_uring_prep_accept(r.handle, fd, flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_accept_multishot(r: &mut Uring, fd: i64, flags: i64, sqe_flags: i64, user_data: u64) -> i64 {
+    let rc = sys_uring_prep_accept_multishot(r.handle, fd, flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_connect(
+    r: &mut Uring,
+    fd: i64,
+    addr_ptr: u64,
+    addr_len: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_connect(r.handle, fd, addr_ptr, addr_len, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_recv(
+    r: &mut Uring,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_recv(r.handle, fd, buf_ptr, len, msg_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_recv_buf_select(
+    r: &mut Uring,
+    fd: i64,
+    len: i64,
+    buf_group: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_recv_buf_select(r.handle, fd, len, buf_group, msg_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_recv_multishot(
+    r: &mut Uring,
+    fd: i64,
+    buf_group: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_recv_multishot(r.handle, fd, buf_group, msg_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_send(
+    r: &mut Uring,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_send(r.handle, fd, buf_ptr, len, msg_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_send_zc(
+    r: &mut Uring,
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    msg_flags: i64,
+    zc_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_send_zc(r.handle, fd, buf_ptr, len, msg_flags, zc_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_poll_add(
+    r: &mut Uring,
+    fd: i64,
+    poll_mask: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_poll_add(r.handle, fd, poll_mask, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_timeout(
+    r: &mut Uring,
+    timeout_ns: i64,
+    count: i64,
+    flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_timeout(r.handle, timeout_ns, count, flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_splice(
+    r: &mut Uring,
+    fd_in: i64,
+    off_in: i64,
+    fd_out: i64,
+    off_out: i64,
+    nbytes: i64,
+    splice_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_splice(r.handle, fd_in, off_in, fd_out, off_out, nbytes, splice_flags, sqe_flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
+fn uring_prep_async_cancel(
+    r: &mut Uring,
+    target_user_data: u64,
+    flags: i64,
+    user_data: u64,
+) -> i64 {
+    let rc = sys_uring_prep_async_cancel(r.handle, target_user_data, flags, user_data);
+    if rc == 0 { r.in_flight = r.in_flight + 1; }
+    return rc;
+}
+
 fn uring_submit(r: &Uring) -> i64 {
     return sys_uring_submit(r.handle);
 }
@@ -227,6 +487,28 @@ fn uring_peek_cqe(r: &mut Uring) -> UringCqe {
     };
 }
 
+fn uring_peek_batch_cqe(r: &mut Uring, out_buf: u64, max_count: i64) -> i64 {
+    let count = sys_uring_peek_batch_cqe(r.handle, out_buf, max_count);
+    if count > 0 {
+        if r.in_flight >= count {
+            r.in_flight = r.in_flight - count;
+        } else {
+            r.in_flight = 0;
+        }
+    }
+    return count;
+}
+
+fn uring_cqe_batch_get(out_buf: u64, idx: i64) -> UringCqe {
+    let base = idx * 3;
+    return UringCqe {
+        user_data: buf_read_i64(out_buf, base + 0) as u64,
+        res: buf_read_i64(out_buf, base + 1),
+        flags: buf_read_i64(out_buf, base + 2),
+        valid: true,
+    };
+}
+
 fn uring_wait_cqe(r: &mut Uring) -> UringCqe {
     let rc = sys_uring_wait_cqe(r.handle, r.cqe_scratch);
     if rc <= 0 {
@@ -244,12 +526,15 @@ fn uring_wait_cqe(r: &mut Uring) -> UringCqe {
 // ============================================================================
 // Ownership-Transferring Buffer Operations on Uring
 // Moving `buf: BytesMut` into submit prevents premature free/reuse at compile time (E0301).
+// Slot stride: 16 i64s
+//   [0]=in_use, [1]=op_kind (2=read, 3=write, 4=send_zc), [2]=user_data,
+//   [3..13]=BytesMut fields, [14]=zc_res, [15]=zc_has_res
 // ============================================================================
 
 fn uring_store_buf_slot(r: &mut Uring, op_kind: i64, user_data: u64, buf: BytesMut) -> i64 {
     let mut i = 0;
     while i < r.buf_slot_cap {
-        let base = i * 14;
+        let base = i * 16;
         if buf_read_i64(r.buf_slots, base) == 0 {
             buf_write_i64(r.buf_slots, base + 0, 1);
             buf_write_i64(r.buf_slots, base + 1, op_kind);
@@ -265,11 +550,53 @@ fn uring_store_buf_slot(r: &mut Uring, op_kind: i64, user_data: u64, buf: BytesM
             buf_write_i64(r.buf_slots, base + 11, buf.alloc.peak_bytes);
             buf_write_i64(r.buf_slots, base + 12, buf.alloc.alloc_count);
             buf_write_i64(r.buf_slots, base + 13, buf.alloc.dealloc_count);
+            buf_write_i64(r.buf_slots, base + 14, 0);
+            buf_write_i64(r.buf_slots, base + 15, 0);
             return i;
         }
         i += 1;
     }
+    bytes_mut_free(buf);
     return -11;
+}
+
+fn uring_release_buf_slot(r: &mut Uring, slot: i64) {
+    if slot < 0 || slot >= r.buf_slot_cap {
+        return;
+    }
+    let base = slot * 16;
+    if buf_read_i64(r.buf_slots, base + 0) == 0 {
+        return;
+    }
+    let restored = BytesMut {
+        shared_ptr: buf_read_i64(r.buf_slots, base + 3) as u64,
+        shared_cap: buf_read_i64(r.buf_slots, base + 4),
+        ptr: buf_read_i64(r.buf_slots, base + 5) as u64,
+        len: buf_read_i64(r.buf_slots, base + 6),
+        cap: buf_read_i64(r.buf_slots, base + 7),
+        alloc: Allocator {
+            kind: buf_read_i64(r.buf_slots, base + 8),
+            max_bytes: buf_read_i64(r.buf_slots, base + 9),
+            live_bytes: buf_read_i64(r.buf_slots, base + 10),
+            peak_bytes: buf_read_i64(r.buf_slots, base + 11),
+            alloc_count: buf_read_i64(r.buf_slots, base + 12),
+            dealloc_count: buf_read_i64(r.buf_slots, base + 13),
+        },
+    };
+    buf_write_i64(r.buf_slots, base + 0, 0);
+    bytes_mut_free(restored);
+}
+
+fn uring_buf_slots_in_use(r: &Uring) -> i64 {
+    let mut cnt = 0;
+    let mut i = 0;
+    while i < r.buf_slot_cap {
+        if buf_read_i64(r.buf_slots, i * 16) != 0 {
+            cnt = cnt + 1;
+        }
+        i += 1;
+    }
+    return cnt;
 }
 
 fn uring_submit_read_buf(
@@ -292,6 +619,7 @@ fn uring_submit_read_buf(
     }
     let rc = uring_prep_read(&mut *r, fd, dst_ptr, read_len, offset, slot as u64);
     if rc < 0 {
+        uring_release_buf_slot(&mut *r, slot);
         return rc;
     }
     return 0;
@@ -312,65 +640,114 @@ fn uring_submit_write_buf(
     }
     let rc = uring_prep_write(&mut *r, fd, src_ptr, src_len, offset, slot as u64);
     if rc < 0 {
+        uring_release_buf_slot(&mut *r, slot);
+        return rc;
+    }
+    return 0;
+}
+
+fn uring_submit_send_zc_buf(
+    r: &mut Uring,
+    fd: i64,
+    buf: BytesMut,
+    msg_flags: i64,
+    sqe_flags: i64,
+    user_data: u64,
+) -> i64 {
+    let src_ptr = buf.ptr;
+    let src_len = buf.len;
+    let slot = uring_store_buf_slot(&mut *r, 4, user_data, buf);
+    if slot < 0 {
+        return slot;
+    }
+    let rc = uring_prep_send_zc(&mut *r, fd, src_ptr, src_len, msg_flags, 0, sqe_flags, slot as u64);
+    if rc < 0 {
+        uring_release_buf_slot(&mut *r, slot);
         return rc;
     }
     return 0;
 }
 
 fn uring_wait_buf_completion(r: &mut Uring) -> UringBufCompletion {
-    let cqe = uring_wait_cqe(&mut *r);
-    if !cqe.valid {
+    while true {
+        let cqe = uring_wait_cqe(&mut *r);
+        if !cqe.valid {
+            return UringBufCompletion {
+                user_data: 0 as u64,
+                bytes_transferred: 0,
+                err: -11,
+                buf: bytes_mut_new(),
+                valid: false,
+            };
+        }
+        let slot = cqe.user_data as i64;
+        if slot < 0 || slot >= r.buf_slot_cap {
+            return UringBufCompletion {
+                user_data: cqe.user_data,
+                bytes_transferred: 0,
+                err: -22,
+                buf: bytes_mut_new(),
+                valid: false,
+            };
+        }
+        let base = slot * 16;
+        let op_kind = buf_read_i64(r.buf_slots, base + 1);
+        let orig_ud = buf_read_i64(r.buf_slots, base + 2) as u64;
+        let mut res_val = cqe.res;
+
+        if op_kind == 4 {
+            // SEND_ZC: hold buffer ownership until the kernel emits the IORING_CQE_F_NOTIF CQE
+            if !uring_cqe_is_notif(cqe.flags) {
+                buf_write_i64(r.buf_slots, base + 14, cqe.res);
+                buf_write_i64(r.buf_slots, base + 15, 1);
+                if uring_cqe_has_more(cqe.flags) {
+                    continue;
+                }
+            } else {
+                if buf_read_i64(r.buf_slots, base + 15) != 0 {
+                    res_val = buf_read_i64(r.buf_slots, base + 14);
+                }
+            }
+        }
+
+        let mut new_len = buf_read_i64(r.buf_slots, base + 6);
+        let mut err = 0;
+        let mut xfer = res_val;
+        if res_val < 0 {
+            err = res_val;
+            xfer = 0;
+        } else if op_kind == 2 {
+            new_len = new_len + res_val;
+        }
+        let restored = BytesMut {
+            shared_ptr: buf_read_i64(r.buf_slots, base + 3) as u64,
+            shared_cap: buf_read_i64(r.buf_slots, base + 4),
+            ptr: buf_read_i64(r.buf_slots, base + 5) as u64,
+            len: new_len,
+            cap: buf_read_i64(r.buf_slots, base + 7),
+            alloc: Allocator {
+                kind: buf_read_i64(r.buf_slots, base + 8),
+                max_bytes: buf_read_i64(r.buf_slots, base + 9),
+                live_bytes: buf_read_i64(r.buf_slots, base + 10),
+                peak_bytes: buf_read_i64(r.buf_slots, base + 11),
+                alloc_count: buf_read_i64(r.buf_slots, base + 12),
+                dealloc_count: buf_read_i64(r.buf_slots, base + 13),
+            },
+        };
+        buf_write_i64(r.buf_slots, base + 0, 0);
         return UringBufCompletion {
-            user_data: 0 as u64,
-            bytes_transferred: 0,
-            err: -11,
-            buf: bytes_mut_new(),
-            valid: false,
+            user_data: orig_ud,
+            bytes_transferred: xfer,
+            err: err,
+            buf: restored,
+            valid: true,
         };
     }
-    let slot = cqe.user_data as i64;
-    if slot < 0 || slot >= r.buf_slot_cap {
-        return UringBufCompletion {
-            user_data: cqe.user_data,
-            bytes_transferred: 0,
-            err: -22,
-            buf: bytes_mut_new(),
-            valid: false,
-        };
-    }
-    let base = slot * 14;
-    let op_kind = buf_read_i64(r.buf_slots, base + 1);
-    let orig_ud = buf_read_i64(r.buf_slots, base + 2) as u64;
-    let mut new_len = buf_read_i64(r.buf_slots, base + 6);
-    let mut err = 0;
-    let mut xfer = cqe.res;
-    if cqe.res < 0 {
-        err = cqe.res;
-        xfer = 0;
-    } else if op_kind == 2 {
-        new_len = new_len + cqe.res;
-    }
-    let restored = BytesMut {
-        shared_ptr: buf_read_i64(r.buf_slots, base + 3) as u64,
-        shared_cap: buf_read_i64(r.buf_slots, base + 4),
-        ptr: buf_read_i64(r.buf_slots, base + 5) as u64,
-        len: new_len,
-        cap: buf_read_i64(r.buf_slots, base + 7),
-        alloc: Allocator {
-            kind: buf_read_i64(r.buf_slots, base + 8),
-            max_bytes: buf_read_i64(r.buf_slots, base + 9),
-            live_bytes: buf_read_i64(r.buf_slots, base + 10),
-            peak_bytes: buf_read_i64(r.buf_slots, base + 11),
-            alloc_count: buf_read_i64(r.buf_slots, base + 12),
-            dealloc_count: buf_read_i64(r.buf_slots, base + 13),
-        },
-    };
-    buf_write_i64(r.buf_slots, base + 0, 0);
     return UringBufCompletion {
-        user_data: orig_ud,
-        bytes_transferred: xfer,
-        err: err,
-        buf: restored,
-        valid: true,
+        user_data: 0 as u64,
+        bytes_transferred: 0,
+        err: -11,
+        buf: bytes_mut_new(),
+        valid: false,
     };
 }

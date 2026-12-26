@@ -1279,8 +1279,11 @@ fn emit_fn_body(
                 if func.return_type == Type::Unit {
                     out.push_str("    return;\n");
                 } else {
-                    out.push_str("    __builtin_unreachable();\n");
+                    out.push_str("    __builtin_trap();\n");
                 }
+            }
+            Terminator::Trap => {
+                out.push_str("    __builtin_trap();\n");
             }
         }
     }
@@ -1659,6 +1662,29 @@ fn emit_stmt(
                             }
                         }
                     }
+                    if matches!(op, BinaryOp::Shl) {
+                        if let Some(ty) = operand_type(l, func, structs) {
+                            let unsigned_cty = match ty {
+                                Type::I8 => Some(("int8_t", "uint8_t")),
+                                Type::I16 => Some(("int16_t", "uint16_t")),
+                                Type::I32 => Some(("int32_t", "uint32_t")),
+                                Type::I64 => Some(("int64_t", "uint64_t")),
+                                _ => None,
+                            };
+                            if let Some((scty, ucty)) = unsigned_cty {
+                                let _ = writeln!(
+                                    out,
+                                    "    {} = ({})(({})({}) << ({}));",
+                                    lhs,
+                                    scty,
+                                    ucty,
+                                    emit_operand(l),
+                                    emit_operand(r)
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let op_s = match op {
                         BinaryOp::Add => "+",
                         BinaryOp::Sub => "-",
@@ -1793,11 +1819,29 @@ fn emit_operand(op: &Operand) -> String {
         Operand::ConstInt(v, Type::U8) => format!("((uint8_t){})", *v as u8),
         Operand::ConstInt(v, Type::I16) => format!("((int16_t){})", v),
         Operand::ConstInt(v, Type::U16) => format!("((uint16_t){})", *v as u16),
-        Operand::ConstInt(v, Type::I32) => format!("((int32_t){})", v),
+        Operand::ConstInt(v, Type::I32) => {
+            if *v == i32::MIN as i64 {
+                "INT32_MIN".to_string()
+            } else {
+                format!("((int32_t){})", v)
+            }
+        }
         Operand::ConstInt(v, Type::U32) => format!("((uint32_t){}U)", *v as u32),
-        Operand::ConstInt(v, Type::I64) => format!("((int64_t){}LL)", v),
+        Operand::ConstInt(v, Type::I64) => {
+            if *v == i64::MIN {
+                "INT64_MIN".to_string()
+            } else {
+                format!("((int64_t){}LL)", v)
+            }
+        }
         Operand::ConstInt(v, Type::U64) => format!("((uint64_t){}ULL)", *v as u64),
-        Operand::ConstInt(v, _) => format!("((int64_t){}LL)", v),
+        Operand::ConstInt(v, _) => {
+            if *v == i64::MIN {
+                "INT64_MIN".to_string()
+            } else {
+                format!("((int64_t){}LL)", v)
+            }
+        }
         Operand::ConstFloat(f, Type::F32) => format!("((float){:.9e})", *f as f32),
         Operand::ConstFloat(f, _) => format!("{:.17e}", f),
         Operand::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),

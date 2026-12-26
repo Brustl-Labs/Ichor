@@ -44,8 +44,7 @@ fn bytes_header_size() -> i64 {
 
 fn bytes_rc_inc(shared_ptr: u64) {
     if shared_ptr != (0 as u64) {
-        let rc = buf_read_i64(shared_ptr, 0);
-        buf_write_i64(shared_ptr, 0, rc + 1);
+        sync_atomic_fetch_add(shared_ptr, 1, 0);
     }
 }
 
@@ -53,12 +52,9 @@ fn bytes_rc_dec_and_maybe_free(alloc: &mut Allocator, shared_ptr: u64, shared_ca
     if shared_ptr == (0 as u64) {
         return;
     }
-    let rc = buf_read_i64(shared_ptr, 0);
-    if rc <= 1 {
-        buf_write_i64(shared_ptr, 0, 0);
+    let prev = sync_atomic_fetch_sub(shared_ptr, 1, 3);
+    if prev <= 1 {
         alloc_deallocate(alloc, shared_ptr, layout_array_u8(shared_cap + bytes_header_size()));
-    } else {
-        buf_write_i64(shared_ptr, 0, rc - 1);
     }
 }
 
@@ -87,7 +83,7 @@ fn bytes_refcount(b: &Bytes) -> i64 {
     if b.shared_ptr == (0 as u64) {
         return 0;
     }
-    return buf_read_i64(b.shared_ptr, 0);
+    return sync_atomic_load(b.shared_ptr, 1);
 }
 
 fn bytes_as_slice(b: &Bytes) -> Slice {
@@ -322,7 +318,7 @@ fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
     // Guarded with nested `if` because `&&` evaluates both operands eagerly in Ichor.
     let mut can_realloc = false;
     if b.shared_ptr != (0 as u64) {
-        if buf_read_i64(b.shared_ptr, 0) == 1 {
+        if sync_atomic_load(b.shared_ptr, 1) == 1 {
             if b.ptr == b.shared_ptr + (hdr as u64) {
                 can_realloc = true;
             }
@@ -350,7 +346,7 @@ fn bytes_mut_try_reserve(b: &mut BytesMut, additional: i64) -> i64 {
     if res.err != 0 {
         return res.err;
     }
-    buf_write_i64(res.ptr, 0, 1);
+    sync_atomic_store(res.ptr, 1, 0);
     let new_data_ptr = res.ptr + (hdr as u64);
     if b.len > 0 && b.ptr != (0 as u64) {
         buf_copy_bytes(new_data_ptr, b.ptr, b.len);
