@@ -13,6 +13,176 @@ const PHDR_SIZE: usize = 56;
 const CODE_OFFSET: usize = ELF_HEADER_SIZE + PHDR_SIZE; // 120 = 0x78
 const ALLOC_STATE_SIZE: usize = 160; // heap_cur(8) + heap_end(8) + 16 free_heads(128) + pad(16)
 
+pub const NATIVE_MODULE_MAGIC: &[u8; 8] = b"ICHORNAT";
+pub const NATIVE_MODULE_VERSION: u32 = 1;
+
+/// Relocatable per-module x86_64 machine code artifact for incremental `native-elf64` builds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeModuleArtifact {
+    /// Position-independent x86_64 machine code for all functions in this module.
+    /// Each function entry is 16-byte aligned relative to the start of `code`.
+    pub code: Vec<u8>,
+    /// Exported function entry offsets `(symbol_name, byte_offset_in_code)`.
+    pub exports: Vec<(String, usize)>,
+    /// Unresolved `rel32` call fixups `(displacement_offset_in_code, callee_symbol_name)`.
+    pub call_fixups: Vec<(usize, String)>,
+    /// True if any function in this module allocates or frees heap memory.
+    pub uses_heap: bool,
+    /// If this module defines `main`, `Some(true)` if `main` returns `()`, `Some(false)` otherwise.
+    pub main_returns_unit: Option<bool>,
+}
+
+fn native_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+impl NativeModuleArtifact {
+    /// Serializes this relocatable module artifact into a self-validating binary blob
+    /// with magic header, format version, and trailing FNV-1a 64-bit checksum.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let est = 32
+            + self.code.len()
+            + self.exports.len() * 24
+            + self.call_fixups.len() * 24;
+        let mut buf = Vec::with_capacity(est);
+        buf.extend_from_slice(NATIVE_MODULE_MAGIC);
+        buf.extend_from_slice(&NATIVE_MODULE_VERSION.to_le_bytes());
+        buf.push(if self.uses_heap { 1 } else { 0 });
+        buf.push(match self.main_returns_unit {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
+
+        buf.extend_from_slice(&(self.code.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.code);
+
+        buf.extend_from_slice(&(self.exports.len() as u32).to_le_bytes());
+        for (name, off) in &self.exports {
+            buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.extend_from_slice(&(*off as u32).to_le_bytes());
+        }
+
+        buf.extend_from_slice(&(self.call_fixups.len() as u32).to_le_bytes());
+        for (pos, callee) in &self.call_fixups {
+            buf.extend_from_slice(&(*pos as u32).to_le_bytes());
+            buf.extend_from_slice(&(callee.len() as u32).to_le_bytes());
+            buf.extend_from_slice(callee.as_bytes());
+        }
+
+        let checksum = native_fnv1a_64(&buf);
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf
+    }
+
+    /// Deserializes and validates a cached native module blob, returning `Err` without panicking
+    /// on magic mismatch, version mismatch, checksum mismatch, truncation, or invalid offsets.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        // Minimum header (8 + 4 + 1 + 1 + 4 + 4 + 4) + checksum (8) = 34 bytes
+        if bytes.len() < 34 {
+            return Err("native module artifact truncated".into());
+        }
+        let payload_len = bytes.len() - 8;
+        let expected_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+        let actual_checksum = native_fnv1a_64(&bytes[..payload_len]);
+        if expected_checksum != actual_checksum {
+            return Err("native module artifact checksum mismatch".into());
+        }
+
+        let payload = &bytes[..payload_len];
+        let mut pos = 0usize;
+
+        let read_exact = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            if *pos + n > payload.len() {
+                return Err("unexpected EOF in native module artifact".into());
+            }
+            let slice = &payload[*pos..*pos + n];
+            *pos += n;
+            Ok(slice)
+        };
+        let read_u32 = |pos: &mut usize| -> Result<u32, String> {
+            let b = read_exact(pos, 4)?;
+            Ok(u32::from_le_bytes(b.try_into().unwrap()))
+        };
+        let read_str = |pos: &mut usize| -> Result<String, String> {
+            let len = read_u32(pos)? as usize;
+            let b = read_exact(pos, len)?;
+            std::str::from_utf8(b)
+                .map(|s| s.to_string())
+                .map_err(|_| "invalid UTF-8 in native module artifact".into())
+        };
+
+        let magic = read_exact(&mut pos, NATIVE_MODULE_MAGIC.len())?;
+        if magic != NATIVE_MODULE_MAGIC {
+            return Err("invalid native module artifact magic".into());
+        }
+
+        let version = read_u32(&mut pos)?;
+        if version != NATIVE_MODULE_VERSION {
+            return Err(format!(
+                "native module artifact version mismatch: expected {}, found {}",
+                NATIVE_MODULE_VERSION, version
+            ));
+        }
+
+        let uses_heap = match read_exact(&mut pos, 1)?[0] {
+            0 => false,
+            1 => true,
+            other => return Err(format!("invalid uses_heap tag {}", other)),
+        };
+
+        let main_returns_unit = match read_exact(&mut pos, 1)?[0] {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            other => return Err(format!("invalid main_returns_unit tag {}", other)),
+        };
+
+        let code_len = read_u32(&mut pos)? as usize;
+        let code = read_exact(&mut pos, code_len)?.to_vec();
+
+        let exports_count = read_u32(&mut pos)? as usize;
+        let mut exports = Vec::with_capacity(exports_count.min(4096));
+        for _ in 0..exports_count {
+            let name = read_str(&mut pos)?;
+            let off = read_u32(&mut pos)? as usize;
+            if off > code.len() {
+                return Err("export offset out of bounds in native module artifact".into());
+            }
+            exports.push((name, off));
+        }
+
+        let fixups_count = read_u32(&mut pos)? as usize;
+        let mut call_fixups = Vec::with_capacity(fixups_count.min(16384));
+        for _ in 0..fixups_count {
+            let fixup_pos = read_u32(&mut pos)? as usize;
+            if fixup_pos.checked_add(4).map_or(true, |end| end > code.len()) {
+                return Err("call fixup offset out of bounds in native module artifact".into());
+            }
+            let callee = read_str(&mut pos)?;
+            call_fixups.push((fixup_pos, callee));
+        }
+
+        if pos != payload.len() {
+            return Err("trailing unconsumed bytes in native module artifact".into());
+        }
+
+        Ok(Self {
+            code,
+            exports,
+            call_fixups,
+            uses_heap,
+            main_returns_unit,
+        })
+    }
+}
+
 /// Returns true if the direct x86_64 ELF64 backend can natively compile this MIR program.
 pub fn supports_program(mir: &MirProgram) -> bool {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
@@ -282,6 +452,219 @@ pub fn compile_elf64_with_options(
     std::fs::set_permissions(output_path, perms)
         .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?;
 
+    Ok(())
+}
+
+/// Compiles a single module's MIR into a relocatable x86_64 `NativeModuleArtifact`
+/// with 16-byte-aligned function entries and unresolved `rel32` call fixups.
+pub fn compile_module_artifact(
+    mir: &MirProgram,
+    overflow_checks: bool,
+) -> Result<NativeModuleArtifact, Diagnostic> {
+    if !supports_program(mir) {
+        return Err(Diagnostic::error(
+            "E0410",
+            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
+            Span::dummy(),
+        ));
+    }
+
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+
+    let uses_heap = program_uses_heap(mir);
+    let mut asm = X64Emitter::new();
+    let mut exports: Vec<(String, usize)> = Vec::with_capacity(mir.functions.len());
+    let mut call_fixups: Vec<(usize, String)> = Vec::new();
+    let mut main_returns_unit: Option<bool> = None;
+
+    for func in &mir.functions {
+        while asm.pos() % 16 != 0 {
+            asm.emit(&[0x90]); // nop
+        }
+        let off = asm.pos();
+        exports.push((func.name.clone(), off));
+        if func.name == "main" {
+            main_returns_unit = Some(func.return_type == Type::Unit);
+        }
+        emit_function(&mut asm, func, &struct_map, &mut call_fixups, overflow_checks)?;
+    }
+
+    Ok(NativeModuleArtifact {
+        code: asm.code,
+        exports,
+        call_fixups,
+        uses_heap,
+        main_returns_unit,
+    })
+}
+
+/// Links one or more cached/newly-compiled `NativeModuleArtifact`s completely in memory,
+/// emitting `_start`, built-in runtime routines, 16-byte-aligned module code, patched
+/// `rel32` call offsets, and a standalone static Linux x86_64 ELF64 executable.
+pub fn link_module_artifacts(artifacts: &[NativeModuleArtifact]) -> Result<Vec<u8>, Diagnostic> {
+    let Some(main_returns_unit) = artifacts.iter().find_map(|a| a.main_returns_unit) else {
+        return Err(Diagnostic::error(
+            "E0411",
+            "no `main` function found",
+            Span::dummy(),
+        ));
+    };
+
+    let uses_heap = artifacts.iter().any(|a| a.uses_heap);
+    let mut asm = X64Emitter::new();
+    let mut state_vaddr_fixups: Vec<usize> = Vec::new();
+
+    // 1. Emit _start entry stub
+    let main_call_fixup = asm.emit_call_placeholder();
+    if main_returns_unit {
+        asm.emit_xor_r32_r32(Reg::Rdi, Reg::Rdi);
+    } else {
+        asm.emit_mov_rr(Reg::Rdi, Reg::Rax);
+    }
+    // mov eax, 60 (sys_exit); syscall
+    asm.emit_mov_r_imm64(Reg::Rax, 60);
+    asm.emit(&[0x0F, 0x05]);
+
+    // 2. Emit built-in runtime routines
+    let rt_print_i64 = asm.pos();
+    emit_rt_print_i64(&mut asm, false);
+    let rt_println_i64 = asm.pos();
+    emit_rt_print_i64(&mut asm, true);
+    let rt_print_bool = asm.pos();
+    emit_rt_print_bool(&mut asm, false);
+    let rt_println_bool = asm.pos();
+    emit_rt_print_bool(&mut asm, true);
+    let rt_assert = asm.pos();
+    emit_rt_assert(&mut asm);
+    let rt_assert_eq = asm.pos();
+    emit_rt_assert_eq(&mut asm);
+    let rt_panic = asm.pos();
+    emit_rt_panic(&mut asm, b"explicit panic\n");
+
+    let total_exports: usize = artifacts.iter().map(|a| a.exports.len()).sum();
+    let mut fn_offsets: HashMap<String, usize> = HashMap::with_capacity(total_exports + 10);
+    fn_offsets.insert("print_i64".into(), rt_print_i64);
+    fn_offsets.insert("println_i64".into(), rt_println_i64);
+    fn_offsets.insert("print_bool".into(), rt_print_bool);
+    fn_offsets.insert("println_bool".into(), rt_println_bool);
+    fn_offsets.insert("assert".into(), rt_assert);
+    fn_offsets.insert("assert_eq".into(), rt_assert_eq);
+    fn_offsets.insert("panic".into(), rt_panic);
+
+    if uses_heap {
+        let rt_alloc = asm.pos();
+        emit_rt_alloc(&mut asm, &mut state_vaddr_fixups);
+        let rt_free = asm.pos();
+        emit_rt_free(&mut asm, &mut state_vaddr_fixups);
+        fn_offsets.insert("__ichor_alloc".into(), rt_alloc);
+        fn_offsets.insert("__ichor_free".into(), rt_free);
+    }
+
+    // 3. Append each module's relocatable code at a 16-byte aligned boundary
+    let total_fixups: usize = artifacts.iter().map(|a| a.call_fixups.len()).sum();
+    let mut call_fixups: Vec<(usize, String)> = Vec::with_capacity(total_fixups + 1);
+    call_fixups.push((main_call_fixup, "main".into()));
+
+    for art in artifacts {
+        if art.code.is_empty() && art.exports.is_empty() {
+            continue;
+        }
+        while asm.pos() % 16 != 0 {
+            asm.emit(&[0x90]); // nop
+        }
+        let base_off = asm.pos();
+        asm.emit(&art.code);
+        for (name, off) in &art.exports {
+            fn_offsets.insert(name.clone(), base_off + *off);
+        }
+        for (fixup_pos, callee) in &art.call_fixups {
+            call_fixups.push((base_off + *fixup_pos, callee.clone()));
+        }
+    }
+
+    // 4. Patch all function call fixups in memory
+    for (fixup_pos, callee) in call_fixups {
+        let Some(&target_off) = fn_offsets.get(&callee) else {
+            return Err(Diagnostic::error(
+                "E0412",
+                format!("unresolved function `{}` in x86_64 codegen", callee),
+                Span::dummy(),
+            ));
+        };
+        asm.patch_rel32(fixup_pos, target_off);
+    }
+
+    // 5. Place BSS allocator state on its own 4KB-aligned page
+    let bss_size = if uses_heap {
+        let code_end_vaddr = ELF_BASE_VADDR + (CODE_OFFSET + asm.pos()) as u64;
+        let state_vaddr = (code_end_vaddr + 0xFFF) & !0xFFF;
+        let pad = (state_vaddr - code_end_vaddr) as usize;
+        for pos in state_vaddr_fixups {
+            asm.patch_u64(pos, state_vaddr);
+        }
+        pad + ALLOC_STATE_SIZE
+    } else {
+        0
+    };
+
+    // 6. Emit minimal static ELF64 executable
+    Ok(build_elf64(&asm.code, bss_size))
+}
+
+/// Links `NativeModuleArtifact`s in memory and atomically writes the static ELF64 executable
+/// to `output_path` with `0o755` permissions (safe with hard-linked caches and concurrent runs).
+pub fn link_module_artifacts_to_file(
+    artifacts: &[NativeModuleArtifact],
+    output_path: &Path,
+) -> Result<(), Diagnostic> {
+    let elf_bytes = link_module_artifacts(artifacts)?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Diagnostic::error(
+                    "E0413",
+                    format!("failed to create output directory: {}", e),
+                    Span::dummy(),
+                )
+            })?;
+        }
+    }
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("a.out");
+    let tmp_path = output_path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, tid));
+
+    std::fs::write(&tmp_path, &elf_bytes).map_err(|e| {
+        Diagnostic::error(
+            "E0413",
+            format!("failed to write ELF64 binary: {}", e),
+            Span::dummy(),
+        )
+    })?;
+    let mut perms = std::fs::metadata(&tmp_path)
+        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&tmp_path, perms)
+        .map_err(|e| Diagnostic::error("E0413", e.to_string(), Span::dummy()))?;
+    if let Err(e) = std::fs::rename(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Diagnostic::error(
+            "E0413",
+            format!("failed to commit ELF64 binary: {}", e),
+            Span::dummy(),
+        ));
+    }
     Ok(())
 }
 
@@ -2935,4 +3318,48 @@ fn build_elf64(code: &[u8], bss_size: usize) -> Vec<u8> {
     debug_assert_eq!(buf.len(), CODE_OFFSET);
     buf.extend_from_slice(code);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_module_artifact_roundtrip_and_corruption_detection() {
+        let art = NativeModuleArtifact {
+            code: vec![0x55, 0x48, 0x89, 0xE5, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xC3],
+            exports: vec![("helper".into(), 0)],
+            call_fixups: vec![(5, "println_i64".into())],
+            uses_heap: true,
+            main_returns_unit: Some(true),
+        };
+
+        let bytes = art.to_bytes();
+        let decoded = NativeModuleArtifact::from_bytes(&bytes).expect("valid artifact must decode");
+        assert_eq!(decoded, art);
+
+        // Truncation
+        assert!(NativeModuleArtifact::from_bytes(&bytes[..bytes.len() / 2]).is_err());
+        assert!(NativeModuleArtifact::from_bytes(&bytes[..10]).is_err());
+
+        // Single-byte bit flip -> checksum mismatch
+        let mut flipped = bytes.clone();
+        flipped[15] ^= 0xFF;
+        assert!(NativeModuleArtifact::from_bytes(&flipped).is_err());
+
+        // Invalid magic with recomputed checksum
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        let payload_len = bad_magic.len() - 8;
+        let csum = native_fnv1a_64(&bad_magic[..payload_len]);
+        bad_magic[payload_len..].copy_from_slice(&csum.to_le_bytes());
+        assert!(NativeModuleArtifact::from_bytes(&bad_magic).is_err());
+
+        // Invalid version with recomputed checksum
+        let mut bad_ver = bytes.clone();
+        bad_ver[8..12].copy_from_slice(&999u32.to_le_bytes());
+        let csum = native_fnv1a_64(&bad_ver[..payload_len]);
+        bad_ver[payload_len..].copy_from_slice(&csum.to_le_bytes());
+        assert!(NativeModuleArtifact::from_bytes(&bad_ver).is_err());
+    }
 }

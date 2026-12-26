@@ -2104,6 +2104,7 @@ pub struct IncrementalFrontend {
     module_signatures: RwLock<HashMap<ModuleId, CachedModuleSignature>>,
     module_fn_names: RwLock<HashMap<ModuleId, Vec<String>>>,
     module_has_statics: RwLock<HashMap<ModuleId, bool>>,
+    module_uses_normative: RwLock<HashMap<ModuleId, bool>>,
     // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
     parsed_asts: RwLock<HashMap<ModuleId, Arc<Program>>>,
     fn_expr_types: RwLock<HashMap<(ModuleId, String), HashMap<usize, Type>>>,
@@ -2123,6 +2124,7 @@ impl IncrementalFrontend {
             module_signatures: RwLock::new(HashMap::new()),
             module_fn_names: RwLock::new(HashMap::new()),
             module_has_statics: RwLock::new(HashMap::new()),
+            module_uses_normative: RwLock::new(HashMap::new()),
             parsed_asts: RwLock::new(HashMap::new()),
             fn_expr_types: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
@@ -2155,6 +2157,7 @@ impl IncrementalFrontend {
                     module_signatures: RwLock::new(data.module_signatures),
                     module_fn_names: RwLock::new(data.module_fn_names),
                     module_has_statics: RwLock::new(data.module_has_statics),
+                    module_uses_normative: RwLock::new(data.module_uses_normative),
                     parsed_asts: RwLock::new(HashMap::new()),
                     fn_expr_types: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
@@ -2170,8 +2173,12 @@ impl IncrementalFrontend {
     }
 
     /// Persists the current query dependency graph and fingerprints to `cache_dir/query-cache.bin`.
+    /// Skips writing when no query memos changed since the cache was loaded and the file already exists.
     pub fn save_to_dir(&self, cache_dir: &Path) -> Result<(), String> {
         let cache_path = cache_dir.join(CACHE_FILENAME);
+        if !self.runtime.is_dirty() && cache_path.is_file() {
+            return Ok(());
+        }
         let modules: Vec<(ModuleId, String)> = self
             .id_to_path
             .read()
@@ -2188,8 +2195,11 @@ impl IncrementalFrontend {
             module_signatures: self.module_signatures.read().unwrap().clone(),
             module_fn_names: self.module_fn_names.read().unwrap().clone(),
             module_has_statics: self.module_has_statics.read().unwrap().clone(),
+            module_uses_normative: self.module_uses_normative.read().unwrap().clone(),
         };
-        save_disk_cache(&cache_path, &data)
+        save_disk_cache(&cache_path, &data)?;
+        self.runtime.clear_dirty();
+        Ok(())
     }
 
     /// Advances the session to a new revision (for repeated in-memory incremental checks).
@@ -2279,6 +2289,21 @@ impl IncrementalFrontend {
     /// Returns the parsed AST for `mod_id`, lazily lexing and parsing it if it was green.
     pub fn ensure_parsed_ast_for_codegen(&self, mod_id: ModuleId) -> Option<Arc<Program>> {
         self.ensure_parsed_ast(mod_id, None, None)
+    }
+
+    /// Returns the sorted list of `ModuleId`s whose ASTs were parsed during this session.
+    pub fn parsed_module_ids(&self) -> Vec<ModuleId> {
+        let mut ids: Vec<ModuleId> = self.parsed_asts.read().unwrap().keys().copied().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Returns `true` if any module in `topo_order` uses normative language features.
+    pub fn any_module_uses_normative(&self, topo_order: &[ModuleId]) -> bool {
+        let norm_map = self.module_uses_normative.read().unwrap();
+        topo_order
+            .iter()
+            .any(|mid| norm_map.get(mid).copied().unwrap_or(false))
     }
 
     /// Reconstructs the resolved global `TypedProgram` symbol skeleton (structs, function
@@ -2486,6 +2511,10 @@ impl IncrementalFrontend {
                 0,
             );
             self.module_imports.write().unwrap().insert(mod_id, Vec::new());
+            self.module_uses_normative
+                .write()
+                .unwrap()
+                .insert(mod_id, false);
             return Ok(Vec::new());
         };
 
@@ -2533,6 +2562,11 @@ impl IncrementalFrontend {
             h.finish()
         };
         let prog_arc = Arc::new(prog);
+        let is_normative = program_uses_normative_features(&prog_arc);
+        self.module_uses_normative
+            .write()
+            .unwrap()
+            .insert(mod_id, is_normative);
         self.parsed_asts
             .write()
             .unwrap()

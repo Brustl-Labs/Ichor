@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use ichor_span::Diagnostic;
@@ -131,6 +132,7 @@ pub struct QueryRuntime {
     revision: RwLock<Revision>,
     memos: RwLock<HashMap<QueryKey, MemoMeta>>,
     stats: Mutex<QueryStats>,
+    dirty: AtomicBool,
 }
 
 impl Default for QueryRuntime {
@@ -145,6 +147,7 @@ impl QueryRuntime {
             revision: RwLock::new(initial_revision),
             memos: RwLock::new(HashMap::new()),
             stats: Mutex::new(QueryStats::default()),
+            dirty: AtomicBool::new(true),
         }
     }
 
@@ -161,7 +164,20 @@ impl QueryRuntime {
             revision: RwLock::new(revision),
             memos: RwLock::new(memos),
             stats: Mutex::new(stats),
+            dirty: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn clear_dirty(&self) {
+        self.dirty.store(false, Ordering::Relaxed);
     }
 
     pub fn current_revision(&self) -> Revision {
@@ -346,6 +362,7 @@ impl QueryRuntime {
             },
         );
         drop(guard);
+        self.dirty.store(true, Ordering::Relaxed);
 
         {
             let mut st = self.stats.lock().unwrap();
@@ -393,6 +410,9 @@ impl QueryRuntime {
             },
         );
         drop(guard);
+        if !unchanged {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
 
         {
             let mut st = self.stats.lock().unwrap();
