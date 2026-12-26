@@ -1,0 +1,129 @@
+// std/encoding/encoding_test.ichor
+// Unit tests for std/encoding/json.ichor and std/encoding/protobuf.ichor.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::cursor;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::encoding::protobuf;
+
+fn test_json_roundtrip() -> i64 {
+    let mut w = json_writer_new_in(256, allocator_tracking());
+    if w.err != 0 { return 1; }
+
+    // Build {"id":42,"ok":true,"name":"ichor"}
+    let mut k_id_res = bytes_mut_with_capacity(8);
+    buf_put_ascii2(&mut k_id_res.buf, 105, 100); // "id"
+    let k_id = bytes_mut_as_slice(&k_id_res.buf);
+
+    let mut k_ok_res = bytes_mut_with_capacity(8);
+    buf_put_ascii2(&mut k_ok_res.buf, 111, 107); // "ok"
+    let k_ok = bytes_mut_as_slice(&k_ok_res.buf);
+
+    let mut k_name_res = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut k_name_res.buf, 110, 97, 109, 101); // "name"
+    let k_name = bytes_mut_as_slice(&k_name_res.buf);
+
+    let mut v_name_res = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut v_name_res.buf, 105, 99, 104, 111); // "icho"
+    bytes_mut_put_u8(&mut v_name_res.buf, 114); // "r"
+    let v_name = bytes_mut_as_slice(&v_name_res.buf);
+
+    json_begin_object(&mut w);
+    json_put_key(&mut w, &k_id);
+    json_put_i64(&mut w, 42);
+    json_put_comma(&mut w);
+    json_put_key(&mut w, &k_ok);
+    json_put_bool(&mut w, true);
+    json_put_comma(&mut w);
+    json_put_key(&mut w, &k_name);
+    json_put_string_slice(&mut w, &v_name);
+    json_end_object(&mut w);
+
+    let doc = json_writer_as_slice(&w);
+    let f_id = json_find_field(&doc, &k_id);
+    if !f_id.found || f_id.kind != json_kind_number() { return 2; }
+    let id_val = slice_parse_i64(&f_id.raw);
+    if !id_val.found || id_val.value != 42 { return 3; }
+
+    let f_ok = json_find_field(&doc, &k_ok);
+    if !f_ok.found || f_ok.kind != json_kind_bool() { return 4; }
+    let ok_val = json_parse_bool(&f_ok.raw);
+    if !ok_val.found || ok_val.value != 1 { return 5; }
+
+    let f_name = json_find_field(&doc, &k_name);
+    if !f_name.found || f_name.kind != json_kind_string() { return 6; }
+    let unquoted = json_unquote_string(&f_name.raw);
+    if !slice_eq(&unquoted, &v_name) { return 7; }
+
+    bytes_mut_free(k_id_res.buf);
+    bytes_mut_free(k_ok_res.buf);
+    bytes_mut_free(k_name_res.buf);
+    bytes_mut_free(v_name_res.buf);
+    let alloc = json_writer_free(w);
+    if allocator_has_leaks(&alloc) { return 8; }
+    return 0;
+}
+
+fn test_protobuf_roundtrip() -> i64 {
+    let mut res = bytes_mut_with_capacity_in(128, allocator_tracking());
+    if res.err != 0 { return 21; }
+
+    let mut msg_res = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut msg_res.buf, 112, 105, 110, 103); // "ping"
+    let msg_slice = bytes_mut_as_slice(&msg_res.buf);
+
+    // Encode fields: 1=varint(150), 2=sint64(-77), 3=bytes("ping"), 4=fixed32(0x12345678)
+    if pb_put_i64_field(&mut res.buf, 1, 150) != 0 { return 22; }
+    if pb_put_sint64_field(&mut res.buf, 2, -77) != 0 { return 23; }
+    if pb_put_bytes_field(&mut res.buf, 3, &msg_slice) != 0 { return 24; }
+    if pb_put_fixed32_field(&mut res.buf, 4, 305419896) != 0 { return 25; }
+
+    let wire = bytes_mut_as_slice(&res.buf);
+    let mut cur = cursor_new(wire);
+
+    let f1 = pb_next_field(&mut cur);
+    if !f1.found || f1.field_number != 1 || f1.wire_type != pb_wire_varint() || f1.int_val != 150 {
+        return 26;
+    }
+
+    let f2 = pb_next_field(&mut cur);
+    if !f2.found || f2.field_number != 2 || pb_zigzag_decode(f2.int_val) != -77 {
+        return 27;
+    }
+
+    let f3 = pb_next_field(&mut cur);
+    if !f3.found || f3.field_number != 3 || f3.wire_type != pb_wire_len() || !slice_eq(&f3.bytes_val, &msg_slice) {
+        return 28;
+    }
+
+    let f4 = pb_next_field(&mut cur);
+    if !f4.found || f4.field_number != 4 || f4.wire_type != pb_wire_fixed32() || f4.int_val != 305419896 {
+        return 29;
+    }
+
+    let eof = pb_next_field(&mut cur);
+    if eof.found || eof.err != 0 {
+        return 30;
+    }
+
+    bytes_mut_free(msg_res.buf);
+    let alloc = bytes_mut_free(res.buf);
+    if allocator_has_leaks(&alloc) { return 31; }
+    return 0;
+}
+
+fn main() {
+    let r1 = test_json_roundtrip();
+    if r1 != 0 {
+        println_i64(r1);
+        return;
+    }
+    let r2 = test_protobuf_roundtrip();
+    if r2 != 0 {
+        println_i64(r2);
+        return;
+    }
+    println_i64(0);
+}

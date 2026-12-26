@@ -7,6 +7,7 @@ use ichor_span::{
 };
 
 pub mod concurrency;
+mod eco_builtins;
 pub use concurrency::{
     build_trait_violation_diagnostic, check_type_send, check_type_sync, TraitImplInfo,
     TraitViolation,
@@ -2840,6 +2841,11 @@ impl<'a> FnChecker<'a> {
             }
             // Isolated OS / io_uring / epoll / kqueue / mmap / splice intrinsics
             // (used exclusively by std/sys/ modules)
+            other if other.starts_with("eco_") => {
+                if let Some(ret_ty) = self.check_eco_builtin(other, args, span) {
+                    return ret_ty;
+                }
+            }
             "sys_platform_id" => {
                 self.check_builtin_args(callee, args, &[], span);
                 return Type::I64;

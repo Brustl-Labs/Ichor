@@ -1,0 +1,73 @@
+// examples/ecosystem/http_server_client_demo.ichor
+// Demonstrates Ichor's built-in HTTP/1.1 client & server over real loopback TCP sockets.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::encoding::json;
+import std::net::tcp;
+import std::net::http;
+
+fn main() {
+    let mut listener = tcp_listen_loopback(0);
+    let port = tcp_listener_port(&listener);
+    let mut client = tcp_connect_loopback(port);
+    let mut server = tcp_accept(&listener);
+
+    // Client sends GET /health
+    let mut path_b = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut path_b.buf, 47, 104, 101, 97); // /hea
+    buf_put_ascii3(&mut path_b.buf, 108, 116, 104);    // lth
+    let path_s = bytes_mut_as_slice(&path_b.buf);
+
+    let mut host_b = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut host_b.buf, 49, 50, 55, 46);   // 127.
+    buf_put_ascii4(&mut host_b.buf, 48, 46, 48, 46);   // 0.0.
+    bytes_mut_put_u8(&mut host_b.buf, 49);             // 1
+    let host_s = bytes_mut_as_slice(&host_b.buf);
+
+    let empty = slice_empty();
+    http_client_send_request(&client, http_method_get(), &path_s, &host_s, &empty, &empty);
+
+    // Server reads request, routes /health, responds with 200 OK JSON {"ok":true}
+    let mut rx = bytes_mut_with_capacity(512);
+    http_read_message(&server, &mut rx.buf);
+    let raw_req = bytes_mut_as_slice(&rx.buf);
+    let req = http_parse_request(&raw_req);
+
+    let mut k_ok = bytes_mut_with_capacity(8);
+    buf_put_ascii2(&mut k_ok.buf, 111, 107); // "ok"
+    let k_ok_s = bytes_mut_as_slice(&k_ok.buf);
+
+    let mut jw = json_writer_new(64);
+    json_begin_object(&mut jw);
+    json_put_key(&mut jw, &k_ok_s);
+    json_put_bool(&mut jw, true);
+    json_end_object(&mut jw);
+    let jbody = json_writer_as_slice(&jw);
+
+    if http_route_matches(&req, http_method_get(), &path_s) {
+        http_server_send_json(&server, http_status_ok(), &jbody);
+    } else {
+        http_server_send_json(&server, http_status_not_found(), &jbody);
+    }
+
+    // Client reads response and prints HTTP status code (200)
+    let mut cli_rx = bytes_mut_with_capacity(512);
+    http_read_message(&client, &mut cli_rx.buf);
+    let raw_resp = bytes_mut_as_slice(&cli_rx.buf);
+    let resp = http_parse_response(&raw_resp);
+    let status = resp.status_code;
+
+    bytes_mut_free(cli_rx.buf);
+    json_writer_free(jw);
+    bytes_mut_free(k_ok.buf);
+    bytes_mut_free(rx.buf);
+    bytes_mut_free(host_b.buf);
+    bytes_mut_free(path_b.buf);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+    tcp_listener_close(&mut listener);
+
+    println_i64(status);
+}
