@@ -27,7 +27,7 @@ pub fn check_single_fn_borrows(fn_def: &FnDef, typed: &TypedProgram) -> Vec<Diag
 pub fn check_single_fn_borrows_with_expr_types(
     fn_def: &FnDef,
     typed: &TypedProgram,
-    expr_types: &HashMap<usize, Type>,
+    expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
@@ -318,7 +318,7 @@ struct VarInfo {
 
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
-    expr_types: &'a HashMap<usize, Type>,
+    expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -334,7 +334,7 @@ impl<'a> BorrowChecker<'a> {
 
     fn with_modes(
         typed: &'a TypedProgram,
-        expr_types: &'a HashMap<usize, Type>,
+        expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
         param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
         uses_normative_modes: bool,
     ) -> Self {
@@ -920,7 +920,7 @@ impl<'a> BorrowChecker<'a> {
                 ..
             } => {
                 let ty = self.expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
 
@@ -950,7 +950,7 @@ impl<'a> BorrowChecker<'a> {
             StmtKind::LetPat { pat, init, .. } => {
                 let ty = self
                     .expr_types
-                    .get(&init.id)
+                    .get(&init.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 self.check_expr(init, false);
@@ -998,7 +998,7 @@ impl<'a> BorrowChecker<'a> {
                 if let ExprKind::Ident(target_name) = &target.kind {
                     if self.typed.statics.contains_key(target_name) {
                         let val_ty = self.expr_types
-                            .get(&value.id)
+                            .get(&value.key())
                             .cloned()
                             .unwrap_or(Type::Unit);
                         let val_origins = self.infer_expr_origins(value);
@@ -1040,12 +1040,12 @@ impl<'a> BorrowChecker<'a> {
                 ) {
                     let target_ty = self
                         .expr_types
-                        .get(&target.id)
+                        .get(&target.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let val_ty = self
                         .expr_types
-                        .get(&value.id)
+                        .get(&value.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     if self.type_contains_ref(&target_ty) || self.type_contains_ref(&val_ty) {
@@ -1263,7 +1263,7 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_escaping_return(&mut self, expr: &Expr) {
         let ty = self.expr_types
-            .get(&expr.id)
+            .get(&expr.key())
             .cloned()
             .unwrap_or(Type::Unit);
         let origins = self.infer_expr_origins(expr);
@@ -1337,7 +1337,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 let inner_ty = self
                     .expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -1387,7 +1387,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { base, .. } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if matches!(base_ty, Type::Ref { .. }) {
@@ -1498,7 +1498,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { base, .. } => {
                 let expr_ty = self
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if self.type_contains_ref(&expr_ty) {
@@ -1578,7 +1578,7 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Deref(inner) => {
                 let inner_ty = self.expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -1628,7 +1628,7 @@ impl<'a> BorrowChecker<'a> {
                     self.check_expr(index, false);
                 }
                 let base_ty = self.expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if matches!(base_ty, Type::Ref { mutable: false, .. }) {
@@ -1780,7 +1780,7 @@ impl<'a> BorrowChecker<'a> {
             | ExprKind::Index { .. } => {
                 let expr_ty = self
                     .expr_types
-                    .get(&expr.id)
+                    .get(&expr.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(expr);
@@ -1828,7 +1828,7 @@ impl<'a> BorrowChecker<'a> {
                 let scope_entry_depth = scope_entry.as_ref().map(|(_, d)| *d);
                 let arg_ty = self
                     .expr_types
-                    .get(&arg.id)
+                    .get(&arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 if let ExprKind::Borrow {
@@ -1983,7 +1983,7 @@ impl<'a> BorrowChecker<'a> {
         if callee == "spawn_detached" {
             if let Some(arg) = args.get(1) {
                 let arg_ty = self.expr_types
-                    .get(&arg.id)
+                    .get(&arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(arg);
@@ -2042,7 +2042,7 @@ impl<'a> BorrowChecker<'a> {
             }
             if let Some(val_arg) = args.get(1) {
                 let val_ty = self.expr_types
-                    .get(&val_arg.id)
+                    .get(&val_arg.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let origins = self.infer_expr_origins(val_arg);
@@ -2243,7 +2243,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 let inner_ty = self
                     .expr_types
-                    .get(&inner.id)
+                    .get(&inner.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match inner_ty {
@@ -2262,7 +2262,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::FieldAccess { base, field } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 match base_ty {
@@ -2289,7 +2289,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Index { base, .. } => {
                 let base_ty = self
                     .expr_types
-                    .get(&base.id)
+                    .get(&base.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let through_ref = matches!(base_ty, Type::Ref { .. })
@@ -2461,7 +2461,7 @@ impl<'a> BorrowChecker<'a> {
 
     fn check_mut_borrow_pointee(&self, place: &Expr) -> Result<(), (&'static str, String)> {
         match &place.kind {
-            ExprKind::Deref(inner) => match self.expr_types.get(&inner.id) {
+            ExprKind::Deref(inner) => match self.expr_types.get(&inner.key()) {
                 Some(Type::Ref { mutable: false, .. }) => Err((
                     "E0304",
                     "cannot borrow as mutable through immutable reference `view T` (`&T`)"
@@ -2484,7 +2484,7 @@ impl<'a> BorrowChecker<'a> {
             },
             ExprKind::FieldAccess { base, .. }
             | ExprKind::TupleIndex { base, .. }
-            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.id) {
+            | ExprKind::Index { base, .. } => match self.expr_types.get(&base.key()) {
                 Some(Type::Ref { mutable: false, .. }) => Err((
                     "E0304",
                     "cannot borrow as mutable through immutable reference `view T` (`&T`)"
@@ -2630,7 +2630,7 @@ impl<'a> BorrowChecker<'a> {
     /// `in_place_ctx`: true when reading through a deref/field/index without moving the base.
     fn check_expr(&mut self, expr: &Expr, in_place_ctx: bool) {
         if self.expr_types
-            .get(&expr.id)
+            .get(&expr.key())
             .map(|t| t.is_error())
             .unwrap_or(false)
         {
@@ -2801,7 +2801,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Deref(inner) => {
                 if !in_place_ctx {
                     let res_ty = self.expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let is_move = !res_ty.is_copy();
@@ -2926,7 +2926,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::FieldAccess { base, field } => {
                 if !in_place_ctx {
                     let field_ty = self.expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     let is_move = !field_ty.is_copy();
@@ -2995,7 +2995,7 @@ impl<'a> BorrowChecker<'a> {
                 if !in_place_ctx {
                     let elem_ty = self
                         .expr_types
-                        .get(&expr.id)
+                        .get(&expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
                     if !elem_ty.is_copy() {
@@ -3090,7 +3090,7 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 let scrut_ty = self
                     .expr_types
-                    .get(&scrutinee.id)
+                    .get(&scrutinee.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 self.check_expr(scrutinee, true);
@@ -3529,13 +3529,13 @@ mod tests {
 
         let pat_span = Span::new(10, 11);
         let mut expr_types = HashMap::new();
-        expr_types.insert(1, Type::Enum("Wrap".to_string()));
-        expr_types.insert(2, Type::Struct("Payload".to_string()));
-        expr_types.insert(3, Type::Unit);
-        expr_types.insert(4, Type::Struct("Payload".to_string()));
-        expr_types.insert(5, Type::Unit);
-        expr_types.insert(6, Type::Unit);
-        expr_types.insert(7, Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(1)), Type::Enum("Wrap".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::Struct("Payload".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(3)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(4)), Type::Struct("Payload".to_string()));
+        expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::Unit);
+        expr_types.insert((ModuleId::ROOT, LocalExprId(7)), Type::Unit);
 
         let mut pattern_binding_types = HashMap::new();
         pattern_binding_types.insert((pat_span, "p".to_string()), Type::Struct("Payload".to_string()));
@@ -3582,10 +3582,12 @@ mod tests {
                 body: Block {
                     stmts: vec![Stmt {
                         kind: StmtKind::Expr(Expr {
-                            id: 7,
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(7),
                             kind: ExprKind::Match {
                                 scrutinee: Box::new(Expr {
-                                    id: 1,
+                                    module_id: ModuleId::ROOT,
+                                    id: LocalExprId(1),
                                     kind: ExprKind::Ident("w".to_string()),
                                     span: Span::new(1, 2),
                                 }),
@@ -3605,17 +3607,20 @@ mod tests {
                                     },
                                     guard: None,
                                     body: Expr {
-                                        id: 6,
+                                        module_id: ModuleId::ROOT,
+                                        id: LocalExprId(6),
                                         kind: ExprKind::BlockExpr(Block {
                                             stmts: vec![
                                                 Stmt {
                                                     kind: StmtKind::Expr(Expr {
-                                                        id: 3,
+                                                        module_id: ModuleId::ROOT,
+                                                        id: LocalExprId(3),
                                                         kind: ExprKind::Call {
                                                             callee: "consume".to_string(),
                                                             type_args: Vec::new(),
                                                             args: vec![Expr {
-                                                                id: 2,
+                                                                module_id: ModuleId::ROOT,
+                                                                id: LocalExprId(2),
                                                                 kind: ExprKind::Ident("p".to_string()),
                                                                 span: Span::new(20, 21),
                                                             }],
@@ -3626,12 +3631,14 @@ mod tests {
                                                 },
                                                 Stmt {
                                                     kind: StmtKind::Expr(Expr {
-                                                        id: 5,
+                                                        module_id: ModuleId::ROOT,
+                                                        id: LocalExprId(5),
                                                         kind: ExprKind::Call {
                                                             callee: "consume".to_string(),
                                                             type_args: Vec::new(),
                                                             args: vec![Expr {
-                                                                id: 4,
+                                                                module_id: ModuleId::ROOT,
+                                                                id: LocalExprId(4),
                                                                 kind: ExprKind::Ident("p".to_string()),
                                                                 span: Span::new(30, 31),
                                                             }],
