@@ -10,5 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 ichor-driver = { path = "../ichor-driver" }
+ichor-fmt = { path = "../ichor-fmt" }
+ichor-lint = { path = "../ichor-lint" }
 ichor-lsp = { path = "../ichor-lsp" }
 ichor-manifest = { path = "../ichor-manifest" }
+ichor-span = { path = "../ichor-span" }
+
+[dev-dependencies]
+serde_json = "1.0"

@@ -1297,7 +1297,11 @@ fn probe_sanitizer_driver(driver: &str, sanitizer: SanitizerMode) -> bool {
 fn find_sanitizer_c_driver(sanitizer: SanitizerMode) -> &'static str {
     use std::sync::OnceLock;
     fn detect(sanitizer: SanitizerMode) -> &'static str {
-        for candidate in ["clang", "gcc", "cc"] {
+        let candidates: &[&str] = match sanitizer {
+            SanitizerMode::Thread => &["gcc", "clang", "cc"],
+            _ => &["clang", "gcc", "cc"],
+        };
+        for candidate in candidates {
             if probe_sanitizer_driver(candidate, sanitizer) {
                 return candidate;
             }

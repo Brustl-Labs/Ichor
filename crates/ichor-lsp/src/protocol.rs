@@ -430,6 +430,12 @@ pub struct CodeActionParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentFormattingParams {
+    pub text_document: TextDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CancelParams {
     pub id: RequestId,
 }
@@ -461,7 +467,8 @@ pub fn initialize_result() -> Value {
             },
             "codeActionProvider": {
                 "codeActionKinds": ["quickfix"]
-            }
+            },
+            "documentFormattingProvider": true
         },
         "serverInfo": {
             "name": "ichor-lsp",

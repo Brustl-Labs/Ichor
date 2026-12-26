@@ -12,6 +12,8 @@ members = [
     "crates/ichor-manifest",
     "crates/ichor-query",
     "crates/ichor-driver",
+    "crates/ichor-fmt",
+    "crates/ichor-lint",
     "crates/ichor-lsp",
     "crates/ichor-cli",
     "crates/ichor-std",

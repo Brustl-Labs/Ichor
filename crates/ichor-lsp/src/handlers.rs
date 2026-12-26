@@ -1004,6 +1004,33 @@ pub fn handle_code_action(
     Ok(actions)
 }
 
+pub fn handle_formatting(
+    db: &mut AnalysisDb,
+    params: &DocumentFormattingParams,
+    token: &CancellationToken,
+) -> Result<Vec<TextEdit>, ()> {
+    if token.is_cancelled() {
+        return Err(());
+    }
+    let uri = &params.text_document.uri;
+    let Some(doc) = db.get_document(uri).cloned() else {
+        return Ok(Vec::new());
+    };
+    let Ok(formatted) = ichor_fmt::format_source(&doc.text) else {
+        return Ok(Vec::new());
+    };
+    if formatted == doc.text {
+        return Ok(Vec::new());
+    }
+    let full_range = doc
+        .line_index
+        .span_to_range(&doc.text, ichor_span::Span::new(0, doc.text.len()));
+    Ok(vec![TextEdit {
+        range: full_range,
+        new_text: formatted,
+    }])
+}
+
 fn ranges_overlap(a: Range, b: Range) -> bool {
     a.start <= b.end && b.start <= a.end
 }

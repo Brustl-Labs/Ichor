@@ -21,6 +21,7 @@ pub enum DiagnosticCategory {
     Effect,
     Codegen,
     Io,
+    Lint,
 }
 
 impl DiagnosticCategory {
@@ -34,6 +35,7 @@ impl DiagnosticCategory {
             DiagnosticCategory::Effect => "effect",
             DiagnosticCategory::Codegen => "codegen",
             DiagnosticCategory::Io => "io",
+            DiagnosticCategory::Lint => "lint",
         }
     }
 }
@@ -73,6 +75,23 @@ const fn err(
         numeric_id,
         name,
         default_severity: Severity::Error,
+        summary,
+        category,
+    }
+}
+
+const fn warn(
+    code: &'static str,
+    numeric_id: u16,
+    name: &'static str,
+    summary: &'static str,
+    category: DiagnosticCategory,
+) -> DiagnosticCodeInfo {
+    DiagnosticCodeInfo {
+        code,
+        numeric_id,
+        name,
+        default_severity: Severity::Warning,
         summary,
         category,
     }
@@ -220,6 +239,36 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0604", 604, "reference_escapes_concurrency_scope", "Borrowed reference cannot escape its concurrency scope into a detached task, channel, or global static", DiagnosticCategory::Ownership),
     err("E0605", 605, "safe_manual_send_sync_impl", "Manual implementation of `Send` or `Sync` requires `unsafe impl`", DiagnosticCategory::Type),
     err("E0606", 606, "concurrent_mutable_reference_aliasing", "Cannot share a plain `&mut` reference across multiple concurrent tasks", DiagnosticCategory::Ownership),
+
+    // --- Linter: Idiom (W0701..W0709) ---
+    warn("W0701", 701, "redundant_return", "Unnecessary explicit `return` on the final statement of a function", DiagnosticCategory::Lint),
+    warn("W0702", 702, "redundant_parens", "Unnecessary parentheses around control-flow condition", DiagnosticCategory::Lint),
+    warn("W0703", 703, "empty_block", "Empty control-flow block", DiagnosticCategory::Lint),
+    warn("W0704", 704, "bool_comparison", "Redundant comparison with a boolean literal", DiagnosticCategory::Lint),
+    warn("W0705", 705, "self_assignment", "Variable is assigned to itself", DiagnosticCategory::Lint),
+    warn("W0706", 706, "double_negation", "Redundant double boolean negation (`!!x`)", DiagnosticCategory::Lint),
+
+    // --- Linter: Naming & Lexicon (W0710..W0719) ---
+    warn("W0710", 710, "non_snake_case_fn", "Function or method name should use `snake_case`", DiagnosticCategory::Lint),
+    warn("W0711", 711, "non_snake_case_var", "Variable or parameter name should use `snake_case`", DiagnosticCategory::Lint),
+    warn("W0712", 712, "non_pascal_case_type", "Type, trait, enum, variant, or effect name should use `PascalCase`", DiagnosticCategory::Lint),
+    warn("W0713", 713, "non_screaming_snake_const", "Constant or static name should use `SCREAMING_SNAKE_CASE`", DiagnosticCategory::Lint),
+    warn("W0714", 714, "ownership_verb_mismatch", "Borrowing verb performs a hidden `.clone()`; use an explicit cloning verb", DiagnosticCategory::Lint),
+
+    // --- Linter: Performance (W0720..W0729) ---
+    warn("W0720", 720, "clone_in_loop", "Calling `.clone()` inside a loop may cause repeated heap allocations", DiagnosticCategory::Lint),
+    warn("W0721", 721, "redundant_clone", "Redundant `.clone()` on a `Copy` literal value", DiagnosticCategory::Lint),
+    warn("W0722", 722, "needless_collect", "Collecting into a temporary container before calling `.len()`, `.is_empty()`, or `.iter()`", DiagnosticCategory::Lint),
+
+    // --- Linter: Dead Code (W0730..W0739) ---
+    warn("W0730", 730, "unused_variable", "Local variable is never read", DiagnosticCategory::Lint),
+    warn("W0731", 731, "unused_mut", "Variable is declared `mut` but never mutated", DiagnosticCategory::Lint),
+    warn("W0732", 732, "unreachable_code", "Unreachable statement following `return`, `break`, or `continue`", DiagnosticCategory::Lint),
+    warn("W0733", 733, "unused_function", "Private function is never called", DiagnosticCategory::Lint),
+    warn("W0734", 734, "unused_import", "Imported module or symbol is never referenced", DiagnosticCategory::Lint),
+
+    // --- Formatter (W0790) ---
+    warn("W0790", 790, "unformatted_file", "File does not match canonical `ichor fmt` style", DiagnosticCategory::Lint),
 ];
 
 /// Looks up a diagnostic code in the central registry by its canonical string code (e.g. `"E0211"`).
