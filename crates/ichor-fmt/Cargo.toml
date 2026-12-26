@@ -1,0 +1,14 @@
+[package]
+name = "ichor-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ichor-span = { path = "../ichor-span" }
+ichor-lexer = { path = "../ichor-lexer" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+ichor-parser = { path = "../ichor-parser" }

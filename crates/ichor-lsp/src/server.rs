@@ -377,6 +377,15 @@ impl LspServer {
                     Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
                 }
             }
+            "textDocument/formatting" => {
+                let Ok(params) = parse_params::<DocumentFormattingParams>(req.params) else {
+                    return Response::err(req.id, ERR_INVALID_PARAMS, "invalid formatting params");
+                };
+                match handlers::handle_formatting(&mut self.db, &params, token) {
+                    Ok(edits) => Response::ok(req.id, serde_json::to_value(edits).unwrap()),
+                    Err(()) => Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled"),
+                }
+            }
             other => Response::err(
                 req.id,
                 ERR_METHOD_NOT_FOUND,

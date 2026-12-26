@@ -716,3 +716,41 @@ fn stdio_transport_framing_roundtrip() {
         other => panic!("expected shutdown response, got {:?}", other),
     }
 }
+
+#[test]
+fn document_formatting_provider_formats_document_idempotently() {
+    let mut server = LspServer::new();
+    let init = unwrap_ok(server.handle_message(req(1, "initialize", json!({}))));
+    assert_eq!(init["capabilities"]["documentFormattingProvider"], json!(true));
+    server.handle_message(notif("initialized", json!({})));
+
+    let uri = "file:///tmp/fmt_lsp_test.ichor";
+    let messy = "fn  main(){\nlet   x=1+2;\nprintln_i64(x);\n}\n";
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": messy
+            }
+        }),
+    ));
+
+    let edits = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": uri },
+            "options": { "tabSize": 4, "insertSpaces": true }
+        }),
+    )));
+    let arr = edits.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0]["newText"],
+        json!("fn main() {\n    let x = 1 + 2;\n    println_i64(x);\n}\n")
+    );
+}
+

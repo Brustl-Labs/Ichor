@@ -394,6 +394,8 @@ fn print_usage() {
          \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor test  [--workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor fmt   [path...] [--check] [--diff] [--stdin] [--format text|json]\n\
+         \tichor lint  [path...] [--fix [--dry-run]] [--format text|json] [--config <path>]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
          \tichor toolchain <pin|install|verify|show> [ARGS]\n\
          \tichor audit [path/to/ichor.toml] [--write-lock]\n\
@@ -1438,6 +1440,396 @@ fn run_show_command(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_fmt_command(args: &[String]) -> ExitCode {
+    use std::io::Read;
+
+    let mut check_only = false;
+    let mut show_diff = false;
+    let mut use_stdin = false;
+    let mut json_format = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                println!("Usage: ichor fmt [path...] [OPTIONS]");
+                println!();
+                println!("Options:");
+                println!("  --check              Verify files are formatted; exit non-zero if any drift");
+                println!("  --diff               Print unified diffs without modifying files");
+                println!("  --stdin              Read `.ichor` source from stdin and write formatted output to stdout");
+                println!("  --format text|json   Output format for `--check` (default: text)");
+                return ExitCode::SUCCESS;
+            }
+            "--check" => check_only = true,
+            "--diff" => show_diff = true,
+            "--stdin" => use_stdin = true,
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--format` requires an argument (`text` or `json`)");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].as_str() {
+                    "text" | "tty" | "pretty" => json_format = false,
+                    "json" => json_format = true,
+                    other => {
+                        eprintln!("error: invalid `--format` value `{}` (expected `text` or `json`)", other);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            a if a.starts_with("--format=") => {
+                let val = a.trim_start_matches("--format=");
+                match val {
+                    "text" | "tty" | "pretty" => json_format = false,
+                    "json" => json_format = true,
+                    other => {
+                        eprintln!("error: invalid `--format` value `{}` (expected `text` or `json`)", other);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor fmt`", a);
+                return ExitCode::from(2);
+            }
+            p => paths.push(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+
+    if use_stdin {
+        let mut src = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut src) {
+            eprintln!("error: failed to read stdin: {}", e);
+            return ExitCode::FAILURE;
+        }
+        let outcome = match ichor_fmt::check_source("<stdin>", &src) {
+            Ok(o) => o,
+            Err(diags) => {
+                eprint!("{}", render_diagnostics("<stdin>", &src, &diags));
+                return ExitCode::FAILURE;
+            }
+        };
+        if check_only {
+            if json_format {
+                print!("{}", ichor_fmt::render_check_json(std::slice::from_ref(&outcome)));
+            } else if outcome.changed {
+                if show_diff {
+                    print!("{}", outcome.diff);
+                } else {
+                    println!("<stdin>");
+                }
+            }
+            return if outcome.changed { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+        }
+        if show_diff {
+            print!("{}", outcome.diff);
+            return ExitCode::SUCCESS;
+        }
+        print!("{}", outcome.formatted);
+        return ExitCode::SUCCESS;
+    }
+
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+
+    let files = match ichor_fmt::discover_ichor_files(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut outcomes = Vec::with_capacity(files.len());
+    let mut any_error = false;
+    for file in &files {
+        let src = match std::fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to read `{}`: {}", file.display(), e);
+                any_error = true;
+                continue;
+            }
+        };
+        let display = file.display().to_string();
+        match ichor_fmt::check_source(&display, &src) {
+            Ok(outcome) => {
+                if !check_only && !show_diff && outcome.changed {
+                    if let Err(e) = std::fs::write(file, &outcome.formatted) {
+                        eprintln!("error: failed to write `{}`: {}", display, e);
+                        any_error = true;
+                        continue;
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            Err(diags) => {
+                eprint!("{}", render_diagnostics(&display, &src, &diags));
+                any_error = true;
+            }
+        }
+    }
+
+    if any_error {
+        return ExitCode::FAILURE;
+    }
+
+    if check_only {
+        if json_format {
+            print!("{}", ichor_fmt::render_check_json(&outcomes));
+        } else {
+            for o in &outcomes {
+                if o.changed {
+                    if show_diff {
+                        print!("{}", o.diff);
+                    } else {
+                        println!("{}", o.path);
+                    }
+                }
+            }
+        }
+        let any_unformatted = outcomes.iter().any(|o| o.changed);
+        return if any_unformatted { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    }
+
+    if show_diff {
+        for o in &outcomes {
+            if o.changed {
+                print!("{}", o.diff);
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn run_lint_command(args: &[String]) -> ExitCode {
+    use std::collections::HashMap;
+
+    let mut fix = false;
+    let mut dry_run = false;
+    let mut json_format = false;
+    let mut use_cache = true;
+    let mut config_path: Option<PathBuf> = None;
+    let mut cache_dir_opt: Option<PathBuf> = None;
+    let mut deny_warnings = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                println!("Usage: ichor lint [path...] [OPTIONS]");
+                println!();
+                println!("Options:");
+                println!("  --fix                Apply validated machine-applicable autofixes in place");
+                println!("  --dry-run            Preview proposed autofixes without writing to disk");
+                println!("  --format text|json   Diagnostic output format (default: text)");
+                println!("  --config <path>      Explicit lint config file (`ichor-lint.json` or `ichor.toml`)");
+                println!("  --cache-dir <dir>    Directory for per-definition lint cache (default: .ichor-cache)");
+                println!("  --no-cache           Disable per-definition lint caching");
+                println!("  --deny-warnings      Exit non-zero if any warnings are emitted");
+                return ExitCode::SUCCESS;
+            }
+            "--fix" => fix = true,
+            "--dry-run" => dry_run = true,
+            "--no-cache" => use_cache = false,
+            "--deny-warnings" => deny_warnings = true,
+            "--config" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--config` requires a path argument");
+                    return ExitCode::from(2);
+                }
+                config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            a if a.starts_with("--config=") => {
+                config_path = Some(PathBuf::from(a.trim_start_matches("--config=")));
+            }
+            "--cache-dir" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--cache-dir` requires a directory argument");
+                    return ExitCode::from(2);
+                }
+                cache_dir_opt = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            a if a.starts_with("--cache-dir=") => {
+                cache_dir_opt = Some(PathBuf::from(a.trim_start_matches("--cache-dir=")));
+            }
+            "--format" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--format` requires an argument (`text` or `json`)");
+                    return ExitCode::from(2);
+                }
+                match args[i + 1].as_str() {
+                    "text" | "tty" | "pretty" => json_format = false,
+                    "json" => json_format = true,
+                    other => {
+                        eprintln!("error: invalid `--format` value `{}` (expected `text` or `json`)", other);
+                        return ExitCode::from(2);
+                    }
+                }
+                i += 1;
+            }
+            a if a.starts_with("--format=") => {
+                let val = a.trim_start_matches("--format=");
+                match val {
+                    "text" | "tty" | "pretty" => json_format = false,
+                    "json" => json_format = true,
+                    other => {
+                        eprintln!("error: invalid `--format` value `{}` (expected `text` or `json`)", other);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            a if a.starts_with('-') => {
+                eprintln!("error: unknown option `{}` for `ichor lint`", a);
+                return ExitCode::from(2);
+            }
+            p => paths.push(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+
+    if paths.is_empty() {
+        paths.push(PathBuf::from("."));
+    }
+
+    let config = if let Some(ref cp) = config_path {
+        match ichor_lint::LintConfig::load_file(cp) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match ichor_lint::LintConfig::discover_for_path(&paths[0]) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let files = match ichor_fmt::discover_ichor_files(&paths) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cache_dir = cache_dir_opt.unwrap_or_else(|| {
+        config
+            .root_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".ichor-cache")
+    });
+    let mut cache = if use_cache {
+        Some(ichor_lint::LintCache::load_from_dir(&cache_dir))
+    } else {
+        None
+    };
+
+    let lint_opts = ichor_lint::LintOptions {
+        fix,
+        dry_run,
+        use_cache,
+        cache_dir: Some(cache_dir.clone()),
+    };
+
+    let mut all_diags = Vec::new();
+    let mut sources: HashMap<String, String> = HashMap::new();
+    let mut total_applied = 0usize;
+    let mut all_skipped = Vec::new();
+    let mut total_cache_stats = ichor_lint::LintCacheStats::default();
+    let mut had_io_error = false;
+
+    for file in &files {
+        if config.is_excluded(file) {
+            continue;
+        }
+        let res = match ichor_lint::lint_file(file, &config, cache.as_mut(), &lint_opts) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                had_io_error = true;
+                continue;
+            }
+        };
+        let current_src = std::fs::read_to_string(file).unwrap_or_default();
+        sources.insert(res.file.clone(), current_src);
+
+        total_cache_stats.cache_hits += res.cache_stats.cache_hits;
+        total_cache_stats.cache_misses += res.cache_stats.cache_misses;
+
+        if let Some(outcome) = &res.fix_outcome {
+            total_applied += outcome.applied_count;
+            all_skipped.extend(outcome.skipped.clone());
+            if !json_format {
+                if dry_run && outcome.changed {
+                    print!("{}", outcome.diff);
+                }
+                for sk in &outcome.skipped {
+                    eprintln!(
+                        "warning: skipped autofix [{}] on `{}` ({}): {}",
+                        sk.code, res.file, sk.message, sk.reason
+                    );
+                }
+            }
+        }
+        all_diags.extend(res.diagnostics);
+    }
+
+    if let Some(ref c) = cache {
+        let _ = c.save_to_dir(&cache_dir);
+    }
+
+    if json_format {
+        print!(
+            "{}",
+            ichor_lint::render_lint_json(
+                &sources,
+                &all_diags,
+                total_applied,
+                &all_skipped,
+                total_cache_stats,
+            )
+        );
+    } else {
+        for d in &all_diags {
+            let f = d.file.as_deref().unwrap_or("<input>");
+            let src = sources.get(f).map(|s| s.as_str()).unwrap_or("");
+            eprint!("{}", d.render(f, src));
+        }
+        if fix && !dry_run && total_applied > 0 {
+            eprintln!("applied {} validated autofix(es)", total_applied);
+        } else if fix && dry_run && total_applied > 0 {
+            eprintln!("dry-run: {} validated autofix(es) would be applied", total_applied);
+        }
+    }
+
+    let has_errors = all_diags
+        .iter()
+        .any(|d| d.severity == ichor_span::Severity::Error);
+    if had_io_error || has_errors || (deny_warnings && !all_diags.is_empty()) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -1477,6 +1869,12 @@ fn main() -> ExitCode {
     }
     if subcmd == "test" {
         return run_test_command(&args[1..]);
+    }
+    if subcmd == "fmt" {
+        return run_fmt_command(&args[1..]);
+    }
+    if subcmd == "lint" {
+        return run_lint_command(&args[1..]);
     }
     if subcmd == "audit" {
         let mut target: Option<PathBuf> = None;
