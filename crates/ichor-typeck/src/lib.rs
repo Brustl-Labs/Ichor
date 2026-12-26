@@ -255,6 +255,153 @@ pub fn is_simd_builtin(name: &str) -> bool {
     )
 }
 
+/// Resolves a parsed `TypeExpr` against a map of known struct definitions.
+pub fn resolve_type_expr(
+    ty: &TypeExpr,
+    structs: &HashMap<String, StructInfo>,
+) -> Result<Type, Diagnostic> {
+    resolve_type(ty, structs)
+}
+
+/// Checks a single function body against a pre-resolved symbol table, returning
+/// per-expression types and any diagnostics emitted for that function.
+pub fn check_single_fn(
+    fn_def: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    let mut checker = FnChecker::new(
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        &fn_def.name,
+        fn_def.is_unsafe,
+    );
+    checker.check_fn(fn_def);
+    (checker.expr_types, checker.errors)
+}
+
+/// Checks a single `static` initializer expression against a pre-resolved symbol table.
+pub fn check_single_static(
+    st: &StaticDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+) -> (HashMap<usize, Type>, Vec<Diagnostic>) {
+    let Some(info) = statics.get(&st.name) else {
+        return (HashMap::new(), Vec::new());
+    };
+    let mut checker = FnChecker::new(structs, functions, statics, trait_impls, "", false);
+    let init_ty = checker.check_expr(&st.init, Some(&info.ty));
+    if init_ty != info.ty && !init_ty.is_error() && !info.ty.is_error() {
+        checker.errors.push(Diagnostic::error(
+            "E0205",
+            format!(
+                "type mismatch in `static {}`: expected `{}`, found `{}`",
+                st.name, info.ty, init_ty
+            ),
+            st.init.span,
+        ));
+    }
+    (checker.expr_types, checker.errors)
+}
+
+/// Deterministically detects direct or mutual by-value struct type cycles (infinite-size types).
+/// Indirection via `Box<T>`, `&T`, `&mut T`, `*const T`, or `*mut T` breaks the cycle.
+pub fn check_struct_type_cycles(structs: &HashMap<String, StructInfo>) -> Vec<Diagnostic> {
+    fn collect_direct_struct_deps(ty: &Type, out: &mut Vec<String>) {
+        match ty {
+            Type::Struct(name) => out.push(name.clone()),
+            Type::Array { elem, len } if *len > 0 => collect_direct_struct_deps(elem, out),
+            // Indirection (`Box<T>`, `&T`, `*const T`, `*mut T`) has fixed pointer size.
+            _ => {}
+        }
+    }
+
+    fn dfs(
+        name: &str,
+        structs: &HashMap<String, StructInfo>,
+        state: &mut HashMap<String, u8>,
+        stack: &mut Vec<String>,
+        reported: &mut std::collections::BTreeSet<String>,
+        errors: &mut Vec<Diagnostic>,
+    ) {
+        state.insert(name.to_string(), 1); // visiting
+        stack.push(name.to_string());
+
+        if let Some(info) = structs.get(name) {
+            let mut deps = Vec::new();
+            for (_, fty) in &info.fields {
+                collect_direct_struct_deps(fty, &mut deps);
+            }
+            for dep in deps {
+                if !structs.contains_key(&dep) {
+                    continue;
+                }
+                match state.get(&dep).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|s| s == &dep) {
+                            let mut cycle: Vec<String> = stack[pos..].to_vec();
+                            cycle.push(dep.clone());
+                            // Canonicalize cycle key by lexicographically smallest member
+                            // so each cycle is reported deterministically once.
+                            let min_member = cycle[..cycle.len() - 1]
+                                .iter()
+                                .min()
+                                .cloned()
+                                .unwrap_or_else(|| dep.clone());
+                            if reported.insert(min_member.clone()) {
+                                let span = structs
+                                    .get(&min_member)
+                                    .map(|s| s.span)
+                                    .unwrap_or(info.span);
+                                errors.push(
+                                    Diagnostic::error(
+                                        "E0243",
+                                        format!(
+                                            "circular type dependency detected: `{}` has infinite size",
+                                            cycle.join(" -> ")
+                                        ),
+                                        span,
+                                    )
+                                    .with_note(
+                                        "insert indirection (such as `Box<T>`) to break the recursive struct cycle",
+                                        None,
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    0 => dfs(&dep, structs, state, stack, reported, errors),
+                    _ => {}
+                }
+            }
+        }
+
+        stack.pop();
+        state.insert(name.to_string(), 2); // visited
+    }
+
+    let mut names: Vec<&String> = structs.keys().collect();
+    names.sort();
+
+    let mut state: HashMap<String, u8> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut reported: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for name in names {
+        if state.get(name).copied().unwrap_or(0) == 0 {
+            dfs(name, structs, &mut state, &mut stack, &mut reported, &mut errors);
+        }
+    }
+    errors
+}
+
 pub fn check_program(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     let (typed, errors) = check_program_impl(program, None, true);
     if errors.is_empty() {
@@ -387,6 +534,11 @@ fn check_program_impl(
                 }
             }
         }
+    }
+
+    // Pass 1b.6: detect direct/mutual by-value circular struct type dependencies
+    if item_mask.is_none() {
+        errors.extend(check_struct_type_cycles(&structs));
     }
 
     // Pass 1c: resolve function signatures
