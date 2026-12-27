@@ -1210,6 +1210,13 @@ static inline void ichor_task_complete(ichor_task_t* t, int64_t res) {
 /* ======================== Per-Worker I/O & Timer Reactor ======================== */
 
 static inline bool ichor_reactor_uring_disabled(void) {
+#if defined(__SANITIZE_THREAD__)
+    return true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    return true;
+#endif
+#endif
     const char* v = getenv("ICHOR_DISABLE_IO_URING");
     return (v != NULL && v[0] == '1' && v[1] == '\0');
 }
@@ -1263,6 +1270,7 @@ static inline void ichor_reactor_signal_wake(ichor_reactor_t* r) {
 
 static inline void ichor_reactor_drain_wake(ichor_reactor_t* r) {
     if (!r || r->wake_fd < 0) return;
+    atomic_store_explicit(&r->wake_pending, 0u, memory_order_seq_cst);
 #if defined(__linux__)
     uint64_t val = 0;
     while (read(r->wake_fd, &val, sizeof(val)) > 0) {}
@@ -1270,7 +1278,6 @@ static inline void ichor_reactor_drain_wake(ichor_reactor_t* r) {
     uint8_t buf[64];
     while (read(r->wake_fd, buf, sizeof(buf)) > 0) {}
 #endif
-    atomic_store_explicit(&r->wake_pending, 0u, memory_order_seq_cst);
 }
 
 static inline int ichor_fd_set_nonblock(int fd) {
