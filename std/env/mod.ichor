@@ -1,25 +1,66 @@
-/// Process environment variables, CLI arguments, and working directory utilities.
+/// Process environment variables, CLI arguments, and working directory utilities
+/// backed by the single-source `std::sys::ffi` (`runtime/ichor_rt.c`) layer.
 
-import std::env::raw;
+import std::sys::ffi;
+
+pub fn env_args_count() -> i64 {
+    // SAFETY: Reads `argc` saved at process startup in `runtime/ichor_rt.c`.
+    return unsafe { ichor_rt_argc() };
+}
+
+pub fn env_arg_len(idx: i64) -> i64 {
+    // SAFETY: `ichor_rt_argv_len` bounds-checks `idx` against `argc`.
+    return unsafe { ichor_rt_argv_len(idx) };
+}
+
+pub fn env_arg_copy(idx: i64, dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_argv_copy` bounds-checks `idx` and clamps copy to `cap`.
+    return unsafe { ichor_rt_argv_copy(idx, dst, cap) };
+}
+
+pub fn env_get_len(name_ptr: u64, name_len: i64) -> i64 {
+    // SAFETY: `ichor_rt_getenv_len` validates `name_len` and queries `getenv(3)`.
+    return unsafe { ichor_rt_getenv_len(name_ptr, name_len) };
+}
+
+pub fn env_get_copy(name_ptr: u64, name_len: i64, dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_getenv_copy` validates `name_len` and clamps copy to `cap`.
+    return unsafe { ichor_rt_getenv_copy(name_ptr, name_len, dst, cap) };
+}
+
+pub fn env_get_cstr_len(name: *const u8) -> i64 {
+    return env_get_len(cstr_ptr_u64(name), cstr_len(name));
+}
+
+pub fn env_get_cstr_copy(name: *const u8, dst: u64, cap: i64) -> i64 {
+    return env_get_copy(cstr_ptr_u64(name), cstr_len(name), dst, cap);
+}
+
+pub fn env_cwd_copy(dst: u64, cap: i64) -> i64 {
+    // SAFETY: `ichor_rt_getcwd` checks `dst`/`cap` and delegates to POSIX `getcwd(3)`.
+    return unsafe { ichor_rt_getcwd(dst, cap) };
+}
 
 pub fn env_arg(index: i64) -> Option<str> {
-    if index < 0 || index >= rt_env_argc() {
+    if index < 0 || index >= env_args_count() {
         return Option::None;
     }
-    let p = rt_env_argv_ptr(index);
-    let n = rt_env_argv_len(index);
-    if p == (0 as u64) {
+    // SAFETY: `ichor_rt_argv_ptr` bounds-checks `index` against saved `argc`.
+    let p = unsafe { ichor_rt_argv_ptr(index) };
+    let n = env_arg_len(index);
+    if p == (0 as u64) || n < 0 {
         return Option::None;
     }
     Option::Some(str_from_raw(p, n))
 }
 
 pub fn env_var(key: str) -> Option<str> {
-    let n = rt_env_get_len(str_ptr(key), str_len(key));
+    let n = env_get_len(str_ptr(key), str_len(key));
     if n < 0 {
         return Option::None;
     }
-    let p = rt_env_get_ptr(str_ptr(key), str_len(key));
+    // SAFETY: `ichor_rt_getenv_ptr` validates key length and delegates to `getenv(3)`.
+    let p = unsafe { ichor_rt_getenv_ptr(str_ptr(key), str_len(key)) };
     if p == (0 as u64) {
         return Option::None;
     }
@@ -27,7 +68,8 @@ pub fn env_var(key: str) -> Option<str> {
 }
 
 pub fn env_set_var(key: str, val: str) -> Result<i64, i64> {
-    let rc = rt_env_set(str_ptr(key), str_len(key), str_ptr(val), str_len(val));
+    // SAFETY: `ichor_rt_setenv` validates lengths, NUL-terminates copies, and calls `setenv(3)`.
+    let rc = unsafe { ichor_rt_setenv(str_ptr(key), str_len(key), str_ptr(val), str_len(val)) };
     if rc == 0 {
         Result::Ok(0)
     } else {
@@ -36,11 +78,13 @@ pub fn env_set_var(key: str, val: str) -> Result<i64, i64> {
 }
 
 pub fn env_current_dir() -> Option<str> {
-    let n = rt_env_cwd_len();
+    // SAFETY: `ichor_rt_getcwd_len` writes to a thread-local buffer via POSIX `getcwd(3)`.
+    let n = unsafe { ichor_rt_getcwd_len() };
     if n < 0 {
         return Option::None;
     }
-    let p = rt_env_cwd_ptr();
+    // SAFETY: `ichor_rt_getcwd_ptr` returns the thread-local buffer populated by `getcwd(3)`.
+    let p = unsafe { ichor_rt_getcwd_ptr() };
     if p == (0 as u64) {
         return Option::None;
     }

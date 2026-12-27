@@ -42,7 +42,9 @@ fn loader_hash_bytes(ptr: u64, len: i64) -> i64 {
     let prime = 1099511628211 as u64;
     let mut i = 0;
     while i < len {
-        let b = mem_rt_read_u8(ptr, i) as u64;
+        // SAFETY: `0 <= i < len` within the loaded source buffer.
+        let byte = unsafe { mem_rt_read_u8(ptr, i) };
+        let b = byte as u64;
         h = (h ^ b) * prime;
         i += 1;
     }

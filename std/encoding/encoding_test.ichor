@@ -1,5 +1,5 @@
 // std/encoding/encoding_test.ichor
-// Unit tests for std/encoding/json.ichor and std/encoding/protobuf.ichor.
+// Comprehensive unit tests for std/encoding/json.ichor and std/encoding/protobuf.ichor.
 
 import std::alloc::allocator;
 import std::bytes::slice;
@@ -42,6 +42,9 @@ fn test_json_roundtrip() -> i64 {
     json_end_object(&mut w);
 
     let doc = json_writer_as_slice(&w);
+    let v_err = json_validate(&doc);
+    if v_err.code != 0 { return 9; }
+
     let f_id = json_find_field(&doc, &k_id);
     if !f_id.found || f_id.kind != json_kind_number() { return 2; }
     let id_val = slice_parse_i64(&f_id.raw);
@@ -66,6 +69,267 @@ fn test_json_roundtrip() -> i64 {
     return 0;
 }
 
+// Reproduces and verifies all eco_bugs_repro.log scenarios:
+// 1. json_unquote_string(&slice_empty()) and json_find_field(&slice_empty(), &key) without SIGSEGV
+// 2. buf_put_i64_dec(i64::MIN) produces exact 20-byte "-9223372036854775808"
+// 3. slice_parse_i64 handles i64::MIN/i64::MAX and rejects overflow
+// 4. json_parse_bool("txxx") returns none and checked version returns offset 1
+fn test_json_safety_and_i64_min() -> i64 {
+    let empty = slice_empty();
+    let uq_empty = json_unquote_string(&empty);
+    if uq_empty.len != 0 { return 101; }
+
+    let mut key_res = bytes_mut_with_capacity(8);
+    bytes_mut_put_u8(&mut key_res.buf, 97); // "a"
+    let key = bytes_mut_as_slice(&key_res.buf);
+
+    let f_empty = json_find_field(&empty, &key);
+    if f_empty.found { return 102; }
+
+    // i64::MIN formatting: "-9223372036854775808" (20 bytes)
+    let i64_min = (0 - 9223372036854775807) - 1;
+    let mut min_buf = bytes_mut_with_capacity(32);
+    if buf_put_i64_dec(&mut min_buf.buf, i64_min) != 0 { return 103; }
+    let min_s = bytes_mut_as_slice(&min_buf.buf);
+
+    let mut exp_min = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut exp_min.buf, 45, 57, 50, 50); // "-922"
+    buf_put_ascii4(&mut exp_min.buf, 51, 51, 55, 50); // "3372"
+    buf_put_ascii4(&mut exp_min.buf, 48, 51, 54, 56); // "0368"
+    buf_put_ascii4(&mut exp_min.buf, 53, 52, 55, 55); // "5477"
+    buf_put_ascii4(&mut exp_min.buf, 53, 56, 48, 56); // "5808"
+    let exp_min_s = bytes_mut_as_slice(&exp_min.buf);
+
+    if min_s.len != 20 || !slice_eq(&min_s, &exp_min_s) { return 104; }
+
+    // Round-trip parse of i64::MIN
+    let parsed_min = slice_parse_i64(&min_s);
+    if !parsed_min.found || parsed_min.value != i64_min { return 105; }
+
+    // Overflow positive: "9223372036854775808" must be rejected
+    let mut ovf_pos = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut ovf_pos.buf, 57, 50, 50, 51); // "9223"
+    buf_put_ascii4(&mut ovf_pos.buf, 51, 55, 50, 48); // "3720"
+    buf_put_ascii4(&mut ovf_pos.buf, 51, 54, 56, 53); // "3685"
+    buf_put_ascii4(&mut ovf_pos.buf, 52, 55, 55, 53); // "4775"
+    buf_put_ascii3(&mut ovf_pos.buf, 56, 48, 56);     // "808"
+    let ovf_pos_s = bytes_mut_as_slice(&ovf_pos.buf);
+    if slice_parse_i64(&ovf_pos_s).found { return 106; }
+
+    // Overflow negative: "-9223372036854775809" must be rejected
+    let mut ovf_neg = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut ovf_neg.buf, 45, 57, 50, 50); // "-922"
+    buf_put_ascii4(&mut ovf_neg.buf, 51, 51, 55, 50); // "3372"
+    buf_put_ascii4(&mut ovf_neg.buf, 48, 51, 54, 56); // "0368"
+    buf_put_ascii4(&mut ovf_neg.buf, 53, 52, 55, 55); // "5477"
+    buf_put_ascii4(&mut ovf_neg.buf, 53, 56, 48, 57); // "5809"
+    let ovf_neg_s = bytes_mut_as_slice(&ovf_neg.buf);
+    if slice_parse_i64(&ovf_neg_s).found { return 107; }
+
+    // Strict boolean parsing: "txxx" rejected with offset 1
+    let mut txxx = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut txxx.buf, 116, 120, 120, 120); // "txxx"
+    let txxx_s = bytes_mut_as_slice(&txxx.buf);
+    if json_parse_bool(&txxx_s).found { return 108; }
+    let txxx_chk = json_parse_bool_checked(&txxx_s);
+    if txxx_chk.found || txxx_chk.err != json_err_bool() || txxx_chk.err_pos != 1 { return 109; }
+
+    // Strict boolean parsing: "false" accepted, "fxxxx" rejected
+    let mut f_ok = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut f_ok.buf, 102, 97, 108, 115);
+    bytes_mut_put_u8(&mut f_ok.buf, 101); // "false"
+    let f_ok_s = bytes_mut_as_slice(&f_ok.buf);
+    let fb = json_parse_bool(&f_ok_s);
+    if !fb.found || fb.value != 0 { return 110; }
+
+    let mut fxxx = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut fxxx.buf, 102, 120, 120, 120);
+    bytes_mut_put_u8(&mut fxxx.buf, 120); // "fxxxx"
+    let fxxx_s = bytes_mut_as_slice(&fxxx.buf);
+    if json_parse_bool(&fxxx_s).found { return 111; }
+
+    bytes_mut_free(key_res.buf);
+    bytes_mut_free(min_buf.buf);
+    bytes_mut_free(exp_min.buf);
+    bytes_mut_free(ovf_pos.buf);
+    bytes_mut_free(ovf_neg.buf);
+    bytes_mut_free(txxx.buf);
+    bytes_mut_free(f_ok.buf);
+    bytes_mut_free(fxxx.buf);
+    return 0;
+}
+
+// Tests RFC 8259 control-char escaping, \uXXXX + UTF-16 surrogate pair unescaping,
+// and invalid escape rejection with byte offsets.
+fn test_json_escapes_and_unicode() -> i64 {
+    let mut raw_in = bytes_mut_with_capacity(32);
+    // "hi\0\x01\x1f\"\n\t\\ok"
+    buf_put_ascii2(&mut raw_in.buf, 104, 105); // "hi"
+    bytes_mut_put_u8(&mut raw_in.buf, 0);      // 0x00 -> \u0000
+    bytes_mut_put_u8(&mut raw_in.buf, 1);      // 0x01 -> \u0001
+    bytes_mut_put_u8(&mut raw_in.buf, 31);     // 0x1F -> \u001f
+    bytes_mut_put_u8(&mut raw_in.buf, 34);     // '"'  -> \"
+    bytes_mut_put_u8(&mut raw_in.buf, 10);     // '\n' -> \n
+    bytes_mut_put_u8(&mut raw_in.buf, 9);      // '\t' -> \t
+    bytes_mut_put_u8(&mut raw_in.buf, 92);     // '\\' -> \\
+    buf_put_ascii2(&mut raw_in.buf, 111, 107); // "ok"
+    let raw_s = bytes_mut_as_slice(&raw_in.buf);
+
+    let mut w = json_writer_new(64);
+    if json_put_string_slice(&mut w, &raw_s) != 0 { return 121; }
+    let encoded = json_writer_as_slice(&w);
+
+    // Encoded JSON string must be valid RFC 8259 JSON
+    let verr = json_validate(&encoded);
+    if verr.code != 0 { return 122; }
+
+    // Unescaping must round-trip back to the exact original bytes
+    let mut decoded = bytes_mut_with_capacity(32);
+    let uerr = json_unescape_string(&encoded, &mut decoded.buf);
+    if uerr.code != 0 { return 123; }
+    let decoded_s = bytes_mut_as_slice(&decoded.buf);
+    if !slice_eq(&decoded_s, &raw_s) { return 124; }
+
+    // Test \u00e9 ('é' = UTF-8 0xC3 0xA9) and surrogate pair \uD83D\uDE00 ('😀' = UTF-8 0xF0 0x9F 0x98 0x80)
+    let mut u_json = bytes_mut_with_capacity(32);
+    bytes_mut_put_u8(&mut u_json.buf, 34); // '"'
+    buf_put_ascii4(&mut u_json.buf, 92, 117, 48, 48); // \u00
+    buf_put_ascii2(&mut u_json.buf, 101, 57);         // e9
+    buf_put_ascii4(&mut u_json.buf, 92, 117, 68, 56); // \uD8
+    buf_put_ascii2(&mut u_json.buf, 51, 68);          // 3D
+    buf_put_ascii4(&mut u_json.buf, 92, 117, 68, 69); // \uDE
+    buf_put_ascii2(&mut u_json.buf, 48, 48);          // 00
+    bytes_mut_put_u8(&mut u_json.buf, 34); // '"'
+    let u_json_s = bytes_mut_as_slice(&u_json.buf);
+
+    if json_validate(&u_json_s).code != 0 { return 125; }
+
+    let mut u_out = bytes_mut_with_capacity(16);
+    if json_unescape_string(&u_json_s, &mut u_out.buf).code != 0 { return 126; }
+    let u_out_s = bytes_mut_as_slice(&u_out.buf);
+    if u_out_s.len != 6 { return 127; }
+    if buf_read_u8(u_out_s.ptr, 0) != 195 || buf_read_u8(u_out_s.ptr, 1) != 169 { return 128; }
+    if buf_read_u8(u_out_s.ptr, 2) != 240 || buf_read_u8(u_out_s.ptr, 3) != 159 { return 129; }
+    if buf_read_u8(u_out_s.ptr, 4) != 152 || buf_read_u8(u_out_s.ptr, 5) != 128 { return 130; }
+
+    // Invalid escape "\q" must fail with json_err_escape() at offset 1
+    let mut bad_esc = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut bad_esc.buf, 34, 92, 113, 34); // "\q"
+    let bad_esc_s = bytes_mut_as_slice(&bad_esc.buf);
+    let berr = json_validate(&bad_esc_s);
+    if berr.code != json_err_escape() || berr.offset != 1 { return 131; }
+
+    bytes_mut_free(raw_in.buf);
+    json_writer_free(w);
+    bytes_mut_free(decoded.buf);
+    bytes_mut_free(u_json.buf);
+    bytes_mut_free(u_out.buf);
+    bytes_mut_free(bad_esc.buf);
+    return 0;
+}
+
+// Tests floating-point and scientific notation formatting & parsing round-trip.
+fn test_json_floats_and_scientific() -> i64 {
+    let mut w = json_writer_new(128);
+    // Write [3.14159,-42.5,1.25e+20,-2.5e-10,0.0]
+    json_begin_array(&mut w);
+    if json_put_f64(&mut w, 3.14159) != 0 { return 141; }
+    json_put_comma(&mut w);
+    if json_put_f64(&mut w, -42.5) != 0 { return 142; }
+    json_put_comma(&mut w);
+    let big = 1.25 * 10000000000.0 * 10000000000.0; // 1.25e20
+    if json_put_f64(&mut w, big) != 0 { return 143; }
+    json_put_comma(&mut w);
+    let tiny = -2.5 / 10000000000.0; // -2.5e-10
+    if json_put_f64(&mut w, tiny) != 0 { return 144; }
+    json_put_comma(&mut w);
+    if json_put_f64(&mut w, 0.0) != 0 { return 145; }
+    json_end_array(&mut w);
+
+    let arr_s = json_writer_as_slice(&w);
+    if json_validate(&arr_s).code != 0 { return 146; }
+
+    // Round-trip individual float strings
+    let mut f1_buf = bytes_mut_with_capacity(32);
+    buf_put_f64(&mut f1_buf.buf, 3.14159);
+    let p1 = json_parse_f64(&bytes_mut_as_slice(&f1_buf.buf));
+    if !p1.found || p1.value < 3.14158 || p1.value > 3.14160 { return 147; }
+
+    let mut f2_buf = bytes_mut_with_capacity(32);
+    buf_put_f64(&mut f2_buf.buf, big);
+    let p2 = json_parse_f64(&bytes_mut_as_slice(&f2_buf.buf));
+    if !p2.found || p2.value < big * 0.999999 || p2.value > big * 1.000001 { return 148; }
+
+    // Parse scientific notation directly: "-6.25E-3" -> -0.00625
+    let mut sci_buf = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut sci_buf.buf, 45, 54, 46, 50); // "-6.2"
+    buf_put_ascii4(&mut sci_buf.buf, 53, 69, 45, 51); // "5E-3"
+    let p3 = json_parse_f64(&bytes_mut_as_slice(&sci_buf.buf));
+    if !p3.found || p3.value < -0.00626 || p3.value > -0.00624 { return 149; }
+
+    // Reject invalid JSON number "01" (leading zero) with offset 1
+    let mut bad_num = bytes_mut_with_capacity(8);
+    buf_put_ascii2(&mut bad_num.buf, 48, 49); // "01"
+    let p4 = json_parse_f64(&bytes_mut_as_slice(&bad_num.buf));
+    if p4.found || p4.err != json_err_number() || p4.err_pos != 1 { return 150; }
+
+    json_writer_free(w);
+    bytes_mut_free(f1_buf.buf);
+    bytes_mut_free(f2_buf.buf);
+    bytes_mut_free(sci_buf.buf);
+    bytes_mut_free(bad_num.buf);
+    return 0;
+}
+
+// Tests bracket mismatch ("[1,2}") and max nesting depth (>64) rejection with byte offsets.
+fn test_json_syntax_and_depth() -> i64 {
+    // "[1,2}" -> mismatch at byte offset 4
+    let mut bad_arr = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut bad_arr.buf, 91, 49, 44, 50); // "[1,2"
+    bytes_mut_put_u8(&mut bad_arr.buf, 125);          // "}"
+    let bad_arr_s = bytes_mut_as_slice(&bad_arr.buf);
+
+    let verr = json_validate(&bad_arr_s);
+    if verr.code != json_err_mismatch() || verr.offset != 4 { return 161; }
+    if json_scan_value_end(&bad_arr_s, 0) >= 0 { return 162; }
+
+    // Nesting depth 65 ('[' * 65 + ']' * 65) must fail with json_err_depth() at offset 64
+    let mut deep = bytes_mut_with_capacity(140);
+    let mut i = 0;
+    while i < 65 {
+        bytes_mut_put_u8(&mut deep.buf, 91); // '['
+        i += 1;
+    }
+    i = 0;
+    while i < 65 {
+        bytes_mut_put_u8(&mut deep.buf, 93); // ']'
+        i += 1;
+    }
+    let deep_s = bytes_mut_as_slice(&deep.buf);
+    let derr = json_validate(&deep_s);
+    if derr.code != json_err_depth() || derr.offset != 64 { return 163; }
+
+    // Nesting depth 64 must succeed
+    let mut ok_deep = bytes_mut_with_capacity(140);
+    i = 0;
+    while i < 64 {
+        bytes_mut_put_u8(&mut ok_deep.buf, 91);
+        i += 1;
+    }
+    i = 0;
+    while i < 64 {
+        bytes_mut_put_u8(&mut ok_deep.buf, 93);
+        i += 1;
+    }
+    let ok_deep_s = bytes_mut_as_slice(&ok_deep.buf);
+    if json_validate(&ok_deep_s).code != 0 { return 164; }
+
+    bytes_mut_free(bad_arr.buf);
+    bytes_mut_free(deep.buf);
+    bytes_mut_free(ok_deep.buf);
+    return 0;
+}
+
 fn test_protobuf_roundtrip() -> i64 {
     let mut res = bytes_mut_with_capacity_in(128, allocator_tracking());
     if res.err != 0 { return 21; }
@@ -74,11 +338,13 @@ fn test_protobuf_roundtrip() -> i64 {
     buf_put_ascii4(&mut msg_res.buf, 112, 105, 110, 103); // "ping"
     let msg_slice = bytes_mut_as_slice(&msg_res.buf);
 
-    // Encode fields: 1=varint(150), 2=sint64(-77), 3=bytes("ping"), 4=fixed32(0x12345678)
+    // Encode fields: 1=varint(150), 2=sint64(-77), 3=bytes("ping"), 4=fixed32(0x12345678), 5=fixed64(0x0102030405060708)
+    let f64_val = 72623859790382856; // 0x0102030405060708
     if pb_put_i64_field(&mut res.buf, 1, 150) != 0 { return 22; }
     if pb_put_sint64_field(&mut res.buf, 2, -77) != 0 { return 23; }
     if pb_put_bytes_field(&mut res.buf, 3, &msg_slice) != 0 { return 24; }
     if pb_put_fixed32_field(&mut res.buf, 4, 305419896) != 0 { return 25; }
+    if pb_put_fixed64_field(&mut res.buf, 5, f64_val) != 0 { return 32; }
 
     let wire = bytes_mut_as_slice(&res.buf);
     let mut cur = cursor_new(wire);
@@ -103,6 +369,11 @@ fn test_protobuf_roundtrip() -> i64 {
         return 29;
     }
 
+    let f5 = pb_next_field(&mut cur);
+    if !f5.found || f5.field_number != 5 || f5.wire_type != pb_wire_fixed64() || f5.int_val != f64_val {
+        return 33;
+    }
+
     let eof = pb_next_field(&mut cur);
     if eof.found || eof.err != 0 {
         return 30;
@@ -114,16 +385,138 @@ fn test_protobuf_roundtrip() -> i64 {
     return 0;
 }
 
+// Tests Protobuf hardening:
+// 1. 10th varint byte overflow rejection (b >= 0x02) + valid 10th byte (0x01) acceptance
+// 2. Truncated 4-byte fixed64 error and cursor rollback to pre-call position
+// 3. pb_skip_field for wire types 0, 1, 2, 5 and rejection of invalid wire types
+// 4. Packed repeated fields verified against standard Proto3 wire vector
+fn test_protobuf_hardening_and_proto3() -> i64 {
+    // 1a. 10th varint byte == 0x02 must be rejected and cursor restored to 0
+    let mut bad_v = bytes_mut_with_capacity(16);
+    let mut i = 0;
+    while i < 9 {
+        bytes_mut_put_u8(&mut bad_v.buf, 255); // 0xFF
+        i += 1;
+    }
+    bytes_mut_put_u8(&mut bad_v.buf, 2); // 0x02 -> overflow!
+    let mut cur_bad = cursor_new(bytes_mut_as_slice(&bad_v.buf));
+    let bv = pb_decode_varint(&mut cur_bad);
+    if bv.found || cursor_position(&cur_bad) != 0 { return 201; }
+
+    // 1b. 10th varint byte == 0x01 (u64::MAX / -1) must succeed
+    let mut ok_v = bytes_mut_with_capacity(16);
+    i = 0;
+    while i < 9 {
+        bytes_mut_put_u8(&mut ok_v.buf, 255); // 0xFF
+        i += 1;
+    }
+    bytes_mut_put_u8(&mut ok_v.buf, 1); // 0x01 -> valid (-1)
+    let mut cur_ok = cursor_new(bytes_mut_as_slice(&ok_v.buf));
+    let ov = pb_decode_varint(&mut cur_ok);
+    if !ov.found || ov.value != -1 || cursor_position(&cur_ok) != 10 { return 202; }
+
+    // 2. Truncated 4-byte fixed64: valid field 1 (varint=5), then tag for field 2 fixed64 + only 4 bytes
+    let mut trunc = bytes_mut_with_capacity(16);
+    pb_put_i64_field(&mut trunc.buf, 1, 5); // 2 bytes: [0x08, 0x05]
+    pb_put_tag(&mut trunc.buf, 2, pb_wire_fixed64()); // 1 byte: 0x11
+    buf_put_ascii4(&mut trunc.buf, 1, 2, 3, 4);       // only 4 bytes (truncated!)
+    let mut cur_trunc = cursor_new(bytes_mut_as_slice(&trunc.buf));
+
+    let first = pb_next_field(&mut cur_trunc);
+    if !first.found || first.field_number != 1 || first.int_val != 5 { return 203; }
+    let pos_before = cursor_position(&cur_trunc); // 2
+    let second = pb_next_field(&mut cur_trunc);
+    if second.found || second.err != -5 || cursor_position(&cur_trunc) != pos_before {
+        return 204;
+    }
+
+    // 3. pb_skip_field for all supported wire types (0, 1, 2, 5) + trailing known field
+    let mut skip_buf = bytes_mut_with_capacity(64);
+    let mut payload_buf = bytes_mut_with_capacity(8);
+    buf_put_ascii3(&mut payload_buf.buf, 97, 98, 99); // "abc"
+    let payload_s = bytes_mut_as_slice(&payload_buf.buf);
+
+    pb_put_i64_field(&mut skip_buf.buf, 10, 999);          // wire 0
+    pb_put_fixed64_field(&mut skip_buf.buf, 11, 12345678); // wire 1
+    pb_put_bytes_field(&mut skip_buf.buf, 12, &payload_s); // wire 2
+    pb_put_fixed32_field(&mut skip_buf.buf, 13, 4242);     // wire 5
+    pb_put_i64_field(&mut skip_buf.buf, 99, 777);          // target field after skipped fields
+
+    let mut cur_skip = cursor_new(bytes_mut_as_slice(&skip_buf.buf));
+    // Skip 4 unknown fields using tag decode + pb_skip_field
+    let mut skipped = 0;
+    while skipped < 4 {
+        let tag_opt = pb_decode_varint(&mut cur_skip);
+        if !tag_opt.found { return 205; }
+        let wt = tag_opt.value & 7;
+        if pb_skip_field(&mut cur_skip, wt) != 0 { return 206; }
+        skipped += 1;
+    }
+    let final_f = pb_next_field(&mut cur_skip);
+    if !final_f.found || final_f.field_number != 99 || final_f.int_val != 777 { return 207; }
+
+    // pb_skip_field must reject unsupported wire type (e.g. 3) and preserve cursor
+    let mut cur_wt3 = cursor_new(bytes_mut_as_slice(&skip_buf.buf));
+    if pb_skip_field(&mut cur_wt3, 3) != -7 || cursor_position(&cur_wt3) != 0 { return 208; }
+
+    // 4. Packed repeated fields: standard Proto3 wire vector
+    // Official Protobuf spec example: field 4, repeated int32 [3, 270, 86942]
+    // Wire bytes: 22 06 03 8e 02 9e a7 05 (decimal: 34, 6, 3, 142, 2, 158, 167, 5)
+    let mut packed_payload = bytes_mut_with_capacity(16);
+    pb_packed_put_varint(&mut packed_payload.buf, 3);
+    pb_packed_put_varint(&mut packed_payload.buf, 270);
+    pb_packed_put_varint(&mut packed_payload.buf, 86942);
+
+    let mut packed_msg = bytes_mut_with_capacity(32);
+    let pp_s = bytes_mut_as_slice(&packed_payload.buf);
+    if pb_put_packed_field(&mut packed_msg.buf, 4, &pp_s) != 0 { return 209; }
+    let pm_s = bytes_mut_as_slice(&packed_msg.buf);
+
+    let mut expected_vec = bytes_mut_with_capacity(16);
+    buf_put_ascii4(&mut expected_vec.buf, 34, 6, 3, 142);
+    buf_put_ascii4(&mut expected_vec.buf, 2, 158, 167, 5);
+    let expected_vec_s = bytes_mut_as_slice(&expected_vec.buf);
+    if !slice_eq(&pm_s, &expected_vec_s) { return 210; }
+
+    // Decode packed repeated field zero-copy
+    let mut cur_pm = cursor_new(pm_s);
+    let pf = pb_next_field(&mut cur_pm);
+    if !pf.found || pf.field_number != 4 || pf.wire_type != pb_wire_len() { return 211; }
+    let mut pcur = pb_packed_cursor(&pf);
+    let e0 = pb_packed_next_varint(&mut pcur);
+    let e1 = pb_packed_next_varint(&mut pcur);
+    let e2 = pb_packed_next_varint(&mut pcur);
+    let e3 = pb_packed_next_varint(&mut pcur);
+    if !e0.found || e0.value != 3 { return 212; }
+    if !e1.found || e1.value != 270 { return 213; }
+    if !e2.found || e2.value != 86942 { return 214; }
+    if e3.found || e3.err != 0 { return 215; }
+
+    bytes_mut_free(bad_v.buf);
+    bytes_mut_free(ok_v.buf);
+    bytes_mut_free(trunc.buf);
+    bytes_mut_free(skip_buf.buf);
+    bytes_mut_free(payload_buf.buf);
+    bytes_mut_free(packed_payload.buf);
+    bytes_mut_free(packed_msg.buf);
+    bytes_mut_free(expected_vec.buf);
+    return 0;
+}
+
 fn main() {
     let r1 = test_json_roundtrip();
-    if r1 != 0 {
-        println_i64(r1);
-        return;
-    }
-    let r2 = test_protobuf_roundtrip();
-    if r2 != 0 {
-        println_i64(r2);
-        return;
-    }
+    if r1 != 0 { println_i64(r1); return; }
+    let r2 = test_json_safety_and_i64_min();
+    if r2 != 0 { println_i64(r2); return; }
+    let r3 = test_json_escapes_and_unicode();
+    if r3 != 0 { println_i64(r3); return; }
+    let r4 = test_json_floats_and_scientific();
+    if r4 != 0 { println_i64(r4); return; }
+    let r5 = test_json_syntax_and_depth();
+    if r5 != 0 { println_i64(r5); return; }
+    let r6 = test_protobuf_roundtrip();
+    if r6 != 0 { println_i64(r6); return; }
+    let r7 = test_protobuf_hardening_and_proto3();
+    if r7 != 0 { println_i64(r7); return; }
     println_i64(0);
 }

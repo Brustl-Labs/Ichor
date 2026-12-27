@@ -24,3 +24,19 @@ pub fn option_unwrap_or<T>(opt: Option<T>, default: T) -> T {
         Option::None => default,
     }
 }
+
+/// Returns `opt` if it is `Some`, otherwise returns `fallback`.
+pub fn option_or<T>(opt: Option<T>, fallback: Option<T>) -> Option<T> {
+    match opt {
+        Option::Some(v) => Option::Some(v),
+        Option::None => fallback,
+    }
+}
+
+/// Returns `Option::None` if `opt` is `None`, otherwise returns `other`.
+pub fn option_and<T, U>(opt: Option<T>, other: Option<U>) -> Option<U> {
+    match opt {
+        Option::Some(_) => other,
+        Option::None => Option::None,
+    }
+}

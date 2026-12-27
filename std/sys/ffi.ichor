@@ -13,6 +13,8 @@ extern "C" {
     fn ichor_rt_write_u8(ptr: u64, idx: i64, val: i64);
     fn ichor_rt_read_i64(ptr: u64, idx: i64) -> i64;
     fn ichor_rt_write_i64(ptr: u64, idx: i64, val: i64);
+    fn ichor_rt_read_u64(ptr: u64, idx: i64) -> u64;
+    fn ichor_rt_write_u64(ptr: u64, idx: i64, val: u64);
     fn ichor_rt_memcpy(dst: u64, src: u64, len: i64);
     fn ichor_rt_memset(dst: u64, val: i64, len: i64);
 
@@ -21,10 +23,15 @@ extern "C" {
 
     fn ichor_rt_argc() -> i64;
     fn ichor_rt_argv_len(idx: i64) -> i64;
+    fn ichor_rt_argv_ptr(idx: i64) -> u64;
     fn ichor_rt_argv_copy(idx: i64, dst: u64, cap: i64) -> i64;
     fn ichor_rt_getenv_len(name_ptr: u64, name_len: i64) -> i64;
+    fn ichor_rt_getenv_ptr(name_ptr: u64, name_len: i64) -> u64;
     fn ichor_rt_getenv_copy(name_ptr: u64, name_len: i64, dst: u64, cap: i64) -> i64;
+    fn ichor_rt_setenv(name_ptr: u64, name_len: i64, val_ptr: u64, val_len: i64) -> i64;
     fn ichor_rt_getcwd(dst: u64, cap: i64) -> i64;
+    fn ichor_rt_getcwd_ptr() -> u64;
+    fn ichor_rt_getcwd_len() -> i64;
 
     fn ichor_rt_exit(code: i64);
     fn ichor_rt_exec(cmd_ptr: u64, cmd_len: i64) -> i64;
@@ -36,8 +43,12 @@ extern "C" {
     fn ichor_rt_write(fd: i64, buf_ptr: u64, len: i64) -> i64;
     fn ichor_rt_file_size(fd: i64) -> i64;
     fn ichor_rt_file_exists(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_path_exists(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_mkdir(path_ptr: u64, path_len: i64, mode: i64) -> i64;
+    fn ichor_rt_remove(path_ptr: u64, path_len: i64) -> i64;
     fn ichor_rt_unlink(path_ptr: u64, path_len: i64) -> i64;
     fn ichor_rt_last_errno() -> i64;
+    fn ichor_rt_set_last_errno(err: i64);
 }
 
 // Returns the byte length of a NUL-terminated C string literal/pointer.

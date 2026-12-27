@@ -58,13 +58,141 @@ fn run_ichor_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
 
 #[test]
 fn test_ecosystem_encoding_json_and_protobuf() {
-    let (code, stdout, stderr) = run_ichor_file("std/encoding/encoding_test.ichor", 2);
-    assert_eq!(
-        code, 0,
-        "encoding_test.ichor failed (code={}, stdout={}, stderr={})",
-        code, stdout, stderr
-    );
-    assert_eq!(stdout.trim(), "0");
+    for opt_level in [0u8, 2u8] {
+        let (code, stdout, stderr) = run_ichor_file("std/encoding/encoding_test.ichor", opt_level);
+        assert_eq!(
+            code, 0,
+            "encoding_test.ichor failed at opt={} (code={}, stdout={}, stderr={})",
+            opt_level, code, stdout, stderr
+        );
+        assert_eq!(
+            stdout.trim(),
+            "0",
+            "encoding_test.ichor returned non-zero test code at opt={}: {}",
+            opt_level,
+            stdout
+        );
+    }
+}
+
+#[test]
+fn test_mir_short_circuit_and_or_runtime() {
+    let src = r#"
+fn bump_true(counter: &mut i64) -> bool {
+    *counter = *counter + 1;
+    return true;
+}
+
+fn bump_false(counter: &mut i64) -> bool {
+    *counter = *counter + 1;
+    return false;
+}
+
+fn main() {
+    let mut calls = 0;
+
+    // false && rhs must NOT evaluate rhs
+    if false && bump_true(&mut calls) {
+        println_i64(1);
+        return;
+    }
+    if calls != 0 {
+        println_i64(2);
+        return;
+    }
+
+    // true || rhs must NOT evaluate rhs
+    if !(true || bump_false(&mut calls)) {
+        println_i64(3);
+        return;
+    }
+    if calls != 0 {
+        println_i64(4);
+        return;
+    }
+
+    // true && rhs MUST evaluate rhs once
+    if !(true && bump_true(&mut calls)) {
+        println_i64(5);
+        return;
+    }
+    if calls != 1 {
+        println_i64(6);
+        return;
+    }
+
+    // false || rhs MUST evaluate rhs once
+    if !(false || bump_true(&mut calls)) {
+        println_i64(7);
+        return;
+    }
+    if calls != 2 {
+        println_i64(8);
+        return;
+    }
+
+    // Short-circuit guards division by zero
+    let denom = 0;
+    if denom != 0 && (10 / denom) > 1 {
+        println_i64(9);
+        return;
+    }
+    if !(denom == 0 || (10 / denom) > 1) {
+        println_i64(10);
+        return;
+    }
+
+    println_i64(0);
+}
+"#;
+
+    for opt_level in [0u8, 2u8] {
+        let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let src_path = workspace_root().join(format!(
+            "target/ichor_short_circuit_{}_{}.ichor",
+            std::process::id(),
+            id
+        ));
+        let bin_path = std::env::temp_dir().join(format!(
+            "ichor_short_circuit_{}_{}",
+            std::process::id(),
+            id
+        ));
+        std::fs::write(&src_path, src).expect("write short-circuit test source");
+
+        let opts = CompileOptions {
+            backend: Backend::Auto,
+            opt_level,
+            emit: EmitKind::Binary,
+            output_path: Some(bin_path.clone()),
+            cache_dir: None,
+            ..CompileOptions::default()
+        };
+        if let Err(diags) = compile_file(&src_path, &opts) {
+            let _ = std::fs::remove_file(&src_path);
+            panic!(
+                "failed to compile short-circuit test at opt={}:\n{}",
+                opt_level,
+                render_diagnostics("short_circuit.ichor", src, &diags)
+            );
+        }
+        let _ = std::fs::remove_file(&src_path);
+
+        let output = Command::new(&bin_path)
+            .output_retry()
+            .expect("failed to execute short-circuit test binary");
+        let _ = std::fs::remove_file(&bin_path);
+
+        assert_eq!(
+            output.status.code().unwrap_or(-1),
+            0,
+            "short-circuit test failed at opt={} (stdout={}, stderr={})",
+            opt_level,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0");
+    }
 }
 
 #[test]

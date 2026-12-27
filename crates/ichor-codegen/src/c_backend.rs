@@ -45,15 +45,12 @@ pub(crate) fn program_uses_sync_intrinsics(mir: &MirProgram) -> bool {
     false
 }
 
-pub(crate) fn program_uses_std_rt_intrinsics(mir: &MirProgram) -> bool {
+pub(crate) fn program_uses_mem_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
         for bb in &func.blocks {
             for stmt in &bb.stmts {
                 if let MirStmt::Call { callee, .. } = stmt {
-                    if callee.starts_with("rt_env_")
-                        || callee.starts_with("rt_fs_")
-                        || callee.starts_with("rt_proc_")
-                    {
+                    if callee.starts_with("mem_") {
                         return true;
                     }
                 }
@@ -93,27 +90,25 @@ pub struct CCguOutput {
 struct RuntimeSlices {
     needs_sys: bool,
     needs_sync: bool,
-    needs_std_rt: bool,
     needs_eco: bool,
     needs_rt: bool,
 }
 
 impl RuntimeSlices {
     fn from_mir(mir: &MirProgram) -> Self {
+        let needs_sys = program_uses_sys_intrinsics(mir);
+        let needs_rt =
+            program_uses_rt_bridge(mir) || program_uses_mem_intrinsics(mir) || needs_sys;
         Self {
-            needs_sys: program_uses_sys_intrinsics(mir),
+            needs_sys,
             needs_sync: program_uses_sync_intrinsics(mir),
-            needs_std_rt: program_uses_std_rt_intrinsics(mir),
             needs_eco: program_uses_eco_intrinsics(mir),
-            needs_rt: program_uses_rt_bridge(mir),
+            needs_rt,
         }
     }
 
     fn any(self) -> bool {
-        self.needs_sys
-            || self.needs_sync
-            || self.needs_std_rt
-            || self.needs_rt
+        self.needs_sys || self.needs_sync || self.needs_rt
     }
 
     fn build_runtime_source(self) -> String {
@@ -122,9 +117,8 @@ impl RuntimeSlices {
             rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
         } else if self.needs_sync {
             rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-        }
-        if self.needs_std_rt {
-            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
+        } else if self.needs_rt {
+            rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
         }
         rt_src.push_str("#include <stdint.h>\n");
         rt_src.push_str("#include <stdbool.h>\n");
@@ -132,6 +126,10 @@ impl RuntimeSlices {
         rt_src.push_str("#include <stdlib.h>\n");
         rt_src.push_str("#include <string.h>\n\n");
         rt_src.push_str("#define ICHOR_RT_API\n\n");
+        if self.needs_rt {
+            rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+            rt_src.push('\n');
+        }
         if self.needs_sys {
             rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
             rt_src.push('\n');
@@ -140,18 +138,10 @@ impl RuntimeSlices {
             rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
             rt_src.push('\n');
         }
-        if self.needs_std_rt {
-            rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if self.needs_rt {
-            rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
-            rt_src.push('\n');
-        }
         rt_src
     }
 
-    fn emit_extern_decls(self, out: &mut String) {
+    fn emit_extern_decls(self, out: &mut String, mir_externs: &HashSet<String>) {
         let mut seen: HashSet<String> = HashSet::new();
         let mut emit_from = |src: &str| {
             for line in src.lines() {
@@ -171,14 +161,40 @@ impl RuntimeSlices {
         if self.needs_sync {
             emit_from(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
         }
-        if self.needs_std_rt {
-            emit_from(crate::std_runtime_c::STD_RUNTIME_BODY);
-        }
         if self.needs_eco {
             crate::ecosystem_runtime_c::emit_eco_extern_decls(out);
         }
-        if self.needs_rt && seen.insert("void ichor_rt_init_args(int argc, char** argv)".to_string()) {
-            out.push_str("extern void ichor_rt_init_args(int argc, char** argv);\n");
+        if self.needs_rt {
+            const RT_PROTOS: &[(&str, &str)] = &[
+                ("ichor_rt_init_args", "void ichor_rt_init_args(int argc, char** argv)"),
+                ("ichor_rt_alloc", "uint64_t ichor_rt_alloc(int64_t size)"),
+                ("ichor_rt_realloc", "uint64_t ichor_rt_realloc(uint64_t ptr, int64_t new_size)"),
+                ("ichor_rt_free", "void ichor_rt_free(uint64_t ptr)"),
+                ("ichor_rt_read_u8", "int64_t ichor_rt_read_u8(uint64_t ptr, int64_t idx)"),
+                ("ichor_rt_write_u8", "void ichor_rt_write_u8(uint64_t ptr, int64_t idx, int64_t val)"),
+                ("ichor_rt_read_i64", "int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx)"),
+                ("ichor_rt_write_i64", "void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val)"),
+                ("ichor_rt_read_u64", "uint64_t ichor_rt_read_u64(uint64_t ptr, int64_t idx)"),
+                ("ichor_rt_write_u64", "void ichor_rt_write_u64(uint64_t ptr, int64_t idx, uint64_t val)"),
+                ("ichor_rt_memcpy", "void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len)"),
+                ("ichor_rt_memset", "void ichor_rt_memset(uint64_t dst, int64_t val, int64_t len)"),
+                ("ichor_rt_argc", "int64_t ichor_rt_argc(void)"),
+                ("ichor_rt_argv_ptr", "uint64_t ichor_rt_argv_ptr(int64_t idx)"),
+                ("ichor_rt_argv_len", "int64_t ichor_rt_argv_len(int64_t idx)"),
+                ("ichor_rt_last_errno", "int64_t ichor_rt_last_errno(void)"),
+                ("ichor_rt_set_last_errno", "void ichor_rt_set_last_errno(int64_t err)"),
+                ("ichor_rt_open", "int64_t ichor_rt_open(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode)"),
+                ("ichor_rt_unlink", "int64_t ichor_rt_unlink(uint64_t path_ptr, int64_t path_len)"),
+                ("ichor_rt_close", "int64_t ichor_rt_close(int64_t fd)"),
+                ("ichor_rt_file_size", "int64_t ichor_rt_file_size(int64_t fd)"),
+                ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
+                ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
+            ];
+            for &(name, sig) in RT_PROTOS {
+                if !mir_externs.contains(name) && seen.insert(sig.to_string()) {
+                    let _ = writeln!(out, "extern {};", sig);
+                }
+            }
         }
         if !seen.is_empty() {
             out.push('\n');
@@ -309,7 +325,7 @@ fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_m
         out.push_str("};\n\n");
     }
 
-    // Built-in print & memory intrinsics
+    // Built-in print & assertion intrinsics
     out.push_str("static inline void ichor_print_i64(int64_t v) { printf(\"%lld\", (long long)v); }\n");
     out.push_str("static inline void ichor_println_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n");
     out.push_str("static inline void ichor_print_f64(double v) { printf(\"%.6f\", v); }\n");
@@ -320,47 +336,7 @@ fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_m
     out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
     out.push_str("static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"assertion failed\\n\"); exit(101); } }\n");
     out.push_str("static inline void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, \"assertion failed: %lld != %lld\\n\", (long long)a, (long long)b); exit(101); } }\n");
-    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n");
-    out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
-    out.push_str("    (void)align;\n");
-    out.push_str("    if (size <= 0) return 0;\n");
-    out.push_str("    void* p = malloc((size_t)size);\n");
-    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
-    out.push_str("}\n");
-    out.push_str("static inline uint64_t ichor_mem_realloc(uint64_t ptr, int64_t old_size, int64_t new_size, int64_t align) {\n");
-    out.push_str("    (void)old_size; (void)align;\n");
-    out.push_str("    if (new_size <= 0) return 0;\n");
-    out.push_str("    void* p = realloc((void*)(uintptr_t)ptr, (size_t)new_size);\n");
-    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_dealloc(uint64_t ptr, int64_t size, int64_t align) {\n");
-    out.push_str("    (void)size; (void)align;\n");
-    out.push_str("    if (ptr != 0) free((void*)(uintptr_t)ptr);\n");
-    out.push_str("}\n");
-    out.push_str("static inline int64_t ichor_mem_read_i64(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return ((const int64_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_i64(uint64_t ptr, int64_t idx, int64_t val) {\n");
-    out.push_str("    ((int64_t*)(uintptr_t)ptr)[idx] = val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline uint64_t ichor_mem_read_u64(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return ((const uint64_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {\n");
-    out.push_str("    ((uint64_t*)(uintptr_t)ptr)[idx] = val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline int64_t ichor_mem_read_u8(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_u8(uint64_t ptr, int64_t idx, int64_t val) {\n");
-    out.push_str("    ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_copy_bytes(uint64_t dst, uint64_t src, int64_t len) {\n");
-    out.push_str("    if (len > 0) memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len);\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
-    out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
-    out.push_str("}\n\n");
+    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n\n");
 }
 
 /// Generates a shared C11 header and `M` parallel CGU `.c` translation units (splitting out the
@@ -401,7 +377,7 @@ pub fn generate_c_cgus(
     emit_common_type_and_helper_defs(&mut hdr, mir, &struct_map);
 
     // Emit extern prototypes for any active C runtime slices (compiled in cached runtime `.o`)
-    slices.emit_extern_decls(&mut hdr);
+    slices.emit_extern_decls(&mut hdr, &extern_names);
 
     // Emit `extern` declarations for module statics (actual definitions live only in CGU 0)
     for st in &mir.statics {
@@ -541,17 +517,9 @@ pub fn generate_c_cgus(
         // Emit C main entry point only in CGU 0
         if cgu_idx == 0 {
             if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-                if slices.needs_std_rt || slices.needs_rt || slices.needs_sys {
+                if slices.needs_rt {
                     out.push_str("int main(int argc, char** argv) {\n");
-                    if slices.needs_std_rt {
-                        out.push_str("    ichor_std_rt_set_args(argc, argv);\n");
-                    }
-                    if slices.needs_rt {
-                        out.push_str("    ichor_rt_init_args(argc, argv);\n");
-                    }
-                    if slices.needs_sys {
-                        out.push_str("    ichor_sys_set_args(argc, argv);\n");
-                    }
+                    out.push_str("    ichor_rt_init_args(argc, argv);\n");
                 } else {
                     out.push_str("int main(void) {\n");
                 }
@@ -731,11 +699,10 @@ pub fn generate_c(mir: &MirProgram) -> String {
 pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> String {
     let needs_sys = program_uses_sys_intrinsics(mir);
     let needs_sync = program_uses_sync_intrinsics(mir);
-    let needs_std_rt = program_uses_std_rt_intrinsics(mir);
-    let needs_rt = program_uses_rt_bridge(mir);
+    let needs_rt = program_uses_rt_bridge(mir) || program_uses_mem_intrinsics(mir) || needs_sys;
     let needs_eco = program_uses_eco_intrinsics(mir);
     let mut out = String::with_capacity(
-        if needs_sys || needs_sync || needs_std_rt || needs_eco || needs_rt {
+        if needs_sys || needs_sync || needs_eco || needs_rt {
             32768
         } else {
             8192
@@ -745,9 +712,8 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-    }
-    if needs_std_rt {
-        out.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
+    } else if needs_rt {
+        out.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <stdbool.h>\n");
@@ -855,48 +821,11 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     out.push_str("static inline void ichor_println_bool(bool v) { printf(\"%s\\n\", v ? \"true\" : \"false\"); }\n");
     out.push_str("static inline void ichor_assert(bool cond) { if (!cond) { fprintf(stderr, \"assertion failed\\n\"); exit(101); } }\n");
     out.push_str("static inline void ichor_assert_eq(int64_t a, int64_t b) { if (a != b) { fprintf(stderr, \"assertion failed: %lld != %lld\\n\", (long long)a, (long long)b); exit(101); } }\n");
-    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n");
-    // Isolated low-level heap memory intrinsics (used exclusively by std/alloc/allocator.ichor)
-    out.push_str("static inline uint64_t ichor_mem_alloc(int64_t size, int64_t align) {\n");
-    out.push_str("    (void)align;\n");
-    out.push_str("    if (size <= 0) return 0;\n");
-    out.push_str("    void* p = malloc((size_t)size);\n");
-    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
-    out.push_str("}\n");
-    out.push_str("static inline uint64_t ichor_mem_realloc(uint64_t ptr, int64_t old_size, int64_t new_size, int64_t align) {\n");
-    out.push_str("    (void)old_size; (void)align;\n");
-    out.push_str("    if (new_size <= 0) return 0;\n");
-    out.push_str("    void* p = realloc((void*)(uintptr_t)ptr, (size_t)new_size);\n");
-    out.push_str("    return (uint64_t)(uintptr_t)p;\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_dealloc(uint64_t ptr, int64_t size, int64_t align) {\n");
-    out.push_str("    (void)size; (void)align;\n");
-    out.push_str("    if (ptr != 0) free((void*)(uintptr_t)ptr);\n");
-    out.push_str("}\n");
-    out.push_str("static inline int64_t ichor_mem_read_i64(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return ((const int64_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_i64(uint64_t ptr, int64_t idx, int64_t val) {\n");
-    out.push_str("    ((int64_t*)(uintptr_t)ptr)[idx] = val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline uint64_t ichor_mem_read_u64(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return ((const uint64_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {\n");
-    out.push_str("    ((uint64_t*)(uintptr_t)ptr)[idx] = val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline int64_t ichor_mem_read_u8(uint64_t ptr, int64_t idx) {\n");
-    out.push_str("    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx];\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_write_u8(uint64_t ptr, int64_t idx, int64_t val) {\n");
-    out.push_str("    ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val;\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_copy_bytes(uint64_t dst, uint64_t src, int64_t len) {\n");
-    out.push_str("    if (len > 0) memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len);\n");
-    out.push_str("}\n");
-    out.push_str("static inline void ichor_mem_zero_bytes(uint64_t dst, int64_t len) {\n");
-    out.push_str("    if (len > 0) memset((void*)(uintptr_t)dst, 0, (size_t)len);\n");
-    out.push_str("}\n\n");
+    out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n\n");
+    if needs_rt {
+        out.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+        out.push('\n');
+    }
     if needs_sys {
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
         out.push('\n');
@@ -905,16 +834,8 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
         out.push('\n');
     }
-    if needs_std_rt {
-        out.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
-        out.push('\n');
-    }
     if needs_eco {
         crate::ecosystem_runtime_c::emit_eco_extern_decls(&mut out);
-    }
-    if needs_rt {
-        out.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
-        out.push('\n');
     }
 
     // Emit static globals
@@ -1043,19 +964,9 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
 
     // Emit C main entry point calling ichor_fn_main
     if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-        if needs_std_rt || needs_rt || needs_sys {
+        if needs_rt {
             out.push_str("int main(int argc, char** argv) {\n");
-            if needs_std_rt {
-                out.push_str("    ichor_rt_g_argc = argc;\n");
-                out.push_str("    ichor_rt_g_argv = argv;\n");
-            }
-            if needs_rt {
-                out.push_str("    ichor_rt_init_args(argc, argv);\n");
-            }
-            if needs_sys {
-                out.push_str("    ichor_saved_argc = argc;\n");
-                out.push_str("    ichor_saved_argv = argv;\n");
-            }
+            out.push_str("    ichor_rt_init_args(argc, argv);\n");
         } else {
             out.push_str("int main(void) {\n");
         }
@@ -1571,6 +1482,38 @@ fn emit_stmt(
                 }
                 return;
             }
+            let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
+            match callee.as_str() {
+                "mem_alloc" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(out, "    _l{} = ichor_rt_alloc({});", d, arg_str[0]);
+                    } else {
+                        let _ = writeln!(out, "    ichor_rt_alloc({});", arg_str[0]);
+                    }
+                    return;
+                }
+                "mem_realloc" if arg_str.len() == 4 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = ichor_rt_realloc({}, {});",
+                            d, arg_str[0], arg_str[2]
+                        );
+                    } else {
+                        let _ = writeln!(out, "    ichor_rt_realloc({}, {});", arg_str[0], arg_str[2]);
+                    }
+                    return;
+                }
+                "mem_dealloc" if arg_str.len() == 3 => {
+                    let _ = writeln!(out, "    ichor_rt_free({});", arg_str[0]);
+                    return;
+                }
+                "mem_zero_bytes" if arg_str.len() == 2 => {
+                    let _ = writeln!(out, "    ichor_rt_memset({}, 0, {});", arg_str[0], arg_str[1]);
+                    return;
+                }
+                _ => {}
+            }
             let cname = match callee.as_str() {
                 "print_i64" => "ichor_print_i64".to_string(),
                 "println_i64" => "ichor_println_i64".to_string(),
@@ -1583,17 +1526,23 @@ fn emit_stmt(
                 "assert" => "ichor_assert".to_string(),
                 "assert_eq" => "ichor_assert_eq".to_string(),
                 "panic" => "ichor_panic".to_string(),
-                "mem_alloc" => "ichor_mem_alloc".to_string(),
-                "mem_realloc" => "ichor_mem_realloc".to_string(),
-                "mem_dealloc" => "ichor_mem_dealloc".to_string(),
-                "mem_read_i64" => "ichor_mem_read_i64".to_string(),
-                "mem_write_i64" => "ichor_mem_write_i64".to_string(),
-                "mem_read_u64" => "ichor_mem_read_u64".to_string(),
-                "mem_write_u64" => "ichor_mem_write_u64".to_string(),
-                "mem_read_u8" => "ichor_mem_read_u8".to_string(),
-                "mem_write_u8" => "ichor_mem_write_u8".to_string(),
-                "mem_copy_bytes" => "ichor_mem_copy_bytes".to_string(),
-                "mem_zero_bytes" => "ichor_mem_zero_bytes".to_string(),
+                "mem_read_i64" => "ichor_rt_read_i64".to_string(),
+                "mem_write_i64" => "ichor_rt_write_i64".to_string(),
+                "mem_read_u64" => "ichor_rt_read_u64".to_string(),
+                "mem_write_u64" => "ichor_rt_write_u64".to_string(),
+                "mem_read_u8" => "ichor_rt_read_u8".to_string(),
+                "mem_write_u8" => "ichor_rt_write_u8".to_string(),
+                "mem_copy_bytes" => "ichor_rt_memcpy".to_string(),
+                "sys_args_count" => "ichor_rt_argc".to_string(),
+                "sys_arg_ptr" => "ichor_rt_argv_ptr".to_string(),
+                "sys_arg_len" => "ichor_rt_argv_len".to_string(),
+                "sys_last_errno" => "ichor_rt_last_errno".to_string(),
+                "sys_open_bytes" => "ichor_rt_open".to_string(),
+                "sys_unlink_bytes" => "ichor_rt_unlink".to_string(),
+                "sys_close" => "ichor_rt_close".to_string(),
+                "sys_file_size" => "ichor_rt_file_size".to_string(),
+                "sys_read" => "ichor_rt_read".to_string(),
+                "sys_write" => "ichor_rt_write".to_string(),
                 other
                     if other.starts_with("sys_")
                         || other.starts_with("sync_")
@@ -1616,7 +1565,6 @@ fn emit_stmt(
                 other if extern_names.contains(other) => other.to_string(),
                 other => format!("ichor_fn_{}", other),
             };
-            let arg_str: Vec<String> = args.iter().map(emit_operand).collect();
             if let Some(d) = dest {
                 let _ = writeln!(out, "    _l{} = {}({});", d, cname, arg_str.join(", "));
             } else {
@@ -2082,6 +2030,31 @@ pub fn compile_via_c(
     sanitizer: SanitizerMode,
     codegen_units: Option<usize>,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_c_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        target,
+        resolved_linker,
+        sanitizer,
+        codegen_units,
+        &crate::LinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_via_c_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    target: &TargetConfig,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    sanitizer: SanitizerMode,
+    codegen_units: Option<usize>,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
             || matches!(func.return_type, Type::Simd { .. })
@@ -2313,6 +2286,7 @@ pub fn compile_via_c(
     } else if sanitizer.is_enabled() {
         link_cmd.arg("-lm");
     }
+    link_options.apply_to_command(&mut link_cmd);
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
     drop(temp_guard);
@@ -2473,9 +2447,8 @@ mod tests {
         let slices = RuntimeSlices {
             needs_sys: false,
             needs_sync: false,
-            needs_std_rt: true,
             needs_eco: false,
-            needs_rt: false,
+            needs_rt: true,
         };
         let compiler = crate::linker::find_c_driver();
         let target = TargetConfig::default();

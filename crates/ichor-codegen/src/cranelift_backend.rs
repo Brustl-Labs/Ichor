@@ -1423,7 +1423,13 @@ pub fn link_objects_via_cranelift(
     output_path: &Path,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<u128, Diagnostic> {
-    link_objects_via_cranelift_with_eco(obj_paths, output_path, resolved_linker, None)
+    link_objects_via_cranelift_with_eco_and_options(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        None,
+        &crate::LinkOptions::default(),
+    )
 }
 
 pub fn link_objects_via_cranelift_with_eco(
@@ -1431,6 +1437,37 @@ pub fn link_objects_via_cranelift_with_eco(
     output_path: &Path,
     resolved_linker: &crate::linker::ResolvedLinker,
     eco_static_lib: Option<&Path>,
+) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_eco_and_options(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        eco_static_lib,
+        &crate::LinkOptions::default(),
+    )
+}
+
+pub fn link_objects_via_cranelift_with_options(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    link_options: &crate::LinkOptions,
+) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_eco_and_options(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        None,
+        link_options,
+    )
+}
+
+pub fn link_objects_via_cranelift_with_eco_and_options(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    eco_static_lib: Option<&Path>,
+    link_options: &crate::LinkOptions,
 ) -> Result<u128, Diagnostic> {
     let rt_obj = ensure_runtime_shim_object()?;
 
@@ -1452,6 +1489,7 @@ pub fn link_objects_via_cranelift_with_eco(
             cmd.arg(flag);
         }
     }
+    link_options.apply_to_command(&mut cmd);
     let status = cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
 
@@ -1484,6 +1522,24 @@ pub fn compile_via_cranelift(
     overflow_checks: bool,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_cranelift_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        resolved_linker,
+        &crate::LinkOptions::default(),
+    )
+}
+
+pub fn compile_via_cranelift_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
     let obj_bytes = compile_to_object(mir, opt_level, overflow_checks)?;
     let tmp_obj = output_path.with_extension("ichor.o");
@@ -1509,11 +1565,12 @@ pub fn compile_via_cranelift(
     };
     let codegen_us = codegen_start.elapsed().as_micros();
 
-    let res = link_objects_via_cranelift_with_eco(
+    let res = link_objects_via_cranelift_with_eco_and_options(
         std::slice::from_ref(&tmp_obj),
         output_path,
         resolved_linker,
         eco_lib.as_deref(),
+        link_options,
     );
     let _ = std::fs::remove_file(&tmp_obj);
     let link_us = res?;
