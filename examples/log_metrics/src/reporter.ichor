@@ -1,0 +1,38 @@
+/// Pluggable metric reporting via algebraic effects (`effect` / `needs` / `provide`).
+import std::prelude;
+
+/// Algebraic effect for emitting per-service metric summaries.
+pub effect MetricSink {
+    fn emit_summary(service_id: i64, total: i64, errors: i64, avg_ms: i64, max_ms: i64)
+}
+
+/// Default console reporter printing structured key=value summary lines.
+pub struct ConsoleMetricSink {}
+
+impl MetricSink for ConsoleMetricSink {
+    fn emit_summary(service_id: i64, total: i64, errors: i64, avg_ms: i64, max_ms: i64) {
+        let mut line = string_from("metric service_hash=");
+        string_push_i64(&mut line, service_id);
+        string_push_str(&mut line, " total=");
+        string_push_i64(&mut line, total);
+        string_push_str(&mut line, " errors=");
+        string_push_i64(&mut line, errors);
+        string_push_str(&mut line, " avg_ms=");
+        string_push_i64(&mut line, avg_ms);
+        string_push_str(&mut line, " max_ms=");
+        string_push_i64(&mut line, max_ms);
+        println_str(string_as_str(&line));
+        string_free(line);
+    }
+}
+
+/// Emits a metric summary through the ambient `MetricSink` effect handler.
+pub fn report_metric(
+    service_id: i64,
+    total: i64,
+    errors: i64,
+    avg_ms: i64,
+    max_ms: i64,
+) needs MetricSink {
+    MetricSink::emit_summary(service_id, total, errors, avg_ms, max_ms);
+}

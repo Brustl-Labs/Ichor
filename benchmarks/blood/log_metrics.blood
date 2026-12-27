@@ -1,0 +1,57 @@
+namespace bench
+
+fn hash_service(id: i64) -> i64 {
+    let h: i64 = (id * 1103515245 + 12345) & 2147483647
+    h = ((h ^ (h >> 11)) * 1664525 + 1013904223) & 2147483647
+    h & 15
+}
+
+fn aggregate_logs(num_events: i64) -> i64 {
+    let counts: Vec<i64> = Vec.filled(16, 0)
+    let errors: Vec<i64> = Vec.filled(16, 0)
+    let latency_sum: Vec<i64> = Vec.filled(16, 0)
+    let latency_max: Vec<i64> = Vec.filled(16, 0)
+
+    let state: i64 = 123456789
+    let i: i64 = 0
+    while i < num_events {
+        state = (state * 1103515245 + 12345) & 2147483647
+        let svc: i64 = hash_service(state & 63)
+        let latency: i64 = ((state >> 7) % 250) + 1
+        let code_bucket: i64 = (state >> 16) % 20
+        let is_err: bool = code_bucket == 0 || latency > 220
+
+        let idx: u64 = svc.to_u64()
+        counts[idx] = counts[idx] + 1
+        if is_err {
+            errors[idx] = errors[idx] + 1
+        }
+        latency_sum[idx] = latency_sum[idx] + latency
+        if latency > latency_max[idx] {
+            latency_max[idx] = latency
+        }
+        i += 1
+    }
+
+    let checksum: i64 = 0
+    let s: i64 = 0
+    while s < 16 {
+        let idx: u64 = s.to_u64()
+        let total: i64 = counts[idx]
+        let avg: i64 = if total > 0 { latency_sum[idx] / total } else { 0 }
+        let err_bps: i64 = if total > 0 { (errors[idx] * 10000) / total } else { 0 }
+        checksum = checksum + total + (errors[idx] * 3) + (avg * 7) + latency_max[idx] + err_bps
+        s += 1
+    }
+    checksum
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    let round: i64 = 0
+    while round < 5 {
+        total += aggregate_logs(200000)
+        round += 1
+    }
+    std.sys.Stdio.write_out("${total}\n")?
+}

@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 BLOOD_WORKLOADS_DIR = Path(__file__).resolve().parent / "blood"
-DEFAULT_WORKLOADS = ["fib_rec", "sum_loop", "collatz", "sieve"]
+DEFAULT_WORKLOADS = ["fib_rec", "sum_loop", "collatz", "sieve", "log_metrics"]
 BLOOD_INSTALL_SCRIPT_URL = (
     "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh"
 )
@@ -89,6 +89,7 @@ class TargetMeasurement:
     binary_size_bytes: int
     verified_stdout: str
     verified_exit_code: int
+    incremental_compile_ms: Optional[SummaryStats] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -98,6 +99,11 @@ class TargetMeasurement:
             "source_loc": self.source_loc,
             "source_bytes": self.source_bytes,
             "compile_ms": self.compile_ms.to_dict(),
+            "incremental_compile_ms": (
+                self.incremental_compile_ms.to_dict()
+                if self.incremental_compile_ms is not None
+                else None
+            ),
             "compile_loc_per_sec": round(self.compile_loc_per_sec, 2),
             "compile_kb_per_sec": round(self.compile_kb_per_sec, 2),
             "compile_peak_rss_kb": (
@@ -462,6 +468,7 @@ class CompilerTarget:
     label: str
     language: str  # "ichor" or "blood"
     compile_fn: Callable[[Path, Path, Path, int], RunResult]
+    incremental_compile_fn: Optional[Callable[[Path, Path, Path, int], RunResult]] = None
 
 
 def make_ichor_target(ichor_bin: Path, backend: str) -> CompilerTarget:
@@ -487,7 +494,27 @@ def make_ichor_target(ichor_bin: Path, backend: str) -> CompilerTarget:
         cmd = [str(ichor_bin), "build", str(src), *extra_args, "-o", str(out_bin)]
         return run_measured(cmd, cwd=work_dir)
 
-    return CompilerTarget(label=label, language="ichor", compile_fn=_compile)
+    def _compile_incremental(src: Path, out_bin: Path, work_dir: Path, _iter_idx: int) -> RunResult:
+        cache_dir = work_dir / f"ichor_cache_{backend}"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(ichor_bin),
+            "build",
+            str(src),
+            *extra_args,
+            "--cache-dir",
+            str(cache_dir),
+            "-o",
+            str(out_bin),
+        ]
+        return run_measured(cmd, cwd=work_dir)
+
+    return CompilerTarget(
+        label=label,
+        language="ichor",
+        compile_fn=_compile,
+        incremental_compile_fn=_compile_incremental,
+    )
 
 
 def make_blood_target(blood_bin: Path, mode: str) -> CompilerTarget:
@@ -534,7 +561,43 @@ def make_blood_target(blood_bin: Path, mode: str) -> CompilerTarget:
         finally:
             shutil.rmtree(iter_dir, ignore_errors=True)
 
-    return CompilerTarget(label=label, language="blood", compile_fn=_compile)
+    def _compile_incremental(src: Path, out_bin: Path, work_dir: Path, _iter_idx: int) -> RunResult:
+        warm_dir = work_dir / f"blood_{mode}_warm"
+        pkg_dir = warm_dir / "pkg"
+        db_dir = warm_dir / "db"
+        cache_dir = warm_dir / "cache"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        pkg_manifest = pkg_dir / "package.blood"
+        if not pkg_manifest.is_file():
+            pkg_manifest.write_text(
+                'Package {\n    name: "bench"\n    version: "0.1.0"\n    entry: "bench.main"\n}\n',
+                encoding="utf-8",
+            )
+        main_blood = pkg_dir / "main.blood"
+        if not main_blood.is_file():
+            shutil.copyfile(src, main_blood)
+
+        env = os.environ.copy()
+        env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+        env["BLOOD_CACHE_DIR"] = str(cache_dir)
+        cmd = [
+            str(blood_bin),
+            "--db",
+            str(db_dir),
+            "build",
+            mode_flag,
+            "-o",
+            str(out_bin),
+        ]
+        return run_measured(cmd, cwd=pkg_dir, env=env)
+
+    return CompilerTarget(
+        label=label,
+        language="blood",
+        compile_fn=_compile,
+        incremental_compile_fn=_compile_incremental,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +613,7 @@ def benchmark_workload(
     iterations: int,
     warmup: int,
     tmpdir: Path,
+    include_incremental: bool = False,
 ) -> List[TargetMeasurement]:
     """
     Compile, verify exact output/exit-code parity across all targets, then
@@ -603,6 +667,17 @@ def benchmark_workload(
 
         binary_size = out_bin.stat().st_size
 
+        inc_comp_stats: Optional[SummaryStats] = None
+        if include_incremental and target.incremental_compile_fn is not None:
+            inc_out = wl_dir / f"bin_inc_{idx}"
+            # Prime warm cache once before measuring incremental rebuilds.
+            target.incremental_compile_fn(src, inc_out, wl_dir, -1)
+            inc_times: List[float] = []
+            for it in range(iterations):
+                res = target.incremental_compile_fn(src, inc_out, wl_dir, it)
+                inc_times.append(res.wall_ms)
+            inc_comp_stats = compute_stats(inc_times)
+
         # Runtime warmup (additional to parity check if warmup > 1)
         for _ in range(max(0, warmup - 1)):
             run_measured([str(out_bin)])
@@ -646,6 +721,7 @@ def benchmark_workload(
                 binary_size_bytes=binary_size,
                 verified_stdout=verified_stdout,
                 verified_exit_code=verified_code,
+                incremental_compile_ms=inc_comp_stats,
             )
         )
     return measurements
@@ -687,12 +763,22 @@ def compute_speedups(
                 if base.compile_peak_rss_kb is not None and m.compile_peak_rss_kb is not None
                 else None
             )
+            inc_ratio = (
+                safe_ratio(
+                    base.incremental_compile_ms.median,
+                    m.incremental_compile_ms.median,
+                )
+                if base.incremental_compile_ms is not None
+                and m.incremental_compile_ms is not None
+                else None
+            )
             rows.append(
                 {
                     "workload": wl,
                     "ichor_target": label,
                     "blood_baseline": base.compiler,
                     "compile_speedup_x": safe_ratio(base.compile_ms.median, m.compile_ms.median),
+                    "incremental_compile_speedup_x": inc_ratio,
                     "runtime_speedup_x": safe_ratio(base.runtime_ms.median, m.runtime_ms.median),
                     "binary_size_ratio_x": safe_ratio(
                         float(base.binary_size_bytes), float(m.binary_size_bytes)
@@ -738,18 +824,33 @@ def format_markdown(report: Dict[str, Any]) -> str:
             ]
         )
 
-    lines.extend(
-        [
-            "## Compile-Time, Runtime, Size & Peak RSS (Median & IQR)",
-            "",
-            "| Workload | Compiler | Compile (ms) [IQR] | Throughput (LOC/s) | Throughput (KB/s) | Runtime (ms) [IQR] | Binary Size (B) | Compile RSS (KB) | Runtime RSS (KB) | Output |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-        ]
-    )
+    has_inc = any(m.get("incremental_compile_ms") is not None for m in report["measurements"])
+    if has_inc:
+        lines.extend(
+            [
+                "## Compile-Time (Cold & Incremental), Runtime, Size & Peak RSS (Median & IQR)",
+                "",
+                "| Workload | Compiler | Cold Compile (ms) [IQR] | Incr Compile (ms) [IQR] | Throughput (LOC/s) | Throughput (KB/s) | Runtime (ms) [IQR] | Binary Size (B) | Compile RSS (KB) | Runtime RSS (KB) | Output |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "## Compile-Time, Runtime, Size & Peak RSS (Median & IQR)",
+                "",
+                "| Workload | Compiler | Compile (ms) [IQR] | Throughput (LOC/s) | Throughput (KB/s) | Runtime (ms) [IQR] | Binary Size (B) | Compile RSS (KB) | Runtime RSS (KB) | Output |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
 
     for m in report["measurements"]:
         c = m["compile_ms"]
         r = m["runtime_ms"]
+        inc_cell = ""
+        if has_inc:
+            ic = m.get("incremental_compile_ms")
+            inc_cell = f"| {ic['median']:.2f} [{ic['iqr']:.2f}] " if ic is not None else "| n/a "
         c_rss = (
             f"{m['compile_peak_rss_kb']['median']:,.0f} [{m['compile_peak_rss_kb']['iqr']:,.0f}]"
             if m["compile_peak_rss_kb"] is not None
@@ -763,6 +864,7 @@ def format_markdown(report: Dict[str, Any]) -> str:
         lines.append(
             f"| `{m['workload']}` | {m['compiler']} "
             f"| {c['median']:.2f} [{c['iqr']:.2f}] "
+            f"{inc_cell}"
             f"| {m['compile_loc_per_sec']:,.0f} "
             f"| {m['compile_kb_per_sec']:,.1f} "
             f"| {r['median']:.2f} [{r['iqr']:.2f}] "
@@ -875,6 +977,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Optional install root passed to --setup-blood (default: ~/.blood).",
     )
     parser.add_argument(
+        "--include-incremental",
+        action="store_true",
+        help="Also measure warm/cached incremental compile latency alongside cold compile latency.",
+    )
+    parser.add_argument(
         "--format",
         choices=["markdown", "json", "both"],
         default="markdown",
@@ -941,6 +1048,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
                     iterations=args.iterations,
                     warmup=args.warmup,
                     tmpdir=tmpdir,
+                    include_incremental=args.include_incremental,
                 )
             )
 
@@ -960,6 +1068,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
                     iterations=args.iterations,
                     warmup=args.warmup,
                     tmpdir=tmpdir,
+                    include_incremental=args.include_incremental,
                 )
             )
 

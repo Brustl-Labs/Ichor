@@ -1,0 +1,184 @@
+/// Monotonic time (`Instant`) and time-span (`Duration`) utilities.
+
+/// A non-negative span of time with nanosecond precision.
+pub struct Duration {
+    pub secs: i64,
+    pub nanos: i64,
+}
+
+/// POSIX `struct timespec` with C ABI layout for `clock_gettime`.
+@repr(C)
+struct PosixTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+// SAFETY: `clock_gettime` is part of POSIX libc with C ABI signature `(int, struct timespec *) -> int`.
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut PosixTimespec) -> i32;
+}
+
+/// A measurement of a monotonically nondecreasing clock.
+pub struct Instant {
+    pub secs: i64,
+    pub nanos: i64,
+}
+
+/// Returns a zero-length `Duration`.
+pub fn duration_zero() -> Duration {
+    Duration { secs: 0, nanos: 0 }
+}
+
+/// Creates a `Duration` from whole seconds (negative values clamp to zero).
+pub fn duration_from_secs(secs: i64) -> Duration {
+    if secs <= 0 {
+        return duration_zero();
+    }
+    Duration { secs: secs, nanos: 0 }
+}
+
+/// Creates a `Duration` from milliseconds (negative values clamp to zero).
+pub fn duration_from_millis(millis: i64) -> Duration {
+    if millis <= 0 {
+        return duration_zero();
+    }
+    Duration {
+        secs: millis / 1000,
+        nanos: (millis % 1000) * 1_000_000,
+    }
+}
+
+/// Creates a `Duration` from microseconds (negative values clamp to zero).
+pub fn duration_from_micros(micros: i64) -> Duration {
+    if micros <= 0 {
+        return duration_zero();
+    }
+    Duration {
+        secs: micros / 1_000_000,
+        nanos: (micros % 1_000_000) * 1000,
+    }
+}
+
+/// Creates a `Duration` from nanoseconds (negative values clamp to zero).
+pub fn duration_from_nanos(nanos: i64) -> Duration {
+    if nanos <= 0 {
+        return duration_zero();
+    }
+    Duration {
+        secs: nanos / 1_000_000_000,
+        nanos: nanos % 1_000_000_000,
+    }
+}
+
+/// Returns `true` if `d` represents zero elapsed time.
+pub fn duration_is_zero(d: Duration) -> bool {
+    d.secs == 0 && d.nanos == 0
+}
+
+/// Returns the number of whole seconds contained by `d`.
+pub fn duration_as_secs(d: Duration) -> i64 {
+    d.secs
+}
+
+/// Returns the total number of whole milliseconds contained by `d`.
+pub fn duration_as_millis(d: Duration) -> i64 {
+    d.secs * 1000 + (d.nanos / 1_000_000)
+}
+
+/// Returns the total number of whole microseconds contained by `d`.
+pub fn duration_as_micros(d: Duration) -> i64 {
+    d.secs * 1_000_000 + (d.nanos / 1000)
+}
+
+/// Returns the total number of nanoseconds contained by `d`.
+pub fn duration_as_nanos(d: Duration) -> i64 {
+    d.secs * 1_000_000_000 + d.nanos
+}
+
+/// Adds two `Duration` values, normalizing sub-second nanoseconds.
+pub fn duration_add(a: Duration, b: Duration) -> Duration {
+    let mut secs = a.secs + b.secs;
+    let mut nanos = a.nanos + b.nanos;
+    if nanos >= 1_000_000_000 {
+        secs = secs + 1;
+        nanos = nanos - 1_000_000_000;
+    }
+    Duration {
+        secs: secs,
+        nanos: nanos,
+    }
+}
+
+/// Subtracts `b` from `a`, saturating at zero if `b >= a`.
+pub fn duration_saturating_sub(a: Duration, b: Duration) -> Duration {
+    if a.secs < b.secs || (a.secs == b.secs && a.nanos <= b.nanos) {
+        return duration_zero();
+    }
+    let mut secs = a.secs - b.secs;
+    let mut nanos = a.nanos - b.nanos;
+    if nanos < 0 {
+        secs = secs - 1;
+        nanos = nanos + 1_000_000_000;
+    }
+    Duration {
+        secs: secs,
+        nanos: nanos,
+    }
+}
+
+/// Compares two `Duration` values: returns `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
+pub fn duration_cmp(a: Duration, b: Duration) -> i64 {
+    if a.secs < b.secs {
+        return -1;
+    }
+    if a.secs > b.secs {
+        return 1;
+    }
+    if a.nanos < b.nanos {
+        return -1;
+    }
+    if a.nanos > b.nanos {
+        return 1;
+    }
+    0
+}
+
+fn read_monotonic_into(ts: &mut PosixTimespec) -> i32 {
+    // SAFETY: `ts` is a valid mutable reference to a `@repr(C)` `PosixTimespec`.
+    unsafe { clock_gettime(1 as i32, ts as *mut PosixTimespec) }
+}
+
+/// Captures the current POSIX `CLOCK_MONOTONIC` timestamp.
+pub fn instant_now() -> Instant {
+    let mut ts = PosixTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = read_monotonic_into(&mut ts);
+    if rc != (0 as i32) {
+        return Instant { secs: 0, nanos: 0 };
+    }
+    Instant {
+        secs: ts.tv_sec,
+        nanos: ts.tv_nsec,
+    }
+}
+
+/// Returns the `Duration` elapsed from `earlier` to `later` (saturating at zero).
+pub fn instant_duration_since(later: Instant, earlier: Instant) -> Duration {
+    duration_saturating_sub(
+        Duration {
+            secs: later.secs,
+            nanos: later.nanos,
+        },
+        Duration {
+            secs: earlier.secs,
+            nanos: earlier.nanos,
+        },
+    )
+}
+
+/// Returns the `Duration` elapsed since `start`.
+pub fn instant_elapsed(start: Instant) -> Duration {
+    instant_duration_since(instant_now(), start)
+}

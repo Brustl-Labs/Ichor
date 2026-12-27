@@ -23,7 +23,6 @@ Ichor/
 │   └── examples/
 │       └── ffi_platform.ichor # Runnable native C ABI & platform interop example
 ├── runtime/                # Pragmatic C11/POSIX host runtime bridge (single source of truth)
-│   ├── ichor_rt.h          # Stable `ichor_rt_*` C ABI header
 │   └── ichor_rt.c          # Portable POSIX implementation (args, env, fs, stdio, proc, mem)
 ├── std/                    # `.ichor` standard & platform interop library
 │   ├── sys/ffi.ichor       # `extern "C"` declarations for `ichor_rt_*` + C-string helpers

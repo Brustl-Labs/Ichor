@@ -1388,6 +1388,20 @@ pub fn link_objects_via_cranelift(
     output_path: &Path,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_options(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        &crate::LinkOptions::default(),
+    )
+}
+
+pub fn link_objects_via_cranelift_with_options(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    link_options: &crate::LinkOptions,
+) -> Result<u128, Diagnostic> {
     let rt_obj = ensure_runtime_shim_object()?;
 
     let link_start = std::time::Instant::now();
@@ -1401,7 +1415,9 @@ pub fn link_objects_via_cranelift(
     for obj in obj_paths {
         cmd.arg(obj);
     }
-    let status = cmd.arg(&rt_obj).arg("-o").arg(output_path).output();
+    cmd.arg(&rt_obj);
+    link_options.apply_to_command(&mut cmd);
+    let status = cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
 
     match status {
@@ -1433,6 +1449,24 @@ pub fn compile_via_cranelift(
     overflow_checks: bool,
     resolved_linker: &crate::linker::ResolvedLinker,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_cranelift_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        resolved_linker,
+        &crate::LinkOptions::default(),
+    )
+}
+
+pub fn compile_via_cranelift_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
     let obj_bytes = compile_to_object(mir, opt_level, overflow_checks)?;
     let tmp_obj = output_path.with_extension("ichor.o");
@@ -1447,7 +1481,12 @@ pub fn compile_via_cranelift(
     let _rt_obj = ensure_runtime_shim_object()?;
     let codegen_us = codegen_start.elapsed().as_micros();
 
-    let res = link_objects_via_cranelift(std::slice::from_ref(&tmp_obj), output_path, resolved_linker);
+    let res = link_objects_via_cranelift_with_options(
+        std::slice::from_ref(&tmp_obj),
+        output_path,
+        resolved_linker,
+        link_options,
+    );
     let _ = std::fs::remove_file(&tmp_obj);
     let link_us = res?;
     Ok((codegen_us, link_us))

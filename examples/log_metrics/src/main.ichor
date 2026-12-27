@@ -1,0 +1,81 @@
+/// Real-world multi-file Ichor rewrite showcase: structured log & metrics CLI analyzer.
+/// Demonstrates multi-file `mod`/`use`, algebraic effects (`needs`/`provide`), traits,
+/// `Result`/`?`, `std::collections` (`HashMap`, `HashSet`), `std::hash`, `std::time`, and `std::string`.
+import std::prelude;
+import std::hash;
+import std::time;
+
+mod parser;
+mod aggregator;
+mod reporter;
+
+use parser::parse_log_line;
+use parser::record_is_error;
+use aggregator::aggregator_new;
+use aggregator::aggregator_record;
+use aggregator::aggregator_record_parse_error;
+use aggregator::aggregator_service_summary;
+use aggregator::aggregator_distinct_status_count;
+use aggregator::aggregator_free;
+use reporter::MetricSink;
+use reporter::ConsoleMetricSink;
+use reporter::report_metric;
+
+fn ingest_line(agg: &mut aggregator::MetricsAggregator, line: str) {
+    match parse_log_line(line) {
+        Result::Ok(rec) => {
+            let is_err = record_is_error(&rec);
+            aggregator_record(&mut *agg, rec.service_hash, rec.latency_ms, rec.status, is_err);
+        }
+        Result::Err(_) => {
+            aggregator_record_parse_error(&mut *agg);
+        }
+    }
+}
+
+fn emit_service_report(agg: &aggregator::MetricsAggregator, service_name: str) needs MetricSink {
+    let svc_id = (hash_str_fnv1a(service_name) & (0x7fffffffffffffff as u64)) as i64;
+    let summary = aggregator_service_summary(agg, svc_id);
+    let total = summary.total_requests;
+    let errors = summary.error_requests;
+    let max_ms = summary.max_latency_ms;
+    let avg_ms = summary.avg_latency_ms();
+    report_metric(svc_id, total, errors, avg_ms, max_ms);
+}
+
+fn main() -> i64 {
+    let start = instant_now();
+    let mut agg = aggregator_new();
+
+    ingest_line(&mut agg, "ts=1700000100 level=INFO service=auth latency_ms=12 status=200");
+    ingest_line(&mut agg, "ts=1700000105 level=INFO service=auth latency_ms=18 status=200");
+    ingest_line(&mut agg, "ts=1700000110 level=ERROR service=auth latency_ms=95 status=503");
+    ingest_line(&mut agg, "ts=1700000115 level=INFO service=billing latency_ms=42 status=201");
+    ingest_line(&mut agg, "ts=1700000120 level=WARN service=billing latency_ms=88 status=429");
+    ingest_line(&mut agg, "ts=1700000125 level=ERROR service=billing latency_ms=140 status=500");
+    ingest_line(&mut agg, "ts=1700000130 level=INFO service=search latency_ms=7 status=200");
+    ingest_line(&mut agg, "ts=1700000135 level=INFO service=search latency_ms=11 status=200");
+    ingest_line(&mut agg, "malformed log entry without fields");
+
+    let sink = ConsoleMetricSink {};
+    provide MetricSink = sink {
+        emit_service_report(&agg, "auth");
+        emit_service_report(&agg, "billing");
+        emit_service_report(&agg, "search");
+    }
+
+    let elapsed = instant_elapsed(start);
+    let mut footer = string_from("processed=");
+    string_push_i64(&mut footer, agg.total_lines);
+    string_push_str(&mut footer, " parse_errors=");
+    string_push_i64(&mut footer, agg.failed_lines);
+    string_push_str(&mut footer, " distinct_statuses=");
+    string_push_i64(&mut footer, aggregator_distinct_status_count(&agg));
+    string_push_str(&mut footer, " elapsed_us=");
+    string_push_i64(&mut footer, duration_as_micros(elapsed));
+    println_str(string_as_str(&footer));
+
+    string_free(footer);
+    aggregator_free(agg);
+    0
+}

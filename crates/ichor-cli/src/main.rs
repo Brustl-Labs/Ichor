@@ -180,6 +180,62 @@ fn run_test_command(args: &[String]) -> ExitCode {
             continue;
         } else if let Some(val) = arg.strip_prefix("--linker=") {
             test_opts.compile_options.linker = Some(val.to_string());
+        } else if arg == "-l" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-l` requires a library name argument");
+                return ExitCode::from(2);
+            }
+            test_opts
+                .compile_options
+                .link_options
+                .libs
+                .push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-l") {
+            test_opts
+                .compile_options
+                .link_options
+                .libs
+                .push(val.to_string());
+        } else if arg == "-L" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-L` requires a library search path argument");
+                return ExitCode::from(2);
+            }
+            test_opts
+                .compile_options
+                .link_options
+                .search_paths
+                .push(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-L") {
+            test_opts
+                .compile_options
+                .link_options
+                .search_paths
+                .push(PathBuf::from(val));
+        } else if arg == "--link-arg" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--link-arg` requires an argument");
+                return ExitCode::from(2);
+            }
+            test_opts
+                .compile_options
+                .link_options
+                .extra_args
+                .push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--link-arg=") {
+            test_opts
+                .compile_options
+                .link_options
+                .extra_args
+                .push(val.to_string());
+        } else if arg == "--json" {
+            test_opts.format = TestOutputFormat::Json;
         } else if arg == "--color" {
             if i + 1 >= args.len() {
                 eprintln!("error: `--color` requires a mode argument (auto|always|never)");
@@ -394,6 +450,8 @@ fn print_usage() {
          \tichor run   [file.ichor | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor check [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
          \tichor test  [file.ichor | --workspace | --manifest-path <ichor.toml>] [OPTIONS]\n\
+         \tichor bench [file.ichor | dir | --manifest-path <ichor.toml>] [--iterations <N>] [--warmup <W>] [--json]\n\
+         \tichor doc   [path|std] [--out <dir>] [--format markdown|json]\n\
          \tichor fmt   [path...] [--check] [--diff] [--stdin] [--format text|json]\n\
          \tichor lint  [path...] [--fix [--dry-run]] [--format text|json] [--config <path>]\n\
          \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
@@ -407,12 +465,17 @@ fn print_usage() {
          \t--locked                                  Assert ichor.lock is up-to-date and checksums match\n\
          \t--offline                                 Run without network access (cache only)\n\
          \t--format=tty|compact|json|sarif           Diagnostic output format (default: tty)\n\
+         \t--message-format=human|short|json|sarif   Cargo-compatible diagnostic format alias\n\
+         \t--json                                    Shorthand for --format=json\n\
          \t--max-errors=<N>                          Maximum reported errors per file (default: 50)\n\
          \t--color=auto|always|never                 ANSI terminal color mode (default: auto)\n\
          \t--release                                 Release mode (LLVM IR backend, -O3 -march=native)\n\
          \t--dev                                     Dev mode (auto backend: Native ELF64 or Cranelift, -O0; default)\n\
          \t--backend=auto|native|cranelift|llvm|c    Codegen backend (default: auto)\n\
          \t--linker=<name|path>                      Override linker (mold|lld|ld.gold|ld.bfd|/path; env: ICHOR_LINKER)\n\
+         \t-l <lib>                                  Link external C/POSIX library (repeatable)\n\
+         \t-L <dir>                                  Add library search path for external FFI libraries (repeatable)\n\
+         \t--link-arg=<arg>                          Pass raw argument directly to the linker driver (repeatable)\n\
          \t--opt=0|1|2|3                             Optimization level (default: 0)\n\
          \t-C target-cpu=<cpu>                       Static target CPU (e.g. native, x86-64)\n\
          \t-C target-feature=<features>              Static ISA features (+sse4_2,+avx,+avx2,+fma,+bmi1,+bmi2)\n\
@@ -438,10 +501,501 @@ fn resolve_manifest_arg(manifest_opt: Option<PathBuf>) -> PathBuf {
     discover_manifest(&cwd).unwrap_or_else(|| cwd.join(MANIFEST_FILENAME))
 }
 
+fn parse_message_format(val: &str) -> Result<OutputFormat, String> {
+    match val {
+        "human" | "tty" => Ok(OutputFormat::Tty),
+        "short" | "compact" => Ok(OutputFormat::Compact),
+        "json" => Ok(OutputFormat::Json),
+        "sarif" => Ok(OutputFormat::Sarif),
+        other => Err(format!(
+            "invalid diagnostic format `{}` (expected tty|human|compact|short|json|sarif)",
+            other
+        )),
+    }
+}
+
 fn print_manifest_diags(manifest_path: &Path, diags: &[ichor_driver::Diagnostic]) {
+    print_manifest_diags_formatted(
+        manifest_path,
+        diags,
+        &RenderOptions::default(),
+        DEFAULT_MAX_ERRORS_PER_FILE,
+    );
+}
+
+fn print_manifest_diags_formatted(
+    manifest_path: &Path,
+    diags: &[ichor_driver::Diagnostic],
+    render_options: &RenderOptions,
+    max_errors_per_file: usize,
+) {
     let manifest_src = std::fs::read_to_string(manifest_path).unwrap_or_default();
     let manifest_name = manifest_path.display().to_string();
-    eprint!("{}", render_diagnostics(&manifest_name, &manifest_src, diags));
+    let sorted = collect_and_sort(diags.to_vec(), max_errors_per_file);
+    let rendered =
+        render_diagnostics_formatted(&manifest_name, &manifest_src, &sorted, render_options);
+    if matches!(render_options.format, OutputFormat::Json | OutputFormat::Sarif) {
+        print!("{}", rendered);
+    } else {
+        eprint!("{}", rendered);
+    }
+}
+
+fn render_doc_markdown(report: &ichor_driver::MapReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# Ichor API Documentation (`{}`)\n\n", report.root));
+    out.push_str(&format!("- **Toolchain**: `ichor {}`\n", report.version));
+    out.push_str(&format!("- **Modules**: `{}`\n\n", report.modules.len()));
+    out.push_str("## Modules\n\n");
+    for m in &report.modules {
+        out.push_str(&format!("- `{}` (`{}`)\n", m.module, m.path));
+    }
+    out.push('\n');
+    for m in &report.modules {
+        out.push_str(&format!("## Module `{}`\n\n", m.module));
+        out.push_str(&format!("Source: `{}`\n\n", m.path));
+        if !m.imports.is_empty() {
+            out.push_str("Imports: ");
+            for (idx, imp) in m.imports.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!("`{}`", imp));
+            }
+            out.push_str("\n\n");
+        }
+        if m.items.is_empty() {
+            out.push_str("_No public items discovered._\n\n");
+            continue;
+        }
+        for item in &m.items {
+            out.push_str(&format!("### `{}` (`{}`)\n\n", item.name, item.kind.as_str()));
+            out.push_str(&format!("```ichor\n{}\n```\n\n", item.signature));
+            if let Some(ref docs) = item.docs {
+                if !docs.trim().is_empty() {
+                    out.push_str(docs.trim());
+                    out.push_str("\n\n");
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_doc_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor doc [path|std] [OPTIONS]\n\n\
+             OPTIONS:\n\
+             \t--out <dir>              Write Markdown/JSON documentation files to <dir>\n\
+             \t--format markdown|json   Output format (default: markdown)\n\
+             \t--json                   Shorthand for --format json"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut target: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--format` requires an argument (`markdown` or `json`)");
+                return ExitCode::FAILURE;
+            }
+            match args[i + 1].as_str() {
+                "markdown" | "md" => json = false,
+                "json" => json = true,
+                other => {
+                    eprintln!(
+                        "error: invalid doc format `{}` (expected markdown|json)",
+                        other
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--format=") {
+            match val {
+                "markdown" | "md" => json = false,
+                "json" => json = true,
+                other => {
+                    eprintln!(
+                        "error: invalid doc format `{}` (expected markdown|json)",
+                        other
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--out" || arg == "-o" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `{}` requires a directory path", arg);
+                return ExitCode::FAILURE;
+            }
+            out_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--out=") {
+            out_dir = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option `{}` for `ichor doc`", arg);
+            return ExitCode::FAILURE;
+        } else if target.is_none() {
+            target = Some(arg.to_string());
+        } else {
+            eprintln!("error: unexpected argument `{}` for `ichor doc`", arg);
+            return ExitCode::FAILURE;
+        }
+        i += 1;
+    }
+
+    let report = match map_target(target.as_deref()) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let content = if json {
+        render_map_json(&report)
+    } else {
+        render_doc_markdown(&report)
+    };
+
+    if let Some(dir) = out_dir {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("error: failed to create doc directory `{}`: {}", dir.display(), e);
+            return ExitCode::FAILURE;
+        }
+        let filename = if json { "docs.json" } else { "index.md" };
+        let out_file = dir.join(filename);
+        if let Err(e) = std::fs::write(&out_file, &content) {
+            eprintln!("error: failed to write `{}`: {}", out_file.display(), e);
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "Generated documentation for {} module(s) at {}",
+            report.modules.len(),
+            out_file.display()
+        );
+    } else {
+        print!("{}", content);
+    }
+    ExitCode::SUCCESS
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = p * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+fn run_bench_command(args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "USAGE: ichor bench [file.ichor | dir | --manifest-path <ichor.toml>] [OPTIONS]\n\n\
+             OPTIONS:\n\
+             \t--iterations <N>         Measured runtime iterations (default: 5)\n\
+             \t--warmup <W>             Warmup iterations before timing (default: 1)\n\
+             \t--release / --dev        Compilation profile (default: --release)\n\
+             \t--backend=<name>         Compiler backend (auto|native|cranelift|llvm|c)\n\
+             \t--opt=<0..3>             Optimization level\n\
+             \t-l <lib> / -L <dir>      External C library link flags\n\
+             \t--link-arg=<arg>         Extra linker driver argument\n\
+             \t--json                   Emit structured JSON benchmark report"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut target_arg: Option<PathBuf> = None;
+    let mut manifest_path_opt: Option<PathBuf> = None;
+    let mut iterations: usize = 5;
+    let mut warmup: usize = 1;
+    let mut json = false;
+    let mut explicit_backend = false;
+    let mut explicit_opt = false;
+    let mut options = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 3,
+        ..Default::default()
+    };
+    let resolve_opts = ResolveOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+        } else if arg == "--iterations" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--iterations` requires a positive integer");
+                return ExitCode::FAILURE;
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 => iterations = n,
+                _ => {
+                    eprintln!("error: invalid `--iterations` value `{}`", args[i + 1]);
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--iterations=") {
+            match val.parse::<usize>() {
+                Ok(n) if n > 0 => iterations = n,
+                _ => {
+                    eprintln!("error: invalid `--iterations` value `{}`", val);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--warmup" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--warmup` requires a non-negative integer");
+                return ExitCode::FAILURE;
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) => warmup = n,
+                _ => {
+                    eprintln!("error: invalid `--warmup` value `{}`", args[i + 1]);
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--warmup=") {
+            match val.parse::<usize>() {
+                Ok(n) => warmup = n,
+                _ => {
+                    eprintln!("error: invalid `--warmup` value `{}`", val);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "--manifest-path" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--manifest-path` requires a path");
+                return ExitCode::FAILURE;
+            }
+            manifest_path_opt = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            manifest_path_opt = Some(PathBuf::from(val));
+        } else if arg == "--release" {
+            if !explicit_backend {
+                options.backend = Backend::Llvm;
+            }
+            if !explicit_opt {
+                options.opt_level = 3;
+            }
+        } else if arg == "--dev" {
+            if !explicit_backend {
+                options.backend = Backend::Auto;
+            }
+            if !explicit_opt {
+                options.opt_level = 0;
+            }
+        } else if let Some(val) = arg.strip_prefix("--backend=") {
+            explicit_backend = true;
+            options.backend = match val {
+                "auto" => Backend::Auto,
+                "native" => Backend::Native,
+                "cranelift" => Backend::Cranelift,
+                "llvm" => Backend::Llvm,
+                "c" => Backend::C,
+                _ => {
+                    eprintln!("error: invalid backend `{}`", val);
+                    return ExitCode::FAILURE;
+                }
+            };
+        } else if let Some(val) = arg.strip_prefix("--opt=") {
+            explicit_opt = true;
+            match val.parse::<u8>() {
+                Ok(lvl) if lvl <= 3 => options.opt_level = lvl,
+                _ => {
+                    eprintln!("error: invalid opt level `{}`", val);
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if arg == "-l" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-l` requires a library name");
+                return ExitCode::FAILURE;
+            }
+            options.link_options.libs.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-l") {
+            options.link_options.libs.push(val.to_string());
+        } else if arg == "-L" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-L` requires a directory path");
+                return ExitCode::FAILURE;
+            }
+            options
+                .link_options
+                .search_paths
+                .push(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-L") {
+            options.link_options.search_paths.push(PathBuf::from(val));
+        } else if arg == "--link-arg" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--link-arg` requires an argument");
+                return ExitCode::FAILURE;
+            }
+            options.link_options.extra_args.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--link-arg=") {
+            options.link_options.extra_args.push(val.to_string());
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown option `{}` for `ichor bench`", arg);
+            return ExitCode::FAILURE;
+        } else if target_arg.is_none() {
+            target_arg = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("error: unexpected argument `{}` for `ichor bench`", arg);
+            return ExitCode::FAILURE;
+        }
+        i += 1;
+    }
+
+    let pid = std::process::id();
+    let out_bin = std::env::temp_dir().join(format!("ichor_bench_{}", pid));
+    options.output_path = Some(out_bin.clone());
+
+    let is_ichor_file = target_arg
+        .as_ref()
+        .is_some_and(|p| p.extension().and_then(|e| e.to_str()) == Some("ichor"));
+
+    let compile_start = std::time::Instant::now();
+    let (target_label, compile_res) = if is_ichor_file && manifest_path_opt.is_none() {
+        let file = target_arg.unwrap();
+        let label = file.display().to_string();
+        match compile_file(&file, &options) {
+            Ok(res) => (label, res),
+            Err(diags) => {
+                let src = load_source_file(&file).unwrap_or_default();
+                eprint!("{}", render_diagnostics(&label, &src, &diags));
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let mp = resolve_manifest_arg(manifest_path_opt.or(target_arg));
+        if !mp.is_file() {
+            eprintln!(
+                "error: missing `.ichor` file or `{}` at `{}`",
+                MANIFEST_FILENAME,
+                mp.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        let label = mp.display().to_string();
+        match compile_package_for_run(&mp, &options, &resolve_opts) {
+            Ok((_entry, res)) => (label, res),
+            Err(diags) => {
+                print_manifest_diags_formatted(
+                    &mp,
+                    &diags,
+                    &RenderOptions::default(),
+                    DEFAULT_MAX_ERRORS_PER_FILE,
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+    let bin_path = compile_res.output_binary.unwrap_or(out_bin);
+    let binary_bytes = std::fs::metadata(&bin_path).map(|m| m.len()).unwrap_or(0);
+
+    for _ in 0..warmup {
+        let status = Command::new(&bin_path).output_retry();
+        if !matches!(status, Ok(ref o) if o.status.success()) {
+            let _ = std::fs::remove_file(&bin_path);
+            eprintln!("error: benchmark warmup run failed for `{}`", target_label);
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let mut samples_ms: Vec<f64> = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = std::time::Instant::now();
+        let out = Command::new(&bin_path).output_retry();
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        match out {
+            Ok(o) if o.status.success() => samples_ms.push(dt_ms),
+            Ok(o) => {
+                let _ = std::fs::remove_file(&bin_path);
+                eprintln!(
+                    "error: benchmark run exited with status {:?}: {}",
+                    o.status.code(),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&bin_path);
+                eprintln!("error: failed to execute benchmark binary: {}", e);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&bin_path);
+
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_ms = percentile_sorted(&samples_ms, 0.50);
+    let q1_ms = percentile_sorted(&samples_ms, 0.25);
+    let q3_ms = percentile_sorted(&samples_ms, 0.75);
+    let iqr_ms = q3_ms - q1_ms;
+    let min_ms = samples_ms.first().copied().unwrap_or(0.0);
+    let max_ms = samples_ms.last().copied().unwrap_or(0.0);
+
+    if json {
+        let escaped_target = target_label.replace('\\', "\\\\").replace('"', "\\\"");
+        println!(
+            "{{\"target\":\"{}\",\"backend\":\"{:?}\",\"opt_level\":{},\"iterations\":{},\"warmup\":{},\"compile_ms\":{:.3},\"binary_size_bytes\":{},\"runtime_ms\":{{\"median\":{:.3},\"iqr\":{:.3},\"min\":{:.3},\"max\":{:.3}}}}}",
+            escaped_target,
+            compile_res.backend_used.unwrap_or(options.backend),
+            options.opt_level,
+            iterations,
+            warmup,
+            compile_ms,
+            binary_bytes,
+            median_ms,
+            iqr_ms,
+            min_ms,
+            max_ms
+        );
+    } else {
+        println!("Benchmark: {}", target_label);
+        println!(
+            "  compile: {:.2} ms  |  binary: {} bytes  |  backend: {:?} (-O{})",
+            compile_ms,
+            binary_bytes,
+            compile_res.backend_used.unwrap_or(options.backend),
+            options.opt_level
+        );
+        println!(
+            "  runtime ({} iters, {} warmup): median {:.3} ms  (IQR {:.3} ms, min {:.3} ms, max {:.3} ms)",
+            iterations, warmup, median_ms, iqr_ms, min_ms, max_ms
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_pkg_command(args: &[String]) -> ExitCode {
@@ -1870,6 +2424,12 @@ fn main() -> ExitCode {
     if subcmd == "test" {
         return run_test_command(&args[1..]);
     }
+    if subcmd == "bench" {
+        return run_bench_command(&args[1..]);
+    }
+    if subcmd == "doc" {
+        return run_doc_command(&args[1..]);
+    }
     if subcmd == "fmt" {
         return run_fmt_command(&args[1..]);
     }
@@ -1959,12 +2519,17 @@ fn main() -> ExitCode {
             continue;
         } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
             manifest_path_opt = Some(PathBuf::from(val));
-        } else if arg == "--format" {
+        } else if arg == "--json" {
+            render_options.format = OutputFormat::Json;
+        } else if arg == "--format" || arg == "--message-format" {
             if i + 1 >= args.len() {
-                eprintln!("error: `--format` requires a format argument (tty|compact|json|sarif)");
+                eprintln!(
+                    "error: `{}` requires a format argument (tty|human|compact|short|json|sarif)",
+                    arg
+                );
                 return ExitCode::FAILURE;
             }
-            match OutputFormat::parse(&args[i + 1]) {
+            match parse_message_format(&args[i + 1]) {
                 Ok(fmt) => render_options.format = fmt,
                 Err(e) => {
                     eprintln!("error: {}", e);
@@ -1973,8 +2538,11 @@ fn main() -> ExitCode {
             }
             i += 2;
             continue;
-        } else if let Some(val) = arg.strip_prefix("--format=") {
-            match OutputFormat::parse(val) {
+        } else if let Some(val) = arg
+            .strip_prefix("--format=")
+            .or_else(|| arg.strip_prefix("--message-format="))
+        {
+            match parse_message_format(val) {
                 Ok(fmt) => render_options.format = fmt,
                 Err(e) => {
                     eprintln!("error: {}", e);
@@ -2087,6 +2655,39 @@ fn main() -> ExitCode {
             continue;
         } else if let Some(val) = arg.strip_prefix("--linker=") {
             options.linker = Some(val.to_string());
+        } else if arg == "-l" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-l` requires a library name argument");
+                return ExitCode::FAILURE;
+            }
+            options.link_options.libs.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-l") {
+            options.link_options.libs.push(val.to_string());
+        } else if arg == "-L" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `-L` requires a library search path argument");
+                return ExitCode::FAILURE;
+            }
+            options
+                .link_options
+                .search_paths
+                .push(PathBuf::from(&args[i + 1]));
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-L") {
+            options.link_options.search_paths.push(PathBuf::from(val));
+        } else if arg == "--link-arg" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--link-arg` requires an argument");
+                return ExitCode::FAILURE;
+            }
+            options.link_options.extra_args.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--link-arg=") {
+            options.link_options.extra_args.push(val.to_string());
         } else if let Some(val) = arg.strip_prefix("--opt=") {
             explicit_opt = true;
             match val.parse::<u8>() {
@@ -2183,13 +2784,26 @@ fn main() -> ExitCode {
         return match subcmd {
             "check" => match check_package_with_options(&mp, &resolve_opts) {
                 Ok(timings) => {
+                    if matches!(render_options.format, OutputFormat::Json | OutputFormat::Sarif) {
+                        let manifest_src = std::fs::read_to_string(&mp).unwrap_or_default();
+                        let manifest_name = mp.display().to_string();
+                        print!(
+                            "{}",
+                            render_diagnostics_formatted(
+                                &manifest_name,
+                                &manifest_src,
+                                &[],
+                                &render_options
+                            )
+                        );
+                    }
                     if show_timings {
                         eprintln!("{}", timings.format_summary());
                     }
                     ExitCode::SUCCESS
                 }
                 Err(diags) => {
-                    print_manifest_diags(&mp, &diags);
+                    print_manifest_diags_formatted(&mp, &diags, &render_options, max_errors_per_file);
                     ExitCode::FAILURE
                 }
             },
@@ -2204,7 +2818,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(diags) => {
-                    print_manifest_diags(&mp, &diags);
+                    print_manifest_diags_formatted(&mp, &diags, &render_options, max_errors_per_file);
                     ExitCode::FAILURE
                 }
             },
@@ -2240,7 +2854,12 @@ fn main() -> ExitCode {
                         }
                     }
                     Err(diags) => {
-                        print_manifest_diags(&mp, &diags);
+                        print_manifest_diags_formatted(
+                            &mp,
+                            &diags,
+                            &render_options,
+                            max_errors_per_file,
+                        );
                         ExitCode::FAILURE
                     }
                 }

@@ -205,6 +205,35 @@ pub struct CodegenOptions {
     pub codegen_units: Option<usize>,
     /// Optional ThinLTO cache directory passed to supported linkers (`LLD`, `Mold`).
     pub thinlto_cache_dir: Option<PathBuf>,
+    /// External C/POSIX linker flags (`-L`, `-l`, `--link-arg`) for FFI interop.
+    pub link_options: LinkOptions,
+}
+
+/// External C/POSIX linker options (`-L`, `-l`, `--link-arg`) for FFI interop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkOptions {
+    pub search_paths: Vec<PathBuf>,
+    pub libs: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl LinkOptions {
+    pub fn is_empty(&self) -> bool {
+        self.search_paths.is_empty() && self.libs.is_empty() && self.extra_args.is_empty()
+    }
+
+    /// Appends `-L<dir>`, extra linker args, and `-l<lib>` in linker-friendly order.
+    pub fn apply_to_command(&self, cmd: &mut std::process::Command) {
+        for dir in &self.search_paths {
+            cmd.arg(format!("-L{}", dir.display()));
+        }
+        for arg in &self.extra_args {
+            cmd.arg(arg);
+        }
+        for lib in &self.libs {
+            cmd.arg(format!("-l{}", lib));
+        }
+    }
 }
 
 impl CodegenOptions {
@@ -227,6 +256,7 @@ impl Default for CodegenOptions {
             overflow_checks: None,
             codegen_units: None,
             thinlto_cache_dir: None,
+            link_options: LinkOptions::default(),
         }
     }
 }
@@ -340,6 +370,13 @@ pub fn compile_to_executable(
                     Span::dummy(),
                 ));
             }
+            if !options.link_options.is_empty() {
+                return Err(Diagnostic::error(
+                    "E0405",
+                    "native backend emits standalone ELF64 binaries without external linking; use `--backend=auto`, `--backend=c`, `--backend=cranelift`, or `--backend=llvm` when passing `-l`/`-L`/`--link-arg`",
+                    Span::dummy(),
+                ));
+            }
             Backend::Native
         }
         Backend::Cranelift => {
@@ -365,7 +402,7 @@ pub fn compile_to_executable(
             } else if uses_c_runtime_intrinsics(mir) {
                 Backend::C
             } else if options.opt_level == 0 {
-                if x86_64_backend::supports_program(mir) {
+                if options.link_options.is_empty() && x86_64_backend::supports_program(mir) {
                     Backend::Native
                 } else {
                     Backend::Cranelift
@@ -396,12 +433,13 @@ pub fn compile_to_executable(
                 None => resolve_linker(None)?,
             };
             emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = cranelift_backend::compile_via_cranelift(
+            let (codegen_us, link_us) = cranelift_backend::compile_via_cranelift_with_link_options(
                 mir,
                 output_path,
                 options.opt_level,
                 overflow_checks,
                 &resolved,
+                &options.link_options,
             )?;
             Ok(CodegenResult {
                 backend: Backend::Cranelift,
@@ -417,7 +455,7 @@ pub fn compile_to_executable(
                 None => resolve_linker(None)?,
             };
             emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = llvm_backend::compile_via_llvm(
+            let (codegen_us, link_us) = llvm_backend::compile_via_llvm_with_link_options(
                 mir,
                 output_path,
                 options.opt_level,
@@ -428,6 +466,7 @@ pub fn compile_to_executable(
                 &resolved,
                 options.codegen_units,
                 options.thinlto_cache_dir.as_deref(),
+                &options.link_options,
             )?;
             Ok(CodegenResult {
                 backend: Backend::Llvm,
@@ -443,7 +482,7 @@ pub fn compile_to_executable(
                 None => resolve_linker(None)?,
             };
             emit_fallback_warning_once(&resolved);
-            let (codegen_us, link_us) = c_backend::compile_via_c(
+            let (codegen_us, link_us) = c_backend::compile_via_c_with_link_options(
                 mir,
                 output_path,
                 options.opt_level,
@@ -452,6 +491,7 @@ pub fn compile_to_executable(
                 &resolved,
                 options.sanitizer,
                 options.codegen_units,
+                &options.link_options,
             )?;
             Ok(CodegenResult {
                 backend: Backend::C,

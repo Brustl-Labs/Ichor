@@ -2,11 +2,17 @@
  * runtime/ichor_rt.c
  * Pragmatic Native / Platform API Interop Bridge for Ichor.
  *
- * Provides a stable C11/POSIX ABI (`ichor_rt_*`) consumed via `extern "C"`
- * by Ichor's standard library (`std/sys/ffi.ichor`, `std/mem.ichor`,
- * `std/env.ichor`, `std/fs/file.ichor`, `std/io/stdio.ichor`, `std/process.ichor`)
+ * Single source of truth for the C11/POSIX ABI (`ichor_rt_*`) consumed via
+ * `extern "C"` by Ichor's standard library (`std/sys/ffi.ichor`, `std/mem.ichor`,
+ * `std/env/mod.ichor`, `std/env/raw.ichor`, `std/fs/mod.ichor`, `std/fs/file.ichor`,
+ * `std/io/stdio.ichor`, `std/process/mod.ichor`, `std/process/raw.ichor`),
+ * by Rust codegen (`c_backend.rs`, `llvm_backend.rs`, `sys_runtime_c.rs`),
  * and by the self-hosted `.ichor` compiler (`compiler/`).
  */
+
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,11 +27,16 @@
 
 static int ichor_rt_saved_argc = 0;
 static char** ichor_rt_saved_argv = NULL;
-static int64_t ichor_rt_saved_errno = 0;
+static _Thread_local int64_t ichor_rt_saved_errno = 0;
+static _Thread_local char ichor_rt_cwd_buf[4096];
 
 void ichor_rt_init_args(int argc, char** argv) {
     ichor_rt_saved_argc = argc;
     ichor_rt_saved_argv = argv;
+}
+
+void ichor_rt_set_last_errno(int64_t err) {
+    ichor_rt_saved_errno = err;
 }
 
 /* --- Memory & raw buffer interop --- */
@@ -63,6 +74,14 @@ int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx) {
 
 void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val) {
     ((int64_t*)(uintptr_t)ptr)[idx] = val;
+}
+
+uint64_t ichor_rt_read_u64(uint64_t ptr, int64_t idx) {
+    return ((const uint64_t*)(uintptr_t)ptr)[idx];
+}
+
+void ichor_rt_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {
+    ((uint64_t*)(uintptr_t)ptr)[idx] = val;
 }
 
 void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len) {
@@ -103,6 +122,15 @@ int64_t ichor_rt_argv_len(int64_t idx) {
     return (int64_t)strlen(arg);
 }
 
+uint64_t ichor_rt_argv_ptr(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)ichor_rt_saved_argc || ichor_rt_saved_argv == NULL) {
+        return 0;
+    }
+    const char* arg = ichor_rt_saved_argv[idx];
+    if (arg == NULL) return 0;
+    return (uint64_t)(uintptr_t)arg;
+}
+
 int64_t ichor_rt_argv_copy(int64_t idx, uint64_t dst, int64_t cap) {
     if (idx < 0 || idx >= (int64_t)ichor_rt_saved_argc || ichor_rt_saved_argv == NULL) {
         return -1;
@@ -125,6 +153,42 @@ int64_t ichor_rt_getenv_len(uint64_t name_ptr, int64_t name_len) {
     const char* val = getenv(key);
     if (val == NULL) return -1;
     return (int64_t)strlen(val);
+}
+
+uint64_t ichor_rt_getenv_ptr(uint64_t name_ptr, int64_t name_len) {
+    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096) return 0;
+    char key[4096];
+    memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
+    key[name_len] = '\0';
+    const char* val = getenv(key);
+    if (val == NULL) return 0;
+    return (uint64_t)(uintptr_t)val;
+}
+
+int64_t ichor_rt_setenv(uint64_t name_ptr, int64_t name_len, uint64_t val_ptr, int64_t val_len) {
+    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096 || val_len < 0) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    char key[4096];
+    memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
+    key[name_len] = '\0';
+    char* val = (char*)malloc((size_t)val_len + 1);
+    if (val == NULL) {
+        ichor_rt_saved_errno = ENOMEM;
+        return -ENOMEM;
+    }
+    if (val_ptr != 0 && val_len > 0) {
+        memcpy(val, (const void*)(uintptr_t)val_ptr, (size_t)val_len);
+    }
+    val[val_len] = '\0';
+    int rc = setenv(key, val, 1);
+    free(val);
+    if (rc != 0) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
+    }
+    return 0;
 }
 
 int64_t ichor_rt_getenv_copy(uint64_t name_ptr, int64_t name_len, uint64_t dst, int64_t cap) {
@@ -150,6 +214,22 @@ int64_t ichor_rt_getcwd(uint64_t dst, int64_t cap) {
         return -errno;
     }
     return (int64_t)strlen(res);
+}
+
+uint64_t ichor_rt_getcwd_ptr(void) {
+    if (getcwd(ichor_rt_cwd_buf, sizeof(ichor_rt_cwd_buf)) == NULL) {
+        ichor_rt_saved_errno = errno;
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)ichor_rt_cwd_buf;
+}
+
+int64_t ichor_rt_getcwd_len(void) {
+    if (getcwd(ichor_rt_cwd_buf, sizeof(ichor_rt_cwd_buf)) == NULL) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
+    }
+    return (int64_t)strlen(ichor_rt_cwd_buf);
 }
 
 /* --- Process lifecycle & native command execution --- */
@@ -261,6 +341,45 @@ int64_t ichor_rt_file_exists(uint64_t path_ptr, int64_t path_len) {
     struct stat st;
     if (stat(path_buf, &st) == 0 && S_ISREG(st.st_mode)) {
         return 1;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_path_exists(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) return 0;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    struct stat st;
+    return stat(path_buf, &st) == 0 ? 1 : 0;
+}
+
+int64_t ichor_rt_mkdir(uint64_t path_ptr, int64_t path_len, int64_t mode) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    if (mkdir(path_buf, (mode_t)(mode == 0 ? 0755 : mode)) < 0) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_remove(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    if (remove(path_buf) < 0) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
     }
     return 0;
 }

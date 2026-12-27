@@ -85,7 +85,8 @@ fn main() -> i64 {{
     let arg1_buf = mem_rt_alloc(arg1_len + 1);
     env_arg_copy(1, arg1_buf, arg1_len);
     let arg_ok = bytes_eq_cstr(arg1_buf, arg1_len, "ichor-arg-ok");
-    mem_rt_free(arg1_buf);
+    // SAFETY: `arg1_buf` was allocated above by `mem_rt_alloc` and is freed once.
+    unsafe {{ mem_rt_free(arg1_buf); }}
     if !arg_ok {{
         return 3;
     }}
@@ -98,7 +99,8 @@ fn main() -> i64 {{
     let env_buf = mem_rt_alloc(env_len + 1);
     env_get_cstr_copy("ICHOR_INTEROP_TEST_VAR", env_buf, env_len);
     let env_ok = bytes_eq_cstr(env_buf, env_len, "platform-bridge-42");
-    mem_rt_free(env_buf);
+    // SAFETY: `env_buf` was allocated above by `mem_rt_alloc` and is freed once.
+    unsafe {{ mem_rt_free(env_buf); }}
     if !env_ok {{
         return 5;
     }}
