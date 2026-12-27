@@ -61,7 +61,8 @@ fn fs_read_file(path_ptr: u64, path_len: i64) -> FileBytes {
         }
         total += n;
     }
-    mem_rt_write_u8(buf, total, 0);
+    // SAFETY: `total <= sz`, so `total` is within the `sz + 1` byte buffer `buf`.
+    unsafe { mem_rt_write_u8(buf, total, 0); }
     // SAFETY: Closing open descriptor `fd` after read completion.
     unsafe { ichor_rt_close(fd); }
     return FileBytes { ptr: buf, len: total, err: 0 };
@@ -100,6 +101,7 @@ fn fs_write_file_cstr(path: *const u8, data_ptr: u64, data_len: i64) -> i64 {
 
 fn fs_free_file_bytes(fb: FileBytes) {
     if fb.ptr != (0 as u64) {
-        mem_rt_free(fb.ptr);
+        // SAFETY: `fb.ptr` was allocated by `mem_rt_alloc` in `fs_read_file` and `fb` is consumed by value.
+        unsafe { mem_rt_free(fb.ptr); }
     }
 }

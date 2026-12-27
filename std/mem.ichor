@@ -1,5 +1,9 @@
 // std/mem.ichor
-// Pragmatic raw memory and buffer interop layer built on `std::sys::ffi`.
+// Raw memory and bounds-checked buffer interop layer built on `std::sys::ffi`.
+//
+// Raw pointer operations (`mem_rt_realloc`, `mem_rt_free`, `mem_rt_read_*`,
+// `mem_rt_write_*`, `mem_rt_copy`, `mem_rt_zero`) are explicitly marked `unsafe fn`
+// so callers must acknowledge pointer validity and bounds invariants.
 
 import std::sys::ffi;
 
@@ -8,42 +12,100 @@ fn mem_rt_alloc(size: i64) -> u64 {
     return unsafe { ichor_rt_alloc(size) };
 }
 
-fn mem_rt_realloc(ptr: u64, new_size: i64) -> u64 {
-    // SAFETY: Delegates to `realloc` via `ichor_rt_realloc` on a runtime-allocated pointer.
-    return unsafe { ichor_rt_realloc(ptr, new_size) };
+// SAFETY: Caller must pass either 0 or a live runtime-allocated pointer; pointer is invalidated on success.
+unsafe fn mem_rt_realloc(ptr: u64, new_size: i64) -> u64 {
+    return ichor_rt_realloc(ptr, new_size);
 }
 
-fn mem_rt_free(ptr: u64) {
-    // SAFETY: `ichor_rt_free` ignores NULL and frees a runtime-allocated buffer.
-    unsafe { ichor_rt_free(ptr); }
+// SAFETY: Caller must pass either 0 or a live runtime-allocated pointer not freed again afterwards.
+unsafe fn mem_rt_free(ptr: u64) {
+    ichor_rt_free(ptr);
 }
 
-fn mem_rt_read_u8(ptr: u64, idx: i64) -> i64 {
-    // SAFETY: Caller guarantees `ptr + idx` is within a valid allocated byte buffer.
-    return unsafe { ichor_rt_read_u8(ptr, idx) };
+// SAFETY: Caller guarantees `ptr + idx` is within a valid allocated byte buffer.
+unsafe fn mem_rt_read_u8(ptr: u64, idx: i64) -> i64 {
+    return ichor_rt_read_u8(ptr, idx);
 }
 
-fn mem_rt_write_u8(ptr: u64, idx: i64, val: i64) {
-    // SAFETY: Caller guarantees `ptr + idx` is within a valid writable byte buffer.
-    unsafe { ichor_rt_write_u8(ptr, idx, val); }
+// SAFETY: Caller guarantees `ptr + idx` is within a valid writable byte buffer.
+unsafe fn mem_rt_write_u8(ptr: u64, idx: i64, val: i64) {
+    ichor_rt_write_u8(ptr, idx, val);
 }
 
-fn mem_rt_read_i64(ptr: u64, idx: i64) -> i64 {
-    // SAFETY: Caller guarantees `ptr` is an aligned i64 buffer and `idx` is in-bounds.
-    return unsafe { ichor_rt_read_i64(ptr, idx) };
+// SAFETY: Caller guarantees `ptr` is an aligned i64 buffer and `idx` is in-bounds.
+unsafe fn mem_rt_read_i64(ptr: u64, idx: i64) -> i64 {
+    return ichor_rt_read_i64(ptr, idx);
 }
 
-fn mem_rt_write_i64(ptr: u64, idx: i64, val: i64) {
-    // SAFETY: Caller guarantees `ptr` is an aligned writable i64 buffer and `idx` is in-bounds.
-    unsafe { ichor_rt_write_i64(ptr, idx, val); }
+// SAFETY: Caller guarantees `ptr` is an aligned writable i64 buffer and `idx` is in-bounds.
+unsafe fn mem_rt_write_i64(ptr: u64, idx: i64, val: i64) {
+    ichor_rt_write_i64(ptr, idx, val);
 }
 
-fn mem_rt_copy(dst: u64, src: u64, len: i64) {
-    // SAFETY: `ichor_rt_memcpy` uses `memmove` and guards against NULL or `len <= 0`.
-    unsafe { ichor_rt_memcpy(dst, src, len); }
+// SAFETY: Caller guarantees `[dst, dst+len)` and `[src, src+len)` are valid memory ranges.
+unsafe fn mem_rt_copy(dst: u64, src: u64, len: i64) {
+    ichor_rt_memcpy(dst, src, len);
 }
 
-fn mem_rt_zero(dst: u64, len: i64) {
-    // SAFETY: `ichor_rt_memset` guards against NULL or `len <= 0`.
-    unsafe { ichor_rt_memset(dst, 0, len); }
+// SAFETY: Caller guarantees `[dst, dst+len)` is a valid writable memory range.
+unsafe fn mem_rt_zero(dst: u64, len: i64) {
+    ichor_rt_memset(dst, 0, len);
+}
+
+// Bounds-checked heap byte buffer wrapper over `ichor_rt_*`.
+struct RawBuf {
+    ptr: u64,
+    len: i64,
+}
+
+fn raw_buf_alloc(len: i64) -> RawBuf {
+    if len <= 0 {
+        return RawBuf { ptr: 0 as u64, len: 0 };
+    }
+    let p = mem_rt_alloc(len);
+    if p == (0 as u64) {
+        return RawBuf { ptr: 0 as u64, len: 0 };
+    }
+    return RawBuf { ptr: p, len: len };
+}
+
+fn raw_buf_free(buf: RawBuf) {
+    if buf.ptr != (0 as u64) {
+        // SAFETY: `buf.ptr` was allocated by `raw_buf_alloc` and `buf` is consumed by value.
+        unsafe { mem_rt_free(buf.ptr); }
+    }
+}
+
+fn raw_buf_read_u8(buf: &RawBuf, idx: i64) -> i64 {
+    if buf.ptr == (0 as u64) || idx < 0 || idx >= buf.len {
+        return -1;
+    }
+    // SAFETY: `buf.ptr` is non-null and `0 <= idx < buf.len`.
+    return unsafe { mem_rt_read_u8(buf.ptr, idx) };
+}
+
+fn raw_buf_write_u8(buf: &mut RawBuf, idx: i64, val: i64) -> bool {
+    if buf.ptr == (0 as u64) || idx < 0 || idx >= buf.len {
+        return false;
+    }
+    // SAFETY: `buf.ptr` is non-null and `0 <= idx < buf.len`.
+    unsafe { mem_rt_write_u8(buf.ptr, idx, val); }
+    return true;
+}
+
+fn raw_buf_read_i64(buf: &RawBuf, idx: i64) -> i64 {
+    if buf.ptr == (0 as u64) || idx < 0 || (idx + 1) * 8 > buf.len {
+        return 0;
+    }
+    // SAFETY: `buf.ptr` is non-null and `0 <= (idx + 1) * 8 <= buf.len`.
+    return unsafe { mem_rt_read_i64(buf.ptr, idx) };
+}
+
+fn raw_buf_write_i64(buf: &mut RawBuf, idx: i64, val: i64) -> bool {
+    if buf.ptr == (0 as u64) || idx < 0 || (idx + 1) * 8 > buf.len {
+        return false;
+    }
+    // SAFETY: `buf.ptr` is non-null and `0 <= (idx + 1) * 8 <= buf.len`.
+    unsafe { mem_rt_write_i64(buf.ptr, idx, val); }
+    return true;
 }
