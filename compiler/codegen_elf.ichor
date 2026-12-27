@@ -29,10 +29,13 @@ fn elf_push_u64(b: &mut ByteBuf, v: i64) {
 }
 
 fn elf_patch_u32(b: &mut ByteBuf, off: i64, v: i64) {
-    mem_rt_write_u8(b.ptr, off, v & 255);
-    mem_rt_write_u8(b.ptr, off + 1, (v >> 8) & 255);
-    mem_rt_write_u8(b.ptr, off + 2, (v >> 16) & 255);
-    mem_rt_write_u8(b.ptr, off + 3, (v >> 24) & 255);
+    // SAFETY: Caller passes a valid 4-byte patch offset within the emitted ELF buffer `b`.
+    unsafe {
+        mem_rt_write_u8(b.ptr, off, v & 255);
+        mem_rt_write_u8(b.ptr, off + 1, (v >> 8) & 255);
+        mem_rt_write_u8(b.ptr, off + 2, (v >> 16) & 255);
+        mem_rt_write_u8(b.ptr, off + 3, (v >> 24) & 255);
+    }
 }
 
 fn elf_patch_u64(b: &mut ByteBuf, off: i64, v: i64) {

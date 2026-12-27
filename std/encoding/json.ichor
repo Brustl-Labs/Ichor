@@ -1,6 +1,6 @@
 // std/encoding/json.ichor
-// Zero-copy JSON serializer, streaming field reader, and ASCII byte-buffer helpers
-// built on std::bytes::{BytesMut, Slice, Cursor}.
+// Zero-copy JSON serializer, streaming field reader, RFC 8259 validator,
+// and ASCII byte-buffer helpers built on std::bytes::{BytesMut, Slice, Cursor}.
 
 import std::alloc::allocator;
 import std::bytes::slice;
@@ -22,6 +22,12 @@ fn slice_eq_ignore_ascii_case(a: &Slice, b: &Slice) -> bool {
     if a.len != b.len {
         return false;
     }
+    if a.len <= 0 {
+        return true;
+    }
+    if a.ptr == (0 as u64) || b.ptr == (0 as u64) {
+        return false;
+    }
     let mut i = 0;
     while i < a.len {
         if ascii_to_lower(buf_read_u8(a.ptr, i)) != ascii_to_lower(buf_read_u8(b.ptr, i)) {
@@ -33,6 +39,9 @@ fn slice_eq_ignore_ascii_case(a: &Slice, b: &Slice) -> bool {
 }
 
 fn slice_trim_ascii_ws(s: &Slice) -> Slice {
+    if s.len <= 0 || s.ptr == (0 as u64) {
+        return slice_empty();
+    }
     let mut start = 0;
     let mut end = s.len;
     while start < end {
@@ -56,7 +65,7 @@ fn slice_trim_ascii_ws(s: &Slice) -> Slice {
 
 fn slice_parse_i64(s: &Slice) -> OptionI64 {
     let t = slice_trim_ascii_ws(s);
-    if t.len <= 0 {
+    if t.len <= 0 || t.ptr == (0 as u64) {
         return none_i64();
     }
     let mut i = 0;
@@ -71,19 +80,33 @@ fn slice_parse_i64(s: &Slice) -> OptionI64 {
     if i >= t.len {
         return none_i64();
     }
-    let mut acc = 0;
+    let max_pos = 9223372036854775807 as u64;
+    let mut limit = max_pos;
+    if neg {
+        limit = max_pos + (1 as u64);
+    }
+    let ten = 10 as u64;
+    let mut acc = 0 as u64;
     while i < t.len {
         let ch = buf_read_u8(t.ptr, i);
         if ch < 48 || ch > 57 {
             return none_i64();
         }
-        acc = acc * 10 + (ch - 48);
+        let d = (ch - 48) as u64;
+        if acc > (limit - d) / ten {
+            return none_i64();
+        }
+        acc = acc * ten + d;
         i += 1;
     }
     if neg {
-        return some_i64(0 - acc);
+        if acc == max_pos + (1 as u64) {
+            // Overflow-safe construction of i64::MIN (-9223372036854775808).
+            return some_i64((0 - 9223372036854775807) - 1);
+        }
+        return some_i64(0 - (acc as i64));
     }
-    return some_i64(acc);
+    return some_i64(acc as i64);
 }
 
 fn buf_put_ascii2(b: &mut BytesMut, c0: i64, c1: i64) -> i64 {
@@ -108,22 +131,25 @@ fn buf_put_crlf(b: &mut BytesMut) -> i64 {
     return buf_put_ascii2(&mut *b, 13, 10);
 }
 
-fn buf_put_i64_dec(b: &mut BytesMut, val: i64) -> i64 {
-    if val == 0 {
+fn buf_put_hex_nibble(b: &mut BytesMut, nibble: i64) -> i64 {
+    let n = nibble & 15;
+    if n < 10 {
+        return bytes_mut_put_u8(&mut *b, 48 + n);
+    }
+    return bytes_mut_put_u8(&mut *b, 87 + n); // 'a'..'f'
+}
+
+fn buf_put_u64_dec(b: &mut BytesMut, val: u64) -> i64 {
+    if val == (0 as u64) {
         return bytes_mut_put_u8(&mut *b, 48);
     }
-    let mut v = val;
-    if v < 0 {
-        if bytes_mut_put_u8(&mut *b, 45) != 0 {
-            return -1;
-        }
-        v = 0 - v;
-    }
+    let mut mag = val;
     let mut digits: [i64; 24] = [0; 24];
     let mut count = 0;
-    while v > 0 && count < 24 {
-        digits[count] = 48 + (v % 10);
-        v = v / 10;
+    let ten = 10 as u64;
+    while mag > (0 as u64) && count < 24 {
+        digits[count] = 48 + ((mag % ten) as i64);
+        mag = mag / ten;
         count += 1;
     }
     let mut i = count - 1;
@@ -134,6 +160,155 @@ fn buf_put_i64_dec(b: &mut BytesMut, val: i64) -> i64 {
         i -= 1;
     }
     return 0;
+}
+
+fn buf_put_i64_dec(b: &mut BytesMut, val: i64) -> i64 {
+    if val == 0 {
+        return bytes_mut_put_u8(&mut *b, 48);
+    }
+    let mut mag = 0 as u64;
+    if val < 0 {
+        if bytes_mut_put_u8(&mut *b, 45) != 0 {
+            return -1;
+        }
+        // Overflow-safe magnitude computation for i64::MIN (-9223372036854775808).
+        mag = ((0 - (val + 1)) as u64) + (1 as u64);
+    } else {
+        mag = val as u64;
+    }
+    return buf_put_u64_dec(&mut *b, mag);
+}
+
+// Formats a finite f64 in RFC 8259 decimal or scientific notation.
+// Returns -1 on NaN, Infinity, or buffer allocation failure.
+fn buf_put_f64(b: &mut BytesMut, val: f64) -> i64 {
+    // Reject NaN and +/-Infinity (IEEE 754: x - x == 0.0 iff x is finite).
+    if (val - val) != 0.0 {
+        return -1;
+    }
+    if val == 0.0 {
+        return buf_put_ascii3(&mut *b, 48, 46, 48); // "0.0"
+    }
+    let mut v = val;
+    if v < 0.0 {
+        if bytes_mut_put_u8(&mut *b, 45) != 0 {
+            return -1;
+        }
+        v = 0.0 - v;
+    }
+
+    // Normalize v into [1.0, 10.0) while tracking base-10 exponent.
+    let mut exp10 = 0;
+    while v >= 10000000000000000.0 {
+        v = v / 10000000000000000.0;
+        exp10 += 16;
+    }
+    while v >= 100000000.0 {
+        v = v / 100000000.0;
+        exp10 += 8;
+    }
+    while v >= 10000.0 {
+        v = v / 10000.0;
+        exp10 += 4;
+    }
+    while v >= 10.0 {
+        v = v / 10.0;
+        exp10 += 1;
+    }
+    while v < 0.0000000000000001 {
+        v = v * 10000000000000000.0;
+        exp10 -= 16;
+    }
+    while v < 0.00000001 {
+        v = v * 100000000.0;
+        exp10 -= 8;
+    }
+    while v < 0.0001 {
+        v = v * 10000.0;
+        exp10 -= 4;
+    }
+    while v < 1.0 {
+        v = v * 10.0;
+        exp10 -= 1;
+    }
+
+    // Extract 15 significant decimal digits with round-to-nearest.
+    let scale = 100000000000000.0;
+    let mut sig = (v * scale + 0.5) as u64;
+    let overflow_bound = 1000000000000000 as u64;
+    let ten = 10 as u64;
+    if sig >= overflow_bound {
+        sig = sig / ten;
+        exp10 += 1;
+    }
+
+    // Unpack digits in most-significant-first order.
+    let mut digs: [i64; 16] = [0; 16];
+    let mut idx = 14;
+    let mut tmp = sig;
+    while idx >= 0 {
+        digs[idx] = 48 + ((tmp % ten) as i64);
+        tmp = tmp / ten;
+        idx -= 1;
+    }
+    let mut sig_len = 15;
+    while sig_len > 1 && digs[sig_len - 1] == 48 {
+        sig_len -= 1;
+    }
+
+    // Use fixed decimal for moderate exponents, scientific notation otherwise.
+    if exp10 >= -4 && exp10 < 15 {
+        if exp10 >= 0 {
+            let int_digits = exp10 + 1;
+            let mut i = 0;
+            while i < int_digits {
+                let d = if i < sig_len { digs[i] } else { 48 };
+                if bytes_mut_put_u8(&mut *b, d) != 0 { return -1; }
+                i += 1;
+            }
+            if sig_len > int_digits {
+                if bytes_mut_put_u8(&mut *b, 46) != 0 { return -1; } // '.'
+                while i < sig_len {
+                    if bytes_mut_put_u8(&mut *b, digs[i]) != 0 { return -1; }
+                    i += 1;
+                }
+            } else {
+                if buf_put_ascii2(&mut *b, 46, 48) != 0 { return -1; } // ".0"
+            }
+            return 0;
+        }
+        // -4 <= exp10 < 0 -> "0." + leading zeros + significant digits
+        if buf_put_ascii2(&mut *b, 48, 46) != 0 { return -1; } // "0."
+        let mut z = 0;
+        let zeros = (0 - exp10) - 1;
+        while z < zeros {
+            if bytes_mut_put_u8(&mut *b, 48) != 0 { return -1; }
+            z += 1;
+        }
+        let mut i = 0;
+        while i < sig_len {
+            if bytes_mut_put_u8(&mut *b, digs[i]) != 0 { return -1; }
+            i += 1;
+        }
+        return 0;
+    }
+
+    // Scientific notation: d[.dddd]e[+-]exp
+    if bytes_mut_put_u8(&mut *b, digs[0]) != 0 { return -1; }
+    if sig_len > 1 {
+        if bytes_mut_put_u8(&mut *b, 46) != 0 { return -1; } // '.'
+        let mut i = 1;
+        while i < sig_len {
+            if bytes_mut_put_u8(&mut *b, digs[i]) != 0 { return -1; }
+            i += 1;
+        }
+    }
+    if bytes_mut_put_u8(&mut *b, 101) != 0 { return -1; } // 'e'
+    if exp10 >= 0 {
+        if bytes_mut_put_u8(&mut *b, 43) != 0 { return -1; } // '+'
+        return buf_put_i64_dec(&mut *b, exp10);
+    }
+    return buf_put_i64_dec(&mut *b, exp10);
 }
 
 // ============================================================================
@@ -183,25 +358,46 @@ fn json_put_comma(w: &mut JsonWriter) -> i64 {
     return bytes_mut_put_u8(&mut w.buf, 44); // ','
 }
 
+// RFC 8259 string writer: escapes '"', '\', and all control chars 0x00..0x1F,
+// while bulk-copying unescaped runs with bytes_mut_put_slice.
 fn json_put_string_slice(w: &mut JsonWriter, s: &Slice) -> i64 {
     if bytes_mut_put_u8(&mut w.buf, 34) != 0 { return -1; } // '"'
-    let mut i = 0;
-    while i < s.len {
-        let ch = buf_read_u8(s.ptr, i);
-        if ch == 34 || ch == 92 {
-            // Escape '"' and '\'
-            if bytes_mut_put_u8(&mut w.buf, 92) != 0 { return -1; }
-            if bytes_mut_put_u8(&mut w.buf, ch) != 0 { return -1; }
-        } else if ch == 10 {
-            if buf_put_ascii2(&mut w.buf, 92, 110) != 0 { return -1; } // \n
-        } else if ch == 13 {
-            if buf_put_ascii2(&mut w.buf, 92, 114) != 0 { return -1; } // \r
-        } else if ch == 9 {
-            if buf_put_ascii2(&mut w.buf, 92, 116) != 0 { return -1; } // \t
-        } else {
-            if bytes_mut_put_u8(&mut w.buf, ch) != 0 { return -1; }
+    if s.len > 0 && s.ptr != (0 as u64) {
+        let mut run_start = 0;
+        let mut i = 0;
+        while i < s.len {
+            let ch = buf_read_u8(s.ptr, i);
+            if ch == 34 || ch == 92 || ch < 32 {
+                if i > run_start {
+                    let chunk = slice_subslice(s, run_start, i);
+                    if bytes_mut_put_slice(&mut w.buf, &chunk) != 0 { return -1; }
+                }
+                if ch == 34 || ch == 92 {
+                    if buf_put_ascii2(&mut w.buf, 92, ch) != 0 { return -1; }
+                } else if ch == 8 {
+                    if buf_put_ascii2(&mut w.buf, 92, 98) != 0 { return -1; } // \b
+                } else if ch == 12 {
+                    if buf_put_ascii2(&mut w.buf, 92, 102) != 0 { return -1; } // \f
+                } else if ch == 10 {
+                    if buf_put_ascii2(&mut w.buf, 92, 110) != 0 { return -1; } // \n
+                } else if ch == 13 {
+                    if buf_put_ascii2(&mut w.buf, 92, 114) != 0 { return -1; } // \r
+                } else if ch == 9 {
+                    if buf_put_ascii2(&mut w.buf, 92, 116) != 0 { return -1; } // \t
+                } else {
+                    // Other control characters 0x00..0x1F -> \u00XX
+                    if buf_put_ascii4(&mut w.buf, 92, 117, 48, 48) != 0 { return -1; }
+                    if buf_put_hex_nibble(&mut w.buf, (ch >> 4) & 15) != 0 { return -1; }
+                    if buf_put_hex_nibble(&mut w.buf, ch & 15) != 0 { return -1; }
+                }
+                run_start = i + 1;
+            }
+            i += 1;
         }
-        i += 1;
+        if run_start < s.len {
+            let tail = slice_subslice(s, run_start, s.len);
+            if bytes_mut_put_slice(&mut w.buf, &tail) != 0 { return -1; }
+        }
     }
     return bytes_mut_put_u8(&mut w.buf, 34); // '"'
 }
@@ -213,6 +409,10 @@ fn json_put_key(w: &mut JsonWriter, key: &Slice) -> i64 {
 
 fn json_put_i64(w: &mut JsonWriter, val: i64) -> i64 {
     return buf_put_i64_dec(&mut w.buf, val);
+}
+
+fn json_put_f64(w: &mut JsonWriter, val: f64) -> i64 {
+    return buf_put_f64(&mut w.buf, val);
 }
 
 fn json_put_bool(w: &mut JsonWriter, val: bool) -> i64 {
@@ -228,7 +428,7 @@ fn json_put_null(w: &mut JsonWriter) -> i64 {
 }
 
 // ============================================================================
-// Zero-Copy JSON Object Field Reader
+// Zero-Copy JSON Reader, Error Reporting, Unescaping, Float & RFC 8259 Validator
 // ============================================================================
 
 fn json_kind_none() -> i64 { return 0; }
@@ -239,21 +439,95 @@ fn json_kind_null() -> i64 { return 4; }
 fn json_kind_object() -> i64 { return 5; }
 fn json_kind_array() -> i64 { return 6; }
 
+fn json_max_depth() -> i64 { return 64; }
+
+fn json_err_ok() -> i64 { return 0; }
+fn json_err_eof() -> i64 { return 1; }
+fn json_err_syntax() -> i64 { return 2; }
+fn json_err_mismatch() -> i64 { return 3; }
+fn json_err_depth() -> i64 { return 4; }
+fn json_err_escape() -> i64 { return 5; }
+fn json_err_number() -> i64 { return 6; }
+fn json_err_bool() -> i64 { return 7; }
+fn json_err_trailing() -> i64 { return 8; }
+
+struct JsonError {
+    code: i64,
+    offset: i64,
+}
+
+fn json_error_ok() -> JsonError {
+    return JsonError { code: 0, offset: 0 };
+}
+
+fn json_error(code: i64, offset: i64) -> JsonError {
+    return JsonError { code: code, offset: offset };
+}
+
+struct JsonScanResult {
+    end: i64,
+    err: i64,
+    err_pos: i64,
+}
+
+struct JsonBoolResult {
+    found: bool,
+    value: bool,
+    err: i64,
+    err_pos: i64,
+}
+
+struct OptionF64 {
+    found: bool,
+    value: f64,
+    err: i64,
+    err_pos: i64,
+}
+
 struct JsonField {
     found: bool,
     kind: i64,
     raw: Slice,
+    err: i64,
+    err_pos: i64,
 }
 
 fn json_field_not_found() -> JsonField {
-    return JsonField { found: false, kind: 0, raw: slice_empty() };
+    return JsonField {
+        found: false,
+        kind: 0,
+        raw: slice_empty(),
+        err: 0,
+        err_pos: 0,
+    };
+}
+
+fn json_field_error(code: i64, offset: i64) -> JsonField {
+    return JsonField {
+        found: false,
+        kind: 0,
+        raw: slice_empty(),
+        err: code,
+        err_pos: offset,
+    };
+}
+
+fn json_is_ws(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13;
+}
+
+fn json_is_delim(ch: i64) -> bool {
+    return ch == 44 || ch == 125 || ch == 93 || json_is_ws(ch);
 }
 
 fn json_skip_ws(doc: &Slice, pos: i64) -> i64 {
+    if doc.len <= 0 || doc.ptr == (0 as u64) || pos < 0 {
+        return doc.len;
+    }
     let mut i = pos;
     while i < doc.len {
         let ch = buf_read_u8(doc.ptr, i);
-        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+        if json_is_ws(ch) {
             i += 1;
         } else {
             break;
@@ -262,66 +536,586 @@ fn json_skip_ws(doc: &Slice, pos: i64) -> i64 {
     return i;
 }
 
-fn json_scan_string_end(doc: &Slice, open_quote: i64) -> i64 {
-    let mut i = open_quote + 1;
-    while i < doc.len {
-        let ch = buf_read_u8(doc.ptr, i);
-        if ch == 92 {
-            i += 2;
-            continue;
-        }
-        if ch == 34 {
-            return i + 1;
-        }
-        i += 1;
-    }
+fn json_hex_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48; }
+    if ch >= 65 && ch <= 70 { return ch - 55; }
+    if ch >= 97 && ch <= 102 { return ch - 87; }
     return -1;
 }
 
-fn json_scan_value_end(doc: &Slice, start: i64) -> i64 {
-    if start >= doc.len {
+fn json_parse_hex4(doc: &Slice, pos: i64) -> i64 {
+    if pos < 0 || pos + 4 > doc.len || doc.ptr == (0 as u64) {
         return -1;
+    }
+    let d0 = json_hex_digit(buf_read_u8(doc.ptr, pos));
+    let d1 = json_hex_digit(buf_read_u8(doc.ptr, pos + 1));
+    let d2 = json_hex_digit(buf_read_u8(doc.ptr, pos + 2));
+    let d3 = json_hex_digit(buf_read_u8(doc.ptr, pos + 3));
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+        return -1;
+    }
+    return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3;
+}
+
+fn json_put_utf8_codepoint(out: &mut BytesMut, cp: i64) -> i64 {
+    if cp < 0 || cp > 1114111 {
+        return -1;
+    }
+    if cp < 128 {
+        return bytes_mut_put_u8(&mut *out, cp);
+    }
+    if cp < 2048 {
+        let b0 = 192 | ((cp >> 6) & 31);
+        let b1 = 128 | (cp & 63);
+        return buf_put_ascii2(&mut *out, b0, b1);
+    }
+    if cp < 65536 {
+        let b0 = 224 | ((cp >> 12) & 15);
+        let b1 = 128 | ((cp >> 6) & 63);
+        let b2 = 128 | (cp & 63);
+        return buf_put_ascii3(&mut *out, b0, b1, b2);
+    }
+    let b0 = 240 | ((cp >> 18) & 7);
+    let b1 = 128 | ((cp >> 12) & 63);
+    let b2 = 128 | ((cp >> 6) & 63);
+    let b3 = 128 | (cp & 63);
+    return buf_put_ascii4(&mut *out, b0, b1, b2, b3);
+}
+
+fn json_scan_string_end_checked(doc: &Slice, open_quote: i64) -> JsonScanResult {
+    if doc.ptr == (0 as u64) || open_quote < 0 || open_quote >= doc.len {
+        return JsonScanResult { end: -1, err: json_err_eof(), err_pos: open_quote };
+    }
+    if buf_read_u8(doc.ptr, open_quote) != 34 {
+        return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: open_quote };
+    }
+    let mut i = open_quote + 1;
+    while i < doc.len {
+        let ch = buf_read_u8(doc.ptr, i);
+        if ch == 34 {
+            return JsonScanResult { end: i + 1, err: 0, err_pos: 0 };
+        }
+        if ch < 32 {
+            // RFC 8259 forbids unescaped control characters (0x00..0x1F) in strings.
+            return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: i };
+        }
+        if ch == 92 {
+            if i + 1 >= doc.len {
+                return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i };
+            }
+            let esc = buf_read_u8(doc.ptr, i + 1);
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                i += 2;
+                continue;
+            }
+            if esc == 117 {
+                // \uXXXX
+                let u1 = json_parse_hex4(doc, i + 2);
+                if u1 < 0 {
+                    return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i };
+                }
+                i += 6;
+                // Validate UTF-16 surrogate pairs (high: 0xD800..0xDBFF, low: 0xDC00..0xDFFF)
+                if u1 >= 55296 && u1 <= 56319 {
+                    if i + 6 > doc.len || buf_read_u8(doc.ptr, i) != 92 || buf_read_u8(
+                        doc.ptr,
+                        i + 1
+                    ) != 117 {
+                        return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i - 6 };
+                    }
+                    let u2 = json_parse_hex4(doc, i + 2);
+                    if u2 < 56320 || u2 > 57343 {
+                        return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i };
+                    }
+                    i += 6;
+                } else if u1 >= 56320 && u1 <= 57343 {
+                    return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i - 6 };
+                }
+                continue;
+            }
+            return JsonScanResult { end: -1, err: json_err_escape(), err_pos: i };
+        }
+        i += 1;
+    }
+    return JsonScanResult { end: -1, err: json_err_eof(), err_pos: doc.len };
+}
+
+fn json_scan_string_end(doc: &Slice, open_quote: i64) -> i64 {
+    let res = json_scan_string_end_checked(doc, open_quote);
+    return res.end;
+}
+
+// Decodes a quoted JSON string (including \uXXXX and UTF-16 surrogate pairs) into `out`.
+// Bulk-copies unescaped runs with bytes_mut_put_slice.
+fn json_unescape_string(raw: &Slice, out: &mut BytesMut) -> JsonError {
+    if raw.len < 2 || raw.ptr == (0 as u64) {
+        return json_error(json_err_syntax(), 0);
+    }
+    if buf_read_u8(raw.ptr, 0) != 34 {
+        return json_error(json_err_syntax(), 0);
+    }
+    if buf_read_u8(raw.ptr, raw.len - 1) != 34 {
+        return json_error(json_err_eof(), raw.len);
+    }
+    let end = raw.len - 1;
+    let mut run_start = 1;
+    let mut i = 1;
+    while i < end {
+        let ch = buf_read_u8(raw.ptr, i);
+        if ch < 32 {
+            return json_error(json_err_syntax(), i);
+        }
+        if ch == 34 {
+            return json_error(json_err_syntax(), i);
+        }
+        if ch == 92 {
+            if i > run_start {
+                let chunk = slice_subslice(raw, run_start, i);
+                if bytes_mut_put_slice(&mut *out, &chunk) != 0 {
+                    return json_error(json_err_syntax(), i);
+                }
+            }
+            if i + 1 >= end {
+                return json_error(json_err_escape(), i);
+            }
+            let esc = buf_read_u8(raw.ptr, i + 1);
+            if esc == 34 || esc == 92 || esc == 47 {
+                if bytes_mut_put_u8(&mut *out, esc) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 98 {
+                if bytes_mut_put_u8(&mut *out, 8) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 102 {
+                if bytes_mut_put_u8(&mut *out, 12) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 110 {
+                if bytes_mut_put_u8(&mut *out, 10) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 114 {
+                if bytes_mut_put_u8(&mut *out, 13) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 116 {
+                if bytes_mut_put_u8(&mut *out, 9) != 0 { return json_error(json_err_syntax(), i); }
+                i += 2;
+                run_start = i;
+                continue;
+            }
+            if esc == 117 {
+                if i + 6 > end {
+                    return json_error(json_err_escape(), i);
+                }
+                let u1 = json_parse_hex4(raw, i + 2);
+                if u1 < 0 {
+                    return json_error(json_err_escape(), i);
+                }
+                i += 6;
+                if u1 >= 55296 && u1 <= 56319 {
+                    if i + 6 > end || buf_read_u8(raw.ptr, i) != 92 || buf_read_u8(raw.ptr, i + 1) != 117 {
+                        return json_error(json_err_escape(), i - 6);
+                    }
+                    let u2 = json_parse_hex4(raw, i + 2);
+                    if u2 < 56320 || u2 > 57343 {
+                        return json_error(json_err_escape(), i);
+                    }
+                    let cp = 65536 + (((u1 - 55296) << 10) | (u2 - 56320));
+                    if json_put_utf8_codepoint(&mut *out, cp) != 0 {
+                        return json_error(json_err_escape(), i);
+                    }
+                    i += 6;
+                } else if u1 >= 56320 && u1 <= 57343 {
+                    return json_error(json_err_escape(), i - 6);
+                } else {
+                    if json_put_utf8_codepoint(&mut *out, u1) != 0 {
+                        return json_error(json_err_escape(), i - 6);
+                    }
+                }
+                run_start = i;
+                continue;
+            }
+            return json_error(json_err_escape(), i);
+        }
+        i += 1;
+    }
+    if run_start < end {
+        let tail = slice_subslice(raw, run_start, end);
+        if bytes_mut_put_slice(&mut *out, &tail) != 0 {
+            return json_error(json_err_syntax(), run_start);
+        }
+    }
+    return json_error_ok();
+}
+
+// Validates RFC 8259 number syntax starting at `start` and returns its end offset.
+fn json_scan_number_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
+    if doc.ptr == (0 as u64) || start < 0 || start >= doc.len {
+        return JsonScanResult { end: -1, err: json_err_number(), err_pos: start };
+    }
+    let mut i = start;
+    if buf_read_u8(doc.ptr, i) == 45 { // '-'
+        i += 1;
+        if i >= doc.len {
+            return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+        }
+    }
+    let first = buf_read_u8(doc.ptr, i);
+    if first == 48 { // '0' -> cannot be followed by another digit
+        i += 1;
+        if i < doc.len {
+            let next_c = buf_read_u8(doc.ptr, i);
+            if next_c >= 48 && next_c <= 57 {
+                return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+            }
+        }
+    } else if first >= 49 && first <= 57 {
+        i += 1;
+        while i < doc.len {
+            let c = buf_read_u8(doc.ptr, i);
+            if c >= 48 && c <= 57 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+    }
+
+    // Optional fractional part: '.' [0-9]+
+    if i < doc.len && buf_read_u8(doc.ptr, i) == 46 {
+        i += 1;
+        if i >= doc.len {
+            return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+        }
+        let f0 = buf_read_u8(doc.ptr, i);
+        if f0 < 48 || f0 > 57 {
+            return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+        }
+        i += 1;
+        while i < doc.len {
+            let c = buf_read_u8(doc.ptr, i);
+            if c >= 48 && c <= 57 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Optional exponent part: ('e' | 'E') ('+' | '-')? [0-9]+
+    if i < doc.len && (buf_read_u8(doc.ptr, i) == 101 || buf_read_u8(doc.ptr, i) == 69) {
+        i += 1;
+        if i < doc.len && (buf_read_u8(doc.ptr, i) == 43 || buf_read_u8(doc.ptr, i) == 45) {
+            i += 1;
+        }
+        if i >= doc.len {
+            return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+        }
+        let e0 = buf_read_u8(doc.ptr, i);
+        if e0 < 48 || e0 > 57 {
+            return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+        }
+        i += 1;
+        while i < doc.len {
+            let c = buf_read_u8(doc.ptr, i);
+            if c >= 48 && c <= 57 {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if i < doc.len && !json_is_delim(buf_read_u8(doc.ptr, i)) {
+        return JsonScanResult { end: -1, err: json_err_number(), err_pos: i };
+    }
+    return JsonScanResult { end: i, err: 0, err_pos: 0 };
+}
+
+fn json_scan_primitive_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
+    let ch = buf_read_u8(doc.ptr, start);
+    if ch == 116 { // 't' -> "true"
+        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 114 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 1 };
+        }
+        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 117 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 2 };
+        }
+        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 101 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 3 };
+        }
+        if start + 4 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 4)) {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 4 };
+        }
+        return JsonScanResult { end: start + 4, err: 0, err_pos: 0 };
+    }
+    if ch == 102 { // 'f' -> "false"
+        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 97 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 1 };
+        }
+        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 108 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 2 };
+        }
+        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 115 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 3 };
+        }
+        if start + 4 >= doc.len || buf_read_u8(doc.ptr, start + 4) != 101 {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 4 };
+        }
+        if start + 5 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 5)) {
+            return JsonScanResult { end: -1, err: json_err_bool(), err_pos: start + 5 };
+        }
+        return JsonScanResult { end: start + 5, err: 0, err_pos: 0 };
+    }
+    if ch == 110 { // 'n' -> "null"
+        if start + 1 >= doc.len || buf_read_u8(doc.ptr, start + 1) != 117 {
+            return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 1 };
+        }
+        if start + 2 >= doc.len || buf_read_u8(doc.ptr, start + 2) != 108 {
+            return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 2 };
+        }
+        if start + 3 >= doc.len || buf_read_u8(doc.ptr, start + 3) != 108 {
+            return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 3 };
+        }
+        if start + 4 < doc.len && !json_is_delim(buf_read_u8(doc.ptr, start + 4)) {
+            return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start + 4 };
+        }
+        return JsonScanResult { end: start + 4, err: 0, err_pos: 0 };
+    }
+    if ch == 45 || (ch >= 48 && ch <= 57) {
+        return json_scan_number_end_checked(doc, start);
+    }
+    return JsonScanResult { end: -1, err: json_err_syntax(), err_pos: start };
+}
+
+// Scans a JSON value with an explicit bracket stack (max depth 64) and strict matching.
+fn json_scan_value_end_checked(doc: &Slice, start: i64) -> JsonScanResult {
+    if doc.ptr == (0 as u64) || start < 0 || start >= doc.len {
+        return JsonScanResult { end: -1, err: json_err_eof(), err_pos: start };
     }
     let ch = buf_read_u8(doc.ptr, start);
     if ch == 34 {
-        return json_scan_string_end(doc, start);
+        return json_scan_string_end_checked(doc, start);
     }
     if ch == 123 || ch == 91 {
+        let mut stack: [i64; 64] = [0; 64];
         let mut depth = 0;
         let mut i = start;
         while i < doc.len {
             let c = buf_read_u8(doc.ptr, i);
             if c == 34 {
-                let next_i = json_scan_string_end(doc, i);
-                if next_i < 0 { return -1; }
-                i = next_i;
+                let sres = json_scan_string_end_checked(doc, i);
+                if sres.err != 0 {
+                    return sres;
+                }
+                i = sres.end;
                 continue;
             }
-            if c == 123 || c == 91 {
+            if c == 123 {
+                if depth >= json_max_depth() {
+                    return JsonScanResult { end: -1, err: json_err_depth(), err_pos: i };
+                }
+                stack[depth] = 125; // expect '}'
+                depth += 1;
+            } else if c == 91 {
+                if depth >= json_max_depth() {
+                    return JsonScanResult { end: -1, err: json_err_depth(), err_pos: i };
+                }
+                stack[depth] = 93; // expect ']'
                 depth += 1;
             } else if c == 125 || c == 93 {
+                if depth <= 0 || stack[depth - 1] != c {
+                    return JsonScanResult { end: -1, err: json_err_mismatch(), err_pos: i };
+                }
                 depth -= 1;
                 if depth == 0 {
-                    return i + 1;
+                    return JsonScanResult { end: i + 1, err: 0, err_pos: 0 };
                 }
             }
             i += 1;
         }
-        return -1;
+        return JsonScanResult { end: -1, err: json_err_eof(), err_pos: doc.len };
     }
-    let mut i = start;
-    while i < doc.len {
-        let c = buf_read_u8(doc.ptr, i);
-        if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
-            return i;
+    return json_scan_primitive_end_checked(doc, start);
+}
+
+fn json_scan_value_end(doc: &Slice, start: i64) -> i64 {
+    let res = json_scan_value_end_checked(doc, start);
+    return res.end;
+}
+
+// Validates a complete RFC 8259 JSON document using an explicit frame stack (max depth 64).
+// Frame kind: 1 = object, 2 = array.
+// State: 0 = expect value, 1 = expect object key or '}', 2 = expect ',' or closing delim,
+//        3 = expect object key (after ','), 4 = expect array value or ']'.
+fn json_validate(doc: &Slice) -> JsonError {
+    if doc.len <= 0 || doc.ptr == (0 as u64) {
+        return json_error(json_err_eof(), 0);
+    }
+    let mut frames: [i64; 64] = [0; 64];
+    let mut depth = 0;
+    let mut state = 0;
+    let mut i = json_skip_ws(doc, 0);
+
+    while true {
+        if state == 0 || state == 4 {
+            if i >= doc.len {
+                return json_error(json_err_eof(), i);
+            }
+            let c = buf_read_u8(doc.ptr, i);
+            if state == 4 && c == 93 {
+                // Empty array ']'
+                if depth <= 0 || frames[depth - 1] != 2 {
+                    return json_error(json_err_mismatch(), i);
+                }
+                depth -= 1;
+                i = json_skip_ws(doc, i + 1);
+                if depth == 0 {
+                    break;
+                }
+                state = 2;
+                continue;
+            }
+            if c == 123 {
+                if depth >= json_max_depth() {
+                    return json_error(json_err_depth(), i);
+                }
+                frames[depth] = 1;
+                depth += 1;
+                i = json_skip_ws(doc, i + 1);
+                state = 1;
+                continue;
+            }
+            if c == 91 {
+                if depth >= json_max_depth() {
+                    return json_error(json_err_depth(), i);
+                }
+                frames[depth] = 2;
+                depth += 1;
+                i = json_skip_ws(doc, i + 1);
+                state = 4;
+                continue;
+            }
+            if c == 34 {
+                let sres = json_scan_string_end_checked(doc, i);
+                if sres.err != 0 {
+                    return json_error(sres.err, sres.err_pos);
+                }
+                i = json_skip_ws(doc, sres.end);
+            } else {
+                let pres = json_scan_primitive_end_checked(doc, i);
+                if pres.err != 0 {
+                    return json_error(pres.err, pres.err_pos);
+                }
+                i = json_skip_ws(doc, pres.end);
+            }
+            if depth == 0 {
+                break;
+            }
+            state = 2;
+            continue;
         }
-        i += 1;
+
+        if state == 1 || state == 3 {
+            if i >= doc.len {
+                return json_error(json_err_eof(), i);
+            }
+            let c = buf_read_u8(doc.ptr, i);
+            if state == 1 && c == 125 {
+                if depth <= 0 || frames[depth - 1] != 1 {
+                    return json_error(json_err_mismatch(), i);
+                }
+                depth -= 1;
+                i = json_skip_ws(doc, i + 1);
+                if depth == 0 {
+                    break;
+                }
+                state = 2;
+                continue;
+            }
+            if c != 34 {
+                return json_error(json_err_syntax(), i);
+            }
+            let kres = json_scan_string_end_checked(doc, i);
+            if kres.err != 0 {
+                return json_error(kres.err, kres.err_pos);
+            }
+            i = json_skip_ws(doc, kres.end);
+            if i >= doc.len {
+                return json_error(json_err_eof(), i);
+            }
+            if buf_read_u8(doc.ptr, i) != 58 { // ':'
+                return json_error(json_err_syntax(), i);
+            }
+            i = json_skip_ws(doc, i + 1);
+            state = 0;
+            continue;
+        }
+
+        // state == 2: after a value inside an object or array
+        if i >= doc.len {
+            return json_error(json_err_eof(), i);
+        }
+        let c = buf_read_u8(doc.ptr, i);
+        let top = frames[depth - 1];
+        if c == 44 { // ','
+            i = json_skip_ws(doc, i + 1);
+            if top == 1 {
+                state = 3;
+            } else {
+                state = 0;
+            }
+            continue;
+        }
+        if c == 125 { // '}'
+            if top != 1 {
+                return json_error(json_err_mismatch(), i);
+            }
+            depth -= 1;
+            i = json_skip_ws(doc, i + 1);
+            if depth == 0 {
+                break;
+            }
+            state = 2;
+            continue;
+        }
+        if c == 93 { // ']'
+            if top != 2 {
+                return json_error(json_err_mismatch(), i);
+            }
+            depth -= 1;
+            i = json_skip_ws(doc, i + 1);
+            if depth == 0 {
+                break;
+            }
+            state = 2;
+            continue;
+        }
+        return json_error(json_err_syntax(), i);
     }
-    return doc.len;
+
+    if i < doc.len {
+        return json_error(json_err_trailing(), i);
+    }
+    return json_error_ok();
 }
 
 fn json_classify_value(val: &Slice) -> i64 {
-    if val.len <= 0 { return json_kind_none(); }
+    if val.len <= 0 || val.ptr == (0 as u64) { return json_kind_none(); }
     let first = buf_read_u8(val.ptr, 0);
     if first == 34 { return json_kind_string(); }
     if first == 123 { return json_kind_object(); }
@@ -333,62 +1127,255 @@ fn json_classify_value(val: &Slice) -> i64 {
 
 // Finds a top-level field by key in a JSON object slice with zero allocations.
 fn json_find_field(doc: &Slice, key: &Slice) -> JsonField {
+    if doc.len <= 0 || doc.ptr == (0 as u64) {
+        return json_field_not_found();
+    }
     let mut i = json_skip_ws(doc, 0);
     if i >= doc.len || buf_read_u8(doc.ptr, i) != 123 {
-        return json_field_not_found();
+        return json_field_error(json_err_syntax(), i);
     }
     i += 1;
     while i < doc.len {
         i = json_skip_ws(doc, i);
-        if i >= doc.len || buf_read_u8(doc.ptr, i) == 125 {
+        if i >= doc.len {
+            return json_field_error(json_err_eof(), i);
+        }
+        if buf_read_u8(doc.ptr, i) == 125 {
             return json_field_not_found();
         }
         if buf_read_u8(doc.ptr, i) != 34 {
-            return json_field_not_found();
+            return json_field_error(json_err_syntax(), i);
         }
-        let key_end = json_scan_string_end(doc, i);
-        if key_end < 0 {
-            return json_field_not_found();
+        let kres = json_scan_string_end_checked(doc, i);
+        if kres.err != 0 {
+            return json_field_error(kres.err, kres.err_pos);
         }
-        let key_slice = slice_subslice(doc, i + 1, key_end - 1);
-        i = json_skip_ws(doc, key_end);
+        let key_slice = slice_subslice(doc, i + 1, kres.end - 1);
+        i = json_skip_ws(doc, kres.end);
         if i >= doc.len || buf_read_u8(doc.ptr, i) != 58 {
-            return json_field_not_found();
+            return json_field_error(json_err_syntax(), i);
         }
         i = json_skip_ws(doc, i + 1);
-        let val_end = json_scan_value_end(doc, i);
-        if val_end < 0 {
-            return json_field_not_found();
+        let vres = json_scan_value_end_checked(doc, i);
+        if vres.err != 0 {
+            return json_field_error(vres.err, vres.err_pos);
         }
-        let val_slice = slice_subslice(doc, i, val_end);
+        let val_slice = slice_subslice(doc, i, vres.end);
         if slice_eq(&key_slice, key) {
             return JsonField {
                 found: true,
                 kind: json_classify_value(&val_slice),
                 raw: val_slice,
+                err: 0,
+                err_pos: 0,
             };
         }
-        i = json_skip_ws(doc, val_end);
+        i = json_skip_ws(doc, vres.end);
         if i < doc.len && buf_read_u8(doc.ptr, i) == 44 {
             i += 1;
         }
     }
-    return json_field_not_found();
+    return json_field_error(json_err_eof(), doc.len);
 }
 
 fn json_unquote_string(raw: &Slice) -> Slice {
-    if raw.len >= 2 && buf_read_u8(raw.ptr, 0) == 34 && buf_read_u8(raw.ptr, raw.len - 1) == 34 {
+    if raw.len >= 2 && raw.ptr != (0 as u64) && buf_read_u8(raw.ptr, 0) == 34 && buf_read_u8(
+        raw.ptr,
+        raw.len - 1
+    ) == 34 {
         return slice_subslice(raw, 1, raw.len - 1);
     }
     return slice_empty();
 }
 
+fn json_parse_bool_checked(raw: &Slice) -> JsonBoolResult {
+    if raw.len <= 0 || raw.ptr == (0 as u64) {
+        return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 0 };
+    }
+    let b0 = buf_read_u8(raw.ptr, 0);
+    if b0 == 116 { // 't' -> must be exact "true"
+        if raw.len < 2 || buf_read_u8(raw.ptr, 1) != 114 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 1 };
+        }
+        if raw.len < 3 || buf_read_u8(raw.ptr, 2) != 117 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 2 };
+        }
+        if raw.len < 4 || buf_read_u8(raw.ptr, 3) != 101 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 3 };
+        }
+        if raw.len != 4 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 4 };
+        }
+        return JsonBoolResult { found: true, value: true, err: 0, err_pos: 0 };
+    }
+    if b0 == 102 { // 'f' -> must be exact "false"
+        if raw.len < 2 || buf_read_u8(raw.ptr, 1) != 97 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 1 };
+        }
+        if raw.len < 3 || buf_read_u8(raw.ptr, 2) != 108 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 2 };
+        }
+        if raw.len < 4 || buf_read_u8(raw.ptr, 3) != 115 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 3 };
+        }
+        if raw.len < 5 || buf_read_u8(raw.ptr, 4) != 101 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 4 };
+        }
+        if raw.len != 5 {
+            return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 5 };
+        }
+        return JsonBoolResult { found: true, value: false, err: 0, err_pos: 0 };
+    }
+    return JsonBoolResult { found: false, value: false, err: json_err_bool(), err_pos: 0 };
+}
+
 fn json_parse_bool(raw: &Slice) -> OptionI64 {
-    if raw.len == 4 && buf_read_u8(raw.ptr, 0) == 116 {
+    let res = json_parse_bool_checked(raw);
+    if !res.found {
+        return none_i64();
+    }
+    if res.value {
         return some_i64(1);
     }
-    if raw.len == 5 && buf_read_u8(raw.ptr, 0) == 102 {
-        return some_i64(0);
+    return some_i64(0);
+}
+
+// Parses an RFC 8259 JSON number (integer, decimal, or scientific notation) into f64.
+fn json_parse_f64(raw: &Slice) -> OptionF64 {
+    let t = slice_trim_ascii_ws(raw);
+    if t.len <= 0 || t.ptr == (0 as u64) {
+        return OptionF64 { found: false, value: 0.0, err: json_err_number(), err_pos: 0 };
     }
-    return none_i64();
+    let scan = json_scan_number_end_checked(&t, 0);
+    if scan.err != 0 {
+        return OptionF64 { found: false, value: 0.0, err: scan.err, err_pos: scan.err_pos };
+    }
+    if scan.end != t.len {
+        return OptionF64 { found: false, value: 0.0, err: json_err_trailing(), err_pos: scan.end };
+    }
+
+    let mut i = 0;
+    let mut neg = false;
+    if buf_read_u8(t.ptr, i) == 45 {
+        neg = true;
+        i += 1;
+    }
+
+    let mut sig = 0 as u64;
+    let mut sig_digits = 0;
+    let mut exp10 = 0;
+    let max_sig_digits = 18;
+    let ten = 10 as u64;
+
+    // Integer part
+    while i < t.len {
+        let c = buf_read_u8(t.ptr, i);
+        if c < 48 || c > 57 {
+            break;
+        }
+        if sig_digits == 0 && c == 48 {
+            // Leading zero does not consume significand digits
+        } else if sig_digits < max_sig_digits {
+            sig = sig * ten + ((c - 48) as u64);
+            sig_digits += 1;
+        } else {
+            exp10 += 1;
+        }
+        i += 1;
+    }
+
+    // Fractional part
+    if i < t.len && buf_read_u8(t.ptr, i) == 46 {
+        i += 1;
+        while i < t.len {
+            let c = buf_read_u8(t.ptr, i);
+            if c < 48 || c > 57 {
+                break;
+            }
+            if sig_digits == 0 && c == 48 {
+                exp10 -= 1;
+            } else if sig_digits < max_sig_digits {
+                sig = sig * ten + ((c - 48) as u64);
+                sig_digits += 1;
+                exp10 -= 1;
+            }
+            i += 1;
+        }
+    }
+
+    // Exponent part
+    if i < t.len && (buf_read_u8(t.ptr, i) == 101 || buf_read_u8(t.ptr, i) == 69) {
+        i += 1;
+        let mut exp_neg = false;
+        if i < t.len && buf_read_u8(t.ptr, i) == 45 {
+            exp_neg = true;
+            i += 1;
+        } else if i < t.len && buf_read_u8(t.ptr, i) == 43 {
+            i += 1;
+        }
+        let mut exp_part = 0;
+        while i < t.len {
+            let c = buf_read_u8(t.ptr, i);
+            if c < 48 || c > 57 {
+                break;
+            }
+            if exp_part < 100000 {
+                exp_part = exp_part * 10 + (c - 48);
+            }
+            i += 1;
+        }
+        if exp_neg {
+            exp10 -= exp_part;
+        } else {
+            exp10 += exp_part;
+        }
+    }
+
+    if sig == (0 as u64) {
+        return OptionF64 { found: true, value: 0.0, err: 0, err_pos: 0 };
+    }
+
+    let mut val = sig as f64;
+    let mut e = exp10;
+    while e >= 16 {
+        val = val * 10000000000000000.0;
+        e -= 16;
+    }
+    while e >= 8 {
+        val = val * 100000000.0;
+        e -= 8;
+    }
+    while e >= 4 {
+        val = val * 10000.0;
+        e -= 4;
+    }
+    while e > 0 {
+        val = val * 10.0;
+        e -= 1;
+    }
+    while e <= -16 {
+        val = val / 10000000000000000.0;
+        e += 16;
+    }
+    while e <= -8 {
+        val = val / 100000000.0;
+        e += 8;
+    }
+    while e <= -4 {
+        val = val / 10000.0;
+        e += 4;
+    }
+    while e < 0 {
+        val = val / 10.0;
+        e += 1;
+    }
+
+    // Reject overflow to Infinity or NaN.
+    if (val - val) != 0.0 {
+        return OptionF64 { found: false, value: 0.0, err: json_err_number(), err_pos: 0 };
+    }
+    if neg {
+        val = 0.0 - val;
+    }
+    return OptionF64 { found: true, value: val, err: 0, err_pos: 0 };
 }

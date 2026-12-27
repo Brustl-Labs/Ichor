@@ -204,3 +204,168 @@ pub fn str_trim_ascii(s: str) -> str {
     }
     str_from_raw(str_ptr(s) + (start as u64), end - start)
 }
+
+/// Clears the contents of `s` without releasing its allocated capacity.
+pub fn string_clear(s: &mut String) {
+    s.len = 0;
+}
+
+/// Shortens `s` to at most `new_len` bytes.
+pub fn string_truncate(s: &mut String, new_len: i64) {
+    if new_len < 0 {
+        s.len = 0;
+    } else if new_len < s.len {
+        s.len = new_len;
+    }
+}
+
+/// Allocates a deep copy of `s`.
+pub fn string_clone(s: &String) -> String {
+    string_from(string_as_str(s))
+}
+
+/// Returns a clamped zero-copy byte subslice `s[start..end]`.
+pub fn str_slice(s: str, start: i64, end: i64) -> str {
+    let len = str_len(s);
+    let mut lo = start;
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo > len {
+        lo = len;
+    }
+    let mut hi = end;
+    if hi < lo {
+        hi = lo;
+    }
+    if hi > len {
+        hi = len;
+    }
+    str_from_raw(str_ptr(s) + (lo as u64), hi - lo)
+}
+
+/// Returns the first byte index of `needle` in `s` starting at `from`, or `-1` if not found.
+pub fn str_find_byte_from(s: str, needle: i64, from: i64) -> i64 {
+    let len = str_len(s);
+    let mut i = from;
+    if i < 0 {
+        i = 0;
+    }
+    while i < len {
+        if str_byte_at(s, i) == needle {
+            return i;
+        }
+        i = i + 1;
+    }
+        - 1
+}
+
+/// Returns the first byte index of `needle` in `s`, or `-1` if not found.
+pub fn str_find_byte(s: str, needle: i64) -> i64 {
+    str_find_byte_from(s, needle, 0)
+}
+
+/// Returns the first byte index of substring `needle` in `haystack`, or `-1` if not found.
+pub fn str_find(haystack: str, needle: str) -> i64 {
+    let nlen = str_len(needle);
+    let hlen = str_len(haystack);
+    if nlen == 0 {
+        return 0;
+    }
+    if nlen > hlen {
+        return -1;
+    }
+    let limit = hlen - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let mut j = 0;
+        let mut matched = true;
+        while j < nlen {
+            if str_byte_at(haystack, i + j) != str_byte_at(needle, j) {
+                matched = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if matched {
+            return i;
+        }
+        i = i + 1;
+    }
+        - 1
+}
+
+/// Parses a base-10 signed 64-bit integer from `s` (after ASCII trimming).
+/// Returns `-1` in `err` via a `ParsedI64` or returns `val` via `str_try_parse_i64`.
+pub struct ParseI64Result {
+    pub ok: bool,
+    pub value: i64,
+}
+
+/// Parses a base-10 signed integer from `s`, returning `ParseI64Result { ok, value }`.
+pub fn str_parse_i64(raw: str) -> ParseI64Result {
+    let s = str_trim_ascii(raw);
+    let len = str_len(s);
+    if len == 0 {
+        return ParseI64Result { ok: false, value: 0 };
+    }
+    let mut idx = 0;
+    let mut neg = false;
+    let first = str_byte_at(s, 0);
+    if first == 45 {
+        neg = true;
+        idx = 1;
+    } else if first == 43 {
+        idx = 1;
+    }
+    if idx >= len {
+        return ParseI64Result { ok: false, value: 0 };
+    }
+    let mut acc = 0;
+    while idx < len {
+        let b = str_byte_at(s, idx);
+        if b < 48 || b > 57 {
+            return ParseI64Result { ok: false, value: 0 };
+        }
+        acc = acc * 10 + (b - 48);
+        idx = idx + 1;
+    }
+    if neg {
+        acc = 0 - acc;
+    }
+    ParseI64Result { ok: true, value: acc }
+}
+
+/// Returns a new owned `String` with ASCII uppercase letters converted to lowercase.
+pub fn str_to_ascii_lower(s: str) -> String {
+    let len = str_len(s);
+    let mut out = string_with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        let b = str_byte_at(s, i);
+        if b >= 65 && b <= 90 {
+            string_push_byte(&mut out, b + 32);
+        } else {
+            string_push_byte(&mut out, b);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Returns a new owned `String` with ASCII lowercase letters converted to uppercase.
+pub fn str_to_ascii_upper(s: str) -> String {
+    let len = str_len(s);
+    let mut out = string_with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        let b = str_byte_at(s, i);
+        if b >= 97 && b <= 122 {
+            string_push_byte(&mut out, b - 32);
+        } else {
+            string_push_byte(&mut out, b);
+        }
+        i = i + 1;
+    }
+    out
+}

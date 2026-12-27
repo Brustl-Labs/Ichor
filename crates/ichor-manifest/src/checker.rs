@@ -54,6 +54,8 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
             | "ichor_rt_write_u8"
             | "ichor_rt_read_i64"
             | "ichor_rt_write_i64"
+            | "ichor_rt_read_u64"
+            | "ichor_rt_write_u64"
             | "ichor_rt_memcpy"
             | "ichor_rt_memset"
             | "ichor_rt_cstr_len"
@@ -71,6 +73,9 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
                 | "ichor_rt_write"
                 | "ichor_rt_file_size"
                 | "ichor_rt_file_exists"
+                | "ichor_rt_path_exists"
+                | "ichor_rt_mkdir"
+                | "ichor_rt_remove"
                 | "ichor_rt_unlink"
         )
     {
@@ -86,10 +91,15 @@ fn ichor_rt_intrinsic_required_capability(name: &str) -> Option<HostCapability> 
             name,
             "ichor_rt_argc"
                 | "ichor_rt_argv_len"
+                | "ichor_rt_argv_ptr"
                 | "ichor_rt_argv_copy"
                 | "ichor_rt_getenv_len"
+                | "ichor_rt_getenv_ptr"
                 | "ichor_rt_getenv_copy"
+                | "ichor_rt_setenv"
                 | "ichor_rt_getcwd"
+                | "ichor_rt_getcwd_ptr"
+                | "ichor_rt_getcwd_len"
         )
     {
         return Some(HostCapability::Env);

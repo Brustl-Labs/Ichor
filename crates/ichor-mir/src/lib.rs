@@ -1834,16 +1834,61 @@ impl<'a> MirBuilder<'a> {
                 ));
                 Operand::Copy(Place::Local(tmp))
             }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let l = self.lower_expr(lhs);
-                let r = self.lower_expr(rhs);
-                let tmp = self.alloc_temp(ty);
-                self.push_stmt(MirStmt::Assign(
-                    Place::Local(tmp),
-                    Rvalue::Binary(*op, l, r),
-                ));
-                Operand::Copy(Place::Local(tmp))
-            }
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And | BinaryOp::Or => {
+                    let l = self.lower_expr(lhs);
+                    let res = self.alloc_temp(Type::Bool);
+                    let rhs_bb = self.new_block();
+                    let short_bb = self.new_block();
+                    let join_bb = self.new_block();
+
+                    let (then_bb, else_bb, short_val) = match op {
+                        BinaryOp::And => (rhs_bb, short_bb, false),
+                        BinaryOp::Or => (short_bb, rhs_bb, true),
+                        _ => unreachable!(),
+                    };
+
+                    if !self.is_current_terminated() {
+                        self.terminate(Terminator::Branch {
+                            cond: l,
+                            then_bb,
+                            else_bb,
+                        });
+                    }
+
+                    self.current_bb = short_bb;
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(res),
+                        Rvalue::Use(Operand::ConstBool(short_val)),
+                    ));
+                    self.terminate(Terminator::Goto(join_bb));
+
+                    self.current_bb = rhs_bb;
+                    self.scopes.push(HashMap::new());
+                    self.scope_drops.push(Vec::new());
+                    let r = self.lower_expr(rhs);
+                    if !self.is_current_terminated() {
+                        self.push_stmt(MirStmt::Assign(Place::Local(res), Rvalue::Use(r)));
+                        self.emit_drops_for_top_scope();
+                        self.terminate(Terminator::Goto(join_bb));
+                    }
+                    self.scopes.pop();
+                    self.scope_drops.pop();
+
+                    self.current_bb = join_bb;
+                    Operand::Copy(Place::Local(res))
+                }
+                _ => {
+                    let l = self.lower_expr(lhs);
+                    let r = self.lower_expr(rhs);
+                    let tmp = self.alloc_temp(ty);
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(tmp),
+                        Rvalue::Binary(*op, l, r),
+                    ));
+                    Operand::Copy(Place::Local(tmp))
+                }
+            },
             ExprKind::Borrow { mutable, expr: inner } => {
                 let place = self.lower_place(inner);
                 let tmp = self.alloc_temp(ty);
@@ -3403,5 +3448,325 @@ impl fmt::Display for MirProgram {
             writeln!(f, "}}\n")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod short_circuit_tests {
+    use super::*;
+    use ichor_ast::{
+        Block, Expr, ExprKind, FnDef, Item, LocalExprId, ModuleId, Param, ParamMode, Program,
+        Stmt, StmtKind, TypeExpr, TypeExprKind, Visibility,
+    };
+    use ichor_typeck::{check_program, Type};
+
+    fn named_ty(name: &str) -> TypeExpr {
+        TypeExpr {
+            kind: TypeExprKind::Named(name.to_string()),
+            span: Default::default(),
+        }
+    }
+
+    fn make_expr(id: u32, kind: ExprKind) -> Expr {
+        Expr {
+            id: LocalExprId(id),
+            module_id: ModuleId(0),
+            kind,
+            span: Default::default(),
+        }
+    }
+
+    fn make_fn(name: &str, params: Vec<(&str, TypeExpr)>, ret: TypeExpr, stmts: Vec<Stmt>) -> Item {
+        Item::Function(FnDef {
+            attrs: Vec::new(),
+            visibility: Visibility::Private,
+            is_unsafe: false,
+            is_async: false,
+            is_const: false,
+            name: name.to_string(),
+            generics: Vec::new(),
+            params: params
+                .into_iter()
+                .map(|(n, ty)| Param {
+                    name: n.to_string(),
+                    mutable: false,
+                    mode: ParamMode::default(),
+                    ty,
+                    span: Default::default(),
+                })
+                .collect(),
+            return_type: Some(ret),
+            fails: Vec::new(),
+            needs: Vec::new(),
+            where_bounds: Vec::new(),
+            body: Block {
+                stmts,
+                tail_expr: None,
+                span: Default::default(),
+            },
+            span: Default::default(),
+        })
+    }
+
+    #[test]
+    fn logical_and_lowers_to_short_circuit_branch() {
+        // fn rhs_fn() -> bool { return true; }
+        // fn f(a: bool) -> bool { return a && rhs_fn(); }
+        let prog = Program {
+            items: vec![
+                make_fn(
+                    "rhs_fn",
+                    vec![],
+                    named_ty("bool"),
+                    vec![Stmt {
+                        kind: StmtKind::Return(Some(make_expr(1, ExprKind::BoolLit(true)))),
+                        span: Default::default(),
+                    }],
+                ),
+                make_fn(
+                    "f",
+                    vec![("a", named_ty("bool"))],
+                    named_ty("bool"),
+                    vec![Stmt {
+                        kind: StmtKind::Return(Some(make_expr(
+                            4,
+                            ExprKind::Binary {
+                                op: BinaryOp::And,
+                                lhs: Box::new(make_expr(2, ExprKind::Ident("a".to_string()))),
+                                rhs: Box::new(make_expr(
+                                    3,
+                                    ExprKind::Call {
+                                        callee: "rhs_fn".to_string(),
+                                        type_args: Vec::new(),
+                                        args: Vec::new(),
+                                    },
+                                )),
+                            },
+                        ))),
+                        span: Default::default(),
+                    }],
+                ),
+            ],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mir = lower_program(&prog, &typed);
+        let f_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "f")
+            .expect("function f");
+
+        // Entry block must branch before calling rhs_fn; rhs_fn must be inside the then_bb.
+        let entry = &f_fn.blocks[0];
+        let (then_bb, else_bb) = match &entry.terminator {
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => (*then_bb, *else_bb),
+            other => panic!("expected Branch terminator for &&, got {:?}", other),
+        };
+
+        let rhs_has_call = f_fn.blocks[then_bb].stmts.iter().any(|s| {
+            matches!(s, MirStmt::Call { callee, .. } if callee == "rhs_fn")
+        });
+        assert!(rhs_has_call, "rhs_fn call must be guarded inside then_bb");
+
+        let short_assigns_false = f_fn.blocks[else_bb].stmts.iter().any(|s| {
+            matches!(
+                s,
+                MirStmt::Assign(_, Rvalue::Use(Operand::ConstBool(false)))
+            )
+        });
+        assert!(
+            short_assigns_false,
+            "short-circuit else_bb for && must assign false"
+        );
+
+        // No eager Rvalue::Binary(BinaryOp::And, ..) should be emitted.
+        for bb in &f_fn.blocks {
+            for s in &bb.stmts {
+                assert!(
+                    !matches!(s, MirStmt::Assign(_, Rvalue::Binary(BinaryOp::And, _, _))),
+                    "unexpected eager BinaryOp::And in MIR: {:?}",
+                    s
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn logical_or_lowers_to_short_circuit_branch() {
+        // fn rhs_fn() -> bool { return false; }
+        // fn f(a: bool) -> bool { return a || rhs_fn(); }
+        let prog = Program {
+            items: vec![
+                make_fn(
+                    "rhs_fn",
+                    vec![],
+                    named_ty("bool"),
+                    vec![Stmt {
+                        kind: StmtKind::Return(Some(make_expr(1, ExprKind::BoolLit(false)))),
+                        span: Default::default(),
+                    }],
+                ),
+                make_fn(
+                    "f",
+                    vec![("a", named_ty("bool"))],
+                    named_ty("bool"),
+                    vec![Stmt {
+                        kind: StmtKind::Return(Some(make_expr(
+                            4,
+                            ExprKind::Binary {
+                                op: BinaryOp::Or,
+                                lhs: Box::new(make_expr(2, ExprKind::Ident("a".to_string()))),
+                                rhs: Box::new(make_expr(
+                                    3,
+                                    ExprKind::Call {
+                                        callee: "rhs_fn".to_string(),
+                                        type_args: Vec::new(),
+                                        args: Vec::new(),
+                                    },
+                                )),
+                            },
+                        ))),
+                        span: Default::default(),
+                    }],
+                ),
+            ],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mir = lower_program(&prog, &typed);
+        let f_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "f")
+            .expect("function f");
+
+        let entry = &f_fn.blocks[0];
+        let (then_bb, else_bb) = match &entry.terminator {
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => (*then_bb, *else_bb),
+            other => panic!("expected Branch terminator for ||, got {:?}", other),
+        };
+
+        let short_assigns_true = f_fn.blocks[then_bb].stmts.iter().any(|s| {
+            matches!(s, MirStmt::Assign(_, Rvalue::Use(Operand::ConstBool(true))))
+        });
+        assert!(
+            short_assigns_true,
+            "short-circuit then_bb for || must assign true"
+        );
+
+        let rhs_has_call = f_fn.blocks[else_bb].stmts.iter().any(|s| {
+            matches!(s, MirStmt::Call { callee, .. } if callee == "rhs_fn")
+        });
+        assert!(rhs_has_call, "rhs_fn call must be guarded inside else_bb");
+
+        for bb in &f_fn.blocks {
+            for s in &bb.stmts {
+                assert!(
+                    !matches!(s, MirStmt::Assign(_, Rvalue::Binary(BinaryOp::Or, _, _))),
+                    "unexpected eager BinaryOp::Or in MIR: {:?}",
+                    s
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rhs_droppable_local_is_only_dropped_on_rhs_path() {
+        // fn f(a: bool) -> bool {
+        //     return a && { let b = box_new(42); true };
+        // }
+        let rhs_block = ExprKind::BlockExpr(Block {
+            stmts: vec![Stmt {
+                kind: StmtKind::Let {
+                    name: "b".to_string(),
+                    mutable: false,
+                    ty: None,
+                    init: make_expr(
+                        10,
+                        ExprKind::Call {
+                            callee: "box_new".to_string(),
+                            type_args: Vec::new(),
+                            args: vec![make_expr(11, ExprKind::IntLit(42))],
+                        },
+                    ),
+                },
+                span: Default::default(),
+            }],
+            tail_expr: Some(Box::new(make_expr(12, ExprKind::BoolLit(true)))),
+            span: Default::default(),
+        });
+
+        let prog = Program {
+            items: vec![make_fn(
+                "f",
+                vec![("a", named_ty("bool"))],
+                named_ty("bool"),
+                vec![Stmt {
+                    kind: StmtKind::Return(Some(make_expr(
+                        14,
+                        ExprKind::Binary {
+                            op: BinaryOp::And,
+                            lhs: Box::new(make_expr(13, ExprKind::Ident("a".to_string()))),
+                            rhs: Box::new(make_expr(15, rhs_block)),
+                        },
+                    ))),
+                    span: Default::default(),
+                }],
+            )],
+        };
+
+        let typed = check_program(&prog).expect("typeck should succeed");
+        let mir = lower_program(&prog, &typed);
+        let f_fn = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "f")
+            .expect("function f");
+
+        let (rhs_bb, short_bb) = match &f_fn.blocks[0].terminator {
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => (*then_bb, *else_bb),
+            other => panic!("expected Branch terminator, got {:?}", other),
+        };
+
+        // The short_bb must go directly to join_bb and then Return without any Drop.
+        let join_bb = match f_fn.blocks[short_bb].terminator {
+            Terminator::Goto(target) => target,
+            ref other => panic!("expected Goto from short_bb, got {:?}", other),
+        };
+
+        let short_has_drop = f_fn.blocks[short_bb]
+            .stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::Drop { .. }));
+        let join_has_drop = f_fn.blocks[join_bb]
+            .stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::Drop { .. }));
+        assert!(!short_has_drop, "short-circuit path must not drop rhs box");
+        assert!(!join_has_drop, "join block must not drop rhs box");
+
+        // The Drop for `b` must exist in a block reachable from rhs_bb before join_bb.
+        let mut has_box_drop = false;
+        for bb in &f_fn.blocks {
+            if bb.id != short_bb && bb.id != join_bb {
+                if bb.stmts.iter().any(|s| {
+                    matches!(s, MirStmt::Drop { ty, .. } if matches!(ty, Type::Box(_)))
+                }) {
+                    has_box_drop = true;
+                }
+            }
+        }
+        assert!(
+            has_box_drop,
+            "rhs box drop must be emitted on the rhs path (starting at bb{})",
+            rhs_bb
+        );
     }
 }

@@ -1,0 +1,117 @@
+/// Per-service metrics aggregation using `HashMap`, `HashSet`, and traits.
+import std::collections::hash_map;
+import std::collections::hash_set;
+
+/// Aggregated metrics summary for a single service.
+pub struct ServiceSummary {
+    pub service_id: i64,
+    pub total_requests: i64,
+    pub error_requests: i64,
+    pub total_latency_ms: i64,
+    pub max_latency_ms: i64,
+}
+
+/// Trait for types that expose standardized SLO metrics.
+pub trait SloReportable {
+    fn avg_latency_ms(self) -> i64;
+    fn error_rate_bps(self) -> i64;
+}
+
+impl SloReportable for ServiceSummary {
+    fn avg_latency_ms(self) -> i64 {
+        if self.total_requests <= 0 {
+            return 0;
+        }
+        self.total_latency_ms / self.total_requests
+    }
+
+    fn error_rate_bps(self) -> i64 {
+        if self.total_requests <= 0 {
+            return 0;
+        }
+        (self.error_requests * 10000) / self.total_requests
+    }
+}
+
+/// Stateful metrics aggregator tracking counts, errors, latencies, and distinct status codes.
+pub struct MetricsAggregator {
+    pub counts: HashMap,
+    pub errors: HashMap,
+    pub latency_sums: HashMap,
+    pub latency_max: HashMap,
+    pub distinct_statuses: HashSet,
+    pub total_lines: i64,
+    pub failed_lines: i64,
+}
+
+pub fn aggregator_new() -> MetricsAggregator {
+    MetricsAggregator {
+        counts: hash_map_with_hasher_in(hasher_fast(), allocator_system()),
+        errors: hash_map_with_hasher_in(hasher_fast(), allocator_system()),
+        latency_sums: hash_map_with_hasher_in(hasher_fast(), allocator_system()),
+        latency_max: hash_map_with_hasher_in(hasher_fast(), allocator_system()),
+        distinct_statuses: hash_set_fast(),
+        total_lines: 0,
+        failed_lines: 0,
+    }
+}
+
+fn map_add(m: &mut HashMap, key: i64, delta: i64) {
+    let cur = hash_map_get(&*m, key);
+    let next = if cur.found { cur.value + delta } else { delta };
+    let _ = hash_map_try_insert(&mut *m, key, next);
+}
+
+fn map_max(m: &mut HashMap, key: i64, val: i64) {
+    let cur = hash_map_get(&*m, key);
+    if !cur.found || val > cur.value {
+        let _ = hash_map_try_insert(&mut *m, key, val);
+    }
+}
+
+pub fn aggregator_record(
+    agg: &mut MetricsAggregator,
+    service_id: i64,
+    latency_ms: i64,
+    status: i64,
+    is_error: bool,
+) {
+    agg.total_lines = agg.total_lines + 1;
+    map_add(&mut agg.counts, service_id, 1);
+    if is_error {
+        map_add(&mut agg.errors, service_id, 1);
+    }
+    map_add(&mut agg.latency_sums, service_id, latency_ms);
+    map_max(&mut agg.latency_max, service_id, latency_ms);
+    let _ = hash_set_insert(&mut agg.distinct_statuses, status);
+}
+
+pub fn aggregator_record_parse_error(agg: &mut MetricsAggregator) {
+    agg.failed_lines = agg.failed_lines + 1;
+}
+
+pub fn aggregator_service_summary(agg: &MetricsAggregator, service_id: i64) -> ServiceSummary {
+    let c = hash_map_get(&agg.counts, service_id);
+    let e = hash_map_get(&agg.errors, service_id);
+    let s = hash_map_get(&agg.latency_sums, service_id);
+    let mx = hash_map_get(&agg.latency_max, service_id);
+    ServiceSummary {
+        service_id: service_id,
+        total_requests: if c.found { c.value } else { 0 },
+        error_requests: if e.found { e.value } else { 0 },
+        total_latency_ms: if s.found { s.value } else { 0 },
+        max_latency_ms: if mx.found { mx.value } else { 0 },
+    }
+}
+
+pub fn aggregator_distinct_status_count(agg: &MetricsAggregator) -> i64 {
+    hash_set_len(&agg.distinct_statuses)
+}
+
+pub fn aggregator_free(agg: MetricsAggregator) {
+    let _ = hash_map_free(agg.counts);
+    let _ = hash_map_free(agg.errors);
+    let _ = hash_map_free(agg.latency_sums);
+    let _ = hash_map_free(agg.latency_max);
+    hash_set_free(agg.distinct_statuses);
+}

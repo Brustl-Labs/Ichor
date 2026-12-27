@@ -1,0 +1,99 @@
+/// Open-addressing `HashSet` backed by `std::collections::hash_map::HashMap`.
+import std::alloc::allocator;
+import std::collections::hash_map;
+
+/// A hash set of unique 64-bit keys with O(1) average insert, lookup, and removal.
+pub struct HashSet {
+    pub inner: HashMap,
+}
+
+/// Creates an empty `HashSet` using the default DoS-resistant keyed hasher.
+pub fn hash_set_new() -> HashSet {
+    HashSet {
+        inner: hash_map_new(),
+    }
+}
+
+/// Creates an empty `HashSet` using the fast SplitMix64 hasher for trusted keys.
+pub fn hash_set_fast() -> HashSet {
+    HashSet {
+        inner: hash_map_with_hasher_in(hasher_fast(), allocator_system()),
+    }
+}
+
+/// Creates an empty `HashSet` with preallocated capacity for at least `cap` elements.
+pub fn hash_set_with_capacity(cap: i64) -> HashSet {
+    let created = hash_map_try_with_capacity_in(cap, hasher_fast(), allocator_system());
+    HashSet { inner: created.map }
+}
+
+/// Inserts `value` into the set. Returns `true` if `value` was newly inserted, `false` if already present.
+pub fn hash_set_insert(s: &mut HashSet, value: i64) -> bool {
+    let res = hash_map_try_insert(&mut s.inner, value, 1);
+    res.err == 0 && !res.replaced
+}
+
+/// Returns `true` if `value` is contained in the set.
+pub fn hash_set_contains(s: &HashSet, value: i64) -> bool {
+    hash_map_contains_key(&s.inner, value)
+}
+
+/// Removes `value` from the set. Returns `true` if it was present.
+pub fn hash_set_remove(s: &mut HashSet, value: i64) -> bool {
+    let removed = hash_map_remove(&mut s.inner, value);
+    removed.found
+}
+
+/// Returns the number of elements in the set.
+pub fn hash_set_len(s: &HashSet) -> i64 {
+    hash_map_len(&s.inner)
+}
+
+/// Returns `true` if the set contains no elements.
+pub fn hash_set_is_empty(s: &HashSet) -> bool {
+    hash_map_is_empty(&s.inner)
+}
+
+/// Removes all elements from the set while retaining allocated capacity.
+pub fn hash_set_clear(s: &mut HashSet) {
+    hash_map_clear(&mut s.inner);
+}
+
+/// Returns `true` if every element in `a` is also present in `b`.
+pub fn hash_set_is_subset(a: &HashSet, b: &HashSet) -> bool {
+    if hash_set_len(a) > hash_set_len(b) {
+        return false;
+    }
+    let mut it = hash_map_iter();
+    while true {
+        let entry = hash_map_iter_next(&a.inner, &mut it);
+        if !entry.found {
+            break;
+        }
+        if !hash_set_contains(b, entry.key) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the number of elements present in both `a` and `b`.
+pub fn hash_set_intersection_count(a: &HashSet, b: &HashSet) -> i64 {
+    let mut count = 0;
+    let mut it = hash_map_iter();
+    while true {
+        let entry = hash_map_iter_next(&a.inner, &mut it);
+        if !entry.found {
+            break;
+        }
+        if hash_set_contains(b, entry.key) {
+            count = count + 1;
+        }
+    }
+    count
+}
+
+/// Frees the backing storage of `s`.
+pub fn hash_set_free(s: HashSet) {
+    let _ = hash_map_free(s.inner);
+}

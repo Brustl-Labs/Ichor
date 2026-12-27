@@ -928,20 +928,22 @@ fn fold_and_simplify_rvalue(rval: &mut Rvalue, locals: &[LocalDecl], overflow_ch
                     _ => {}
                 }
             }
-            // x - x == 0, x ^ x == 0 for copy locals
+            // x - x == 0, x ^ x == 0 for integer copy locals (never fold float x - x since Inf - Inf == NaN)
             if let (Operand::Copy(Place::Local(a)), Operand::Copy(Place::Local(b))) = (&*lhs, &*rhs) {
                 if a == b {
                     if let Some(ty) = operand_type(lhs, locals) {
-                        match *op {
-                            BinaryOp::Sub | BinaryOp::BitXor => {
-                                *rval = Rvalue::Use(Operand::ConstInt(0, ty));
-                                return true;
+                        if !matches!(ty, Type::F32 | Type::F64) {
+                            match *op {
+                                BinaryOp::Sub | BinaryOp::BitXor => {
+                                    *rval = Rvalue::Use(Operand::ConstInt(0, ty));
+                                    return true;
+                                }
+                                BinaryOp::BitAnd | BinaryOp::BitOr => {
+                                    *rval = Rvalue::Use(lhs.clone());
+                                    return true;
+                                }
+                                _ => {}
                             }
-                            BinaryOp::BitAnd | BinaryOp::BitOr => {
-                                *rval = Rvalue::Use(lhs.clone());
-                                return true;
-                            }
-                            _ => {}
                         }
                     }
                 }

@@ -312,8 +312,7 @@ fn generate_llvm_ir_for_cgu(
     let mut next_str_id: usize = 0;
 
     let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
-    let needs_std_rt = crate::c_backend::program_uses_std_rt_intrinsics(mir);
-    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir);
+    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir) || needs_sys;
 
     let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
     let has_cpu_feature_query = mir.functions.iter().any(|f| {
@@ -740,22 +739,12 @@ fn generate_llvm_ir_for_cgu(
     // Emit C main entry point calling @ichor_fn_main (only in CGU 0)
     if is_primary_cgu {
         if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
-            if needs_sys || needs_std_rt || needs_rt {
+            if needs_rt {
                 fn_buf.push_str("define i32 @main(i32 %argc, ptr %argv) #0 {\nentry:\n");
-                if needs_sys {
-                    intrinsics.insert("declare void @ichor_sys_set_args(i32, ptr)".to_string());
-                    fn_buf.push_str("  call void @ichor_sys_set_args(i32 %argc, ptr %argv)\n");
+                if !declared_externs.contains("ichor_rt_init_args") {
+                    intrinsics.insert("declare void @ichor_rt_init_args(i32, ptr)".to_string());
                 }
-                if needs_std_rt {
-                    intrinsics.insert("declare void @ichor_std_rt_set_args(i32, ptr)".to_string());
-                    fn_buf.push_str("  call void @ichor_std_rt_set_args(i32 %argc, ptr %argv)\n");
-                }
-                if needs_rt {
-                    if !declared_externs.contains("ichor_rt_init_args") {
-                        intrinsics.insert("declare void @ichor_rt_init_args(i32, ptr)".to_string());
-                    }
-                    fn_buf.push_str("  call void @ichor_rt_init_args(i32 %argc, ptr %argv)\n");
-                }
+                fn_buf.push_str("  call void @ichor_rt_init_args(i32 %argc, ptr %argv)\n");
             } else {
                 fn_buf.push_str("define i32 @main() #0 {\nentry:\n");
             }
@@ -1247,8 +1236,7 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_coop_tick"
         | "task_rt_is_cancelled"
         | "task_rt_scope_is_cancelled"
-        | "eco_sqlite_is_available"
-        | "rt_fs_exists" => Type::Bool,
+        | "eco_sqlite_is_available" => Type::Bool,
         "sync_cpu_relax"
         | "sync_thread_yield"
         | "sync_sleep_ns"
@@ -1289,8 +1277,7 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_scope_spawn_poll"
         | "task_rt_scope_spawn_blocking"
         | "task_rt_scope_cancel"
-        | "task_rt_scope_join_all"
-        | "rt_proc_exit" => Type::Unit,
+        | "task_rt_scope_join_all" => Type::Unit,
         _ => Type::I64,
     }
 }
@@ -3220,14 +3207,11 @@ impl<'a> FnEmitter<'a> {
             return;
         }
 
-        // C11 runtime bridge intrinsics (`sys_*`, `sync_*`, `task_rt_*`, `eco_*`, `rt_env_*`, `rt_fs_*`, `rt_proc_*`)
+        // C11 runtime bridge intrinsics (`sys_*`, `sync_*`, `task_rt_*`, `eco_*`)
         if callee.starts_with("sys_")
             || callee.starts_with("sync_")
             || callee.starts_with("task_rt_")
             || callee.starts_with("eco_")
-            || callee.starts_with("rt_env_")
-            || callee.starts_with("rt_fs_")
-            || callee.starts_with("rt_proc_")
         {
             let ret_ty = runtime_intrinsic_ret_type(callee);
             let param_tys: Vec<Type> = args
@@ -3235,13 +3219,28 @@ impl<'a> FnEmitter<'a> {
                 .map(|a| self.infer_operand_type(a))
                 .collect();
             let decl_params: Vec<String> = param_tys.iter().map(llvm_c_abi_param).collect();
-            let sym = format!("@ichor_{}", callee);
-            self.intrinsics.insert(format!(
-                "declare {} {}({})",
-                llvm_c_abi_ret(&ret_ty),
-                sym,
-                decl_params.join(", ")
-            ));
+            let c_sym = match callee {
+                "sys_args_count" => "ichor_rt_argc".to_string(),
+                "sys_arg_ptr" => "ichor_rt_argv_ptr".to_string(),
+                "sys_arg_len" => "ichor_rt_argv_len".to_string(),
+                "sys_last_errno" => "ichor_rt_last_errno".to_string(),
+                "sys_open_bytes" => "ichor_rt_open".to_string(),
+                "sys_unlink_bytes" => "ichor_rt_unlink".to_string(),
+                "sys_close" => "ichor_rt_close".to_string(),
+                "sys_file_size" => "ichor_rt_file_size".to_string(),
+                "sys_read" => "ichor_rt_read".to_string(),
+                "sys_write" => "ichor_rt_write".to_string(),
+                _ => format!("ichor_{}", callee),
+            };
+            let sym = format!("@{}", c_sym);
+            if !self.extern_sigs.contains_key(c_sym.as_str()) {
+                self.intrinsics.insert(format!(
+                    "declare {} {}({})",
+                    llvm_c_abi_ret(&ret_ty),
+                    sym,
+                    decl_params.join(", ")
+                ));
+            }
             self.emit_c_abi_call(dest, &sym, args, &param_tys, &ret_ty);
             return;
         }
@@ -4068,6 +4067,35 @@ pub fn compile_via_llvm(
     codegen_units: Option<usize>,
     thinlto_cache_dir: Option<&Path>,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_llvm_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        lto,
+        pgo,
+        target,
+        resolved_linker,
+        codegen_units,
+        thinlto_cache_dir,
+        &crate::LinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_via_llvm_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    lto: LtoMode,
+    pgo: &PgoMode,
+    target: &TargetConfig,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    codegen_units: Option<usize>,
+    thinlto_cache_dir: Option<&Path>,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
 
     // Validate static target-feature flags upfront before spawning parallel CGU work.
@@ -4108,10 +4136,9 @@ pub fn compile_via_llvm(
     // Determine required C11 runtime bridge slices
     let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
     let needs_sync = crate::c_backend::program_uses_sync_intrinsics(mir);
-    let needs_std_rt = crate::c_backend::program_uses_std_rt_intrinsics(mir);
     let needs_eco = crate::c_backend::program_uses_eco_intrinsics(mir);
-    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir);
-    let needs_bridge = needs_sys || needs_sync || needs_std_rt || needs_eco || needs_rt;
+    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir) || needs_sys;
+    let needs_bridge = needs_sys || needs_sync || needs_eco || needs_rt;
 
     let mut temp_guard = crate::cgu::TempFileGuard::new();
     let mut cgu_paths: Vec<(std::path::PathBuf, std::path::PathBuf)> =
@@ -4215,9 +4242,8 @@ pub fn compile_via_llvm(
                         rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
                     } else if needs_eco {
                         rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
-                    }
-                    if needs_std_rt {
-                        rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_HEADERS);
+                    } else if needs_rt {
+                        rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
                     }
                     rt_src.push_str("#include <stdint.h>\n");
                     rt_src.push_str("#include <stdbool.h>\n");
@@ -4225,6 +4251,10 @@ pub fn compile_via_llvm(
                     rt_src.push_str("#include <stdlib.h>\n");
                     rt_src.push_str("#include <string.h>\n\n");
                     rt_src.push_str("#define ICHOR_RT_API\n\n");
+                    if needs_rt {
+                        rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
+                        rt_src.push('\n');
+                    }
                     if needs_sys {
                         rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
                         rt_src.push('\n');
@@ -4233,16 +4263,8 @@ pub fn compile_via_llvm(
                         rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
                         rt_src.push('\n');
                     }
-                    if needs_std_rt {
-                        rt_src.push_str(crate::std_runtime_c::STD_RUNTIME_BODY);
-                        rt_src.push('\n');
-                    }
                     if needs_eco {
                         rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
-                        rt_src.push('\n');
-                    }
-                    if needs_rt {
-                        rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
                         rt_src.push('\n');
                     }
 
@@ -4343,6 +4365,7 @@ pub fn compile_via_llvm(
     if needs_eco {
         link_cmd.arg("-ldl");
     }
+    link_options.apply_to_command(&mut link_cmd);
     let link_status = link_cmd.arg("-lm").arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
     drop(temp_guard);
