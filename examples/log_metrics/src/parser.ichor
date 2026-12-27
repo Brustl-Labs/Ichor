@@ -1,0 +1,95 @@
+/// Structured key=value log parser returning typed `Result<LogRecord, i64>`.
+import std::prelude;
+import std::hash;
+
+/// Severity level parsed from a structured log line.
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// A parsed structured log record:
+/// `ts=<ms> level=<INFO|WARN|ERROR> service=<name> latency_ms=<n> status=<code>`
+pub struct LogRecord {
+    pub ts_ms: i64,
+    pub level: LogLevel,
+    pub service_hash: i64,
+    pub latency_ms: i64,
+    pub status: i64,
+}
+
+/// Extracts the value slice for `key=` in a whitespace-delimited key=value log line.
+pub fn extract_field(line: str, key_eq: str) -> Result<str, i64> {
+    let idx = str_find(line, key_eq);
+    if idx < 0 {
+        return Result::Err(101);
+    }
+    let val_start = idx + str_len(key_eq);
+    let next_space = str_find_byte_from(line, 32, val_start);
+    let val_end = if next_space < 0 {
+        str_len(line)
+    } else {
+        next_space
+    };
+    if val_end <= val_start {
+        return Result::Err(102);
+    }
+    Result::Ok(str_slice(line, val_start, val_end))
+}
+
+fn parse_level(raw: str) -> Result<LogLevel, i64> {
+    if str_eq(raw, "INFO") {
+        return Result::Ok(LogLevel::Info);
+    }
+    if str_eq(raw, "WARN") {
+        return Result::Ok(LogLevel::Warn);
+    }
+    if str_eq(raw, "ERROR") {
+        return Result::Ok(LogLevel::Error);
+    }
+    Result::Err(103)
+}
+
+fn parse_i64_field(line: str, key_eq: str) -> Result<i64, i64> {
+    let raw = extract_field(line, key_eq)?;
+    let parsed = str_parse_i64(raw);
+    if !parsed.ok {
+        return Result::Err(104);
+    }
+    Result::Ok(parsed.value)
+}
+
+/// Parses a single structured log line into a `LogRecord`.
+pub fn parse_log_line(line: str) -> Result<LogRecord, i64> {
+    let trimmed = str_trim_ascii(line);
+    if str_len(trimmed) == 0 {
+        return Result::Err(100);
+    }
+    let ts_ms = parse_i64_field(trimmed, "ts=")?;
+    let level_str = extract_field(trimmed, "level=")?;
+    let level = parse_level(level_str)?;
+    let service = extract_field(trimmed, "service=")?;
+    let latency_ms = parse_i64_field(trimmed, "latency_ms=")?;
+    let status = parse_i64_field(trimmed, "status=")?;
+    let svc_hash = (hash_str_fnv1a(service) & (0x7fffffffffffffff as u64)) as i64;
+    Result::Ok(LogRecord {
+        ts_ms: ts_ms,
+        level: level,
+        service_hash: svc_hash,
+        latency_ms: latency_ms,
+        status: status,
+    })
+}
+
+/// Returns `true` if the record represents a server/application error (`status >= 500` or `ERROR`).
+pub fn record_is_error(rec: &LogRecord) -> bool {
+    if rec.status >= 500 {
+        return true;
+    }
+    match rec.level {
+        LogLevel::Error => true,
+        LogLevel::Warn => false,
+        LogLevel::Info => false,
+    }
+}

@@ -1,0 +1,170 @@
+/// Safe, ergonomic C/POSIX FFI interop helpers (`CString`, `CStr`, pointer/slice utilities).
+import std::option;
+import std::result;
+import std::string;
+import std::sys::ffi;
+
+/// Error code returned when an input string contains an interior NUL byte.
+pub fn ffi_err_interior_nul() -> i64 {
+    1
+}
+
+/// Error code returned when a NULL pointer is passed where a non-null C pointer is required.
+pub fn ffi_err_null_ptr() -> i64 {
+    2
+}
+
+/// Error code returned when a negative length is passed to a raw slice constructor.
+pub fn ffi_err_invalid_len() -> i64 {
+    3
+}
+
+/// Owned, heap-allocated, NUL-terminated C string guaranteed to contain no interior NUL bytes.
+pub struct CString {
+    pub ptr: u64,
+    pub len: i64,
+    pub cap: i64,
+}
+
+/// Borrowed non-owning view over a NUL-terminated C string.
+pub struct CStr {
+    pub ptr: u64,
+    pub len: i64,
+}
+
+/// Constructs an owned NUL-terminated `CString` from an Ichor `str`.
+/// Returns `Result::Err(ffi_err_interior_nul())` if `s` contains an interior NUL byte (`0`).
+pub fn cstring_from_str(s: str) -> Result<CString, i64> {
+    let n = str_len(s);
+    let mut i = 0;
+    while i < n {
+        if str_byte_at(s, i) == 0 {
+            return Result::Err(ffi_err_interior_nul());
+        }
+        i = i + 1;
+    }
+    let cap = n + 1;
+    let p = mem_alloc(cap, 1);
+    if n > 0 {
+        mem_copy_bytes(p, str_ptr(s), n);
+    }
+    mem_write_u8(p, n, 0);
+    Result::Ok(CString {
+        ptr: p,
+        len: n,
+        cap: cap,
+    })
+}
+
+/// Returns the raw `*const u8` pointer to the NUL-terminated C string buffer.
+pub fn cstring_as_ptr(s: &CString) -> *const u8 {
+    // SAFETY: `s.ptr` points to a valid NUL-terminated allocation owned by `s`.
+    unsafe { s.ptr as *const u8 }
+}
+
+/// Returns the raw `u64` address of the NUL-terminated C string buffer.
+pub fn cstring_as_u64(s: &CString) -> u64 {
+    s.ptr
+}
+
+/// Returns the byte length of `s` excluding the trailing NUL terminator.
+pub fn cstring_len(s: &CString) -> i64 {
+    s.len
+}
+
+/// Returns `true` if `s` has zero non-NUL bytes.
+pub fn cstring_is_empty(s: &CString) -> bool {
+    s.len == 0
+}
+
+/// Borrows the non-NUL bytes of `s` as an Ichor `str` slice (zero-copy).
+pub fn cstring_as_str(s: &CString) -> str {
+    str_from_raw(s.ptr, s.len)
+}
+
+/// Borrows `s` as a `CStr` view.
+pub fn cstring_as_cstr(s: &CString) -> CStr {
+    CStr {
+        ptr: s.ptr,
+        len: s.len,
+    }
+}
+
+/// Frees the heap allocation owned by `s`.
+pub fn cstring_free(s: CString) {
+    if s.ptr != (0 as u64) {
+        mem_dealloc(s.ptr, s.cap, 1);
+    }
+}
+
+/// Wraps a raw `*const u8` NUL-terminated C string pointer into a `CStr` view.
+/// Returns `Option::None` if `ptr` is NULL.
+pub fn cstr_from_ptr(ptr: *const u8) -> Option<CStr> {
+    let addr = cstr_ptr_u64(ptr);
+    if addr == (0 as u64) {
+        return Option::None;
+    }
+    let n = cstr_len(ptr);
+    Option::Some(CStr { ptr: addr, len: n })
+}
+
+/// Wraps a raw non-zero `u64` address pointing to a NUL-terminated C string.
+/// Returns `Option::None` if `addr == 0`.
+pub fn cstr_from_addr(addr: u64) -> Option<CStr> {
+    if addr == (0 as u64) {
+        return Option::None;
+    }
+    let mut n = 0;
+    while mem_read_u8(addr, n) != 0 {
+        n = n + 1;
+    }
+    Option::Some(CStr { ptr: addr, len: n })
+}
+
+/// Returns the byte length of `s` excluding the trailing NUL terminator.
+pub fn cstr_view_len(s: &CStr) -> i64 {
+    s.len
+}
+
+/// Returns `true` if `s` is empty.
+pub fn cstr_view_is_empty(s: &CStr) -> bool {
+    s.len == 0
+}
+
+/// Converts a borrowed `CStr` into a zero-copy Ichor `str` slice.
+pub fn cstr_to_str(s: &CStr) -> str {
+    str_from_raw(s.ptr, s.len)
+}
+
+/// Copies a `CStr` into an owned Ichor `String`.
+pub fn cstr_to_string(s: &CStr) -> String {
+    string_from(cstr_to_str(s))
+}
+
+/// Zero-copy raw pointer (`*const u8`) to the underlying bytes of an Ichor `str`.
+pub fn ffi_str_ptr(s: str) -> *const u8 {
+    // SAFETY: `str_ptr(s)` returns the valid base address of the borrowed `str` slice.
+    unsafe { str_ptr(s) as *const u8 }
+}
+
+/// Zero-copy byte length of an Ichor `str`.
+pub fn ffi_str_len(s: str) -> i64 {
+    str_len(s)
+}
+
+/// Safely constructs an Ichor `str` from a raw `(ptr, len)` pair, rejecting NULL or negative lengths.
+pub fn ffi_str_from_raw_checked(ptr: u64, len: i64) -> Result<str, i64> {
+    if len < 0 {
+        return Result::Err(ffi_err_invalid_len());
+    }
+    if len > 0 && ptr == (0 as u64) {
+        return Result::Err(ffi_err_null_ptr());
+    }
+    Result::Ok(str_from_raw(ptr, len))
+}
+
+/// Returns the last POSIX `errno` captured by the runtime shim.
+pub fn ffi_last_errno() -> i64 {
+    // SAFETY: Pure thread-local/errno accessor in `runtime/ichor_rt.c`.
+    unsafe { ichor_rt_last_errno() }
+}

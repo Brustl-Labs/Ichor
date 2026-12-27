@@ -1,0 +1,57 @@
+// Realistic structured log & metrics aggregation workload derived from `examples/log_metrics`.
+// Classifies 200,000 synthetic service log events across 16 services, computing per-service
+// request counts, error counts, latency sums, max latencies, and a deterministic SLO checksum.
+
+fn hash_service(id: i64) -> i64 {
+    let mut h = (id * 1103515245 + 12345) & 2147483647;
+    h = ((h ^ (h >> 11)) * 1664525 + 1013904223) & 2147483647;
+    return h & 15;
+}
+
+fn aggregate_logs(num_events: i64) -> i64 {
+    let mut counts = [0; 16];
+    let mut errors = [0; 16];
+    let mut latency_sum = [0; 16];
+    let mut latency_max = [0; 16];
+
+    let mut state = 123456789;
+    let mut i = 0;
+    while i < num_events {
+        state = (state * 1103515245 + 12345) & 2147483647;
+        let svc = hash_service(state & 63);
+        let latency = ((state >> 7) % 250) + 1;
+        let code_bucket = (state >> 16) % 20;
+        let is_err = code_bucket == 0 || latency > 220;
+
+        counts[svc] = counts[svc] + 1;
+        if is_err {
+            errors[svc] = errors[svc] + 1;
+        }
+        latency_sum[svc] = latency_sum[svc] + latency;
+        if latency > latency_max[svc] {
+            latency_max[svc] = latency;
+        }
+        i += 1;
+    }
+
+    let mut checksum = 0;
+    let mut s = 0;
+    while s < 16 {
+        let total = counts[s];
+        let avg = if total > 0 { latency_sum[s] / total } else { 0 };
+        let err_bps = if total > 0 { (errors[s] * 10000) / total } else { 0 };
+        checksum = checksum + total + (errors[s] * 3) + (avg * 7) + latency_max[s] + err_bps;
+        s += 1;
+    }
+    return checksum;
+}
+
+fn main() {
+    let mut total = 0;
+    let mut round = 0;
+    while round < 5 {
+        total += aggregate_logs(200000);
+        round += 1;
+    }
+    println_i64(total);
+}

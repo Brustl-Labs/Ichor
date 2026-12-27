@@ -4067,6 +4067,35 @@ pub fn compile_via_llvm(
     codegen_units: Option<usize>,
     thinlto_cache_dir: Option<&Path>,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_llvm_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        lto,
+        pgo,
+        target,
+        resolved_linker,
+        codegen_units,
+        thinlto_cache_dir,
+        &crate::LinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_via_llvm_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    lto: LtoMode,
+    pgo: &PgoMode,
+    target: &TargetConfig,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    codegen_units: Option<usize>,
+    thinlto_cache_dir: Option<&Path>,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
 
     // Validate static target-feature flags upfront before spawning parallel CGU work.
@@ -4336,6 +4365,7 @@ pub fn compile_via_llvm(
     if needs_eco {
         link_cmd.arg("-ldl");
     }
+    link_options.apply_to_command(&mut link_cmd);
     let link_status = link_cmd.arg("-lm").arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
     drop(temp_guard);

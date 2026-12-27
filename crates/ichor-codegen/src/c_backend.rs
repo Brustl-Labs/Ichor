@@ -2039,6 +2039,31 @@ pub fn compile_via_c(
     sanitizer: SanitizerMode,
     codegen_units: Option<usize>,
 ) -> Result<(u128, u128), Diagnostic> {
+    compile_via_c_with_link_options(
+        mir,
+        output_path,
+        opt_level,
+        overflow_checks,
+        target,
+        resolved_linker,
+        sanitizer,
+        codegen_units,
+        &crate::LinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_via_c_with_link_options(
+    mir: &MirProgram,
+    output_path: &Path,
+    opt_level: u8,
+    overflow_checks: bool,
+    target: &TargetConfig,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    sanitizer: SanitizerMode,
+    codegen_units: Option<usize>,
+    link_options: &crate::LinkOptions,
+) -> Result<(u128, u128), Diagnostic> {
     for func in &mir.functions {
         if func.multiversion.is_some()
             || matches!(func.return_type, Type::Simd { .. })
@@ -2240,6 +2265,7 @@ pub fn compile_via_c(
     } else if sanitizer.is_enabled() {
         link_cmd.arg("-lm");
     }
+    link_options.apply_to_command(&mut link_cmd);
     let link_status = link_cmd.arg("-o").arg(output_path).output();
     let link_us = link_start.elapsed().as_micros();
     drop(temp_guard);
