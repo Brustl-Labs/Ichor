@@ -1,0 +1,61 @@
+/// Streaming non-cryptographic hashing utilities (64-bit FNV-1a).
+import std::num;
+
+/// Streaming 64-bit FNV-1a hasher for strings, byte spans, and integers.
+pub struct FnvHasher {
+    pub state: u64,
+}
+
+/// Creates a new FNV-1a 64-bit hasher initialized with the standard offset basis.
+pub fn fnv_new() -> FnvHasher {
+    FnvHasher {
+        state: 0xcbf29ce484222325 as u64,
+    }
+}
+
+/// Feeds a single byte (low 8 bits) into the FNV-1a state.
+pub fn fnv_write_byte(h: &mut FnvHasher, byte: i64) {
+    let b = (byte & 255) as u64;
+    h.state = wrapping_mul_u64(h.state ^ b, 0x00000100000001b3 as u64);
+}
+
+/// Feeds all 8 bytes of a 64-bit signed integer (little-endian) into the hasher.
+pub fn fnv_write_i64(h: &mut FnvHasher, val: i64) {
+    let mut u = val as u64;
+    let mut i = 0;
+    while i < 8 {
+        let b = (u & (0xff as u64)) as i64;
+        fnv_write_byte(&mut *h, b);
+        u = u >> (8 as u64);
+        i = i + 1;
+    }
+}
+
+/// Feeds all UTF-8 bytes of `s` into the hasher.
+pub fn fnv_write_str(h: &mut FnvHasher, s: str) {
+    let n = str_len(s);
+    let mut i = 0;
+    while i < n {
+        fnv_write_byte(&mut *h, str_byte_at(s, i));
+        i = i + 1;
+    }
+}
+
+/// Finalizes and returns the 64-bit hash digest.
+pub fn fnv_finish(h: &FnvHasher) -> u64 {
+    h.state
+}
+
+/// Convenience one-shot FNV-1a 64-bit hash of a string slice.
+pub fn hash_str_fnv1a(s: str) -> u64 {
+    let mut h = fnv_new();
+    fnv_write_str(&mut h, s);
+    fnv_finish(&h)
+}
+
+/// Convenience one-shot FNV-1a 64-bit hash of a 64-bit integer.
+pub fn hash_i64_fnv1a(val: i64) -> u64 {
+    let mut h = fnv_new();
+    fnv_write_i64(&mut h, val);
+    fnv_finish(&h)
+}

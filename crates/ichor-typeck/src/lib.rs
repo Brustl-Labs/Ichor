@@ -5990,47 +5990,6 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Str;
             }
-            "rt_env_argc" | "rt_env_cwd_len" => {
-                self.check_builtin_args(callee, args, &[], span);
-                return Type::I64;
-            }
-            "rt_env_cwd_ptr" => {
-                self.check_builtin_args(callee, args, &[], span);
-                return Type::U64;
-            }
-            "rt_env_argv_ptr" => {
-                self.check_builtin_args(callee, args, &[Type::I64], span);
-                return Type::U64;
-            }
-            "rt_env_argv_len" => {
-                self.check_builtin_args(callee, args, &[Type::I64], span);
-                return Type::I64;
-            }
-            "rt_env_get_ptr" | "rt_fs_read_ptr" => {
-                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
-                return Type::U64;
-            }
-            "rt_env_get_len" | "rt_fs_read_len" | "rt_fs_mkdir" | "rt_fs_remove" | "rt_proc_run" => {
-                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
-                return Type::I64;
-            }
-            "rt_fs_exists" => {
-                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
-                return Type::Bool;
-            }
-            "rt_env_set" | "rt_fs_write" => {
-                self.check_builtin_args(
-                    callee,
-                    args,
-                    &[Type::U64, Type::I64, Type::U64, Type::I64],
-                    span,
-                );
-                return Type::I64;
-            }
-            "rt_proc_exit" => {
-                self.check_builtin_args(callee, args, &[Type::I64], span);
-                return Type::Unit;
-            }
             "box_new" => {
                 if args.len() != 1 {
                     self.errors.push(Diagnostic::error(

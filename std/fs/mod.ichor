@@ -1,12 +1,16 @@
-/// Everyday filesystem operations returning `Result` values.
+/// Everyday filesystem operations returning `Result` values,
+/// backed by the single-source `std::sys::ffi` (`runtime/ichor_rt.c`) layer.
 import std::string;
+import std::sys::ffi;
 
 pub fn fs_exists(path: str) -> bool {
-    rt_fs_exists(str_ptr(path), str_len(path))
+    // SAFETY: `ichor_rt_path_exists` validates path length and queries `stat(2)`.
+    unsafe { ichor_rt_path_exists(str_ptr(path), str_len(path)) != 0 }
 }
 
 pub fn fs_create_dir(path: str) -> Result<i64, i64> {
-    let rc = rt_fs_mkdir(str_ptr(path), str_len(path));
+    // SAFETY: `ichor_rt_mkdir` validates path length and invokes POSIX `mkdir(2)` with mode 0755.
+    let rc = unsafe { ichor_rt_mkdir(str_ptr(path), str_len(path), 493) };
     if rc == 0 {
         Result::Ok(0)
     } else {
@@ -15,7 +19,8 @@ pub fn fs_create_dir(path: str) -> Result<i64, i64> {
 }
 
 pub fn fs_remove_file(path: str) -> Result<i64, i64> {
-    let rc = rt_fs_remove(str_ptr(path), str_len(path));
+    // SAFETY: `ichor_rt_remove` validates path length and invokes C11 `remove(3)`.
+    let rc = unsafe { ichor_rt_remove(str_ptr(path), str_len(path)) };
     if rc == 0 {
         Result::Ok(0)
     } else {
@@ -24,22 +29,71 @@ pub fn fs_remove_file(path: str) -> Result<i64, i64> {
 }
 
 pub fn fs_write_str(path: str, contents: str) -> Result<i64, i64> {
-    let rc = rt_fs_write(str_ptr(path), str_len(path), str_ptr(contents), str_len(contents));
-    if rc == 0 {
-        Result::Ok(str_len(contents))
-    } else {
-        Result::Err(rc)
+    // SAFETY: `ichor_rt_open` validates path length and opens/creates/truncates with mode 0644.
+    let fd = unsafe { ichor_rt_open(str_ptr(path), str_len(path), 1 + 4 + 8, 420) };
+    if fd < 0 {
+        return Result::Err(fd);
     }
+    let data_ptr = str_ptr(contents);
+    let data_len = str_len(contents);
+    let mut written = 0;
+    while written < data_len {
+        // SAFETY: `data_ptr + written` has at least `data_len - written` readable bytes.
+        let n = unsafe { ichor_rt_write(fd, data_ptr + (written as u64), data_len - written) };
+        if n <= 0 {
+            // SAFETY: Closing open descriptor `fd` on write failure.
+            unsafe { ichor_rt_close(fd); }
+            return Result::Err(if n < 0 { n } else { -5 });
+        }
+        written += n;
+    }
+    // SAFETY: Closing open descriptor `fd` after write completion.
+    let cerr = unsafe { ichor_rt_close(fd) };
+    if cerr != 0 {
+        return Result::Err(cerr);
+    }
+    Result::Ok(data_len)
 }
 
 pub fn fs_read_to_string(path: str) -> Result<String, i64> {
-    let len = rt_fs_read_len(str_ptr(path), str_len(path));
-    if len < 0 {
-        return Result::Err(len);
+    // SAFETY: `ichor_rt_open` validates path length and opens read-only.
+    let fd = unsafe { ichor_rt_open(str_ptr(path), str_len(path), 0, 0) };
+    if fd < 0 {
+        return Result::Err(fd);
     }
-    let ptr = rt_fs_read_ptr(str_ptr(path), str_len(path));
-    if ptr == (0 as u64) {
-        return Result::Err(-1);
+    // SAFETY: `fd` is a valid open file descriptor.
+    let sz = unsafe { ichor_rt_file_size(fd) };
+    if sz < 0 {
+        // SAFETY: Closing open descriptor `fd` on fstat failure.
+        unsafe { ichor_rt_close(fd); }
+        return Result::Err(sz);
     }
-    Result::Ok(string_from_raw_owned(ptr, len))
+    // SAFETY: `ichor_rt_alloc` allocates `sz + 1` bytes via `malloc`.
+    let buf = unsafe { ichor_rt_alloc(sz + 1) };
+    if buf == (0 as u64) {
+        // SAFETY: Closing open descriptor `fd` on allocation failure.
+        unsafe { ichor_rt_close(fd); }
+        return Result::Err(-12);
+    }
+    let mut total = 0;
+    while total < sz {
+        // SAFETY: `buf + total` has at least `sz - total` writable bytes.
+        let n = unsafe { ichor_rt_read(fd, buf + (total as u64), sz - total) };
+        if n < 0 {
+            // SAFETY: Freeing allocated buffer and closing descriptor on read error.
+            unsafe { ichor_rt_free(buf); }
+            // SAFETY: Closing open descriptor `fd` on read error.
+            unsafe { ichor_rt_close(fd); }
+            return Result::Err(n);
+        }
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    // SAFETY: `total <= sz`, so index `total` is within the `sz + 1` byte allocation.
+    unsafe { ichor_rt_write_u8(buf, total, 0); }
+    // SAFETY: Closing open descriptor `fd` after read completion.
+    unsafe { ichor_rt_close(fd); }
+    Result::Ok(string_from_raw_owned(buf, total))
 }

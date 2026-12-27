@@ -94,7 +94,8 @@ fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const
         let line_start = pos;
         let mut tab_pos = -1;
         while pos < fb.len {
-            let ch = mem_rt_read_u8(fb.ptr, pos);
+            // SAFETY: `0 <= pos < fb.len` within the loaded manifest buffer.
+            let ch = unsafe { mem_rt_read_u8(fb.ptr, pos) };
             if ch == 10 {
                 break;
             }
@@ -105,7 +106,9 @@ fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const
         }
         let line_end = pos;
         if pos < fb.len {
-            if mem_rt_read_u8(fb.ptr, pos) == 10 {
+            // SAFETY: `0 <= pos < fb.len` within the loaded manifest buffer.
+            let nl = unsafe { mem_rt_read_u8(fb.ptr, pos) };
+            if nl == 10 {
                 pos += 1;
             }
         }

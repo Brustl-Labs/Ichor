@@ -38,7 +38,7 @@ pub use ichor_codegen::{
     discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
     link_module_artifacts_to_file, link_objects_via_cranelift, mir_uses_c_runtime_intrinsics,
     native_supports_mir, parse_target_feature, resolve_linker, retry_on_etxtbsy, Backend,
-    CodegenOptions, CodegenResult, ExecCommandExt, ExternalFnSig, LinkerKind, LtoMode,
+    CodegenOptions, CodegenResult, ExecCommandExt, ExternalFnSig, LinkOptions, LinkerKind, LtoMode,
     NativeModuleArtifact, PgoMode, ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform,
     DEFAULT_ETXTBSY_MAX_ATTEMPTS, LINKER_ENV_VAR,
 };
@@ -163,6 +163,8 @@ pub struct CompileOptions {
     /// When `false` (default for `ichor build`/`ichor run`), `#[test]` functions and
     /// test-only imports (`#[cfg(test)]`/`#[test]`) are stripped from compiled outputs.
     pub test_mode: bool,
+    /// External C/POSIX linker flags (`-L`, `-l`, `--link-arg`) for FFI interop.
+    pub link_options: ichor_codegen::LinkOptions,
 }
 
 impl CompileOptions {
@@ -187,6 +189,7 @@ impl Default for CompileOptions {
             sanitizer: SanitizerMode::None,
             overflow_checks: None,
             test_mode: false,
+            link_options: ichor_codegen::LinkOptions::default(),
         }
     }
 }
@@ -1473,6 +1476,7 @@ fn compile_ast_to_binary(
             overflow_checks: options.overflow_checks,
             codegen_units: None,
             thinlto_cache_dir: None,
+            link_options: options.link_options.clone(),
         },
     )
     .map_err(|d| vec![d])?;
@@ -2290,6 +2294,7 @@ pub(crate) fn compile_file_with_graph(
             overflow_checks: options.overflow_checks,
             codegen_units: None,
             thinlto_cache_dir: None,
+            link_options: options.link_options.clone(),
         },
     )
     .map_err(|d| vec![d])?;
@@ -3786,6 +3791,7 @@ pub fn compile_source(
             overflow_checks: options.overflow_checks,
             codegen_units: None,
             thinlto_cache_dir: None,
+            link_options: options.link_options.clone(),
         },
     )
     .map_err(|d| vec![d])?;

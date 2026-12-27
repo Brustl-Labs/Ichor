@@ -24,3 +24,49 @@ pub fn result_unwrap_or<T, E>(res: Result<T, E>, default: T) -> T {
         Result::Err(_) => default,
     }
 }
+
+/// Returns the contained `Err` value or a provided default.
+pub fn result_unwrap_err_or<T, E>(res: Result<T, E>, default: E) -> E {
+    match res {
+        Result::Ok(_) => default,
+        Result::Err(e) => e,
+    }
+}
+
+/// Returns `res` if it is `Ok`, otherwise returns `fallback`.
+pub fn result_or<T, E, F>(res: Result<T, E>, fallback: Result<T, F>) -> Result<T, F> {
+    match res {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(_) => fallback,
+    }
+}
+
+/// Returns `other` if `res` is `Ok`, otherwise propagates the `Err` value of `res`.
+pub fn result_and<T, U, E>(res: Result<T, E>, other: Result<U, E>) -> Result<U, E> {
+    match res {
+        Result::Ok(_) => other,
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+/// Lightweight structured error carrying an error code and contextual message.
+pub struct ErrorContext {
+    pub code: i64,
+    pub message: str,
+}
+
+/// Attaches a human-readable context message to an integer error code.
+pub fn error_context(code: i64, message: str) -> ErrorContext {
+    ErrorContext {
+        code: code,
+        message: message,
+    }
+}
+
+/// Maps an integer `Result<T, i64>` into `Result<T, ErrorContext>` with context.
+pub fn result_with_context<T>(res: Result<T, i64>, message: str) -> Result<T, ErrorContext> {
+    match res {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(code) => Result::Err(error_context(code, message)),
+    }
+}

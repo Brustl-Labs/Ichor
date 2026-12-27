@@ -188,7 +188,8 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
             f.fd = -1;
         }
         if f.buf != (0 as u64) {
-            mem_rt_free(f.buf);
+            // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
+            unsafe { mem_rt_free(f.buf); }
             f.buf = 0 as u64;
         }
         f.__result = FileBytes { ptr: 0 as u64, len: 0, err: -125 };
@@ -220,7 +221,8 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
         }
         f.total += n;
     }
-    mem_rt_write_u8(f.buf, f.total, 0);
+    // SAFETY: `f.buf` has size `f.size + 1` and `f.total <= f.size`, so index `f.total` is in-bounds.
+    unsafe { mem_rt_write_u8(f.buf, f.total, 0); }
     if f.fd >= 0 {
         // SAFETY: Closing open descriptor `f.fd` after read completion.
         unsafe { ichor_rt_close(f.fd); }
