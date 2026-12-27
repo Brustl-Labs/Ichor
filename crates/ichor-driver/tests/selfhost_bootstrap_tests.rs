@@ -924,7 +924,7 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
     if let Ok(node_check) = Command::new("node").arg("--version").output() {
         if node_check.status.success() {
             let script = format!(
-                "const fs=require('fs');const b=fs.readFileSync({});WebAssembly.instantiate(b).then(m=>{{try{{m.instance.exports.main();process.exit(3);}}catch(e){{if(e instanceof WebAssembly.RuntimeError)process.exit(0);process.exit(4);}}}});",
+                "const fs=require('fs');const b=fs.readFileSync({});WebAssembly.instantiate(b).then(m=>{{try{{m.instance.exports.main();process.exit(3);}}catch(e){{if(e instanceof WebAssembly.RuntimeError)process.exit(0);process.exit(4);}}}}).catch(e=>{{console.error(e);process.exit(5);}});",
                 serde_json_escape(&fail_wasm.display().to_string())
             );
             let nrun = Command::new("node").args(["-e", &script]).output().expect("run node wasm trap");
@@ -1157,11 +1157,55 @@ fn main() -> i64 {
 
     if let Ok(node_check) = Command::new("node").arg("--version").output() {
         if node_check.status.success() {
-            let script = format!(
-                "const fs=require('fs');const {{WASI}}=require('node:wasi');const b=fs.readFileSync({});if(!WebAssembly.validate(b))process.exit(2);const wasi=new WASI({{version:'preview1'}});WebAssembly.instantiate(b,wasi.getImportObject()).then(r=>wasi.start(r.instance));",
-                serde_json_escape(&wasm_bin.display().to_string())
+            let wasm_path_js = serde_json_escape(&wasm_bin.display().to_string());
+            let wasi_script = format!(
+                r#"const fs=require('fs');
+const b=fs.readFileSync({wasm_path_js});
+if(!WebAssembly.validate(b))process.exit(2);
+(async()=>{{
+  let WASI=null;
+  try{{({{WASI}}=require('node:wasi'));}}catch{{}}
+  if(WASI){{
+    const wasi=new WASI({{version:'preview1',returnOnExit:true}});
+    const imports=typeof wasi.getImportObject==='function'?wasi.getImportObject():{{wasi_snapshot_preview1:wasi.wasiImport}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    wasi.start(instance);
+  }}else{{
+    let mem=null;
+    const imports={{wasi_snapshot_preview1:{{fd_write:(fd,iovs,iovs_len,nwritten)=>{{
+      const dv=new DataView(mem.buffer);
+      let total=0;
+      for(let i=0;i<iovs_len;i++){{
+        const ptr=dv.getUint32(iovs+i*8,true);
+        const len=dv.getUint32(iovs+i*8+4,true);
+        const bytes=new Uint8Array(mem.buffer,ptr,len);
+        if(fd===1)fs.writeSync(1,bytes);
+        else if(fd===2)fs.writeSync(2,bytes);
+        total+=len;
+      }}
+      dv.setUint32(nwritten,total,true);
+      return 0;
+    }}}}}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    mem=instance.exports.memory;
+    if(!mem||typeof instance.exports._start!=='function')process.exit(3);
+    instance.exports._start();
+  }}
+}})().catch(e=>{{console.error(e);process.exit(4);}});"#
             );
-            let wrun = Command::new("node").args(["-e", &script]).output().expect("run parity Wasm under WASI");
+            let mut wrun = Command::new("node")
+                .args(["-e", &wasi_script])
+                .output()
+                .expect("run parity Wasm under WASI");
+            if !wrun.status.success() {
+                // Retry with `--experimental-wasi-unstable-preview1` for older Node 18 runners
+                if let Ok(retry) = Command::new("node")
+                    .args(["--experimental-wasi-unstable-preview1", "-e", &wasi_script])
+                    .output()
+                {
+                    wrun = retry;
+                }
+            }
             assert!(
                 wrun.status.success(),
                 "Wasm WASI run failed ({:?}):\n{}",
