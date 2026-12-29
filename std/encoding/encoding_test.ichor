@@ -112,7 +112,7 @@ fn test_json_safety_and_i64_min() -> i64 {
     buf_put_ascii4(&mut ovf_pos.buf, 51, 55, 50, 48); // "3720"
     buf_put_ascii4(&mut ovf_pos.buf, 51, 54, 56, 53); // "3685"
     buf_put_ascii4(&mut ovf_pos.buf, 52, 55, 55, 53); // "4775"
-    buf_put_ascii3(&mut ovf_pos.buf, 56, 48, 56);     // "808"
+    buf_put_ascii3(&mut ovf_pos.buf, 56, 48, 56); // "808"
     let ovf_pos_s = bytes_mut_as_slice(&ovf_pos.buf);
     if slice_parse_i64(&ovf_pos_s).found { return 106; }
 
@@ -165,13 +165,13 @@ fn test_json_escapes_and_unicode() -> i64 {
     let mut raw_in = bytes_mut_with_capacity(32);
     // "hi\0\x01\x1f\"\n\t\\ok"
     buf_put_ascii2(&mut raw_in.buf, 104, 105); // "hi"
-    bytes_mut_put_u8(&mut raw_in.buf, 0);      // 0x00 -> \u0000
-    bytes_mut_put_u8(&mut raw_in.buf, 1);      // 0x01 -> \u0001
-    bytes_mut_put_u8(&mut raw_in.buf, 31);     // 0x1F -> \u001f
-    bytes_mut_put_u8(&mut raw_in.buf, 34);     // '"'  -> \"
-    bytes_mut_put_u8(&mut raw_in.buf, 10);     // '\n' -> \n
-    bytes_mut_put_u8(&mut raw_in.buf, 9);      // '\t' -> \t
-    bytes_mut_put_u8(&mut raw_in.buf, 92);     // '\\' -> \\
+    bytes_mut_put_u8(&mut raw_in.buf, 0); // 0x00 -> \u0000
+    bytes_mut_put_u8(&mut raw_in.buf, 1); // 0x01 -> \u0001
+    bytes_mut_put_u8(&mut raw_in.buf, 31); // 0x1F -> \u001f
+    bytes_mut_put_u8(&mut raw_in.buf, 34); // '"'  -> \"
+    bytes_mut_put_u8(&mut raw_in.buf, 10); // '\n' -> \n
+    bytes_mut_put_u8(&mut raw_in.buf, 9); // '\t' -> \t
+    bytes_mut_put_u8(&mut raw_in.buf, 92); // '\\' -> \\
     buf_put_ascii2(&mut raw_in.buf, 111, 107); // "ok"
     let raw_s = bytes_mut_as_slice(&raw_in.buf);
 
@@ -194,11 +194,11 @@ fn test_json_escapes_and_unicode() -> i64 {
     let mut u_json = bytes_mut_with_capacity(32);
     bytes_mut_put_u8(&mut u_json.buf, 34); // '"'
     buf_put_ascii4(&mut u_json.buf, 92, 117, 48, 48); // \u00
-    buf_put_ascii2(&mut u_json.buf, 101, 57);         // e9
+    buf_put_ascii2(&mut u_json.buf, 101, 57); // e9
     buf_put_ascii4(&mut u_json.buf, 92, 117, 68, 56); // \uD8
-    buf_put_ascii2(&mut u_json.buf, 51, 68);          // 3D
+    buf_put_ascii2(&mut u_json.buf, 51, 68); // 3D
     buf_put_ascii4(&mut u_json.buf, 92, 117, 68, 69); // \uDE
-    buf_put_ascii2(&mut u_json.buf, 48, 48);          // 00
+    buf_put_ascii2(&mut u_json.buf, 48, 48); // 00
     bytes_mut_put_u8(&mut u_json.buf, 34); // '"'
     let u_json_s = bytes_mut_as_slice(&u_json.buf);
 
@@ -286,7 +286,7 @@ fn test_json_syntax_and_depth() -> i64 {
     // "[1,2}" -> mismatch at byte offset 4
     let mut bad_arr = bytes_mut_with_capacity(8);
     buf_put_ascii4(&mut bad_arr.buf, 91, 49, 44, 50); // "[1,2"
-    bytes_mut_put_u8(&mut bad_arr.buf, 125);          // "}"
+    bytes_mut_put_u8(&mut bad_arr.buf, 125); // "}"
     let bad_arr_s = bytes_mut_as_slice(&bad_arr.buf);
 
     let verr = json_validate(&bad_arr_s);
@@ -360,7 +360,10 @@ fn test_protobuf_roundtrip() -> i64 {
     }
 
     let f3 = pb_next_field(&mut cur);
-    if !f3.found || f3.field_number != 3 || f3.wire_type != pb_wire_len() || !slice_eq(&f3.bytes_val, &msg_slice) {
+    if !f3.found || f3.field_number != 3 || f3.wire_type != pb_wire_len() || !slice_eq(
+        &f3.bytes_val,
+        &msg_slice
+    ) {
         return 28;
     }
 
@@ -419,7 +422,7 @@ fn test_protobuf_hardening_and_proto3() -> i64 {
     let mut trunc = bytes_mut_with_capacity(16);
     pb_put_i64_field(&mut trunc.buf, 1, 5); // 2 bytes: [0x08, 0x05]
     pb_put_tag(&mut trunc.buf, 2, pb_wire_fixed64()); // 1 byte: 0x11
-    buf_put_ascii4(&mut trunc.buf, 1, 2, 3, 4);       // only 4 bytes (truncated!)
+    buf_put_ascii4(&mut trunc.buf, 1, 2, 3, 4); // only 4 bytes (truncated!)
     let mut cur_trunc = cursor_new(bytes_mut_as_slice(&trunc.buf));
 
     let first = pb_next_field(&mut cur_trunc);
@@ -436,11 +439,11 @@ fn test_protobuf_hardening_and_proto3() -> i64 {
     buf_put_ascii3(&mut payload_buf.buf, 97, 98, 99); // "abc"
     let payload_s = bytes_mut_as_slice(&payload_buf.buf);
 
-    pb_put_i64_field(&mut skip_buf.buf, 10, 999);          // wire 0
+    pb_put_i64_field(&mut skip_buf.buf, 10, 999); // wire 0
     pb_put_fixed64_field(&mut skip_buf.buf, 11, 12345678); // wire 1
     pb_put_bytes_field(&mut skip_buf.buf, 12, &payload_s); // wire 2
-    pb_put_fixed32_field(&mut skip_buf.buf, 13, 4242);     // wire 5
-    pb_put_i64_field(&mut skip_buf.buf, 99, 777);          // target field after skipped fields
+    pb_put_fixed32_field(&mut skip_buf.buf, 13, 4242); // wire 5
+    pb_put_i64_field(&mut skip_buf.buf, 99, 777); // target field after skipped fields
 
     let mut cur_skip = cursor_new(bytes_mut_as_slice(&skip_buf.buf));
     // Skip 4 unknown fields using tag decode + pb_skip_field

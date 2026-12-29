@@ -257,7 +257,7 @@ pub fn str_find_byte_from(s: str, needle: i64, from: i64) -> i64 {
         }
         i = i + 1;
     }
-    -1
+        - 1
 }
 
 /// Returns the first byte index of `needle` in `s`, or `-1` if not found.
@@ -292,7 +292,7 @@ pub fn str_find(haystack: str, needle: str) -> i64 {
         }
         i = i + 1;
     }
-    -1
+        - 1
 }
 
 /// Parses a base-10 signed 64-bit integer from `s` (after ASCII trimming).

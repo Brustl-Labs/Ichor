@@ -20,14 +20,14 @@ fn make_text_ichor_ui(b: &mut BytesMut) {
 fn make_text_online(b: &mut BytesMut) {
     // "ONLINE"
     buf_put_ascii4(&mut *b, 79, 78, 76, 73); // ONLI
-    buf_put_ascii2(&mut *b, 78, 69);         // NE
+    buf_put_ascii2(&mut *b, 78, 69); // NE
 }
 
 fn make_text_sqlite(b: &mut BytesMut) {
     // "SQLITE DB"
     buf_put_ascii4(&mut *b, 83, 81, 76, 73); // SQLI
     buf_put_ascii4(&mut *b, 84, 69, 32, 68); // TE D
-    bytes_mut_put_u8(&mut *b, 66);           // B
+    bytes_mut_put_u8(&mut *b, 66); // B
 }
 
 fn make_text_http(b: &mut BytesMut) {
@@ -39,38 +39,38 @@ fn make_text_http(b: &mut BytesMut) {
 fn make_text_grpc(b: &mut BytesMut) {
     // "GRPC H2"
     buf_put_ascii4(&mut *b, 71, 82, 80, 67); // GRPC
-    buf_put_ascii3(&mut *b, 32, 72, 50);     //  H2
+    buf_put_ascii3(&mut *b, 32, 72, 50); //  H2
 }
 
 fn make_text_status_ok(b: &mut BytesMut) {
     // "READY 100%"
     buf_put_ascii4(&mut *b, 82, 69, 65, 68); // READ
     buf_put_ascii4(&mut *b, 89, 32, 49, 48); // Y 10
-    buf_put_ascii2(&mut *b, 48, 37);         // 0%
+    buf_put_ascii2(&mut *b, 48, 37); // 0%
 }
 
 fn make_text_throughput(b: &mut BytesMut) {
     // "THROUGHPUT"
     buf_put_ascii4(&mut *b, 84, 72, 82, 79); // THRO
     buf_put_ascii4(&mut *b, 85, 71, 72, 80); // UGHP
-    buf_put_ascii2(&mut *b, 85, 84);         // UT
+    buf_put_ascii2(&mut *b, 85, 84); // UT
 }
 
 fn make_text_deploy(b: &mut BytesMut) {
     // "DEPLOY"
     buf_put_ascii4(&mut *b, 68, 69, 80, 76); // DEPL
-    buf_put_ascii2(&mut *b, 79, 89);         // OY
+    buf_put_ascii2(&mut *b, 79, 89); // OY
 }
 
 fn make_ppm_path(b: &mut BytesMut) {
     // "/tmp/ichor_gpu_ui_demo.ppm"
-    buf_put_ascii4(&mut *b, 47, 116, 109, 112);  // /tmp
-    buf_put_ascii4(&mut *b, 47, 105, 99, 104);   // /ich
-    buf_put_ascii4(&mut *b, 111, 114, 95, 103);  // or_g
-    buf_put_ascii4(&mut *b, 112, 117, 95, 117);  // pu_u
-    buf_put_ascii4(&mut *b, 105, 95, 100, 101);  // i_de
-    buf_put_ascii4(&mut *b, 109, 111, 46, 112);  // mo.p
-    buf_put_ascii2(&mut *b, 112, 109);           // pm
+    buf_put_ascii4(&mut *b, 47, 116, 109, 112); // /tmp
+    buf_put_ascii4(&mut *b, 47, 105, 99, 104); // /ich
+    buf_put_ascii4(&mut *b, 111, 114, 95, 103); // or_g
+    buf_put_ascii4(&mut *b, 112, 117, 95, 117); // pu_u
+    buf_put_ascii4(&mut *b, 105, 95, 100, 101); // i_de
+    buf_put_ascii4(&mut *b, 109, 111, 46, 112); // mo.p
+    buf_put_ascii2(&mut *b, 112, 109); // pm
 }
 
 fn main() {

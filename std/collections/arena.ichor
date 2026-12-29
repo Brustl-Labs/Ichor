@@ -88,7 +88,12 @@ fn arena_grow_chunk_table(a: &mut Arena) -> i64 {
     if r_caps.err != 0 {
         // Keep chunk_ptrs capacity consistent by rolling back if caps allocation failed.
         let cur_ptrs = a.chunk_ptrs;
-        let _ = alloc_reallocate(&mut a.alloc, cur_ptrs, layout_array_u64(new_cap), layout_array_u64(old_cap));
+        let _ = alloc_reallocate(
+            &mut a.alloc,
+            cur_ptrs,
+            layout_array_u64(new_cap),
+            layout_array_u64(old_cap)
+        );
         return r_caps.err;
     }
     a.chunk_caps = r_caps.ptr;

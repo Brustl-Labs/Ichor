@@ -74,12 +74,12 @@ pub fn parse_log_line(line: str) -> Result<LogRecord, i64> {
     let status = parse_i64_field(trimmed, "status=")?;
     let svc_hash = (hash_str_fnv1a(service) & (0x7fffffffffffffff as u64)) as i64;
     Result::Ok(LogRecord {
-        ts_ms: ts_ms,
-        level: level,
-        service_hash: svc_hash,
-        latency_ms: latency_ms,
-        status: status,
-    })
+            ts_ms: ts_ms,
+            level: level,
+            service_hash: svc_hash,
+            latency_ms: latency_ms,
+            status: status,
+        })
 }
 
 /// Returns `true` if the record represents a server/application error (`status >= 500` or `ERROR`).

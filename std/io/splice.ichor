@@ -121,7 +121,14 @@ fn splice_fd_to_fd(
 
         let mut in_pipe = in_res.transferred;
         while in_pipe > 0 {
-            let out_res = splice_once(p.read_fd, -1, dst_fd, cur_dst_off, in_pipe, splice_flag_move());
+            let out_res = splice_once(
+                p.read_fd,
+                -1,
+                dst_fd,
+                cur_dst_off,
+                in_pipe,
+                splice_flag_move()
+            );
             if out_res.err != 0 {
                 err = out_res.err;
                 break;

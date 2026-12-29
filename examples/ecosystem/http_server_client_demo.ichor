@@ -17,13 +17,13 @@ fn main() {
     // Client sends GET /health
     let mut path_b = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path_b.buf, 47, 104, 101, 97); // /hea
-    buf_put_ascii3(&mut path_b.buf, 108, 116, 104);    // lth
+    buf_put_ascii3(&mut path_b.buf, 108, 116, 104); // lth
     let path_s = bytes_mut_as_slice(&path_b.buf);
 
     let mut host_b = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut host_b.buf, 49, 50, 55, 46);   // 127.
-    buf_put_ascii4(&mut host_b.buf, 48, 46, 48, 46);   // 0.0.
-    bytes_mut_put_u8(&mut host_b.buf, 49);             // 1
+    buf_put_ascii4(&mut host_b.buf, 49, 50, 55, 46); // 127.
+    buf_put_ascii4(&mut host_b.buf, 48, 46, 48, 46); // 0.0.
+    bytes_mut_put_u8(&mut host_b.buf, 49); // 1
     let host_s = bytes_mut_as_slice(&host_b.buf);
 
     let empty = slice_empty();

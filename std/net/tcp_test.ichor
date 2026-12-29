@@ -78,7 +78,7 @@ fn test_tcp_suite() -> i64 {
     let mut h_v4 = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut h_v4.buf, 49, 50, 55, 46); // 127.
     buf_put_ascii4(&mut h_v4.buf, 48, 46, 48, 46); // 0.0.
-    bytes_mut_put_u8(&mut h_v4.buf, 49);           // 1
+    bytes_mut_put_u8(&mut h_v4.buf, 49); // 1
     let v4_s = bytes_mut_as_slice(&h_v4.buf);
     let r_v4 = test_tcp_roundtrip_host(&v4_s, &v4_s);
     if r_v4 != 0 { return 100 + r_v4; }
@@ -94,7 +94,7 @@ fn test_tcp_suite() -> i64 {
     let mut h_dns = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut h_dns.buf, 108, 111, 99, 97); // loca
     buf_put_ascii4(&mut h_dns.buf, 108, 104, 111, 115); // lhos
-    bytes_mut_put_u8(&mut h_dns.buf, 116);              // t
+    bytes_mut_put_u8(&mut h_dns.buf, 116); // t
     let dns_s = bytes_mut_as_slice(&h_dns.buf);
     let r_dns = test_tcp_roundtrip_host(&dns_s, &dns_s);
     if r_dns != 0 { return 300 + r_dns; }

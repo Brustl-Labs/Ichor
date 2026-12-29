@@ -367,7 +367,15 @@ fn uring_prep_recv_buf_select(
     sqe_flags: i64,
     user_data: u64,
 ) -> i64 {
-    let rc = sys_uring_prep_recv_buf_select(r.handle, fd, len, buf_group, msg_flags, sqe_flags, user_data);
+    let rc = sys_uring_prep_recv_buf_select(
+        r.handle,
+        fd,
+        len,
+        buf_group,
+        msg_flags,
+        sqe_flags,
+        user_data
+    );
     if rc == 0 { r.in_flight = r.in_flight + 1; }
     return rc;
 }
@@ -409,7 +417,16 @@ fn uring_prep_send_zc(
     sqe_flags: i64,
     user_data: u64,
 ) -> i64 {
-    let rc = sys_uring_prep_send_zc(r.handle, fd, buf_ptr, len, msg_flags, zc_flags, sqe_flags, user_data);
+    let rc = sys_uring_prep_send_zc(
+        r.handle,
+        fd,
+        buf_ptr,
+        len,
+        msg_flags,
+        zc_flags,
+        sqe_flags,
+        user_data
+    );
     if rc == 0 { r.in_flight = r.in_flight + 1; }
     return rc;
 }
@@ -449,7 +466,17 @@ fn uring_prep_splice(
     sqe_flags: i64,
     user_data: u64,
 ) -> i64 {
-    let rc = sys_uring_prep_splice(r.handle, fd_in, off_in, fd_out, off_out, nbytes, splice_flags, sqe_flags, user_data);
+    let rc = sys_uring_prep_splice(
+        r.handle,
+        fd_in,
+        off_in,
+        fd_out,
+        off_out,
+        nbytes,
+        splice_flags,
+        sqe_flags,
+        user_data
+    );
     if rc == 0 { r.in_flight = r.in_flight + 1; }
     return rc;
 }

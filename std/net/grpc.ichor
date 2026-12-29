@@ -100,12 +100,12 @@ fn h2_invalid_frame() -> H2Frame {
 
 // Writes the 24-byte HTTP/2 client connection preface ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
 fn h2_write_preface(dst: &mut BytesMut) -> i64 {
-    if buf_put_ascii4(&mut *dst, 80, 82, 73, 32) != 0 { return -1; }   // PRI 
-    if buf_put_ascii4(&mut *dst, 42, 32, 72, 84) != 0 { return -1; }   // * HT
-    if buf_put_ascii4(&mut *dst, 84, 80, 47, 50) != 0 { return -1; }   // TP/2
-    if buf_put_ascii4(&mut *dst, 46, 48, 13, 10) != 0 { return -1; }   // .0\r\n
-    if buf_put_ascii4(&mut *dst, 13, 10, 83, 77) != 0 { return -1; }   // \r\nSM
-    if buf_put_ascii4(&mut *dst, 13, 10, 13, 10) != 0 { return -1; }   // \r\n\r\n
+    if buf_put_ascii4(&mut *dst, 80, 82, 73, 32) != 0 { return -1; } // PRI 
+    if buf_put_ascii4(&mut *dst, 42, 32, 72, 84) != 0 { return -1; } // * HT
+    if buf_put_ascii4(&mut *dst, 84, 80, 47, 50) != 0 { return -1; } // TP/2
+    if buf_put_ascii4(&mut *dst, 46, 48, 13, 10) != 0 { return -1; } // .0\r\n
+    if buf_put_ascii4(&mut *dst, 13, 10, 83, 77) != 0 { return -1; } // \r\nSM
+    if buf_put_ascii4(&mut *dst, 13, 10, 13, 10) != 0 { return -1; } // \r\n\r\n
     return 0;
 }
 
@@ -612,26 +612,26 @@ fn hpack_put_static_name(dst: &mut BytesMut, idx: i64) -> i64 {
 }
 
 fn hpack_put_static_value(dst: &mut BytesMut, idx: i64) -> i64 {
-    if idx == 2 { return buf_put_ascii3(&mut *dst, 71, 69, 84); }          // GET
-    if idx == 3 { return buf_put_ascii4(&mut *dst, 80, 79, 83, 84); }      // POST
-    if idx == 4 { return bytes_mut_put_u8(&mut *dst, 47); }                // /
+    if idx == 2 { return buf_put_ascii3(&mut *dst, 71, 69, 84); } // GET
+    if idx == 3 { return buf_put_ascii4(&mut *dst, 80, 79, 83, 84); } // POST
+    if idx == 4 { return bytes_mut_put_u8(&mut *dst, 47); } // /
     if idx == 5 {
         buf_put_ascii4(&mut *dst, 47, 105, 110, 100);
         buf_put_ascii4(&mut *dst, 101, 120, 46, 104);
-        return buf_put_ascii3(&mut *dst, 116, 109, 108);                   // /index.html
+        return buf_put_ascii3(&mut *dst, 116, 109, 108); // /index.html
     }
-    if idx == 6 { return buf_put_ascii4(&mut *dst, 104, 116, 116, 112); }  // http
+    if idx == 6 { return buf_put_ascii4(&mut *dst, 104, 116, 116, 112); } // http
     if idx == 7 {
         buf_put_ascii4(&mut *dst, 104, 116, 116, 112);
-        return bytes_mut_put_u8(&mut *dst, 115);                           // https
+        return bytes_mut_put_u8(&mut *dst, 115); // https
     }
-    if idx == 8 { return buf_put_ascii3(&mut *dst, 50, 48, 48); }          // 200
-    if idx == 9 { return buf_put_ascii3(&mut *dst, 50, 48, 52); }          // 204
-    if idx == 10 { return buf_put_ascii3(&mut *dst, 50, 48, 54); }         // 206
-    if idx == 11 { return buf_put_ascii3(&mut *dst, 51, 48, 52); }         // 304
-    if idx == 12 { return buf_put_ascii3(&mut *dst, 52, 48, 48); }         // 400
-    if idx == 13 { return buf_put_ascii3(&mut *dst, 52, 48, 52); }         // 404
-    if idx == 14 { return buf_put_ascii3(&mut *dst, 53, 48, 48); }         // 500
+    if idx == 8 { return buf_put_ascii3(&mut *dst, 50, 48, 48); } // 200
+    if idx == 9 { return buf_put_ascii3(&mut *dst, 50, 48, 52); } // 204
+    if idx == 10 { return buf_put_ascii3(&mut *dst, 50, 48, 54); } // 206
+    if idx == 11 { return buf_put_ascii3(&mut *dst, 51, 48, 52); } // 304
+    if idx == 12 { return buf_put_ascii3(&mut *dst, 52, 48, 48); } // 400
+    if idx == 13 { return buf_put_ascii3(&mut *dst, 52, 48, 52); } // 404
+    if idx == 14 { return buf_put_ascii3(&mut *dst, 53, 48, 48); } // 500
     if idx == 16 {
         // gzip, deflate
         buf_put_ascii4(&mut *dst, 103, 122, 105, 112);
@@ -877,10 +877,10 @@ struct GrpcHeadersView {
 
 fn grpc_put_content_type_grpc(dst: &mut BytesMut) {
     // "application/grpc"
-    buf_put_ascii4(&mut *dst, 97, 112, 112, 108);  // appl
-    buf_put_ascii4(&mut *dst, 105, 99, 97, 116);   // icat
-    buf_put_ascii4(&mut *dst, 105, 111, 110, 47);  // ion/
-    buf_put_ascii4(&mut *dst, 103, 114, 112, 99);  // grpc
+    buf_put_ascii4(&mut *dst, 97, 112, 112, 108); // appl
+    buf_put_ascii4(&mut *dst, 105, 99, 97, 116); // icat
+    buf_put_ascii4(&mut *dst, 105, 111, 110, 47); // ion/
+    buf_put_ascii4(&mut *dst, 103, 114, 112, 99); // grpc
 }
 
 fn grpc_encode_request_headers_ex(
@@ -903,7 +903,7 @@ fn grpc_encode_request_headers_ex(
         let mut def_auth = bytes_mut_with_capacity(16);
         buf_put_ascii4(&mut def_auth.buf, 108, 111, 99, 97); // loca
         buf_put_ascii4(&mut def_auth.buf, 108, 104, 111, 115); // lhos
-        bytes_mut_put_u8(&mut def_auth.buf, 116);              // t
+        bytes_mut_put_u8(&mut def_auth.buf, 116); // t
         let auth_s = bytes_mut_as_slice(&def_auth.buf);
         let rc = hpack_encode_literal_indexed_name(&mut *dst, 1, &auth_s, false);
         bytes_mut_free(def_auth.buf);
@@ -934,10 +934,10 @@ fn grpc_encode_request_headers_ex(
     // Optional metadata header: x-grpc-metadata
     if metadata.len > 0 {
         let mut mk = bytes_mut_with_capacity(20);
-        buf_put_ascii4(&mut mk.buf, 120, 45, 103, 114);  // x-gr
-        buf_put_ascii4(&mut mk.buf, 112, 99, 45, 109);   // pc-m
-        buf_put_ascii4(&mut mk.buf, 101, 116, 97, 100);  // etad
-        buf_put_ascii3(&mut mk.buf, 97, 116, 97);        // ata
+        buf_put_ascii4(&mut mk.buf, 120, 45, 103, 114); // x-gr
+        buf_put_ascii4(&mut mk.buf, 112, 99, 45, 109); // pc-m
+        buf_put_ascii4(&mut mk.buf, 101, 116, 97, 100); // etad
+        buf_put_ascii3(&mut mk.buf, 97, 116, 97); // ata
         let mks = bytes_mut_as_slice(&mk.buf);
         let mrc = hpack_encode_literal_new_name(&mut *dst, &mks, metadata, false);
         bytes_mut_free(mk.buf);
@@ -966,9 +966,9 @@ fn grpc_encode_response_headers(dst: &mut BytesMut) -> i64 {
 fn grpc_encode_trailers(dst: &mut BytesMut, status: i64, message: &Slice) -> i64 {
     // grpc-status = <decimal status>
     let mut sk = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut sk.buf, 103, 114, 112, 99);  // grpc
-    buf_put_ascii4(&mut sk.buf, 45, 115, 116, 97);   // -sta
-    buf_put_ascii3(&mut sk.buf, 116, 117, 115);      // tus
+    buf_put_ascii4(&mut sk.buf, 103, 114, 112, 99); // grpc
+    buf_put_ascii4(&mut sk.buf, 45, 115, 116, 97); // -sta
+    buf_put_ascii3(&mut sk.buf, 116, 117, 115); // tus
     let sks = bytes_mut_as_slice(&sk.buf);
 
     let mut sv = bytes_mut_with_capacity(8);
@@ -982,9 +982,9 @@ fn grpc_encode_trailers(dst: &mut BytesMut, status: i64, message: &Slice) -> i64
 
     if message.len > 0 {
         let mut mk = bytes_mut_with_capacity(16);
-        buf_put_ascii4(&mut mk.buf, 103, 114, 112, 99);  // grpc
-        buf_put_ascii4(&mut mk.buf, 45, 109, 101, 115);  // -mes
-        buf_put_ascii4(&mut mk.buf, 115, 97, 103, 101);  // sage
+        buf_put_ascii4(&mut mk.buf, 103, 114, 112, 99); // grpc
+        buf_put_ascii4(&mut mk.buf, 45, 109, 101, 115); // -mes
+        buf_put_ascii4(&mut mk.buf, 115, 97, 103, 101); // sage
         let mks = bytes_mut_as_slice(&mk.buf);
         let mrc = hpack_encode_literal_new_name(&mut *dst, &mks, message, false);
         bytes_mut_free(mk.buf);

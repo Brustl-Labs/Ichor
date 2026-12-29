@@ -875,9 +875,244 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
     (tokens, errors)
 }
 
+/// Classification of lossless source trivia preserved by the trivia-preserving lexer mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriviaKind {
+    /// Horizontal spaces or tabs (`' '`, `'\t'`, standalone `'\r'`).
+    Whitespace,
+    /// Line break (`"\n"` or `"\r\n"`).
+    Newline,
+    /// Single-line comment (`// ...`, excluding trailing newline).
+    LineComment,
+    /// Doc comment (`/// ...` or `//! ...`, excluding trailing newline).
+    DocComment,
+    /// Block comment (`/* ... */`, supporting arbitrary nesting).
+    BlockComment,
+}
+
+/// A single lossless trivia piece carrying its exact source text and byte span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trivia {
+    pub kind: TriviaKind,
+    pub text: String,
+    pub span: Span,
+}
+
+impl Trivia {
+    pub fn is_comment(&self) -> bool {
+        matches!(
+            self.kind,
+            TriviaKind::LineComment | TriviaKind::DocComment | TriviaKind::BlockComment
+        )
+    }
+
+    pub fn is_newline(&self) -> bool {
+        self.kind == TriviaKind::Newline
+    }
+
+    pub fn is_whitespace(&self) -> bool {
+        self.kind == TriviaKind::Whitespace
+    }
+}
+
+/// A lossless token retaining its exact original source slice and attached leading trivia.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriviaToken {
+    pub token: Token,
+    pub text: String,
+    pub leading_trivia: Vec<Trivia>,
+}
+
+/// Lossless trivia-preserving lexer mode.
+///
+/// Retains every comment, whitespace run, newline, and exact literal byte sequence so
+/// concatenating all `leading_trivia` and `text` reproduces `source` byte-for-byte.
+pub fn lex_with_trivia(source: &str) -> Result<Vec<TriviaToken>, Vec<Diagnostic>> {
+    let (tokens, errors) = lex_lossy_with_trivia(source);
+    if errors.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Error-recovering lossless trivia-preserving lexer mode.
+pub fn lex_lossy_with_trivia(source: &str) -> (Vec<TriviaToken>, Vec<Diagnostic>) {
+    let (raw_tokens, errors) = lex_lossy(source);
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut cursor = 0usize;
+
+    for tok in raw_tokens {
+        if tok.kind == TokenKind::Eof {
+            let leading_trivia = scan_trivia(source, cursor, source.len());
+            out.push(TriviaToken {
+                token: Token {
+                    kind: TokenKind::Eof,
+                    span: Span::new(source.len(), source.len()),
+                    newline_before: tok.newline_before,
+                },
+                text: String::new(),
+                leading_trivia,
+            });
+            cursor = source.len();
+            break;
+        }
+
+        let start = tok.span.start.min(source.len());
+        let end = tok.span.end.min(source.len());
+        if end < cursor {
+            continue;
+        }
+        let leading_trivia = if start > cursor {
+            scan_trivia(source, cursor, start)
+        } else {
+            Vec::new()
+        };
+        let tok_start = start.max(cursor);
+        let tok_end = end.max(tok_start);
+        out.push(TriviaToken {
+            token: tok,
+            text: source[tok_start..tok_end].to_string(),
+            leading_trivia,
+        });
+        cursor = tok_end;
+    }
+
+    if out
+        .last()
+        .map(|t| t.token.kind != TokenKind::Eof)
+        .unwrap_or(true)
+    {
+        let leading_trivia = scan_trivia(source, cursor, source.len());
+        out.push(TriviaToken {
+            token: Token {
+                kind: TokenKind::Eof,
+                span: Span::new(source.len(), source.len()),
+                newline_before: false,
+            },
+            text: String::new(),
+            leading_trivia,
+        });
+    }
+
+    (out, errors)
+}
+
+/// Scans `source[start..end]` into exact, contiguous, lossless `Trivia` pieces.
+pub fn scan_trivia(source: &str, start: usize, end: usize) -> Vec<Trivia> {
+    let mut out = Vec::new();
+    let bytes = source.as_bytes();
+    let mut pos = start;
+
+    while pos < end {
+        let b = bytes[pos];
+        if b == b'\n' {
+            out.push(Trivia {
+                kind: TriviaKind::Newline,
+                text: "\n".to_string(),
+                span: Span::new(pos, pos + 1),
+            });
+            pos += 1;
+        } else if b == b'\r' && pos + 1 < end && bytes[pos + 1] == b'\n' {
+            out.push(Trivia {
+                kind: TriviaKind::Newline,
+                text: "\r\n".to_string(),
+                span: Span::new(pos, pos + 2),
+            });
+            pos += 2;
+        } else if b == b' ' || b == b'\t' || b == b'\r' {
+            let ws_start = pos;
+            pos += 1;
+            while pos < end {
+                let c = bytes[pos];
+                if c == b' '
+                    || c == b'\t'
+                    || (c == b'\r' && !(pos + 1 < end && bytes[pos + 1] == b'\n'))
+                {
+                    pos += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push(Trivia {
+                kind: TriviaKind::Whitespace,
+                text: source[ws_start..pos].to_string(),
+                span: Span::new(ws_start, pos),
+            });
+        } else if b == b'/' && pos + 1 < end && bytes[pos + 1] == b'/' {
+            let c_start = pos;
+            pos += 2;
+            while pos < end && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+            let text = &source[c_start..pos];
+            let kind = if (text.starts_with("///") && !text.starts_with("////"))
+                || text.starts_with("//!")
+            {
+                TriviaKind::DocComment
+            } else {
+                TriviaKind::LineComment
+            };
+            out.push(Trivia {
+                kind,
+                text: text.to_string(),
+                span: Span::new(c_start, pos),
+            });
+        } else if b == b'/' && pos + 1 < end && bytes[pos + 1] == b'*' {
+            let c_start = pos;
+            pos += 2;
+            let mut depth = 1usize;
+            while pos < end && depth > 0 {
+                if pos + 1 < end && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                    depth += 1;
+                    pos += 2;
+                } else if pos + 1 < end && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            out.push(Trivia {
+                kind: TriviaKind::BlockComment,
+                text: source[c_start..pos].to_string(),
+                span: Span::new(c_start, pos),
+            });
+        } else {
+            // Defensive fallback for unexpected bytes during error recovery so we stay 100% lossless.
+            let raw_start = pos;
+            pos += 1;
+            while pos < end && !source.is_char_boundary(pos) {
+                pos += 1;
+            }
+            out.push(Trivia {
+                kind: TriviaKind::Whitespace,
+                text: source[raw_start..pos].to_string(),
+                span: Span::new(raw_start, pos),
+            });
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lex_with_trivia_roundtrips_raw_strings_chars_and_comments_losslessly() {
+        let src = "// header comment — café\n/// doc comment\nfn main() {\n    /* outer /* inner */ outer */\n    let c1 = '{';\n    let c2 = '\"';\n    let raw = r\"line 1\n        indented line 2\n\n    trailing backslash \\\";\n    let s = \"val={c1}\";\n}\n";
+        let tokens = lex_with_trivia(src).expect("should lex cleanly with trivia");
+        let mut reconstructed = String::new();
+        for tt in &tokens {
+            for tr in &tt.leading_trivia {
+                reconstructed.push_str(&tr.text);
+            }
+            reconstructed.push_str(&tt.text);
+        }
+        assert_eq!(reconstructed, src);
+    }
 
     #[test]
     fn lexes_function_and_literals() {

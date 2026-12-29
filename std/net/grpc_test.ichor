@@ -45,7 +45,7 @@ fn test_hpack_dynamic_and_huffman() -> i64 {
     bytes_mut_put_u8(&mut huff_in.buf, 194); // 0xc2
     bytes_mut_put_u8(&mut huff_in.buf, 229); // 0xe5
     bytes_mut_put_u8(&mut huff_in.buf, 242); // 0xf2
-    bytes_mut_put_u8(&mut huff_in.buf, 58);  // 0x3a
+    bytes_mut_put_u8(&mut huff_in.buf, 58); // 0x3a
     bytes_mut_put_u8(&mut huff_in.buf, 107); // 0x6b
     bytes_mut_put_u8(&mut huff_in.buf, 160); // 0xa0
     bytes_mut_put_u8(&mut huff_in.buf, 171); // 0xab
@@ -61,7 +61,7 @@ fn test_hpack_dynamic_and_huffman() -> i64 {
     buf_put_ascii4(&mut exp_host.buf, 119, 119, 119, 46); // www.
     buf_put_ascii4(&mut exp_host.buf, 101, 120, 97, 109); // exam
     buf_put_ascii4(&mut exp_host.buf, 112, 108, 101, 46); // ple.
-    buf_put_ascii3(&mut exp_host.buf, 99, 111, 109);      // com
+    buf_put_ascii3(&mut exp_host.buf, 99, 111, 109); // com
     if !slice_eq(&bytes_mut_as_slice(&huff_out.buf), &bytes_mut_as_slice(&exp_host.buf)) {
         return 202;
     }
@@ -70,11 +70,11 @@ fn test_hpack_dynamic_and_huffman() -> i64 {
     let mut dtbl = hpack_dyn_new(80); // fits 1 entry of size ~45, evicts on 2nd
     let mut k1 = bytes_mut_with_capacity(8);
     buf_put_ascii4(&mut k1.buf, 58, 112, 97, 116); // :pat
-    bytes_mut_put_u8(&mut k1.buf, 104);            // h
+    bytes_mut_put_u8(&mut k1.buf, 104); // h
     let mut v1 = bytes_mut_with_capacity(8);
-    buf_put_ascii4(&mut v1.buf, 47, 97, 47, 49);   // /a/1
+    buf_put_ascii4(&mut v1.buf, 47, 97, 47, 49); // /a/1
     let mut v2 = bytes_mut_with_capacity(8);
-    buf_put_ascii4(&mut v2.buf, 47, 98, 47, 50);   // /b/2
+    buf_put_ascii4(&mut v2.buf, 47, 98, 47, 50); // /b/2
 
     hpack_dyn_insert(&mut dtbl, &bytes_mut_as_slice(&k1.buf), &bytes_mut_as_slice(&v1.buf));
     if hpack_dyn_len(&dtbl) != 1 { return 203; }
@@ -137,7 +137,7 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     let mut path_add = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path_add.buf, 47, 99, 97, 108); // /cal
     buf_put_ascii4(&mut path_add.buf, 99, 47, 97, 100); // c/ad
-    bytes_mut_put_u8(&mut path_add.buf, 100);           // d
+    bytes_mut_put_u8(&mut path_add.buf, 100); // d
     let path_add_s = bytes_mut_as_slice(&path_add.buf);
 
     let mut meta_buf = bytes_mut_with_capacity(16);
@@ -197,7 +197,11 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     if !c_hdr.valid || c_hdr.frame_type != h2_frame_headers() || c_hdr.stream_id != 1 {
         return 18;
     }
-    let c_hdr_v = grpc_decode_headers_hpack(&h2_headers_frame_block(&c_hdr), &mut cli_conn.decode_tbl, &mut cli_arena.buf);
+    let c_hdr_v = grpc_decode_headers_hpack(
+        &h2_headers_frame_block(&c_hdr),
+        &mut cli_conn.decode_tbl,
+        &mut cli_arena.buf
+    );
     if !c_hdr_v.valid || c_hdr_v.http_status != 200 { return 19; }
 
     let c_data = h2_conn_next_app_frame(&mut cli_conn, &client, &mut cli_buf.buf);
@@ -221,7 +225,7 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     let mut path_seq = bytes_mut_with_capacity(16);
     buf_put_ascii4(&mut path_seq.buf, 47, 99, 97, 108); // /cal
     buf_put_ascii4(&mut path_seq.buf, 99, 47, 115, 101); // c/se
-    bytes_mut_put_u8(&mut path_seq.buf, 113);           // q
+    bytes_mut_put_u8(&mut path_seq.buf, 113); // q
     let path_seq_s = bytes_mut_as_slice(&path_seq.buf);
 
     let mut sreq_pb = bytes_mut_with_capacity(16);

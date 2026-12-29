@@ -277,3 +277,153 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_fmt_multi_path_check_diff_config_stdin_raw_strings_and_parse_errors() {
+    let dir = temp_dir("fmt_config");
+    let dir_a = dir.join("dir_a");
+    let dir_b = dir.join("dir_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let raw_literal = "r\"line 1\n      keep indent\n\n  keep backslash \\\"";
+    let src_a = format!(
+        "/* block\n   comment */\nfn alpha(x:i64,y:i64,z:i64)->i64{{\n    let s = {};\n    let ch = '{{';\n    return x+y+z;\n}}\n",
+        raw_literal
+    );
+    let src_b = "fn beta() {\n  let q = '\"';\n  let x=1+2;\n}\n";
+    let file_a = dir_a.join("a.ichor");
+    let file_b = dir_b.join("b.ichor");
+    std::fs::write(&file_a, &src_a).unwrap();
+    std::fs::write(&file_b, src_b).unwrap();
+
+    // 1. Multiple paths with `--check --diff` exits non-zero, prints unified diffs, leaves files untouched
+    let multi_check = Command::new(ichor_bin())
+        .args([
+            "fmt",
+            dir_a.to_str().unwrap(),
+            dir_b.to_str().unwrap(),
+            "--check",
+            "--diff",
+        ])
+        .output()
+        .unwrap();
+    assert!(!multi_check.status.success());
+    let diff_out = String::from_utf8_lossy(&multi_check.stdout);
+    assert!(diff_out.contains("--- a/") && diff_out.contains("a.ichor"), "diff: {}", diff_out);
+    assert!(diff_out.contains("b.ichor"), "diff: {}", diff_out);
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), src_a);
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), src_b);
+
+    // 2. Explicit `--config <path>` applies indent_width and max_width and preserves raw string bytes
+    let cfg_path = dir.join("custom_fmt.toml");
+    std::fs::write(&cfg_path, "indent_width = 2\nmax_width = 28\n").unwrap();
+    let fmt_cfg = Command::new(ichor_bin())
+        .args([
+            "fmt",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            dir_a.to_str().unwrap(),
+            dir_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(fmt_cfg.status.success(), "stderr: {}", String::from_utf8_lossy(&fmt_cfg.stderr));
+
+    let formatted_a = std::fs::read_to_string(&file_a).unwrap();
+    assert!(formatted_a.contains(raw_literal), "raw string mutated:\n{}", formatted_a);
+    assert!(formatted_a.contains("let ch = '{';"), "char literal mutated:\n{}", formatted_a);
+    assert!(formatted_a.contains("/* block\n   comment */"), "block comment mutated:\n{}", formatted_a);
+    assert!(
+        formatted_a.contains("fn alpha(\n  x: i64,\n  y: i64,\n  z: i64\n) -> i64 {"),
+        "expected wrapped 2-space params:\n{}",
+        formatted_a
+    );
+
+    let formatted_b = std::fs::read_to_string(&file_b).unwrap();
+    assert_eq!(formatted_b, "fn beta() {\n  let q = '\"';\n  let x = 1 + 2;\n}\n");
+
+    // 3. Re-running `--check` with `--config=<path>` now exits 0
+    let recheck = Command::new(ichor_bin())
+        .args([
+            "fmt",
+            &format!("--config={}", cfg_path.display()),
+            "--check",
+            dir_a.to_str().unwrap(),
+            dir_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(recheck.status.success(), "stderr: {}", String::from_utf8_lossy(&recheck.stderr));
+
+    // 4. `--stdin` auto-discovers `ichorfmt.toml` from working directory
+    let stdin_dir = dir.join("stdin_proj");
+    std::fs::create_dir_all(&stdin_dir).unwrap();
+    std::fs::write(stdin_dir.join("ichorfmt.toml"), "indent_width = 2\nmax_width = 100\n").unwrap();
+    let mut child = Command::new(ichor_bin())
+        .args(["fmt", "--stdin"])
+        .current_dir(&stdin_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"fn hi() {\n    let x=1;\n}\n")
+        .unwrap();
+    let stdin_out = child.wait_with_output().unwrap();
+    assert!(stdin_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&stdin_out.stdout),
+        "fn hi() {\n  let x = 1;\n}\n"
+    );
+
+    // 5. Files with parse errors are rejected with non-zero exit and diagnostics
+    let bad_file = dir.join("bad_syntax.ichor");
+    std::fs::write(&bad_file, "fn broken( {\n}\n").unwrap();
+    let bad_out = Command::new(ichor_bin())
+        .args(["fmt", "--check", bad_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "invalid syntax must fail");
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("error"), "expected compiler diagnostic, got: {}", bad_err);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_fmt_check_passes_cleanly_on_examples_and_std() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    let examples_check = Command::new(ichor_bin())
+        .args(["fmt", "examples", "--check"])
+        .current_dir(&repo_root)
+        .output()
+        .unwrap();
+    assert!(
+        examples_check.status.success(),
+        "ichor fmt examples --check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&examples_check.stdout),
+        String::from_utf8_lossy(&examples_check.stderr)
+    );
+
+    let std_check = Command::new(ichor_bin())
+        .args(["fmt", "std", "--check"])
+        .current_dir(&repo_root)
+        .output()
+        .unwrap();
+    assert!(
+        std_check.status.success(),
+        "ichor fmt std --check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&std_check.stdout),
+        String::from_utf8_lossy(&std_check.stderr)
+    );
+}

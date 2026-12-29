@@ -102,7 +102,10 @@ fn test_slot_map_generations_and_stale_keys() -> i64 {
     if !slot_map_is_empty(&sm) {
         return 18;
     }
-    if slot_map_contains_key(&sm, &k1) || slot_map_contains_key(&sm, &k3) || slot_map_contains_key(&sm, &k4) {
+    if slot_map_contains_key(&sm, &k1) || slot_map_contains_key(&sm, &k3) || slot_map_contains_key(
+        &sm,
+        &k4
+    ) {
         return 19;
     }
 

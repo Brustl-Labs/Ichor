@@ -50,10 +50,10 @@ pub fn cstring_from_str(s: str) -> Result<CString, i64> {
     }
     mem_write_u8(p, n, 0);
     Result::Ok(CString {
-        ptr: p,
-        len: n,
-        cap: cap,
-    })
+            ptr: p,
+            len: n,
+            cap: cap,
+        })
 }
 
 /// Returns the raw `*const u8` pointer to the NUL-terminated C string buffer.

@@ -241,7 +241,7 @@ fn http_put_content_length_hdr(b: &mut BytesMut, len: i64) -> i64 {
     if buf_put_ascii4(&mut *b, 67, 111, 110, 116) != 0 { return -1; } // Cont
     if buf_put_ascii4(&mut *b, 101, 110, 116, 45) != 0 { return -1; } // ent-
     if buf_put_ascii4(&mut *b, 76, 101, 110, 103) != 0 { return -1; } // Leng
-    if buf_put_ascii4(&mut *b, 116, 104, 58, 32) != 0 { return -1; }  // th: 
+    if buf_put_ascii4(&mut *b, 116, 104, 58, 32) != 0 { return -1; } // th: 
     if buf_put_i64_dec(&mut *b, len) != 0 { return -1; }
     return buf_put_crlf(&mut *b);
 }
@@ -257,7 +257,7 @@ fn http_put_content_type_hdr(b: &mut BytesMut, ct: &Slice) -> i64 {
     if buf_put_ascii4(&mut *b, 67, 111, 110, 116) != 0 { return -1; } // Cont
     if buf_put_ascii4(&mut *b, 101, 110, 116, 45) != 0 { return -1; } // ent-
     if buf_put_ascii4(&mut *b, 84, 121, 112, 101) != 0 { return -1; } // Type
-    if buf_put_ascii2(&mut *b, 58, 32) != 0 { return -1; }            // : 
+    if buf_put_ascii2(&mut *b, 58, 32) != 0 { return -1; } // : 
     if bytes_mut_put_slice(&mut *b, ct) != 0 { return -1; }
     return buf_put_crlf(&mut *b);
 }
@@ -266,35 +266,35 @@ fn http_put_connection_hdr(b: &mut BytesMut, keep_alive: bool) -> i64 {
     // "Connection: keep-alive\r\n" or "Connection: close\r\n"
     if buf_put_ascii4(&mut *b, 67, 111, 110, 110) != 0 { return -1; } // Conn
     if buf_put_ascii4(&mut *b, 101, 99, 116, 105) != 0 { return -1; } // ecti
-    if buf_put_ascii4(&mut *b, 111, 110, 58, 32) != 0 { return -1; }  // on: 
+    if buf_put_ascii4(&mut *b, 111, 110, 58, 32) != 0 { return -1; } // on: 
     if keep_alive {
         if buf_put_ascii4(&mut *b, 107, 101, 101, 112) != 0 { return -1; } // keep
-        if buf_put_ascii4(&mut *b, 45, 97, 108, 105) != 0 { return -1; }   // -ali
-        if buf_put_ascii2(&mut *b, 118, 101) != 0 { return -1; }           // ve
+        if buf_put_ascii4(&mut *b, 45, 97, 108, 105) != 0 { return -1; } // -ali
+        if buf_put_ascii2(&mut *b, 118, 101) != 0 { return -1; } // ve
     } else {
-        if buf_put_ascii4(&mut *b, 99, 108, 111, 115) != 0 { return -1; }  // clos
-        if bytes_mut_put_u8(&mut *b, 101) != 0 { return -1; }              // e
+        if buf_put_ascii4(&mut *b, 99, 108, 111, 115) != 0 { return -1; } // clos
+        if bytes_mut_put_u8(&mut *b, 101) != 0 { return -1; } // e
     }
     return buf_put_crlf(&mut *b);
 }
 
 fn http_put_transfer_encoding_chunked_hdr(b: &mut BytesMut) -> i64 {
     // "Transfer-Encoding: chunked\r\n"
-    if buf_put_ascii4(&mut *b, 84, 114, 97, 110) != 0 { return -1; }  // Tran
+    if buf_put_ascii4(&mut *b, 84, 114, 97, 110) != 0 { return -1; } // Tran
     if buf_put_ascii4(&mut *b, 115, 102, 101, 114) != 0 { return -1; } // sfer
-    if buf_put_ascii4(&mut *b, 45, 69, 110, 99) != 0 { return -1; }   // -Enc
+    if buf_put_ascii4(&mut *b, 45, 69, 110, 99) != 0 { return -1; } // -Enc
     if buf_put_ascii4(&mut *b, 111, 100, 105, 110) != 0 { return -1; } // odin
-    if buf_put_ascii3(&mut *b, 103, 58, 32) != 0 { return -1; }       // g: 
+    if buf_put_ascii3(&mut *b, 103, 58, 32) != 0 { return -1; } // g: 
     if buf_put_ascii4(&mut *b, 99, 104, 117, 110) != 0 { return -1; } // chun
-    if buf_put_ascii3(&mut *b, 107, 101, 100) != 0 { return -1; }     // ked
+    if buf_put_ascii3(&mut *b, 107, 101, 100) != 0 { return -1; } // ked
     return buf_put_crlf(&mut *b);
 }
 
 fn http_put_json_content_type_slice(b: &mut BytesMut) {
     // "application/json"
-    buf_put_ascii4(&mut *b, 97, 112, 112, 108);  // appl
-    buf_put_ascii4(&mut *b, 105, 99, 97, 116);   // icat
-    buf_put_ascii4(&mut *b, 105, 111, 110, 47);  // ion/
+    buf_put_ascii4(&mut *b, 97, 112, 112, 108); // appl
+    buf_put_ascii4(&mut *b, 105, 99, 97, 116); // icat
+    buf_put_ascii4(&mut *b, 105, 111, 110, 47); // ion/
     buf_put_ascii4(&mut *b, 106, 115, 111, 110); // json
 }
 
@@ -833,7 +833,7 @@ fn http_extract_content_length(headers_raw: &Slice) -> i64 {
 fn http_is_chunked(headers_raw: &Slice) -> bool {
     let mut tok_buf = bytes_mut_with_capacity(8);
     buf_put_ascii4(&mut tok_buf.buf, 99, 104, 117, 110); // chun
-    buf_put_ascii3(&mut tok_buf.buf, 107, 101, 100);     // ked
+    buf_put_ascii3(&mut tok_buf.buf, 107, 101, 100); // ked
     let tok_s = bytes_mut_as_slice(&tok_buf.buf);
 
     let mut is_ch = false;
@@ -861,13 +861,13 @@ fn http_is_chunked(headers_raw: &Slice) -> bool {
 fn http_should_keep_alive(headers_raw: &Slice, is_http11: bool) -> bool {
     let mut close_buf = bytes_mut_with_capacity(8);
     buf_put_ascii4(&mut close_buf.buf, 99, 108, 111, 115); // clos
-    bytes_mut_put_u8(&mut close_buf.buf, 101);             // e
+    bytes_mut_put_u8(&mut close_buf.buf, 101); // e
     let close_s = bytes_mut_as_slice(&close_buf.buf);
 
     let mut ka_buf = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut ka_buf.buf, 107, 101, 101, 112);   // keep
-    buf_put_ascii4(&mut ka_buf.buf, 45, 97, 108, 105);     // -ali
-    buf_put_ascii2(&mut ka_buf.buf, 118, 101);             // ve
+    buf_put_ascii4(&mut ka_buf.buf, 107, 101, 101, 112); // keep
+    buf_put_ascii4(&mut ka_buf.buf, 45, 97, 108, 105); // -ali
+    buf_put_ascii2(&mut ka_buf.buf, 118, 101); // ve
     let ka_s = bytes_mut_as_slice(&ka_buf.buf);
 
     let mut saw_close = false;
