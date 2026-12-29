@@ -18,6 +18,7 @@ import compiler::ast;
 import compiler::loader;
 import compiler::sema;
 import compiler::borrowck;
+import compiler::ir;
 import compiler::codegen_c;
 import compiler::codegen_wasm;
 import compiler::codegen_elf;
@@ -254,7 +255,19 @@ fn main() -> i64 {
 
     // Direct WebAssembly (.wasm) backend
     if backend_mode == 2 {
-        let wasm_bytes = codegen_emit_wasm(&ast);
+        let ir = ir_lower_program(&ast);
+        if ir.error_count != 0 {
+            stderr_write(ir.error_msg.ptr, ir.error_msg.len);
+            ir_free(ir);
+            loader_free(loader);
+            ast_free(ast);
+            bb_free(input_path);
+            bb_free(output_path);
+            bb_free(cache_dir);
+            return 1;
+        }
+        let wasm_bytes = codegen_emit_wasm(&ir);
+        ir_free(ir);
         if output_path.len == 0 {
             bb_push_cstr(&mut output_path, "a.wasm");
         }
@@ -277,7 +290,19 @@ fn main() -> i64 {
 
     // Direct native Linux x86_64 ELF64 backend
     if backend_mode == 1 {
-        let elf_bytes = codegen_emit_elf64(&ast);
+        let ir = ir_lower_program(&ast);
+        if ir.error_count != 0 {
+            stderr_write(ir.error_msg.ptr, ir.error_msg.len);
+            ir_free(ir);
+            loader_free(loader);
+            ast_free(ast);
+            bb_free(input_path);
+            bb_free(output_path);
+            bb_free(cache_dir);
+            return 1;
+        }
+        let elf_bytes = codegen_emit_elf64(&ir);
+        ir_free(ir);
         if output_path.len == 0 {
             bb_push_cstr(&mut output_path, "a.out");
         }
