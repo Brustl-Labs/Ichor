@@ -108,7 +108,7 @@ impl RuntimeSlices {
     }
 
     fn any(self) -> bool {
-        self.needs_sys || self.needs_sync || self.needs_eco || self.needs_rt
+        self.needs_sys || self.needs_sync || self.needs_rt
     }
 
     fn build_runtime_source(self) -> String {
@@ -117,8 +117,6 @@ impl RuntimeSlices {
             rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
         } else if self.needs_sync {
             rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-        } else if self.needs_eco {
-            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
         } else if self.needs_rt {
             rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
         }
@@ -138,10 +136,6 @@ impl RuntimeSlices {
         }
         if self.needs_sync {
             rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if self.needs_eco {
-            rt_src.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
             rt_src.push('\n');
         }
         rt_src
@@ -168,7 +162,7 @@ impl RuntimeSlices {
             emit_from(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
         }
         if self.needs_eco {
-            emit_from(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
+            crate::ecosystem_runtime_c::emit_eco_extern_decls(out);
         }
         if self.needs_rt {
             const RT_PROTOS: &[(&str, &str)] = &[
@@ -718,8 +712,6 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         out.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
     } else if needs_sync {
         out.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-    } else if needs_eco {
-        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_HEADERS);
     } else if needs_rt {
         out.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
     }
@@ -843,8 +835,7 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
         out.push('\n');
     }
     if needs_eco {
-        out.push_str(crate::ecosystem_runtime_c::ECO_RUNTIME_BODY);
-        out.push('\n');
+        crate::ecosystem_runtime_c::emit_eco_extern_decls(&mut out);
     }
 
     // Emit static globals
@@ -2125,8 +2116,12 @@ pub fn compile_via_c_with_link_options(
 
     let rt_cache_dir = std::env::temp_dir().join("ichor-c-rt-cache");
 
-    type CguCompileResults = (Vec<Result<(), Diagnostic>>, Result<Option<PathBuf>, Diagnostic>);
-    let (cgu_results, cached_rt_res): CguCompileResults =
+    type CguCompileResults = (
+        Vec<Result<(), Diagnostic>>,
+        Result<Option<PathBuf>, Diagnostic>,
+        Result<Option<PathBuf>, Diagnostic>,
+    );
+    let (cgu_results, cached_rt_res, cached_eco_res): CguCompileResults =
         std::thread::scope(|s| {
             let cgu_handles: Vec<_> = c_cgus
                 .cgu_sources
@@ -2213,6 +2208,22 @@ pub fn compile_via_c_with_link_options(
                 None
             };
 
+            let eco_handle = if slices.needs_eco {
+                let eco_platform = resolved_linker.platform;
+                Some(s.spawn(move || {
+                    crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
+                        Some(compiler),
+                        opt_level,
+                        target,
+                        sanitizer,
+                        eco_platform,
+                    )
+                    .map(Some)
+                }))
+            } else {
+                None
+            };
+
             let cgu_res: Vec<Result<(), Diagnostic>> = cgu_handles
                 .into_iter()
                 .map(|h| h.join().expect("C CGU compile thread panicked"))
@@ -2221,7 +2232,11 @@ pub fn compile_via_c_with_link_options(
                 Some(h) => h.join().expect("C runtime cache thread panicked"),
                 None => Ok(None),
             };
-            (cgu_res, rt_res)
+            let eco_res = match eco_handle {
+                Some(h) => h.join().expect("eco runtime cache thread panicked"),
+                None => Ok(None),
+            };
+            (cgu_res, rt_res, eco_res)
         });
 
     let _ = std::fs::remove_file(&header_path);
@@ -2229,6 +2244,7 @@ pub fn compile_via_c_with_link_options(
         res?;
     }
     let cached_rt_obj = cached_rt_res?;
+    let cached_eco_lib = cached_eco_res?;
     let codegen_us = codegen_start.elapsed().as_micros();
 
     let link_start = std::time::Instant::now();
@@ -2257,11 +2273,16 @@ pub fn compile_via_c_with_link_options(
     if let Some(ref rt_obj) = cached_rt_obj {
         link_cmd.arg(rt_obj);
     }
+    if let Some(ref eco_lib) = cached_eco_lib {
+        link_cmd.arg(eco_lib);
+    }
     if slices.needs_sync || sanitizer == SanitizerMode::Thread {
         link_cmd.arg("-pthread");
     }
     if slices.needs_eco {
-        link_cmd.arg("-ldl").arg("-lm");
+        for flag in resolved_linker.build_eco_link_args() {
+            link_cmd.arg(flag);
+        }
     } else if sanitizer.is_enabled() {
         link_cmd.arg("-lm");
     }

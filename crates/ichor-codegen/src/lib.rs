@@ -417,15 +417,36 @@ pub fn compile_to_executable(
 
     match chosen {
         Backend::Native => {
-            let t = Instant::now();
-            x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
-            Ok(CodegenResult {
-                backend: Backend::Native,
-                codegen_us: t.elapsed().as_micros(),
-                link_us: 0,
-                linker_used: Some("native-elf64".to_string()),
-                linker_warning: None,
-            })
+            if c_backend::program_uses_eco_intrinsics(mir) {
+                let resolved = match explicit_resolved {
+                    Some(r) => r,
+                    None => resolve_linker(None)?,
+                };
+                emit_fallback_warning_once(&resolved);
+                let (codegen_us, link_us) = x86_64_backend::compile_native_with_eco(
+                    mir,
+                    output_path,
+                    overflow_checks,
+                    &resolved,
+                )?;
+                Ok(CodegenResult {
+                    backend: Backend::Native,
+                    codegen_us,
+                    link_us,
+                    linker_used: Some(resolved.display_name),
+                    linker_warning: resolved.fallback_warning,
+                })
+            } else {
+                let t = Instant::now();
+                x86_64_backend::compile_elf64_with_options(mir, output_path, overflow_checks)?;
+                Ok(CodegenResult {
+                    backend: Backend::Native,
+                    codegen_us: t.elapsed().as_micros(),
+                    link_us: 0,
+                    linker_used: Some("native-elf64".to_string()),
+                    linker_warning: None,
+                })
+            }
         }
         Backend::Cranelift => {
             let resolved = match explicit_resolved {
@@ -556,7 +577,6 @@ fn uses_c_runtime_intrinsics(mir: &MirProgram) -> bool {
                             || callee.starts_with("sys_")
                             || callee.starts_with("sync_")
                             || callee.starts_with("task_rt_")
-                            || callee.starts_with("eco_")
                             || callee.starts_with("__ichor_fn_addr_")
                             || callee.starts_with("rt_")
                             || callee.starts_with("str_")
@@ -598,5 +618,46 @@ mod tests {
         let opts = CodegenOptions::default();
         assert_eq!(opts.backend, Backend::Auto);
         assert_eq!(opts.opt_level, 0);
+    }
+
+    #[test]
+    fn eco_only_mir_does_not_force_c_backend_fallback() {
+        let mir = MirProgram {
+            structs: Vec::new(),
+            layouts: std::collections::HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![ichor_mir::MirFunction {
+                name: "main".to_string(),
+                params: Vec::new(),
+                return_type: ichor_typeck::Type::I64,
+                multiversion: None,
+                fast_math: false,
+                locals: vec![ichor_mir::LocalDecl {
+                    id: 0,
+                    name: "_ret".to_string(),
+                    ty: ichor_typeck::Type::I64,
+                    alias: ichor_mir::AliasMeta::default(),
+                }],
+                blocks: vec![ichor_mir::BasicBlock {
+                    id: 0,
+                    stmts: vec![ichor_mir::MirStmt::Call {
+                        dest: Some(0),
+                        callee: "eco_gpu_backend_kind".to_string(),
+                        args: Vec::new(),
+                    }],
+                    terminator: ichor_mir::Terminator::Return(Some(
+                        ichor_mir::Operand::Copy(ichor_mir::Place::Local(0)),
+                    )),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            }],
+        };
+        assert!(c_backend::program_uses_eco_intrinsics(&mir));
+        assert!(
+            !mir_uses_c_runtime_intrinsics(&mir),
+            "eco_* calls must not trigger silent fallback to Backend::C"
+        );
     }
 }
