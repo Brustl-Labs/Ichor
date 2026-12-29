@@ -449,6 +449,12 @@ pub fn generate_c_cgus(
                         .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"));
                     if let Some(wname) = poll_worker {
                         if emitted_poll_tramps.insert(wname.to_string()) {
+                            let async_frame_name = format!("__AsyncFrame_{}", wname);
+                            let frame_ctype = if mir.structs.iter().any(|s| s.name == async_frame_name) {
+                                format!("ichor_struct_{}", async_frame_name)
+                            } else {
+                                format!("ichor_struct_{}", wname)
+                            };
                             let _ = writeln!(
                                 hdr,
                                 "static __attribute__((unused)) int64_t __ichor_poll_tramp_{}(uint64_t __frame_ptr, uint64_t __waker) {{",
@@ -456,8 +462,8 @@ pub fn generate_c_cgus(
                             );
                             let _ = writeln!(
                                 hdr,
-                                "    return ichor_fn___poll_{}((ichor_struct___AsyncFrame_{}*)(uintptr_t)__frame_ptr, __waker);",
-                                wname, wname
+                                "    return ichor_fn___poll_{}(({}*)(uintptr_t)__frame_ptr, __waker);",
+                                wname, frame_ctype
                             );
                             hdr.push_str("}\n\n");
                         }
@@ -932,6 +938,12 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
                         .or_else(|| callee.strip_prefix("sync_detached_spawn_async::"));
                     if let Some(wname) = poll_worker {
                         if emitted_poll_tramps.insert(wname.to_string()) {
+                            let async_frame_name = format!("__AsyncFrame_{}", wname);
+                            let frame_ctype = if mir.structs.iter().any(|s| s.name == async_frame_name) {
+                                format!("ichor_struct_{}", async_frame_name)
+                            } else {
+                                format!("ichor_struct_{}", wname)
+                            };
                             let _ = writeln!(
                                 out,
                                 "static int64_t __ichor_poll_tramp_{}(uint64_t __frame_ptr, uint64_t __waker) {{",
@@ -939,8 +951,8 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
                             );
                             let _ = writeln!(
                                 out,
-                                "    return ichor_fn___poll_{}((ichor_struct___AsyncFrame_{}*)(uintptr_t)__frame_ptr, __waker);",
-                                wname, wname
+                                "    return ichor_fn___poll_{}(({}*)(uintptr_t)__frame_ptr, __waker);",
+                                wname, frame_ctype
                             );
                             out.push_str("}\n\n");
                         }

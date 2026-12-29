@@ -1990,7 +1990,18 @@ impl<'a> MirBuilder<'a> {
                         .unwrap_or(Type::Unit);
                     let fut_op = self.lower_expr(&args[0]);
                     if let Type::Struct(frame_name) = &fut_ty {
-                        if let Some(sub_fn) = frame_name.strip_prefix("__AsyncFrame_") {
+                        let poll_target = if let Some(sub_fn) = frame_name.strip_prefix("__AsyncFrame_") {
+                            Some(sub_fn.to_string())
+                        } else if self
+                            .typed
+                            .functions
+                            .contains_key(&format!("__poll_{}", frame_name))
+                        {
+                            Some(frame_name.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(sub_fn) = poll_target {
                             let frame_local = self.alloc_temp(fut_ty.clone());
                             self.push_stmt(MirStmt::Assign(
                                 Place::Local(frame_local),
@@ -2712,6 +2723,31 @@ impl<'a> MirBuilder<'a> {
                             self.push_stmt(MirStmt::Call {
                                 dest: Some(res_tmp),
                                 callee: format!("{}{}", async_lower::AWAIT_FRAME_PREFIX, sub_fn),
+                                args: vec![Operand::Move(fut_local)],
+                            });
+                            Operand::Copy(Place::Local(res_tmp))
+                        }
+                    }
+                    Type::Struct(s)
+                        if self.typed.functions.contains_key(&format!("__poll_{}", s)) =>
+                    {
+                        let fut_local = self.alloc_temp(fut_ty.clone());
+                        self.push_stmt(MirStmt::Assign(
+                            Place::Local(fut_local),
+                            Rvalue::Use(fut_op),
+                        ));
+                        if ty == Type::Unit {
+                            self.push_stmt(MirStmt::Call {
+                                dest: None,
+                                callee: format!("{}{}", async_lower::AWAIT_CUSTOM_PREFIX, s),
+                                args: vec![Operand::Move(fut_local)],
+                            });
+                            Operand::Unit
+                        } else {
+                            let res_tmp = self.alloc_temp(ty);
+                            self.push_stmt(MirStmt::Call {
+                                dest: Some(res_tmp),
+                                callee: format!("{}{}", async_lower::AWAIT_CUSTOM_PREFIX, s),
                                 args: vec![Operand::Move(fut_local)],
                             });
                             Operand::Copy(Place::Local(res_tmp))

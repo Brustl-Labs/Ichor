@@ -62,3 +62,36 @@ fn task_yield_now() {
 fn task_is_current_cancelled() -> bool {
     return task_rt_current_cancelled();
 }
+
+// Reactor-backed async timer future (suspends without busy-spinning).
+struct SleepFuture {
+    duration_ns: i64,
+    op_handle: u64,
+}
+
+fn sleep_async(duration_ns: i64) -> SleepFuture {
+    return SleepFuture {
+        duration_ns: duration_ns,
+        op_handle: 0 as u64,
+    };
+}
+
+fn __poll_SleepFuture(f: &mut SleepFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.op_handle != (0 as u64) {
+            task_rt_io_op_destroy(f.op_handle);
+            f.op_handle = 0 as u64;
+        }
+        return 2;
+    }
+    if f.op_handle == (0 as u64) {
+        f.op_handle = task_rt_io_timer_start(f.duration_ns, waker);
+    }
+    let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+    if st == 0 {
+        return 0;
+    }
+    task_rt_io_op_destroy(f.op_handle);
+    f.op_handle = 0 as u64;
+    return st;
+}

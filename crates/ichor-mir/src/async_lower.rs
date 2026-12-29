@@ -21,6 +21,7 @@ use crate::{
 
 pub const AWAIT_YIELD_MARKER: &str = "__ichor_await_yield";
 pub const AWAIT_FRAME_PREFIX: &str = "__ichor_await_frame_";
+pub const AWAIT_CUSTOM_PREFIX: &str = "__ichor_await_custom_";
 pub const ASYNC_FRAME_SIZE_PREFIX: &str = "__ichor_async_frame_size_";
 
 pub fn lower_async_functions(
@@ -427,15 +428,32 @@ fn transform_async_fn(
                     dest,
                     callee,
                     args,
-                } if callee.starts_with(AWAIT_FRAME_PREFIX) => {
-                    let sub_fn = &callee[AWAIT_FRAME_PREFIX.len()..];
-                    let sub_frame_name = format!("__AsyncFrame_{}", sub_fn);
+                } if callee.starts_with(AWAIT_FRAME_PREFIX)
+                    || callee.starts_with(AWAIT_CUSTOM_PREFIX) =>
+                {
+                    let (sub_fn, sub_frame_name, sub_out_ty) =
+                        if let Some(sf) = callee.strip_prefix(AWAIT_FRAME_PREFIX) {
+                            let out_ty = typed
+                                .functions
+                                .get(sf)
+                                .map(|s| s.return_type.clone())
+                                .unwrap_or(Type::Unit);
+                            (sf.to_string(), format!("__AsyncFrame_{}", sf), out_ty)
+                        } else {
+                            let sn = &callee[AWAIT_CUSTOM_PREFIX.len()..];
+                            let out_ty = typed
+                                .structs
+                                .get(sn)
+                                .and_then(|st| {
+                                    st.fields
+                                        .iter()
+                                        .find(|(fname, _)| fname == "__result")
+                                        .map(|(_, fty)| fty.clone())
+                                })
+                                .unwrap_or(Type::Unit);
+                            (sn.to_string(), sn.to_string(), out_ty)
+                        };
                     let sub_frame_ty = Type::Struct(sub_frame_name.clone());
-                    let sub_out_ty = typed
-                        .functions
-                        .get(sub_fn)
-                        .map(|s| s.return_type.clone())
-                        .unwrap_or(Type::Unit);
 
                     let state_id = next_state_id;
                     next_state_id += 1;

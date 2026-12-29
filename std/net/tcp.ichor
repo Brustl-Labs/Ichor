@@ -154,3 +154,218 @@ fn tcp_listener_close(l: &mut TcpListener) -> i64 {
     l.fd = -1;
     return rc;
 }
+
+// ============================================================================
+// Non-Blocking Async TCP Futures (backed by per-worker io_uring / epoll / kqueue)
+// ============================================================================
+
+struct TcpAcceptFuture {
+    listen_fd: i64,
+    op_handle: u64,
+    __result: TcpStream,
+}
+
+fn tcp_accept_async(l: &TcpListener) -> TcpAcceptFuture {
+    return TcpAcceptFuture {
+        listen_fd: l.fd,
+        op_handle: 0 as u64,
+        __result: TcpStream { fd: -1, err: 0 },
+    };
+}
+
+fn __poll_TcpAcceptFuture(f: &mut TcpAcceptFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.op_handle != (0 as u64) {
+            task_rt_io_op_destroy(f.op_handle);
+            f.op_handle = 0 as u64;
+        }
+        f.__result = TcpStream { fd: -1, err: -125 };
+        return 2;
+    }
+    if f.listen_fd < 0 {
+        f.__result = TcpStream { fd: -1, err: -9 };
+        return 1;
+    }
+    if f.op_handle == (0 as u64) {
+        f.op_handle = task_rt_io_tcp_accept_start(f.listen_fd, waker);
+    }
+    let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+    if st == 0 {
+        return 0;
+    }
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, -1);
+    let _ = task_rt_io_op_poll(f.op_handle, slot);
+    let res = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    task_rt_io_op_destroy(f.op_handle);
+    f.op_handle = 0 as u64;
+    if res < 0 {
+        f.__result = TcpStream { fd: -1, err: res };
+    } else {
+        f.__result = TcpStream { fd: res, err: 0 };
+    }
+    return st;
+}
+
+struct TcpConnectFuture {
+    host_ptr: u64,
+    host_len: i64,
+    port: i64,
+    is_loopback: bool,
+    op_handle: u64,
+    __result: TcpStream,
+}
+
+fn tcp_connect_loopback_async(port: i64) -> TcpConnectFuture {
+    return TcpConnectFuture {
+        host_ptr: 0 as u64,
+        host_len: 0,
+        port: port,
+        is_loopback: true,
+        op_handle: 0 as u64,
+        __result: TcpStream { fd: -1, err: 0 },
+    };
+}
+
+fn tcp_connect_async(host: &Slice, port: i64) -> TcpConnectFuture {
+    return TcpConnectFuture {
+        host_ptr: host.ptr,
+        host_len: host.len,
+        port: port,
+        is_loopback: false,
+        op_handle: 0 as u64,
+        __result: TcpStream { fd: -1, err: 0 },
+    };
+}
+
+fn __poll_TcpConnectFuture(f: &mut TcpConnectFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.op_handle != (0 as u64) {
+            task_rt_io_op_destroy(f.op_handle);
+            f.op_handle = 0 as u64;
+        }
+        f.__result = TcpStream { fd: -1, err: -125 };
+        return 2;
+    }
+    if f.op_handle == (0 as u64) {
+        if f.is_loopback {
+            f.op_handle = task_rt_io_tcp_connect_loopback_start(f.port, waker);
+        } else {
+            f.op_handle = task_rt_io_tcp_connect_start(f.host_ptr, f.host_len, f.port, waker);
+        }
+    }
+    let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+    if st == 0 {
+        return 0;
+    }
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, -1);
+    let _ = task_rt_io_op_poll(f.op_handle, slot);
+    let res = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    task_rt_io_op_destroy(f.op_handle);
+    f.op_handle = 0 as u64;
+    if res < 0 {
+        f.__result = TcpStream { fd: -1, err: res };
+    } else {
+        f.__result = TcpStream { fd: res, err: 0 };
+    }
+    return st;
+}
+
+struct TcpReadFuture {
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    op_handle: u64,
+    __result: i64,
+}
+
+fn tcp_read_async(s: &TcpStream, buf_ptr: u64, len: i64) -> TcpReadFuture {
+    return TcpReadFuture {
+        fd: s.fd,
+        buf_ptr: buf_ptr,
+        len: len,
+        op_handle: 0 as u64,
+        __result: 0,
+    };
+}
+
+fn __poll_TcpReadFuture(f: &mut TcpReadFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.op_handle != (0 as u64) {
+            task_rt_io_op_destroy(f.op_handle);
+            f.op_handle = 0 as u64;
+        }
+        f.__result = -125;
+        return 2;
+    }
+    if f.fd < 0 {
+        f.__result = -9;
+        return 1;
+    }
+    if f.op_handle == (0 as u64) {
+        f.op_handle = task_rt_io_tcp_read_start(f.fd, f.buf_ptr, f.len, waker);
+    }
+    let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+    if st == 0 {
+        return 0;
+    }
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, -1);
+    let _ = task_rt_io_op_poll(f.op_handle, slot);
+    f.__result = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    task_rt_io_op_destroy(f.op_handle);
+    f.op_handle = 0 as u64;
+    return st;
+}
+
+struct TcpWriteFuture {
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    op_handle: u64,
+    __result: i64,
+}
+
+fn tcp_write_async(s: &TcpStream, buf_ptr: u64, len: i64) -> TcpWriteFuture {
+    return TcpWriteFuture {
+        fd: s.fd,
+        buf_ptr: buf_ptr,
+        len: len,
+        op_handle: 0 as u64,
+        __result: 0,
+    };
+}
+
+fn __poll_TcpWriteFuture(f: &mut TcpWriteFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.op_handle != (0 as u64) {
+            task_rt_io_op_destroy(f.op_handle);
+            f.op_handle = 0 as u64;
+        }
+        f.__result = -125;
+        return 2;
+    }
+    if f.fd < 0 {
+        f.__result = -9;
+        return 1;
+    }
+    if f.op_handle == (0 as u64) {
+        f.op_handle = task_rt_io_tcp_write_start(f.fd, f.buf_ptr, f.len, waker);
+    }
+    let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+    if st == 0 {
+        return 0;
+    }
+    let slot = mem_alloc(8, 8);
+    mem_write_i64(slot, 0, -1);
+    let _ = task_rt_io_op_poll(f.op_handle, slot);
+    f.__result = mem_read_i64(slot, 0);
+    mem_dealloc(slot, 8, 8);
+    task_rt_io_op_destroy(f.op_handle);
+    f.op_handle = 0 as u64;
+    return st;
+}
