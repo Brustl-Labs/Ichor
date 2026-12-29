@@ -535,16 +535,40 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                         continue;
                     }
                     let esc = match bytes[pos] {
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'\\' => '\\',
-                        b'\'' => '\'',
-                        b'"' => '"',
-                        b'0' => '\0',
-                        other => other as char,
+                        b'n' => {
+                            pos += 1;
+                            '\n'
+                        }
+                        b'r' => {
+                            pos += 1;
+                            '\r'
+                        }
+                        b't' => {
+                            pos += 1;
+                            '\t'
+                        }
+                        b'\\' => {
+                            pos += 1;
+                            '\\'
+                        }
+                        b'\'' => {
+                            pos += 1;
+                            '\''
+                        }
+                        b'"' => {
+                            pos += 1;
+                            '"'
+                        }
+                        b'0' => {
+                            pos += 1;
+                            '\0'
+                        }
+                        _ => {
+                            let c = source[pos..].chars().next().unwrap();
+                            pos += c.len_utf8();
+                            c
+                        }
                     };
-                    pos += 1;
                     esc
                 } else {
                     let s = &source[pos..];
@@ -626,19 +650,49 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                     } else if ch == b'\\' && pos + 1 < len {
                         pos += 1;
                         let esc = match bytes[pos] {
-                            b'n' => '\n',
-                            b'r' => '\r',
-                            b't' => '\t',
-                            b'\\' => '\\',
-                            b'"' => '"',
-                            b'\'' => '\'',
-                            b'0' => '\0',
-                            b'{' => '{',
-                            b'}' => '}',
-                            other => other as char,
+                            b'n' => {
+                                pos += 1;
+                                '\n'
+                            }
+                            b'r' => {
+                                pos += 1;
+                                '\r'
+                            }
+                            b't' => {
+                                pos += 1;
+                                '\t'
+                            }
+                            b'\\' => {
+                                pos += 1;
+                                '\\'
+                            }
+                            b'"' => {
+                                pos += 1;
+                                '"'
+                            }
+                            b'\'' => {
+                                pos += 1;
+                                '\''
+                            }
+                            b'0' => {
+                                pos += 1;
+                                '\0'
+                            }
+                            b'{' => {
+                                pos += 1;
+                                '{'
+                            }
+                            b'}' => {
+                                pos += 1;
+                                '}'
+                            }
+                            _ => {
+                                let c = source[pos..].chars().next().unwrap();
+                                pos += c.len_utf8();
+                                c
+                            }
                         };
                         seg.push(esc);
-                        pos += 1;
                     } else if ch == b'{' {
                         if pos + 1 < len && bytes[pos + 1] == b'{' {
                             seg.push('{');
@@ -674,7 +728,9 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                                 let c = bytes[pos];
                                 if in_str {
                                     if c == b'\\' && pos + 1 < len {
-                                        pos += 2;
+                                        pos += 1;
+                                        let escaped = source[pos..].chars().next().unwrap();
+                                        pos += escaped.len_utf8();
                                         continue;
                                     }
                                     if c == b'"' {
@@ -683,7 +739,9 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                                     pos += 1;
                                 } else if in_chr {
                                     if c == b'\\' && pos + 1 < len {
-                                        pos += 2;
+                                        pos += 1;
+                                        let escaped = source[pos..].chars().next().unwrap();
+                                        pos += escaped.len_utf8();
                                         continue;
                                     }
                                     if c == b'\'' {
@@ -856,12 +914,14 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                 push_tok!(kind, start, pos);
             }
             _ => {
+                let c = source[pos..].chars().next().unwrap();
+                let next = pos + c.len_utf8();
                 errors.push(Diagnostic::error(
                     "E0104",
-                    format!("unexpected character `{}`", b as char),
-                    Span::new(base_offset + pos, base_offset + pos + 1),
+                    format!("unexpected character `{}`", c),
+                    Span::new(base_offset + pos, base_offset + next),
                 ));
-                pos += 1;
+                pos = next;
             }
         }
     }
@@ -1175,5 +1235,26 @@ let s = "hello {{world}} {a + 1} {b:.2}"
     fn rejects_empty_and_unmatched_interpolation() {
         assert!(lex(r#"let s = "hello {}""#).is_err());
         assert!(lex(r#"let s = "broken }""#).is_err());
+    }
+
+    #[test]
+    fn lexes_escaped_multibyte_utf8_without_panicking() {
+        // Regression for Issue #75: escaped multibyte UTF-8 in string literals must not
+        // advance `pos` into the middle of a UTF-8 codepoint.
+        let src = r#"let a = "\é"; let b = "\🦀"; let c = '\é'; let d = {"\é"}; let e = "{"\é"}";"#;
+        let toks = lex(src).expect("should lex escaped multibyte UTF-8 cleanly");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::StringLit("é".into())));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::StringLit("🦀".into())));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::CharLit('é')));
+
+        // Unterminated string ending with escaped multibyte UTF-8
+        let (unterm_toks, unterm_errs) = lex_lossy("\"\\é");
+        assert_eq!(unterm_toks.last().unwrap().kind, TokenKind::Eof);
+        assert!(!unterm_errs.is_empty());
+
+        // Unexpected multibyte UTF-8 outside literals produces a single char-boundary diagnostic
+        let (_, bad_errs) = lex_lossy("fn main() { 🦀 }");
+        assert_eq!(bad_errs.len(), 1);
+        assert_eq!(&"fn main() { 🦀 }"[bad_errs[0].span.start..bad_errs[0].span.end], "🦀");
     }
 }
