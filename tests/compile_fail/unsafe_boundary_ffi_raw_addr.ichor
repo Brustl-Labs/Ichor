@@ -1,0 +1,12 @@
+// category: unsafe-boundary
+// description: Calling unsafe std::ffi raw-address functions from safe code outside an unsafe block
+// expect-error: E0402
+// expect-substring: unsafe
+
+import std::ffi;
+
+fn main() -> i64 {
+    let _ = cstr_from_addr(0 as u64);
+    let _ = ffi_str_from_raw_checked(0 as u64, 0);
+    return 0;
+}

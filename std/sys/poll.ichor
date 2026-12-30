@@ -271,6 +271,7 @@ struct PollBufCompletion {
 // Buf slot layout (14 i64s per entry, 64 slots): stores moved BytesMut + op_kind + user_data
 struct PollEngine {
     poll_fd: i64,
+    poll_ev_buf: u64,
     cap: i64,
     sq_buf: u64,
     sq_len: i64,
@@ -302,7 +303,7 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
     if pfd < 0 {
         return PollEngineCreateResult {
             engine: PollEngine {
-                poll_fd: -1, cap: 0, sq_buf: 0 as u64, sq_len: 0,
+                poll_fd: -1, poll_ev_buf: 0 as u64, cap: 0, sq_buf: 0 as u64, sq_len: 0,
                 cq_buf: 0 as u64, cq_head: 0, cq_tail: 0,
                 reg_ptrs: 0 as u64, reg_lens: 0 as u64, reg_count: 0,
                 buf_slots: 0 as u64, buf_slot_cap: 0, alloc: allocator_system(),
@@ -311,12 +312,14 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
         };
     }
     let mut a = allocator_system();
+    let ev_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(2));
     let sq_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(cap * 8));
     let cq_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(cap * 3));
     let rp_mem = alloc_allocate_zeroed(&mut a, layout_array_u64(64));
     let rl_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64));
     let bs_mem = alloc_allocate_zeroed(&mut a, layout_array_i64(64 * 14));
-    if sq_mem.err != 0 || cq_mem.err != 0 || rp_mem.err != 0 || rl_mem.err != 0 || bs_mem.err != 0 {
+    if ev_mem.err != 0 || sq_mem.err != 0 || cq_mem.err != 0 || rp_mem.err != 0 || rl_mem.err != 0 || bs_mem.err != 0 {
+        if ev_mem.err == 0 { alloc_deallocate(&mut a, ev_mem.ptr, layout_array_i64(2)); }
         if sq_mem.err == 0 { alloc_deallocate(&mut a, sq_mem.ptr, layout_array_i64(cap * 8)); }
         if cq_mem.err == 0 { alloc_deallocate(&mut a, cq_mem.ptr, layout_array_i64(cap * 3)); }
         if rp_mem.err == 0 { alloc_deallocate(&mut a, rp_mem.ptr, layout_array_u64(64)); }
@@ -325,7 +328,7 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
         sys_poll_close(pfd);
         return PollEngineCreateResult {
             engine: PollEngine {
-                poll_fd: -1, cap: 0, sq_buf: 0 as u64, sq_len: 0,
+                poll_fd: -1, poll_ev_buf: 0 as u64, cap: 0, sq_buf: 0 as u64, sq_len: 0,
                 cq_buf: 0 as u64, cq_head: 0, cq_tail: 0,
                 reg_ptrs: 0 as u64, reg_lens: 0 as u64, reg_count: 0,
                 buf_slots: 0 as u64, buf_slot_cap: 0, alloc: a,
@@ -336,6 +339,7 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
     return PollEngineCreateResult {
         engine: PollEngine {
             poll_fd: pfd,
+            poll_ev_buf: ev_mem.ptr,
             cap: cap,
             sq_buf: sq_mem.ptr,
             sq_len: 0,
@@ -355,6 +359,7 @@ fn poll_engine_create(entries: i64) -> PollEngineCreateResult {
 
 fn poll_engine_destroy(e: PollEngine) -> i64 {
     let mut a = e.alloc;
+    if e.poll_ev_buf != (0 as u64) { alloc_deallocate(&mut a, e.poll_ev_buf, layout_array_i64(2)); }
     if e.sq_buf != (0 as u64) { alloc_deallocate(&mut a, e.sq_buf, layout_array_i64(e.cap * 8)); }
     if e.cq_buf != (0 as u64) { alloc_deallocate(&mut a, e.cq_buf, layout_array_i64(e.cap * 3)); }
     if e.reg_ptrs != (0 as u64) { alloc_deallocate(&mut a, e.reg_ptrs, layout_array_u64(64)); }
@@ -485,26 +490,84 @@ fn poll_engine_prep_write_fixed(
     return poll_engine_push_sqe(&mut *e, 7, fd, buf_ptr, len, offset, buf_idx, user_data);
 }
 
-fn poll_engine_push_cqe(e: &mut PollEngine, user_data: u64, res: i64, flags: i64) {
-    if e.cq_tail >= e.cap {
+fn poll_engine_compact_cq(e: &mut PollEngine) {
+    if e.cq_head == e.cq_tail {
+        e.cq_head = 0;
+        e.cq_tail = 0;
         return;
+    }
+    if e.cq_head > 0 {
+        let unread = e.cq_tail - e.cq_head;
+        buf_copy_bytes(
+            e.cq_buf,
+            e.cq_buf + ((e.cq_head * 24) as u64),
+            unread * 24,
+        );
+        e.cq_head = 0;
+        e.cq_tail = unread;
+    }
+}
+
+fn poll_engine_cq_free(e: &PollEngine) -> i64 {
+    return e.cap - (e.cq_tail - e.cq_head);
+}
+
+// Pushes a CQE into the completion queue, compacting consumed slots if needed.
+// Returns `0` on success or `-11` (`-EAGAIN`) when the completion queue is full.
+fn poll_engine_push_cqe(e: &mut PollEngine, user_data: u64, res: i64, flags: i64) -> i64 {
+    if e.cq_tail >= e.cap {
+        poll_engine_compact_cq(&mut *e);
+    }
+    if e.cq_tail >= e.cap {
+        return -11;
     }
     let base = e.cq_tail * 3;
     buf_write_i64(e.cq_buf, base + 0, user_data as i64);
     buf_write_i64(e.cq_buf, base + 1, res);
     buf_write_i64(e.cq_buf, base + 2, flags);
     e.cq_tail = e.cq_tail + 1;
+    return 0;
 }
 
-fn poll_engine_submit(e: &mut PollEngine) -> i64 {
-    // Compact CQ if fully drained
-    if e.cq_head == e.cq_tail {
-        e.cq_head = 0;
-        e.cq_tail = 0;
+// Waits for readiness on `fd` via the engine's OS poller (`epoll`/`kqueue`).
+// Returns `>= 1` when ready, `0` on timeout, or `-errno` if the fd cannot be polled
+// (for example `-EPERM` on Linux regular files, which are always immediately ready).
+fn poll_engine_wait_ready(e: &mut PollEngine, fd: i64, interest: i64, timeout_ms: i64) -> i64 {
+    if e.poll_fd < 0 || e.poll_ev_buf == (0 as u64) || fd < 0 {
+        return -22;
     }
+    let add_rc = sys_poll_add(e.poll_fd, fd, interest | poll_interest_oneshot(), fd as u64);
+    if add_rc < 0 {
+        return add_rc;
+    }
+    let ready = sys_poll_wait(e.poll_fd, e.poll_ev_buf, 1, timeout_ms);
+    sys_poll_del(e.poll_fd, fd);
+    return ready;
+}
+
+// Submits queued SQEs and posts their completions into the CQ without dropping events.
+// - If the CQ has no free slots for pending SQEs, returns `-11` (`-EAGAIN`) and preserves all SQEs.
+// - If only partial CQ space is available, executes up to `cq_free` SQEs and shifts remaining SQEs
+//   to the front of `sq_buf` so zero operations or completions are lost.
+// - For stream descriptors (`offset < 0`, e.g. sockets/pipes), waits for OS readiness via `poll_fd`
+//   (`epoll`/`kqueue`) before issuing the I/O syscall; regular files (`offset >= 0`) execute directly
+//   via POSIX `pread`/`pwrite`/`readv`/`writev`.
+fn poll_engine_submit(e: &mut PollEngine) -> i64 {
+    poll_engine_compact_cq(&mut *e);
     let count = e.sq_len;
+    if count <= 0 {
+        return 0;
+    }
+    let cq_free = e.cap - e.cq_tail;
+    if cq_free <= 0 {
+        return -11;
+    }
+    let mut to_run = count;
+    if to_run > cq_free {
+        to_run = cq_free;
+    }
     let mut i = 0;
-    while i < count {
+    while i < to_run {
         let base = i * 8;
         let op = buf_read_i64(e.sq_buf, base + 0);
         let fd = buf_read_i64(e.sq_buf, base + 1);
@@ -517,33 +580,58 @@ fn poll_engine_submit(e: &mut PollEngine) -> i64 {
         if op == 1 {
             res = 0;
         } else if op == 2 {
+            if offset < 0 {
+                let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_read(), -1);
+            }
             res = sys_pread(fd, p1, p2, offset);
         } else if op == 3 {
+            if offset < 0 {
+                let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_write(), -1);
+            }
             res = sys_pwrite(fd, p1, p2, offset);
         } else if op == 4 {
+            if offset < 0 {
+                let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_read(), -1);
+            }
             res = sys_readv(fd, p1, p2 as u64, extra, offset);
         } else if op == 5 {
+            if offset < 0 {
+                let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_write(), -1);
+            }
             res = sys_writev(fd, p1, p2 as u64, extra, offset);
         } else if op == 6 {
             if extra < 0 || extra >= e.reg_count {
                 res = -22;
             } else {
+                if offset < 0 {
+                    let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_read(), -1);
+                }
                 res = sys_pread(fd, p1, p2, offset);
             }
         } else if op == 7 {
             if extra < 0 || extra >= e.reg_count {
                 res = -22;
             } else {
+                if offset < 0 {
+                    let _ = poll_engine_wait_ready(&mut *e, fd, poll_interest_write(), -1);
+                }
                 res = sys_pwrite(fd, p1, p2, offset);
             }
         } else {
             res = -22;
         }
-        poll_engine_push_cqe(&mut *e, ud, res, 0);
+        let push_rc = poll_engine_push_cqe(&mut *e, ud, res, 0);
+        if push_rc < 0 {
+            break;
+        }
         i += 1;
     }
-    e.sq_len = 0;
-    return count;
+    let rem = count - i;
+    if rem > 0 {
+        buf_copy_bytes(e.sq_buf, e.sq_buf + ((i * 64) as u64), rem * 64);
+    }
+    e.sq_len = rem;
+    return i;
 }
 
 fn poll_engine_submit_and_wait(e: &mut PollEngine, wait_nr: i64) -> i64 {

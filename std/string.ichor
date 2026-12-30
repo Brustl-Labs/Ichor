@@ -1,4 +1,6 @@
 /// Owned, growable UTF-8 string (`String`) and string slice (`str`) utilities.
+import std::option;
+import std::result;
 
 pub struct String {
     pub ptr: u64,
@@ -88,12 +90,14 @@ pub fn string_push_i64(s: &mut String, val: i64) {
     let mut n = val;
     if n < 0 {
         string_push_byte(&mut *s, 45);
+    } else {
         n = 0 - n;
     }
     let mut digits: [i64; 24] = [0; 24];
     let mut count = 0;
-    while n > 0 {
-        digits[count] = 48 + (n % 10);
+    while n < 0 {
+        let rem = n % 10;
+        digits[count] = 48 - rem;
         n = n / 10;
         count = count + 1;
     }
@@ -321,17 +325,37 @@ pub fn str_parse_i64(raw: str) -> ParseI64Result {
     if idx >= len {
         return ParseI64Result { ok: false, value: 0 };
     }
+    let max_div_10 = 922337203685477580;
+    let min_div_10 = 0 - max_div_10;
     let mut acc = 0;
     while idx < len {
         let b = str_byte_at(s, idx);
         if b < 48 || b > 57 {
             return ParseI64Result { ok: false, value: 0 };
         }
-        acc = acc * 10 + (b - 48);
+        let d = b - 48;
+        if neg {
+            if acc < min_div_10 {
+                return ParseI64Result { ok: false, value: 0 };
+            }
+            if acc == min_div_10 {
+                if d > 8 {
+                    return ParseI64Result { ok: false, value: 0 };
+                }
+            }
+            acc = acc * 10 - d;
+        } else {
+            if acc > max_div_10 {
+                return ParseI64Result { ok: false, value: 0 };
+            }
+            if acc == max_div_10 {
+                if d > 7 {
+                    return ParseI64Result { ok: false, value: 0 };
+                }
+            }
+            acc = acc * 10 + d;
+        }
         idx = idx + 1;
-    }
-    if neg {
-        acc = 0 - acc;
     }
     ParseI64Result { ok: true, value: acc }
 }
@@ -368,4 +392,152 @@ pub fn str_to_ascii_upper(s: str) -> String {
         i = i + 1;
     }
     out
+}
+
+/// Validates that the raw byte span `[ptr .. ptr + len)` is valid RFC 3629 UTF-8.
+pub fn utf8_is_valid_raw(ptr: u64, len: i64) -> bool {
+    if len < 0 {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    if ptr == (0 as u64) {
+        return false;
+    }
+    let mut i = 0;
+    while i < len {
+        let b0 = mem_read_u8(ptr, i);
+        if b0 < 128 {
+            i = i + 1;
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= len {
+                return false;
+            }
+            let b1 = mem_read_u8(ptr, i + 1);
+            if b1 < 128 || b1 > 191 {
+                return false;
+            }
+            i = i + 2;
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= len {
+                return false;
+            }
+            let b1 = mem_read_u8(ptr, i + 1);
+            let b2 = mem_read_u8(ptr, i + 2);
+            if b0 == 224 {
+                if b1 < 160 || b1 > 191 {
+                    return false;
+                }
+            } else if b0 == 237 {
+                if b1 < 128 || b1 > 159 {
+                    return false;
+                }
+            } else {
+                if b1 < 128 || b1 > 191 {
+                    return false;
+                }
+            }
+            if b2 < 128 || b2 > 191 {
+                return false;
+            }
+            i = i + 3;
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= len {
+                return false;
+            }
+            let b1 = mem_read_u8(ptr, i + 1);
+            let b2 = mem_read_u8(ptr, i + 2);
+            let b3 = mem_read_u8(ptr, i + 3);
+            if b0 == 240 {
+                if b1 < 144 || b1 > 191 {
+                    return false;
+                }
+            } else if b0 == 244 {
+                if b1 < 128 || b1 > 143 {
+                    return false;
+                }
+            } else {
+                if b1 < 128 || b1 > 191 {
+                    return false;
+                }
+            }
+            if b2 < 128 || b2 > 191 {
+                return false;
+            }
+            if b3 < 128 || b3 > 191 {
+                return false;
+            }
+            i = i + 4;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` contains valid UTF-8 bytes.
+pub fn str_is_valid_utf8(s: str) -> bool {
+    utf8_is_valid_raw(str_ptr(s), str_len(s))
+}
+
+/// Returns `true` if `idx` lies on a UTF-8 character boundary of `s`.
+pub fn str_is_char_boundary(s: str, idx: i64) -> bool {
+    let len = str_len(s);
+    if idx == 0 || idx == len {
+        return true;
+    }
+    if idx < 0 || idx > len {
+        return false;
+    }
+    let b = str_byte_at(s, idx);
+    (b & 192) != 128
+}
+
+/// Returns a checked zero-copy UTF-8 subslice `s[start..end]`, or `Option::None` if
+/// bounds are invalid or either index is not on a UTF-8 character boundary.
+pub fn str_slice_checked(s: str, start: i64, end: i64) -> Option<str> {
+    let len = str_len(s);
+    if start < 0 || end < start || end > len {
+        return Option::None;
+    }
+    if !str_is_char_boundary(s, start) {
+        return Option::None;
+    }
+    if !str_is_char_boundary(s, end) {
+        return Option::None;
+    }
+    Option::Some(str_from_raw(str_ptr(s) + (start as u64), end - start))
+}
+
+/// Constructs an owned `String` from `s` only if `s` is valid UTF-8.
+/// Returns `Result::Err(-84)` (`-EILSEQ`) if `s` contains invalid UTF-8 bytes.
+pub fn string_from_utf8_checked(s: str) -> Result<String, i64> {
+    if !str_is_valid_utf8(s) {
+        return Result::Err(-84);
+    }
+    Result::Ok(string_from(s))
+}
+
+/// Pushes a single ASCII byte (`0..=127`) onto `s`, preserving UTF-8 validity.
+/// Returns `false` without mutating `s` if `byte` is outside `0..=127`.
+pub fn string_push_byte_checked(s: &mut String, byte: i64) -> bool {
+    if byte < 0 || byte > 127 {
+        return false;
+    }
+    string_push_byte(&mut *s, byte);
+    true
+}
+
+/// Truncates `s` to `new_len` bytes only if `new_len` is within `0..=s.len` and on a
+/// UTF-8 character boundary. Returns `false` without mutating `s` otherwise.
+pub fn string_truncate_checked(s: &mut String, new_len: i64) -> bool {
+    if new_len < 0 || new_len > s.len {
+        return false;
+    }
+    if !str_is_char_boundary(string_as_str(&*s), new_len) {
+        return false;
+    }
+    s.len = new_len;
+    true
 }

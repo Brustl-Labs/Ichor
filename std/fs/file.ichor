@@ -56,7 +56,14 @@ fn fs_read_file(path_ptr: u64, path_len: i64) -> FileBytes {
     while total < sz {
         // SAFETY: `buf + total` has at least `sz - total` writable bytes.
         let n = unsafe { ichor_rt_read(fd, buf + (total as u64), sz - total) };
-        if n <= 0 {
+        if n < 0 {
+            // SAFETY: Freeing allocated buffer `buf` on read error.
+            unsafe { mem_rt_free(buf); }
+            // SAFETY: Closing open descriptor `fd` on read error.
+            unsafe { ichor_rt_close(fd); }
+            return FileBytes { ptr: 0 as u64, len: 0, err: n };
+        }
+        if n == 0 {
             break;
         }
         total += n;
@@ -64,7 +71,12 @@ fn fs_read_file(path_ptr: u64, path_len: i64) -> FileBytes {
     // SAFETY: `total <= sz`, so `total` is within the `sz + 1` byte buffer `buf`.
     unsafe { mem_rt_write_u8(buf, total, 0); }
     // SAFETY: Closing open descriptor `fd` after read completion.
-    unsafe { ichor_rt_close(fd); }
+    let cerr = unsafe { ichor_rt_close(fd) };
+    if cerr < 0 {
+        // SAFETY: Freeing allocated buffer `buf` on close error.
+        unsafe { mem_rt_free(buf); }
+        return FileBytes { ptr: 0 as u64, len: 0, err: cerr };
+    }
     return FileBytes { ptr: buf, len: total, err: 0 };
 }
 
@@ -86,6 +98,9 @@ fn fs_write_file(path_ptr: u64, path_len: i64, data_ptr: u64, data_len: i64) -> 
         if n <= 0 {
             // SAFETY: Closing open descriptor `fd` on write error.
             unsafe { ichor_rt_close(fd); }
+            if n < 0 {
+                return n;
+            }
             return -5;
         }
         written += n;

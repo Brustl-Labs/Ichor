@@ -49,6 +49,7 @@ extern "C" {
     fn ichor_rt_unlink(path_ptr: u64, path_len: i64) -> i64;
     fn ichor_rt_last_errno() -> i64;
     fn ichor_rt_set_last_errno(err: i64);
+    fn ichor_rt_clock_monotonic(secs_out: u64, nanos_out: u64) -> i64;
 }
 
 // Returns the byte length of a NUL-terminated C string literal/pointer.

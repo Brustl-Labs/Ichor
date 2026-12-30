@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int ichor_rt_saved_argc = 0;
@@ -401,4 +402,19 @@ int64_t ichor_rt_unlink(uint64_t path_ptr, int64_t path_len) {
 
 int64_t ichor_rt_last_errno(void) {
     return ichor_rt_saved_errno;
+}
+
+int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out) {
+    if (secs_out == 0 || nanos_out == 0) {
+        ichor_rt_saved_errno = EINVAL;
+        return -EINVAL;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        ichor_rt_saved_errno = errno;
+        return -errno;
+    }
+    *(int64_t*)(uintptr_t)secs_out = (int64_t)ts.tv_sec;
+    *(int64_t*)(uintptr_t)nanos_out = (int64_t)ts.tv_nsec;
+    return 0;
 }

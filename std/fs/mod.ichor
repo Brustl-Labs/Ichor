@@ -61,26 +61,50 @@ pub fn fs_read_to_string(path: str) -> Result<String, i64> {
     if fd < 0 {
         return Result::Err(fd);
     }
-    // SAFETY: `fd` is a valid open file descriptor.
-    let sz = unsafe { ichor_rt_file_size(fd) };
-    if sz < 0 {
-        // SAFETY: Closing open descriptor `fd` on fstat failure.
-        unsafe { ichor_rt_close(fd); }
-        return Result::Err(sz);
+    let max_cap = 4_611_686_018_427_387_903;
+    let mut cap = 4096;
+    // SAFETY: `fd` is a valid open file descriptor; `fstat` size is used only as an initial capacity hint.
+    let hint = unsafe { ichor_rt_file_size(fd) };
+    if hint > 0 {
+        if hint < max_cap {
+            cap = hint + 1;
+        }
     }
-    // SAFETY: `ichor_rt_alloc` allocates `sz + 1` bytes via `malloc`.
-    let buf = unsafe { ichor_rt_alloc(sz + 1) };
+    // SAFETY: `ichor_rt_alloc` allocates `cap` bytes via `malloc`.
+    let mut buf = unsafe { ichor_rt_alloc(cap) };
     if buf == (0 as u64) {
         // SAFETY: Closing open descriptor `fd` on allocation failure.
         unsafe { ichor_rt_close(fd); }
         return Result::Err(-12);
     }
     let mut total = 0;
-    while total < sz {
-        // SAFETY: `buf + total` has at least `sz - total` writable bytes.
-        let n = unsafe { ichor_rt_read(fd, buf + (total as u64), sz - total) };
+    while true {
+        if cap - total <= 1 {
+            if cap > max_cap / 2 {
+                // SAFETY: Freeing allocated buffer on capacity overflow.
+                unsafe { ichor_rt_free(buf); }
+                // SAFETY: Closing open descriptor `fd` on capacity overflow.
+                unsafe { ichor_rt_close(fd); }
+                return Result::Err(-12);
+            }
+            let new_cap = cap * 2;
+            // SAFETY: Growing `buf` via `realloc` while preserving existing `total` bytes.
+            let new_buf = unsafe { ichor_rt_realloc(buf, new_cap) };
+            if new_buf == (0 as u64) {
+                // SAFETY: Freeing previous buffer on reallocation failure.
+                unsafe { ichor_rt_free(buf); }
+                // SAFETY: Closing open descriptor `fd` on reallocation failure.
+                unsafe { ichor_rt_close(fd); }
+                return Result::Err(-12);
+            }
+            buf = new_buf;
+            cap = new_cap;
+        }
+        let space = cap - total - 1;
+        // SAFETY: `buf + total` has at least `space` writable bytes within `cap`.
+        let n = unsafe { ichor_rt_read(fd, buf + (total as u64), space) };
         if n < 0 {
-            // SAFETY: Freeing allocated buffer and closing descriptor on read error.
+            // SAFETY: Freeing allocated buffer on read error.
             unsafe { ichor_rt_free(buf); }
             // SAFETY: Closing open descriptor `fd` on read error.
             unsafe { ichor_rt_close(fd); }
@@ -91,9 +115,19 @@ pub fn fs_read_to_string(path: str) -> Result<String, i64> {
         }
         total += n;
     }
-    // SAFETY: `total <= sz`, so index `total` is within the `sz + 1` byte allocation.
+    // SAFETY: `total < cap`, so index `total` is within the `cap` byte allocation.
     unsafe { ichor_rt_write_u8(buf, total, 0); }
     // SAFETY: Closing open descriptor `fd` after read completion.
-    unsafe { ichor_rt_close(fd); }
-    Result::Ok(string_from_raw_owned(buf, total))
+    let cerr = unsafe { ichor_rt_close(fd) };
+    if cerr != 0 {
+        // SAFETY: Freeing allocated buffer on close error.
+        unsafe { ichor_rt_free(buf); }
+        return Result::Err(cerr);
+    }
+    if !utf8_is_valid_raw(buf, total) {
+        // SAFETY: Freeing allocated buffer when file contents are not valid UTF-8.
+        unsafe { ichor_rt_free(buf); }
+        return Result::Err(-84);
+    }
+    Result::Ok(String { ptr: buf, len: total, cap: cap })
 }
