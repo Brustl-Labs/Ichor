@@ -1,7 +1,9 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
@@ -9,6 +11,67 @@ use ichor_driver::{
 };
 
 static CONC_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(60);
+const STRICT_STRESS_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Output {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn_retry()
+        .unwrap_or_else(|e| panic!("failed to spawn `{}`: {}", label, e));
+
+    let mut child_stdout = child.stdout.take().expect("piped stdout");
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("failed while waiting for `{}`: {}", label, e);
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+
+    match status {
+        Some(status) => Output {
+            status,
+            stdout,
+            stderr,
+        },
+        None => panic!(
+            "subprocess `{}` timed out after {:?}\nstdout:\n{}\nstderr:\n{}",
+            label,
+            timeout,
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+        ),
+    }
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -57,11 +120,10 @@ fn run_ichor_test_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
         rel_path
     );
 
-    let output = Command::new(&bin)
-        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
-        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-        .output_retry()
-        .expect("failed to run compiled concurrency test binary");
+    let mut cmd = Command::new(&bin);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+    let output = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, rel_path);
     let _ = std::fs::remove_file(&bin);
 
     let code = output.status.code().unwrap_or(-1);
@@ -166,11 +228,14 @@ fn main() {
         ..CompileOptions::default()
     };
     compile_source(src, &opts).expect("async postfix await program should compile");
-    let out = Command::new(&bin)
-        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
-        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-        .output_retry()
-        .expect("run binary");
+    let mut cmd = Command::new(&bin);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+    let out = run_command_with_timeout(
+        &mut cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "stackless_async_postfix_await",
+    );
     let _ = std::fs::remove_file(&bin);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
@@ -334,10 +399,9 @@ fn compile_and_run_c_runtime_under_tsan(test_name: &str, c_preamble: &str, c_mai
         String::from_utf8_lossy(&compile_out.stderr)
     );
 
-    let run_out = Command::new(&bin_path)
-        .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
-        .output_retry()
-        .expect("run TSan C harness");
+    let mut cmd = Command::new(&bin_path);
+    cmd.env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1");
+    let run_out = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, test_name);
     let _ = std::fs::remove_file(&bin_path);
 
     let code = run_out.status.code().unwrap_or(-1);
@@ -631,11 +695,14 @@ int main(void) {
         "failed to compile ASan CancelToken harness:\n{}",
         String::from_utf8_lossy(&compile_out.stderr)
     );
-    let run_out = Command::new(&bin_path)
-        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
-        .env("UBSAN_OPTIONS", "halt_on_error=1")
-        .output()
-        .expect("run ASan CancelToken harness");
+    let mut cmd = Command::new(&bin_path);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        .env("UBSAN_OPTIONS", "halt_on_error=1");
+    let run_out = run_command_with_timeout(
+        &mut cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "asan_cancel_token_harness",
+    );
     let _ = std::fs::remove_file(&bin_path);
     assert_eq!(
         run_out.status.code(),
@@ -1052,9 +1119,12 @@ fn main() {
     let bin = compile_ichor_c_bin(src, "async_tcp_echo_file_io");
 
     // Run 1: Default Linux reactor (io_uring if available, else epoll)
-    let out1 = Command::new(&bin)
-        .output_retry()
-        .expect("run async_tcp_echo_file_io (default)");
+    let mut cmd1 = Command::new(&bin);
+    let out1 = run_command_with_timeout(
+        &mut cmd1,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "async_tcp_echo_file_io (default)",
+    );
     assert!(
         out1.status.success(),
         "default run failed: {}",
@@ -1072,10 +1142,13 @@ fn main() {
     assert!(lines1[4] >= 1, "expected active reactor backend, got {}", lines1[4]);
 
     // Run 2: Forced epoll + blocking-pool fallback via ICHOR_DISABLE_IO_URING=1
-    let out2 = Command::new(&bin)
-        .env("ICHOR_DISABLE_IO_URING", "1")
-        .output_retry()
-        .expect("run async_tcp_echo_file_io (epoll fallback)");
+    let mut cmd2 = Command::new(&bin);
+    cmd2.env("ICHOR_DISABLE_IO_URING", "1");
+    let out2 = run_command_with_timeout(
+        &mut cmd2,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "async_tcp_echo_file_io (epoll fallback)",
+    );
     let _ = std::fs::remove_file(&bin);
     assert!(
         out2.status.success(),
@@ -1156,11 +1229,9 @@ fn main() {
     let bin = compile_ichor_c_bin(src, "scope_race_timeout_strace");
 
     // 1. Default mode: expect zero sched_yield and reactor syscalls (io_uring_enter or epoll_wait/epoll_pwait)
-    let out1 = Command::new("strace")
-        .args(["-f", "-c"])
-        .arg(&bin)
-        .output()
-        .expect("strace default");
+    let mut cmd1 = Command::new("strace");
+    cmd1.args(["-f", "-c"]).arg(&bin);
+    let out1 = run_command_with_timeout(&mut cmd1, DEFAULT_SUBPROCESS_TIMEOUT, "strace default");
     let stderr1 = String::from_utf8_lossy(&out1.stderr);
     if !out1.status.success() && stderr1.contains("Operation not permitted") {
         let _ = std::fs::remove_file(&bin);
@@ -1182,12 +1253,15 @@ fn main() {
     );
 
     // 2. Fallback mode (ICHOR_DISABLE_IO_URING=1): expect zero sched_yield and epoll_wait/epoll_pwait
-    let out2 = Command::new("strace")
-        .env("ICHOR_DISABLE_IO_URING", "1")
+    let mut cmd2 = Command::new("strace");
+    cmd2.env("ICHOR_DISABLE_IO_URING", "1")
         .args(["-f", "-c"])
-        .arg(&bin)
-        .output()
-        .expect("strace epoll fallback");
+        .arg(&bin);
+    let out2 = run_command_with_timeout(
+        &mut cmd2,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "strace epoll fallback",
+    );
     let _ = std::fs::remove_file(&bin);
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(out2.status.success(), "strace epoll fallback failed:\n{}", stderr2);
@@ -1201,6 +1275,177 @@ fn main() {
         stderr2.contains("epoll_wait") || stderr2.contains("epoll_pwait"),
         "expected epoll_wait/epoll_pwait in fallback mode, got:\n{}",
         stderr2
+    );
+}
+
+#[test]
+fn test_reactor_wake_drain_repeated_scheduler_eval_uring_and_epoll() {
+    let path = workspace_root().join("benchmarks/scheduler_eval/scheduler_eval.ichor");
+    assert!(path.is_file(), "missing benchmark file: {}", path.display());
+
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_sched_eval_stress_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    if let Err(diags) = compile_file(&path, &opts) {
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        panic!(
+            "failed to compile scheduler_eval.ichor:\n{}",
+            render_diagnostics("scheduler_eval.ichor", &src, &diags)
+        );
+    }
+
+    for (mode_name, disable_uring) in [("default_uring", false), ("epoll_fallback", true)] {
+        for iter in 0..5 {
+            let mut cmd = Command::new(&bin);
+            if disable_uring {
+                cmd.env("ICHOR_DISABLE_IO_URING", "1");
+            }
+            let label = format!("scheduler_eval ({} iter {})", mode_name, iter);
+            let out = run_command_with_timeout(&mut cmd, STRICT_STRESS_TIMEOUT, &label);
+            assert!(
+                out.status.success(),
+                "{} failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+                label,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let lines: Vec<i64> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| l.trim().parse::<i64>().expect("expected integer metric"))
+                .collect();
+            assert_eq!(lines.len(), 18, "{}: expected 18 output lines, got {:?}", label, lines);
+            assert_eq!(lines[17], 0, "{}: reported failure on w{}", label, lines[17]);
+        }
+    }
+
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn test_reactor_wake_drain_high_frequency_park_unpark_uring_and_epoll() {
+    let src = r#"
+import std::sync;
+import std::tasks;
+
+fn tiny_leaf(arg: u64) -> i64 {
+    return (arg as i64) + 1;
+}
+
+fn burst_driver(exec_h: u64) -> i64 {
+    let mut sum = 0;
+    let mut round = 0;
+    while round < 400 {
+        let h1 = task_rt_spawn(exec_h, fn_addr(tiny_leaf), round as u64);
+        let h2 = task_rt_spawn(exec_h, fn_addr(tiny_leaf), (round + 1) as u64);
+        let h3 = task_rt_spawn(exec_h, fn_addr(tiny_leaf), (round + 2) as u64);
+        let h4 = task_rt_spawn(exec_h, fn_addr(tiny_leaf), (round + 3) as u64);
+        let r1 = task_rt_join(h1);
+        let r2 = task_rt_join(h2);
+        let r3 = task_rt_join(h3);
+        let r4 = task_rt_join(h4);
+        task_rt_handle_destroy(h1);
+        task_rt_handle_destroy(h2);
+        task_rt_handle_destroy(h3);
+        task_rt_handle_destroy(h4);
+        sum = sum + r1 + r2 + r3 + r4;
+        if (round % 16) == 0 {
+            sleep_ns(100000);
+        }
+        round += 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let exec = executor_new(4);
+    let mut outer = 0;
+    let mut total = 0;
+    while outer < 4 {
+        let mut sc = scope_new(&exec);
+        scope_spawn(&mut sc, fn_addr(burst_driver), exec.handle);
+        scope_spawn(&mut sc, fn_addr(burst_driver), exec.handle);
+        scope_spawn(&mut sc, fn_addr(burst_driver), exec.handle);
+        let sr = scope_join_all(sc);
+        if !sr.ok {
+            executor_destroy(exec);
+            println_i64(1);
+            return;
+        }
+        total += 1;
+        outer += 1;
+    }
+    executor_destroy(exec);
+    if total == 4 {
+        println_i64(0);
+    } else {
+        println_i64(2);
+    }
+}
+"#;
+    let bin = compile_ichor_c_bin(src, "reactor_park_unpark_stress");
+
+    for (mode_name, disable_uring) in [("default_uring", false), ("epoll_fallback", true)] {
+        for iter in 0..3 {
+            let mut cmd = Command::new(&bin);
+            if disable_uring {
+                cmd.env("ICHOR_DISABLE_IO_URING", "1");
+            }
+            let label = format!("park_unpark_stress ({} iter {})", mode_name, iter);
+            let out = run_command_with_timeout(&mut cmd, STRICT_STRESS_TIMEOUT, &label);
+            assert!(
+                out.status.success(),
+                "{} failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+                label,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "0",
+                "{}: unexpected stdout",
+                label
+            );
+        }
+    }
+
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn test_subprocess_timeout_helper_kills_hanging_child_with_stderr() {
+    let res = std::panic::catch_unwind(|| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo simulated_hang_stderr >&2; exec sleep 10"]);
+        let _ = run_command_with_timeout(
+            &mut cmd,
+            Duration::from_millis(150),
+            "simulated_hang",
+        );
+    });
+    let err = res.expect_err("hanging subprocess must trigger timeout panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("timed out") && msg.contains("simulated_hang_stderr"),
+        "expected timeout panic with stderr output, got: {}",
+        msg
     );
 }
 
