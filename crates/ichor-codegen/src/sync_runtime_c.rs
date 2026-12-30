@@ -1255,14 +1255,20 @@ static inline void ichor_io_op_complete(ichor_io_op_t* op, int64_t res) {
 
 static inline void ichor_reactor_signal_wake(ichor_reactor_t* r) {
     if (!r || r->wake_write_fd < 0) return;
-    if (atomic_exchange_explicit(&r->wake_pending, 1u, memory_order_acq_rel) == 0u) {
+    if (atomic_exchange_explicit(&r->wake_pending, 1u, memory_order_seq_cst) == 0u) {
 #if defined(__linux__)
         uint64_t one = 1;
-        ssize_t n = write(r->wake_write_fd, &one, sizeof(one));
+        ssize_t n;
+        do {
+            n = write(r->wake_write_fd, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
         (void)n;
 #else
         uint8_t b = 1;
-        ssize_t n = write(r->wake_write_fd, &b, sizeof(b));
+        ssize_t n;
+        do {
+            n = write(r->wake_write_fd, &b, sizeof(b));
+        } while (n < 0 && errno == EINTR);
         (void)n;
 #endif
     }
@@ -1270,14 +1276,24 @@ static inline void ichor_reactor_signal_wake(ichor_reactor_t* r) {
 
 static inline void ichor_reactor_drain_wake(ichor_reactor_t* r) {
     if (!r || r->wake_fd < 0) return;
-    atomic_store_explicit(&r->wake_pending, 0u, memory_order_seq_cst);
 #if defined(__linux__)
     uint64_t val = 0;
-    while (read(r->wake_fd, &val, sizeof(val)) > 0) {}
+    for (;;) {
+        ssize_t n = read(r->wake_fd, &val, sizeof(val));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
 #else
     uint8_t buf[64];
-    while (read(r->wake_fd, buf, sizeof(buf)) > 0) {}
+    for (;;) {
+        ssize_t n = read(r->wake_fd, buf, sizeof(buf));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
 #endif
+    atomic_store_explicit(&r->wake_pending, 0u, memory_order_seq_cst);
 }
 
 static inline int ichor_fd_set_nonblock(int fd) {
@@ -1308,6 +1324,14 @@ static inline struct io_uring_sqe* ichor_reactor_uring_get_sqe(ichor_reactor_t* 
 static inline void ichor_reactor_uring_arm_wake(ichor_reactor_t* r) {
     if (r->wake_armed || r->wake_fd < 0) return;
     struct io_uring_sqe* sqe = ichor_reactor_uring_get_sqe(r);
+    if (!sqe) {
+        /* Ring full: flush unsubmitted SQEs and retry once */
+        if (r->unsubmitted_sqes > 0) {
+            (void)syscall(__NR_io_uring_enter, r->ring_fd, r->unsubmitted_sqes, 0U, 0U, NULL, 0);
+            r->unsubmitted_sqes = 0;
+        }
+        sqe = ichor_reactor_uring_get_sqe(r);
+    }
     if (!sqe) return;
     sqe->opcode = IORING_OP_POLL_ADD;
     sqe->fd = r->wake_fd;
@@ -1751,8 +1775,9 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
         if (wait_ns != 0) {
             ichor_reactor_uring_arm_wake(r);
         }
+        bool can_wait = (wait_ns != 0) && r->wake_armed;
         bool added_timeout = false;
-        if (wait_ns > 0) {
+        if (can_wait && wait_ns > 0) {
             struct io_uring_sqe* tsqe = ichor_reactor_uring_get_sqe(r);
             if (tsqe) {
                 r->timeout_ts.tv_sec = wait_ns / 1000000000LL;
@@ -1767,7 +1792,7 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
             }
         }
         uint32_t to_submit = r->unsubmitted_sqes;
-        uint32_t min_complete = (wait_ns != 0) ? 1U : 0U;
+        uint32_t min_complete = can_wait ? 1U : 0U;
         uint32_t flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0U;
         if (to_submit > 0 || min_complete > 0) {
             r->unsubmitted_sqes = 0;
