@@ -1,0 +1,12 @@
+// category: use-after-free
+// description: Returning a local reference bound through a block expression
+// expect-error: E0309
+// expect-substring: local_val
+
+fn return_via_block() -> view i64 {
+    let local_val: i64 = 42;
+    let r: view i64 = { &local_val };
+    return r;
+}
+
+fn main() {}

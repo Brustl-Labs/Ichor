@@ -1,0 +1,21 @@
+// category: data-race
+// description: Mutating a struct field while a reference returned by a method call is still live
+// expect-error: E0307
+// expect-substring: holder
+
+struct Holder {
+    val: i64,
+}
+
+impl Holder {
+    fn get_ref(&self) -> view i64 {
+        return &self.val;
+    }
+}
+
+fn main() {
+    let mut holder = Holder { val: 42 };
+    let r = holder.get_ref();
+    holder.val = 999;
+    println_i64(*r);
+}

@@ -1,0 +1,20 @@
+// category: use-after-free
+// description: Returning a local reference propagated through a function pointer call
+// expect-error: E0309
+// expect-substring: local_val
+
+fn id(r: view i64) -> view i64 {
+    return r;
+}
+
+fn get_id() -> fn(view i64) -> view i64 {
+    return id;
+}
+
+fn return_via_fn_ptr() -> view i64 {
+    let local_val: i64 = 42;
+    let r = (get_id())(&local_val);
+    return r;
+}
+
+fn main() {}

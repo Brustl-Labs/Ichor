@@ -1,0 +1,20 @@
+// category: use-after-free
+// description: Returning a local reference wrapped in an enum variant and extracted via match
+// expect-error: E0309
+// expect-substring: local_val
+
+enum MaybeRef {
+    Has(view i64),
+    Empty,
+}
+
+fn return_via_enum_match(param: view i64) -> view i64 {
+    let local_val: i64 = 42;
+    let wrapped = MaybeRef::Has(&local_val);
+    return match wrapped {
+        MaybeRef::Has(r) => r,
+        MaybeRef::Empty => param,
+    };
+}
+
+fn main() {}
