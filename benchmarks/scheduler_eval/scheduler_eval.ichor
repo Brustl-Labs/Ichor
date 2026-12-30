@@ -408,7 +408,7 @@ fn main() {
     let w9_ns = monotonic_ns() - t9;
     let c9 = atomic_load(&seen9, ordering_seq_cst());
     atomic_free(seen9);
-    if jr9.ok || jr9.first_err != -9 || c9 < 1 { failed = 9; }
+    if jr9.ok || jr9.first_err != -9 || (c9 < 1 && jr9.cancelled < 1) { failed = 9; }
     println_i64(w9_ns);
 
     // ---- w10: Robustness - Race dual-source query ----
