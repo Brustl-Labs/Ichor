@@ -368,11 +368,11 @@ fn test_llvm_release_assembly_contains_avx2_and_fma() {
     assert!(objdump.status.success(), "objdump failed");
 
     let disasm = String::from_utf8_lossy(&objdump.stdout);
-    let has_avx2 = disasm.contains("%ymm");
+    let has_wide_simd = disasm.contains("%ymm") || disasm.contains("%zmm");
     let has_fma = disasm.contains("vfmadd");
     assert!(
-        has_avx2,
-        "expected AVX2 256-bit `%ymm` vector instructions in LLVM release binary"
+        has_wide_simd,
+        "expected AVX2/AVX-512 (`%ymm` or `%zmm`) vector instructions in LLVM release binary"
     );
     assert!(
         has_fma,

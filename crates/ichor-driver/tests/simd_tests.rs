@@ -58,6 +58,14 @@ fn disassemble_fn(bin: &Path, symbol_substr: &str) -> String {
     out
 }
 
+fn has_wide_vector_reg(asm: &str) -> bool {
+    asm.contains("%ymm") || asm.contains("%zmm")
+}
+
+fn has_packed_vector_reg(asm: &str) -> bool {
+    has_wide_vector_reg(asm) || asm.contains("%xmm")
+}
+
 #[test]
 fn test_simd_f32x8_i32x8_u8x32_kernels_and_ops() {
     let src = r#"
@@ -259,18 +267,18 @@ fn main() {
     let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8x32");
 
     assert!(
-        fma_asm.contains("%ymm") && fma_asm.contains("vfmadd"),
-        "expected AVX2 %ymm + vfmadd in fma_f32x8, got:\n{}",
+        has_wide_vector_reg(&fma_asm) && fma_asm.contains("vfmadd"),
+        "expected AVX2/AVX-512 (%ymm/%zmm) + vfmadd in fma_f32x8, got:\n{}",
         fma_asm
     );
     assert!(
-        i32_asm.contains("%ymm") && i32_asm.contains("vpaddd"),
-        "expected AVX2 %ymm + vpaddd in add_i32x8, got:\n{}",
+        has_wide_vector_reg(&i32_asm) && i32_asm.contains("vpaddd"),
+        "expected AVX2/AVX-512 (%ymm/%zmm) + vpaddd in add_i32x8, got:\n{}",
         i32_asm
     );
     assert!(
-        u8_asm.contains("%ymm") && u8_asm.contains("vpaddb"),
-        "expected AVX2 %ymm + vpaddb in add_u8x32, got:\n{}",
+        has_wide_vector_reg(&u8_asm) && u8_asm.contains("vpaddb"),
+        "expected AVX2/AVX-512 (%ymm/%zmm) + vpaddb in add_u8x32, got:\n{}",
         u8_asm
     );
 
@@ -346,7 +354,7 @@ fn main() {
         "expected IR to omit hardcoded !llvm.loop vectorization metadata"
     );
 
-    // 2. Compile and verify objdump confirms AVX2 vectorization on both loops
+    // 2. Compile and verify objdump confirms packed vectorization on both loops
     let bin = temp_path("autovec", "");
     compile_source(
         src,
@@ -364,12 +372,12 @@ fn main() {
     let add_asm = disassemble_fn(&bin, "ichor_fn_slice_add");
     let dot_asm = disassemble_fn(&bin, "ichor_fn_dot_product");
     assert!(
-        (add_asm.contains("%ymm") || add_asm.contains("%xmm")) && add_asm.contains("vaddps"),
+        has_packed_vector_reg(&add_asm) && add_asm.contains("vaddps"),
         "expected auto-vectorized packed vaddps in slice_add, got:\n{}",
         add_asm
     );
     assert!(
-        (dot_asm.contains("%ymm") || dot_asm.contains("%xmm")) && dot_asm.contains("vfmadd"),
+        has_packed_vector_reg(&dot_asm) && dot_asm.contains("vfmadd"),
         "expected auto-vectorized packed vfmadd in dot_product, got:\n{}",
         dot_asm
     );
@@ -459,8 +467,8 @@ fn main() {
         avx2_asm
     );
     assert!(
-        !base_asm.contains("%ymm") && !base_asm.contains("vfmadd"),
-        "baseline clone must NOT contain AVX2/FMA instructions, got:\n{}",
+        !has_wide_vector_reg(&base_asm) && !base_asm.contains("vfmadd"),
+        "baseline clone must NOT contain AVX2/AVX-512/FMA instructions, got:\n{}",
         base_asm
     );
 
@@ -851,18 +859,18 @@ fn main() {
     let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8_loop");
 
     assert!(
-        f32_asm.contains("%ymm") && f32_asm.contains("vaddps"),
-        "expected 256-bit %ymm vaddps in add_f32_loop, got:\n{}",
+        has_wide_vector_reg(&f32_asm) && f32_asm.contains("vaddps"),
+        "expected 256-bit %ymm or 512-bit %zmm vaddps in add_f32_loop, got:\n{}",
         f32_asm
     );
     assert!(
-        i32_asm.contains("%ymm") && i32_asm.contains("vpaddd"),
-        "expected 256-bit %ymm vpaddd in add_i32_loop, got:\n{}",
+        has_wide_vector_reg(&i32_asm) && i32_asm.contains("vpaddd"),
+        "expected 256-bit %ymm or 512-bit %zmm vpaddd in add_i32_loop, got:\n{}",
         i32_asm
     );
     assert!(
-        u8_asm.contains("%ymm") && u8_asm.contains("vpaddb"),
-        "expected 256-bit %ymm vpaddb in add_u8_loop, got:\n{}",
+        has_wide_vector_reg(&u8_asm) && u8_asm.contains("vpaddb"),
+        "expected 256-bit %ymm or 512-bit %zmm vpaddb in add_u8_loop, got:\n{}",
         u8_asm
     );
 
@@ -972,22 +980,26 @@ fn main() {
     let strict_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_strict");
     let fast_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_fast");
 
-    // Strict IEEE-754 reduction must preserve scalar evaluation order (no packed %ymm or vaddps/vfmadd*ps)
+    // Strict IEEE-754 reduction must preserve scalar evaluation order (no packed %ymm/%zmm or vaddps/vfmadd*ps)
     assert!(
         strict_asm.contains("vaddss") || strict_asm.contains("addss"),
         "expected scalar IEEE-754 addss/vaddss in dot_f32_strict, got:\n{}",
         strict_asm
     );
     assert!(
-        !strict_asm.contains("%ymm") && !strict_asm.contains("vaddps") && !strict_asm.contains("231ps") && !strict_asm.contains("213ps"),
+        !has_wide_vector_reg(&strict_asm)
+            && !strict_asm.contains("vaddps")
+            && !strict_asm.contains("231ps")
+            && !strict_asm.contains("213ps"),
         "strict IEEE-754 reduction must not reorder via packed vectorization, got:\n{}",
         strict_asm
     );
 
-    // Opt-in #[fast_math] reduction should vectorize using 256-bit %ymm registers
+    // Opt-in #[fast_math] reduction should vectorize using 256-bit %ymm or 512-bit %zmm registers
     assert!(
-        fast_asm.contains("%ymm") && (fast_asm.contains("vfmadd") || fast_asm.contains("vaddps")),
-        "expected 256-bit %ymm vectorization in #[fast_math] dot_f32_fast, got:\n{}",
+        has_wide_vector_reg(&fast_asm)
+            && (fast_asm.contains("vfmadd") || fast_asm.contains("vaddps")),
+        "expected 256-bit %ymm or 512-bit %zmm vectorization in #[fast_math] dot_f32_fast, got:\n{}",
         fast_asm
     );
 
@@ -1000,4 +1012,137 @@ fn main() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "6144\n");
     }
     let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn test_autovectorization_avx512_zmm_disassembly() {
+    let src = r#"
+fn add_f32_loop(a: &[f32; 1024], b: &[f32; 1024], out: &mut [f32; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn add_i32_loop(a: &[i32; 1024], b: &[i32; 1024], out: &mut [i32; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn add_u8_loop(a: &[u8; 1024], b: &[u8; 1024], out: &mut [u8; 1024]) {
+    let mut i = 0;
+    while i < 1024 {
+        out[i] = a[i] + b[i];
+        i += 1;
+    }
+}
+
+fn dot_f32_strict(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+#[fast_math]
+fn dot_f32_fast(a: &[f32; 1024], b: &[f32; 1024]) -> f32 {
+    let mut acc = 0.0 as f32;
+    let mut i = 0;
+    while i < 1024 {
+        acc = acc + a[i] * b[i];
+        i += 1;
+    }
+    return acc;
+}
+
+fn main() {
+    let af = [1.5 as f32; 1024];
+    let bf = [2.5 as f32; 1024];
+    let mut outf = [0.0 as f32; 1024];
+    add_f32_loop(&af, &bf, &mut outf);
+
+    let ai = [10 as i32; 1024];
+    let bi = [20 as i32; 1024];
+    let mut outi = [0 as i32; 1024];
+    add_i32_loop(&ai, &bi, &mut outi);
+
+    let au = [3 as u8; 1024];
+    let bu = [4 as u8; 1024];
+    let mut outu = [0 as u8; 1024];
+    add_u8_loop(&au, &bu, &mut outu);
+
+    let s = dot_f32_strict(&af, &bf);
+    let f = dot_f32_fast(&af, &bf);
+    println_i64((outf[0] as i64) + (outi[0] as i64) + (outu[0] as i64) + (s as i64) + (f as i64));
+}
+"#;
+
+    // Cross-target an AVX-512 CPU (znver4 emits 512-bit %zmm by default) and inspect disassembly
+    // without executing the binary so this test runs cleanly on both AVX2 and AVX-512 hosts.
+    let bin = temp_path("autovec_avx512_zmm", "");
+    compile_source(
+        src,
+        &CompileOptions {
+            backend: Backend::Llvm,
+            opt_level: 3,
+            emit: EmitKind::Binary,
+            output_path: Some(bin.clone()),
+            target: TargetConfig {
+                target_cpu: Some("znver4".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("compile avx512 znver4 binary");
+
+    let f32_asm = disassemble_fn(&bin, "ichor_fn_add_f32_loop");
+    let i32_asm = disassemble_fn(&bin, "ichor_fn_add_i32_loop");
+    let u8_asm = disassemble_fn(&bin, "ichor_fn_add_u8_loop");
+    let strict_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_strict");
+    let fast_asm = disassemble_fn(&bin, "ichor_fn_dot_f32_fast");
+    let _ = std::fs::remove_file(&bin);
+
+    assert!(
+        f32_asm.contains("%zmm") && has_wide_vector_reg(&f32_asm) && f32_asm.contains("vaddps"),
+        "expected 512-bit %zmm vaddps in add_f32_loop for znver4, got:\n{}",
+        f32_asm
+    );
+    assert!(
+        i32_asm.contains("%zmm") && has_wide_vector_reg(&i32_asm) && i32_asm.contains("vpaddd"),
+        "expected 512-bit %zmm vpaddd in add_i32_loop for znver4, got:\n{}",
+        i32_asm
+    );
+    assert!(
+        u8_asm.contains("%zmm") && has_wide_vector_reg(&u8_asm) && u8_asm.contains("vpaddb"),
+        "expected 512-bit %zmm vpaddb in add_u8_loop for znver4, got:\n{}",
+        u8_asm
+    );
+    assert!(
+        strict_asm.contains("vaddss") || strict_asm.contains("addss"),
+        "expected scalar IEEE-754 addss/vaddss in dot_f32_strict for znver4, got:\n{}",
+        strict_asm
+    );
+    assert!(
+        !has_wide_vector_reg(&strict_asm)
+            && !strict_asm.contains("vaddps")
+            && !strict_asm.contains("231ps")
+            && !strict_asm.contains("213ps"),
+        "strict IEEE-754 reduction must not reorder via packed vectorization on znver4, got:\n{}",
+        strict_asm
+    );
+    assert!(
+        fast_asm.contains("%zmm")
+            && has_wide_vector_reg(&fast_asm)
+            && (fast_asm.contains("vfmadd") || fast_asm.contains("vaddps")),
+        "expected 512-bit %zmm vectorization in #[fast_math] dot_f32_fast for znver4, got:\n{}",
+        fast_asm
+    );
 }
