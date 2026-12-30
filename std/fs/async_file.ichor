@@ -216,17 +216,43 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
         mem_dealloc(slot, 8, 8);
         task_rt_io_op_destroy(f.op_handle);
         f.op_handle = 0 as u64;
-        if n <= 0 {
+        if n < 0 {
+            if f.fd >= 0 {
+                // SAFETY: Closing open descriptor `f.fd` on read error.
+                unsafe { ichor_rt_close(f.fd); }
+                f.fd = -1;
+            }
+            if f.buf != (0 as u64) {
+                // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
+                unsafe { mem_rt_free(f.buf); }
+                f.buf = 0 as u64;
+            }
+            f.err = n;
+            f.__result = FileBytes { ptr: 0 as u64, len: 0, err: n };
+            return 1;
+        }
+        if n == 0 {
             break;
         }
         f.total += n;
     }
     // SAFETY: `f.buf` has size `f.size + 1` and `f.total <= f.size`, so index `f.total` is in-bounds.
     unsafe { mem_rt_write_u8(f.buf, f.total, 0); }
+    let mut cerr = 0;
     if f.fd >= 0 {
         // SAFETY: Closing open descriptor `f.fd` after read completion.
-        unsafe { ichor_rt_close(f.fd); }
+        cerr = unsafe { ichor_rt_close(f.fd) };
         f.fd = -1;
+    }
+    if cerr < 0 {
+        if f.buf != (0 as u64) {
+            // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
+            unsafe { mem_rt_free(f.buf); }
+            f.buf = 0 as u64;
+        }
+        f.err = cerr;
+        f.__result = FileBytes { ptr: 0 as u64, len: 0, err: cerr };
+        return 1;
     }
     f.__result = FileBytes { ptr: f.buf, len: f.total, err: 0 };
     f.buf = 0 as u64;
@@ -313,7 +339,11 @@ fn __poll_FileWriteAllFuture(f: &mut FileWriteAllFuture, waker: u64) -> i64 {
                 unsafe { ichor_rt_close(f.fd); }
                 f.fd = -1;
             }
-            f.__result = -5;
+            if n < 0 {
+                f.__result = n;
+            } else {
+                f.__result = -5;
+            }
             return 1;
         }
         f.written += n;

@@ -150,6 +150,7 @@ fn io_empty_uring() -> Uring {
 fn io_empty_poll() -> PollEngine {
     return PollEngine {
         poll_fd: -1,
+        poll_ev_buf: 0 as u64,
         cap: 0,
         sq_buf: 0 as u64,
         sq_len: 0,

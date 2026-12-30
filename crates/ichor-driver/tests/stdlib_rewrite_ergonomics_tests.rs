@@ -68,7 +68,8 @@ fn main() {
             println_str(cstring_as_str(&cs));
             let view = cstring_as_cstr(&cs);
             println_i64(cstr_view_len(&view));
-            let roundtrip = cstr_from_addr(cstring_as_u64(&cs));
+            // SAFETY: `cs` is alive and NUL-terminated for the duration of `roundtrip`.
+            let roundtrip = unsafe { cstr_from_addr(cstring_as_u64(&cs)) };
             match roundtrip {
                 Option::Some(v) => println_str(cstr_to_str(&v)),
                 Option::None => println_str("NONE"),
@@ -79,13 +80,16 @@ fn main() {
     }
 
     // NULL pointer check
-    let null_view = cstr_from_addr(0 as u64);
+    // SAFETY: Passing 0 is explicitly defined to return Option::None without dereferencing.
+    let null_view = unsafe { cstr_from_addr(0 as u64) };
     println_i64(if option_is_none::<CStr>(null_view) { 1 } else { 0 });
 
     // Checked raw slice bounds
-    let bad_len = ffi_str_from_raw_checked(0 as u64, -5);
+    // SAFETY: Negative length is rejected before dereferencing.
+    let bad_len = unsafe { ffi_str_from_raw_checked(0 as u64, -5) };
     println_i64(result_unwrap_err_or::<str, i64>(bad_len, 0));
-    let bad_null = ffi_str_from_raw_checked(0 as u64, 4);
+    // SAFETY: NULL pointer with positive length is rejected before dereferencing.
+    let bad_null = unsafe { ffi_str_from_raw_checked(0 as u64, 4) };
     println_i64(result_unwrap_err_or::<str, i64>(bad_null, 0));
 }
 "#;

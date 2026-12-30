@@ -189,6 +189,7 @@ impl RuntimeSlices {
                 ("ichor_rt_file_size", "int64_t ichor_rt_file_size(int64_t fd)"),
                 ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
                 ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
+                ("ichor_rt_clock_monotonic", "int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out)"),
             ];
             for &(name, sig) in RT_PROTOS {
                 if !mir_externs.contains(name) && seen.insert(sig.to_string()) {

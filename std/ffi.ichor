@@ -19,6 +19,11 @@ pub fn ffi_err_invalid_len() -> i64 {
     3
 }
 
+/// Error code returned when raw bytes are not valid UTF-8.
+pub fn ffi_err_invalid_utf8() -> i64 {
+    4
+}
+
 /// Owned, heap-allocated, NUL-terminated C string guaranteed to contain no interior NUL bytes.
 pub struct CString {
     pub ptr: u64,
@@ -108,15 +113,19 @@ pub fn cstr_from_ptr(ptr: *const u8) -> Option<CStr> {
     Option::Some(CStr { ptr: addr, len: n })
 }
 
-/// Wraps a raw non-zero `u64` address pointing to a NUL-terminated C string.
-/// Returns `Option::None` if `addr == 0`.
-pub fn cstr_from_addr(addr: u64) -> Option<CStr> {
+/// Wraps a raw non-zero `u64` address pointing to a NUL-terminated UTF-8 C string.
+/// Returns `Option::None` if `addr == 0` or if the bytes are not valid UTF-8.
+// SAFETY: Caller must guarantee `addr` is either 0 or points to a valid, readable, NUL-terminated buffer.
+pub unsafe fn cstr_from_addr(addr: u64) -> Option<CStr> {
     if addr == (0 as u64) {
         return Option::None;
     }
     let mut n = 0;
     while mem_read_u8(addr, n) != 0 {
         n = n + 1;
+    }
+    if !utf8_is_valid_raw(addr, n) {
+        return Option::None;
     }
     Option::Some(CStr { ptr: addr, len: n })
 }
@@ -152,13 +161,20 @@ pub fn ffi_str_len(s: str) -> i64 {
     str_len(s)
 }
 
-/// Safely constructs an Ichor `str` from a raw `(ptr, len)` pair, rejecting NULL or negative lengths.
-pub fn ffi_str_from_raw_checked(ptr: u64, len: i64) -> Result<str, i64> {
+/// Constructs an Ichor `str` from a raw `(ptr, len)` pair, rejecting NULL, negative lengths,
+/// and invalid UTF-8 byte sequences.
+// SAFETY: Caller must guarantee `[ptr .. ptr + len)` is valid, readable, and lives as long as the returned `str`.
+pub unsafe fn ffi_str_from_raw_checked(ptr: u64, len: i64) -> Result<str, i64> {
     if len < 0 {
         return Result::Err(ffi_err_invalid_len());
     }
-    if len > 0 && ptr == (0 as u64) {
-        return Result::Err(ffi_err_null_ptr());
+    if len > 0 {
+        if ptr == (0 as u64) {
+            return Result::Err(ffi_err_null_ptr());
+        }
+        if !utf8_is_valid_raw(ptr, len) {
+            return Result::Err(ffi_err_invalid_utf8());
+        }
     }
     Result::Ok(str_from_raw(ptr, len))
 }

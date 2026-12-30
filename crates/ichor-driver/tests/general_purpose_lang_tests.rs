@@ -552,9 +552,20 @@ fn run_fs_check() -> Result<i64, i64> {{
 
 fn main() -> i64 {{
     let _ = env_set_var("ICHOR_TEST_KEY", "ichor_value");
-    let got = option_unwrap_or::<str>(env_var("ICHOR_TEST_KEY"), "");
-    assert_eq_str(got, "ichor_value", "env_var roundtrip");
-    assert_true(option_is_some::<str>(env_current_dir()), "env_current_dir");
+    match env_var("ICHOR_TEST_KEY") {{
+        Option::Some(got) => {{
+            assert_eq_str(string_as_str(&got), "ichor_value", "env_var roundtrip");
+            string_free(got);
+        }}
+        Option::None => assert_true(false, "env_var should return Some"),
+    }}
+    match env_current_dir() {{
+        Option::Some(cwd) => {{
+            assert_true(string_len(&cwd) > 0, "env_current_dir");
+            string_free(cwd);
+        }}
+        Option::None => assert_true(false, "env_current_dir should return Some"),
+    }}
     assert_true(env_args_count() >= 1, "argc >= 1");
 
     let proc_rc = result_unwrap_or::<i64, i64>(process_run("true"), -1);

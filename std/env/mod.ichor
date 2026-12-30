@@ -1,6 +1,9 @@
 /// Process environment variables, CLI arguments, and working directory utilities
 /// backed by the single-source `std::sys::ffi` (`runtime/ichor_rt.c`) layer.
 
+import std::option;
+import std::result;
+import std::string;
 import std::sys::ffi;
 
 pub fn env_args_count() -> i64 {
@@ -54,17 +57,25 @@ pub fn env_arg(index: i64) -> Option<str> {
     Option::Some(str_from_raw(p, n))
 }
 
-pub fn env_var(key: str) -> Option<str> {
+pub fn env_var(key: str) -> Option<String> {
     let n = env_get_len(str_ptr(key), str_len(key));
     if n < 0 {
         return Option::None;
     }
-    // SAFETY: `ichor_rt_getenv_ptr` validates key length and delegates to `getenv(3)`.
-    let p = unsafe { ichor_rt_getenv_ptr(str_ptr(key), str_len(key)) };
-    if p == (0 as u64) {
+    if n == 0 {
+        return Option::Some(string_new());
+    }
+    let mut out = string_with_capacity(n);
+    if out.ptr == (0 as u64) {
         return Option::None;
     }
-    Option::Some(str_from_raw(p, n))
+    let copied = env_get_copy(str_ptr(key), str_len(key), out.ptr, n);
+    if copied < 0 {
+        string_free(out);
+        return Option::None;
+    }
+    out.len = copied;
+    Option::Some(out)
 }
 
 pub fn env_set_var(key: str, val: str) -> Result<i64, i64> {
@@ -77,16 +88,24 @@ pub fn env_set_var(key: str, val: str) -> Result<i64, i64> {
     }
 }
 
-pub fn env_current_dir() -> Option<str> {
-    // SAFETY: `ichor_rt_getcwd_len` writes to a thread-local buffer via POSIX `getcwd(3)`.
-    let n = unsafe { ichor_rt_getcwd_len() };
-    if n < 0 {
-        return Option::None;
+pub fn env_current_dir() -> Option<String> {
+    let mut cap = 256;
+    while cap <= 65536 {
+        let mut out = string_with_capacity(cap);
+        if out.ptr == (0 as u64) {
+            return Option::None;
+        }
+        let n = env_cwd_copy(out.ptr, cap);
+        if n >= 0 {
+            out.len = n;
+            return Option::Some(out);
+        }
+        string_free(out);
+        if n == -34 {
+            cap = cap * 2;
+        } else {
+            return Option::None;
+        }
     }
-    // SAFETY: `ichor_rt_getcwd_ptr` returns the thread-local buffer populated by `getcwd(3)`.
-    let p = unsafe { ichor_rt_getcwd_ptr() };
-    if p == (0 as u64) {
-        return Option::None;
-    }
-    Option::Some(str_from_raw(p, n))
+    Option::None
 }

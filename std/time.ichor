@@ -1,21 +1,11 @@
 /// Monotonic time (`Instant`) and time-span (`Duration`) utilities.
+import std::result;
+import std::sys::ffi;
 
 /// A non-negative span of time with nanosecond precision.
 pub struct Duration {
     pub secs: i64,
     pub nanos: i64,
-}
-
-/// POSIX `struct timespec` with C ABI layout for `clock_gettime`.
-@repr(C)
-struct PosixTimespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-
-// SAFETY: `clock_gettime` is part of POSIX libc with C ABI signature `(int, struct timespec *) -> int`.
-extern "C" {
-    fn clock_gettime(clk_id: i32, tp: *mut PosixTimespec) -> i32;
 }
 
 /// A measurement of a monotonically nondecreasing clock.
@@ -143,24 +133,43 @@ pub fn duration_cmp(a: Duration, b: Duration) -> i64 {
     0
 }
 
-fn read_monotonic_into(ts: &mut PosixTimespec) -> i32 {
-    // SAFETY: `ts` is a valid mutable reference to a `@repr(C)` `PosixTimespec`.
-    unsafe { clock_gettime(1 as i32, ts as *mut PosixTimespec) }
+fn read_monotonic_pair(secs: &mut i64, nanos: &mut i64) -> i64 {
+    // SAFETY: `secs` and `nanos` are valid mutable `i64` out-parameters for `ichor_rt_clock_monotonic`.
+    unsafe {
+        ichor_rt_clock_monotonic(
+            (secs as *mut i64) as u64,
+            (nanos as *mut i64) as u64,
+        )
+    }
 }
 
-/// Captures the current POSIX `CLOCK_MONOTONIC` timestamp.
-pub fn instant_now() -> Instant {
-    let mut ts = PosixTimespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let rc = read_monotonic_into(&mut ts);
-    if rc != (0 as i32) {
-        return Instant { secs: 0, nanos: 0 };
+/// Attempts to capture the current portable POSIX `CLOCK_MONOTONIC` timestamp.
+/// Returns `Result::Err(-errno)` if the platform clock call fails.
+pub fn instant_try_now() -> Result<Instant, i64> {
+    let mut secs: i64 = 0;
+    let mut nanos: i64 = 0;
+    let rc = read_monotonic_pair(&mut secs, &mut nanos);
+    if rc != 0 {
+        return Result::Err(rc);
     }
-    Instant {
-        secs: ts.tv_sec,
-        nanos: ts.tv_nsec,
+    Result::Ok(Instant {
+            secs: secs,
+            nanos: nanos,
+        })
+}
+
+/// Captures the current portable POSIX `CLOCK_MONOTONIC` timestamp.
+/// Panics if the OS monotonic clock call fails rather than returning a zero `Instant`.
+pub fn instant_now() -> Instant {
+    match instant_try_now() {
+        Result::Ok(inst) => inst,
+        Result::Err(_) => {
+            rt_panic_str("clock_gettime(CLOCK_MONOTONIC) failed");
+            Instant {
+                secs: -1,
+                nanos: -1,
+            }
+        }
     }
 }
 
