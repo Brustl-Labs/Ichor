@@ -27,8 +27,10 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -277,6 +279,205 @@ int64_t ichor_eco_tcp_connect(uint64_t host_ptr, int64_t host_len, int64_t port)
             rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
         } while (rc < 0 && errno == EINTR);
         if (rc < 0 && errno != EISCONN) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw((int64_t)fd);
+            continue;
+        }
+        freeaddrinfo(res);
+        return (int64_t)fd;
+#endif
+    }
+
+    freeaddrinfo(res);
+    return last_err;
+}
+
+static int64_t ichor_eco_monotonic_ms(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+#endif
+}
+
+int64_t ichor_eco_tcp_connect_timeout_ms(uint64_t host_ptr, int64_t host_len, int64_t port, int64_t timeout_ms) {
+    if (port <= 0 || port > 65535) return -EINVAL;
+    if (timeout_ms < 0) return -EINVAL;
+    if (timeout_ms == 0) {
+        return ichor_eco_tcp_connect(host_ptr, host_len, port);
+    }
+
+    int init_rc = ichor_eco_tcp_init();
+    if (init_rc < 0) return init_rc;
+
+    char host_buf[256];
+    int has_host = ichor_eco_tcp_copy_host(host_ptr, host_len, host_buf, sizeof(host_buf));
+    if (has_host <= 0) return -EINVAL;
+
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
+
+    int64_t deadline_ms = ichor_eco_monotonic_ms() + timeout_ms;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo* res = NULL;
+    int gai_rc = getaddrinfo(host_buf, port_buf, &hints, &res);
+    if (gai_rc != 0 || res == NULL) {
+        return -EINVAL;
+    }
+
+    int64_t last_err = -EINVAL;
+    for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+        int64_t rem_ms = deadline_ms - ichor_eco_monotonic_ms();
+        if (rem_ms <= 0) {
+#ifdef _WIN32
+            last_err = -(int64_t)WSAETIMEDOUT;
+#else
+            last_err = -ETIMEDOUT;
+#endif
+            break;
+        }
+#ifdef _WIN32
+        SOCKET s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        int64_t fd = (int64_t)s;
+        ichor_eco_tcp_configure_fd(fd, 1);
+
+        u_long nb = 1;
+        if (ioctlsocket(s, FIONBIO, &nb) == SOCKET_ERROR) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw(fd);
+            continue;
+        }
+
+        int rc = connect(s, rp->ai_addr, (int)rp->ai_addrlen);
+        if (rc == SOCKET_ERROR) {
+            int werr = WSAGetLastError();
+            if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
+                last_err = werr > 0 ? -(int64_t)werr : -1;
+                ichor_eco_tcp_close_raw(fd);
+                continue;
+            }
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+            struct timeval tv;
+            tv.tv_sec = (long)(rem_ms / 1000);
+            tv.tv_usec = (long)((rem_ms % 1000) * 1000);
+            int sel = select(0, NULL, &wfds, &efds, &tv);
+            if (sel == 0) {
+                last_err = -(int64_t)WSAETIMEDOUT;
+                ichor_eco_tcp_close_raw(fd);
+                continue;
+            }
+            if (sel == SOCKET_ERROR) {
+                last_err = ichor_eco_tcp_last_err();
+                ichor_eco_tcp_close_raw(fd);
+                continue;
+            }
+            int so_err = 0;
+            int so_len = (int)sizeof(so_err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &so_len) == SOCKET_ERROR) {
+                last_err = ichor_eco_tcp_last_err();
+                ichor_eco_tcp_close_raw(fd);
+                continue;
+            }
+            if (so_err != 0) {
+                last_err = -(int64_t)so_err;
+                ichor_eco_tcp_close_raw(fd);
+                continue;
+            }
+        }
+        nb = 0;
+        (void)ioctlsocket(s, FIONBIO, &nb);
+        freeaddrinfo(res);
+        return fd;
+#else
+        int stype = rp->ai_socktype;
+#ifdef SOCK_CLOEXEC
+        stype |= SOCK_CLOEXEC;
+#endif
+        int fd = socket(rp->ai_family, stype, rp->ai_protocol);
+        if (fd < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            continue;
+        }
+        ichor_eco_tcp_set_cloexec(fd);
+        ichor_eco_tcp_configure_fd((int64_t)fd, 1);
+
+        int orig_flags = fcntl(fd, F_GETFL, 0);
+        if (orig_flags < 0 || fcntl(fd, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
+            last_err = ichor_eco_tcp_last_err();
+            ichor_eco_tcp_close_raw((int64_t)fd);
+            continue;
+        }
+
+        int rc;
+        do {
+            rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+
+        if (rc < 0 && errno != EISCONN) {
+            if (errno != EINPROGRESS) {
+                last_err = ichor_eco_tcp_last_err();
+                ichor_eco_tcp_close_raw((int64_t)fd);
+                continue;
+            }
+            int connected = 0;
+            while (1) {
+                int64_t wait_ms = deadline_ms - ichor_eco_monotonic_ms();
+                if (wait_ms <= 0) {
+                    last_err = -ETIMEDOUT;
+                    break;
+                }
+                int poll_ms = wait_ms > 2147483647 ? 2147483647 : (int)wait_ms;
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                pfd.revents = 0;
+                int prc = poll(&pfd, 1, poll_ms);
+                if (prc < 0) {
+                    if (errno == EINTR) continue;
+                    last_err = ichor_eco_tcp_last_err();
+                    break;
+                }
+                if (prc == 0) {
+                    last_err = -ETIMEDOUT;
+                    break;
+                }
+                int so_err = 0;
+                socklen_t so_len = (socklen_t)sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) < 0) {
+                    last_err = ichor_eco_tcp_last_err();
+                    break;
+                }
+                if (so_err != 0) {
+                    last_err = -(int64_t)so_err;
+                    break;
+                }
+                connected = 1;
+                break;
+            }
+            if (!connected) {
+                ichor_eco_tcp_close_raw((int64_t)fd);
+                continue;
+            }
+        }
+
+        if (fcntl(fd, F_SETFL, orig_flags & ~O_NONBLOCK) < 0) {
             last_err = ichor_eco_tcp_last_err();
             ichor_eco_tcp_close_raw((int64_t)fd);
             continue;

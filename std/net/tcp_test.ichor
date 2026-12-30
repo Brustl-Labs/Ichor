@@ -105,9 +105,61 @@ fn test_tcp_suite() -> i64 {
     let bad_to = tcp_set_timeout_ms(&bad_conn, 100);
     if bad_to >= 0 { return 402; }
 
+    // 5. Connect timeout & total monotonic read_exact deadline tests
+    let r_to = test_tcp_connect_and_read_timeouts(&v4_s);
+    if r_to != 0 { return 500 + r_to; }
+
     bytes_mut_free(h_dns.buf);
     bytes_mut_free(h_v6.buf);
     bytes_mut_free(h_v4.buf);
+    return 0;
+}
+
+fn test_tcp_connect_and_read_timeouts(v4_s: &Slice) -> i64 {
+    let mut listener = tcp_listen(v4_s, 0);
+    if !tcp_listener_is_ok(&listener) { return 1; }
+    let port = tcp_listener_port(&listener);
+
+    // Negative timeout must be rejected with -EINVAL (-22)
+    let neg_c = tcp_connect_timeout_ms(v4_s, port, -5);
+    if tcp_stream_is_ok(&neg_c) { return 2; }
+
+    // Positive timeout succeeds on loopback
+    let mut c1 = tcp_connect_timeout_ms(v4_s, port, 1000);
+    if !tcp_stream_is_ok(&c1) { return 3; }
+    let mut s1 = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&s1) { return 4; }
+
+    // Zero timeout (unlimited) also succeeds
+    let mut c2 = tcp_connect_loopback_timeout_ms(port, 0);
+    if !tcp_stream_is_ok(&c2) { return 5; }
+    let mut s2 = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&s2) { return 6; }
+    tcp_stream_close(&mut s2);
+    tcp_stream_close(&mut c2);
+
+    // Negative total_timeout_ms on tcp_read_exact_timeout_ms returns -22
+    let mut rx = bytes_mut_with_capacity(32);
+    if tcp_read_exact_timeout_ms(&s1, &mut rx.buf, 4, -1) != -22 {
+        return 7;
+    }
+
+    // Partial write (2 of 10 bytes) + open socket must hit total deadline (-110 / -ETIMEDOUT)
+    let mut partial = bytes_mut_with_capacity(4);
+    buf_put_ascii2(&mut partial.buf, 72, 73); // "HI"
+    if tcp_write_all(&c1, &bytes_mut_as_slice(&partial.buf)) != 2 {
+        return 8;
+    }
+    let rc = tcp_read_exact_timeout_ms(&s1, &mut rx.buf, 10, 120);
+    if rc != -110 {
+        return 9;
+    }
+
+    bytes_mut_free(partial.buf);
+    bytes_mut_free(rx.buf);
+    tcp_stream_close(&mut s1);
+    tcp_stream_close(&mut c1);
+    tcp_listener_close(&mut listener);
     return 0;
 }
 

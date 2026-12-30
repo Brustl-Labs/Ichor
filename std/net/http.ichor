@@ -10,6 +10,7 @@ import std::bytes::cursor;
 import std::bytes::bytes;
 import std::encoding::json;
 import std::net::tcp;
+import std::time;
 
 // HTTP Method constants
 fn http_method_unknown() -> i64 { return 0; }
@@ -786,20 +787,208 @@ fn http_slice_contains_token_ci(haystack: &Slice, token: &Slice) -> bool {
     return false;
 }
 
-// Strict RFC 9112 Content-Length extraction:
-// - Returns >= 0 on valid Content-Length (or 0 if absent).
-// - Returns -1 on invalid value, conflicting duplicate Content-Length, or
-//   Content-Length + Transfer-Encoding conflict.
-fn http_extract_content_length(headers_raw: &Slice) -> i64 {
-    let mut found_cl = false;
-    let mut cl_val = 0;
+fn http_is_host_name(k: &Slice) -> bool {
+    if k.len != 4 { return false; }
+    // "host"
+    return ascii_to_lower(buf_read_u8(k.ptr, 0)) == 104
+        && ascii_to_lower(buf_read_u8(k.ptr, 1)) == 111
+        && ascii_to_lower(buf_read_u8(k.ptr, 2)) == 115
+        && ascii_to_lower(buf_read_u8(k.ptr, 3)) == 116;
+}
+
+fn http_is_valid_host_value(v: &Slice) -> bool {
+    let t = slice_trim_ascii_ws(v);
+    if t.len <= 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < t.len {
+        let ch = buf_read_u8(t.ptr, i);
+        // Reject CTLs, whitespace, DEL, and userinfo '@' or path '/'
+        if ch <= 32 || ch == 127 || ch == 64 || ch == 47 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Validates an HTTP/1.1 header block strictly per RFC 9112:
+// - Rejects bare CR or bare LF anywhere in the block
+// - Rejects obs-fold continuation lines (starting with SP or HTAB)
+// - Rejects lines without ':'
+// - Rejects empty header names or whitespace before ':' (and invalid header name chars)
+// - Rejects invalid header values (bare CR/LF/NUL)
+// - Rejects unterminated trailing bytes
+fn http_validate_headers(headers_raw: &Slice) -> bool {
+    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
+    while cursor_has_remaining(&cur) {
+        let line_res = cursor_take_line_crlf(&mut cur);
+        if !line_res.found {
+            return false;
+        }
+        let line = line_res.slice;
+        if line.len == 0 {
+            // An empty line ends headers; no trailing bytes should remain inside headers_raw.
+            return !cursor_has_remaining(&cur);
+        }
+        let first_ch = buf_read_u8(line.ptr, 0);
+        // Reject obs-fold (leading SP or HTAB)
+        if first_ch == 32 || first_ch == 9 {
+            return false;
+        }
+        let colon = slice_find_byte(&line, 58);
+        if !colon.found {
+            return false;
+        }
+        let k = slice_subslice(&line, 0, colon.value);
+        if !http_is_valid_header_name(&k) {
+            return false;
+        }
+        let raw_val = slice_subslice(&line, colon.value + 1, line.len);
+        if !http_is_valid_header_value(&raw_val) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Enforces RFC 9112 Host header rules:
+// - HTTP/1.1 requests MUST have exactly one valid Host header.
+// - HTTP/1.0 requests MAY have 0 or 1 valid Host header.
+fn http_validate_request_host(headers_raw: &Slice, version: i64) -> bool {
+    let mut host_count = 0;
+    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
+    while cursor_has_remaining(&cur) {
+        let line_res = cursor_take_line_crlf(&mut cur);
+        if !line_res.found {
+            return false;
+        }
+        let line = line_res.slice;
+        if line.len == 0 {
+            break;
+        }
+        let colon = slice_find_byte(&line, 58);
+        if !colon.found {
+            return false;
+        }
+        let k = slice_subslice(&line, 0, colon.value);
+        if http_is_host_name(&k) {
+            let raw_val = slice_subslice(&line, colon.value + 1, line.len);
+            if !http_is_valid_host_value(&raw_val) {
+                return false;
+            }
+            host_count += 1;
+        }
+    }
+    if version == 11 {
+        return host_count == 1;
+    }
+    return host_count <= 1;
+}
+
+// Analyzes Transfer-Encoding headers per RFC 9112 Section 6.3:
+//  0 = no Transfer-Encoding header present
+//  1 = Transfer-Encoding present, valid, and `chunked` is the final (and only) chunked coding
+//  2 = Transfer-Encoding present, does not contain `chunked`
+// -1 = invalid (malformed headers, empty TE, duplicate `chunked`, or `chunked` not final)
+fn http_analyze_transfer_encoding(headers_raw: &Slice) -> i64 {
+    if !http_validate_headers(headers_raw) {
+        return -1;
+    }
+    let mut tok_buf = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut tok_buf.buf, 99, 104, 117, 110); // chun
+    buf_put_ascii3(&mut tok_buf.buf, 107, 101, 100); // ked
+    let tok_s = bytes_mut_as_slice(&tok_buf.buf);
+
     let mut has_te = false;
+    let mut token_count = 0;
+    let mut chunked_count = 0;
+    let mut last_is_chunked = false;
+    let mut invalid = false;
 
     let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
     while cursor_has_remaining(&cur) {
         let line_res = cursor_take_line_crlf(&mut cur);
         if !line_res.found {
+            invalid = true;
             break;
+        }
+        let line = line_res.slice;
+        if line.len == 0 {
+            break;
+        }
+        let colon = slice_find_byte(&line, 58);
+        if !colon.found {
+            invalid = true;
+            break;
+        }
+        let k = slice_subslice(&line, 0, colon.value);
+        if http_is_te_name(&k) {
+            has_te = true;
+            let raw_val = slice_subslice(&line, colon.value + 1, line.len);
+            let mut start = 0;
+            let mut i = 0;
+            let mut line_tokens = 0;
+            while i <= raw_val.len {
+                let mut at_sep = false;
+                if i == raw_val.len {
+                    at_sep = true;
+                } else if buf_read_u8(raw_val.ptr, i) == 44 {
+                    at_sep = true;
+                }
+                if at_sep {
+                    let part = slice_subslice(&raw_val, start, i);
+                    let trimmed = slice_trim_ascii_ws(&part);
+                    if trimmed.len > 0 {
+                        token_count += 1;
+                        line_tokens += 1;
+                        if slice_eq_ignore_ascii_case(&trimmed, &tok_s) {
+                            chunked_count += 1;
+                            last_is_chunked = true;
+                        } else {
+                            if chunked_count > 0 {
+                                // chunked appeared before another transfer coding
+                                invalid = true;
+                            }
+                            last_is_chunked = false;
+                        }
+                    }
+                    start = i + 1;
+                }
+                i += 1;
+            }
+            if line_tokens == 0 {
+                invalid = true;
+            }
+        }
+    }
+    bytes_mut_free(tok_buf.buf);
+
+    if invalid {
+        return -1;
+    }
+    if !has_te {
+        return 0;
+    }
+    if token_count == 0 || chunked_count > 1 {
+        return -1;
+    }
+    if chunked_count == 1 {
+        if last_is_chunked {
+            return 1;
+        }
+        return -1;
+    }
+    return 2;
+}
+
+fn http_has_content_length(headers_raw: &Slice) -> bool {
+    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
+    while cursor_has_remaining(&cur) {
+        let line_res = cursor_take_line_crlf(&mut cur);
+        if !line_res.found {
+            return false;
         }
         let line = line_res.slice;
         if line.len == 0 {
@@ -808,54 +997,71 @@ fn http_extract_content_length(headers_raw: &Slice) -> i64 {
         let colon = slice_find_byte(&line, 58);
         if colon.found {
             let k = slice_subslice(&line, 0, colon.value);
-            if http_is_te_name(&k) {
-                has_te = true;
-            } else if http_is_cl_name(&k) {
-                let raw_val = slice_subslice(&line, colon.value + 1, line.len);
-                let parsed = http_parse_strict_nonneg_dec(&raw_val);
-                if !parsed.found {
-                    return -1;
-                }
-                if found_cl && parsed.value != cl_val {
-                    return -1;
-                }
-                found_cl = true;
-                cl_val = parsed.value;
+            if http_is_cl_name(&k) {
+                return true;
             }
         }
     }
-    if found_cl && has_te {
+    return false;
+}
+
+fn http_status_has_no_body(status_code: i64) -> bool {
+    return (status_code >= 100 && status_code <= 199)
+        || status_code == 204
+        || status_code == 304;
+}
+
+// Strict RFC 9112 Content-Length extraction:
+// - Returns >= 0 on valid Content-Length (or 0 if absent).
+// - Returns -1 on malformed headers, invalid value, conflicting duplicate Content-Length,
+//   invalid Transfer-Encoding, or Content-Length + Transfer-Encoding conflict.
+fn http_extract_content_length(headers_raw: &Slice) -> i64 {
+    if !http_validate_headers(headers_raw) {
+        return -1;
+    }
+    let te_state = http_analyze_transfer_encoding(headers_raw);
+    if te_state < 0 {
+        return -1;
+    }
+    let mut found_cl = false;
+    let mut cl_val = 0;
+
+    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
+    while cursor_has_remaining(&cur) {
+        let line_res = cursor_take_line_crlf(&mut cur);
+        if !line_res.found {
+            return -1;
+        }
+        let line = line_res.slice;
+        if line.len == 0 {
+            break;
+        }
+        let colon = slice_find_byte(&line, 58);
+        if !colon.found {
+            return -1;
+        }
+        let k = slice_subslice(&line, 0, colon.value);
+        if http_is_cl_name(&k) {
+            let raw_val = slice_subslice(&line, colon.value + 1, line.len);
+            let parsed = http_parse_strict_nonneg_dec(&raw_val);
+            if !parsed.found {
+                return -1;
+            }
+            if found_cl && parsed.value != cl_val {
+                return -1;
+            }
+            found_cl = true;
+            cl_val = parsed.value;
+        }
+    }
+    if found_cl && te_state != 0 {
         return -1;
     }
     return cl_val;
 }
 
 fn http_is_chunked(headers_raw: &Slice) -> bool {
-    let mut tok_buf = bytes_mut_with_capacity(8);
-    buf_put_ascii4(&mut tok_buf.buf, 99, 104, 117, 110); // chun
-    buf_put_ascii3(&mut tok_buf.buf, 107, 101, 100); // ked
-    let tok_s = bytes_mut_as_slice(&tok_buf.buf);
-
-    let mut is_ch = false;
-    let mut cur = cursor_new(slice_from_raw(headers_raw.ptr, headers_raw.len));
-    while cursor_has_remaining(&cur) {
-        let line_res = cursor_take_line_crlf(&mut cur);
-        if !line_res.found { break; }
-        let line = line_res.slice;
-        if line.len == 0 { break; }
-        let colon = slice_find_byte(&line, 58);
-        if colon.found {
-            let k = slice_subslice(&line, 0, colon.value);
-            if http_is_te_name(&k) {
-                let raw_val = slice_subslice(&line, colon.value + 1, line.len);
-                if http_slice_contains_token_ci(&raw_val, &tok_s) {
-                    is_ch = true;
-                }
-            }
-        }
-    }
-    bytes_mut_free(tok_buf.buf);
-    return is_ch;
+    return http_analyze_transfer_encoding(headers_raw) == 1;
 }
 
 fn http_should_keep_alive(headers_raw: &Slice, is_http11: bool) -> bool {
@@ -974,19 +1180,30 @@ fn http_parse_request(raw: &Slice) -> HttpRequestView {
     if !http_is_valid_target(&path) {
         return http_invalid_request();
     }
-    let ver = slice_subslice(&rest, sp2.value + 1, rest.len);
-    if http_is_valid_version(&ver) == 0 {
+    let ver_slice = slice_subslice(&rest, sp2.value + 1, rest.len);
+    let ver = http_is_valid_version(&ver_slice);
+    if ver == 0 {
         return http_invalid_request();
     }
 
     let headers_raw = cursor_remaining_slice(&cur);
+    if !http_validate_headers(&headers_raw) {
+        return http_invalid_request();
+    }
+    if !http_validate_request_host(&headers_raw, ver) {
+        return http_invalid_request();
+    }
+    let te_state = http_analyze_transfer_encoding(&headers_raw);
+    if te_state < 0 || te_state == 2 {
+        return http_invalid_request();
+    }
     let cl = http_extract_content_length(&headers_raw);
     if cl < 0 {
         return http_invalid_request();
     }
 
     let body_start = hdr_end + 4;
-    if http_is_chunked(&headers_raw) {
+    if te_state == 1 {
         let rem_body = slice_subslice(raw, body_start, raw.len);
         let ch_len = http_scan_chunked_body(&rem_body, http_default_max_body_bytes());
         if ch_len <= 0 {
@@ -1028,7 +1245,7 @@ fn http_invalid_response() -> HttpResponseView {
     };
 }
 
-fn http_parse_response(raw: &Slice) -> HttpResponseView {
+fn http_parse_response_for_method(raw: &Slice, req_method: i64) -> HttpResponseView {
     let hdr_end = http_find_header_end(raw);
     if hdr_end < 0 {
         return http_invalid_response();
@@ -1044,8 +1261,9 @@ fn http_parse_response(raw: &Slice) -> HttpResponseView {
     if !sp1.found {
         return http_invalid_response();
     }
-    let ver = slice_subslice(&status_line, 0, sp1.value);
-    if http_is_valid_version(&ver) == 0 {
+    let ver_slice = slice_subslice(&status_line, 0, sp1.value);
+    let ver = http_is_valid_version(&ver_slice);
+    if ver == 0 {
         return http_invalid_response();
     }
     let after_ver = slice_subslice(&status_line, sp1.value + 1, status_line.len);
@@ -1061,13 +1279,34 @@ fn http_parse_response(raw: &Slice) -> HttpResponseView {
     }
 
     let headers_raw = cursor_remaining_slice(&cur);
+    if !http_validate_headers(&headers_raw) {
+        return http_invalid_response();
+    }
+
+    let status_code = code_opt.value;
+    let body_start = hdr_end + 4;
+
+    // RFC 9112 Section 6.3: 1xx, 204, 304, and responses to HEAD never contain a message body.
+    if req_method == http_method_head() || http_status_has_no_body(status_code) {
+        return HttpResponseView {
+            valid: true,
+            status_code: status_code,
+            headers_raw: headers_raw,
+            body: slice_empty(),
+            content_length: 0,
+        };
+    }
+
+    let te_state = http_analyze_transfer_encoding(&headers_raw);
+    if te_state < 0 {
+        return http_invalid_response();
+    }
     let cl = http_extract_content_length(&headers_raw);
     if cl < 0 {
         return http_invalid_response();
     }
 
-    let body_start = hdr_end + 4;
-    if http_is_chunked(&headers_raw) {
+    if te_state == 1 {
         let rem_body = slice_subslice(raw, body_start, raw.len);
         let ch_len = http_scan_chunked_body(&rem_body, http_default_max_body_bytes());
         if ch_len <= 0 {
@@ -1076,25 +1315,52 @@ fn http_parse_response(raw: &Slice) -> HttpResponseView {
         let body = slice_subslice(raw, body_start, body_start + ch_len);
         return HttpResponseView {
             valid: true,
-            status_code: code_opt.value,
+            status_code: status_code,
             headers_raw: headers_raw,
             body: body,
             content_length: ch_len,
         };
     }
 
-    let body_end = body_start + cl;
-    if body_end > raw.len {
-        return http_invalid_response();
+    if http_has_content_length(&headers_raw) {
+        let body_end = body_start + cl;
+        if body_end > raw.len {
+            return http_invalid_response();
+        }
+        let body = slice_subslice(raw, body_start, body_end);
+        return HttpResponseView {
+            valid: true,
+            status_code: status_code,
+            headers_raw: headers_raw,
+            body: body,
+            content_length: cl,
+        };
     }
-    let body = slice_subslice(raw, body_start, body_end);
+
+    // Close-delimited EOF framing when neither Content-Length nor final chunked TE is present.
+    if !http_should_keep_alive(&headers_raw, ver == 11) || te_state == 2 {
+        let body = slice_subslice(raw, body_start, raw.len);
+        let body_len = body.len;
+        return HttpResponseView {
+            valid: true,
+            status_code: status_code,
+            headers_raw: headers_raw,
+            body: body,
+            content_length: body_len,
+        };
+    }
+
     return HttpResponseView {
         valid: true,
-        status_code: code_opt.value,
+        status_code: status_code,
         headers_raw: headers_raw,
-        body: body,
-        content_length: cl,
+        body: slice_empty(),
+        content_length: 0,
     };
+}
+
+fn http_parse_response(raw: &Slice) -> HttpResponseView {
+    return http_parse_response_for_method(raw, http_method_unknown());
 }
 
 // Path routing helpers
@@ -1110,22 +1376,31 @@ fn http_route_prefix_matches(req: &HttpRequestView, method: i64, prefix: &Slice)
 // O(n) Bounded TCP-backed HTTP/1.1 Transport & Keep-Alive State Machine
 // ============================================================================
 
-// Reads a single complete HTTP/1.1 message (Content-Length or Transfer-Encoding: chunked)
-// from `stream` into `dst` with O(n) incremental header scanning, configurable size caps,
-// and full propagation of negative socket errors.
-// Returns the exact message length (> 0) on success, or negative on error/EOF/cap exceeded.
-fn http_read_message_limited(
+// Reads a single complete HTTP/1.1 message (Content-Length, Transfer-Encoding: chunked,
+// bodyless 1xx/204/304/HEAD, or Connection: close EOF-delimited response) from `stream` into `dst`
+// with O(n) incremental header scanning, configurable size caps, optional total monotonic deadline
+// (`timeout_ms > 0` enforces total deadline; `0` = unlimited; `< 0` = -22), and error propagation.
+// Returns the exact message length (> 0) on success, or negative on error/EOF/cap/timeout.
+fn http_read_message_core(
     stream: &TcpStream,
     dst: &mut BytesMut,
+    req_method: i64,
     max_header_bytes: i64,
     max_body_bytes: i64,
+    timeout_ms: i64,
 ) -> i64 {
-    if max_header_bytes <= 0 || max_body_bytes < 0 {
+    if max_header_bytes <= 0 || max_body_bytes < 0 || timeout_ms < 0 {
         return -22;
     }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let mut hdr_end = -1;
     let mut scan_pos = 0;
     let mut is_chunked = false;
+    let mut read_until_eof = false;
     let mut total_target = -1;
 
     while true {
@@ -1145,27 +1420,102 @@ fn http_read_message_limited(
                 }
                 let head = slice_subslice(&cur_slice, 0, hdr_end + 2);
                 let mut hcur = cursor_new(head);
-                let first_line = cursor_take_line_crlf(&mut hcur);
-                if !first_line.found {
+                let first_line_res = cursor_take_line_crlf(&mut hcur);
+                if !first_line_res.found {
                     return -1;
                 }
+                let fl = first_line_res.slice;
                 let hdrs = cursor_remaining_slice(&hcur);
-                let cl = http_extract_content_length(&hdrs);
-                if cl < 0 {
+                if !http_validate_headers(&hdrs) {
                     return -1;
                 }
-                is_chunked = http_is_chunked(&hdrs);
-                if !is_chunked {
-                    if cl > max_body_bytes {
+
+                // Distinguish response status line ("HTTP/1.x <code> ...") vs request line.
+                let mut is_response = false;
+                let mut resp_ver = 0;
+                if fl.len >= 12 {
+                    let head8 = slice_subslice(&fl, 0, 8);
+                    resp_ver = http_is_valid_version(&head8);
+                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                        is_response = true;
+                    }
+                }
+
+                if is_response {
+                    let after_ver = slice_subslice(&fl, 9, fl.len);
+                    let sp2 = slice_find_byte(&after_ver, 32);
+                    let mut code_end = after_ver.len;
+                    if sp2.found {
+                        code_end = sp2.value;
+                    }
+                    let code_slice = slice_subslice(&after_ver, 0, code_end);
+                    let code_opt = http_parse_strict_nonneg_dec(&code_slice);
+                    if !code_opt.found || code_opt.value < 100 || code_opt.value > 599 {
                         return -1;
                     }
-                    total_target = hdr_end + 4 + cl;
+                    if req_method == http_method_head() || http_status_has_no_body(code_opt.value) {
+                        total_target = hdr_end + 4;
+                    } else {
+                        let te_state = http_analyze_transfer_encoding(&hdrs);
+                        if te_state < 0 {
+                            return -1;
+                        }
+                        let cl = http_extract_content_length(&hdrs);
+                        if cl < 0 {
+                            return -1;
+                        }
+                        if te_state == 1 {
+                            is_chunked = true;
+                        } else if http_has_content_length(&hdrs) {
+                            if cl > max_body_bytes {
+                                return -1;
+                            }
+                            total_target = hdr_end + 4 + cl;
+                        } else if !http_should_keep_alive(&hdrs, resp_ver == 11) || te_state == 2 {
+                            read_until_eof = true;
+                        } else {
+                            total_target = hdr_end + 4;
+                        }
+                    }
+                } else {
+                    let mut req_ver = 0;
+                    if fl.len >= 8 {
+                        let tail8 = slice_subslice(&fl, fl.len - 8, fl.len);
+                        req_ver = http_is_valid_version(&tail8);
+                    }
+                    if req_ver == 0 {
+                        return -1;
+                    }
+                    if !http_validate_request_host(&hdrs, req_ver) {
+                        return -1;
+                    }
+                    let te_state = http_analyze_transfer_encoding(&hdrs);
+                    if te_state < 0 || te_state == 2 {
+                        return -1;
+                    }
+                    let cl = http_extract_content_length(&hdrs);
+                    if cl < 0 {
+                        return -1;
+                    }
+                    if te_state == 1 {
+                        is_chunked = true;
+                    } else {
+                        if cl > max_body_bytes {
+                            return -1;
+                        }
+                        total_target = hdr_end + 4 + cl;
+                    }
                 }
             }
         }
 
         if hdr_end >= 0 {
-            if !is_chunked {
+            if read_until_eof {
+                let body_len = cur_slice.len - (hdr_end + 4);
+                if body_len > max_body_bytes {
+                    return -1;
+                }
+            } else if !is_chunked {
                 if cur_slice.len >= total_target {
                     return total_target;
                 }
@@ -1185,15 +1535,90 @@ fn http_read_message_limited(
             }
         }
 
+        if has_deadline {
+            let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+            let rem_ms = timeout_ms - elapsed_ms;
+            if rem_ms <= 0 {
+                return -110;
+            }
+            let trc = tcp_set_timeout_ms(stream, rem_ms);
+            if trc < 0 {
+                return trc;
+            }
+        }
+
         let n = tcp_read_chunk(stream, &mut *dst, 4096);
         if n < 0 {
+            if has_deadline && tcp_is_timeout_err(n) {
+                if duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos })) >= timeout_ms {
+                    return -110;
+                }
+            }
             return n;
         }
         if n == 0 {
+            if hdr_end >= 0 && read_until_eof {
+                let final_len = bytes_mut_len(&*dst);
+                if final_len - (hdr_end + 4) > max_body_bytes {
+                    return -1;
+                }
+                return final_len;
+            }
             return -1;
         }
     }
     return -1;
+}
+
+fn http_read_message_limited_timeout(
+    stream: &TcpStream,
+    dst: &mut BytesMut,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    return http_read_message_core(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        max_header_bytes,
+        max_body_bytes,
+        timeout_ms,
+    );
+}
+
+fn http_read_response_limited(
+    stream: &TcpStream,
+    dst: &mut BytesMut,
+    req_method: i64,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    return http_read_message_core(
+        stream,
+        &mut *dst,
+        req_method,
+        max_header_bytes,
+        max_body_bytes,
+        timeout_ms,
+    );
+}
+
+fn http_read_message_limited(
+    stream: &TcpStream,
+    dst: &mut BytesMut,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+) -> i64 {
+    return http_read_message_core(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        max_header_bytes,
+        max_body_bytes,
+        0,
+    );
 }
 
 fn http_read_message(stream: &TcpStream, dst: &mut BytesMut) -> i64 {
@@ -1214,6 +1639,7 @@ struct HttpConn {
     messages_read: i64,
     max_header_bytes: i64,
     max_body_bytes: i64,
+    read_timeout_ms: i64,
 }
 
 fn http_conn_new_limited(max_header_bytes: i64, max_body_bytes: i64) -> HttpConn {
@@ -1225,7 +1651,14 @@ fn http_conn_new_limited(max_header_bytes: i64, max_body_bytes: i64) -> HttpConn
         messages_read: 0,
         max_header_bytes: max_header_bytes,
         max_body_bytes: max_body_bytes,
+        read_timeout_ms: 0,
     };
+}
+
+fn http_conn_set_read_timeout_ms(conn: &mut HttpConn, timeout_ms: i64) {
+    if timeout_ms >= 0 {
+        conn.read_timeout_ms = timeout_ms;
+    }
 }
 
 fn http_conn_new() -> HttpConn {
@@ -1247,14 +1680,32 @@ fn http_conn_free(conn: HttpConn) -> Allocator {
 // Reads the next complete HTTP/1.1 message on a persistent connection into `msg_out`,
 // preserving any trailing bytes for subsequent keep-alive messages.
 // Returns > 0 (message byte length), 0 on clean EOF between messages, or < 0 on error.
-fn http_conn_read_message(conn: &mut HttpConn, stream: &TcpStream, msg_out: &mut BytesMut) -> i64 {
+fn http_conn_read_response(
+    conn: &mut HttpConn,
+    stream: &TcpStream,
+    req_method: i64,
+    msg_out: &mut BytesMut,
+) -> i64 {
     bytes_mut_clear(&mut *msg_out);
     if conn.closed || !conn.keep_alive {
         return 0;
     }
 
+    let timeout_ms = conn.read_timeout_ms;
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     // If rx_buf is empty, do an initial read so clean EOF between requests returns 0.
     if bytes_mut_len(&conn.rx_buf) == 0 {
+        if has_deadline {
+            let trc = tcp_set_timeout_ms(stream, timeout_ms);
+            if trc < 0 {
+                conn.closed = true;
+                return trc;
+            }
+        }
         let first_n = tcp_read_chunk(stream, &mut conn.rx_buf, 4096);
         if first_n == 0 {
             conn.closed = true;
@@ -1262,17 +1713,33 @@ fn http_conn_read_message(conn: &mut HttpConn, stream: &TcpStream, msg_out: &mut
         }
         if first_n < 0 {
             conn.closed = true;
+            if has_deadline && tcp_is_timeout_err(first_n) {
+                if duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos })) >= timeout_ms {
+                    return -110;
+                }
+            }
             return first_n;
+        }
+    }
+
+    let mut rem_timeout = 0;
+    if has_deadline {
+        rem_timeout = timeout_ms - duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+        if rem_timeout <= 0 {
+            conn.closed = true;
+            return -110;
         }
     }
 
     let max_hdr = conn.max_header_bytes;
     let max_body = conn.max_body_bytes;
-    let msg_len = http_read_message_limited(
+    let msg_len = http_read_message_core(
         stream,
         &mut conn.rx_buf,
+        req_method,
         max_hdr,
         max_body,
+        rem_timeout,
     );
     if msg_len <= 0 {
         conn.closed = true;
@@ -1318,6 +1785,10 @@ fn http_conn_read_message(conn: &mut HttpConn, stream: &TcpStream, msg_out: &mut
     bytes_mut_set_len(&mut conn.rx_buf, rem_len);
     conn.messages_read += 1;
     return msg_len;
+}
+
+fn http_conn_read_message(conn: &mut HttpConn, stream: &TcpStream, msg_out: &mut BytesMut) -> i64 {
+    return http_conn_read_response(conn, stream, http_method_unknown(), &mut *msg_out);
 }
 
 fn http_server_send_json(stream: &TcpStream, status: i64, json_body: &Slice) -> i64 {

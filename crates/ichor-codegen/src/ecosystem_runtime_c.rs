@@ -51,6 +51,7 @@ pub fn eco_intrinsic_signature(callee: &str) -> Option<(&'static [Type], Type)> 
         // TCP Socket Intrinsics (eco_tcp_*)
         "eco_tcp_listen" => Some((&[U64, I64, I64], I64)),
         "eco_tcp_connect" => Some((&[U64, I64, I64], I64)),
+        "eco_tcp_connect_timeout_ms" => Some((&[U64, I64, I64, I64], I64)),
         "eco_tcp_listen_loopback" => Some((&[I64], I64)),
         "eco_tcp_local_port" => Some((&[I64], I64)),
         "eco_tcp_accept" => Some((&[I64], I64)),
@@ -408,7 +409,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(header_count, 50, "expected 50 ichor_eco_* declarations");
+        assert_eq!(header_count, 51, "expected 51 ichor_eco_* declarations");
     }
 
     #[test]

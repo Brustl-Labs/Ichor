@@ -412,6 +412,284 @@ fn test_http_chunked_and_keep_alive() -> i64 {
     return 0;
 }
 
+fn test_http_rfc9112_smuggling_rejections() -> i64 {
+    // 1. Bare LF in header block must be rejected
+    let mut bare_lf = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut bare_lf.buf, 71, 69, 84, 32); // GET 
+    buf_put_ascii4(&mut bare_lf.buf, 47, 32, 72, 84); // / HT
+    buf_put_ascii4(&mut bare_lf.buf, 84, 80, 47, 49); // TP/1
+    buf_put_ascii2(&mut bare_lf.buf, 46, 49); // .1
+    buf_put_crlf(&mut bare_lf.buf);
+    buf_put_ascii4(&mut bare_lf.buf, 72, 111, 115, 116); // Host
+    buf_put_ascii4(&mut bare_lf.buf, 58, 32, 97, 10); // : a\n (bare LF!)
+    buf_put_ascii3(&mut bare_lf.buf, 88, 58, 49); // X:1
+    buf_put_crlf(&mut bare_lf.buf);
+    buf_put_crlf(&mut bare_lf.buf);
+    if http_parse_request(&bytes_mut_as_slice(&bare_lf.buf)).valid { return 71; }
+    bytes_mut_free(bare_lf.buf);
+
+    // 2. Bare CR in header block must be rejected
+    let mut bare_cr = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut bare_cr.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut bare_cr.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut bare_cr.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut bare_cr.buf, 46, 49);
+    buf_put_crlf(&mut bare_cr.buf);
+    buf_put_ascii4(&mut bare_cr.buf, 72, 111, 115, 116);
+    buf_put_ascii4(&mut bare_cr.buf, 58, 32, 97, 13); // : a\r (bare CR!)
+    buf_put_ascii3(&mut bare_cr.buf, 88, 58, 49);
+    buf_put_crlf(&mut bare_cr.buf);
+    buf_put_crlf(&mut bare_cr.buf);
+    if http_parse_request(&bytes_mut_as_slice(&bare_cr.buf)).valid { return 72; }
+    bytes_mut_free(bare_cr.buf);
+
+    // 3. obs-fold continuation line must be rejected
+    let mut obs_fold = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut obs_fold.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut obs_fold.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut obs_fold.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut obs_fold.buf, 46, 49);
+    buf_put_crlf(&mut obs_fold.buf);
+    buf_put_ascii4(&mut obs_fold.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut obs_fold.buf, 58, 32, 97);
+    buf_put_crlf(&mut obs_fold.buf);
+    buf_put_ascii4(&mut obs_fold.buf, 32, 98, 58, 49); // " b:1"
+    buf_put_crlf(&mut obs_fold.buf);
+    buf_put_crlf(&mut obs_fold.buf);
+    if http_parse_request(&bytes_mut_as_slice(&obs_fold.buf)).valid { return 73; }
+    bytes_mut_free(obs_fold.buf);
+
+    // 4. Colonless header line must be rejected
+    let mut no_colon = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut no_colon.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut no_colon.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut no_colon.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut no_colon.buf, 46, 49);
+    buf_put_crlf(&mut no_colon.buf);
+    buf_put_ascii4(&mut no_colon.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut no_colon.buf, 58, 32, 97);
+    buf_put_crlf(&mut no_colon.buf);
+    buf_put_ascii4(&mut no_colon.buf, 66, 97, 100, 76); // "BadL"
+    buf_put_crlf(&mut no_colon.buf);
+    buf_put_crlf(&mut no_colon.buf);
+    if http_parse_request(&bytes_mut_as_slice(&no_colon.buf)).valid { return 74; }
+    bytes_mut_free(no_colon.buf);
+
+    // 5. Whitespace before ':' must be rejected
+    let mut ws_colon = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut ws_colon.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut ws_colon.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut ws_colon.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut ws_colon.buf, 46, 49);
+    buf_put_crlf(&mut ws_colon.buf);
+    buf_put_ascii4(&mut ws_colon.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut ws_colon.buf, 58, 32, 97);
+    buf_put_crlf(&mut ws_colon.buf);
+    buf_put_ascii4(&mut ws_colon.buf, 88, 32, 58, 49); // "X :1"
+    buf_put_crlf(&mut ws_colon.buf);
+    buf_put_crlf(&mut ws_colon.buf);
+    if http_parse_request(&bytes_mut_as_slice(&ws_colon.buf)).valid { return 75; }
+    bytes_mut_free(ws_colon.buf);
+
+    // 6. Missing Host on HTTP/1.1 must be rejected
+    let mut no_host = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut no_host.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut no_host.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut no_host.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut no_host.buf, 46, 49);
+    buf_put_crlf(&mut no_host.buf);
+    buf_put_crlf(&mut no_host.buf);
+    if http_parse_request(&bytes_mut_as_slice(&no_host.buf)).valid { return 76; }
+    bytes_mut_free(no_host.buf);
+
+    // 7. Duplicate Host on HTTP/1.1 must be rejected
+    let mut dup_host = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut dup_host.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut dup_host.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut dup_host.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut dup_host.buf, 46, 49);
+    buf_put_crlf(&mut dup_host.buf);
+    buf_put_ascii4(&mut dup_host.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut dup_host.buf, 58, 32, 97);
+    buf_put_crlf(&mut dup_host.buf);
+    buf_put_ascii4(&mut dup_host.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut dup_host.buf, 58, 32, 98);
+    buf_put_crlf(&mut dup_host.buf);
+    buf_put_crlf(&mut dup_host.buf);
+    if http_parse_request(&bytes_mut_as_slice(&dup_host.buf)).valid { return 77; }
+    bytes_mut_free(dup_host.buf);
+
+    // 8. Transfer-Encoding: chunked, gzip (chunked not final) must be rejected
+    let mut bad_te = bytes_mut_with_capacity(128);
+    buf_put_ascii4(&mut bad_te.buf, 80, 79, 83, 84);
+    buf_put_ascii4(&mut bad_te.buf, 32, 47, 32, 72);
+    buf_put_ascii4(&mut bad_te.buf, 84, 84, 80, 47);
+    buf_put_ascii3(&mut bad_te.buf, 49, 46, 49);
+    buf_put_crlf(&mut bad_te.buf);
+    buf_put_ascii4(&mut bad_te.buf, 72, 111, 115, 116);
+    buf_put_ascii3(&mut bad_te.buf, 58, 32, 97);
+    buf_put_crlf(&mut bad_te.buf);
+    buf_put_ascii4(&mut bad_te.buf, 84, 114, 97, 110); // Tran
+    buf_put_ascii4(&mut bad_te.buf, 115, 102, 101, 114); // sfer
+    buf_put_ascii4(&mut bad_te.buf, 45, 69, 110, 99); // -Enc
+    buf_put_ascii4(&mut bad_te.buf, 111, 100, 105, 110); // odin
+    buf_put_ascii4(&mut bad_te.buf, 103, 58, 32, 99); // g: c
+    buf_put_ascii4(&mut bad_te.buf, 104, 117, 110, 107); // hunk
+    buf_put_ascii4(&mut bad_te.buf, 101, 100, 44, 32); // ed, 
+    buf_put_ascii4(&mut bad_te.buf, 103, 122, 105, 112); // gzip
+    buf_put_crlf(&mut bad_te.buf);
+    buf_put_crlf(&mut bad_te.buf);
+    http_encode_chunk_end(&mut bad_te.buf);
+    if http_parse_request(&bytes_mut_as_slice(&bad_te.buf)).valid { return 78; }
+    bytes_mut_free(bad_te.buf);
+
+    // 9. Transfer-Encoding: gzip, chunked (chunked IS final) is recognized as chunked
+    let mut good_te_hdr = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut good_te_hdr.buf, 84, 114, 97, 110);
+    buf_put_ascii4(&mut good_te_hdr.buf, 115, 102, 101, 114);
+    buf_put_ascii4(&mut good_te_hdr.buf, 45, 69, 110, 99);
+    buf_put_ascii4(&mut good_te_hdr.buf, 111, 100, 105, 110);
+    buf_put_ascii4(&mut good_te_hdr.buf, 103, 58, 32, 103); // g: g
+    buf_put_ascii4(&mut good_te_hdr.buf, 122, 105, 112, 44); // zip,
+    buf_put_ascii4(&mut good_te_hdr.buf, 32, 99, 104, 117); //  chu
+    buf_put_ascii4(&mut good_te_hdr.buf, 110, 107, 101, 100); // nked
+    buf_put_crlf(&mut good_te_hdr.buf);
+    if !http_is_chunked(&bytes_mut_as_slice(&good_te_hdr.buf)) { return 79; }
+    bytes_mut_free(good_te_hdr.buf);
+
+    return 0;
+}
+
+fn test_http_bodyless_and_eof_responses() -> i64 {
+    // 1. 204 No Content and 304 Not Modified with Content-Length: 50 and 0 body bytes
+    let mut r204 = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut r204.buf, 72, 84, 84, 80); // HTTP
+    buf_put_ascii4(&mut r204.buf, 47, 49, 46, 49); // /1.1
+    buf_put_ascii4(&mut r204.buf, 32, 50, 48, 52); //  204
+    buf_put_crlf(&mut r204.buf);
+    http_put_content_length_hdr(&mut r204.buf, 50);
+    buf_put_crlf(&mut r204.buf);
+    let p204 = http_parse_response(&bytes_mut_as_slice(&r204.buf));
+    if !p204.valid || p204.status_code != 204 || p204.body.len != 0 { return 81; }
+    bytes_mut_free(r204.buf);
+
+    let mut r304 = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut r304.buf, 72, 84, 84, 80);
+    buf_put_ascii4(&mut r304.buf, 47, 49, 46, 49);
+    buf_put_ascii4(&mut r304.buf, 32, 51, 48, 52); //  304
+    buf_put_crlf(&mut r304.buf);
+    http_put_content_length_hdr(&mut r304.buf, 50);
+    buf_put_crlf(&mut r304.buf);
+    let p304 = http_parse_response(&bytes_mut_as_slice(&r304.buf));
+    if !p304.valid || p304.status_code != 304 || p304.body.len != 0 { return 82; }
+    bytes_mut_free(r304.buf);
+
+    // 2. 100 Continue (1xx) with no body
+    let mut r100 = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut r100.buf, 72, 84, 84, 80);
+    buf_put_ascii4(&mut r100.buf, 47, 49, 46, 49);
+    buf_put_ascii4(&mut r100.buf, 32, 49, 48, 48); //  100
+    buf_put_crlf(&mut r100.buf);
+    buf_put_crlf(&mut r100.buf);
+    let p100 = http_parse_response(&bytes_mut_as_slice(&r100.buf));
+    if !p100.valid || p100.status_code != 100 || p100.body.len != 0 { return 83; }
+    bytes_mut_free(r100.buf);
+
+    // 3. HEAD 200 OK with Content-Length: 50 and 0 body bytes over loopback TCP
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) { return 84; }
+    let port = tcp_listener_port(&listener);
+
+    let mut client = tcp_connect_loopback(port);
+    let mut server = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&client) || !tcp_stream_is_ok(&server) { return 85; }
+    tcp_set_timeout_ms(&client, 1000);
+    tcp_set_timeout_ms(&server, 1000);
+
+    let mut head_resp = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut head_resp.buf, 72, 84, 84, 80);
+    buf_put_ascii4(&mut head_resp.buf, 47, 49, 46, 49);
+    buf_put_ascii4(&mut head_resp.buf, 32, 50, 48, 48); //  200
+    buf_put_crlf(&mut head_resp.buf);
+    http_put_content_length_hdr(&mut head_resp.buf, 50);
+    buf_put_crlf(&mut head_resp.buf);
+    if tcp_write_all(&server, &bytes_mut_as_slice(&head_resp.buf)) <= 0 { return 86; }
+
+    let mut cli_rx = bytes_mut_with_capacity(128);
+    let head_len = http_read_response_limited(
+        &client,
+        &mut cli_rx.buf,
+        http_method_head(),
+        4096,
+        4096,
+        1000
+    );
+    if head_len <= 0 { return 87; }
+    let head_v = http_parse_response_for_method(
+        &bytes_mut_as_slice(&cli_rx.buf),
+        http_method_head()
+    );
+    if !head_v.valid || head_v.status_code != 200 || head_v.body.len != 0 { return 88; }
+    bytes_mut_free(head_resp.buf);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+
+    // 4. Connection: close EOF-delimited response (no Content-Length, no Transfer-Encoding)
+    let mut c2 = tcp_connect_loopback(port);
+    let mut s2 = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&c2) || !tcp_stream_is_ok(&s2) { return 89; }
+    tcp_set_timeout_ms(&c2, 1000);
+    tcp_set_timeout_ms(&s2, 1000);
+
+    let mut eof_resp = bytes_mut_with_capacity(64);
+    buf_put_ascii4(&mut eof_resp.buf, 72, 84, 84, 80);
+    buf_put_ascii4(&mut eof_resp.buf, 47, 49, 46, 49);
+    buf_put_ascii4(&mut eof_resp.buf, 32, 50, 48, 48);
+    buf_put_crlf(&mut eof_resp.buf);
+    buf_put_ascii4(&mut eof_resp.buf, 67, 111, 110, 110); // Conn
+    buf_put_ascii4(&mut eof_resp.buf, 101, 99, 116, 105); // ecti
+    buf_put_ascii4(&mut eof_resp.buf, 111, 110, 58, 32); // on: 
+    buf_put_ascii4(&mut eof_resp.buf, 99, 108, 111, 115); // clos
+    bytes_mut_put_u8(&mut eof_resp.buf, 101); // e
+    buf_put_crlf(&mut eof_resp.buf);
+    buf_put_crlf(&mut eof_resp.buf);
+    buf_put_ascii4(&mut eof_resp.buf, 101, 111, 102, 33); // eof!
+    if tcp_write_all(&s2, &bytes_mut_as_slice(&eof_resp.buf)) <= 0 { return 90; }
+    tcp_stream_close(&mut s2); // signal EOF
+
+    bytes_mut_clear(&mut cli_rx.buf);
+    let eof_len = http_read_message_limited_timeout(&c2, &mut cli_rx.buf, 4096, 4096, 1000);
+    if eof_len <= 0 { return 91; }
+    let eof_v = http_parse_response(&bytes_mut_as_slice(&cli_rx.buf));
+    if !eof_v.valid || eof_v.status_code != 200 || eof_v.body.len != 4 { return 92; }
+
+    bytes_mut_free(eof_resp.buf);
+    tcp_stream_close(&mut c2);
+
+    // 5. Slowloris total request deadline timeout
+    let mut c3 = tcp_connect_loopback(port);
+    let mut s3 = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&c3) || !tcp_stream_is_ok(&s3) { return 93; }
+    let mut slow_req = bytes_mut_with_capacity(32);
+    buf_put_ascii4(&mut slow_req.buf, 71, 69, 84, 32);
+    buf_put_ascii4(&mut slow_req.buf, 47, 32, 72, 84);
+    buf_put_ascii4(&mut slow_req.buf, 84, 80, 47, 49);
+    buf_put_ascii2(&mut slow_req.buf, 46, 49);
+    buf_put_crlf(&mut slow_req.buf);
+    if tcp_write_all(&c3, &bytes_mut_as_slice(&slow_req.buf)) <= 0 { return 94; }
+
+    bytes_mut_clear(&mut cli_rx.buf);
+    let slow_rc = http_read_message_limited_timeout(&s3, &mut cli_rx.buf, 4096, 4096, 120);
+    if slow_rc != -110 { return 95; }
+
+    bytes_mut_free(slow_req.buf);
+    bytes_mut_free(cli_rx.buf);
+    tcp_stream_close(&mut s3);
+    tcp_stream_close(&mut c3);
+    tcp_listener_close(&mut listener);
+    return 0;
+}
+
 fn main() {
     let r1 = test_http_loopback_roundtrip();
     if r1 != 0 { println_i64(r1); return; }
@@ -420,5 +698,9 @@ fn main() {
     let r3 = test_http_security_and_errors();
     if r3 != 0 { println_i64(r3); return; }
     let r4 = test_http_chunked_and_keep_alive();
-    println_i64(r4);
+    if r4 != 0 { println_i64(r4); return; }
+    let r5 = test_http_rfc9112_smuggling_rejections();
+    if r5 != 0 { println_i64(r5); return; }
+    let r6 = test_http_bodyless_and_eof_responses();
+    println_i64(r6);
 }
