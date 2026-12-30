@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #ifndef ICHOR_FUZZ_ENTRY
 #error "ICHOR_FUZZ_ENTRY must be defined to one of ichor_fuzz_target_<name>"

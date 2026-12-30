@@ -4,6 +4,9 @@ use ichor_span::{Diagnostic, DiagnosticFix, FixApplicability, Span};
 
 type WherePredicates = Vec<(String, Vec<Vec<String>>)>;
 
+/// Hard recursion depth limit to prevent stack overflow on deeply nested inputs.
+const MAX_RECURSION_DEPTH: usize = 64;
+
 pub fn parse(tokens: &[Token]) -> Result<Program, Vec<Diagnostic>> {
     parse_with_module_id(tokens, ModuleId::ROOT)
 }
@@ -39,6 +42,8 @@ pub fn parse_lossy_with_module_id(
         errors: Vec::new(),
         recover_stmts: true,
         grouping_depth: 0,
+        recursion_depth: 0,
+        recursion_limit_reported: false,
         pending_gt: false,
     };
     let prog = parser.parse_program();
@@ -53,10 +58,39 @@ struct Parser<'a> {
     errors: Vec<Diagnostic>,
     recover_stmts: bool,
     grouping_depth: usize,
+    recursion_depth: usize,
+    recursion_limit_reported: bool,
     pending_gt: bool,
 }
 
 impl<'a> Parser<'a> {
+    fn with_recursion_guard<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ()>,
+    ) -> Result<T, ()> {
+        if self.recursion_depth >= MAX_RECURSION_DEPTH {
+            let tok = self.peek().clone();
+            if !self.recursion_limit_reported {
+                self.recursion_limit_reported = true;
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0119",
+                        format!(
+                            "maximum parser recursion depth ({}) exceeded",
+                            MAX_RECURSION_DEPTH
+                        ),
+                        tok.span,
+                    )
+                    .with_primary_label("nesting depth limit exceeded here"),
+                );
+            }
+            return Err(());
+        }
+        self.recursion_depth += 1;
+        let res = f(self);
+        self.recursion_depth -= 1;
+        res
+    }
     fn alloc_id(&mut self) -> LocalExprId {
         let id = LocalExprId(self.next_expr_id);
         self.next_expr_id += 1;
@@ -1415,6 +1449,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ()> {
+        self.with_recursion_guard(Self::parse_type_inner)
+    }
+
+    fn parse_type_inner(&mut self) -> Result<TypeExpr, ()> {
         // §5.2: `mut view T` allowed at top level of `type_expr`, but NOT directly inside `&`/`&mut`/`view`/`*const`/`*mut`
         if self.check(&TokenKind::Mut) && matches!(self.peek_at(1).kind, TokenKind::View) {
             let start = self.bump().span;
@@ -1433,6 +1471,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_non_mut_view_type(&mut self) -> Result<TypeExpr, ()> {
+        self.with_recursion_guard(Self::parse_non_mut_view_type_inner)
+    }
+
+    fn parse_non_mut_view_type_inner(&mut self) -> Result<TypeExpr, ()> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::View => {
@@ -1762,6 +1804,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Block, ()> {
+        self.with_recursion_guard(Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, ()> {
         let start = self.expect(&TokenKind::LBrace, "`{`")?.span;
         let mut stmts = Vec::new();
         let mut tail_expr = None;
@@ -2554,6 +2600,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
+        self.with_recursion_guard(Self::parse_pattern_inner)
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, ()> {
         let first = self.parse_atomic_pattern()?;
         if !self.check(&TokenKind::Pipe) {
             return Ok(first);
@@ -2803,6 +2853,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_opts(&mut self, min_prec: u8, allow_struct_lit: bool) -> Result<Expr, ()> {
+        self.with_recursion_guard(|p| p.parse_expr_opts_inner(min_prec, allow_struct_lit))
+    }
+
+    fn parse_expr_opts_inner(&mut self, min_prec: u8, allow_struct_lit: bool) -> Result<Expr, ()> {
         let mut lhs = self.parse_unary(allow_struct_lit)?;
 
         // Range operator (lowest binary precedence, non-associative) handled below when min_prec == 0
@@ -2898,6 +2952,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self, allow_struct_lit: bool) -> Result<Expr, ()> {
+        self.with_recursion_guard(|p| p.parse_unary_inner(allow_struct_lit))
+    }
+
+    fn parse_unary_inner(&mut self, allow_struct_lit: bool) -> Result<Expr, ()> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Minus => {
@@ -3873,5 +3931,62 @@ mod tests {
         // Bare escaped multibyte UTF-8 string literal (exact minimized fuzz_parser regression)
         let bare_tokens = lex("\"\\é\"").expect("should lex bare string cleanly");
         let _ = parse(&bare_tokens);
+    }
+
+    #[test]
+    fn rejects_deeply_nested_expressions_blocks_types_and_patterns_without_stack_overflow() {
+        let depth = 4000usize;
+
+        // 1. 4,000 nested parentheses in an expression
+        let nested_parens = format!(
+            "fn main() {{ let x = {}1{}; }}",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let toks = lex(&nested_parens).expect("lex nested parens");
+        let diags = parse(&toks).expect_err("expected recursion depth error for nested parens");
+        assert!(
+            diags.iter().any(|d| d.code == "E0119"),
+            "expected E0119 for nested parens, got {:?}",
+            diags
+        );
+
+        // 2. Deeply nested blocks
+        let nested_blocks = format!(
+            "fn main() {{ {}let x = 1;{} }}",
+            "{ ".repeat(depth),
+            " }".repeat(depth)
+        );
+        let toks = lex(&nested_blocks).expect("lex nested blocks");
+        let diags = parse(&toks).expect_err("expected recursion depth error for nested blocks");
+        assert!(
+            diags.iter().any(|d| d.code == "E0119"),
+            "expected E0119 for nested blocks, got {:?}",
+            diags
+        );
+
+        // 3. Deeply nested type references
+        let nested_types = format!("fn f(x: {}i64) {{}}", "& ".repeat(depth));
+        let toks = lex(&nested_types).expect("lex nested types");
+        let diags = parse(&toks).expect_err("expected recursion depth error for nested types");
+        assert!(
+            diags.iter().any(|d| d.code == "E0119"),
+            "expected E0119 for nested types, got {:?}",
+            diags
+        );
+
+        // 4. Deeply nested tuple patterns
+        let nested_pats = format!(
+            "fn main() {{ match 0 {{ {}x{} => {{}} }} }}",
+            "(".repeat(depth),
+            ",)".repeat(depth)
+        );
+        let toks = lex(&nested_pats).expect("lex nested patterns");
+        let diags = parse(&toks).expect_err("expected recursion depth error for nested patterns");
+        assert!(
+            diags.iter().any(|d| d.code == "E0119"),
+            "expected E0119 for nested patterns, got {:?}",
+            diags
+        );
     }
 }

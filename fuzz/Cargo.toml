@@ -22,12 +22,18 @@ ichor-ast = { path = "../crates/ichor-ast" }
 ichor-borrowck = { path = "../crates/ichor-borrowck" }
 ichor-codegen = { path = "../crates/ichor-codegen" }
 ichor-driver = { path = "../crates/ichor-driver" }
+ichor-fmt = { path = "../crates/ichor-fmt" }
 ichor-lexer = { path = "../crates/ichor-lexer" }
+ichor-lint = { path = "../crates/ichor-lint" }
+ichor-lsp = { path = "../crates/ichor-lsp" }
+ichor-manifest = { path = "../crates/ichor-manifest" }
 ichor-mir = { path = "../crates/ichor-mir" }
 ichor-parser = { path = "../crates/ichor-parser" }
+ichor-query = { path = "../crates/ichor-query" }
 ichor-span = { path = "../crates/ichor-span" }
 ichor-std = { path = "../crates/ichor-std" }
 ichor-typeck = { path = "../crates/ichor-typeck" }
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

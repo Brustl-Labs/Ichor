@@ -175,12 +175,14 @@ cmd_sanitize() {
                 --workspace --exclude ichor-proptest --target "$host_triple" \
                 2>&1 | tee "$artifact_dir/rust-asan.log"
 
-            echo "==> [verify:sanitize] Running compiled .ichor stdlib tests under ASan+UBSan and TSan"
+            echo "==> [verify:sanitize] Running compiled .ichor stdlib, ecosystem, and FFI tests under ASan+UBSan and TSan"
             cargo test -p ichor-driver \
                 --test std_collections_tests \
                 --test std_io_tests \
                 --test std_concurrency_tests \
                 --test concurrency_soundness_tests \
+                --test ecosystem_tests \
+                --test ffi_interop_tests \
                 2>&1 | tee "$artifact_dir/std-ichor-sanitizers.log"
 
             echo "==> [verify:sanitize] Running compiled .ichor stdlib property tests under ASan+UBSan"
@@ -209,7 +211,7 @@ cmd_sanitize() {
             ;;
         miri)
             echo "==> [verify:sanitize] Running Miri over pure-Rust compiler & std crates"
-            cargo miri test \
+            MIRIFLAGS="${MIRIFLAGS:+${MIRIFLAGS} }-Zmiri-disable-isolation" cargo miri test \
                 -p ichor-span \
                 -p ichor-lexer \
                 -p ichor-parser \

@@ -1,0 +1,1 @@
+fn main() { let mut acc: i64 = 0; let mut i: i64 = 0; while i < 5 { acc = acc + i; i = i + 1; } println_i64(acc); }

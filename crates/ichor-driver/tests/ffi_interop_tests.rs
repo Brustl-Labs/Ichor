@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
-    EmitKind, ExecCommandExt, LinkOptions,
+    EmitKind, ExecCommandExt, LinkOptions, SanitizerMode,
 };
 
 static FFI_TEST_ID: AtomicUsize = AtomicUsize::new(0);
@@ -22,7 +22,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 }
 
 /// Compiles a small C static library `libichor_ffi_demo.a` in `dir` and returns the directory.
-fn build_c_helper_static_lib(dir: &Path) {
+fn build_c_helper_static_lib(dir: &Path, sanitizer: SanitizerMode) {
     let c_src = r#"
 #include <stdint.h>
 #include <stddef.h>
@@ -69,8 +69,12 @@ int64_t ffi_sum_i64_slice(const int64_t *ptr, int64_t len) {
     std::fs::write(&c_path, c_src).expect("write ffi_demo.c");
 
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let cc_out = Command::new(&cc)
-        .args(["-O2", "-c"])
+    let mut cc_cmd = Command::new(&cc);
+    cc_cmd.args(["-O2", "-c"]);
+    for flag in sanitizer.compiler_flags() {
+        cc_cmd.arg(flag);
+    }
+    let cc_out = cc_cmd
         .arg(&c_path)
         .arg("-o")
         .arg(&obj_path)
@@ -98,7 +102,7 @@ int64_t ffi_sum_i64_slice(const int64_t *ptr, int64_t len) {
 #[test]
 fn ffi_repr_c_struct_cstring_and_slice_interop_end_to_end() {
     let dir = temp_dir("e2e");
-    build_c_helper_static_lib(&dir);
+    build_c_helper_static_lib(&dir, SanitizerMode::None);
 
     let ichor_src = r#"
 import std::prelude;
@@ -214,6 +218,131 @@ fn main() {
             backend
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_repr_c_struct_cstring_and_slice_interop_under_asan_ubsan() {
+    let dir = temp_dir("e2e_asan_ubsan");
+    build_c_helper_static_lib(&dir, SanitizerMode::AddressAndUndefined);
+
+    let ichor_src = r#"
+import std::prelude;
+import std::ffi;
+
+@repr(C)
+struct FfiPoint {
+    x: i64,
+    y: i64,
+    tag: i32,
+    weight: i32,
+}
+
+// SAFETY-REVIEW: test fixture declaring C ABI functions defined in temp `libichor_ffi_demo.a`
+extern "C" {
+    fn ffi_point_score(p: *const FfiPoint) -> i64;
+    fn ffi_point_scale(p: *mut FfiPoint, factor: i64);
+    fn ffi_cstr_checksum(s: *const u8) -> i64;
+    fn ffi_sum_i64_slice(ptr: *const i64, len: i64) -> i64;
+}
+
+fn score_point(p: &FfiPoint) -> i64 {
+    // SAFETY: `p` is a valid shared reference to `@repr(C) FfiPoint`.
+    unsafe { ffi_point_score(p as *const FfiPoint) }
+}
+
+fn scale_point(p: &mut FfiPoint, factor: i64) {
+    // SAFETY: `p` is a valid mutable reference to `@repr(C) FfiPoint`.
+    unsafe { ffi_point_scale(p as *mut FfiPoint, factor); }
+}
+
+fn main() {
+    let mut pt = FfiPoint {
+        x: 3,
+        y: 4,
+        tag: 7 as i32,
+        weight: 2 as i32,
+    };
+    let s1 = score_point(&pt);
+    scale_point(&mut pt, 3);
+    let s2 = score_point(&pt);
+
+    let cstr_res = cstring_from_str("ABC");
+    let checksum = match cstr_res {
+        Result::Ok(cs) => {
+            // SAFETY: `cs` is a valid NUL-terminated `CString` allocation.
+            let sum = unsafe { ffi_cstr_checksum(cstring_as_ptr(&cs)) };
+            cstring_free(cs);
+            sum
+        }
+        Result::Err(_) => -999,
+    };
+
+    let buf = mem_alloc(32, 8);
+    mem_write_i64(buf, 0, 10);
+    mem_write_i64(buf, 1, 20);
+    mem_write_i64(buf, 2, 30);
+    mem_write_i64(buf, 3, 40);
+    // SAFETY: `buf` points to 4 initialized `i64` elements (32 bytes, 8-byte aligned).
+    let slice_sum = unsafe { ffi_sum_i64_slice(buf as *const i64, 4) };
+    mem_dealloc(buf, 32, 8);
+
+    println_i64(s1);
+    println_i64(s2);
+    println_i64(checksum);
+    println_i64(slice_sum);
+}
+"#;
+
+    let ichor_path = dir.join("ffi_e2e_asan.ichor");
+    std::fs::write(&ichor_path, ichor_src).expect("write ffi_e2e_asan.ichor");
+
+    let bin = dir.join("ffi_bin_asan_ubsan");
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 1,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        sanitizer: SanitizerMode::AddressAndUndefined,
+        link_options: LinkOptions {
+            search_paths: vec![dir.clone()],
+            libs: vec!["ichor_ffi_demo".to_string()],
+            extra_args: vec![],
+        },
+        ..Default::default()
+    };
+    let compiled = compile_file(&ichor_path, &opts).unwrap_or_else(|diags| {
+        panic!(
+            "FFI compilation under ASan+UBSan failed:\n{}",
+            render_diagnostics("ffi_e2e_asan.ichor", ichor_src, &diags)
+        );
+    });
+    assert_eq!(
+        compiled.backend_used,
+        Some(Backend::C),
+        "sanitizer builds must route FFI test through Backend::C"
+    );
+
+    let out = Command::new(&bin)
+        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        .output_retry()
+        .expect("execute ASan+UBSan FFI binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("AddressSanitizer") && !stderr.contains("runtime error:"),
+        "sanitizer error in FFI binary:\n{}",
+        stderr
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "FFI ASan+UBSan binary failed: stderr={}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, "75\n211\n198\n100\n");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

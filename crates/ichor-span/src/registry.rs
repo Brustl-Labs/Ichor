@@ -118,6 +118,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0116", 116, "invalid_array_repeat_count", "Array repeat count must be a non-negative integer literal", DiagnosticCategory::Parser),
     err("E0117", 117, "expected_expression", "Expected an expression or valid numeric literal argument", DiagnosticCategory::Parser),
     err("E0118", 118, "invalid_layout_argument", "Invalid `@layout(...)` attribute argument", DiagnosticCategory::Parser),
+    err("E0119", 119, "recursion_limit_exceeded", "Maximum parser recursion depth exceeded", DiagnosticCategory::Parser),
 
     // --- Module Resolution & IO (E0120..E0129) ---
     err("E0120", 120, "empty_import_path", "Empty module import path", DiagnosticCategory::Resolution),

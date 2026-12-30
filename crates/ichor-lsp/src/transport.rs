@@ -7,6 +7,9 @@ use crate::db::CancellationToken;
 use crate::protocol::{CancelParams, Message, RequestId};
 use crate::server::LspServer;
 
+/// Maximum allowed LSP JSON-RPC payload size (16 MiB) to prevent OOM on untrusted headers.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Reads a single LSP Content-Length framed JSON-RPC message from `reader`.
 /// Returns `Ok(None)` on clean EOF.
 pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
@@ -35,6 +38,12 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    if len > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Content-Length {} exceeds maximum {}", len, MAX_MESSAGE_BYTES),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let msg: Message = serde_json::from_slice(&buf)

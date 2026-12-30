@@ -1,0 +1,5 @@
+@repr(C)
+struct Pair { a: i64, b: i32 }
+// SAFETY-REVIEW: fuzz seed exercising C ABI extern declaration parsing and codegen
+extern "C" fn labs(x: i64) -> i64;
+fn main() { let p = Pair { a: 1, b: 2 as i32 }; println_i64(p.a); }

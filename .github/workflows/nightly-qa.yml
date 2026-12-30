@@ -96,6 +96,14 @@ jobs:
           - fuzz_typeck_grammar
           - fuzz_borrowck_grammar
           - fuzz_codegen_grammar
+          - fuzz_cranelift_codegen
+          - fuzz_llvm_codegen
+          - fuzz_ffi_eco_rt
+          - fuzz_lsp
+          - fuzz_fmt
+          - fuzz_lint
+          - fuzz_manifest
+          - fuzz_query
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -148,6 +156,14 @@ jobs:
           - fuzz_typeck_grammar
           - fuzz_borrowck_grammar
           - fuzz_codegen_grammar
+          - fuzz_cranelift_codegen
+          - fuzz_llvm_codegen
+          - fuzz_ffi_eco_rt
+          - fuzz_lsp
+          - fuzz_fmt
+          - fuzz_lint
+          - fuzz_manifest
+          - fuzz_query
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

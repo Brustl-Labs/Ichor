@@ -4082,6 +4082,7 @@ pub fn compile_via_llvm(
         codegen_units,
         thinlto_cache_dir,
         &crate::LinkOptions::default(),
+        crate::SanitizerMode::None,
     )
 }
 
@@ -4098,6 +4099,7 @@ pub fn compile_via_llvm_with_link_options(
     codegen_units: Option<usize>,
     thinlto_cache_dir: Option<&Path>,
     link_options: &crate::LinkOptions,
+    sanitizer: crate::SanitizerMode,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
 
@@ -4320,7 +4322,7 @@ pub fn compile_via_llvm_with_link_options(
                         Some("clang"),
                         opt_level,
                         target,
-                        crate::SanitizerMode::None,
+                        sanitizer,
                         eco_platform,
                     )
                     .map(Some)
@@ -4396,6 +4398,9 @@ pub fn compile_via_llvm_with_link_options(
             }
             link_cmd.arg(flag);
         }
+    }
+    for flag in sanitizer.link_flags() {
+        link_cmd.arg(flag);
     }
     link_options.apply_to_command(&mut link_cmd);
     if !has_lm && resolved_linker.platform != crate::linker::TargetPlatform::Windows {
