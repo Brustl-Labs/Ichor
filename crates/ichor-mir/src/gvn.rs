@@ -188,6 +188,7 @@ fn rvalue_to_gvn_key(
 /// with dominating SSA values. Returns `true` if `ssa` was modified.
 pub(crate) fn run_gvn(
     ssa: &mut SsaFunction,
+    dom: &DomTree,
     locals: &[LocalDecl],
     overflow_checks: bool,
 ) -> bool {
@@ -195,7 +196,6 @@ pub(crate) fn run_gvn(
         return false;
     }
 
-    let dom = ssa.compute_dom_tree();
     let mut expr_map: HashMap<GvnKey, SsaVal> = HashMap::new();
     let mut scope_stack: Vec<Vec<GvnKey>> = Vec::new();
     let mut val_rep: HashMap<SsaVal, SsaVal> = HashMap::new();
@@ -393,7 +393,7 @@ pub(crate) fn run_gvn(
 
     dfs_gvn(
         0,
-        &dom,
+        dom,
         ssa,
         locals,
         overflow_checks,
