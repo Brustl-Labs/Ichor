@@ -1,0 +1,12 @@
+// category: use-after-free
+// description: Returning a local reference destructured via tuple let-pattern binding
+// expect-error: E0309
+// expect-substring: local_val
+
+fn return_via_let_pat() -> view i64 {
+    let local_val: i64 = 42;
+    let (r, _tag) = (&local_val, 1);
+    return r;
+}
+
+fn main() {}

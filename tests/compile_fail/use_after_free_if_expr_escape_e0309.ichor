@@ -1,0 +1,12 @@
+// category: use-after-free
+// description: Returning a local reference bound through an if expression
+// expect-error: E0309
+// expect-substring: local_val
+
+fn return_via_if(cond: bool, param: view i64) -> view i64 {
+    let local_val: i64 = 42;
+    let r: view i64 = if cond { &local_val } else { param };
+    return r;
+}
+
+fn main() {}
