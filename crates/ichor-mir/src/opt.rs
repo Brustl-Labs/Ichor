@@ -1942,19 +1942,17 @@ fn is_inlineable_callee(func: &MirFunction, max_blocks: usize, max_stmts: usize)
         }
         for stmt in &bb.stmts {
             match stmt {
-                MirStmt::Drop { .. } | MirStmt::SimdStore { .. } => return false,
-                MirStmt::Call { callee, .. } => {
-                    // Reject self-recursion and builtin/non-leaf calls so inlining stays strictly bounded
-                    if callee == &func.name {
-                        return false;
-                    }
-                    return false;
-                }
+                // Reject self-recursion, direct/indirect calls, drops, and SIMD stores so
+                // inlining stays strictly bounded and never silently drops statements.
+                MirStmt::Drop { .. }
+                | MirStmt::SimdStore { .. }
+                | MirStmt::CallIndirect { .. }
+                | MirStmt::Call { .. } => return false,
                 MirStmt::Assign(
                     _,
                     Rvalue::Ref { .. } | Rvalue::BoxNew { .. } | Rvalue::SimdOp(_),
                 ) => return false,
-                _ => {}
+                MirStmt::Assign(_, _) | MirStmt::BoundsCheck { .. } => {}
             }
         }
     }
@@ -2327,6 +2325,27 @@ fn remap_terminator(term: &Terminator, local_base: usize, block_base: usize) -> 
     }
 }
 
+fn remap_inlineable_stmt(stmt: &MirStmt, local_base: usize) -> MirStmt {
+    match stmt {
+        MirStmt::Assign(p, r) => {
+            MirStmt::Assign(remap_place(p, local_base), remap_rvalue(r, local_base))
+        }
+        MirStmt::BoundsCheck { index, len } => MirStmt::BoundsCheck {
+            index: remap_operand(index, local_base),
+            len: *len,
+        },
+        MirStmt::Call { .. }
+        | MirStmt::CallIndirect { .. }
+        | MirStmt::SimdStore { .. }
+        | MirStmt::Drop { .. } => {
+            unreachable!(
+                "unexpected non-inlineable statement in inline_small_functions: {:?}",
+                stmt
+            )
+        }
+    }
+}
+
 fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: usize) -> bool {
     let callees: HashMap<String, MirFunction> = mir
         .functions
@@ -2383,7 +2402,7 @@ fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: us
                 });
             }
 
-            if cf.blocks.len() == 1 {
+            if cf.blocks.len() == 1 && matches!(cf.blocks[0].terminator, Terminator::Return(_)) {
                 // Fast single-block inline: splice directly into bb_idx
                 let mut replacement = Vec::with_capacity(cf.params.len() + cf.blocks[0].stmts.len() + 1);
                 for (&pid, arg) in cf.params.iter().zip(args.iter()) {
@@ -2393,21 +2412,7 @@ fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: us
                     ));
                 }
                 for cstmt in &cf.blocks[0].stmts {
-                    match cstmt {
-                        MirStmt::Assign(p, r) => {
-                            replacement.push(MirStmt::Assign(
-                                remap_place(p, local_base),
-                                remap_rvalue(r, local_base),
-                            ));
-                        }
-                        MirStmt::BoundsCheck { index, len } => {
-                            replacement.push(MirStmt::BoundsCheck {
-                                index: remap_operand(index, local_base),
-                                len: *len,
-                            });
-                        }
-                        _ => {}
-                    }
+                    replacement.push(remap_inlineable_stmt(cstmt, local_base));
                 }
                 if let (Some(d), Terminator::Return(Some(ret_op))) =
                     (dest, &cf.blocks[0].terminator)
@@ -2442,21 +2447,7 @@ fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: us
                 for cbb in &cf.blocks {
                     let mut stmts = Vec::with_capacity(cbb.stmts.len() + 1);
                     for cstmt in &cbb.stmts {
-                        match cstmt {
-                            MirStmt::Assign(p, r) => {
-                                stmts.push(MirStmt::Assign(
-                                    remap_place(p, local_base),
-                                    remap_rvalue(r, local_base),
-                                ));
-                            }
-                            MirStmt::BoundsCheck { index, len } => {
-                                stmts.push(MirStmt::BoundsCheck {
-                                    index: remap_operand(index, local_base),
-                                    len: *len,
-                                });
-                            }
-                            _ => {}
-                        }
+                        stmts.push(remap_inlineable_stmt(cstmt, local_base));
                     }
                     let term = match &cbb.terminator {
                         Terminator::Return(ret_opt) => {
@@ -3212,6 +3203,206 @@ mod tests {
         );
         assert!(!has_call(&prog_o2, "tiny"), "opt_level 2 should inline tiny helper");
         assert!(!has_call(&prog_o2, "multi_block"), "opt_level 2 should inline multi-block helper");
+    }
+
+    #[test]
+    fn inliner_rejects_callee_with_call_indirect() {
+        let indirect_helper = mk_simple_fn(
+            "indirect_wrapper",
+            vec![0],
+            Type::I32,
+            vec![mk_local(0, "x", Type::I32), mk_local(1, "r", Type::I32)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::CallIndirect {
+                    dest: Some(1),
+                    callee: Operand::FnAddr("secret".to_string()),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let caller = mk_simple_fn(
+            "caller",
+            vec![0],
+            Type::I32,
+            vec![mk_local(0, "x", Type::I32), mk_local(1, "res", Type::I32)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "indirect_wrapper".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let base_prog = mk_program(vec![indirect_helper, caller]);
+
+        for opt_level in [1u8, 2u8] {
+            let mut prog = base_prog.clone();
+            optimize_mir_with_config(
+                &mut prog,
+                MirOptConfig {
+                    opt_level,
+                    overflow_checks: false,
+                },
+            );
+
+            let caller_fn = prog.functions.iter().find(|f| f.name == "caller").unwrap();
+            assert!(
+                caller_fn.blocks.iter().any(|bb| {
+                    bb.stmts.iter().any(|s| {
+                        matches!(s, MirStmt::Call { callee, .. } if callee == "indirect_wrapper")
+                    })
+                }),
+                "opt_level {} must not inline helper containing CallIndirect",
+                opt_level
+            );
+
+            let helper_fn = prog
+                .functions
+                .iter()
+                .find(|f| f.name == "indirect_wrapper")
+                .unwrap();
+            assert!(
+                helper_fn.blocks.iter().any(|bb| {
+                    bb.stmts
+                        .iter()
+                        .any(|s| matches!(s, MirStmt::CallIndirect { .. }))
+                }),
+                "opt_level {} must preserve CallIndirect inside helper",
+                opt_level
+            );
+        }
+    }
+
+    #[test]
+    fn inliner_preserves_single_block_trap_and_unreachable_terminators() {
+        for (helper_name, term) in [
+            ("trap_helper", Terminator::Trap),
+            ("unreachable_helper", Terminator::Unreachable),
+        ] {
+            let helper = mk_simple_fn(
+                helper_name,
+                vec![0],
+                Type::Unit,
+                vec![mk_local(0, "x", Type::I32)],
+                vec![BasicBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: term.clone(),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            );
+
+            let caller = mk_simple_fn(
+                "caller",
+                vec![0],
+                Type::I32,
+                vec![mk_local(0, "x", Type::I32), mk_local(1, "after", Type::I32)],
+                vec![BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Call {
+                            dest: None,
+                            callee: helper_name.to_string(),
+                            args: vec![Operand::Copy(Place::Local(0))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Use(Operand::ConstInt(99, Type::I32)),
+                        ),
+                    ],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            );
+
+            let base_prog = mk_program(vec![helper, caller]);
+
+            for opt_level in [1u8, 2u8] {
+                let mut prog = base_prog.clone();
+                optimize_mir_with_config(
+                    &mut prog,
+                    MirOptConfig {
+                        opt_level,
+                        overflow_checks: false,
+                    },
+                );
+
+                let caller_fn = prog.functions.iter().find(|f| f.name == "caller").unwrap();
+                assert!(
+                    !caller_fn.blocks.iter().any(|bb| {
+                        bb.stmts.iter().any(|s| {
+                            matches!(s, MirStmt::Call { callee, .. } if callee == helper_name)
+                        })
+                    }),
+                    "opt_level {} should inline single-block {}",
+                    opt_level,
+                    helper_name
+                );
+
+                // Follow reachable blocks from entry block 0: must reach the helper's
+                // terminator and never fall through to a Return terminator.
+                let mut visited = std::collections::HashSet::new();
+                let mut worklist = vec![0usize];
+                let mut saw_expected_term = false;
+                let mut saw_return = false;
+                while let Some(bid) = worklist.pop() {
+                    if !visited.insert(bid) {
+                        continue;
+                    }
+                    let bb = caller_fn
+                        .blocks
+                        .iter()
+                        .find(|b| b.id == bid)
+                        .expect("reachable block must exist");
+                    match &bb.terminator {
+                        Terminator::Goto(t) => worklist.push(*t),
+                        Terminator::Branch {
+                            then_bb, else_bb, ..
+                        } => {
+                            worklist.push(*then_bb);
+                            worklist.push(*else_bb);
+                        }
+                        Terminator::Return(_) => saw_return = true,
+                        Terminator::Trap => {
+                            if matches!(term, Terminator::Trap) {
+                                saw_expected_term = true;
+                            }
+                        }
+                        Terminator::Unreachable => {
+                            if matches!(term, Terminator::Unreachable) {
+                                saw_expected_term = true;
+                            }
+                        }
+                    }
+                }
+
+                assert!(
+                    saw_expected_term,
+                    "opt_level {} must preserve {:?} terminator when inlining {}",
+                    opt_level,
+                    term,
+                    helper_name
+                );
+                assert!(
+                    !saw_return,
+                    "opt_level {} must not fall through to continuation block after inlining {}",
+                    opt_level,
+                    helper_name
+                );
+            }
+        }
     }
 
     #[test]
