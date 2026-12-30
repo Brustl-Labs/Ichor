@@ -291,6 +291,19 @@ fn hash_map_try_rehash(m: &mut HashMap, new_cap: i64) -> i64 {
     return alloc_ok();
 }
 
+fn hash_map_ctz16(bits: u64) -> i64 {
+    let mut b = bits;
+    let mut idx = 0;
+    while idx < 16 {
+        if (b & (1 as u64)) != (0 as u64) {
+            return idx;
+        }
+        b = b >> (1 as u64);
+        idx += 1;
+    }
+    return 16;
+}
+
 fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult {
     // Grow or rehash if load (len + tombstones + 1) exceeds 7/8 of capacity
     if m.cap == 0 || (m.len + m.tombstones + 1) * 8 > m.cap * 7 {
@@ -312,33 +325,81 @@ fn hash_map_try_insert(m: &mut HashMap, key: i64, value: i64) -> MapInsertResult
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut first_tombstone = -1;
+    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
+    let tag_vec = Simd<u8, 16>::splat(tag as u8);
+    let empty_vec = Simd<u8, 16>::splat(0 as u8);
+    let tomb_vec = Simd<u8, 16>::splat(1 as u8);
 
     while true {
-        let c = buf_read_u8(m.ctrl, slot);
-        if c == 0 {
-            let mut target = slot;
-            if first_tombstone >= 0 {
-                target = first_tombstone;
-                m.tombstones = m.tombstones - 1;
+        if m.cap >= 16 && slot + 16 <= m.cap {
+            let grp = Simd<u8, 16>::load(ctrl_sl, slot);
+            let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
+            let mut limit_lane = 16;
+            if empty_bits != (0 as u64) {
+                limit_lane = hash_map_ctz16(empty_bits);
             }
-            buf_write_u8(m.ctrl, target, tag);
-            buf_write_i64(m.keys, target, key);
-            buf_write_i64(m.vals, target, value);
-            m.len = m.len + 1;
-            return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
-        }
-        if c == 1 {
+            let mut match_bits = simd_bitmask(simd_eq(grp, tag_vec));
+            while match_bits != (0 as u64) {
+                let lane = hash_map_ctz16(match_bits);
+                if lane >= limit_lane {
+                    break;
+                }
+                if buf_read_i64(m.keys, slot + lane) == key {
+                    let prev = buf_read_i64(m.vals, slot + lane);
+                    buf_write_i64(m.vals, slot + lane, value);
+                    return MapInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+                }
+                match_bits = match_bits & (match_bits - (1 as u64));
+            }
             if first_tombstone < 0 {
-                first_tombstone = slot;
+                let tomb_bits = simd_bitmask(simd_eq(grp, tomb_vec));
+                if tomb_bits != (0 as u64) {
+                    let t_lane = hash_map_ctz16(tomb_bits);
+                    if t_lane < limit_lane {
+                        first_tombstone = slot + t_lane;
+                    }
+                }
             }
-        } else if c == tag {
-            if buf_read_i64(m.keys, slot) == key {
-                let prev = buf_read_i64(m.vals, slot);
-                buf_write_i64(m.vals, slot, value);
-                return MapInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+            if empty_bits != (0 as u64) {
+                let mut target = slot + limit_lane;
+                if first_tombstone >= 0 {
+                    target = first_tombstone;
+                    m.tombstones = m.tombstones - 1;
+                }
+                buf_write_u8(m.ctrl, target, tag);
+                buf_write_i64(m.keys, target, key);
+                buf_write_i64(m.vals, target, value);
+                m.len = m.len + 1;
+                return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
             }
+            slot = (slot + 16) & mask;
+        } else {
+            let c = buf_read_u8(m.ctrl, slot);
+            if c == 0 {
+                let mut target = slot;
+                if first_tombstone >= 0 {
+                    target = first_tombstone;
+                    m.tombstones = m.tombstones - 1;
+                }
+                buf_write_u8(m.ctrl, target, tag);
+                buf_write_i64(m.keys, target, key);
+                buf_write_i64(m.vals, target, value);
+                m.len = m.len + 1;
+                return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
+            }
+            if c == 1 {
+                if first_tombstone < 0 {
+                    first_tombstone = slot;
+                }
+            } else if c == tag {
+                if buf_read_i64(m.keys, slot) == key {
+                    let prev = buf_read_i64(m.vals, slot);
+                    buf_write_i64(m.vals, slot, value);
+                    return MapInsertResult { err: alloc_ok(), replaced: true, prev_value: prev };
+                }
+            }
+            slot = (slot + 1) & mask;
         }
-        slot = (slot + 1) & mask;
     }
     return MapInsertResult { err: alloc_ok(), replaced: false, prev_value: 0 };
 }
@@ -352,17 +413,45 @@ fn hash_map_get(m: &HashMap, key: i64) -> OptionI64 {
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut probes = 0;
+    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
+    let tag_vec = Simd<u8, 16>::splat(tag as u8);
+    let empty_vec = Simd<u8, 16>::splat(0 as u8);
 
     while probes < m.cap {
-        let c = buf_read_u8(m.ctrl, slot);
-        if c == 0 {
-            return none_i64();
+        if m.cap >= 16 && slot + 16 <= m.cap && probes + 16 <= m.cap {
+            let grp = Simd<u8, 16>::load(ctrl_sl, slot);
+            let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
+            let mut limit_lane = 16;
+            if empty_bits != (0 as u64) {
+                limit_lane = hash_map_ctz16(empty_bits);
+            }
+            let mut match_bits = simd_bitmask(simd_eq(grp, tag_vec));
+            while match_bits != (0 as u64) {
+                let lane = hash_map_ctz16(match_bits);
+                if lane >= limit_lane {
+                    break;
+                }
+                if buf_read_i64(m.keys, slot + lane) == key {
+                    return some_i64(buf_read_i64(m.vals, slot + lane));
+                }
+                match_bits = match_bits & (match_bits - (1 as u64));
+            }
+            if empty_bits != (0 as u64) {
+                return none_i64();
+            }
+            slot = (slot + 16) & mask;
+            probes += 16;
+        } else {
+            let c = buf_read_u8(m.ctrl, slot);
+            if c == 0 {
+                return none_i64();
+            }
+            if c == tag && buf_read_i64(m.keys, slot) == key {
+                return some_i64(buf_read_i64(m.vals, slot));
+            }
+            slot = (slot + 1) & mask;
+            probes += 1;
         }
-        if c == tag && buf_read_i64(m.keys, slot) == key {
-            return some_i64(buf_read_i64(m.vals, slot));
-        }
-        slot = (slot + 1) & mask;
-        probes += 1;
     }
     return none_i64();
 }
@@ -381,21 +470,53 @@ fn hash_map_remove(m: &mut HashMap, key: i64) -> OptionI64 {
     let mask = m.cap - 1;
     let mut slot = (h & (mask as u64)) as i64;
     let mut probes = 0;
+    let ctrl_sl = buf_as_slice_u8(m.ctrl, m.cap);
+    let tag_vec = Simd<u8, 16>::splat(tag as u8);
+    let empty_vec = Simd<u8, 16>::splat(0 as u8);
 
     while probes < m.cap {
-        let c = buf_read_u8(m.ctrl, slot);
-        if c == 0 {
-            return none_i64();
+        if m.cap >= 16 && slot + 16 <= m.cap && probes + 16 <= m.cap {
+            let grp = Simd<u8, 16>::load(ctrl_sl, slot);
+            let empty_bits = simd_bitmask(simd_eq(grp, empty_vec));
+            let mut limit_lane = 16;
+            if empty_bits != (0 as u64) {
+                limit_lane = hash_map_ctz16(empty_bits);
+            }
+            let mut match_bits = simd_bitmask(simd_eq(grp, tag_vec));
+            while match_bits != (0 as u64) {
+                let lane = hash_map_ctz16(match_bits);
+                if lane >= limit_lane {
+                    break;
+                }
+                if buf_read_i64(m.keys, slot + lane) == key {
+                    let val = buf_read_i64(m.vals, slot + lane);
+                    buf_write_u8(m.ctrl, slot + lane, 1); // TOMBSTONE
+                    m.len = m.len - 1;
+                    m.tombstones = m.tombstones + 1;
+                    return some_i64(val);
+                }
+                match_bits = match_bits & (match_bits - (1 as u64));
+            }
+            if empty_bits != (0 as u64) {
+                return none_i64();
+            }
+            slot = (slot + 16) & mask;
+            probes += 16;
+        } else {
+            let c = buf_read_u8(m.ctrl, slot);
+            if c == 0 {
+                return none_i64();
+            }
+            if c == tag && buf_read_i64(m.keys, slot) == key {
+                let val = buf_read_i64(m.vals, slot);
+                buf_write_u8(m.ctrl, slot, 1); // TOMBSTONE
+                m.len = m.len - 1;
+                m.tombstones = m.tombstones + 1;
+                return some_i64(val);
+            }
+            slot = (slot + 1) & mask;
+            probes += 1;
         }
-        if c == tag && buf_read_i64(m.keys, slot) == key {
-            let val = buf_read_i64(m.vals, slot);
-            buf_write_u8(m.ctrl, slot, 1); // TOMBSTONE
-            m.len = m.len - 1;
-            m.tombstones = m.tombstones + 1;
-            return some_i64(val);
-        }
-        slot = (slot + 1) & mask;
-        probes += 1;
     }
     return none_i64();
 }

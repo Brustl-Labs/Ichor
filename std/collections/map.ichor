@@ -1,67 +1,354 @@
 // std/collections/map.ichor
 // Normative generic borrow-by-default Map<K, V> contract (docs/language-spec.md §10.2).
 
+import std::alloc::allocator;
+import std::option;
+import std::collections::vec;
+
+pub struct MapEntry<K, V> {
+    pub key: view K,
+    pub value: view V,
+}
+
+pub struct MapEntryMut<K, V> {
+    pub key: view K,
+    pub value: mut view V,
+}
+
+pub struct MapOwnedEntry<K, V> {
+    pub key: K,
+    pub value: V,
+}
+
 pub struct Map<K, V> {
+    keys_ptr: u64,
+    vals_ptr: u64,
     len: i64,
     cap: i64,
+    alloc: Allocator,
 }
 
 pub struct MapIter<K, V> {
+    keys_ptr: u64,
+    vals_ptr: u64,
     index: i64,
     len: i64,
 }
 
 pub struct MapIterMut<K, V> {
+    keys_ptr: u64,
+    vals_ptr: u64,
     index: i64,
     len: i64,
 }
 
 pub struct MapIntoIter<K, V> {
+    keys_ptr: u64,
+    vals_ptr: u64,
     index: i64,
     len: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
+impl<K, V> MapIter<K, V> {
+    pub fn next(self: &mut MapIter<K, V>) -> Option<MapEntry<K, V>> {
+        if self.index >= self.len || self.keys_ptr == (0 as u64) || self.vals_ptr == (0 as u64) {
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        let entry: MapEntry<K, V> = MapEntry {
+            key: buf_ref::<K>(self.keys_ptr, idx),
+            value: buf_ref::<V>(self.vals_ptr, idx),
+        };
+        return Option::Some(entry);
+    }
+
+    pub fn count(mut self: MapIter<K, V>) -> i64 {
+        let rem = self.len - self.index;
+        self.index = self.len;
+        if rem < 0 {
+            return 0;
+        }
+        return rem;
+    }
+}
+
+impl<K, V> MapIterMut<K, V> {
+    pub fn next(self: &mut MapIterMut<K, V>) -> Option<MapEntryMut<K, V>> {
+        if self.index >= self.len || self.keys_ptr == (0 as u64) || self.vals_ptr == (0 as u64) {
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        let entry: MapEntryMut<K, V> = MapEntryMut {
+            key: buf_ref::<K>(self.keys_ptr, idx),
+            value: buf_ref_mut::<V>(self.vals_ptr, idx),
+        };
+        return Option::Some(entry);
+    }
+
+    pub fn count(mut self: MapIterMut<K, V>) -> i64 {
+        let rem = self.len - self.index;
+        self.index = self.len;
+        if rem < 0 {
+            return 0;
+        }
+        return rem;
+    }
+}
+
+impl<K, V> MapIntoIter<K, V> {
+    pub fn next(self: &mut MapIntoIter<K, V>) -> Option<MapOwnedEntry<K, V>> {
+        if self.index >= self.len || self.keys_ptr == (0 as u64) || self.vals_ptr == (0 as u64) {
+            if self.cap > 0 {
+                if self.keys_ptr != (0 as u64) {
+                    let kp = self.keys_ptr;
+                    let c = self.cap;
+                    alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c));
+                    self.keys_ptr = 0 as u64;
+                }
+                if self.vals_ptr != (0 as u64) {
+                    let vp = self.vals_ptr;
+                    let c = self.cap;
+                    alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c));
+                    self.vals_ptr = 0 as u64;
+                }
+                self.cap = 0;
+            }
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        let entry: MapOwnedEntry<K, V> = MapOwnedEntry {
+            key: buf_read::<K>(self.keys_ptr, idx),
+            value: buf_read::<V>(self.vals_ptr, idx),
+        };
+        return Option::Some(entry);
+    }
+
+    pub fn count(mut self: MapIntoIter<K, V>) -> i64 {
+        let rem = self.len - self.index;
+        self.index = self.len;
+        if self.cap > 0 {
+            if self.keys_ptr != (0 as u64) {
+                let kp = self.keys_ptr;
+                let c = self.cap;
+                alloc_deallocate(&mut self.alloc, kp, layout_array::<K>(c));
+                self.keys_ptr = 0 as u64;
+            }
+            if self.vals_ptr != (0 as u64) {
+                let vp = self.vals_ptr;
+                let c = self.cap;
+                alloc_deallocate(&mut self.alloc, vp, layout_array::<V>(c));
+                self.vals_ptr = 0 as u64;
+            }
+            self.cap = 0;
+        }
+        if rem < 0 {
+            return 0;
+        }
+        return rem;
+    }
 }
 
 impl<K, V> Map<K, V> {
+    /// Creates an empty `Map<K, V>` backed by the system allocator.
+    pub fn new() -> Map<K, V> {
+        return Map {
+            keys_ptr: 0 as u64,
+            vals_ptr: 0 as u64,
+            len: 0,
+            cap: 0,
+            alloc: allocator_system(),
+        };
+    }
+
+    pub fn len(self: &Map<K, V>) -> i64 {
+        return self.len;
+    }
+
+    pub fn is_empty(self: &Map<K, V>) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn reserve(self: &mut Map<K, V>, additional: i64) -> bool {
+        if additional <= 0 {
+            return additional == 0;
+        }
+        let needed = self.len + additional;
+        if needed <= self.cap {
+            return true;
+        }
+        let mut new_cap = self.cap;
+        if new_cap == 0 {
+            new_cap = 4;
+        }
+        while new_cap < needed {
+            new_cap = new_cap * 2;
+        }
+        let old_k_ptr = self.keys_ptr;
+        let old_v_ptr = self.vals_ptr;
+        let old_k_lay = layout_array::<K>(self.cap);
+        let new_k_lay = layout_array::<K>(new_cap);
+        let old_v_lay = layout_array::<V>(self.cap);
+        let new_v_lay = layout_array::<V>(new_cap);
+        if !new_k_lay.valid || !new_v_lay.valid {
+            return false;
+        }
+        let k_res = alloc_reallocate(&mut self.alloc, old_k_ptr, old_k_lay, new_k_lay);
+        if k_res.err != 0 {
+            return false;
+        }
+        self.keys_ptr = k_res.ptr;
+        let v_res = alloc_reallocate(&mut self.alloc, old_v_ptr, old_v_lay, new_v_lay);
+        if v_res.err != 0 {
+            return false;
+        }
+        self.vals_ptr = v_res.ptr;
+        self.cap = new_cap;
+        return true;
+    }
+
+    /// Inserts or updates `(key, value)`. Returns `true` if an existing key was updated.
+    pub fn insert(self: &mut Map<K, V>, key: K, value: V) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if buf_read::<K>(self.keys_ptr, i) == key {
+                buf_write::<V>(self.vals_ptr, i, value);
+                return true;
+            }
+            i = i + 1;
+        }
+        if self.len == self.cap {
+            if !self.reserve(1) {
+                return false;
+            }
+        }
+        buf_write::<K>(self.keys_ptr, self.len, key);
+        buf_write::<V>(self.vals_ptr, self.len, value);
+        self.len = self.len + 1;
+        return false;
+    }
+
+    /// Removes `key` and returns its value if present.
+    pub fn remove(self: &mut Map<K, V>, key: K) -> Option<V> {
+        let mut i = 0;
+        while i < self.len {
+            if buf_read::<K>(self.keys_ptr, i) == key {
+                let removed = buf_read::<V>(self.vals_ptr, i);
+                let last = self.len - 1;
+                if i != last {
+                    let last_k = buf_read::<K>(self.keys_ptr, last);
+                    let last_v = buf_read::<V>(self.vals_ptr, last);
+                    buf_write::<K>(self.keys_ptr, i, last_k);
+                    buf_write::<V>(self.vals_ptr, i, last_v);
+                }
+                self.len = last;
+                return Option::Some(removed);
+            }
+            i = i + 1;
+        }
+        return Option::None;
+    }
+
     /// Borrows the value for `key` without cloning.
-    pub fn get(self: Map<K, V>, key: K) -> Option<view V> {
-        let _ = key
-        Option::None
+    pub fn get(self: &Map<K, V>, key: K) -> Option<view V> {
+        let mut i = 0;
+        while i < self.len {
+            if buf_read::<K>(self.keys_ptr, i) == key {
+                return Option::Some(buf_ref::<V>(self.vals_ptr, i));
+            }
+            i = i + 1;
+        }
+        return Option::None;
     }
 
     /// Exclusively borrows the value for `key` mutably without cloning.
-    pub fn get_mut(mut self: Map<K, V>, key: K) -> Option<mut view V> {
-        let _ = key
-        Option::None
+    pub fn get_mut(self: &mut Map<K, V>, key: K) -> Option<mut view V> {
+        let mut i = 0;
+        while i < self.len {
+            if buf_read::<K>(self.keys_ptr, i) == key {
+                return Option::Some(buf_ref_mut::<V>(self.vals_ptr, i));
+            }
+            i = i + 1;
+        }
+        return Option::None;
     }
 
     /// Explicit opt-in clone of the value for `key`.
-    pub fn get_cloned(self: Map<K, V>, key: K) -> Option<V> {
-        let _ = key
-        Option::None
+    pub fn get_cloned(self: &Map<K, V>, key: K) -> Option<V> {
+        let mut i = 0;
+        while i < self.len {
+            if buf_read::<K>(self.keys_ptr, i) == key {
+                return Option::Some(buf_read::<V>(self.vals_ptr, i));
+            }
+            i = i + 1;
+        }
+        return Option::None;
     }
 
     /// First-class lazy borrowing iterator yielding `(view K, view V)`.
-    pub fn iter(self: Map<K, V>) -> Iter<(K, V)> {
-        self.iter()
+    pub fn iter(self: &Map<K, V>) -> MapIter<K, V> {
+        return MapIter {
+            keys_ptr: self.keys_ptr,
+            vals_ptr: self.vals_ptr,
+            index: 0,
+            len: self.len,
+        };
     }
 
     /// Lazy mutable iterator yielding `(view K, mut view V)`.
-    pub fn iter_mut(mut self: Map<K, V>) -> IterMut<(K, V)> {
-        self.iter_mut()
+    pub fn iter_mut(self: &mut Map<K, V>) -> MapIterMut<K, V> {
+        return MapIterMut {
+            keys_ptr: self.keys_ptr,
+            vals_ptr: self.vals_ptr,
+            index: 0,
+            len: self.len,
+        };
     }
 
     /// Consuming (`move`) iterator yielding owned `(K, V)`.
-    pub fn into_iter(move self: Map<K, V>) -> IntoIter<(K, V)> {
-        self.into_iter()
+    pub fn into_iter(move self: Map<K, V>) -> MapIntoIter<K, V> {
+        return MapIntoIter {
+            keys_ptr: self.keys_ptr,
+            vals_ptr: self.vals_ptr,
+            index: 0,
+            len: self.len,
+            cap: self.cap,
+            alloc: self.alloc,
+        };
     }
 
     /// Lazy borrowing iterator yielding `view K`.
-    pub fn keys(self: Map<K, V>) -> Iter<K> {
-        self.keys()
+    pub fn keys(self: &Map<K, V>) -> Iter<K> {
+        return Iter {
+            ptr: self.keys_ptr,
+            index: 0,
+            len: self.len,
+        };
     }
 
     /// Lazy borrowing iterator yielding `view V`.
-    pub fn values(self: Map<K, V>) -> Iter<V> {
-        self.values()
+    pub fn values(self: &Map<K, V>) -> Iter<V> {
+        return Iter {
+            ptr: self.vals_ptr,
+            index: 0,
+            len: self.len,
+        };
+    }
+
+    /// Explicitly frees the backing heap buffers.
+    pub fn free(move self: Map<K, V>) {
+        if self.cap > 0 {
+            let mut a = self.alloc;
+            if self.keys_ptr != (0 as u64) {
+                alloc_deallocate(&mut a, self.keys_ptr, layout_array::<K>(self.cap));
+            }
+            if self.vals_ptr != (0 as u64) {
+                alloc_deallocate(&mut a, self.vals_ptr, layout_array::<V>(self.cap));
+            }
+        }
     }
 }

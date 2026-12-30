@@ -370,7 +370,9 @@ pub fn generate_c_cgus(
     hdr.push_str("#include <stddef.h>\n");
     hdr.push_str("#include <stdio.h>\n");
     hdr.push_str("#include <stdlib.h>\n");
-    hdr.push_str("#include <string.h>\n\n");
+    hdr.push_str("#include <string.h>\n");
+    hdr.push_str("#include <math.h>\n\n");
+    hdr.push_str("typedef struct { void* ptr; int64_t len; } ichor_slice_t;\n");
     hdr.push_str("#define ICHOR_RT_API static inline\n");
     hdr.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
     hdr.push('\n');
@@ -726,7 +728,9 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     out.push_str("#include <stdbool.h>\n");
     out.push_str("#include <stdio.h>\n");
     out.push_str("#include <stdlib.h>\n");
-    out.push_str("#include <string.h>\n\n");
+    out.push_str("#include <string.h>\n");
+    out.push_str("#include <math.h>\n\n");
+    out.push_str("typedef struct { void* ptr; int64_t len; } ichor_slice_t;\n");
     out.push_str("#define ICHOR_RT_API static inline\n");
     out.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
     out.push('\n');
@@ -1129,6 +1133,9 @@ fn c_type(ty: &Type) -> String {
         | Type::Tuple(_)
         | Type::Slice(_)
         | Type::TypeParam(_) => "void*".into(),
+        Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)) => {
+            "ichor_slice_t".into()
+        }
         Type::Ref { mutable: false, inner } => format!("const {}*", c_type(inner)),
         Type::Ref { mutable: true, inner } => format!("{}*", c_type(inner)),
         Type::RawPtr { mutable: false, inner } => format!("const {}*", c_type(inner)),
@@ -1141,6 +1148,9 @@ fn c_type(ty: &Type) -> String {
 
 fn c_param_type(ty: &Type) -> String {
     match ty {
+        Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)) => {
+            "ichor_slice_t".into()
+        }
         Type::Ref { mutable: true, inner } => format!("{}* restrict", c_type(inner)),
         _ => c_type(ty),
     }
@@ -1525,6 +1535,59 @@ fn emit_stmt(
                     let _ = writeln!(out, "    ichor_rt_memset({}, 0, {});", arg_str[0], arg_str[1]);
                     return;
                 }
+                "mem_slice" | "mem_slice_mut" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let _ = writeln!(
+                            out,
+                            "    _l{} = ((ichor_slice_t){{ (void*)(uintptr_t)({}), (int64_t)({}) }});",
+                            d, arg_str[0], arg_str[1]
+                        );
+                    }
+                    return;
+                }
+                "mem_read" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let cty = c_type(&func.locals[*d].ty);
+                        let _ = writeln!(
+                            out,
+                            "    memcpy(&_l{}, ((const uint8_t*)(uintptr_t)({})) + (size_t)({}) * sizeof({}), sizeof({}));",
+                            d, arg_str[0], arg_str[1], cty, cty
+                        );
+                    }
+                    return;
+                }
+                "mem_write" if arg_str.len() == 3 => {
+                    let val_ty = operand_type(&args[2], func, structs).unwrap_or(Type::I64);
+                    let cty = c_type(&val_ty);
+                    let _ = writeln!(
+                        out,
+                        "    {{ {} __mw_tmp = {}; memcpy(((uint8_t*)(uintptr_t)({})) + (size_t)({}) * sizeof({}), &__mw_tmp, sizeof({})); }}",
+                        cty, arg_str[2], arg_str[0], arg_str[1], cty, cty
+                    );
+                    return;
+                }
+                "mem_ref" | "mem_ref_mut" if arg_str.len() == 2 => {
+                    if let Some(d) = dest {
+                        let (is_mut, inner_cty) = match &func.locals[*d].ty {
+                            Type::Ref { mutable, inner } => (*mutable, c_type(inner)),
+                            other => (callee == "mem_ref_mut", c_type(other)),
+                        };
+                        if is_mut {
+                            let _ = writeln!(
+                                out,
+                                "    _l{} = ({}*)(((uint8_t*)(uintptr_t)({})) + (size_t)({}) * sizeof({}));",
+                                d, inner_cty, arg_str[0], arg_str[1], inner_cty
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    _l{} = (const {}*)(((const uint8_t*)(uintptr_t)({})) + (size_t)({}) * sizeof({}));",
+                                d, inner_cty, arg_str[0], arg_str[1], inner_cty
+                            );
+                        }
+                    }
+                    return;
+                }
                 _ => {}
             }
             let cname = match callee.as_str() {
@@ -1639,6 +1702,21 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = {};", lhs, emit_operand(op));
                 }
                 Rvalue::Unary(op, inner) => {
+                    if let Some(Type::Simd { elem, lanes }) = operand_type(inner, func, structs) {
+                        let in_s = emit_operand(inner);
+                        let elem_c = c_type(&elem);
+                        let op_s = match op {
+                            UnaryOp::Neg => "-",
+                            UnaryOp::Not => "!",
+                            UnaryOp::BitNot => "~",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = ({})({}(({}).data[_si])); }}",
+                            lanes, lhs, elem_c, op_s, in_s
+                        );
+                        return;
+                    }
                     if overflow_checks && matches!(op, UnaryOp::Neg) {
                         if let Some(ty) = operand_type(inner, func, structs) {
                             if ty.is_integer() {
@@ -1664,6 +1742,54 @@ fn emit_stmt(
                     let _ = writeln!(out, "    {} = ({}{});", lhs, op_s, emit_operand(inner));
                 }
                 Rvalue::Binary(op, l, r) => {
+                    if let Some(Type::Simd { elem, lanes }) = operand_type(l, func, structs) {
+                        let l_s = emit_operand(l);
+                        let r_s = emit_operand(r);
+                        let elem_c = c_type(&elem);
+                        if matches!(op, BinaryOp::Shl) {
+                            let ucty = match elem.as_ref() {
+                                Type::I8 => Some("uint8_t"),
+                                Type::I16 => Some("uint16_t"),
+                                Type::I32 => Some("uint32_t"),
+                                Type::I64 => Some("uint64_t"),
+                                _ => None,
+                            };
+                            if let Some(ucty) = ucty {
+                                let _ = writeln!(
+                                    out,
+                                    "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = ({})(({})((({}).data[_si])) << (({}).data[_si])); }}",
+                                    lanes, lhs, elem_c, ucty, l_s, r_s
+                                );
+                                return;
+                            }
+                        }
+                        let op_s = match op {
+                            BinaryOp::Add => "+",
+                            BinaryOp::Sub => "-",
+                            BinaryOp::Mul => "*",
+                            BinaryOp::Div => "/",
+                            BinaryOp::Rem => "%",
+                            BinaryOp::Eq => "==",
+                            BinaryOp::Ne => "!=",
+                            BinaryOp::Lt => "<",
+                            BinaryOp::Le => "<=",
+                            BinaryOp::Gt => ">",
+                            BinaryOp::Ge => ">=",
+                            BinaryOp::And => "&&",
+                            BinaryOp::Or => "||",
+                            BinaryOp::BitAnd => "&",
+                            BinaryOp::BitOr => "|",
+                            BinaryOp::BitXor => "^",
+                            BinaryOp::Shl => "<<",
+                            BinaryOp::Shr => ">>",
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = ({})((({}).data[_si]) {} (({}).data[_si])); }}",
+                            lanes, lhs, elem_c, l_s, op_s, r_s
+                        );
+                        return;
+                    }
                     if overflow_checks
                         && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
                     {
@@ -1799,14 +1925,363 @@ fn emit_stmt(
                         len, lhs, val_str
                     );
                 }
-                Rvalue::SimdOp(_) => {
-                    let _ = writeln!(out, "    /* SIMD requires --backend=llvm */");
+                Rvalue::SimdOp(sop) => {
+                    emit_c_simd_op(out, &lhs, sop, func, structs);
                 }
             }
         }
-        MirStmt::SimdStore { .. } => {
-            let _ = writeln!(out, "    /* SIMD store requires --backend=llvm */");
+        MirStmt::SimdStore {
+            base_ptr,
+            offset,
+            mask,
+            value,
+            arr_len,
+            vec_ty,
+        } => {
+            emit_c_simd_store(
+                out,
+                base_ptr,
+                offset,
+                mask.as_ref(),
+                value,
+                *arr_len,
+                vec_ty,
+                func,
+                structs,
+            );
         }
+    }
+}
+
+fn emit_c_simd_op(
+    out: &mut String,
+    lhs: &str,
+    op: &SimdOp,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) {
+    match op {
+        SimdOp::Splat { value, vec_ty } => {
+            let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+            let elem_c = c_type(elem);
+            let v = emit_operand(value);
+            let _ = writeln!(
+                out,
+                "    {{ {} _sv = ({})({}); for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = _sv; }} }}",
+                elem_c, elem_c, v, lanes, lhs
+            );
+        }
+        SimdOp::FromArray { array, .. } => {
+            let _ = writeln!(out, "    {} = {};", lhs, emit_operand(array));
+        }
+        SimdOp::ToArray { vector, .. } => {
+            let _ = writeln!(out, "    {} = {};", lhs, emit_operand(vector));
+        }
+        SimdOp::Extract {
+            vector,
+            lane,
+            vec_ty,
+        } => {
+            let (_, lanes) = vec_ty.simd_parts().expect("simd");
+            let _ = writeln!(
+                out,
+                "    {{ int64_t _slane = (int64_t)({}); if ((uint64_t)_slane >= {}ULL) {{ __builtin_trap(); }} {} = ({}).data[_slane]; }}",
+                emit_operand(lane),
+                lanes,
+                lhs,
+                emit_operand(vector)
+            );
+        }
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            vec_ty,
+        } => {
+            let (_, lanes) = vec_ty.simd_parts().expect("simd");
+            let _ = writeln!(
+                out,
+                "    {{ int64_t _slane = (int64_t)({}); if ((uint64_t)_slane >= {}ULL) {{ __builtin_trap(); }} {} = {}; ({}).data[_slane] = {}; }}",
+                emit_operand(lane),
+                lanes,
+                lhs,
+                emit_operand(vector),
+                lhs,
+                emit_operand(value)
+            );
+        }
+        SimdOp::Fma { a, b, c, vec_ty } => {
+            let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+            let a_s = emit_operand(a);
+            let b_s = emit_operand(b);
+            let c_s = emit_operand(c);
+            match elem {
+                Type::F32 => {
+                    let _ = writeln!(
+                        out,
+                        "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = fmaf(({}).data[_si], ({}).data[_si], ({}).data[_si]); }}",
+                        lanes, lhs, a_s, b_s, c_s
+                    );
+                }
+                Type::F64 => {
+                    let _ = writeln!(
+                        out,
+                        "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = fma(({}).data[_si], ({}).data[_si], ({}).data[_si]); }}",
+                        lanes, lhs, a_s, b_s, c_s
+                    );
+                }
+                _ => {
+                    let elem_c = c_type(elem);
+                    let _ = writeln!(
+                        out,
+                        "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = ({})((({}).data[_si]) * (({}).data[_si]) + (({}).data[_si])); }}",
+                        lanes, lhs, elem_c, a_s, b_s, c_s
+                    );
+                }
+            }
+        }
+        SimdOp::Cmp {
+            op,
+            lhs: l,
+            rhs: r,
+            vec_ty,
+        } => {
+            let (_, lanes) = vec_ty.simd_parts().expect("simd");
+            let l_s = emit_operand(l);
+            let r_s = emit_operand(r);
+            let op_s = match op {
+                BinaryOp::Eq => "==",
+                BinaryOp::Ne => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Le => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Ge => ">=",
+                _ => "==",
+            };
+            let _ = writeln!(
+                out,
+                "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = ((({}).data[_si]) {} (({}).data[_si])); }}",
+                lanes, lhs, l_s, op_s, r_s
+            );
+        }
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            vec_ty,
+        } => {
+            let (_, lanes) = vec_ty.simd_parts().expect("simd");
+            let _ = writeln!(
+                out,
+                "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = (({}).data[_si]) ? (({}).data[_si]) : (({}).data[_si]); }}",
+                lanes,
+                lhs,
+                emit_operand(mask),
+                emit_operand(on_true),
+                emit_operand(on_false)
+            );
+        }
+        SimdOp::MaskAny { mask, lanes } => {
+            let _ = writeln!(
+                out,
+                "    {{ bool _sany = false; for (size_t _si = 0; _si < {}; ++_si) {{ if (({}).data[_si]) {{ _sany = true; break; }} }} {} = _sany; }}",
+                lanes,
+                emit_operand(mask),
+                lhs
+            );
+        }
+        SimdOp::MaskAll { mask, lanes } => {
+            let _ = writeln!(
+                out,
+                "    {{ bool _sall = true; for (size_t _si = 0; _si < {}; ++_si) {{ if (!({}).data[_si]) {{ _sall = false; break; }} }} {} = _sall; }}",
+                lanes,
+                emit_operand(mask),
+                lhs
+            );
+        }
+        SimdOp::MaskBitmask { mask, lanes } => {
+            let _ = writeln!(
+                out,
+                "    {{ uint64_t _sbm = 0; for (size_t _si = 0; _si < {}; ++_si) {{ if (({}).data[_si]) {{ _sbm |= (1ULL << _si); }} }} {} = _sbm; }}",
+                lanes,
+                emit_operand(mask),
+                lhs
+            );
+        }
+        SimdOp::Reduce { op, vector, vec_ty } => {
+            let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+            let elem_c = c_type(elem);
+            let v_s = emit_operand(vector);
+            let body = match op {
+                SimdReduceOp::Add => format!("_sacc = ({})(_sacc + ({}).data[_si]);", elem_c, v_s),
+                SimdReduceOp::Mul => format!("_sacc = ({})(_sacc * ({}).data[_si]);", elem_c, v_s),
+                SimdReduceOp::Min => {
+                    format!("if (({}).data[_si] < _sacc) {{ _sacc = ({}).data[_si]; }}", v_s, v_s)
+                }
+                SimdReduceOp::Max => {
+                    format!("if (({}).data[_si] > _sacc) {{ _sacc = ({}).data[_si]; }}", v_s, v_s)
+                }
+                SimdReduceOp::And => format!("_sacc = ({})(_sacc & ({}).data[_si]);", elem_c, v_s),
+                SimdReduceOp::Or => format!("_sacc = ({})(_sacc | ({}).data[_si]);", elem_c, v_s),
+                SimdReduceOp::Xor => format!("_sacc = ({})(_sacc ^ ({}).data[_si]);", elem_c, v_s),
+            };
+            let _ = writeln!(
+                out,
+                "    {{ {} _sacc = ({}).data[0]; for (size_t _si = 1; _si < {}; ++_si) {{ {} }} {} = _sacc; }}",
+                elem_c, v_s, lanes, body, lhs
+            );
+        }
+        SimdOp::Shuffle {
+            a,
+            b,
+            indices,
+            vec_ty,
+        } => {
+            let (_, lanes) = vec_ty.simd_parts().expect("simd");
+            let a_s = emit_operand(a);
+            let b_s = emit_operand(b);
+            let vec_c = c_type(vec_ty);
+            let _ = writeln!(out, "    {{ {} _stmp;", vec_c);
+            for (dst_i, &src_i) in indices.iter().enumerate() {
+                let idx = src_i as usize;
+                if idx < lanes {
+                    let _ = writeln!(out, "      _stmp.data[{}] = ({}).data[{}];", dst_i, a_s, idx);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "      _stmp.data[{}] = ({}).data[{}];",
+                        dst_i,
+                        b_s,
+                        idx - lanes
+                    );
+                }
+            }
+            let _ = writeln!(out, "      {} = _stmp; }}", lhs);
+        }
+        SimdOp::Load {
+            base_ptr,
+            offset,
+            arr_len,
+            vec_ty,
+        } => {
+            let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+            let elem_c = c_type(elem);
+            let base_s = emit_operand(base_ptr);
+            let off_s = emit_operand(offset);
+            let is_slice = matches!(
+                operand_type(base_ptr, func, structs),
+                Some(Type::Ref { inner, .. }) if matches!(inner.as_ref(), Type::Slice(_))
+            );
+            if is_slice {
+                let _ = writeln!(
+                    out,
+                    "    {{ int64_t _soff = (int64_t)({}); int64_t _slen = ({}).len; if (_slen < (int64_t){} || (uint64_t)_soff > (uint64_t)(_slen - (int64_t){})) {{ __builtin_trap(); }} memcpy(({}).data, ((const uint8_t*)(({}).ptr)) + (size_t)_soff * sizeof({}), sizeof({}) * {}); }}",
+                    off_s, base_s, lanes, lanes, lhs, base_s, elem_c, elem_c, lanes
+                );
+            } else {
+                let max_off = arr_len.saturating_sub(lanes);
+                let _ = writeln!(
+                    out,
+                    "    {{ int64_t _soff = (int64_t)({}); if ((uint64_t)_soff > {}ULL) {{ __builtin_trap(); }} memcpy(({}).data, ((const uint8_t*)(({})->data)) + (size_t)_soff * sizeof({}), sizeof({}) * {}); }}",
+                    off_s, max_off, lhs, base_s, elem_c, elem_c, lanes
+                );
+            }
+        }
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            arr_len,
+            vec_ty,
+        } => {
+            let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+            let elem_c = c_type(elem);
+            let base_s = emit_operand(base_ptr);
+            let off_s = emit_operand(offset);
+            let mask_s = emit_operand(mask);
+            let def_s = emit_operand(default);
+            let is_slice = matches!(
+                operand_type(base_ptr, func, structs),
+                Some(Type::Ref { inner, .. }) if matches!(inner.as_ref(), Type::Slice(_))
+            );
+            if is_slice {
+                let _ = writeln!(
+                    out,
+                    "    {{ int64_t _soff = (int64_t)({}); int64_t _slen = ({}).len; if (_slen < (int64_t){} || (uint64_t)_soff > (uint64_t)(_slen - (int64_t){})) {{ __builtin_trap(); }} const uint8_t* _sb = ((const uint8_t*)(({}).ptr)) + (size_t)_soff * sizeof({}); for (size_t _si = 0; _si < {}; ++_si) {{ if (({}).data[_si]) {{ memcpy(&(({}).data[_si]), _sb + _si * sizeof({}), sizeof({})); }} else {{ ({}).data[_si] = ({}).data[_si]; }} }} }}",
+                    off_s, base_s, lanes, lanes, base_s, elem_c, lanes, mask_s, lhs, elem_c, elem_c, lhs, def_s
+                );
+            } else {
+                let max_off = arr_len.saturating_sub(lanes);
+                let _ = writeln!(
+                    out,
+                    "    {{ int64_t _soff = (int64_t)({}); if ((uint64_t)_soff > {}ULL) {{ __builtin_trap(); }} const uint8_t* _sb = ((const uint8_t*)(({})->data)) + (size_t)_soff * sizeof({}); for (size_t _si = 0; _si < {}; ++_si) {{ if (({}).data[_si]) {{ memcpy(&(({}).data[_si]), _sb + _si * sizeof({}), sizeof({})); }} else {{ ({}).data[_si] = ({}).data[_si]; }} }} }}",
+                    off_s, max_off, base_s, elem_c, lanes, mask_s, lhs, elem_c, elem_c, lhs, def_s
+                );
+            }
+        }
+        SimdOp::CpuFeature(_) => {
+            let _ = writeln!(out, "    {} = false;", lhs);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_simd_store(
+    out: &mut String,
+    base_ptr: &Operand,
+    offset: &Operand,
+    mask: Option<&Operand>,
+    value: &Operand,
+    arr_len: usize,
+    vec_ty: &Type,
+    func: &MirFunction,
+    structs: &HashMap<String, StructInfo>,
+) {
+    let (elem, lanes) = vec_ty.simd_parts().expect("simd");
+    let elem_c = c_type(elem);
+    let base_s = emit_operand(base_ptr);
+    let off_s = emit_operand(offset);
+    let val_s = emit_operand(value);
+    let is_slice = matches!(
+        operand_type(base_ptr, func, structs),
+        Some(Type::Ref { inner, .. }) if matches!(inner.as_ref(), Type::Slice(_))
+    );
+    let ptr_setup = if is_slice {
+        format!(
+            "int64_t _soff = (int64_t)({}); int64_t _slen = ({}).len; if (_slen < (int64_t){} || (uint64_t)_soff > (uint64_t)(_slen - (int64_t){})) {{ __builtin_trap(); }} uint8_t* _sb = ((uint8_t*)(({}).ptr)) + (size_t)_soff * sizeof({});",
+            off_s, base_s, lanes, lanes, base_s, elem_c
+        )
+    } else {
+        let max_off = arr_len.saturating_sub(lanes);
+        format!(
+            "int64_t _soff = (int64_t)({}); if ((uint64_t)_soff > {}ULL) {{ __builtin_trap(); }} uint8_t* _sb = ((uint8_t*)(({})->data)) + (size_t)_soff * sizeof({});",
+            off_s, max_off, base_s, elem_c
+        )
+    };
+    if let Some(m_op) = mask {
+        let mask_s = emit_operand(m_op);
+        let _ = writeln!(
+            out,
+            "    {{ {} {} val_tmp = {}; for (size_t _si = 0; _si < {}; ++_si) {{ if (({}).data[_si]) {{ memcpy(_sb + _si * sizeof({}), &(val_tmp.data[_si]), sizeof({})); }} }} }}",
+            ptr_setup,
+            c_type(vec_ty),
+            val_s,
+            lanes,
+            mask_s,
+            elem_c,
+            elem_c
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    {{ {} {} val_tmp = {}; memcpy(_sb, val_tmp.data, sizeof({}) * {}); }}",
+            ptr_setup,
+            c_type(vec_ty),
+            val_s,
+            elem_c,
+            lanes
+        );
     }
 }
 
@@ -2068,18 +2543,6 @@ pub fn compile_via_c_with_link_options(
     codegen_units: Option<usize>,
     link_options: &crate::LinkOptions,
 ) -> Result<(u128, u128), Diagnostic> {
-    for func in &mir.functions {
-        if func.multiversion.is_some()
-            || matches!(func.return_type, Type::Simd { .. })
-            || func.locals.iter().any(|l| matches!(l.ty, Type::Simd { .. }))
-        {
-            return Err(Diagnostic::error(
-                "E0404",
-                "C backend does not support portable `Simd<T, N>` or `#[multiversion]`; use `--backend=llvm` or `--backend=auto`",
-                Span::dummy(),
-            ));
-        }
-    }
     let codegen_start = std::time::Instant::now();
 
     let slices = RuntimeSlices::from_mir(mir);
@@ -2296,7 +2759,7 @@ pub fn compile_via_c_with_link_options(
         for flag in resolved_linker.build_eco_link_args() {
             link_cmd.arg(flag);
         }
-    } else if sanitizer.is_enabled() {
+    } else {
         link_cmd.arg("-lm");
     }
     link_options.apply_to_command(&mut link_cmd);

@@ -191,3 +191,45 @@ fn test_module_resolution_errors() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_std_collections_vec_generic_asan_and_llvm() {
+    let (code, _stdout) = run_ichor_test_file("std/collections/vec_generic_test.ichor");
+    assert_eq!(
+        code, 0,
+        "vec_generic_test.ichor failed under ASan+UBSan with exit code {}",
+        code
+    );
+
+    let path = workspace_root().join("std/collections/vec_generic_test.ichor");
+    let id = STD_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_std_generic_llvm_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        ..CompileOptions::default()
+    };
+    compile_file(&path, &opts).unwrap_or_else(|diags| {
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        panic!(
+            "failed to compile `vec_generic_test.ichor` with LLVM:\n{}",
+            render_diagnostics("std/collections/vec_generic_test.ichor", &src, &diags)
+        );
+    });
+    let out = Command::new(&bin)
+        .output_retry()
+        .expect("run vec_generic_test LLVM binary");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        out.status.success(),
+        "vec_generic_test.ichor LLVM binary failed with {:?}",
+        out.status
+    );
+}
+

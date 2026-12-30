@@ -4119,7 +4119,11 @@ impl<'a> FnChecker<'a> {
                     }
                 }
             }
-            ExprKind::Call { callee, args, .. } => self.check_call(callee, args, expected, expr.span),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call(callee, type_args, args, expected, expr.span),
             ExprKind::CallExpr { callee, args } => {
                 let callee_ty = self.check_expr(callee, None);
                 match callee_ty {
@@ -5826,7 +5830,10 @@ impl<'a> FnChecker<'a> {
                 if require_mut && !*mutable {
                     self.errors.push(Diagnostic::error(
                         "E0226",
-                        format!("SIMD store requires a mutable reference `&mut [{}; N]`, found `{}`", elem, arr_ref_ty),
+                        format!(
+                            "SIMD store requires a mutable reference `&mut [{}; N]` or `&mut [{}]`, found `{}`",
+                            elem, elem, arr_ref_ty
+                        ),
                         arr_expr.span,
                     ));
                 }
@@ -5864,10 +5871,34 @@ impl<'a> FnChecker<'a> {
                             }
                         }
                     }
+                    Type::Slice(s_elem) => {
+                        if s_elem.as_ref() != elem {
+                            self.errors.push(Diagnostic::error(
+                                "E0226",
+                                format!(
+                                    "SIMD memory element type mismatch: vector has `{}`, slice has `{}`",
+                                    elem, s_elem
+                                ),
+                                arr_expr.span,
+                            ));
+                        }
+                        if let ExprKind::IntLit(off) = offset_expr.kind {
+                            if off < 0 {
+                                self.errors.push(Diagnostic::error(
+                                    "E0233",
+                                    format!(
+                                        "out-of-bounds SIMD access: negative offset {} on slice",
+                                        off
+                                    ),
+                                    offset_expr.span,
+                                ));
+                            }
+                        }
+                    }
                     other => {
                         self.errors.push(Diagnostic::error(
                             "E0226",
-                            format!("SIMD load/store expects reference to array, found `&{}`", other),
+                            format!("SIMD load/store expects reference to array or slice, found `&{}`", other),
                             arr_expr.span,
                         ));
                     }
@@ -5876,14 +5907,21 @@ impl<'a> FnChecker<'a> {
             other => {
                 self.errors.push(Diagnostic::error(
                     "E0226",
-                    format!("SIMD load/store expects reference to array, found `{}`", other),
+                    format!("SIMD load/store expects reference to array or slice, found `{}`", other),
                     arr_expr.span,
                 ));
             }
         }
     }
 
-    fn check_call(&mut self, callee: &str, args: &[Expr], expected: Option<&Type>, span: Span) -> Type {
+    fn check_call(
+        &mut self,
+        callee: &str,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Type {
         // Built-in intrinsics
         if is_simd_builtin(callee) {
             return self.check_simd_call(callee, args, expected, span);
@@ -6003,6 +6041,22 @@ impl<'a> FnChecker<'a> {
                 return Type::Box(Box::new(inner));
             }
             "size_of" | "align_of" => {
+                if !type_args.is_empty() && args.is_empty() {
+                    if type_args.len() != 1 {
+                        self.errors.push(Diagnostic::error(
+                            "E0225",
+                            format!(
+                                "`{}` expects 1 type argument, found {}",
+                                callee,
+                                type_args.len()
+                            ),
+                            span,
+                        ));
+                    } else if let Err(e) = self.resolve_ty(&type_args[0]) {
+                        self.errors.push(e);
+                    }
+                    return Type::I64;
+                }
                 if args.len() != 1 {
                     self.errors.push(Diagnostic::error(
                         "E0225",
@@ -6013,7 +6067,9 @@ impl<'a> FnChecker<'a> {
                 }
                 match &args[0].kind {
                     ExprKind::Ident(type_name) => {
-                        if resolve_named_type(type_name, self.structs, args[0].span).is_err() {
+                        if !self.type_params.contains(type_name)
+                            && resolve_named_type(type_name, self.structs, args[0].span).is_err()
+                        {
                             self.errors.push(Diagnostic::error(
                                 "E0203",
                                 format!("unknown type `{}` in `{}`", type_name, callee),
@@ -6122,6 +6178,113 @@ impl<'a> FnChecker<'a> {
             "mem_zero_bytes" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::Unit;
+            }
+            "mem_read" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                if let Some(ta) = type_args.first() {
+                    return match self.resolve_ty(ta) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.errors.push(e);
+                            Type::Error
+                        }
+                    };
+                }
+                return expected.cloned().unwrap_or(Type::I64);
+            }
+            "mem_write" => {
+                let elem_ty = if let Some(ta) = type_args.first() {
+                    match self.resolve_ty(ta) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            self.errors.push(e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if args.len() != 3 {
+                    self.errors.push(Diagnostic::error(
+                        "E0225",
+                        format!("`mem_write` expects 3 arguments, found {}", args.len()),
+                        span,
+                    ));
+                    return Type::Unit;
+                }
+                let p_ty = self.check_expr(&args[0], Some(&Type::U64));
+                let i_ty = self.check_expr(&args[1], Some(&Type::I64));
+                let v_ty = self.check_expr(&args[2], elem_ty.as_ref());
+                if !types_compatible(&p_ty, &Type::U64) {
+                    self.errors.push(Diagnostic::error(
+                        "E0205",
+                        format!("argument 1 of `mem_write` expects `u64`, found `{}`", p_ty),
+                        args[0].span,
+                    ));
+                }
+                if !types_compatible(&i_ty, &Type::I64) {
+                    self.errors.push(Diagnostic::error(
+                        "E0205",
+                        format!("argument 2 of `mem_write` expects `i64`, found `{}`", i_ty),
+                        args[1].span,
+                    ));
+                }
+                if let Some(ref et) = elem_ty {
+                    if !types_compatible(&v_ty, et) {
+                        self.errors.push(Diagnostic::error(
+                            "E0205",
+                            format!("argument 3 of `mem_write` expects `{}`, found `{}`", et, v_ty),
+                            args[2].span,
+                        ));
+                    }
+                }
+                return Type::Unit;
+            }
+            "mem_ref" | "mem_ref_mut" => {
+                let mutable = callee == "mem_ref_mut";
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                let inner = if let Some(ta) = type_args.first() {
+                    match self.resolve_ty(ta) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.errors.push(e);
+                            Type::Error
+                        }
+                    }
+                } else if let Some(Type::Ref { inner, .. }) = expected {
+                    (**inner).clone()
+                } else {
+                    Type::I64
+                };
+                return Type::Ref {
+                    mutable,
+                    inner: Box::new(inner),
+                };
+            }
+            "mem_slice" | "mem_slice_mut" => {
+                let mutable = callee == "mem_slice_mut";
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                let elem = if let Some(ta) = type_args.first() {
+                    match self.resolve_ty(ta) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.errors.push(e);
+                            Type::Error
+                        }
+                    }
+                } else if let Some(Type::Ref { inner, .. }) = expected {
+                    if let Type::Slice(e) = inner.as_ref() {
+                        (**e).clone()
+                    } else {
+                        Type::U8
+                    }
+                } else {
+                    Type::U8
+                };
+                return Type::Ref {
+                    mutable,
+                    inner: Box::new(Type::Slice(Box::new(elem))),
+                };
             }
             // Isolated OS / io_uring / epoll / kqueue / mmap / splice intrinsics
             // (used exclusively by std/sys/ modules)
@@ -7655,7 +7818,7 @@ impl<'a> FnChecker<'a> {
 
             // 5. Module-qualified function call: `mod::fn_name(args)`
             if self.functions.contains_key(method) {
-                return self.check_call(method, args, expected, span);
+                return self.check_call(method, &[], args, expected, span);
             }
         }
 

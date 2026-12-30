@@ -3,6 +3,7 @@
 // slice views, iterator support, and deterministic leak-free cleanup.
 
 import std::alloc::allocator;
+import std::option;
 
 struct Vec {
     ptr: u64,
@@ -232,6 +233,33 @@ fn vec_free(mut v: Vec) -> Allocator {
 // Normative Generic Borrow-by-Default Vec<T> API (docs/language-spec.md §10.1)
 // ============================================================================
 
+pub struct Iter<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+}
+
+pub struct FilterIter<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+    pred: fn(view T) -> bool,
+}
+
+pub struct IterMut<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+}
+
+pub struct IntoIter<T> {
+    ptr: u64,
+    index: i64,
+    len: i64,
+    cap: i64,
+    alloc: Allocator,
+}
+
 pub struct VecIterMut<T> {
     ptr: u64,
     index: i64,
@@ -244,45 +272,292 @@ pub struct VecIntoIter<T> {
     len: i64,
 }
 
+impl<T> Iter<T> {
+    pub fn next(self: &mut Iter<T>) -> Option<view T> {
+        if self.index >= self.len || self.ptr == (0 as u64) {
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        return Option::Some(buf_ref::<T>(self.ptr, idx));
+    }
+
+    pub fn filter(self: &Iter<T>, pred: fn(view T) -> bool) -> FilterIter<T> {
+        return FilterIter {
+            ptr: self.ptr,
+            index: self.index,
+            len: self.len,
+            pred: pred,
+        };
+    }
+
+    pub fn count(mut self: Iter<T>) -> i64 {
+        let mut n = 0;
+        while self.index < self.len && self.ptr != (0 as u64) {
+            self.index = self.index + 1;
+            n = n + 1;
+        }
+        return n;
+    }
+}
+
+impl<T> FilterIter<T> {
+    pub fn next(self: &mut FilterIter<T>) -> Option<view T> {
+        let f = self.pred;
+        while self.index < self.len && self.ptr != (0 as u64) {
+            let idx = self.index;
+            self.index = idx + 1;
+            let elem = buf_ref::<T>(self.ptr, idx);
+            if f(elem) {
+                return Option::Some(elem);
+            }
+        }
+        return Option::None;
+    }
+
+    pub fn count(mut self: FilterIter<T>) -> i64 {
+        let f = self.pred;
+        let mut n = 0;
+        while self.index < self.len && self.ptr != (0 as u64) {
+            let elem = buf_ref::<T>(self.ptr, self.index);
+            self.index = self.index + 1;
+            if f(elem) {
+                n = n + 1;
+            }
+        }
+        return n;
+    }
+}
+
+impl<T> IterMut<T> {
+    pub fn next(self: &mut IterMut<T>) -> Option<mut view T> {
+        if self.index >= self.len || self.ptr == (0 as u64) {
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        return Option::Some(buf_ref_mut::<T>(self.ptr, idx));
+    }
+
+    pub fn count(mut self: IterMut<T>) -> i64 {
+        let mut n = 0;
+        while self.index < self.len && self.ptr != (0 as u64) {
+            self.index = self.index + 1;
+            n = n + 1;
+        }
+        return n;
+    }
+}
+
+impl<T> IntoIter<T> {
+    pub fn next(self: &mut IntoIter<T>) -> Option<T> {
+        if self.index >= self.len || self.ptr == (0 as u64) {
+            if self.ptr != (0 as u64) && self.cap > 0 {
+                let old_ptr = self.ptr;
+                let old_cap = self.cap;
+                alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap));
+                self.ptr = 0 as u64;
+                self.cap = 0;
+            }
+            return Option::None;
+        }
+        let idx = self.index;
+        self.index = idx + 1;
+        return Option::Some(buf_read::<T>(self.ptr, idx));
+    }
+
+    pub fn count(mut self: IntoIter<T>) -> i64 {
+        let rem = self.len - self.index;
+        self.index = self.len;
+        if self.ptr != (0 as u64) && self.cap > 0 {
+            let old_ptr = self.ptr;
+            let old_cap = self.cap;
+            alloc_deallocate(&mut self.alloc, old_ptr, layout_array::<T>(old_cap));
+            self.ptr = 0 as u64;
+            self.cap = 0;
+        }
+        if rem < 0 {
+            return 0;
+        }
+        return rem;
+    }
+}
+
 impl<T> Vec<T> {
+    /// Creates an empty `Vec<T>` backed by the system allocator.
+    pub fn new() -> Vec<T> {
+        return Vec {
+            ptr: 0 as u64,
+            len: 0,
+            cap: 0,
+            alloc: allocator_system(),
+        };
+    }
+
+    /// Creates an empty `Vec<T>` with pre-allocated capacity for at least `cap` elements.
+    pub fn with_capacity(cap: i64) -> Vec<T> {
+        let mut v: Vec<T> = Vec::new();
+        if cap > 0 {
+            v.reserve(cap);
+        }
+        return v;
+    }
+
+    pub fn len(self: &Vec<T>) -> i64 {
+        return self.len;
+    }
+
+    pub fn capacity(self: &Vec<T>) -> i64 {
+        return self.cap;
+    }
+
+    pub fn is_empty(self: &Vec<T>) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn reserve(self: &mut Vec<T>, additional: i64) -> bool {
+        if additional <= 0 {
+            return additional == 0;
+        }
+        let needed = self.len + additional;
+        if needed <= self.cap {
+            return true;
+        }
+        let mut new_cap = self.cap;
+        if new_cap == 0 {
+            new_cap = 4;
+        }
+        while new_cap < needed {
+            new_cap = new_cap * 2;
+        }
+        let old_ptr = self.ptr;
+        let old_lay = layout_array::<T>(self.cap);
+        let new_lay = layout_array::<T>(new_cap);
+        if !new_lay.valid {
+            return false;
+        }
+        let res = alloc_reallocate(&mut self.alloc, old_ptr, old_lay, new_lay);
+        if res.err != 0 {
+            return false;
+        }
+        self.ptr = res.ptr;
+        self.cap = new_cap;
+        return true;
+    }
+
+    pub fn push(self: &mut Vec<T>, value: T) -> bool {
+        if self.len == self.cap {
+            if !self.reserve(1) {
+                return false;
+            }
+        }
+        buf_write::<T>(self.ptr, self.len, value);
+        self.len = self.len + 1;
+        return true;
+    }
+
+    pub fn pop(self: &mut Vec<T>) -> Option<T> {
+        if self.len == 0 {
+            return Option::None;
+        }
+        self.len = self.len - 1;
+        return Option::Some(buf_read::<T>(self.ptr, self.len));
+    }
+
+    pub fn clear(self: &mut Vec<T>) {
+        self.len = 0;
+    }
+
     /// Borrows the element at `index` without cloning.
-    pub fn get(self: Vec<T>, index: i64) -> Option<view T> {
-        Option::None
+    pub fn get(self: &Vec<T>, index: i64) -> Option<view T> {
+        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+            return Option::None;
+        }
+        return Option::Some(buf_ref::<T>(self.ptr, index));
     }
 
     /// Exclusively borrows the element at `index` mutably without cloning.
-    pub fn get_mut(mut self: Vec<T>, index: i64) -> Option<mut view T> {
-        Option::None
+    pub fn get_mut(self: &mut Vec<T>, index: i64) -> Option<mut view T> {
+        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+            return Option::None;
+        }
+        return Option::Some(buf_ref_mut::<T>(self.ptr, index));
     }
 
     /// Explicit opt-in clone of the element at `index`.
-    pub fn get_cloned(self: Vec<T>, index: i64) -> Option<T> {
-        Option::None
+    pub fn get_cloned(self: &Vec<T>, index: i64) -> Option<T> {
+        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+            return Option::None;
+        }
+        return Option::Some(buf_read::<T>(self.ptr, index));
     }
 
     /// First-class lazy borrowing iterator yielding `view T`.
-    pub fn iter(self: Vec<T>) -> Iter<T> {
-        self.iter()
+    pub fn iter(self: &Vec<T>) -> Iter<T> {
+        return Iter {
+            ptr: self.ptr,
+            index: 0,
+            len: self.len,
+        };
     }
 
     /// Lazy mutable iterator yielding `mut view T`.
-    pub fn iter_mut(mut self: Vec<T>) -> IterMut<T> {
-        self.iter_mut()
+    pub fn iter_mut(self: &mut Vec<T>) -> IterMut<T> {
+        return IterMut {
+            ptr: self.ptr,
+            index: 0,
+            len: self.len,
+        };
     }
 
     /// Consuming (`move`) iterator yielding owned `T`.
     pub fn into_iter(move self: Vec<T>) -> IntoIter<T> {
-        self.into_iter()
+        return IntoIter {
+            ptr: self.ptr,
+            index: 0,
+            len: self.len,
+            cap: self.cap,
+            alloc: self.alloc,
+        };
     }
 
     /// In-place mutating filter without cloning retained elements.
-    pub fn retain(mut self: Vec<T>, pred: fn(view T) -> bool) {
-        let _ = pred
+    pub fn retain(self: &mut Vec<T>, pred: fn(view T) -> bool) {
+        let mut write_idx = 0;
+        let mut read_idx = 0;
+        while read_idx < self.len {
+            let elem = buf_ref::<T>(self.ptr, read_idx);
+            if pred(elem) {
+                if write_idx != read_idx {
+                    let moved = buf_read::<T>(self.ptr, read_idx);
+                    buf_write::<T>(self.ptr, write_idx, moved);
+                }
+                write_idx = write_idx + 1;
+            }
+            read_idx = read_idx + 1;
+        }
+        self.len = write_idx;
     }
 
     /// Explicit opt-in cloning filter returning a new `Vec<T>`.
-    pub fn filter_cloned(self: Vec<T>, pred: fn(view T) -> bool) -> Vec<T> {
-        let _ = pred
-        Vec::new()
+    pub fn filter_cloned(self: &Vec<T>, pred: fn(view T) -> bool) -> Vec<T> {
+        let mut out: Vec<T> = Vec::new();
+        let mut i = 0;
+        while i < self.len {
+            let elem = buf_ref::<T>(self.ptr, i);
+            if pred(elem) {
+                out.push(buf_read::<T>(self.ptr, i));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Explicitly frees the backing heap buffer.
+    pub fn free(move self: Vec<T>) {
+        if self.ptr != (0 as u64) && self.cap > 0 {
+            let mut a = self.alloc;
+            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+        }
     }
 }

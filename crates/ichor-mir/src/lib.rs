@@ -309,6 +309,63 @@ pub enum Terminator {
     Trap,
 }
 
+fn resolve_named_type_for_mir(name: &str) -> Type {
+    match name {
+        "i8" => Type::I8,
+        "u8" => Type::U8,
+        "i16" => Type::I16,
+        "u16" => Type::U16,
+        "i32" => Type::I32,
+        "u32" => Type::U32,
+        "i64" => Type::I64,
+        "u64" => Type::U64,
+        "f32" => Type::F32,
+        "f64" => Type::F64,
+        "bool" => Type::Bool,
+        "char" => Type::Char,
+        "str" => Type::Str,
+        other => Type::Struct(other.to_string()),
+    }
+}
+
+fn resolve_type_expr_for_mir(te: &TypeExpr) -> Type {
+    match &te.kind {
+        TypeExprKind::Named(n) => resolve_named_type_for_mir(n),
+        TypeExprKind::Unit => Type::Unit,
+        TypeExprKind::Ref { mutable, inner } => Type::Ref {
+            mutable: *mutable,
+            inner: Box::new(resolve_type_expr_for_mir(inner)),
+        },
+        TypeExprKind::RawPtr { mutable, inner } => Type::RawPtr {
+            mutable: *mutable,
+            inner: Box::new(resolve_type_expr_for_mir(inner)),
+        },
+        TypeExprKind::Box(inner) => Type::Box(Box::new(resolve_type_expr_for_mir(inner))),
+        TypeExprKind::Slice(inner) => Type::Slice(Box::new(resolve_type_expr_for_mir(inner))),
+        TypeExprKind::Array { elem, len } => Type::Array {
+            elem: Box::new(resolve_type_expr_for_mir(elem)),
+            len: *len,
+        },
+        TypeExprKind::Simd { elem, lanes } => Type::Simd {
+            elem: Box::new(resolve_type_expr_for_mir(elem)),
+            lanes: *lanes,
+        },
+        TypeExprKind::Tuple(elems) => {
+            Type::Tuple(elems.iter().map(resolve_type_expr_for_mir).collect())
+        }
+        TypeExprKind::FnPtr { params, ret } => Type::FnPtr {
+            params: params.iter().map(resolve_type_expr_for_mir).collect(),
+            ret: Box::new(
+                ret.as_ref()
+                    .map(|r| resolve_type_expr_for_mir(r))
+                    .unwrap_or(Type::Unit),
+            ),
+            effects: Vec::new(),
+        },
+        _ => Type::I64,
+    }
+}
+
 fn align_up(offset: usize, align: usize) -> usize {
     let a = align.max(1);
     (offset + a - 1) & !(a - 1)
@@ -318,6 +375,9 @@ fn align_up(offset: usize, align: usize) -> usize {
 /// Shared by all native backends so memory layout is identical across Cranelift and LLVM.
 pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayout {
     match ty {
+        Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)) => {
+            TypeLayout { size: 16, align: 8 }
+        }
         Type::I64
         | Type::U64
         | Type::F64
@@ -1917,19 +1977,20 @@ impl<'a> MirBuilder<'a> {
                     Operand::Copy(Place::Local(tmp))
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
                 if callee == "size_of" || callee == "align_of" {
-                    let type_name = match &args[0].kind {
-                        ExprKind::Ident(n) => n.as_str(),
-                        _ => "",
-                    };
-                    let target_ty = match type_name {
-                        "i64" => Type::I64,
-                        "i32" => Type::I32,
-                        "u64" => Type::U64,
-                        "f64" => Type::F64,
-                        "bool" => Type::Bool,
-                        other => Type::Struct(other.to_string()),
+                    let target_ty = if let Some(ta) = type_args.first() {
+                        resolve_type_expr_for_mir(ta)
+                    } else {
+                        let type_name = match args.first().map(|a| &a.kind) {
+                            Some(ExprKind::Ident(n)) => n.as_str(),
+                            _ => "",
+                        };
+                        resolve_named_type_for_mir(type_name)
                     };
                     let tl = layout_of(&target_ty, self.layouts);
                     let val = if callee == "size_of" { tl.size } else { tl.align };

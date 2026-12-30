@@ -1146,3 +1146,188 @@ fn main() {
         fast_asm
     );
 }
+
+#[test]
+fn test_simd_c_backend_portable_execution() {
+    let src = r#"
+fn kernel_f32x8(a: &[f32; 16], b: &[f32; 16], out: &mut [f32; 16]) -> f32 {
+    let va = Simd<f32, 8>::load(a, 0);
+    let vb = Simd<f32, 8>::load(b, 0);
+    let vc = Simd<f32, 8>::splat(2.0);
+    let vf = simd_fma(va, vb, vc);
+    let sum_v = vf + va - Simd<f32, 8>::splat(1.0);
+    simd_store(out, 0, sum_v);
+
+    let rev = simd_shuffle(va, vb, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let lane0 = simd_extract(rev, 0);
+    let upd = simd_insert(rev, 0, lane0 + 1.0);
+    simd_store(out, 8, upd);
+
+    let mask = simd_gt(va, Simd<f32, 8>::splat(4.0));
+    let selected = simd_select(mask, va, Simd<f32, 8>::splat(0.0));
+    let rsum = simd_reduce_add(selected);
+    let rmin = simd_reduce_min(va);
+    let rmax = simd_reduce_max(va);
+
+    let mut bonus = 0.0 as f32;
+    if simd_any(mask) && !simd_all(mask) {
+        bonus = simd_bitmask(mask) as f32;
+    }
+    return rsum + rmin + rmax + bonus;
+}
+
+fn kernel_u8x16(buf: &[u8; 16], out: &mut [u8; 16]) -> i64 {
+    let v = Simd<u8, 16>::load(buf, 0);
+    let inc = v + Simd<u8, 16>::splat(1);
+    simd_store(out, 0, inc);
+    let bits = simd_bitmask(simd_eq(v, Simd<u8, 16>::splat(7)));
+    return (simd_reduce_add(inc) as i64) + (bits as i64);
+}
+
+fn main() {
+    let a: [f32; 16] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let b: [f32; 16] = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut out_f = [0.0 as f32; 16];
+    let rf = kernel_f32x8(&a, &b, &mut out_f);
+    println_i64(rf as i64);
+    println_i64(out_f[0] as i64);
+    println_i64(out_f[8] as i64);
+
+    let mut ub = [2 as u8; 16];
+    ub[0] = 7;
+    ub[3] = 7;
+    let mut uout = [0 as u8; 16];
+    // inc: 14*3 + 2*8 = 58; bits = (1<<0)|(1<<3) = 9 => 67
+    println_i64(kernel_u8x16(&ub, &mut uout));
+}
+"#;
+    let (code, stdout) = build_and_run(
+        src,
+        "simd_c_portable",
+        CompileOptions {
+            backend: Backend::C,
+            opt_level: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "275\n4\n9\n67\n");
+}
+
+#[test]
+fn test_simd_dynamic_slice_heap_load_store_both_backends() {
+    let src = r#"
+import std::alloc::allocator;
+
+fn main() {
+    let mut alloc = allocator_system();
+    let lay = layout_array_u8(24);
+    let res = alloc_allocate_zeroed(&mut alloc, lay);
+    if res.err != 0 {
+        panic();
+    }
+    let mut i = 0;
+    while i < 24 {
+        buf_write_u8(res.ptr, i, i + 1);
+        i = i + 1;
+    }
+    // Unaligned offset 3 into a 24-byte heap-backed dynamic slice
+    let s = buf_as_slice_u8(res.ptr, 24);
+    let v = Simd<u8, 16>::load(s, 3);
+    let doubled = v + v;
+    let sm = buf_as_slice_u8_mut(res.ptr, 24);
+    simd_store(sm, 3, doubled);
+
+    // Byte 3 was 4 -> now 8; byte 18 was 19 -> now 38; byte 2 unchanged (3)
+    println_i64(buf_read_u8(res.ptr, 2));
+    println_i64(buf_read_u8(res.ptr, 3));
+    println_i64(buf_read_u8(res.ptr, 18));
+    println_i64(buf_read_u8(res.ptr, 19));
+    alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(24));
+}
+"#;
+    let src_file = temp_path("simd_dyn_slice", "ichor");
+    std::fs::write(&src_file, src).expect("write temp ichor file");
+    for (label, backend) in [("c", Backend::C), ("llvm", Backend::Llvm)] {
+        let bin = temp_path(&format!("simd_dyn_slice_{}", label), "");
+        compile_file(
+            &src_file,
+            &CompileOptions {
+                backend,
+                opt_level: 2,
+                output_path: Some(bin.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|diags| {
+            panic!("dynamic slice SIMD compile failed on {}: {:#?}", label, diags)
+        });
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("execute dynamic slice SIMD binary");
+        let _ = std::fs::remove_file(&bin);
+        assert!(
+            out.status.success(),
+            "dynamic slice SIMD failed on backend {}: {:?}",
+            label,
+            out.status
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout, "3\n8\n38\n20\n",
+            "unexpected dynamic slice SIMD output on backend {}",
+            label
+        );
+    }
+    let _ = std::fs::remove_file(&src_file);
+}
+
+#[test]
+fn test_simd_dynamic_slice_oob_traps_both_backends() {
+    let src = r#"
+import std::alloc::allocator;
+
+fn trigger_oob(ptr: u64, len: i64, off: i64) -> i64 {
+    let s = buf_as_slice_u8(ptr, len);
+    let v = Simd<u8, 16>::load(s, off);
+    return simd_reduce_add(v) as i64;
+}
+
+fn main() {
+    let mut alloc = allocator_system();
+    let lay = layout_array_u8(20);
+    let res = alloc_allocate_zeroed(&mut alloc, lay);
+    // off=5 + 16 = 21 > 20 => must trap!
+    let x = trigger_oob(res.ptr, 20, 5);
+    println_i64(x);
+    alloc_deallocate(&mut alloc, res.ptr, layout_array_u8(20));
+}
+"#;
+    let src_file = temp_path("simd_dyn_oob", "ichor");
+    std::fs::write(&src_file, src).expect("write temp OOB ichor file");
+    for (label, backend) in [("c", Backend::C), ("llvm", Backend::Llvm)] {
+        let bin = temp_path(&format!("simd_dyn_oob_{}", label), "");
+        compile_file(
+            &src_file,
+            &CompileOptions {
+                backend,
+                opt_level: 1,
+                output_path: Some(bin.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|diags| panic!("compile OOB test on {} failed: {:#?}", label, diags));
+        let out = Command::new(&bin)
+            .output_retry()
+            .expect("execute OOB binary");
+        let _ = std::fs::remove_file(&bin);
+        assert!(
+            !out.status.success(),
+            "expected dynamic slice SIMD OOB load to trap on backend {}, but exited with {:?}",
+            label,
+            out.status
+        );
+    }
+    let _ = std::fs::remove_file(&src_file);
+}
+

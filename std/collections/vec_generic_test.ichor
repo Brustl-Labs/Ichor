@@ -50,5 +50,81 @@ fn check_vec_and_map_apis(mut items: Vec<Item>, mut lookup: Map<i64, Item>) -> i
         consumed += 1
     }
 
+    items.free()
+    lookup.free()
+
     enabled_count + key_count + val_count + total_weight + consumed
+}
+
+fn main() {
+    let mut items: Vec<Item> = Vec::new();
+    items.push(Item { id: 1, weight: 10, enabled: true });
+    items.push(Item { id: 2, weight: 20, enabled: false });
+    items.push(Item { id: 3, weight: 30, enabled: true });
+
+    // Verify get / get_mut / get_cloned mutate and read real heap storage
+    match items.get_mut(0) {
+        Option::Some(it) => {
+            it.weight = 15;
+        }
+        Option::None => {
+            panic();
+        }
+    }
+    match items.get(0) {
+        Option::Some(it) => {
+            if it.weight != 15 {
+                panic();
+            }
+        }
+        Option::None => {
+            panic();
+        }
+    }
+    match items.get_cloned(2) {
+        Option::Some(it) => {
+            if it.id != 3 || it.weight != 30 {
+                panic();
+            }
+        }
+        Option::None => {
+            panic();
+        }
+    }
+
+    let mut lookup: Map<i64, Item> = Map::new();
+    lookup.insert(1, Item { id: 101, weight: 100, enabled: true });
+    lookup.insert(2, Item { id: 102, weight: 200, enabled: false });
+    lookup.insert(3, Item { id: 103, weight: 300, enabled: true });
+
+    // Verify Map get_mut mutates in place
+    match lookup.get_mut(1) {
+        Option::Some(v) => {
+            v.weight = 110;
+        }
+        Option::None => {
+            panic();
+        }
+    }
+    match lookup.get(1) {
+        Option::Some(v) => {
+            if v.weight != 110 {
+                panic();
+            }
+        }
+        Option::None => {
+            panic();
+        }
+    }
+
+    // enabled_count = 2
+    // key_count = 3
+    // val_count = 3
+    // total_weight = (1 + 110) + (3 + 300) = 414
+    // consumed = 2
+    // total = 2 + 3 + 3 + 414 + 2 = 424
+    let score = check_vec_and_map_apis(items, lookup);
+    if score != 424 {
+        panic();
+    }
 }
