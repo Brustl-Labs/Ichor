@@ -3861,4 +3861,17 @@ mod tests {
         }
         assert!(fail_count >= 10, "expected >=10 negative spec fixtures, got {}", fail_count);
     }
+
+    #[test]
+    fn parses_escaped_multibyte_utf8_string_literal() {
+        // Regression for Issue #75: ensure lexer + parser handle escaped multibyte UTF-8 without panicking.
+        let src = "fn main() { let s = \"\\é\"; let t = \"\\🦀\"; }";
+        let tokens = lex(src).expect("should lex cleanly");
+        let prog = parse(&tokens).expect("should parse cleanly");
+        assert_eq!(prog.items.len(), 1);
+
+        // Bare escaped multibyte UTF-8 string literal (exact minimized fuzz_parser regression)
+        let bare_tokens = lex("\"\\é\"").expect("should lex bare string cleanly");
+        let _ = parse(&bare_tokens);
+    }
 }
