@@ -709,3 +709,166 @@ fn cli_default_dev_release_and_override_profiles() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn native_backend_target_validation_and_auto_fallback() {
+    use ichor_driver::{
+        compile_source, native_host_supported, select_backend_for_target,
+        validate_native_target_for_arch_os, Backend, CodegenOptions, CompileOptions, EmitKind,
+    };
+
+    let fib_rec_src = "\
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+fn main() -> i64 {
+    println_i64(fib(10));
+    return 0;
+}
+";
+
+    let f64_src = "\
+fn main() -> i64 {
+    let x: f64 = 1.5 + 2.5;
+    println_f64(x);
+    return 0;
+}
+";
+
+    // Lower pure i64 fib_rec through the full frontend to MIR and validate target dispatch
+    // for ARM64 Linux/Android and other non-x86_64 Linux targets.
+    let tokens = ichor_lexer::lex(fib_rec_src).expect("lex fib_rec");
+    let ast = ichor_parser::parse(&tokens).expect("parse fib_rec");
+    let typed = ichor_typeck::check_program(&ast).expect("typeck fib_rec");
+    let mir = ichor_mir::lower_program(&ast, &typed);
+
+    let native_opts = CodegenOptions {
+        backend: Backend::Native,
+        ..CodegenOptions::default()
+    };
+    let auto_opts = CodegenOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        ..CodegenOptions::default()
+    };
+
+    for (arch, os) in [
+        ("aarch64", "linux"),
+        ("aarch64", "android"),
+        ("x86_64", "macos"),
+        ("x86_64", "windows"),
+    ] {
+        let target_err = validate_native_target_for_arch_os(arch, os)
+            .expect_err("non-x86_64 Linux target must fail native validation");
+        assert_eq!(target_err.code, "E0400");
+
+        let dispatch_err = select_backend_for_target(&mir, &native_opts, arch, os)
+            .expect_err("Backend::Native must reject unsupported target before MIR eligibility");
+        assert_eq!(dispatch_err.code, "E0400");
+        assert_ne!(
+            dispatch_err.code, "E0410",
+            "pure i64 fib_rec must never report misleading E0410 on {}-{}",
+            arch, os
+        );
+        assert!(
+            dispatch_err.message.contains("x86_64") && dispatch_err.message.contains("Linux"),
+            "expected x86_64 Linux explanation, got: {}",
+            dispatch_err.message
+        );
+        for alt in [
+            "--backend=auto",
+            "--backend=cranelift",
+            "--backend=llvm",
+            "--backend=c",
+        ] {
+            assert!(
+                dispatch_err.message.contains(alt),
+                "expected alternative `{}` in diagnostic: {}",
+                alt,
+                dispatch_err.message
+            );
+        }
+
+        // `--backend=auto` must continue to fall back cleanly to Cranelift on ARM64 / non-x86_64 Linux
+        assert_eq!(
+            select_backend_for_target(&mir, &auto_opts, arch, os)
+                .expect("Backend::Auto must fall back cleanly"),
+            Backend::Cranelift
+        );
+    }
+
+    // End-to-end driver verification on the current host target
+    let base = fresh_dir("native_target_validation");
+    let fib_bin = base.join("fib_rec_bin");
+
+    if native_host_supported() {
+        let res = compile_source(
+            fib_rec_src,
+            &CompileOptions {
+                backend: Backend::Native,
+                opt_level: 0,
+                emit: EmitKind::Binary,
+                output_path: Some(fib_bin.clone()),
+                ..CompileOptions::default()
+            },
+        )
+        .expect("pure i64 fib_rec should compile with --backend=native on x86_64 Linux");
+        assert_eq!(res.backend_used, Some(Backend::Native));
+        let run = Command::new(&fib_bin).output_retry().expect("run fib_rec");
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "55");
+
+        // Genuine native-backend ABI/type eligibility failure on x86_64 Linux still reports E0410
+        let f64_bin = base.join("f64_native_bin");
+        let diags = compile_source(
+            f64_src,
+            &CompileOptions {
+                backend: Backend::Native,
+                opt_level: 0,
+                emit: EmitKind::Binary,
+                output_path: Some(f64_bin),
+                ..CompileOptions::default()
+            },
+        )
+        .expect_err("f64 program should fail native codegen on x86_64 Linux");
+        assert_eq!(
+            diags[0].code, "E0410",
+            "expected genuine E0410 for f64 on x86_64 Linux, got: {:?}",
+            diags
+        );
+    } else {
+        let diags = compile_source(
+            fib_rec_src,
+            &CompileOptions {
+                backend: Backend::Native,
+                opt_level: 0,
+                emit: EmitKind::Binary,
+                output_path: Some(fib_bin.clone()),
+                ..CompileOptions::default()
+            },
+        )
+        .expect_err("Backend::Native must fail on non-x86_64 Linux host");
+        assert_eq!(diags[0].code, "E0400");
+        assert!(diags[0].message.contains("x86_64"));
+        assert!(diags[0].message.contains("Linux"));
+        assert!(!fib_bin.exists());
+
+        let auto_res = compile_source(
+            fib_rec_src,
+            &CompileOptions {
+                backend: Backend::Auto,
+                opt_level: 0,
+                emit: EmitKind::Binary,
+                output_path: Some(fib_bin.clone()),
+                ..CompileOptions::default()
+            },
+        )
+        .expect("Backend::Auto must fall back cleanly on non-x86_64 Linux host");
+        assert_eq!(auto_res.backend_used, Some(Backend::Cranelift));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+

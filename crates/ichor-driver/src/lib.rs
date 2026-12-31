@@ -40,7 +40,9 @@ pub use ichor_codegen::{
     compile_module_to_object, cranelift_supports_mir, default_link_threads,
     discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
     link_module_artifacts_to_file, link_objects_via_cranelift, mir_uses_c_runtime_intrinsics,
-    native_supports_mir, parse_target_feature, resolve_linker, retry_on_etxtbsy, Backend,
+    native_host_supported, native_supports_mir, native_supports_target_arch_os,
+    parse_target_feature, resolve_linker, retry_on_etxtbsy, select_backend_for_target,
+    validate_native_target, validate_native_target_for_arch_os, Backend,
     CodegenOptions, CodegenResult, ExecCommandExt, ExternalFnSig, LinkOptions, LinkerKind, LtoMode,
     NativeModuleArtifact, PgoMode, ResolvedLinker, SanitizerMode, TargetConfig, TargetPlatform,
     DEFAULT_ETXTBSY_MAX_ATTEMPTS, LINKER_ENV_VAR,
@@ -2112,12 +2114,15 @@ pub(crate) fn compile_file_with_graph(
         if let Some(ref spec) = effective_linker {
             resolve_linker(Some(spec.as_str())).map_err(|d| vec![d])?;
         }
+        if options.backend == Backend::Native {
+            validate_native_target().map_err(|d| vec![d])?;
+        }
     }
 
     // Module-level incremental cache path for `--dev --cache`:
     // Prefer incremental `native-elf64` (in-process linking, 0ms link) on Linux x86_64
     // when no explicit linker override is set, falling back cleanly to incremental Cranelift `.o`.
-    let can_try_incremental_native = cfg!(all(target_arch = "x86_64", target_os = "linux"))
+    let can_try_incremental_native = native_host_supported()
         && options.emit == EmitKind::Binary
         && options.cache_dir.is_some()
         && !options.test_mode
@@ -3630,6 +3635,17 @@ pub fn compile_source(
     let mut timings = PhaseTimings::default();
 
     let effective_linker = resolve_effective_linker_override(options.linker.as_deref(), None);
+
+    // Validate explicit linker overrides and `--backend=native` target support upfront
+    // so unsupported targets fail early with E0400 instead of misleading E0410 errors.
+    if options.emit == EmitKind::Binary {
+        if let Some(ref spec) = effective_linker {
+            resolve_linker(Some(spec.as_str())).map_err(|d| vec![d])?;
+        }
+        if options.backend == Backend::Native {
+            validate_native_target().map_err(|d| vec![d])?;
+        }
+    }
 
     // Check content-addressed incremental binary cache if configured
     if options.emit == EmitKind::Binary {

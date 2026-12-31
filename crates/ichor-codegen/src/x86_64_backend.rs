@@ -207,11 +207,70 @@ fn is_aggregate_ty(ty: &Type) -> bool {
     matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Array { .. })
 }
 
-/// Returns true if the direct x86_64 ELF64 backend can natively compile this MIR program.
+/// Returns true if the given target architecture and OS are supported by the direct
+/// native ELF64 backend (`x86_64` Linux only).
+pub fn is_supported_target_arch_os(arch: &str, os: &str) -> bool {
+    arch == "x86_64" && os == "linux"
+}
+
+/// Returns true if the current host architecture and OS are supported by the direct
+/// native ELF64 backend.
+pub fn is_host_supported() -> bool {
+    is_supported_target_arch_os(std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// Validates that the given target architecture and OS are supported by `--backend=native`,
+/// returning `E0400` with a clear diagnostic and alternative backend suggestions otherwise.
+pub fn validate_target_for_arch_os(arch: &str, os: &str) -> Result<(), Diagnostic> {
+    if is_supported_target_arch_os(arch, os) {
+        return Ok(());
+    }
+    Err(Diagnostic::error(
+        "E0400",
+        format!(
+            "`--backend=native` currently only supports `x86_64` Linux targets (current target: `{}-{}`); use `--backend=auto`, `--backend=cranelift`, `--backend=llvm`, or `--backend=c` instead",
+            arch, os
+        ),
+        Span::dummy(),
+    ))
+}
+
+/// Validates that the current host target is supported by `--backend=native`.
+pub fn validate_host_target() -> Result<(), Diagnostic> {
+    validate_target_for_arch_os(std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// Validates target architecture/OS first, then MIR feature/ABI eligibility for the
+/// direct x86_64 ELF64 backend. Ensures `E0410` is only emitted on supported `x86_64`
+/// Linux targets for genuine MIR/ABI eligibility failures.
+pub fn validate_program_for_target(
+    mir: &MirProgram,
+    arch: &str,
+    os: &str,
+) -> Result<(), Diagnostic> {
+    validate_target_for_arch_os(arch, os)?;
+    if !supports_program_mir(mir) {
+        return Err(Diagnostic::error(
+            "E0410",
+            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
+            Span::dummy(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true if the direct x86_64 ELF64 backend can natively compile this MIR program
+/// on the current host target.
 pub fn supports_program(mir: &MirProgram) -> bool {
-    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+    if !is_host_supported() {
         return false;
     }
+    supports_program_mir(mir)
+}
+
+/// Returns true if this MIR program's types, ABI, and operations are supported by the
+/// direct x86_64 ELF64 backend (independent of host architecture/OS).
+pub fn supports_program_mir(mir: &MirProgram) -> bool {
     if !mir.statics.is_empty() || !mir.extern_fns.is_empty() {
         return false;
     }
@@ -454,13 +513,7 @@ pub fn emit_elf64_bytes_with_options(
     mir: &MirProgram,
     overflow_checks: bool,
 ) -> Result<Vec<u8>, Diagnostic> {
-    if !supports_program(mir) {
-        return Err(Diagnostic::error(
-            "E0410",
-            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
-            Span::dummy(),
-        ));
-    }
+    validate_program_for_target(mir, std::env::consts::ARCH, std::env::consts::OS)?;
     let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") else {
         return Err(Diagnostic::error(
             "E0411",
@@ -666,13 +719,7 @@ pub fn emit_elf64_relocatable_with_eco(
     mir: &MirProgram,
     overflow_checks: bool,
 ) -> Result<Vec<u8>, Diagnostic> {
-    if !supports_program(mir) {
-        return Err(Diagnostic::error(
-            "E0410",
-            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
-            Span::dummy(),
-        ));
-    }
+    validate_program_for_target(mir, std::env::consts::ARCH, std::env::consts::OS)?;
     let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") else {
         return Err(Diagnostic::error(
             "E0411",
@@ -1032,13 +1079,7 @@ pub fn compile_module_artifact(
     mir: &MirProgram,
     overflow_checks: bool,
 ) -> Result<NativeModuleArtifact, Diagnostic> {
-    if !supports_program(mir) {
-        return Err(Diagnostic::error(
-            "E0410",
-            "program uses features (e.g. f64 or >8B by-value structs) not yet supported by the direct x86_64 backend; use `--backend=c`",
-            Span::dummy(),
-        ));
-    }
+    validate_program_for_target(mir, std::env::consts::ARCH, std::env::consts::OS)?;
 
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
@@ -5563,5 +5604,102 @@ mod tests {
             )],
         );
         assert!(!supports_program(&with_nonlocal_array_init));
+    }
+
+    #[test]
+    fn validate_target_accepts_only_x86_64_linux() {
+        assert!(is_supported_target_arch_os("x86_64", "linux"));
+        assert!(validate_target_for_arch_os("x86_64", "linux").is_ok());
+
+        for (arch, os) in [
+            ("aarch64", "linux"),
+            ("aarch64", "android"),
+            ("x86_64", "macos"),
+            ("x86_64", "windows"),
+            ("x86_64", "android"),
+            ("riscv64", "linux"),
+        ] {
+            assert!(!is_supported_target_arch_os(arch, os));
+            let diag = validate_target_for_arch_os(arch, os)
+                .expect_err("non-x86_64/non-linux target must be rejected");
+            assert_eq!(diag.code, "E0400", "expected E0400 for {}-{}", arch, os);
+            assert!(
+                diag.message.contains("x86_64") && diag.message.contains("Linux"),
+                "message should state x86_64 Linux requirement: {}",
+                diag.message
+            );
+            assert!(
+                diag.message.contains(&format!("{}-{}", arch, os)),
+                "message should include current target {}-{}: {}",
+                arch,
+                os,
+                diag.message
+            );
+            for alt in ["--backend=auto", "--backend=cranelift", "--backend=llvm", "--backend=c"] {
+                assert!(
+                    diag.message.contains(alt),
+                    "message should suggest {}: {}",
+                    alt,
+                    diag.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_program_for_target_reports_e0400_before_e0410_on_unsupported_targets() {
+        let pure_i64_mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::I64,
+                vec![make_local(0, "_ret", Type::I64)],
+                vec![make_bb(
+                    0,
+                    vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::ConstInt(55, Type::I64)),
+                    )],
+                    Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                )],
+            )],
+        );
+        let f64_mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![make_local(0, "x", Type::F64)],
+                vec![make_bb(
+                    0,
+                    vec![MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::ConstFloat(1.5, Type::F64)),
+                    )],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        // Supported target: pure i64 succeeds, f64 emits genuine E0410
+        assert!(validate_program_for_target(&pure_i64_mir, "x86_64", "linux").is_ok());
+        let f64_diag = validate_program_for_target(&f64_mir, "x86_64", "linux")
+            .expect_err("f64 must fail with E0410 on x86_64 linux");
+        assert_eq!(f64_diag.code, "E0410");
+
+        // Unsupported targets (including aarch64 Linux/Android): both pure i64 and f64 fail early with E0400, never E0410
+        for (arch, os) in [
+            ("aarch64", "linux"),
+            ("aarch64", "android"),
+            ("x86_64", "macos"),
+            ("x86_64", "windows"),
+        ] {
+            let diag_i64 = validate_program_for_target(&pure_i64_mir, arch, os)
+                .expect_err("pure i64 must fail with E0400 on unsupported target");
+            assert_eq!(diag_i64.code, "E0400");
+            assert_ne!(diag_i64.code, "E0410");
+
+            let diag_f64 = validate_program_for_target(&f64_mir, arch, os)
+                .expect_err("f64 must still fail with E0400 before MIR eligibility on unsupported target");
+            assert_eq!(diag_f64.code, "E0400");
+        }
     }
 }
