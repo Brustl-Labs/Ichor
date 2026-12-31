@@ -2541,6 +2541,8 @@ impl<'a> FnEmitter<'a> {
                 params: Vec::new(),
                 ret: Box::new(Type::Unit),
                 effects: Vec::new(),
+                is_unsafe: false,
+                is_extern: false,
             },
             Operand::Unit => Type::Unit,
             Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => self
@@ -4220,6 +4222,8 @@ impl<'a> FnEmitter<'a> {
                     params: Vec::new(),
                     ret: Box::new(Type::Unit),
                     effects: Vec::new(),
+                    is_unsafe: false,
+                    is_extern: false,
                 },
             ),
             Operand::Unit => ("0".to_string(), Type::Unit),

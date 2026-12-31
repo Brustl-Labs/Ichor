@@ -349,8 +349,13 @@ impl BinWriter {
                 self.write_u8(11);
                 self.write_type_expr(inner);
             }
-            TypeExprKind::FnPtr { params, ret } => {
+            TypeExprKind::FnPtr {
+                is_unsafe,
+                params,
+                ret,
+            } => {
                 self.write_u8(12);
+                self.write_bool(*is_unsafe);
                 self.write_u32(params.len() as u32);
                 for p in params {
                     self.write_type_expr(p);
@@ -950,6 +955,7 @@ impl<'a> BinReader<'a> {
             }
             11 => TypeExprKind::Slice(Box::new(self.read_type_expr(depth + 1)?)),
             12 => {
+                let is_unsafe = self.read_bool()?;
                 let count = self.read_u32()? as usize;
                 let mut params = Vec::with_capacity(count.min(64));
                 for _ in 0..count {
@@ -965,7 +971,11 @@ impl<'a> BinReader<'a> {
                         )))
                     }
                 };
-                TypeExprKind::FnPtr { params, ret }
+                TypeExprKind::FnPtr {
+                    is_unsafe,
+                    params,
+                    ret,
+                }
             }
             other => {
                 return Err(CacheLoadError::CorruptData(format!(
@@ -1859,6 +1869,7 @@ mod tests {
 
         let fn_ptr_with_ret = TypeExpr {
             kind: TypeExprKind::FnPtr {
+                is_unsafe: false,
                 params: vec![named_ty("i32", Span::new(50, 53)), slice_ty.clone()],
                 ret: Some(Box::new(tuple_ty.clone())),
             },
@@ -1867,6 +1878,7 @@ mod tests {
 
         let fn_ptr_no_ret = TypeExpr {
             kind: TypeExprKind::FnPtr {
+                is_unsafe: true,
                 params: vec![named_ty("bool", Span::new(71, 75))],
                 ret: None,
             },

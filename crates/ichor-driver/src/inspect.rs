@@ -237,11 +237,16 @@ fn format_type_expr(ty: &TypeExpr) -> String {
             format!("({})", elem_strs.join(", "))
         }
         TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr {
+            is_unsafe,
+            params,
+            ret,
+        } => {
             let pstrs: Vec<String> = params.iter().map(format_type_expr).collect();
+            let prefix = if *is_unsafe { "unsafe " } else { "" };
             match ret {
-                Some(r) => format!("fn({}) -> {}", pstrs.join(", "), format_type_expr(r)),
-                None => format!("fn({})", pstrs.join(", ")),
+                Some(r) => format!("{}fn({}) -> {}", prefix, pstrs.join(", "), format_type_expr(r)),
+                None => format!("{}fn({})", prefix, pstrs.join(", ")),
             }
         }
         TypeExprKind::Error => "<error>".to_string(),

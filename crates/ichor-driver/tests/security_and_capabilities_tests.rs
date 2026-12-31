@@ -1670,4 +1670,274 @@ fn pure_work() -> i64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// =========================================================================
+// FnPtr safety qualifiers, indirect/method/effect call & closure guards
+// =========================================================================
+
+#[test]
+fn rejects_unsafe_and_extern_fnptr_calls_and_coercions() {
+    // 1. Local FnPtr variable holding an `unsafe fn` called outside `unsafe` -> E0402
+    let unsafe_fnptr_call = r#"
+// SAFETY-REVIEW: negative test fixture verifying E0402 on indirect unsafe fn pointer call
+unsafe fn danger(x: i64) -> i64 { return x + 1; }
+fn main() -> i64 {
+    let f = danger;
+    return f(41);
+}
+"#;
+    let diags = check_source(unsafe_fnptr_call).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for local unsafe FnPtr call, got: {:?}",
+        diags
+    );
+
+    // 2. Local FnPtr variable holding an `extern "C"` fn called outside `unsafe` -> E0403
+    let extern_fnptr_call = r#"
+// SAFETY-REVIEW: negative test fixture verifying E0403 on indirect extern fn pointer call
+extern "C" { fn abs(x: i32) -> i32; }
+fn main() -> i64 {
+    let f = abs;
+    return f(-5) as i64;
+}
+"#;
+    let diags = check_source(extern_fnptr_call).expect_err("expected E0403");
+    assert!(
+        diags.iter().any(|d| d.code == "E0403"),
+        "expected E0403 for local extern FnPtr call, got: {:?}",
+        diags
+    );
+
+    // 3. CallExpr `(get_danger())(41)` outside `unsafe` -> E0402
+    let callexpr_unsafe = r#"
+// SAFETY-REVIEW: negative test fixture verifying E0402 on CallExpr unsafe fn pointer call
+unsafe fn danger(x: i64) -> i64 { return x + 1; }
+// SAFETY-REVIEW: negative test fixture using unsafe fn pointer return type
+fn get_danger() -> unsafe fn(i64) -> i64 { return danger; }
+fn main() -> i64 {
+    return (get_danger())(41);
+}
+"#;
+    let diags = check_source(callexpr_unsafe).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for CallExpr unsafe FnPtr call, got: {:?}",
+        diags
+    );
+
+    // 4. Unsafe-to-safe FnPtr coercion rejected with E0205 / E0226
+    let unsafe_to_safe_let = r#"
+// SAFETY-REVIEW: negative test fixture verifying unsafe-to-safe FnPtr coercion is rejected
+unsafe fn danger(x: i64) -> i64 { return x + 1; }
+fn main() -> i64 {
+    let f: fn(i64) -> i64 = danger;
+    return f(1);
+}
+"#;
+    let diags = check_source(unsafe_to_safe_let).expect_err("expected E0205");
+    assert!(
+        diags.iter().any(|d| d.code == "E0205"),
+        "expected E0205 for unsafe-to-safe FnPtr let coercion, got: {:?}",
+        diags
+    );
+
+    let extern_to_safe_arg = r#"
+// SAFETY-REVIEW: negative test fixture verifying extern-to-safe FnPtr arg coercion is rejected
+extern "C" { fn abs(x: i32) -> i32; }
+fn invoke(f: fn(i32) -> i32) -> i32 { return f(-3); }
+fn main() -> i64 {
+    return invoke(abs) as i64;
+}
+"#;
+    let diags = check_source(extern_to_safe_arg).expect_err("expected E0226");
+    assert!(
+        diags.iter().any(|d| d.code == "E0226"),
+        "expected E0226 for extern-to-safe FnPtr argument coercion, got: {:?}",
+        diags
+    );
+}
+
+#[test]
+fn allows_safe_to_unsafe_fnptr_coercion_and_guarded_unsafe_calls() {
+    let dir = fresh_temp_dir("fnptr_valid");
+    let src_path = dir.join("valid_fnptr.ichor");
+    let bin_path = dir.join("valid_fnptr_bin");
+
+    let src = r#"
+fn safe_inc(x: i64) -> i64 {
+    return x + 1;
+}
+
+// SAFETY-REVIEW: positive test fixture verifying guarded unsafe fn pointer and method calls
+unsafe fn raw_double(x: i64) -> i64 {
+    return x * 2;
+}
+
+// SAFETY-REVIEW: positive test fixture accepting unsafe fn pointer callback
+fn apply_unsafe(cb: unsafe fn(i64) -> i64, v: i64) -> i64 {
+    // SAFETY-REVIEW: test fixture explicitly wraps unsafe callback invocation
+    return unsafe { cb(v) };
+}
+
+struct Holder {
+    v: i64,
+}
+
+impl Holder {
+    // SAFETY-REVIEW: positive test fixture defining unsafe method and associated function
+    unsafe fn read_val(&self) -> i64 {
+        return self.v;
+    }
+
+    // SAFETY-REVIEW: positive test fixture defining unsafe associated function
+    unsafe fn make_val(x: i64) -> i64 {
+        return x + 5;
+    }
+}
+
+fn main() -> i64 {
+    let a = apply_unsafe(safe_inc, 10);
+    let b = apply_unsafe(raw_double, 10);
+    let f = raw_double;
+    // SAFETY-REVIEW: test fixture wraps indirect unsafe fn pointer call in unsafe block
+    let c = unsafe { f(3) };
+    let h = Holder { v: 4 };
+    // SAFETY-REVIEW: test fixture wraps unsafe method and associated fn calls in unsafe block
+    let d = unsafe { h.read_val() + Holder::make_val(2) };
+    let x: i64 = 9;
+    // SAFETY-REVIEW: test fixture wraps closure raw pointer deref in inner unsafe block
+    let e = unsafe {
+        let p: *const i64 = &x as *const i64;
+        // SAFETY-REVIEW: inner unsafe block inside closure required after unsafe_depth reset
+        let read = |ptr: *const i64| unsafe { *ptr };
+        read(p)
+    };
+    let total = a + b + c + d + e;
+    if total == 57 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+    write_file(&src_path, src);
+    check_file(&src_path).expect("valid guarded unsafe callers must pass check");
+
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin_path.clone()),
+        ..Default::default()
+    };
+    compile_file(&src_path, &opts).expect("valid guarded unsafe callers must compile");
+    let out = Command::new(&bin_path)
+        .output_retry()
+        .expect("run compiled binary");
+    assert!(
+        out.status.success(),
+        "expected exit 0, got status {:?}",
+        out.status
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_unsafe_method_assoc_effect_and_closure_without_unsafe() {
+    // 1. Unsafe impl method
+    let method_src = r#"
+struct S { v: i64 }
+impl S {
+    // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe method call
+    unsafe fn peek(&self) -> i64 { return self.v; }
+}
+fn main() -> i64 {
+    let s = S { v: 1 };
+    return s.peek();
+}
+"#;
+    let diags = check_source(method_src).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe method call, got: {:?}",
+        diags
+    );
+
+    // 2. Unsafe associated function
+    let assoc_src = r#"
+struct S { v: i64 }
+impl S {
+    // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe associated fn call
+    unsafe fn create() -> i64 { return 1; }
+}
+fn main() -> i64 {
+    return S::create();
+}
+"#;
+    let diags = check_source(assoc_src).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe associated function call, got: {:?}",
+        diags
+    );
+
+    // 3. Unsafe effect operation
+    let effect_src = r#"
+effect RawMem {
+    // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe effect operation
+    unsafe fn read_raw(addr: i64) -> i64;
+}
+fn caller() -> i64 needs RawMem {
+    return RawMem::read_raw(0);
+}
+fn main() -> i64 { return 0; }
+"#;
+    let diags = check_source(effect_src).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe effect operation call, got: {:?}",
+        diags
+    );
+
+    // 4. Closure inside `unsafe` block dereferencing raw pointer without inner `unsafe`
+    // Must fail BOTH `check_file` and `compile_file` with E0401 (no check-vs-run divergence).
+    let dir = fresh_temp_dir("closure_unsafe_parity");
+    let closure_path = dir.join("closure_probe.ichor");
+    let closure_src = r#"
+fn main() -> i64 {
+    let x: i64 = 42;
+    // SAFETY-REVIEW: negative test fixture verifying closure resets unsafe_depth to 0
+    unsafe {
+        let p: *const i64 = &x as *const i64;
+        let read = |ptr: *const i64| *ptr;
+        return read(p);
+    }
+}
+"#;
+    write_file(&closure_path, closure_src);
+
+    let check_diags = check_file(&closure_path).expect_err("check must reject closure raw ptr deref");
+    assert!(
+        check_diags.iter().any(|d| d.code == "E0401"),
+        "expected E0401 from check_file, got: {:?}",
+        check_diags
+    );
+
+    let compile_opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("closure_bin")),
+        ..Default::default()
+    };
+    let compile_diags =
+        compile_file(&closure_path, &compile_opts).expect_err("compile must reject closure raw ptr deref");
+    assert!(
+        compile_diags.iter().any(|d| d.code == "E0401"),
+        "expected E0401 from compile_file, got: {:?}",
+        compile_diags
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

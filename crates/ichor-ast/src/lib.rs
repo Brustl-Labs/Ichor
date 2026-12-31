@@ -433,6 +433,7 @@ pub enum TypeExprKind {
     Tuple(Vec<TypeExpr>),
     Slice(Box<TypeExpr>),
     FnPtr {
+        is_unsafe: bool,
         params: Vec<TypeExpr>,
         ret: Option<Box<TypeExpr>>,
     },

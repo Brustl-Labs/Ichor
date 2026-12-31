@@ -40,8 +40,16 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Box(inner) => format!("Box_{}", mangle_type_expr(inner)),
         TypeExprKind::Array { elem, len } => format!("arr_{}_{}", mangle_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("simd_{}_{}", mangle_type_expr(elem), lanes),
-        TypeExprKind::FnPtr { params, ret } => {
-            let mut s = "fn".to_string();
+        TypeExprKind::FnPtr {
+            is_unsafe,
+            params,
+            ret,
+        } => {
+            let mut s = if *is_unsafe {
+                "unsafe_fn".to_string()
+            } else {
+                "fn".to_string()
+            };
             for p in params {
                 s.push('_');
                 s.push_str(&mangle_type_expr(p));
@@ -194,7 +202,7 @@ fn type_expr_needs_lowering(ty: &TypeExpr, user_types: &HashSet<&str>) -> bool {
         TypeExprKind::Tuple(elems) => elems
             .iter()
             .any(|e| type_expr_needs_lowering(e, user_types)),
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr { params, ret, .. } => {
             params
                 .iter()
                 .any(|p| type_expr_needs_lowering(p, user_types))
@@ -481,7 +489,7 @@ impl LowerCtx {
             | TypeExprKind::Array { elem: inner, .. }
             | TypeExprKind::Simd { elem: inner, .. } => self.type_references_generic_def(inner),
             TypeExprKind::Tuple(elems) => elems.iter().any(|e| self.type_references_generic_def(e)),
-            TypeExprKind::FnPtr { params, ret } => {
+            TypeExprKind::FnPtr { params, ret, .. } => {
                 params.iter().any(|p| self.type_references_generic_def(p))
                     || ret
                         .as_ref()
@@ -1136,7 +1144,7 @@ impl LowerCtx {
                     self.rewrite_type_expr(e, new_items);
                 }
             }
-            TypeExprKind::FnPtr { params, ret } => {
+            TypeExprKind::FnPtr { params, ret, .. } => {
                 for p in params {
                     self.rewrite_type_expr(p, new_items);
                 }
@@ -1947,7 +1955,7 @@ impl LowerCtx {
                 // Determine parameter & return types (from explicit annotations, expected FnPtr, or default i64)
                 let (exp_params, exp_ret) = match expected {
                     Some(TypeExpr {
-                        kind: TypeExprKind::FnPtr { params: ep, ret: er },
+                        kind: TypeExprKind::FnPtr { params: ep, ret: er, .. },
                         ..
                     }) => (Some(ep.clone()), er.as_ref().map(|r| r.as_ref().clone())),
                     _ => (None, None),
@@ -2215,10 +2223,12 @@ impl LowerCtx {
                 TypeExprKind::FnPtr {
                     params: pp,
                     ret: pr,
+                    ..
                 },
                 TypeExprKind::FnPtr {
                     params: ap,
                     ret: ar,
+                    ..
                 },
             ) => {
                 for (p, a) in pp.iter().zip(ap.iter()) {
@@ -2326,6 +2336,7 @@ impl LowerCtx {
                     "retain" | "filter_cloned" => {
                         let pred = TypeExpr {
                             kind: TypeExprKind::FnPtr {
+                                is_unsafe: false,
                                 params: vec![TypeExpr {
                                     kind: TypeExprKind::Ref {
                                         mutable: false,
@@ -2374,6 +2385,7 @@ impl LowerCtx {
                     "filter" | "any" | "all" | "find" => {
                         let pred = TypeExpr {
                             kind: TypeExprKind::FnPtr {
+                                is_unsafe: false,
                                 params: vec![yielded],
                                 ret: Some(Box::new(bool_ty)),
                             },
@@ -2384,6 +2396,7 @@ impl LowerCtx {
                     "map" => {
                         let fn_hint = TypeExpr {
                             kind: TypeExprKind::FnPtr {
+                                is_unsafe: false,
                                 params: vec![yielded],
                                 ret: Some(Box::new(elem)),
                             },
@@ -2401,6 +2414,7 @@ impl LowerCtx {
                             });
                         let f_hint = TypeExpr {
                             kind: TypeExprKind::FnPtr {
+                                is_unsafe: false,
                                 params: vec![acc_ty.clone(), yielded],
                                 ret: Some(Box::new(acc_ty)),
                             },
@@ -2885,8 +2899,13 @@ fn subst_type_expr(ty: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr
             },
             span: ty.span,
         },
-        TypeExprKind::FnPtr { params, ret } => TypeExpr {
+        TypeExprKind::FnPtr {
+            is_unsafe,
+            params,
+            ret,
+        } => TypeExpr {
             kind: TypeExprKind::FnPtr {
+                is_unsafe: *is_unsafe,
                 params: params.iter().map(|p| subst_type_expr(p, subst)).collect(),
                 ret: ret.as_ref().map(|r| Box::new(subst_type_expr(r, subst))),
             },

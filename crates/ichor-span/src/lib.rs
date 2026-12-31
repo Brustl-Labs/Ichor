@@ -79,6 +79,40 @@ mod tests {
     }
 
     #[test]
+    fn unsafe_boundary_codes_map_to_safety_slugs_without_c_backend_collision() {
+        let expected_safety = [
+            ("E0401", "unsafe_raw_pointer_deref"),
+            ("E0402", "unsafe_fn_call"),
+            ("E0403", "unsafe_extern_call"),
+            ("E0404", "unsafe_static_mut_access"),
+            ("E0405", "unchecked_pointer_cast"),
+        ];
+        for (code, slug) in expected_safety {
+            let info = lookup_code(code).expect("safety code must be registered");
+            assert_eq!(info.name, slug, "unexpected slug for {}", code);
+            assert_eq!(info.category, DiagnosticCategory::Type);
+            assert!(
+                !info.name.starts_with("c_backend_") && !info.name.starts_with("c_compiler_"),
+                "{} must not collide with C-backend slug `{}`",
+                code,
+                info.name
+            );
+        }
+
+        let expected_c_backend = [
+            ("E0437", "c_backend_write_error"),
+            ("E0438", "c_compiler_failed"),
+            ("E0439", "c_compiler_invoke_error"),
+            ("E0440", "c_backend_missing_compiler"),
+        ];
+        for (code, slug) in expected_c_backend {
+            let info = lookup_code(code).expect("C-backend code must be registered");
+            assert_eq!(info.name, slug, "unexpected slug for {}", code);
+            assert_eq!(info.category, DiagnosticCategory::Codegen);
+        }
+    }
+
+    #[test]
     fn utf8_multibyte_line_col_and_byte_offsets() {
         let src = "fn main() {\n    // café naïve\n    let x = y;\n}\n";
         let y_start = src.rfind('y').unwrap();
