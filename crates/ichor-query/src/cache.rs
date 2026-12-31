@@ -11,13 +11,14 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 5;
+pub const CACHE_FORMAT_VERSION: u32 = 6;
 pub const CACHE_FILENAME: &str = "query-cache.bin";
 
 /// Exported function signature (without body) cached per module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedFnSig {
     pub attrs: Vec<Attribute>,
+    pub visibility: Visibility,
     pub is_unsafe: bool,
     pub is_async: bool,
     pub is_const: bool,
@@ -27,6 +28,7 @@ pub struct CachedFnSig {
     pub return_type: Option<TypeExpr>,
     pub fails: Vec<TypeExpr>,
     pub needs: Vec<Vec<String>>,
+    pub where_bounds: Vec<(String, Vec<Vec<String>>)>,
     pub span: Span,
 }
 
@@ -513,11 +515,21 @@ impl BinWriter {
         self.write_span(f.span);
     }
 
+    fn write_visibility(&mut self, vis: Visibility) {
+        self.write_u8(match vis {
+            Visibility::Private => 0,
+            Visibility::Pub => 1,
+            Visibility::PubPkg => 2,
+            Visibility::PubSuper => 3,
+        });
+    }
+
     fn write_cached_fn_sig(&mut self, f: &CachedFnSig) {
         self.write_u32(f.attrs.len() as u32);
         for a in &f.attrs {
             self.write_attr(a);
         }
+        self.write_visibility(f.visibility);
         self.write_bool(f.is_unsafe);
         self.write_bool(f.is_async);
         self.write_bool(f.is_const);
@@ -538,6 +550,14 @@ impl BinWriter {
         self.write_u32(f.needs.len() as u32);
         for n in &f.needs {
             self.write_path_segs(n);
+        }
+        self.write_u32(f.where_bounds.len() as u32);
+        for (param, bounds) in &f.where_bounds {
+            self.write_str(param);
+            self.write_u32(bounds.len() as u32);
+            for b in bounds {
+                self.write_path_segs(b);
+            }
         }
         self.write_span(f.span);
     }
@@ -1236,12 +1256,26 @@ impl<'a> BinReader<'a> {
         })
     }
 
+    fn read_visibility(&mut self) -> Result<Visibility, CacheLoadError> {
+        match self.read_u8()? {
+            0 => Ok(Visibility::Private),
+            1 => Ok(Visibility::Pub),
+            2 => Ok(Visibility::PubPkg),
+            3 => Ok(Visibility::PubSuper),
+            tag => Err(CacheLoadError::CorruptData(format!(
+                "invalid visibility tag {}",
+                tag
+            ))),
+        }
+    }
+
     fn read_cached_fn_sig(&mut self) -> Result<CachedFnSig, CacheLoadError> {
         let attr_count = self.read_u32()? as usize;
         let mut attrs = Vec::with_capacity(attr_count.min(64));
         for _ in 0..attr_count {
             attrs.push(self.read_attr()?);
         }
+        let visibility = self.read_visibility()?;
         let is_unsafe = self.read_bool()?;
         let is_async = self.read_bool()?;
         let is_const = self.read_bool()?;
@@ -1267,9 +1301,21 @@ impl<'a> BinReader<'a> {
         for _ in 0..need_count {
             needs.push(self.read_path_segs()?);
         }
+        let wb_count = self.read_u32()? as usize;
+        let mut where_bounds = Vec::with_capacity(wb_count.min(64));
+        for _ in 0..wb_count {
+            let param = self.read_str()?;
+            let b_count = self.read_u32()? as usize;
+            let mut bounds = Vec::with_capacity(b_count.min(64));
+            for _ in 0..b_count {
+                bounds.push(self.read_path_segs()?);
+            }
+            where_bounds.push((param, bounds));
+        }
         let span = self.read_span()?;
         Ok(CachedFnSig {
             attrs,
+            visibility,
             is_unsafe,
             is_async,
             is_const,
@@ -1279,6 +1325,7 @@ impl<'a> BinReader<'a> {
             return_type,
             fails,
             needs,
+            where_bounds,
             span,
         })
     }
@@ -1986,6 +2033,7 @@ mod tests {
 
         let fn_sig = CachedFnSig {
             attrs: Vec::new(),
+            visibility: Visibility::PubPkg,
             is_unsafe: false,
             is_async: false,
             is_const: false,
@@ -2024,6 +2072,10 @@ mod tests {
             return_type: Some(fn_ptr_no_ret.clone()),
             fails: vec![named_ty("MyError", Span::new(146, 153))],
             needs: Vec::new(),
+            where_bounds: vec![(
+                "T".to_string(),
+                vec![vec!["std".to_string(), "Display".to_string()]],
+            )],
             span: Span::new(90, 160),
         };
 
@@ -2054,6 +2106,14 @@ mod tests {
 
         let loaded_sig = &loaded.module_signatures[&ModuleId(0)].fn_sigs[0];
         assert_eq!(loaded_sig, &fn_sig);
+        assert_eq!(loaded_sig.visibility, Visibility::PubPkg);
+        assert_eq!(
+            loaded_sig.where_bounds,
+            vec![(
+                "T".to_string(),
+                vec![vec!["std".to_string(), "Display".to_string()]],
+            )]
+        );
         assert_eq!(loaded_sig.params[0].mode, ParamMode::Borrow);
         assert_eq!(loaded_sig.params[1].mode, ParamMode::Mut);
         assert_eq!(loaded_sig.params[2].mode, ParamMode::Move);
@@ -2113,6 +2173,105 @@ mod tests {
             CacheLoadError::FormatVersionMismatch {
                 expected: CACHE_FORMAT_VERSION,
                 found: 1,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
+    }
+
+    #[test]
+    fn cached_fn_sig_visibility_and_where_bounds_round_trip() {
+        let cache_path = temp_cache_path("vis_and_where_bounds");
+
+        let visibilities = [
+            Visibility::Private,
+            Visibility::Pub,
+            Visibility::PubPkg,
+            Visibility::PubSuper,
+        ];
+
+        let fn_sigs: Vec<CachedFnSig> = visibilities
+            .iter()
+            .enumerate()
+            .map(|(idx, &vis)| CachedFnSig {
+                attrs: Vec::new(),
+                visibility: vis,
+                is_unsafe: false,
+                is_async: false,
+                is_const: false,
+                name: format!("fn_{idx}"),
+                generics: Vec::new(),
+                params: Vec::new(),
+                return_type: None,
+                fails: Vec::new(),
+                needs: Vec::new(),
+                where_bounds: if idx % 2 == 0 {
+                    vec![
+                        ("T".to_string(), vec![vec!["Clone".to_string()]]),
+                        (
+                            "U".to_string(),
+                            vec![
+                                vec!["core".to_string(), "Debug".to_string()],
+                                vec!["Send".to_string()],
+                            ],
+                        ),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                span: Span::new(idx * 10, idx * 10 + 5),
+            })
+            .collect();
+
+        let mut module_signatures = HashMap::new();
+        module_signatures.insert(
+            ModuleId(0),
+            CachedModuleSignature {
+                fn_sigs: fn_sigs.clone(),
+                ..Default::default()
+            },
+        );
+
+        let data = DiskCacheData {
+            compiler_version: "0.1.0-test".to_string(),
+            revision: Revision(1),
+            modules: vec![(ModuleId(0), "main.ichor".to_string())],
+            memos: HashMap::new(),
+            module_imports: HashMap::new(),
+            module_signatures,
+            module_fn_names: HashMap::new(),
+            module_has_statics: HashMap::new(),
+            module_uses_normative: HashMap::new(),
+        };
+
+        save_disk_cache(&cache_path, &data).expect("save_disk_cache should succeed");
+        let loaded = load_disk_cache(&cache_path, "0.1.0-test")
+            .expect("load_disk_cache should round-trip cleanly");
+
+        assert_eq!(loaded.module_signatures[&ModuleId(0)].fn_sigs, fn_sigs);
+
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
+    }
+
+    #[test]
+    fn load_disk_cache_rejects_previous_format_version() {
+        let cache_path = temp_cache_path("reject_prev_version");
+
+        let prev_version = CACHE_FORMAT_VERSION - 1;
+        let mut w = BinWriter::new();
+        w.buf.extend_from_slice(CACHE_MAGIC);
+        w.write_u32(prev_version);
+        w.write_str("0.1.0-test");
+        let checksum = fnv1a_64(&w.buf);
+        w.write_u64(checksum);
+        std::fs::write(&cache_path, &w.buf).unwrap();
+
+        let err = load_disk_cache(&cache_path, "0.1.0-test").unwrap_err();
+        assert_eq!(
+            err,
+            CacheLoadError::FormatVersionMismatch {
+                expected: CACHE_FORMAT_VERSION,
+                found: prev_version,
             }
         );
 
