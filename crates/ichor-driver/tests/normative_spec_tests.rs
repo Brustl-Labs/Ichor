@@ -1,15 +1,9 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 
+use common::workspace_root;
 use ichor_driver::{check_file_with_options, check_source_with_options, CheckOptions};
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
 
 fn collect_ichor_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();

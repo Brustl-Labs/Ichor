@@ -1,44 +1,15 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use common::{fresh_dir as fresh_temp_dir, workspace_root, write_file};
 use ichor_driver::{
     audit_package, check_file, check_package, check_source, compile_file, compile_package,
     render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt, Lockfile,
     LOCKFILE_FILENAME,
 };
-
-static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_sec_test_{}_{}_{}",
-        label,
-        std::process::id(),
-        n
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
-}
-
-fn write_file(path: &Path, contents: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, contents).expect("write fixture file");
-}
 
 // =========================================================================
 // 1. Language-level `unsafe` & FFI semantic checks (E0401 - E0405)

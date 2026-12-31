@@ -1,28 +1,11 @@
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::process::Output;
+
+use common::{execute_compiled_binary as execute_binary, temp_bin_path};
 use ichor_driver::{
-    compile_source, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    compile_source, render_diagnostics, Backend, CompileOptions, EmitKind,
 };
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_mir_opt_diff_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
-
-fn execute_binary(bin: &Path) -> Output {
-    Command::new(bin)
-        .output_retry()
-        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
-}
 
 fn compile_and_run(
     source: &str,

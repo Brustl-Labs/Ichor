@@ -1,7 +1,10 @@
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::{fresh_dir, ichor_bin, workspace_root};
 use ichor_driver::{
     check_source, check_source_with_options, render_diagnostics_formatted, CheckOptions, ColorMode,
     ExecCommandExt, OutputFormat, RenderOptions,
@@ -10,15 +13,6 @@ use ichor_span::{
     is_valid_snake_case, lookup_code, DiagnosticCategory, DIAGNOSTIC_REGISTRY,
     DIAGNOSTIC_SCHEMA_VERSION,
 };
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
 
 /// Acceptance Criterion 1:
 /// A `.ichor` file with three distinct syntax errors produces three distinct syntax diagnostics
@@ -434,18 +428,8 @@ fn configurable_error_cap_limits_reported_errors_deterministically() {
 /// End-to-end CLI test for `ichor check --format json|sarif|compact|tty`, `--max-errors`, and `NO_COLOR`.
 #[test]
 fn cli_check_supports_all_formats_and_no_color() {
-    let root = workspace_root();
-    // Build ichor-cli binary if not already built
-    let status = Command::new("cargo")
-        .args(["build", "-p", "ichor-cli"])
-        .current_dir(&root)
-        .status()
-        .expect("cargo build ichor-cli");
-    assert!(status.success());
-
-    let bin = root.join("target/debug/ichor");
-    let tmp_dir = std::env::temp_dir().join(format!("ichor_diag_cli_test_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp_dir);
+    let bin = ichor_bin();
+    let tmp_dir = fresh_dir("diag_cli");
 
     let bad_file = tmp_dir.join("errors.ichor");
     std::fs::write(

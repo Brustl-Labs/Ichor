@@ -1,23 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::path::Path;
+use std::process::Command;
+
+use common::{execute_compiled_binary, temp_bin_path};
 use ichor_driver::{
     compile_source, load_source_file, render_diagnostics, Backend, CompileOptions, EmitKind,
-    ExecCommandExt, LtoMode,
+    LtoMode,
 };
-
-static DIFF_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = DIFF_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_diff_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
 
 fn compile_and_run_with(
     source: &str,
@@ -44,9 +34,7 @@ fn compile_and_run_with(
             render_diagnostics("diff.ichor", source, &diags)
         );
     }
-    let output = Command::new(&bin)
-        .output_retry()
-        .expect("failed to execute compiled binary");
+    let output = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

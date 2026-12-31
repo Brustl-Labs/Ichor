@@ -1,33 +1,57 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
+use common::{fresh_dir as fresh_temp_dir, workspace_root};
 use ichor_driver::{
     compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
 };
 
-static BOOTSTRAP_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
+struct CachedSelfhostStages {
+    _dir: PathBuf,
+    stage1: PathBuf,
+    stage2: PathBuf,
 }
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    let id = BOOTSTRAP_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_selfhost_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+static CACHED_SELFHOST_STAGES: OnceLock<CachedSelfhostStages> = OnceLock::new();
+
+fn cached_stages() -> &'static CachedSelfhostStages {
+    CACHED_SELFHOST_STAGES.get_or_init(|| {
+        let root = workspace_root();
+        std::env::set_var("ICHOR_STD_PATH", root.join("std"));
+        let dir = fresh_temp_dir("cached_stages");
+        let compiler_entry = root.join("compiler/main.ichor");
+        let stage1 = dir.join("ichorc_stage1");
+        let stage2 = dir.join("ichorc_stage2");
+        compile_with_stage0(&compiler_entry, &stage1);
+        let s1_build = Command::new(&stage1)
+            .current_dir(&root)
+            .args(["build", "compiler/main.ichor", "--opt=1", "-o"])
+            .arg(&stage2)
+            .output_retry()
+            .expect("stage1 build stage2");
+        assert!(
+            s1_build.status.success(),
+            "Stage 1 failed to build Stage 2: {}",
+            String::from_utf8_lossy(&s1_build.stderr)
+        );
+        CachedSelfhostStages {
+            _dir: dir,
+            stage1,
+            stage2,
+        }
+    })
+}
+
+fn cached_stage1() -> &'static Path {
+    cached_stages().stage1.as_path()
+}
+
+fn cached_stage2() -> &'static Path {
+    cached_stages().stage2.as_path()
 }
 
 fn compile_with_stage0(src: &Path, out: &Path) {
@@ -298,24 +322,8 @@ fn test_stage0_to_stage1_to_stage2_fixed_point_bootstrap() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn build_stage2_in(dir: &Path) -> PathBuf {
-    let root = workspace_root();
-    let compiler_entry = root.join("compiler/main.ichor");
-    let stage1 = dir.join("ichorc_stage1");
-    let stage2 = dir.join("ichorc_stage2");
-    compile_with_stage0(&compiler_entry, &stage1);
-    let s1_build = Command::new(&stage1)
-        .current_dir(&root)
-        .args(["build", "compiler/main.ichor", "--opt=1", "-o"])
-        .arg(&stage2)
-        .output_retry()
-        .expect("stage1 build stage2");
-    assert!(
-        s1_build.status.success(),
-        "Stage 1 failed to build Stage 2: {}",
-        String::from_utf8_lossy(&s1_build.stderr)
-    );
-    stage2
+fn build_stage2_in(_dir: &Path) -> PathBuf {
+    cached_stage2().to_path_buf()
 }
 
 #[test]
@@ -828,16 +836,12 @@ fn main() -> i64 {
 
 #[test]
 fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
-    let root = workspace_root();
     let dir = fresh_temp_dir("selfhost_assert_contract");
-    let stage1 = dir.join("ichorc_stage1");
+    let stage1 = cached_stage1();
     let fail_src = dir.join("assert_fail.ichor");
     let fail_c_bin = dir.join("assert_fail_c");
     let fail_elf_bin = dir.join("assert_fail_elf");
     let fail_wasm = dir.join("assert_fail.wasm");
-
-    std::env::set_var("ICHOR_STD_PATH", root.join("std"));
-    compile_with_stage0(&root.join("compiler/main.ichor"), &stage1);
 
     fs::write(
         &fail_src,

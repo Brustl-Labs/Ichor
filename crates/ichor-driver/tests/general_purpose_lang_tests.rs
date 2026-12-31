@@ -1,116 +1,13 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::path::Path;
 
-use ichor_driver::{
-    check_file, check_source, compile_file, compile_source, render_diagnostics, Backend,
-    CompileOptions, EmitKind, ExecCommandExt,
-};
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static ICHOR_BIN: OnceLock<PathBuf> = OnceLock::new();
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn fresh_dir(label: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_gp_test_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_gp_bin_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
-
-fn execute_binary(bin: &Path) -> Output {
-    Command::new(bin)
-        .output_retry()
-        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
-}
-
-fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> (i32, String) {
-    let bin = temp_bin_path("src");
-    let opts = CompileOptions {
-        backend,
-        opt_level,
-        emit: EmitKind::Binary,
-        output_path: Some(bin.clone()),
-        cache_dir: None,
-        ..Default::default()
-    };
-    if let Err(diags) = compile_source(source, &opts) {
-        panic!(
-            "compilation failed ({:?}):\n{}",
-            backend,
-            render_diagnostics("test.ichor", source, &diags)
-        );
-    }
-    let output = execute_binary(&bin);
-    let _ = fs::remove_file(&bin);
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if code != 0 {
-        eprintln!(
-            "binary ({:?}) exited {} (status: {:?}):\nstdout: {}\nstderr: {}",
-            backend, code, output.status, stdout, stderr
-        );
-    }
-    (code, stdout)
-}
+use common::{compile_and_run, fresh_dir, run_ichor};
+use ichor_driver::{check_file, check_source, Backend};
 
 fn compile_file_and_run(path: &Path, backend: Backend) -> (i32, String) {
-    let bin = temp_bin_path("file");
-    let opts = CompileOptions {
-        backend,
-        opt_level: 1,
-        emit: EmitKind::Binary,
-        output_path: Some(bin.clone()),
-        cache_dir: None,
-        ..Default::default()
-    };
-    if let Err(diags) = compile_file(path, &opts) {
-        let src = fs::read_to_string(path).unwrap_or_default();
-        panic!(
-            "compilation failed for {} ({:?}):\n{}",
-            path.display(),
-            backend,
-            render_diagnostics(&path.display().to_string(), &src, &diags)
-        );
-    }
-    let output = execute_binary(&bin);
-    let _ = fs::remove_file(&bin);
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    if code != 0 {
-        eprintln!(
-            "file binary ({:?}) exited {} (status: {:?}):\nstdout: {}\nstderr: {}",
-            backend, code, output.status, stdout, stderr
-        );
-    }
-    (code, stdout)
+    common::compile_file_and_run(path, backend, 1)
 }
 
 fn assert_both_backends(source: &str, expected_code: i32, expected_stdout: &str) {
@@ -127,30 +24,6 @@ fn assert_both_backends(source: &str, expected_code: i32, expected_stdout: &str)
             backend
         );
     }
-}
-
-fn ichor_bin() -> &'static Path {
-    ICHOR_BIN
-        .get_or_init(|| {
-            let status = Command::new("cargo")
-                .args(["build", "-p", "ichor-cli", "--bin", "ichor"])
-                .current_dir(workspace_root())
-                .status()
-                .expect("build ichor binary");
-            assert!(status.success(), "cargo build -p ichor-cli failed");
-            let bin = workspace_root().join("target/debug/ichor");
-            assert!(bin.is_file(), "expected built binary at {}", bin.display());
-            bin
-        })
-        .as_path()
-}
-
-fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(ichor_bin())
-        .args(args)
-        .current_dir(cwd)
-        .output_retry()
-        .expect("execute ichor")
 }
 
 // =========================================================================

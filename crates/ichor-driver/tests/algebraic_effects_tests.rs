@@ -1,53 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
+
+use std::path::PathBuf;
 
 use ichor_driver::{
     check_source, compile_source, render_diagnostics, Backend, CompileOptions, EmitKind,
-    ExecCommandExt,
 };
 
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_eff_test_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
-
-fn execute_compiled_binary(bin: &Path) -> std::process::Output {
-    Command::new(bin)
-        .output_retry()
-        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
-}
-
 fn compile_and_run(source: &str, backend: Backend) -> (i32, String) {
-    let bin = temp_bin_path("run");
-    let opts = CompileOptions {
-        backend,
-        opt_level: 0,
-        emit: EmitKind::Binary,
-        output_path: Some(bin.clone()),
-        cache_dir: None,
-        ..Default::default()
-    };
-    let res = compile_source(source, &opts);
-    if let Err(diags) = res {
-        panic!(
-            "compilation failed ({:?}):\n{}",
-            backend,
-            render_diagnostics("test.ichor", source, &diags)
-        );
-    }
-    let output = execute_compiled_binary(&bin);
-    let _ = std::fs::remove_file(&bin);
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    (code, stdout)
+    common::compile_and_run(source, backend, 0)
 }
 
 fn assert_check_fails_with(source: &str, expected_code: &str, label: &str) {

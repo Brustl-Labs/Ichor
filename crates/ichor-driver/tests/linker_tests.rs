@@ -1,24 +1,13 @@
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
+use common::{fresh_dir as unique_tmp_dir, ichor_bin};
 use ichor_driver::{
     compile_file, compile_source, discover_linker_with_lookup, Backend, CompileOptions, EmitKind,
     ExecCommandExt, LinkerKind, TargetPlatform, LINKER_ENV_VAR,
 };
-
-fn unique_tmp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_linker_test_{}_{}_{}",
-        tag,
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
 
 fn simple_program() -> &'static str {
     r#"
@@ -231,23 +220,7 @@ linker = "ld.bfd"
 
 #[test]
 fn cli_linker_and_env_override_behavior() {
-    // Locate the workspace ichor binary if already built, or build it via cargo test target dir.
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "ichor-cli"])
-        .current_dir(&workspace_root)
-        .status()
-        .expect("build ichor-cli");
-    assert!(status.success(), "cargo build -p ichor-cli failed");
-
-    let ichor_bin = workspace_root.join("target/debug/ichor");
-    assert!(ichor_bin.is_file(), "expected ichor binary at {:?}", ichor_bin);
+    let ichor_bin = ichor_bin();
 
     let dir = unique_tmp_dir("cli_linker");
     let main_ichor = dir.join("main.ichor");

@@ -1,14 +1,14 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::collections::HashMap;
+use std::process::Output;
+
+use common::{
+    compile_and_run_output as compile_and_run, execute_compiled_binary, temp_bin_path,
+};
 use ichor_codegen::{compile_to_executable, Backend, CodegenOptions};
-use ichor_driver::{compile_source, render_diagnostics, CompileOptions, EmitKind, ExecCommandExt};
 use ichor_mir::{BasicBlock, MirFunction, MirProgram, Terminator};
 use ichor_typeck::Type;
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const ALL_BACKENDS: [Backend; 4] = [
     Backend::Native,
@@ -16,45 +16,6 @@ const ALL_BACKENDS: [Backend; 4] = [
     Backend::Llvm,
     Backend::C,
 ];
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_trap_sem_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
-
-fn execute_compiled_binary(bin: &Path) -> Output {
-    Command::new(bin)
-        .output_retry()
-        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
-}
-
-fn compile_and_run(source: &str, backend: Backend, opt_level: u8) -> Output {
-    let bin = temp_bin_path(&format!("{:?}_o{}", backend, opt_level));
-    let opts = CompileOptions {
-        backend,
-        opt_level,
-        emit: EmitKind::Binary,
-        output_path: Some(bin.clone()),
-        cache_dir: None,
-        ..Default::default()
-    };
-    if let Err(diags) = compile_source(source, &opts) {
-        panic!(
-            "compilation failed ({:?} -O{}):\n{}",
-            backend,
-            opt_level,
-            render_diagnostics("test.ichor", source, &diags)
-        );
-    }
-    let out = execute_compiled_binary(&bin);
-    let _ = std::fs::remove_file(&bin);
-    out
-}
 
 fn assert_trapped(out: &Output, label: &str, backend: Backend, opt_level: u8) {
     assert!(

@@ -1,21 +1,15 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::workspace_root;
 use ichor_driver::{
     check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
     ExecCommandExt, SanitizerMode,
 };
 
 static STD_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 fn run_ichor_test_file(rel_path: &str) -> (i32, String) {
     let path = workspace_root().join(rel_path);

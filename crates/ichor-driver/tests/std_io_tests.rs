@@ -1,21 +1,15 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{temp_bin_path, temp_path, workspace_root};
 use ichor_driver::{
     check_file, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
     ExecCommandExt, SanitizerMode,
 };
 
 static IO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 fn run_ichor_test_file_with_env_and_opt(
     rel_path: &str,
@@ -90,16 +84,8 @@ fn run_ichor_inline_asan_lsan(
     src: &str,
     envs: &[(&str, &str)],
 ) -> (i32, String, String) {
-    let tmp_dir = workspace_root().join("target/tmp_std_io_tests");
-    std::fs::create_dir_all(&tmp_dir).expect("create target/tmp_std_io_tests");
-    let id = IO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let src_path = tmp_dir.join(format!("{}_{}_{}.ichor", name, std::process::id(), id));
-    let bin_path = std::env::temp_dir().join(format!(
-        "ichor_io_inline_{}_{}_{}",
-        name,
-        std::process::id(),
-        id
-    ));
+    let src_path = temp_path(&format!("io_inline_{}", name), "ichor");
+    let bin_path = temp_bin_path(&format!("io_inline_{}", name));
     std::fs::write(&src_path, src).expect("write inline ichor test");
 
     let opts = CompileOptions {

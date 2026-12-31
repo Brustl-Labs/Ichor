@@ -29,14 +29,16 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install fast linkers (mold / lld)
+      - name: Install fast linkers (mold / lld) and test tools (strace)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold lld
+          sudo apt-get install -y --no-install-recommends mold lld strace
           command -v mold || command -v ld.lld
-          echo "Detected fast linkers:"
+          command -v strace
+          echo "Detected fast linkers and test tools:"
           command -v mold && mold --version || true
           command -v ld.lld && ld.lld --version || true
+          strace --version | head -n 1
 
       - name: Run Clippy lints
         run: ./scripts/verify.sh lint

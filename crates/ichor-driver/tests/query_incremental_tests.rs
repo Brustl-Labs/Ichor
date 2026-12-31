@@ -1,7 +1,9 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use common::fresh_dir as make_temp_dir;
 use ichor_driver::{
     check_file_incremental, check_file_with_cache, check_project_incremental, compile_file,
     prune_cache_dir, Backend, CheckOptions, CompileOptions, EmitKind, ExecCommandExt,
@@ -11,21 +13,6 @@ use ichor_query::{
     default_resolve_import, load_disk_cache, CacheLoadError, CACHE_FILENAME, CACHE_FORMAT_VERSION,
     CACHE_MAGIC,
 };
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn make_temp_dir(name: &str) -> PathBuf {
-    let n = TEST_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_driver_query_test_{}_{}_{}",
-        name,
-        std::process::id(),
-        n
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 /// Generates the reference 10-module, 200-function `.ichor` benchmark project.
 fn generate_10m_200f_project(root: &Path) -> (PathBuf, PathBuf) {

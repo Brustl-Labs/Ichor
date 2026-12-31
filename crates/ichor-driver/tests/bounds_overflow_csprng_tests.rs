@@ -1,13 +1,12 @@
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::path::PathBuf;
+use std::process::Output;
+
+use common::{execute_compiled_binary, temp_bin_path, temp_path};
 use ichor_driver::{
     compile_file, compile_source, render_diagnostics, Backend, CompileOptions, EmitKind,
-    ExecCommandExt,
 };
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const ALL_BACKENDS: [Backend; 4] = [
     Backend::C,
@@ -15,30 +14,6 @@ const ALL_BACKENDS: [Backend; 4] = [
     Backend::Cranelift,
     Backend::Native,
 ];
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn temp_bin_path(prefix: &str) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_safety_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
-
-fn execute_compiled_binary(bin: &Path) -> Output {
-    Command::new(bin)
-        .output_retry()
-        .unwrap_or_else(|err| panic!("failed to execute compiled binary: {:?}", err))
-}
 
 fn compile_and_run_source(
     source: &str,
@@ -71,10 +46,7 @@ fn compile_and_run_source(
 }
 
 fn compile_file_temp_source(source: &str, backend: Backend, opt_level: u8) -> PathBuf {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = workspace_root().join("target").join("ichor_test_sources");
-    std::fs::create_dir_all(&tmp_dir).expect("create target/ichor_test_sources");
-    let src_path = tmp_dir.join(format!("test_{}_{}.ichor", std::process::id(), id));
+    let src_path = temp_path("bounds_src", "ichor");
     std::fs::write(&src_path, source).expect("write temp source");
 
     let bin = temp_bin_path(&format!("file_{:?}_o{}", backend, opt_level));

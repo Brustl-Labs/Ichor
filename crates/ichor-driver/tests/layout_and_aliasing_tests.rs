@@ -1,18 +1,12 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::Command;
 
+use common::workspace_root;
 use ichor_driver::{
     check_source, compile_file, Backend, CompileOptions, EmitKind, ExecCommandExt,
 };
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
 
 fn run_fixture_on_backend(rel_path: &str, backend: Backend, tag: &str) -> String {
     let fixture = workspace_root().join(rel_path);

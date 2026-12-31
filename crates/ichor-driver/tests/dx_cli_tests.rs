@@ -1,56 +1,11 @@
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+mod common;
 
+use std::fs;
+use std::process::Command;
+
+use common::{fresh_dir, run_ichor};
 use ichor_driver::ExecCommandExt;
 use serde_json::Value;
-
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static ICHOR_BIN: OnceLock<PathBuf> = OnceLock::new();
-
-fn fresh_dir(label: &str) -> PathBuf {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_dx_cli_test_{}_{}_{}",
-        label,
-        std::process::id(),
-        n
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
-
-fn ichor_bin() -> &'static Path {
-    ICHOR_BIN
-        .get_or_init(|| {
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let workspace_root = manifest_dir
-                .parent()
-                .and_then(|p| p.parent())
-                .expect("workspace root");
-            let status = Command::new("cargo")
-                .args(["build", "-p", "ichor-cli", "--bin", "ichor"])
-                .current_dir(workspace_root)
-                .status()
-                .expect("build ichor binary");
-            assert!(status.success(), "cargo build -p ichor-cli failed");
-            let bin = workspace_root.join("target/debug/ichor");
-            assert!(bin.is_file(), "expected built binary at {}", bin.display());
-            bin
-        })
-        .as_path()
-}
-
-fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(ichor_bin())
-        .args(args)
-        .current_dir(cwd)
-        .output_retry()
-        .expect("execute ichor")
-}
 
 // =========================================================================
 // AC 1: `ichor new hello` -> `ichor test` and `ichor run` succeed immediately
