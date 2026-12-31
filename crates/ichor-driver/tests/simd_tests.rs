@@ -1,24 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::path::Path;
+use std::process::Command;
+
+use common::{execute_compiled_binary, temp_path};
 use ichor_driver::{
     check_source, compile_file, compile_source, Backend, CompileOptions, EmitKind, ExecCommandExt,
     TargetConfig,
 };
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn temp_path(prefix: &str, ext: &str) -> PathBuf {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = if ext.is_empty() {
-        format!("ichor_simd_{}_{}_{}", prefix, pid, id)
-    } else {
-        format!("ichor_simd_{}_{}_{}.{}", prefix, pid, id, ext)
-    };
-    std::env::temp_dir().join(name)
-}
 
 fn build_and_run(src: &str, name: &str, opts: CompileOptions) -> (i32, String) {
     let bin = temp_path(name, "");
@@ -27,9 +16,7 @@ fn build_and_run(src: &str, name: &str, opts: CompileOptions) -> (i32, String) {
     compile_source(src, &full_opts).unwrap_or_else(|diags| {
         panic!("compilation failed for `{}`: {:#?}", name, diags);
     });
-    let out = Command::new(&bin)
-        .output_retry()
-        .expect("execute compiled binary");
+    let out = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();

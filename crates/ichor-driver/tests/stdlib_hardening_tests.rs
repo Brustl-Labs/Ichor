@@ -1,36 +1,13 @@
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use common::{execute_compiled_binary, temp_bin_path, temp_path, workspace_root};
 use ichor_driver::{
-    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
 };
 
-static HARDEN_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
 fn run_ichor(source: &str, label: &str, backend: Backend) -> String {
-    let id = HARDEN_TEST_ID.fetch_add(1, Ordering::Relaxed);
-    let src_path = std::env::temp_dir().join(format!(
-        "ichor_harden_{}_{}_{}.ichor",
-        label,
-        std::process::id(),
-        id
-    ));
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_harden_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
+    let src_path = temp_path(label, "ichor");
+    let bin = temp_bin_path(label);
     std::fs::write(&src_path, source).expect("write temp ichor source");
     std::env::set_var("ICHOR_STD_PATH", workspace_root().join("std"));
     let opts = CompileOptions {
@@ -49,9 +26,7 @@ fn run_ichor(source: &str, label: &str, backend: Backend) -> String {
             render_diagnostics(label, source, &diags)
         );
     }
-    let out = Command::new(&bin)
-        .output_retry()
-        .expect("execute compiled binary");
+    let out = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     assert_eq!(
         out.status.code(),

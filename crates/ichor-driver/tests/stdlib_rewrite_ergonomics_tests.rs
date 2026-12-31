@@ -1,27 +1,15 @@
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::path::PathBuf;
+
+use common::{execute_compiled_binary, temp_bin_path, temp_path};
 use ichor_driver::{
-    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
 };
 
-static STD_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
 fn run_ichor_c(source: &str, label: &str) -> String {
-    let id = STD_TEST_ID.fetch_add(1, Ordering::Relaxed);
-    let src_path = std::env::temp_dir().join(format!(
-        "ichor_stdlib_rw_{}_{}_{}.ichor",
-        label,
-        std::process::id(),
-        id
-    ));
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_stdlib_rw_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
+    let src_path = temp_path(label, "ichor");
+    let bin = temp_bin_path(label);
     std::fs::write(&src_path, source).expect("write temp ichor source");
     let opts = CompileOptions {
         backend: Backend::C,
@@ -39,9 +27,7 @@ fn run_ichor_c(source: &str, label: &str) -> String {
             render_diagnostics(label, source, &diags)
         );
     }
-    let out = Command::new(&bin)
-        .output_retry()
-        .expect("execute compiled binary");
+    let out = execute_compiled_binary(&bin);
     let _ = std::fs::remove_file(&bin);
     assert_eq!(
         out.status.code(),

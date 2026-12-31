@@ -1,21 +1,15 @@
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{temp_bin_path, temp_path, workspace_root};
 use ichor_driver::{
     check_file, check_source, compile_file, render_diagnostics, Backend, CompileOptions, EmitKind,
     ExecCommandExt, SanitizerMode,
 };
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 fn compile_and_run_ichor(rel_path: &str) -> (i32, String, String) {
     let path = workspace_root().join(rel_path);
@@ -465,15 +459,8 @@ fn main() {
     println_i64(r1 + r2 + mf + w1 + w2 + rf);
 }
 "#;
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let ichor_file = workspace_root()
-        .join("target")
-        .join(format!("ichor_raii_guard_test_{}_{}.ichor", std::process::id(), id));
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_raii_guard_bin_{}_{}",
-        std::process::id(),
-        id
-    ));
+    let ichor_file = temp_path("raii_guard_test", "ichor");
+    let bin = temp_bin_path("raii_guard_bin");
     std::fs::write(&ichor_file, src).expect("write temp ichor file");
 
     let opts = CompileOptions {
@@ -503,10 +490,7 @@ fn main() {
 }
 
 fn check_source_with_std(src: &str) -> Result<(), Vec<ichor_span::Diagnostic>> {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let ichor_file = workspace_root()
-        .join("target")
-        .join(format!("ichor_check_std_{}_{}.ichor", std::process::id(), id));
+    let ichor_file = temp_path("check_std", "ichor");
     std::fs::write(&ichor_file, src).expect("write temp ichor file");
     let res = check_file(&ichor_file).map(|_| ());
     let _ = std::fs::remove_file(&ichor_file);
@@ -556,15 +540,8 @@ fn main() {
     println_i64(z + nz + total);
 }
 "#;
-    let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let ichor_file = workspace_root()
-        .join("target")
-        .join(format!("ichor_async_scope_test_{}_{}.ichor", std::process::id(), id));
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_async_scope_bin_{}_{}",
-        std::process::id(),
-        id
-    ));
+    let ichor_file = temp_path("async_scope_test", "ichor");
+    let bin = temp_bin_path("async_scope_bin");
     std::fs::write(&ichor_file, src).expect("write temp ichor file");
 
     let opts = CompileOptions {

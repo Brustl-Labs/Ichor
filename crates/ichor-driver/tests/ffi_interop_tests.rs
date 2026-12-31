@@ -1,25 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::path::Path;
+use std::process::Command;
+
+use common::fresh_dir as temp_dir;
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
     EmitKind, ExecCommandExt, LinkOptions, SanitizerMode,
 };
-
-static FFI_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
-fn temp_dir(prefix: &str) -> PathBuf {
-    let id = FFI_TEST_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_ffi_interop_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
-}
 
 /// Compiles a small C static library `libichor_ffi_demo.a` in `dir` and returns the directory.
 fn build_c_helper_static_lib(dir: &Path, sanitizer: SanitizerMode) {

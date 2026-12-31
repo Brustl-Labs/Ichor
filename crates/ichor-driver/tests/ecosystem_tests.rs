@@ -1,21 +1,16 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{temp_bin_path, temp_path, workspace_root};
 use ichor_driver::{
     compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
     SanitizerMode,
 };
 
 static ECO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 fn run_ichor_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
     let path = workspace_root().join(rel_path);
@@ -157,17 +152,8 @@ fn main() {
 "#;
 
     for opt_level in [0u8, 2u8] {
-        let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let src_path = workspace_root().join(format!(
-            "target/ichor_short_circuit_{}_{}.ichor",
-            std::process::id(),
-            id
-        ));
-        let bin_path = std::env::temp_dir().join(format!(
-            "ichor_short_circuit_{}_{}",
-            std::process::id(),
-            id
-        ));
+        let src_path = temp_path("short_circuit", "ichor");
+        let bin_path = temp_bin_path("short_circuit");
         std::fs::write(&src_path, src).expect("write short-circuit test source");
 
         let opts = CompileOptions {
@@ -282,7 +268,11 @@ fn test_ecosystem_grpc_h2c_external_interop() {
             s.contains("HTTP2") || s.contains("nghttp2")
         })
         .unwrap_or(false);
-    if !has_h2_curl {
+    if !common::require_external_tool(
+        "curl (HTTP/2 / nghttp2)",
+        has_h2_curl,
+        "install curl built with nghttp2/HTTP2 support for gRPC h2c interop tests",
+    ) {
         return;
     }
 
@@ -368,17 +358,8 @@ fn main() {
 }
 "#;
 
-    let id = ECO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let src_path = workspace_root().join(format!(
-        "target/ichor_h2c_interop_srv_{}_{}.ichor",
-        std::process::id(),
-        id
-    ));
-    let bin_path = std::env::temp_dir().join(format!(
-        "ichor_h2c_interop_srv_{}_{}",
-        std::process::id(),
-        id
-    ));
+    let src_path = temp_path("h2c_interop_srv", "ichor");
+    let bin_path = temp_bin_path("h2c_interop_srv");
     std::fs::write(&src_path, server_src).expect("write h2c interop server source");
 
     let opts = CompileOptions {

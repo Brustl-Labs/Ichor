@@ -1,10 +1,13 @@
+mod common;
+
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use common::{temp_bin_path, temp_path, workspace_root};
 use ichor_driver::{
     check_source, compile_file, compile_source, render_diagnostics, Backend, CompileOptions,
     EmitKind, ExecCommandExt, SanitizerMode,
@@ -71,14 +74,6 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -
             String::from_utf8_lossy(&stderr),
         ),
     }
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
 }
 
 fn run_ichor_test_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
@@ -809,20 +804,9 @@ int main(void) {
 }
 
 fn compile_ichor_c_bin(src: &str, label: &str) -> PathBuf {
-    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_src = workspace_root().join("target").join(format!(
-        "ichor_conc_src_{}_{}_{}.ichor",
-        label,
-        std::process::id(),
-        id
-    ));
+    let tmp_src = temp_path(&format!("conc_src_{}", label), "ichor");
     std::fs::write(&tmp_src, src).expect("write temp ichor test source");
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_conc_{}_{}_{}",
-        label,
-        std::process::id(),
-        id
-    ));
+    let bin = temp_bin_path(&format!("conc_{}", label));
     let opts = CompileOptions {
         backend: Backend::C,
         opt_level: 2,
@@ -1176,7 +1160,11 @@ fn test_scope_race_timeout_zero_sched_yield_and_reactor_syscalls() {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if !has_strace {
+    if !common::require_external_tool(
+        "strace",
+        has_strace,
+        "install strace to run reactor syscall verification",
+    ) {
         return;
     }
 
@@ -1806,19 +1794,10 @@ fn main() {
     }
 }
 "#;
-    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_src = workspace_root().join("target").join(format!(
-        "ichor_boxed_chan_asan_{}_{}.ichor",
-        std::process::id(),
-        id
-    ));
+    let tmp_src = temp_path("boxed_chan_asan", "ichor");
     std::fs::write(&tmp_src, src).expect("write boxed channel test source");
 
-    let bin = std::env::temp_dir().join(format!(
-        "ichor_boxed_chan_asan_{}_{}",
-        std::process::id(),
-        id
-    ));
+    let bin = temp_bin_path("boxed_chan_asan");
     let opts = CompileOptions {
         backend: Backend::C,
         opt_level: 1,
@@ -1884,11 +1863,7 @@ fn main() {
         "expected LLVM IR to free boxed allocation on send error"
     );
     if Command::new("clang").arg("--version").output().is_ok() {
-        let ll_path = std::env::temp_dir().join(format!(
-            "ichor_boxed_chan_llvm_{}_{}.ll",
-            std::process::id(),
-            id
-        ));
+        let ll_path = temp_path("boxed_chan_llvm", "ll");
         let obj_path = ll_path.with_extension("o");
         std::fs::write(&ll_path, &ll_ir).expect("write temp LLVM IR");
         let clang_out = Command::new("clang")

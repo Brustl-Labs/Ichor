@@ -1,36 +1,11 @@
-use std::path::PathBuf;
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use common::{ichor_bin, workspace_root as repo_root};
+
 static CLI_TEST_ID: AtomicUsize = AtomicUsize::new(0);
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn ichor_bin() -> PathBuf {
-    let root = repo_root();
-    let release = root.join("target/release/ichor");
-    if release.is_file() {
-        return release;
-    }
-    let debug = root.join("target/debug/ichor");
-    if debug.is_file() {
-        return debug;
-    }
-    let status = Command::new("cargo")
-        .args(["build", "-p", "ichor-cli"])
-        .current_dir(&root)
-        .status()
-        .expect("build ichor-cli");
-    assert!(status.success(), "cargo build -p ichor-cli failed");
-    debug
-}
 
 #[test]
 fn cli_check_json_and_message_format_aliases_work_on_manifest_project() {

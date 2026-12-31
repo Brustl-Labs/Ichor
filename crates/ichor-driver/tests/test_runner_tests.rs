@@ -1,55 +1,9 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ichor_driver::{compile_file, Backend, CompileOptions, EmitKind, ExecCommandExt};
-
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
-
-fn fresh_dir(name: &str) -> PathBuf {
-    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_test_runner_it_{}_{}_{}",
-        std::process::id(),
-        seq,
-        name
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn ichor_bin() -> PathBuf {
-    // Prefer the binary built in the same target profile directory as this test binary.
-    let exe = std::env::current_exe().unwrap();
-    let deps_dir = exe.parent().unwrap();
-    let target_dir = deps_dir.parent().unwrap();
-    let candidate = target_dir.join("ichor");
-    if candidate.is_file() {
-        return candidate;
-    }
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
-    for rel in &["target/debug/ichor", "target/release/ichor"] {
-        let p = repo_root.join(rel);
-        if p.is_file() {
-            return p;
-        }
-    }
-    panic!("ichor binary not found; build with `cargo build --bin ichor`");
-}
-
-fn run_ichor(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(ichor_bin())
-        .current_dir(cwd)
-        .args(args)
-        .output_retry()
-        .expect("failed to run ichor CLI")
-}
+use common::{fresh_dir, run_ichor};
+use ichor_driver::{compile_file, Backend, CompileOptions, EmitKind};
 
 #[test]
 fn ichor_test_handles_pass_fail_ignored_and_should_panic_with_json_and_filters() {

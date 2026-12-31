@@ -1,20 +1,14 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+use common::workspace_root;
 use ichor_driver::{
     check_source, compile_file, compile_source, discover_source_files, Backend, CompileOptions,
     EmitKind, ExecCommandExt,
 };
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
 
 #[test]
 fn ownership_conformance_pass_suite() {

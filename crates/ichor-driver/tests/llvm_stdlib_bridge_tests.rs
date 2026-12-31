@@ -1,31 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod common;
 
+use std::path::PathBuf;
+use std::process::Command;
+
+use common::{temp_bin_path as temp_bin, temp_path, workspace_root};
 use ichor_driver::{
     compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt, LtoMode,
     PgoMode,
 };
-
-static LLVM_STD_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn temp_bin(prefix: &str) -> PathBuf {
-    let id = LLVM_STD_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "ichor_llvm_std_{}_{}_{}",
-        prefix,
-        std::process::id(),
-        id
-    ))
-}
 
 fn run_ichor_file_llvm(rel_path: &str, backend: Backend, opt_level: u8) -> (i32, String, String) {
     let path = workspace_root().join(rel_path);
@@ -79,10 +61,7 @@ fn run_source_with_opts(
     mut opts: CompileOptions,
     args: &[&str],
 ) -> (Backend, i32, String, String) {
-    let id = LLVM_STD_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let src_path = workspace_root()
-        .join("target")
-        .join(format!("ichor_llvm_src_{}_{}_{}.ichor", prefix, std::process::id(), id));
+    let src_path = temp_path(prefix, "ichor");
     std::fs::write(&src_path, src).expect("write temp ichor source");
     let bin = temp_bin(prefix);
     opts.output_path = Some(bin.clone());
@@ -183,10 +162,7 @@ fn main() {
     println_i64(g.value);
 }
 "#;
-    let id = LLVM_STD_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let src_path = workspace_root()
-        .join("target")
-        .join(format!("ichor_llvm_ir_{}_{}.ichor", std::process::id(), id));
+    let src_path = temp_path("llvm_ir", "ichor");
     std::fs::write(&src_path, src).expect("write temp ichor source");
     let res = compile_file(
         &src_path,

@@ -1,13 +1,16 @@
+mod common;
+
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
+use common::{fresh_dir, write_file};
 use ichor_driver::{
     build_workspace, check_package, pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock,
     pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics, test_workspace,
@@ -17,26 +20,34 @@ use ichor_driver::{
 };
 use ichor_manifest::registry::{pack_package_archive, sparse_index_rel_path};
 
-static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+static ICHOR_HOME_LOCK: Mutex<()> = Mutex::new(());
 
-fn fresh_dir(label: &str) -> PathBuf {
-    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ichor_pkg_mgr_test_{}_{}_{}",
-        label,
-        std::process::id(),
-        n
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+struct IchorHomeGuard {
+    _lock: MutexGuard<'static, ()>,
+    previous: Option<OsString>,
 }
 
-fn write_file(path: &Path, content: &str) {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p).expect("create parent dirs");
+impl IchorHomeGuard {
+    fn set(path: &Path) -> Self {
+        let lock = ICHOR_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("ICHOR_HOME");
+        std::env::set_var("ICHOR_HOME", path);
+        Self {
+            _lock: lock,
+            previous,
+        }
     }
-    fs::write(path, content).expect("write file");
+}
+
+impl Drop for IchorHomeGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(prev) => std::env::set_var("ICHOR_HOME", prev),
+            None => std::env::remove_var("ICHOR_HOME"),
+        }
+    }
 }
 
 /// Spawns a lightweight in-process HTTP/1.1 mock sparse registry server serving `routes`.
@@ -209,7 +220,7 @@ math_core = { path = "../../pkg/math/core" }
 fn pkg_add_supports_local_path_git_tag_rev_and_mock_sparse_http_registry() {
     let root = fresh_dir("pkg_add_sources");
     let ichor_home = root.join("ichor_home");
-    std::env::set_var("ICHOR_HOME", &ichor_home);
+    let home_guard = IchorHomeGuard::set(&ichor_home);
 
     // 1. Create consumer app
     let app_dir = root.join("my_app");
@@ -363,6 +374,7 @@ runtime = [".Net", ".Clock"]
     let upd_out = pkg_update(&app_manifest, None, true).expect("pkg update offline");
     assert!(upd_out.contains("Updated"));
 
+    drop(home_guard);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -370,7 +382,7 @@ runtime = [".Net", ".Clock"]
 fn sparse_registry_rejects_tampered_archive_sha256_before_unpacking() {
     let root = fresh_dir("tampered_archive");
     let ichor_home = root.join("ichor_home");
-    std::env::set_var("ICHOR_HOME", &ichor_home);
+    let home_guard = IchorHomeGuard::set(&ichor_home);
 
     let app_dir = root.join("app");
     pkg_init(&app_dir, false, Some("app"), false).expect("init app");
@@ -402,6 +414,7 @@ fn sparse_registry_rejects_tampered_archive_sha256_before_unpacking() {
         err.message
     );
 
+    drop(home_guard);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -556,7 +569,7 @@ net_lib = [".Net"]
 fn toolchain_pin_install_verify_and_file_registry_publish() {
     let root = fresh_dir("toolchain_and_publish");
     let ichor_home = root.join("ichor_home");
-    std::env::set_var("ICHOR_HOME", &ichor_home);
+    let home_guard = IchorHomeGuard::set(&ichor_home);
 
     let pkg_dir = root.join("my_lib");
     pkg_init(&pkg_dir, false, Some("my_lib"), true).expect("init my_lib");
@@ -612,5 +625,6 @@ fn toolchain_pin_install_verify_and_file_registry_publish() {
     assert!(rendered.contains("bad_ichor.toml:3:1"), "rendered:\n{}", rendered);
     assert!(rendered.contains("unknown field `foo_bar`"));
 
+    drop(home_guard);
     let _ = fs::remove_dir_all(&root);
 }
