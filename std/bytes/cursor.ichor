@@ -164,11 +164,20 @@ fn cursor_take_until_byte(c: &mut Cursor, delim: i64) -> CursorSliceResult {
 }
 
 // Extracts a zero-copy line terminated by "\r\n", excluding the CRLF bytes.
+// Rejects any bare CR ('\r') or bare LF ('\n') occurring before "\r\n".
 fn cursor_take_line_crlf(c: &mut Cursor) -> CursorSliceResult {
     let rem = cursor_remaining_slice(&*c);
     let pos_opt = slice_find_crlf(&rem);
     if !pos_opt.found {
         return CursorSliceResult { found: false, slice: slice_empty() };
+    }
+    let mut i = 0;
+    while i < pos_opt.value {
+        let ch = buf_read_u8(rem.ptr, i);
+        if ch == 13 || ch == 10 {
+            return CursorSliceResult { found: false, slice: slice_empty() };
+        }
+        i += 1;
     }
     let sub = slice_subslice(&c.slice, c.pos, c.pos + pos_opt.value);
     c.pos = c.pos + pos_opt.value + 2;

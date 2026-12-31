@@ -24,6 +24,15 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
                 Some(Type::I64)
             }
+            "eco_tcp_connect_timeout_ms" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::I64, Type::I64],
+                    span,
+                );
+                Some(Type::I64)
+            }
             "eco_tcp_listen_loopback" => {
                 self.check_builtin_args(callee, args, &[Type::I64], span);
                 Some(Type::I64)

@@ -1046,6 +1046,7 @@ mod tests {
             "eco_tcp_local_port",
             "eco_tcp_accept",
             "eco_tcp_connect_loopback",
+            "eco_tcp_connect_timeout_ms",
             "eco_tcp_send",
             "eco_tcp_recv",
             "eco_tcp_set_timeout_ms",

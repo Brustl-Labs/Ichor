@@ -4,6 +4,7 @@
 import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::bytes;
+import std::time;
 
 struct TcpListener {
     fd: i64,
@@ -69,12 +70,38 @@ fn tcp_connect(host: &Slice, port: i64) -> TcpStream {
     return TcpStream { fd: fd, err: 0 };
 }
 
+fn tcp_connect_timeout_ms(host: &Slice, port: i64, timeout_ms: i64) -> TcpStream {
+    let fd = eco_tcp_connect_timeout_ms(host.ptr, host.len, port, timeout_ms);
+    if fd < 0 {
+        return TcpStream { fd: -1, err: fd };
+    }
+    return TcpStream { fd: fd, err: 0 };
+}
+
 fn tcp_connect_loopback(port: i64) -> TcpStream {
     let fd = eco_tcp_connect_loopback(port);
     if fd < 0 {
         return TcpStream { fd: -1, err: fd };
     }
     return TcpStream { fd: fd, err: 0 };
+}
+
+fn tcp_connect_loopback_timeout_ms(port: i64, timeout_ms: i64) -> TcpStream {
+    let mut lo = bytes_mut_with_capacity(16);
+    buf_write_u8(lo.buf.ptr, 0, 49);
+    buf_write_u8(lo.buf.ptr, 1, 50);
+    buf_write_u8(lo.buf.ptr, 2, 55);
+    buf_write_u8(lo.buf.ptr, 3, 46);
+    buf_write_u8(lo.buf.ptr, 4, 48);
+    buf_write_u8(lo.buf.ptr, 5, 46);
+    buf_write_u8(lo.buf.ptr, 6, 48);
+    buf_write_u8(lo.buf.ptr, 7, 46);
+    buf_write_u8(lo.buf.ptr, 8, 49);
+    bytes_mut_set_len(&mut lo.buf, 9);
+    let lo_s = bytes_mut_as_slice(&lo.buf);
+    let stream = tcp_connect_timeout_ms(&lo_s, port, timeout_ms);
+    bytes_mut_free(lo.buf);
+    return stream;
 }
 
 fn tcp_stream_is_ok(s: &TcpStream) -> bool {
@@ -119,14 +146,47 @@ fn tcp_read_chunk(s: &TcpStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
     return n;
 }
 
-fn tcp_read_exact(s: &TcpStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+fn tcp_is_timeout_err(err: i64) -> bool {
+    // EAGAIN (Linux=11, macOS/BSD=35), ETIMEDOUT (Linux=110, macOS/BSD=60), WSAETIMEDOUT (10060)
+    return err == -11 || err == -35 || err == -110 || err == -60 || err == -10060;
+}
+
+fn tcp_read_exact_timeout_ms(
+    s: &TcpStream,
+    dst: &mut BytesMut,
+    exact_bytes: i64,
+    total_timeout_ms: i64,
+) -> i64 {
     if s.fd < 0 || exact_bytes < 0 {
         return -1;
     }
+    if total_timeout_ms < 0 {
+        return -22;
+    }
+    let has_deadline = total_timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
     let mut remaining = exact_bytes;
     while remaining > 0 {
+        if has_deadline {
+            let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+            let rem_ms = total_timeout_ms - elapsed_ms;
+            if rem_ms <= 0 {
+                return -110;
+            }
+            let trc = tcp_set_timeout_ms(s, rem_ms);
+            if trc < 0 {
+                return trc;
+            }
+        }
         let n = tcp_read_chunk(s, &mut *dst, remaining);
         if n < 0 {
+            if has_deadline && tcp_is_timeout_err(n) {
+                if duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos })) >= total_timeout_ms {
+                    return -110;
+                }
+            }
             return n;
         }
         if n == 0 {
@@ -135,6 +195,10 @@ fn tcp_read_exact(s: &TcpStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
         remaining -= n;
     }
     return exact_bytes;
+}
+
+fn tcp_read_exact(s: &TcpStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    return tcp_read_exact_timeout_ms(s, &mut *dst, exact_bytes, 0);
 }
 
 fn tcp_stream_close(s: &mut TcpStream) -> i64 {

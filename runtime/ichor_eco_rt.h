@@ -20,6 +20,7 @@ int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len);
 
 int64_t ichor_eco_tcp_listen(uint64_t host_ptr, int64_t host_len, int64_t port);
 int64_t ichor_eco_tcp_connect(uint64_t host_ptr, int64_t host_len, int64_t port);
+int64_t ichor_eco_tcp_connect_timeout_ms(uint64_t host_ptr, int64_t host_len, int64_t port, int64_t timeout_ms);
 int64_t ichor_eco_tcp_listen_loopback(int64_t port);
 int64_t ichor_eco_tcp_local_port(int64_t fd);
 int64_t ichor_eco_tcp_accept(int64_t listen_fd);
