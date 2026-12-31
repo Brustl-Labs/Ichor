@@ -372,7 +372,7 @@ atom_type
     |   LPAREN type_expr COMMA [ type_list ] RPAREN
     |   LBRACKET type_expr RBRACKET
     |   LBRACKET type_expr STMT_END INT_LIT RBRACKET
-    |   KW_FN LPAREN [ type_list ] RPAREN [ ARROW atom_type ]
+    |   [ KW_UNSAFE ] KW_FN LPAREN [ type_list ] RPAREN [ ARROW atom_type ]
     |   KW_SIMD LT type_expr COMMA INT_LIT GT
     |   path_type
     ;

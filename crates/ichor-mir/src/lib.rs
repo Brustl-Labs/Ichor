@@ -353,7 +353,11 @@ fn resolve_type_expr_for_mir(te: &TypeExpr) -> Type {
         TypeExprKind::Tuple(elems) => {
             Type::Tuple(elems.iter().map(resolve_type_expr_for_mir).collect())
         }
-        TypeExprKind::FnPtr { params, ret } => Type::FnPtr {
+        TypeExprKind::FnPtr {
+            params,
+            ret,
+            is_unsafe,
+        } => Type::FnPtr {
             params: params.iter().map(resolve_type_expr_for_mir).collect(),
             ret: Box::new(
                 ret.as_ref()
@@ -361,6 +365,8 @@ fn resolve_type_expr_for_mir(te: &TypeExpr) -> Type {
                     .unwrap_or(Type::Unit),
             ),
             effects: Vec::new(),
+            is_unsafe: *is_unsafe,
+            is_extern: false,
         },
         _ => Type::I64,
     }
@@ -461,10 +467,14 @@ pub fn normalize_mir_type(ty: &Type) -> Type {
             params,
             ret,
             effects,
+            is_unsafe,
+            is_extern,
         } => Type::FnPtr {
             params: params.iter().map(normalize_mir_type).collect(),
             ret: Box::new(normalize_mir_type(ret)),
             effects: effects.clone(),
+            is_unsafe: *is_unsafe,
+            is_extern: *is_extern,
         },
         other => other.clone(),
     }

@@ -219,4 +219,34 @@ mod tests {
         assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "E0211");
         assert_eq!(sarif["runs"][0]["tool"]["driver"]["rules"][0]["id"], "E0211");
     }
+
+    #[test]
+    fn unsafe_boundary_codes_do_not_collide_with_c_backend_codes() {
+        let safety_cases = [
+            ("E0401", "unsafe_raw_ptr_deref"),
+            ("E0402", "unsafe_fn_call"),
+            ("E0403", "unsafe_extern_ffi_call"),
+            ("E0404", "unsafe_static_mut_access"),
+            ("E0405", "unchecked_pointer_cast"),
+        ];
+        for (code, expected_name) in safety_cases {
+            let info = lookup_code(code).unwrap_or_else(|| panic!("missing {}", code));
+            assert_eq!(info.name, expected_name);
+            assert_eq!(info.category, DiagnosticCategory::Type);
+            assert!(!info.name.starts_with("c_backend_"));
+            assert!(!info.name.starts_with("c_compiler_"));
+        }
+
+        let codegen_cases = [
+            ("E0440", "c_backend_write_error"),
+            ("E0441", "c_compiler_failed"),
+            ("E0442", "c_compiler_invoke_error"),
+            ("E0443", "c_backend_missing_compiler"),
+        ];
+        for (code, expected_name) in codegen_cases {
+            let info = lookup_code(code).unwrap_or_else(|| panic!("missing {}", code));
+            assert_eq!(info.name, expected_name);
+            assert_eq!(info.category, DiagnosticCategory::Codegen);
+        }
+    }
 }

@@ -600,7 +600,7 @@ fn ensure_cached_c_runtime_in_dir(
 
     std::fs::create_dir_all(cache_dir).map_err(|e| {
         Diagnostic::error(
-            "E0401",
+            "E0440",
             format!("failed to create C runtime cache directory: {}", e),
             Span::dummy(),
         )
@@ -612,7 +612,7 @@ fn ensure_cached_c_runtime_in_dir(
 
     std::fs::write(&tmp_c, &rt_src).map_err(|e| {
         Diagnostic::error(
-            "E0401",
+            "E0440",
             format!("failed to write temporary C runtime source: {}", e),
             Span::dummy(),
         )
@@ -658,7 +658,7 @@ fn ensure_cached_c_runtime_in_dir(
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             return Err(Diagnostic::error(
-                "E0402",
+                "E0441",
                 format!(
                     "cached C runtime compilation failed ({}): {}",
                     compiler,
@@ -669,7 +669,7 @@ fn ensure_cached_c_runtime_in_dir(
         }
         Err(e) => {
             return Err(Diagnostic::error(
-                "E0403",
+                "E0442",
                 format!(
                     "failed to invoke C compiler `{}` for cached C runtime: {}",
                     compiler, e
@@ -688,7 +688,7 @@ fn ensure_cached_c_runtime_in_dir(
             .unwrap_or(false)
         {
             return Err(Diagnostic::error(
-                "E0401",
+                "E0440",
                 format!("failed to atomically store cached C runtime object: {}", rename_err),
                 Span::dummy(),
             ));
@@ -1339,6 +1339,8 @@ fn operand_type(
             params: Vec::new(),
             ret: Box::new(Type::Unit),
             effects: Vec::new(),
+            is_unsafe: false,
+            is_extern: false,
         }),
         Operand::Unit => Some(Type::Unit),
         Operand::Copy(p) => place_type(p, func, structs),
@@ -2407,6 +2409,8 @@ fn infer_operand_type(op: &Operand, func: &MirFunction) -> Type {
             params: Vec::new(),
             ret: Box::new(Type::Unit),
             effects: Vec::new(),
+            is_unsafe: false,
+            is_extern: false,
         },
         Operand::Unit => Type::Unit,
         Operand::Move(lid) | Operand::Copy(Place::Local(lid)) => func
@@ -2571,7 +2575,7 @@ pub fn compile_via_c_with_link_options(
 
     std::fs::write(&header_path, &c_cgus.common_header).map_err(|e| {
         Diagnostic::error(
-            "E0401",
+            "E0440",
             format!("failed to write temporary C header file: {}", e),
             Span::dummy(),
         )
@@ -2607,7 +2611,7 @@ pub fn compile_via_c_with_link_options(
                     s.spawn(move || {
                         std::fs::write(c_path, c_src).map_err(|e| {
                             Diagnostic::error(
-                                "E0401",
+                                "E0440",
                                 format!("failed to write temporary C file: {}", e),
                                 Span::dummy(),
                             )
@@ -2649,7 +2653,7 @@ pub fn compile_via_c_with_link_options(
                         match compile_status {
                             Ok(out) if out.status.success() => Ok(()),
                             Ok(out) => Err(Diagnostic::error(
-                                "E0402",
+                                "E0441",
                                 format!(
                                     "C backend compilation failed ({}): {}",
                                     compiler,
@@ -2658,7 +2662,7 @@ pub fn compile_via_c_with_link_options(
                                 Span::dummy(),
                             )),
                             Err(e) => Err(Diagnostic::error(
-                                "E0403",
+                                "E0442",
                                 format!("failed to invoke C compiler `{}`: {}", compiler, e),
                                 Span::dummy(),
                             )),
@@ -2770,7 +2774,7 @@ pub fn compile_via_c_with_link_options(
     match link_status {
         Ok(out) if out.status.success() => Ok((codegen_us, link_us)),
         Ok(out) => Err(Diagnostic::error(
-            "E0402",
+            "E0441",
             format!(
                 "C backend linking failed ({} with {}): {}",
                 link_driver,
@@ -2780,7 +2784,7 @@ pub fn compile_via_c_with_link_options(
             Span::dummy(),
         )),
         Err(e) => Err(Diagnostic::error(
-            "E0403",
+            "E0442",
             format!("failed to invoke C linker driver `{}`: {}", link_driver, e),
             Span::dummy(),
         )),
