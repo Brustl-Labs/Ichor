@@ -1,0 +1,16 @@
+// category: use-after-free
+// description: Moving a non-Copy Box<i64> across iterations of a loop statement must emit E0301 (probe 3B)
+// expect-error: E0301
+
+fn main() {
+    let b = box_new(42);
+    let mut i: i64 = 0;
+    loop {
+        if i >= 2 {
+            break;
+        }
+        let moved = b;
+        println_i64(*moved);
+        i = i + 1;
+    }
+}

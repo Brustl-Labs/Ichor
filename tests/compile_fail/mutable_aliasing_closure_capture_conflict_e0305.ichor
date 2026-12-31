@@ -1,0 +1,11 @@
+// category: mutable-aliasing
+// description: Mutably borrowing a local variable while it is captured by a live closure must emit E0305 (probe 2D)
+// expect-error: E0305
+
+fn main() {
+    let mut x: i64 = 10;
+    let f = || -> i64 { x + 1 };
+    let r = &mut x;
+    *r = 20;
+    println_i64(f());
+}
