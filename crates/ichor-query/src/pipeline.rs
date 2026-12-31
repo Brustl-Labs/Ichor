@@ -1881,6 +1881,9 @@ fn resolve_symbols_from_signatures(
         effects: env.effects.clone(),
         effect_impls: env.effect_impls.clone(),
         fn_needs: env.fn_needs.clone(),
+        fn_fails: env.fn_fails.clone(),
+        fails_result_enums: env.fails_result_enums.clone(),
+        try_catch_err_types: HashMap::new(),
     };
     (
         ResolvedSymbols {

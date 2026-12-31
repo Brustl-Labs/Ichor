@@ -395,6 +395,9 @@ pub struct TypedProgram {
     pub effects: HashMap<String, EffectInfo>,
     pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
     pub fn_needs: HashMap<String, Vec<String>>,
+    pub fn_fails: HashMap<String, Vec<Type>>,
+    pub fails_result_enums: HashMap<String, (Type, Vec<Type>)>,
+    pub try_catch_err_types: HashMap<(ModuleId, LocalExprId), Type>,
 }
 
 /// Returns `true` if `name` is one of the built-in portable SIMD intrinsics.
@@ -718,6 +721,7 @@ pub struct TypeEnv {
     pub traits: HashMap<String, TraitDef>,
     pub impl_methods: HashMap<(String, String), FnSig>,
     pub impl_method_needs: HashMap<(String, String), Vec<String>>,
+    pub impl_method_fails: HashMap<(String, String), Vec<Type>>,
     pub effects: HashMap<String, EffectInfo>,
     pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
     pub struct_generics: HashMap<String, Vec<String>>,
@@ -725,7 +729,145 @@ pub struct TypeEnv {
     pub fn_generics: HashMap<String, Vec<String>>,
     pub fn_marker_bounds: HashMap<String, HashMap<String, std::collections::HashSet<MarkerTrait>>>,
     pub fn_fails: HashMap<String, Vec<Type>>,
+    pub fails_result_enums: HashMap<String, (Type, Vec<Type>)>,
     pub fn_needs: HashMap<String, Vec<String>>,
+}
+
+fn canonicalize_fail_types(tys: &[Type]) -> Vec<Type> {
+    let mut keyed: Vec<(String, Type)> = Vec::new();
+    for ty in tys {
+        if ty.is_error() {
+            continue;
+        }
+        let key = mangle_resolved_type(ty);
+        if !keyed.iter().any(|(k, _)| k == &key) {
+            keyed.push((key, ty.clone()));
+        }
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, t)| t).collect()
+}
+
+fn synthesize_fails_union_enum(
+    fail_tys: &[Type],
+    enums: &mut HashMap<String, EnumInfo>,
+    span: Span,
+) -> Type {
+    let canonical = canonicalize_fail_types(fail_tys);
+    match canonical.len() {
+        0 => Type::Unit,
+        1 => canonical.into_iter().next().unwrap(),
+        _ => {
+            let suffix = canonical
+                .iter()
+                .map(mangle_resolved_type)
+                .collect::<Vec<_>>()
+                .join("__");
+            let union_name = format!("__FailsUnion_{}", suffix);
+            enums.entry(union_name.clone()).or_insert_with(|| {
+                let variants = canonical
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ety)| {
+                        let fields = if *ety == Type::Unit {
+                            Vec::new()
+                        } else {
+                            vec![("_0".to_string(), ety.clone())]
+                        };
+                        let tuple_fields = if *ety == Type::Unit {
+                            Vec::new()
+                        } else {
+                            vec![ety.clone()]
+                        };
+                        EnumVariantInfo {
+                            name: mangle_resolved_type(ety),
+                            tag: i as i64,
+                            is_tuple: !tuple_fields.is_empty(),
+                            is_struct: false,
+                            fields,
+                            tuple_fields,
+                            struct_fields: Vec::new(),
+                        }
+                    })
+                    .collect();
+                EnumInfo {
+                    name: union_name.clone(),
+                    generics: Vec::new(),
+                    variants,
+                    span,
+                }
+            });
+            Type::Enum(union_name)
+        }
+    }
+}
+
+fn synthesize_fails_result_enum(
+    ok_ty: &Type,
+    fail_tys: &[Type],
+    enums: &mut HashMap<String, EnumInfo>,
+    fails_result_enums: &mut HashMap<String, (Type, Vec<Type>)>,
+    span: Span,
+) -> Type {
+    let canonical = canonicalize_fail_types(fail_tys);
+    let err_ty = synthesize_fails_union_enum(&canonical, enums, span);
+    let err_suffix = canonical
+        .iter()
+        .map(mangle_resolved_type)
+        .collect::<Vec<_>>()
+        .join("_");
+    let res_name = format!("__FailsResult_{}__{}", mangle_resolved_type(ok_ty), err_suffix);
+    enums.entry(res_name.clone()).or_insert_with(|| {
+        let ok_fields = if *ok_ty == Type::Unit {
+            Vec::new()
+        } else {
+            vec![("_0".to_string(), ok_ty.clone())]
+        };
+        let ok_tuple = if *ok_ty == Type::Unit {
+            Vec::new()
+        } else {
+            vec![ok_ty.clone()]
+        };
+        let err_fields = if err_ty == Type::Unit {
+            Vec::new()
+        } else {
+            vec![("_0".to_string(), err_ty.clone())]
+        };
+        let err_tuple = if err_ty == Type::Unit {
+            Vec::new()
+        } else {
+            vec![err_ty.clone()]
+        };
+        EnumInfo {
+            name: res_name.clone(),
+            generics: Vec::new(),
+            variants: vec![
+                EnumVariantInfo {
+                    name: "Ok".to_string(),
+                    tag: 0,
+                    is_tuple: !ok_tuple.is_empty(),
+                    is_struct: false,
+                    fields: ok_fields,
+                    tuple_fields: ok_tuple,
+                    struct_fields: Vec::new(),
+                },
+                EnumVariantInfo {
+                    name: "Err".to_string(),
+                    tag: 1,
+                    is_tuple: !err_tuple.is_empty(),
+                    is_struct: false,
+                    fields: err_fields,
+                    tuple_fields: err_tuple,
+                    struct_fields: Vec::new(),
+                },
+            ],
+            span,
+        }
+    });
+    fails_result_enums
+        .entry(res_name.clone())
+        .or_insert_with(|| (ok_ty.clone(), canonical));
+    Type::Enum(res_name)
 }
 
 fn flatten_program_items<'a>(items: &'a [Item], out: &mut Vec<(usize, &'a Item)>, root_idx: Option<usize>) {
@@ -1661,7 +1803,7 @@ fn check_program_impl(
                     }
                 }
             }
-            let return_type = match &f.return_type {
+            let mut return_type = match &f.return_type {
                 Some(rt) => match resolve_type_in_ctx(rt, &structs, &env, &tparams, None, None) {
                     Ok(ty) => ty,
                     Err(e) => {
@@ -1685,7 +1827,17 @@ fn check_program_impl(
                         }
                     }
                 }
-                env.fn_fails.insert(f.name.clone(), fail_tys);
+                let canonical = canonicalize_fail_types(&fail_tys);
+                if !canonical.is_empty() {
+                    return_type = synthesize_fails_result_enum(
+                        &return_type,
+                        &canonical,
+                        &mut env.enums,
+                        &mut env.fails_result_enums,
+                        f.span,
+                    );
+                }
+                env.fn_fails.insert(f.name.clone(), canonical);
             }
             if !f.needs.is_empty() {
                 env.fn_needs.insert(
@@ -1989,7 +2141,7 @@ fn check_program_impl(
                         }
                     }
                 }
-                let return_type = match &m.return_type {
+                let mut return_type = match &m.return_type {
                     Some(rt) => match resolve_type_in_ctx(
                         rt,
                         &structs,
@@ -2008,6 +2160,38 @@ fn check_program_impl(
                     },
                     None => Type::Unit,
                 };
+                if !m.fails.is_empty() {
+                    let mut fail_tys = Vec::new();
+                    for ft in &m.fails {
+                        match resolve_type_in_ctx(
+                            ft,
+                            &structs,
+                            &env,
+                            &m_tparams,
+                            Some(&self_ty),
+                            Some(&assoc_map),
+                        ) {
+                            Ok(ty) => fail_tys.push(ty),
+                            Err(e) => {
+                                if should_report(idx) {
+                                    errors.push(e);
+                                }
+                            }
+                        }
+                    }
+                    let canonical = canonicalize_fail_types(&fail_tys);
+                    if !canonical.is_empty() {
+                        return_type = synthesize_fails_result_enum(
+                            &return_type,
+                            &canonical,
+                            &mut env.enums,
+                            &mut env.fails_result_enums,
+                            m.span,
+                        );
+                    }
+                    env.impl_method_fails
+                        .insert((target_name.clone(), m.name.clone()), canonical);
+                }
                 let m_sig = FnSig {
                     name: m.name.clone(),
                     is_unsafe: m.is_unsafe,
@@ -2192,6 +2376,9 @@ fn check_program_impl(
                 effects: env.effects,
                 effect_impls: env.effect_impls,
                 fn_needs: env.fn_needs,
+                fn_fails: env.fn_fails,
+                fails_result_enums: env.fails_result_enums,
+                try_catch_err_types: HashMap::new(),
             },
             errors,
         );
@@ -2310,6 +2497,8 @@ fn check_program_impl(
 
     let mut impl_contexts: Vec<ImplMethodCtx> = Vec::new();
     let mut work_items: Vec<BodyWorkItem<'_>> = Vec::new();
+    let mut try_catch_err_types: HashMap<(ModuleId, LocalExprId), Type> = HashMap::new();
+    let mut extra_synthesized_enums: HashMap<String, EnumInfo> = HashMap::new();
 
     for &(idx, item) in &flat_items {
         if let Item::Static(st) = item {
@@ -2432,6 +2621,8 @@ fn check_program_impl(
                            local_types: &mut HashMap<(ModuleId, LocalExprId), Type>,
                            local_pat_types: &mut HashMap<(Span, String), Type>,
                            local_methods: &mut HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+                           local_try_errs: &mut HashMap<(ModuleId, LocalExprId), Type>,
+                           local_synth_enums: &mut HashMap<String, EnumInfo>,
                            local_warnings: &mut Vec<Diagnostic>,
                            local_errs: &mut Vec<Diagnostic>| {
         match item {
@@ -2449,6 +2640,8 @@ fn check_program_impl(
                 local_types.extend(checker.expr_types);
                 local_pat_types.extend(checker.pattern_binding_types);
                 local_methods.extend(checker.method_resolutions);
+                local_try_errs.extend(checker.try_catch_err_types);
+                local_synth_enums.extend(checker.synthesized_enums);
                 local_warnings.extend(checker.warnings);
                 local_errs.extend(checker.errors);
             }
@@ -2469,6 +2662,11 @@ fn check_program_impl(
                     .iter()
                     .filter_map(|p| p.last().cloned())
                     .collect();
+                checker.current_fails = env_ref
+                    .impl_method_fails
+                    .get(&(ctx.target_name.clone(), m.name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 checker.self_type = Some(ctx.self_ty.clone());
                 checker.assoc_types = ctx.assoc_map.clone();
                 for g in &ctx.impl_tparams {
@@ -2481,13 +2679,22 @@ fn check_program_impl(
                     }
                 }
                 if let Some(sig) = env_ref.impl_methods.get(&(ctx.target_name.clone(), m.name.clone())) {
-                    checker.expected_return = sig.return_type.clone();
+                    checker.expected_return = match &sig.return_type {
+                        Type::Enum(en) => env_ref
+                            .fails_result_enums
+                            .get(en)
+                            .map(|(ok_ty, _)| ok_ty.clone())
+                            .unwrap_or_else(|| sig.return_type.clone()),
+                        other => other.clone(),
+                    };
                     checker.in_async_fn = sig.is_async;
                     checker.check_method(m, sig);
                 }
                 local_types.extend(checker.expr_types);
                 local_pat_types.extend(checker.pattern_binding_types);
                 local_methods.extend(checker.method_resolutions);
+                local_try_errs.extend(checker.try_catch_err_types);
+                local_synth_enums.extend(checker.synthesized_enums);
                 local_warnings.extend(checker.warnings);
                 local_errs.extend(checker.errors);
             }
@@ -2504,6 +2711,8 @@ fn check_program_impl(
             HashMap<(ModuleId, LocalExprId), Type>,
             HashMap<(Span, String), Type>,
             HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+            HashMap<(ModuleId, LocalExprId), Type>,
+            HashMap<String, EnumInfo>,
             Vec<Diagnostic>,
             Vec<Diagnostic>,
         );
@@ -2521,6 +2730,8 @@ fn check_program_impl(
                     let mut local_types = HashMap::new();
                     let mut local_pat_types = HashMap::new();
                     let mut local_methods = HashMap::new();
+                    let mut local_try_errs = HashMap::new();
+                    let mut local_synth_enums = HashMap::new();
                     let mut local_warnings = Vec::new();
                     let mut local_errs = Vec::new();
                     for item in chunk {
@@ -2535,19 +2746,31 @@ fn check_program_impl(
                             &mut local_types,
                             &mut local_pat_types,
                             &mut local_methods,
+                            &mut local_try_errs,
+                            &mut local_synth_enums,
                             &mut local_warnings,
                             &mut local_errs,
                         );
                     }
-                    (local_types, local_pat_types, local_methods, local_warnings, local_errs)
+                    (
+                        local_types,
+                        local_pat_types,
+                        local_methods,
+                        local_try_errs,
+                        local_synth_enums,
+                        local_warnings,
+                        local_errs,
+                    )
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (lt, lp, lm, lw, le) in results {
+        for (lt, lp, lm, lte, lse, lw, le) in results {
             expr_types.extend(lt);
             pattern_binding_types.extend(lp);
             method_resolutions.extend(lm);
+            try_catch_err_types.extend(lte);
+            extra_synthesized_enums.extend(lse);
             warnings.extend(lw);
             errors.extend(le);
         }
@@ -2564,10 +2787,15 @@ fn check_program_impl(
                 &mut expr_types,
                 &mut pattern_binding_types,
                 &mut method_resolutions,
+                &mut try_catch_err_types,
+                &mut extra_synthesized_enums,
                 &mut warnings,
                 &mut errors,
             );
         }
+    }
+    for (ename, einfo) in extra_synthesized_enums {
+        env.enums.entry(ename).or_insert(einfo);
     }
 
     // Also check Send/Sync bounds on generic function definitions prior to monomorphization
@@ -2670,6 +2898,9 @@ fn check_program_impl(
             effects: env.effects,
             effect_impls: env.effect_impls,
             fn_needs: env.fn_needs,
+            fn_fails: env.fn_fails,
+            fails_result_enums: env.fails_result_enums,
+            try_catch_err_types,
         },
         errors,
     )
@@ -3252,6 +3483,10 @@ struct FnChecker<'a> {
     provided_effect_handlers: HashMap<String, (Type, Span)>,
     closure_effect_collector: Option<Vec<String>>,
     in_try_depth: usize,
+    try_error_collectors: Vec<Vec<Type>>,
+    in_try_op_operand: bool,
+    try_catch_err_types: HashMap<(ModuleId, LocalExprId), Type>,
+    synthesized_enums: HashMap<String, EnumInfo>,
     expected_return: Type,
     in_async_fn: bool,
     return_type_span: Option<Span>,
@@ -3289,10 +3524,17 @@ impl<'a> FnChecker<'a> {
         fn_name: &str,
         is_unsafe: bool,
     ) -> Self {
-        let (expected_return, in_async_fn) = functions
+        let (raw_return, in_async_fn) = functions
             .get(fn_name)
             .map(|s| (s.return_type.clone(), s.is_async))
             .unwrap_or((Type::Unit, false));
+        let expected_return = match &raw_return {
+            Type::Enum(en) => env
+                .and_then(|e| e.fails_result_enums.get(en))
+                .map(|(ok_ty, _)| ok_ty.clone())
+                .unwrap_or(raw_return),
+            other => other.clone(),
+        };
         let type_params = env
             .and_then(|e| e.fn_generics.get(fn_name).cloned())
             .unwrap_or_default();
@@ -3321,6 +3563,10 @@ impl<'a> FnChecker<'a> {
             provided_effect_handlers: HashMap::new(),
             closure_effect_collector: None,
             in_try_depth: 0,
+            try_error_collectors: Vec::new(),
+            in_try_op_operand: false,
+            try_catch_err_types: HashMap::new(),
+            synthesized_enums: HashMap::new(),
             expected_return,
             in_async_fn,
             return_type_span: None,
@@ -3347,6 +3593,353 @@ impl<'a> FnChecker<'a> {
             return;
         }
         self.errors.push(Diagnostic::error("E0500", msg, span));
+    }
+
+    fn lookup_enum(&self, name: &str) -> Option<&EnumInfo> {
+        self.synthesized_enums
+            .get(name)
+            .or_else(|| self.env.and_then(|e| e.enums.get(name)))
+    }
+
+    fn check_call_fails(
+        &mut self,
+        callee_desc: &str,
+        fail_tys: &[Type],
+        is_try_operand: bool,
+        span: Span,
+    ) {
+        if fail_tys.is_empty() || is_try_operand {
+            return;
+        }
+        let err_list = fail_tys
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        self.errors.push(
+            Diagnostic::error(
+                "E0245",
+                format!(
+                    "call to fallible {} declares `fails {}`, which must be handled with `?` or inside a `try`/`catch` block",
+                    callee_desc, err_list
+                ),
+                span,
+            )
+            .with_primary_label(format!("unhandled `fails {}` error(s)", err_list)),
+        );
+    }
+
+    fn build_catch_error_type(&mut self, collected: &[Type], span: Span) -> Type {
+        let canonical = canonicalize_fail_types(collected);
+        match canonical.len() {
+            0 => Type::Unit,
+            1 => canonical.into_iter().next().unwrap(),
+            _ => {
+                let suffix = canonical
+                    .iter()
+                    .map(mangle_resolved_type)
+                    .collect::<Vec<_>>()
+                    .join("__");
+                let union_name = format!("__FailsUnion_{}", suffix);
+                let exists_in_env = self
+                    .env
+                    .is_some_and(|e| e.enums.contains_key(&union_name));
+                if !exists_in_env && !self.synthesized_enums.contains_key(&union_name) {
+                    let variants = canonical
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ety)| {
+                            let fields = if *ety == Type::Unit {
+                                Vec::new()
+                            } else {
+                                vec![("_0".to_string(), ety.clone())]
+                            };
+                            let tuple_fields = if *ety == Type::Unit {
+                                Vec::new()
+                            } else {
+                                vec![ety.clone()]
+                            };
+                            EnumVariantInfo {
+                                name: mangle_resolved_type(ety),
+                                tag: i as i64,
+                                is_tuple: !tuple_fields.is_empty(),
+                                is_struct: false,
+                                fields,
+                                tuple_fields,
+                                struct_fields: Vec::new(),
+                            }
+                        })
+                        .collect();
+                    self.synthesized_enums.insert(
+                        union_name.clone(),
+                        EnumInfo {
+                            name: union_name.clone(),
+                            generics: Vec::new(),
+                            variants,
+                            span,
+                        },
+                    );
+                }
+                Type::Enum(union_name)
+            }
+        }
+    }
+
+    fn record_propagated_errors(&mut self, err_tys: &[Type], span: Span) {
+        if self.in_try_depth > 0 {
+            if let Some(collector) = self.try_error_collectors.last_mut() {
+                for ety in err_tys {
+                    collector.push(ety.clone());
+                }
+            }
+            return;
+        }
+        if !self.current_fails.is_empty() {
+            let declared = self
+                .current_fails
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            for ety in err_tys {
+                if ety.is_error() {
+                    continue;
+                }
+                let allowed = self
+                    .current_fails
+                    .iter()
+                    .any(|cf| types_compatible(ety, cf));
+                if !allowed {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0245",
+                            format!(
+                                "`?` cannot propagate error type `{}`: enclosing function declares `fails {}`",
+                                ety, declared
+                            ),
+                            span,
+                        )
+                        .with_primary_label(format!(
+                            "`{}` is not in `fails {}`",
+                            ety, declared
+                        )),
+                    );
+                }
+            }
+            return;
+        }
+        let err_list = err_tys
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        self.errors.push(Diagnostic::error(
+            "E0245",
+            format!(
+                "`?` cannot propagate error type `{}` in a function without a `fails` clause or enclosing `try` block",
+                err_list
+            ),
+            span,
+        ));
+    }
+
+    fn check_try_op(&mut self, inner: &Expr, span: Span) -> Type {
+        self.in_try_op_operand = true;
+        let inner_ty = self.check_expr(inner, None);
+        if inner_ty.is_error() {
+            return Type::Error;
+        }
+        // 1. Synthesized `fails` tagged Result union
+        if let Type::Enum(ref ename) = inner_ty {
+            if let Some((ok_ty, fail_tys)) = self
+                .env
+                .and_then(|e| e.fails_result_enums.get(ename))
+                .cloned()
+            {
+                self.record_propagated_errors(&fail_tys, span);
+                return ok_ty;
+            }
+        }
+        // 2. User-defined or monomorphized Result / Option enum
+        if let Type::Enum(ref ename) = inner_ty {
+            if let Some(ei) = self.lookup_enum(ename).cloned() {
+                let is_opt = ei.variants.iter().any(|v| v.name == "Some")
+                    && ei.variants.iter().any(|v| v.name == "None");
+                let is_res = ei.variants.iter().any(|v| v.name == "Ok")
+                    && ei.variants.iter().any(|v| v.name == "Err");
+                if is_res {
+                    let ok_ty = ei
+                        .variants
+                        .iter()
+                        .find(|v| v.name == "Ok")
+                        .and_then(|v| v.tuple_fields.first().cloned())
+                        .unwrap_or(Type::Unit);
+                    let err_ty = ei
+                        .variants
+                        .iter()
+                        .find(|v| v.name == "Err")
+                        .and_then(|v| v.tuple_fields.first().cloned())
+                        .unwrap_or(Type::Unit);
+                    if self.in_try_depth > 0 || !self.current_fails.is_empty() {
+                        self.record_propagated_errors(&[err_ty], span);
+                    } else {
+                        let ret_err_ty = match &self.expected_return {
+                            Type::Enum(ren) => self.lookup_enum(ren).and_then(|rei| {
+                                rei.variants.iter().find(|v| v.name == "Err").map(|v| {
+                                    v.tuple_fields.first().cloned().unwrap_or(Type::Unit)
+                                })
+                            }),
+                            Type::Generic {
+                                name: rname,
+                                args: rargs,
+                            } if rname == "Result" => {
+                                Some(rargs.get(1).cloned().unwrap_or(Type::Unit))
+                            }
+                            _ => None,
+                        };
+                        match ret_err_ty {
+                            Some(rety) => {
+                                if !types_compatible(&err_ty, &rety) {
+                                    self.errors.push(Diagnostic::error(
+                                        "E0245",
+                                        format!(
+                                            "`?` error type mismatch: cannot propagate `{}` into `{}` (expected error type `{}`)",
+                                            err_ty, self.expected_return, rety
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                            None => {
+                                self.errors.push(Diagnostic::error(
+                                    "E0245",
+                                    format!(
+                                        "`?` on `{}` requires a compatible return type, found `{}`",
+                                        inner_ty, self.expected_return
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                    return ok_ty;
+                } else if is_opt {
+                    let ok_ty = ei
+                        .variants
+                        .iter()
+                        .find(|v| v.name == "Some")
+                        .and_then(|v| v.tuple_fields.first().cloned())
+                        .unwrap_or(Type::Unit);
+                    if self.in_try_depth > 0 {
+                        if let Some(collector) = self.try_error_collectors.last_mut() {
+                            collector.push(Type::Unit);
+                        }
+                    } else {
+                        let ret_compatible = match &self.expected_return {
+                            Type::Enum(ren) => self
+                                .lookup_enum(ren)
+                                .is_some_and(|rei| rei.variants.iter().any(|v| v.name == "None")),
+                            Type::Generic { name: rname, .. } => rname == "Option",
+                            _ => false,
+                        };
+                        if !ret_compatible {
+                            self.errors.push(Diagnostic::error(
+                                "E0245",
+                                format!(
+                                    "`?` on `{}` requires a compatible return type, found `{}`",
+                                    inner_ty, self.expected_return
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                    return ok_ty;
+                }
+            }
+        } else if let Type::Generic { ref name, ref args } = inner_ty {
+            if name == "Result" {
+                let ok_ty = args.first().cloned().unwrap_or(Type::Unit);
+                let err_ty = args.get(1).cloned().unwrap_or(Type::Unit);
+                if self.in_try_depth > 0 || !self.current_fails.is_empty() {
+                    self.record_propagated_errors(&[err_ty], span);
+                } else {
+                    let ret_err_ty = match &self.expected_return {
+                        Type::Generic {
+                            name: rname,
+                            args: rargs,
+                        } if rname == "Result" => {
+                            Some(rargs.get(1).cloned().unwrap_or(Type::Unit))
+                        }
+                        Type::Enum(ren) => self.lookup_enum(ren).and_then(|rei| {
+                            rei.variants.iter().find(|v| v.name == "Err").map(|v| {
+                                v.tuple_fields.first().cloned().unwrap_or(Type::Unit)
+                            })
+                        }),
+                        _ => None,
+                    };
+                    match ret_err_ty {
+                        Some(rety) => {
+                            if !types_compatible(&err_ty, &rety) {
+                                self.errors.push(Diagnostic::error(
+                                    "E0245",
+                                    format!(
+                                        "`?` error type mismatch: cannot propagate `{}` into `{}` (expected error type `{}`)",
+                                        err_ty, self.expected_return, rety
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                        None => {
+                            self.errors.push(Diagnostic::error(
+                                "E0245",
+                                format!(
+                                    "`?` on `{}` requires a compatible return type, found `{}`",
+                                    inner_ty, self.expected_return
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                return ok_ty;
+            } else if name == "Option" {
+                let ok_ty = args.first().cloned().unwrap_or(Type::Unit);
+                if self.in_try_depth > 0 {
+                    if let Some(collector) = self.try_error_collectors.last_mut() {
+                        collector.push(Type::Unit);
+                    }
+                } else {
+                    let ret_compatible = match &self.expected_return {
+                        Type::Generic { name: rname, .. } => rname == "Option",
+                        Type::Enum(ren) => self
+                            .lookup_enum(ren)
+                            .is_some_and(|rei| rei.variants.iter().any(|v| v.name == "None")),
+                        _ => false,
+                    };
+                    if !ret_compatible {
+                        self.errors.push(Diagnostic::error(
+                            "E0245",
+                            format!(
+                                "`?` on `{}` requires a compatible return type, found `{}`",
+                                inner_ty, self.expected_return
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                return ok_ty;
+            }
+        }
+        self.errors.push(Diagnostic::error(
+            "E0245",
+            format!(
+                "`?` operator cannot be applied to non-fallible type `{}`",
+                inner_ty
+            ),
+            span,
+        ));
+        inner_ty
     }
 
     fn resolve_ty(&self, ty: &TypeExpr) -> Result<Type, Diagnostic> {
@@ -4008,6 +4601,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
+        let is_try_operand = std::mem::replace(&mut self.in_try_op_operand, false);
         let ty = match &expr.kind {
             ExprKind::IntLit(_) => match expected {
                 Some(t) if t.is_integer() => t.clone(),
@@ -4321,7 +4915,7 @@ impl<'a> FnChecker<'a> {
                 callee,
                 type_args,
                 args,
-            } => self.check_call(callee, type_args, args, expected, expr.span),
+            } => self.check_call(callee, type_args, args, expected, is_try_operand, expr.span),
             ExprKind::CallExpr { callee, args } => {
                 let callee_ty = self.check_expr(callee, None);
                 let callable = match callee_ty {
@@ -4405,6 +4999,20 @@ impl<'a> FnChecker<'a> {
                                 ),
                                 expr.span,
                             );
+                        }
+                        if let Type::Enum(ref ename) = *ret {
+                            if let Some((_, fail_tys)) = self
+                                .env
+                                .and_then(|e| e.fails_result_enums.get(ename))
+                                .cloned()
+                            {
+                                self.check_call_fails(
+                                    "function value",
+                                    &fail_tys,
+                                    is_try_operand,
+                                    expr.span,
+                                );
+                            }
                         }
                         *ret
                     }
@@ -4930,12 +5538,12 @@ impl<'a> FnChecker<'a> {
                 path: segments,
                 args,
                 ..
-            } => self.check_path_call(segments, args, expected, expr.span),
+            } => self.check_path_call(segments, args, expected, is_try_operand, expr.span),
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
-            } => self.check_method_call(expr.key(), receiver, method, args, expected, expr.span),
+            } => self.check_method_call(expr.key(), receiver, method, args, expected, is_try_operand, expr.span),
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
@@ -5032,15 +5640,26 @@ impl<'a> FnChecker<'a> {
                     param_tys.push(pty);
                 }
                 let exp_ret = exp_fn.map(|(_, er)| er.clone());
-                // Do NOT inherit enclosing `provide` / `needs` effects silently:
-                // infer required effects from the closure body and attach them to `Type::Closure`.
+                // Do NOT inherit enclosing `provide` / `needs` effects or `fails` / `try` contexts silently:
+                // infer required effects from the closure body and isolate error propagation.
                 let prev_effects = std::mem::take(&mut self.available_effects);
                 let prev_provided = std::mem::take(&mut self.provided_effect_handlers);
                 let prev_collector = self.closure_effect_collector.replace(Vec::new());
+                let prev_fails = std::mem::take(&mut self.current_fails);
+                let prev_in_try_depth = std::mem::replace(&mut self.in_try_depth, 0);
+                let prev_try_collectors = std::mem::take(&mut self.try_error_collectors);
+                let prev_expected_return = std::mem::replace(
+                    &mut self.expected_return,
+                    exp_ret.clone().unwrap_or(Type::Unit),
+                );
                 let prev_unsafe_depth = self.unsafe_depth;
                 self.unsafe_depth = 0;
                 let body_ty = self.check_expr(body, exp_ret.as_ref());
                 self.unsafe_depth = prev_unsafe_depth;
+                self.expected_return = prev_expected_return;
+                self.try_error_collectors = prev_try_collectors;
+                self.in_try_depth = prev_in_try_depth;
+                self.current_fails = prev_fails;
                 let collected = self
                     .closure_effect_collector
                     .take()
@@ -5178,120 +5797,57 @@ impl<'a> FnChecker<'a> {
                 expected.cloned().unwrap_or(Type::Unit)
             }
             ExprKind::BlockExpr(block) => self.check_block(block, expected),
-            ExprKind::TryOp(inner) => {
-                let inner_ty = self.check_expr(inner, expected);
-                let mut unwrapped: Option<Type> = None;
-                if let Type::Enum(ename) = &inner_ty {
-                    if let Some(ei) = self.env.and_then(|e| e.enums.get(ename)) {
-                        let is_opt = ei.variants.iter().any(|v| v.name == "Some")
-                            && ei.variants.iter().any(|v| v.name == "None");
-                        let is_res = ei.variants.iter().any(|v| v.name == "Ok")
-                            && ei.variants.iter().any(|v| v.name == "Err");
-                        if is_opt || is_res {
-                            let ok_variant = if is_opt { "Some" } else { "Ok" };
-                            let ok_ty = ei
-                                .variants
-                                .iter()
-                                .find(|v| v.name == ok_variant)
-                                .and_then(|v| v.tuple_fields.first().cloned())
-                                .unwrap_or(Type::Unit);
-                            let ret_compatible = match &self.expected_return {
-                                Type::Enum(ren) => {
-                                    if let Some(rei) = self.env.and_then(|e| e.enums.get(ren)) {
-                                        if is_opt {
-                                            rei.variants.iter().any(|v| v.name == "None")
-                                        } else {
-                                            rei.variants.iter().any(|v| v.name == "Err")
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                }
-                                Type::Generic { name: rname, .. } => {
-                                    (is_opt && rname == "Option") || (is_res && rname == "Result")
-                                }
-                                _ => false,
-                            };
-                            if !ret_compatible
-                                && self.current_fails.is_empty()
-                                && self.in_try_depth == 0
-                            {
-                                self.errors.push(Diagnostic::error(
-                                    "E0245",
-                                    format!(
-                                        "`?` on `{}` requires a compatible return type, found `{}`",
-                                        inner_ty, self.expected_return
-                                    ),
-                                    expr.span,
-                                ));
-                            }
-                            unwrapped = Some(ok_ty);
-                        }
-                    }
-                } else if let Type::Generic { name, args } = &inner_ty {
-                    let is_opt = name == "Option";
-                    let is_res = name == "Result";
-                    if is_opt || is_res {
-                        let ok_ty = args.first().cloned().unwrap_or(Type::Unit);
-                        let ret_compatible = match &self.expected_return {
-                            Type::Generic { name: rname, .. } => {
-                                (is_opt && rname == "Option") || (is_res && rname == "Result")
-                            }
-                            Type::Enum(ren) => {
-                                if let Some(rei) = self.env.and_then(|e| e.enums.get(ren)) {
-                                    if is_opt {
-                                        rei.variants.iter().any(|v| v.name == "None")
-                                    } else {
-                                        rei.variants.iter().any(|v| v.name == "Err")
-                                    }
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => false,
-                        };
-                        if !ret_compatible
-                            && self.current_fails.is_empty()
-                            && self.in_try_depth == 0
-                        {
-                            self.errors.push(Diagnostic::error(
-                                "E0245",
-                                format!(
-                                    "`?` on `{}` requires a compatible return type, found `{}`",
-                                    inner_ty, self.expected_return
-                                ),
-                                expr.span,
-                            ));
-                        }
-                        unwrapped = Some(ok_ty);
-                    }
-                }
-                if let Some(ok_ty) = unwrapped {
-                    ok_ty
-                } else {
-                    if self.current_fails.is_empty() && self.in_try_depth == 0 {
-                        self.errors.push(Diagnostic::error(
-                            "E0245",
-                            "`?` operator can only be used in a function with a `fails` clause or inside a `try` block",
-                            expr.span,
-                        ));
-                    }
-                    inner_ty
-                }
-            }
+            ExprKind::TryOp(inner) => self.check_try_op(inner, expr.span),
             ExprKind::TryCatch {
                 try_block,
                 catch_pat,
                 catch_block,
             } => {
                 self.in_try_depth += 1;
+                self.try_error_collectors.push(Vec::new());
                 let try_ty = self.check_block(try_block, expected);
+                let collected_errs = self.try_error_collectors.pop().unwrap_or_default();
                 self.in_try_depth -= 1;
+
+                let catch_err_ty = self.build_catch_error_type(&collected_errs, expr.span);
+                self.try_catch_err_types
+                    .insert(expr.key(), catch_err_ty.clone());
+
                 self.scopes.push(HashMap::new());
-                self.bind_pattern(catch_pat, &Type::Error);
-                self.check_block(catch_block, expected.or(Some(&try_ty)));
+                self.bind_pattern(catch_pat, &catch_err_ty);
+                let catch_ty = self.check_block(catch_block, expected.or(Some(&try_ty)));
                 self.scopes.pop();
-                try_ty
+
+                if try_ty == Type::Never {
+                    catch_ty
+                } else if catch_ty == Type::Never {
+                    try_ty
+                } else if !try_ty.is_error()
+                    && !catch_ty.is_error()
+                    && !types_compatible(&catch_ty, &try_ty)
+                {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0203",
+                            format!(
+                                "`try` and `catch` blocks have incompatible types: `try` evaluates to `{}`, `catch` evaluates to `{}`",
+                                try_ty, catch_ty
+                            ),
+                            catch_block.span,
+                        )
+                        .with_primary_label(format!(
+                            "expected `{}`, found `{}`",
+                            try_ty, catch_ty
+                        ))
+                        .with_secondary_span(
+                            try_block.span,
+                            format!("`try` block has type `{}`", try_ty),
+                        ),
+                    );
+                    try_ty
+                } else {
+                    try_ty
+                }
             }
             ExprKind::Provide { bindings, body } => {
                 let prev_effects = self.available_effects.clone();
@@ -6183,6 +6739,7 @@ impl<'a> FnChecker<'a> {
         type_args: &[TypeExpr],
         args: &[Expr],
         expected: Option<&Type>,
+        is_try_operand: bool,
         span: Span,
     ) -> Type {
         // Built-in intrinsics
@@ -8036,6 +8593,16 @@ impl<'a> FnChecker<'a> {
             }
         }
 
+        // Enforce `fails` clause on fallible function calls
+        if let Some(fail_tys) = self.env.and_then(|e| e.fn_fails.get(callee)).cloned() {
+            self.check_call_fails(
+                &format!("function `{}`", callee),
+                &fail_tys,
+                is_try_operand,
+                span,
+            );
+        }
+
         if sig.is_async {
             Type::Struct(format!("__AsyncFrame_{}", sig.name))
         } else {
@@ -8063,6 +8630,7 @@ impl<'a> FnChecker<'a> {
         segments: &[String],
         args: &[Expr],
         expected: Option<&Type>,
+        is_try_operand: bool,
         span: Span,
     ) -> Type {
         if segments.len() >= 2 {
@@ -8256,12 +8824,24 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                 }
+                if let Some(fail_tys) = self
+                    .env
+                    .and_then(|e| e.impl_method_fails.get(&(prefix.clone(), method.clone())))
+                    .cloned()
+                {
+                    self.check_call_fails(
+                        &format!("associated function `{}::{}`", prefix, method),
+                        &fail_tys,
+                        is_try_operand,
+                        span,
+                    );
+                }
                 return sig.return_type.clone();
             }
 
             // 5. Module-qualified function call: `mod::fn_name(args)`
             if self.functions.contains_key(method) {
-                return self.check_call(method, &[], args, expected, span);
+                return self.check_call(method, &[], args, expected, is_try_operand, span);
             }
         }
 
@@ -8278,6 +8858,7 @@ impl<'a> FnChecker<'a> {
         Type::Error
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_method_call(
         &mut self,
         expr_id: (ModuleId, LocalExprId),
@@ -8285,6 +8866,7 @@ impl<'a> FnChecker<'a> {
         method: &str,
         args: &[Expr],
         expected: Option<&Type>,
+        is_try_operand: bool,
         span: Span,
     ) -> Type {
         let recv_ty = self.check_expr(receiver, None);
@@ -8355,6 +8937,14 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                 }
+                if let Some(fail_tys) = self.env.and_then(|e| e.fn_fails.get(&mangled)).cloned() {
+                    self.check_call_fails(
+                        &format!("method `{}::{}`", tname, method),
+                        &fail_tys,
+                        is_try_operand,
+                        span,
+                    );
+                }
                 return sig.return_type.clone();
             }
         }
@@ -8419,6 +9009,21 @@ impl<'a> FnChecker<'a> {
                             span,
                         );
                     }
+                }
+                if let Some(fail_tys) = self
+                    .env
+                    .and_then(|e| {
+                        e.impl_method_fails
+                            .get(&(tname.to_string(), method.to_string()))
+                    })
+                    .cloned()
+                {
+                    self.check_call_fails(
+                        &format!("method `{}::{}`", tname, method),
+                        &fail_tys,
+                        is_try_operand,
+                        span,
+                    );
                 }
                 return sig.return_type.clone();
             }

@@ -675,7 +675,7 @@ fn compute_fallible(x: i64, f: fn(i64) -> i64) -> i64 fails MathError {
 fn main() -> i64 {
     let dbl = |n: i64| -> i64 { n * 2 };
     let r = try {
-        compute_fallible(6, dbl)
+        compute_fallible(6, dbl)?
     } catch (_err) {
         -1
     };
@@ -953,6 +953,9 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
         effects: HashMap::new(),
         effect_impls: HashMap::new(),
         fn_needs: HashMap::new(),
+        fn_fails: HashMap::new(),
+        fails_result_enums: HashMap::new(),
+        try_catch_err_types: HashMap::new(),
         expr_types,
         pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),

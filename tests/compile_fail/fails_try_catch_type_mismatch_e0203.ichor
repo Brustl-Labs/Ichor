@@ -1,0 +1,20 @@
+// expect-error: E0203
+// category: type-safety
+// description: A `try`/`catch` expression with mismatched `try` and `catch` block types must be rejected (B4)
+
+struct IoError {
+    code: i64,
+}
+
+fn read_num() -> i64 fails IoError {
+    7
+}
+
+fn main() -> i64 {
+    let _v = try {
+        read_num()?
+    } catch (_err) {
+        "wrong type"
+    }
+    0
+}

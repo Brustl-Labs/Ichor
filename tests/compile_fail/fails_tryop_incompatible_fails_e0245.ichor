@@ -1,0 +1,21 @@
+// expect-error: E0245
+// category: type-safety
+// description: Applying `?` to a `fails ErrA` call inside a `fails ErrB` function must fail with an error-type mismatch (B2)
+
+struct ErrA {
+    code: i64,
+}
+
+struct ErrB {
+    msg: i64,
+}
+
+fn produce_a() -> i64 fails ErrA {
+    1
+}
+
+fn caller_b() -> i64 fails ErrB {
+    produce_a()?
+}
+
+fn main() {}

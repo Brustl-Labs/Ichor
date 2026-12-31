@@ -3649,9 +3649,15 @@ impl<'a> BorrowChecker<'a> {
                 self.scopes.push(HashMap::new());
                 let empty_origins = BTreeSet::new();
                 let mut ref_binders = Vec::new();
+                let catch_err_ty = self
+                    .typed
+                    .try_catch_err_types
+                    .get(&expr.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
                 self.bind_pattern_vars(
                     catch_pat,
-                    &Type::Unit,
+                    &catch_err_ty,
                     catch_pat.span,
                     &empty_origins,
                     &mut ref_binders,
@@ -4087,6 +4093,9 @@ mod tests {
             effects: HashMap::new(),
             effect_impls: HashMap::new(),
             fn_needs: HashMap::new(),
+            fn_fails: HashMap::new(),
+            fails_result_enums: HashMap::new(),
+            try_catch_err_types: HashMap::new(),
             expr_types,
             pattern_binding_types,
             method_resolutions: HashMap::new(),
@@ -4223,6 +4232,9 @@ mod tests {
             effects: HashMap::new(),
             effect_impls: HashMap::new(),
             fn_needs: HashMap::new(),
+            fn_fails: HashMap::new(),
+            fails_result_enums: HashMap::new(),
+            try_catch_err_types: HashMap::new(),
             expr_types: HashMap::new(),
             pattern_binding_types: HashMap::new(),
             method_resolutions: HashMap::new(),
