@@ -1883,5 +1883,301 @@ fn main() {
     }
 }
 
+#[test]
+fn test_tsan_and_asan_lock_free_channel_task_alignment_and_nonworker_tls_cleanup() {
+    let c_main = r#"
+static int64_t noop_task(uint64_t arg) {
+    return (int64_t)arg + 1;
+}
+
+typedef struct {
+    uint64_t rt;
+    int id;
+} ext_thread_arg_t;
+
+static void* short_lived_external_thread(void* arg) {
+    ext_thread_arg_t* a = (ext_thread_arg_t*)arg;
+    for (int iter = 0; iter < 4; ++iter) {
+        uint64_t sc = ichor_task_rt_scope_create(a->rt, 0);
+        if (!sc) return (void*)1;
+        for (int j = 0; j < 40; ++j) {
+            ichor_task_rt_scope_spawn(sc, (uint64_t)(uintptr_t)noop_task, (uint64_t)j);
+        }
+        int64_t stats[5] = { 0, 0, 0, 0, 0 };
+        ichor_task_rt_scope_join_all(sc, (uint64_t)(uintptr_t)stats);
+        if (stats[0] != 1 || stats[2] != 40) return (void*)2;
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint64_t ch;
+    int count;
+} chan_worker_arg_t;
+
+static void* chan_producer_thread(void* arg) {
+    chan_worker_arg_t* a = (chan_worker_arg_t*)arg;
+    for (int i = 0; i < a->count; ++i) {
+        if (ichor_sync_chan_send(a->ch, (int64_t)(i + 1)) != 0) return (void*)1;
+    }
+    return NULL;
+}
+
+static void* chan_consumer_thread(void* arg) {
+    chan_worker_arg_t* a = (chan_worker_arg_t*)arg;
+    int64_t sum = 0;
+    for (int i = 0; i < a->count; ++i) {
+        int64_t val = 0;
+        if (ichor_sync_chan_recv(a->ch, (uint64_t)(uintptr_t)&val) != 0) return (void*)1;
+        sum += val;
+    }
+    return (void*)(intptr_t)sum;
+}
+
+int main(void) {
+    /* 1. Verify 64-byte cache-line alignment and size multiple of ichor_task_t */
+    if (_Alignof(ichor_task_t) < 64 || (sizeof(ichor_task_t) % 64) != 0) return 10;
+
+    /* 2. Short-lived external non-worker threads must flush TLS task caches on exit */
+    uint64_t rt = ichor_task_rt_create(4);
+    if (!rt) return 11;
+    for (int batch = 0; batch < 4; ++batch) {
+        pthread_t tids[4];
+        ext_thread_arg_t args[4];
+        for (int i = 0; i < 4; ++i) {
+            args[i].rt = rt;
+            args[i].id = batch * 4 + i;
+            if (pthread_create(&tids[i], NULL, short_lived_external_thread, &args[i]) != 0) return 12;
+        }
+        for (int i = 0; i < 4; ++i) {
+            void* r = NULL;
+            pthread_join(tids[i], &r);
+            if (r != NULL) return 13;
+        }
+    }
+    if (ichor_g_task_pool.slab_count > 16) return 14;
+    ichor_task_rt_destroy(rt);
+
+    /* 3. Exact capacity enforcement for cap=1 and non-power-of-two cap=3 */
+    int64_t caps[3] = { 1, 3, 64 };
+    for (int ci = 0; ci < 3; ++ci) {
+        int64_t cap = caps[ci];
+        uint64_t ch = ichor_sync_chan_bounded_create(cap);
+        if (!ch) return 20 + ci;
+        for (int64_t k = 0; k < cap; ++k) {
+            if (ichor_sync_chan_try_send(ch, k + 10) != 0) return 30 + ci;
+        }
+        if (ichor_sync_chan_try_send(ch, 999) != 1) return 40 + ci;
+        if (ichor_sync_chan_len(ch) != cap) return 50 + ci;
+        for (int64_t k = 0; k < cap; ++k) {
+            int64_t v = 0;
+            if (ichor_sync_chan_try_recv(ch, (uint64_t)(uintptr_t)&v) != 0 || v != k + 10) return 60 + ci;
+        }
+        int64_t empty_v = 0;
+        if (ichor_sync_chan_try_recv(ch, (uint64_t)(uintptr_t)&empty_v) != 1) return 70 + ci;
+
+        /* Multi-producer multi-consumer stress */
+        pthread_t pt[2], ct[2];
+        chan_worker_arg_t carg = { ch, 250 };
+        for (int i = 0; i < 2; ++i) {
+            pthread_create(&pt[i], NULL, chan_producer_thread, &carg);
+            pthread_create(&ct[i], NULL, chan_consumer_thread, &carg);
+        }
+        int64_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            void* pr = NULL;
+            void* cr = NULL;
+            pthread_join(pt[i], &pr);
+            pthread_join(ct[i], &cr);
+            if (pr != NULL) return 80 + ci;
+            total += (int64_t)(intptr_t)cr;
+        }
+        int64_t expected = 2LL * (250LL * 251LL / 2LL);
+        if (total != expected) return 90 + ci;
+
+        ichor_sync_chan_close(ch);
+        if (!ichor_sync_chan_is_closed(ch)) return 100 + ci;
+        if (ichor_sync_chan_try_send(ch, 1) != -1) return 105 + ci;
+        if (ichor_sync_chan_try_recv(ch, (uint64_t)(uintptr_t)&empty_v) != -1) return 110 + ci;
+        ichor_sync_chan_destroy(ch);
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("lock_free_chan_and_tls_pool", "", c_main);
+    compile_and_run_c_runtime_under_asan("lock_free_chan_and_tls_pool", c_main);
+}
+
+#[test]
+fn test_llvm_inline_atomics_and_zero_alloc_channel_recv() {
+    let src = r#"
+import std::sync::atomic;
+import std::sync::channel;
+
+fn dyn_fetch_add(a: &AtomicI64, d: i64, ord: i64) -> i64 {
+    return atomic_fetch_add(a, d, ord);
+}
+
+fn main() {
+    let a = atomic_new(10);
+    atomic_store(&a, 20, ordering_release());
+    let v1 = atomic_load(&a, ordering_acquire());
+    assert_eq(v1, 20);
+    assert_eq(atomic_fetch_add(&a, 5, ordering_acq_rel()), 20);
+    assert_eq(atomic_fetch_sub(&a, 3, ordering_acq_rel()), 25);
+    assert_eq(atomic_swap(&a, 100, ordering_seq_cst()), 22);
+    assert(atomic_compare_exchange(&a, 100, 12, ordering_acq_rel(), ordering_acquire()));
+    assert(!atomic_compare_exchange(&a, 100, 99, ordering_seq_cst(), ordering_relaxed()));
+    assert_eq(atomic_fetch_or(&a, 3, ordering_relaxed()), 12);
+    assert_eq(atomic_fetch_and(&a, 14, ordering_acquire()), 15);
+    assert_eq(atomic_fetch_xor(&a, 6, ordering_release()), 14);
+    assert_eq(atomic_load(&a, ordering_seq_cst()), 8);
+    atomic_fence(ordering_relaxed());
+    atomic_fence(ordering_acquire());
+    atomic_fence(ordering_release());
+    atomic_fence(ordering_acq_rel());
+    atomic_fence(ordering_seq_cst());
+
+    let mut dyn_ord = 3;
+    if v1 == 999 { dyn_ord = 4; }
+    assert_eq(dyn_fetch_add(&a, 2, dyn_ord), 8);
+    assert_eq(atomic_load(&a, ordering_seq_cst()), 10);
+
+    let null_a = atomic_from_raw(0 as u64);
+    assert_eq(atomic_load(&null_a, ordering_acquire()), 0);
+    atomic_store(&null_a, 42, ordering_release());
+    assert_eq(atomic_fetch_add(&null_a, 1, ordering_acq_rel()), 0);
+    assert(!atomic_compare_exchange(&null_a, 0, 1, ordering_seq_cst(), ordering_acquire()));
+    atomic_free(a);
+
+    let ch = channel_bounded(2);
+    assert_eq(channel_send(&ch, 77), 0);
+    let r1 = channel_recv(&ch);
+    assert(r1.ok && !r1.closed && r1.value == 77);
+    let r2 = channel_try_recv(&ch);
+    assert(!r2.ok && !r2.closed);
+    channel_free(ch);
+    println_i64(0);
+}
+"#;
+    let tmp_src = temp_path("inline_atomics_and_chan", "ichor");
+    std::fs::write(&tmp_src, src).expect("write temp source");
+
+    let llvm_opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 2,
+        emit: EmitKind::LlvmIr,
+        output_path: None,
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let ll_ir = match compile_file(&tmp_src, &llvm_opts) {
+        Ok(res) => res.emitted_text.expect("EmitKind::LlvmIr must populate emitted_text"),
+        Err(diags) => {
+            let _ = std::fs::remove_file(&tmp_src);
+            panic!(
+                "failed to emit LLVM IR:\n{}",
+                render_diagnostics("inline_atomics_llvm", src, &diags)
+            );
+        }
+    };
+
+    let main_start = ll_ir.find("define void @ichor_fn_main(").expect("main in LLVM IR");
+    let main_end = ll_ir[main_start..].find("\n}\n").expect("end of main") + main_start;
+    let main_ir = &ll_ir[main_start..main_end];
+    for pat in [
+        "load atomic i64",
+        "store atomic i64",
+        "atomicrmw add",
+        "atomicrmw sub",
+        "atomicrmw xchg",
+        "atomicrmw and",
+        "atomicrmw or",
+        "atomicrmw xor",
+        "cmpxchg ptr",
+        "fence acquire",
+        "fence release",
+        "fence acq_rel",
+        "fence seq_cst",
+    ] {
+        assert!(
+            main_ir.contains(pat),
+            "expected native LLVM instruction `{}` in @ichor_fn_main",
+            pat
+        );
+    }
+    for forbidden in [
+        "@ichor_sync_atomic_load",
+        "@ichor_sync_atomic_store",
+        "@ichor_sync_atomic_fetch_add",
+        "@ichor_sync_atomic_fetch_sub",
+        "@ichor_sync_atomic_swap",
+        "@ichor_sync_atomic_cas",
+        "@ichor_sync_atomic_fetch_and",
+        "@ichor_sync_atomic_fetch_or",
+        "@ichor_sync_atomic_fetch_xor",
+        "@ichor_sync_atomic_fence",
+    ] {
+        assert!(
+            !main_ir.contains(forbidden),
+            "unexpected external call `{}` in @ichor_fn_main",
+            forbidden
+        );
+    }
+
+    // Dynamic ordering wrapper must still fall back to @ichor_sync_atomic_fetch_add
+    let wrap_start = ll_ir
+        .find("define noundef i64 @ichor_fn_atomic_fetch_add(")
+        .expect("atomic_fetch_add wrapper in LLVM IR");
+    let wrap_end = ll_ir[wrap_start..].find("\n}\n").expect("end of wrapper") + wrap_start;
+    assert!(
+        ll_ir[wrap_start..wrap_end].contains("@ichor_sync_atomic_fetch_add"),
+        "expected dynamic ordering fallback to @ichor_sync_atomic_fetch_add"
+    );
+
+    // channel_recv and channel_try_recv must execute zero heap allocations
+    for fn_name in ["ichor_fn_channel_recv", "ichor_fn_channel_try_recv"] {
+        let f_start = ll_ir
+            .find(&format!("define void @{}(", fn_name))
+            .unwrap_or_else(|| panic!("{} in LLVM IR", fn_name));
+        let f_end = ll_ir[f_start..].find("\n}\n").expect("end of fn") + f_start;
+        let body = &ll_ir[f_start..f_end];
+        assert!(
+            !body.contains("@malloc") && !body.contains("@aligned_alloc") && !body.contains("mem_alloc"),
+            "expected zero heap allocations in {}",
+            fn_name
+        );
+    }
+
+    // Build and execute with LLVM backend
+    let bin_path = temp_bin_path("inline_atomics_and_chan");
+    let build_opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin_path.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let build_res = compile_file(&tmp_src, &build_opts);
+    let _ = std::fs::remove_file(&tmp_src);
+    if let Err(diags) = build_res {
+        panic!(
+            "failed to build inline_atomics_and_chan:\n{}",
+            render_diagnostics("inline_atomics_llvm", src, &diags)
+        );
+    }
+    let mut cmd = Command::new(&bin_path);
+    let out = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, "inline_atomics_and_chan");
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(
+        out.status.success(),
+        "inline_atomics_and_chan failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+}
+
 
 
