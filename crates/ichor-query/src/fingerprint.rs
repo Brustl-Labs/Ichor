@@ -267,9 +267,33 @@ pub fn hash_struct_attrs(h: &mut Hasher128, attrs: &StructAttrs) {
     }
 }
 
+pub fn hash_visibility(h: &mut Hasher128, vis: Visibility) {
+    h.write_u8(match vis {
+        Visibility::Private => 0,
+        Visibility::Pub => 1,
+        Visibility::PubPkg => 2,
+        Visibility::PubSuper => 3,
+    });
+}
+
+pub fn hash_where_bounds(h: &mut Hasher128, where_bounds: &[(String, Vec<Vec<String>>)]) {
+    h.write_usize(where_bounds.len());
+    for (param, bounds) in where_bounds {
+        h.write_str(param);
+        h.write_usize(bounds.len());
+        for b in bounds {
+            h.write_usize(b.len());
+            for seg in b {
+                h.write_str(seg);
+            }
+        }
+    }
+}
+
 /// Hashes only a function's public signature (ignoring body and byte-offset spans).
 pub fn hash_fn_sig_semantic(h: &mut Hasher128, f: &FnDef) {
     h.write_u8(0x10);
+    hash_visibility(h, f.visibility);
     h.write_str(&f.name);
     h.write_bool(f.is_unsafe);
     h.write_bool(f.is_async);
@@ -304,6 +328,7 @@ pub fn hash_fn_sig_semantic(h: &mut Hasher128, f: &FnDef) {
             h.write_str(seg);
         }
     }
+    hash_where_bounds(h, &f.where_bounds);
 }
 
 pub fn hash_fn_sig_def_semantic(h: &mut Hasher128, f: &FnSigDef) {
@@ -460,6 +485,110 @@ pub fn hash_trait_impl_semantic(h: &mut Hasher128, ti: &TraitImplDef) {
     h.write_str(&ti.target_type);
 }
 
+pub fn hash_pattern(h: &mut Hasher128, pat: &Pattern) {
+    // Intentionally excludes `pat.span` for span-independent semantic fingerprinting.
+    match &pat.kind {
+        PatternKind::Wildcard => h.write_u8(1),
+        PatternKind::Binding { name, mutable } => {
+            h.write_u8(2);
+            h.write_str(name);
+            h.write_bool(*mutable);
+        }
+        PatternKind::IntLit(v) => {
+            h.write_u8(3);
+            h.write_i64(*v);
+        }
+        PatternKind::FloatLit(v) => {
+            h.write_u8(4);
+            h.write_u64(v.to_bits());
+        }
+        PatternKind::CharLit(c) => {
+            h.write_u8(5);
+            h.write_u32(*c as u32);
+        }
+        PatternKind::StringLit(s) => {
+            h.write_u8(6);
+            h.write_str(s);
+        }
+        PatternKind::BoolLit(b) => {
+            h.write_u8(7);
+            h.write_bool(*b);
+        }
+        PatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            h.write_u8(8);
+            h.write_i64(*start);
+            h.write_i64(*end);
+            h.write_bool(*inclusive);
+        }
+        PatternKind::Or(pats) => {
+            h.write_u8(9);
+            h.write_usize(pats.len());
+            for p in pats {
+                hash_pattern(h, p);
+            }
+        }
+        PatternKind::Tuple(pats) => {
+            h.write_u8(10);
+            h.write_usize(pats.len());
+            for p in pats {
+                hash_pattern(h, p);
+            }
+        }
+        PatternKind::Slice(pats) => {
+            h.write_u8(11);
+            h.write_usize(pats.len());
+            for p in pats {
+                hash_pattern(h, p);
+            }
+        }
+        PatternKind::Path(segs) => {
+            h.write_u8(12);
+            h.write_usize(segs.len());
+            for s in segs {
+                h.write_str(s);
+            }
+        }
+        PatternKind::TupleVariant { path, fields } => {
+            h.write_u8(13);
+            h.write_usize(path.len());
+            for s in path {
+                h.write_str(s);
+            }
+            h.write_usize(fields.len());
+            for f in fields {
+                hash_pattern(h, f);
+            }
+        }
+        PatternKind::StructVariant {
+            path,
+            fields,
+            has_rest,
+        } => {
+            h.write_u8(14);
+            h.write_usize(path.len());
+            for s in path {
+                h.write_str(s);
+            }
+            h.write_bool(*has_rest);
+            h.write_usize(fields.len());
+            for (fname, fpat) in fields {
+                h.write_str(fname);
+                match fpat {
+                    Some(p) => {
+                        h.write_u8(1);
+                        hash_pattern(h, p);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
+        }
+    }
+}
+
 pub fn hash_block_semantic(h: &mut Hasher128, block: &Block) {
     h.write_usize(block.stmts.len());
     for stmt in &block.stmts {
@@ -541,16 +670,25 @@ pub fn hash_stmt_semantic(h: &mut Hasher128, stmt: &Stmt) {
         StmtKind::Break => h.write_u8(8),
         StmtKind::Continue => h.write_u8(9),
         StmtKind::Error => h.write_u8(10),
-        StmtKind::LetPat { init, .. } => {
+        StmtKind::LetPat { pat, ty, init } => {
             h.write_u8(11);
+            hash_pattern(h, pat);
+            match ty {
+                Some(t) => {
+                    h.write_u8(1);
+                    hash_type_expr(h, t);
+                }
+                None => h.write_u8(0),
+            }
             hash_expr_semantic(h, init);
         }
-        StmtKind::For { iter, body, .. } => {
+        StmtKind::For { pat, iter, body } => {
             h.write_u8(12);
+            hash_pattern(h, pat);
             hash_expr_semantic(h, iter);
             hash_block_semantic(h, body);
         }
-        StmtKind::Loop { body, .. } => {
+        StmtKind::Loop { body } => {
             h.write_u8(13);
             hash_block_semantic(h, body);
         }
@@ -792,11 +930,28 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
                 hash_expr_semantic(h, a);
             }
         }
-        ExprKind::PathCall { path, args, .. } => {
+        ExprKind::PathCall {
+            path,
+            type_args,
+            args,
+        } => {
             h.write_u8(28);
             h.write_usize(path.len());
             for s in path {
                 h.write_str(s);
+            }
+            h.write_usize(type_args.len());
+            for arg in type_args {
+                match arg {
+                    TypeArg::Type(t) => {
+                        h.write_u8(0);
+                        hash_type_expr(h, t);
+                    }
+                    TypeArg::ConstInt(v) => {
+                        h.write_u8(1);
+                        h.write_i64(*v);
+                    }
+                }
             }
             h.write_usize(args.len());
             for a in args {
@@ -825,8 +980,19 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             hash_expr_semantic(h, start);
             hash_expr_semantic(h, end);
         }
-        ExprKind::Closure { body, .. } => {
+        ExprKind::Closure { params, body } => {
             h.write_u8(32);
+            h.write_usize(params.len());
+            for (name, ty) in params {
+                h.write_str(name);
+                match ty {
+                    Some(t) => {
+                        h.write_u8(1);
+                        hash_type_expr(h, t);
+                    }
+                    None => h.write_u8(0),
+                }
+            }
             hash_expr_semantic(h, body);
         }
         ExprKind::Match { scrutinee, arms } => {
@@ -834,8 +1000,13 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             hash_expr_semantic(h, scrutinee);
             h.write_usize(arms.len());
             for arm in arms {
-                if let Some(g) = &arm.guard {
-                    hash_expr_semantic(h, g);
+                hash_pattern(h, &arm.pat);
+                match &arm.guard {
+                    Some(g) => {
+                        h.write_u8(1);
+                        hash_expr_semantic(h, g);
+                    }
+                    None => h.write_u8(0),
                 }
                 hash_expr_semantic(h, &arm.body);
             }
@@ -848,8 +1019,12 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
             h.write_u8(34);
             hash_expr_semantic(h, cond);
             hash_block_semantic(h, then_block);
-            if let Some(eb) = else_branch {
-                hash_expr_semantic(h, eb);
+            match else_branch {
+                Some(eb) => {
+                    h.write_u8(1);
+                    hash_expr_semantic(h, eb);
+                }
+                None => h.write_u8(0),
             }
         }
         ExprKind::LoopExpr(b) => {
@@ -862,16 +1037,22 @@ pub fn hash_expr_semantic(h: &mut Hasher128, expr: &Expr) {
         }
         ExprKind::TryCatch {
             try_block,
+            catch_pat,
             catch_block,
-            ..
         } => {
             h.write_u8(37);
             hash_block_semantic(h, try_block);
+            hash_pattern(h, catch_pat);
             hash_block_semantic(h, catch_block);
         }
         ExprKind::Provide { bindings, body } => {
             h.write_u8(38);
-            for (_, e) in bindings {
+            h.write_usize(bindings.len());
+            for (key_path, e) in bindings {
+                h.write_usize(key_path.len());
+                for seg in key_path {
+                    h.write_str(seg);
+                }
                 hash_expr_semantic(h, e);
             }
             hash_block_semantic(h, body);

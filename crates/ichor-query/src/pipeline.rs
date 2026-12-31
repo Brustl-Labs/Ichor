@@ -595,6 +595,7 @@ fn canonical_path_str(path: &Path) -> (PathBuf, String) {
 fn cached_fn_sig_from_def(f: &FnDef) -> CachedFnSig {
     CachedFnSig {
         attrs: f.attrs.clone(),
+        visibility: f.visibility,
         is_unsafe: f.is_unsafe,
         is_async: f.is_async,
         is_const: f.is_const,
@@ -604,6 +605,7 @@ fn cached_fn_sig_from_def(f: &FnDef) -> CachedFnSig {
         return_type: f.return_type.clone(),
         fails: f.fails.clone(),
         needs: f.needs.clone(),
+        where_bounds: f.where_bounds.clone(),
         span: f.span,
     }
 }
@@ -1004,7 +1006,7 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
 
 fn hash_cached_fn_sig(h: &mut Hasher128, f: &CachedFnSig) {
     let dummy_fn = FnDef {
-        visibility: Visibility::Private,
+        visibility: f.visibility,
         attrs: f.attrs.clone(),
         is_const: f.is_const,
         is_unsafe: f.is_unsafe,
@@ -1015,7 +1017,7 @@ fn hash_cached_fn_sig(h: &mut Hasher128, f: &CachedFnSig) {
         return_type: f.return_type.clone(),
         fails: f.fails.clone(),
         needs: f.needs.clone(),
-        where_bounds: Vec::new(),
+        where_bounds: f.where_bounds.clone(),
         body: Block {
             stmts: Vec::new(),
             tail_expr: None,

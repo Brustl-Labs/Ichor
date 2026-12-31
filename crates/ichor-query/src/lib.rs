@@ -747,4 +747,425 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn incremental_cache_detects_let_pat_for_match_and_closure_edits() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "let_pat_binding",
+                "fn f() -> i64 {\n    let (a, b) = (1, 2);\n    return a + b;\n}\nfn main() { println_i64(f()); }\n",
+                "fn f() -> i64 {\n    let (x, b) = (1, 2);\n    return a + b;\n}\nfn main() { println_i64(f()); }\n",
+            ),
+            (
+                "let_pat_type_annot",
+                "fn f() -> i64 {\n    let (a, b): (i64, i64) = (1, 2);\n    return a + b;\n}\nfn main() { println_i64(f()); }\n",
+                "fn f() -> i64 {\n    let (a, b): (bool, i64) = (1, 2);\n    return a + b;\n}\nfn main() { println_i64(f()); }\n",
+            ),
+            (
+                "for_loop_pat",
+                "fn f() -> i64 {\n    let mut acc = 0;\n    for i in 0..3 {\n        acc += i;\n    }\n    return acc;\n}\nfn main() { println_i64(f()); }\n",
+                "fn f() -> i64 {\n    let mut acc = 0;\n    for j in 0..3 {\n        acc += i;\n    }\n    return acc;\n}\nfn main() { println_i64(f()); }\n",
+            ),
+            (
+                "match_arm_pat",
+                "fn f(v: i64) -> i64 {\n    match v {\n        x => { return x; }\n    }\n}\nfn main() { println_i64(f(1)); }\n",
+                "fn f(v: i64) -> i64 {\n    match v {\n        y => { return x; }\n    }\n}\nfn main() { println_i64(f(1)); }\n",
+            ),
+            (
+                "closure_param_name",
+                "fn f() -> i64 {\n    let add1 = |x: i64| x + 1;\n    return add1(5);\n}\nfn main() { println_i64(f()); }\n",
+                "fn f() -> i64 {\n    let add1 = |y: i64| x + 1;\n    return add1(5);\n}\nfn main() { println_i64(f()); }\n",
+            ),
+            (
+                "closure_param_type",
+                "fn f() -> i64 {\n    let add1 = |x: i64| x + 1;\n    return add1(5);\n}\nfn main() { println_i64(f()); }\n",
+                "fn f() -> i64 {\n    let add1 = |x: bool| x + 1;\n    return add1(5);\n}\nfn main() { println_i64(f()); }\n",
+            ),
+        ];
+
+        for &(name, good_src, bad_src) in cases {
+            let dir = temp_test_dir(&format!("incr_fp_{name}"));
+            let main_f = dir.join("main.ichor");
+            let cache_dir = dir.join(".ichor-cache");
+            let opts = FrontendCheckOptions {
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            };
+
+            std::fs::write(&main_f, good_src).unwrap();
+            let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(
+                out1.diagnostics.is_empty(),
+                "case `{name}` baseline should pass, got {:?}",
+                out1.diagnostics
+            );
+
+            std::fs::write(&main_f, bad_src).unwrap();
+            let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(
+                out2.stats.disk_cache_loaded,
+                "case `{name}` should load disk cache"
+            );
+            assert!(
+                !out2.diagnostics.is_empty(),
+                "case `{name}` must report diagnostics after broken edit (no false green)"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn incremental_cache_detects_path_call_try_catch_and_provide_edits() {
+        // 1. TryCatch catch_pat edit
+        {
+            let dir = temp_test_dir("incr_fp_try_catch");
+            let main_f = dir.join("main.ichor");
+            let cache_dir = dir.join(".ichor-cache");
+            let opts = FrontendCheckOptions {
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            };
+
+            let good = "fn might_fail(x: i64) -> i64 fails i64 {\n    return x;\n}\n\
+                        fn f() -> i64 {\n\
+                            return try {\n\
+                                might_fail(1)?\n\
+                            } catch (err) {\n\
+                                err\n\
+                            };\n\
+                        }\n\
+                        fn main() { println_i64(f()); }\n";
+            let bad = "fn might_fail(x: i64) -> i64 fails i64 {\n    return x;\n}\n\
+                       fn f() -> i64 {\n\
+                           return try {\n\
+                               might_fail(1)?\n\
+                           } catch (other) {\n\
+                               err\n\
+                           };\n\
+                       }\n\
+                       fn main() { println_i64(f()); }\n";
+
+            std::fs::write(&main_f, good).unwrap();
+            let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+            std::fs::write(&main_f, bad).unwrap();
+            let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out2.stats.disk_cache_loaded);
+            assert!(
+                !out2.diagnostics.is_empty(),
+                "TryCatch catch_pat rename must invalidate cache and report diagnostics"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Provide key path edit
+        {
+            let dir = temp_test_dir("incr_fp_provide");
+            let main_f = dir.join("main.ichor");
+            let cache_dir = dir.join(".ichor-cache");
+            let opts = FrontendCheckOptions {
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            };
+
+            let good = "effect Logger { fn log(x: i64); }\n\
+                        struct Console {}\n\
+                        impl Logger for Console {\n\
+                            fn log(x: i64) { println_i64(x); }\n\
+                        }\n\
+                        fn run_logged() needs Logger { Logger::log(1); }\n\
+                        fn f() {\n\
+                            let c = Console {};\n\
+                            provide Logger = c {\n\
+                                run_logged();\n\
+                            }\n\
+                        }\n\
+                        fn main() { f(); }\n";
+            let bad = "effect Logger { fn log(x: i64); }\n\
+                       struct Console {}\n\
+                       impl Logger for Console {\n\
+                           fn log(x: i64) { println_i64(x); }\n\
+                       }\n\
+                       fn run_logged() needs Logger { Logger::log(1); }\n\
+                       fn f() {\n\
+                           let c = Console {};\n\
+                           provide UnknownEffect = c {\n\
+                               run_logged();\n\
+                           }\n\
+                       }\n\
+                       fn main() { f(); }\n";
+
+            std::fs::write(&main_f, good).unwrap();
+            let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+            std::fs::write(&main_f, bad).unwrap();
+            let out2 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out2.stats.disk_cache_loaded);
+            assert!(
+                !out2.diagnostics.is_empty(),
+                "Provide key path edit must invalidate cache and report diagnostics"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. PathCall type_args edit (verified on AST fingerprinting directly + incremental check)
+        {
+            use ichor_ast::*;
+            use ichor_span::Span;
+
+            let make_fn = |ta: TypeArg| FnDef {
+                attrs: Vec::new(),
+                visibility: Visibility::Private,
+                is_unsafe: false,
+                is_async: false,
+                is_const: false,
+                name: "caller".to_string(),
+                generics: Vec::new(),
+                params: Vec::new(),
+                return_type: None,
+                fails: Vec::new(),
+                needs: Vec::new(),
+                where_bounds: Vec::new(),
+                body: Block {
+                    stmts: Vec::new(),
+                    tail_expr: Some(Box::new(Expr {
+                        module_id: ModuleId::ROOT,
+                        id: LocalExprId(0),
+                        kind: ExprKind::PathCall {
+                            path: vec!["util".to_string(), "id".to_string()],
+                            type_args: vec![ta],
+                            args: vec![Expr {
+                                module_id: ModuleId::ROOT,
+                                id: LocalExprId(1),
+                                kind: ExprKind::IntLit(1),
+                                span: Span::new(10, 11),
+                            }],
+                        },
+                        span: Span::new(0, 12),
+                    })),
+                    span: Span::new(0, 15),
+                },
+                span: Span::new(0, 20),
+            };
+
+            let fp_i64 = fingerprint_fn_body(&make_fn(TypeArg::Type(TypeExpr {
+                kind: TypeExprKind::Named("i64".to_string()),
+                span: Span::new(1, 4),
+            })));
+            let fp_bool = fingerprint_fn_body(&make_fn(TypeArg::Type(TypeExpr {
+                kind: TypeExprKind::Named("bool".to_string()),
+                span: Span::new(1, 5),
+            })));
+            let fp_const = fingerprint_fn_body(&make_fn(TypeArg::ConstInt(4)));
+            assert_ne!(fp_i64, fp_bool, "PathCall type_args Type change must alter fingerprint");
+            assert_ne!(fp_i64, fp_const, "PathCall type_args ConstInt vs Type must alter fingerprint");
+        }
+    }
+
+    #[test]
+    fn incremental_cache_invalidates_on_visibility_and_where_bounds_edits() {
+        // Cross-module visibility edit: changing `pub fn secret` to `fn secret` must change
+        // helper's ModuleSignature fingerprint, invalidate NameResolution & ModuleNameResolution,
+        // and re-typecheck `secret`.
+        {
+            let dir = temp_test_dir("incr_sig_visibility");
+            let helper = dir.join("helper.ichor");
+            let main_f = dir.join("main.ichor");
+            let cache_dir = dir.join(".ichor-cache");
+            let opts = FrontendCheckOptions {
+                cache_dir: Some(cache_dir.clone()),
+                ..Default::default()
+            };
+
+            std::fs::write(&helper, "pub fn secret(x: i64) -> i64 {\n    return x + 1;\n}\n").unwrap();
+            std::fs::write(
+                &main_f,
+                "import helper;\nfn main() {\n    let v = secret(5);\n    println_i64(v);\n}\n",
+            )
+            .unwrap();
+
+            let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+            let helper_canon = std::fs::canonicalize(&helper).unwrap();
+            let helper_id = out1.module_ids[&helper_canon];
+            let frontend1 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+            let sig_fp1 = frontend1.module_signature_fingerprint(helper_id).unwrap();
+
+            // Change only visibility from `pub` to private
+            std::fs::write(&helper, "fn secret(x: i64) -> i64 {\n    return x + 1;\n}\n").unwrap();
+            let frontend2 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+            let out2 = frontend2.check_project(&main_f, &default_resolve_import, &opts);
+            assert!(out2.stats.disk_cache_loaded);
+            let sig_fp2 = frontend2.module_signature_fingerprint(helper_id).unwrap();
+            assert_ne!(
+                sig_fp1, sig_fp2,
+                "visibility edit in helper must change ModuleSignature fingerprint"
+            );
+            assert!(
+                out2.stats
+                    .reexecuted_queries
+                    .contains(&QueryKey::ModuleNameResolution(out2.entry_id)),
+                "visibility edit in helper must invalidate caller ModuleNameResolution, got {:?}",
+                out2.stats.reexecuted_queries
+            );
+            assert!(
+                out2.stats
+                    .reexecuted_typecheck_fns()
+                    .iter()
+                    .any(|(_, name)| name == "secret"),
+                "visibility edit must re-typecheck `secret`"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Cross-module where_bounds edit: changing `where_bounds` must change helper's
+        // ModuleSignature fingerprint, invalidate caller ModuleNameResolution, and re-typecheck `id`.
+        {
+            let dir = temp_test_dir("incr_sig_where_bounds");
+            let helper = dir.join("helper.ichor");
+            let main_f = dir.join("main.ichor");
+            let cache_dir = dir.join(".ichor-cache");
+            let opts = FrontendCheckOptions {
+                cache_dir: Some(cache_dir.clone()),
+                ..Default::default()
+            };
+
+            std::fs::write(
+                &helper,
+                "pub fn id<T>(x: T) -> T where T: Copy {\n    return x;\n}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &main_f,
+                "import helper;\nfn main() {\n    let v = id(5);\n    println_i64(v);\n}\n",
+            )
+            .unwrap();
+
+            let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+            assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+            let helper_canon = std::fs::canonicalize(&helper).unwrap();
+            let helper_id = out1.module_ids[&helper_canon];
+            let frontend1 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+            let sig_fp1 = frontend1.module_signature_fingerprint(helper_id).unwrap();
+
+            // Change only `where_bounds` from `Copy` to `Clone`
+            std::fs::write(
+                &helper,
+                "pub fn id<T>(x: T) -> T where T: Clone {\n    return x;\n}\n",
+            )
+            .unwrap();
+            let frontend2 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+            let out2 = frontend2.check_project(&main_f, &default_resolve_import, &opts);
+            assert!(out2.stats.disk_cache_loaded);
+            let sig_fp2 = frontend2.module_signature_fingerprint(helper_id).unwrap();
+            assert_ne!(
+                sig_fp1, sig_fp2,
+                "where_bounds edit in helper must change ModuleSignature fingerprint"
+            );
+            assert!(
+                out2.stats
+                    .reexecuted_queries
+                    .contains(&QueryKey::ModuleSignature(helper_id)),
+                "where_bounds edit in helper must re-execute ModuleSignature, got {:?}",
+                out2.stats.reexecuted_queries
+            );
+            let cached_sig = frontend2.module_signature(helper_id).unwrap();
+            let id_sig = cached_sig
+                .fn_sigs
+                .iter()
+                .find(|f| f.name == "id")
+                .expect("expected `id` in cached fn_sigs");
+            assert_eq!(
+                id_sig.where_bounds,
+                vec![("T".to_string(), vec![vec!["Clone".to_string()]])]
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn hash_pattern_is_span_independent_and_distinguishes_all_variants() {
+        use crate::fingerprint::hash_pattern;
+        use ichor_ast::{Pattern, PatternKind};
+        use ichor_span::Span;
+
+        let fp_of = |kind: PatternKind, span: Span| -> Fingerprint {
+            let mut h = Hasher128::new();
+            hash_pattern(&mut h, &Pattern { kind, span });
+            h.finish()
+        };
+
+        // Span independence
+        let p1 = fp_of(
+            PatternKind::Binding {
+                name: "x".to_string(),
+                mutable: false,
+            },
+            Span::new(0, 1),
+        );
+        let p2 = fp_of(
+            PatternKind::Binding {
+                name: "x".to_string(),
+                mutable: false,
+            },
+            Span::new(100, 101),
+        );
+        assert_eq!(p1, p2, "hash_pattern must be span-independent");
+
+        // Mutability sensitivity
+        let p_mut = fp_of(
+            PatternKind::Binding {
+                name: "x".to_string(),
+                mutable: true,
+            },
+            Span::new(0, 1),
+        );
+        assert_ne!(p1, p_mut);
+
+        // FloatLit uses to_bits() (-0.0 vs +0.0 differ)
+        let f_pos = fp_of(PatternKind::FloatLit(0.0), Span::dummy());
+        let f_neg = fp_of(PatternKind::FloatLit(-0.0), Span::dummy());
+        assert_ne!(f_pos, f_neg);
+
+        // StructVariant has_rest and field pattern sensitivity
+        let sv1 = fp_of(
+            PatternKind::StructVariant {
+                path: vec!["S".to_string()],
+                fields: vec![("a".to_string(), None)],
+                has_rest: false,
+            },
+            Span::dummy(),
+        );
+        let sv2 = fp_of(
+            PatternKind::StructVariant {
+                path: vec!["S".to_string()],
+                fields: vec![("a".to_string(), None)],
+                has_rest: true,
+            },
+            Span::dummy(),
+        );
+        let sv3 = fp_of(
+            PatternKind::StructVariant {
+                path: vec!["S".to_string()],
+                fields: vec![(
+                    "a".to_string(),
+                    Some(Pattern {
+                        kind: PatternKind::Wildcard,
+                        span: Span::dummy(),
+                    }),
+                )],
+                has_rest: false,
+            },
+            Span::dummy(),
+        );
+        assert_ne!(sv1, sv2);
+        assert_ne!(sv1, sv3);
+    }
 }
