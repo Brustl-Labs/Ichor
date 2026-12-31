@@ -1,0 +1,16 @@
+// category: unsafe-boundary
+// description: Calling an unsafe function pointer via CallExpr outside unsafe
+// expect-error: E0402
+// expect-substring: unsafe
+
+unsafe fn danger(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn get_danger() -> unsafe fn(i64) -> i64 {
+    return danger;
+}
+
+fn main() -> i64 {
+    return (get_danger())(41);
+}

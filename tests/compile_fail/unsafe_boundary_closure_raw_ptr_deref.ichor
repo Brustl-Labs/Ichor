@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Closure defined inside unsafe block must not inherit unsafe_depth for raw pointer dereference
+// expect-error: E0401
+// expect-substring: unsafe
+
+fn main() -> i64 {
+    let x: i64 = 42;
+    unsafe {
+        let p: *const i64 = &x as *const i64;
+        let read = |ptr: *const i64| *ptr;
+        return read(p);
+    }
+}

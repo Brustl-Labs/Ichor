@@ -1,0 +1,19 @@
+// category: unsafe-boundary
+// description: Calling an unsafe impl method from safe code outside unsafe
+// expect-error: E0402
+// expect-substring: unsafe
+
+struct Boxed {
+    val: i64,
+}
+
+impl Boxed {
+    unsafe fn peek(&self) -> i64 {
+        return self.val;
+    }
+}
+
+fn main() -> i64 {
+    let b = Boxed { val: 7 };
+    return b.peek();
+}

@@ -1,0 +1,14 @@
+// category: unsafe-boundary
+// description: Calling an extern FFI function through a local function pointer variable outside unsafe
+// expect-error: E0403
+// expect-substring: extern
+
+extern "C" {
+    fn abs(x: i32) -> i32;
+}
+
+fn main() -> i64 {
+    let f = abs;
+    let r = f(-5);
+    return r as i64;
+}

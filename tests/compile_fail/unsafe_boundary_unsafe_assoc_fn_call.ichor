@@ -1,0 +1,18 @@
+// category: unsafe-boundary
+// description: Calling an unsafe associated function from safe code outside unsafe
+// expect-error: E0402
+// expect-substring: unsafe
+
+struct RawApi {
+    tag: i64,
+}
+
+impl RawApi {
+    unsafe fn open(x: i64) -> i64 {
+        return x * 2;
+    }
+}
+
+fn main() -> i64 {
+    return RawApi::open(21);
+}

@@ -518,3 +518,83 @@ fn cli_check_supports_all_formats_and_no_color() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let _ = HashMap::<String, String>::new();
 }
+
+#[test]
+fn unsafe_boundary_diagnostics_report_safety_slugs_in_compact_and_json() {
+    let cases = [
+        (
+            "E0401",
+            "unsafe_raw_ptr_deref",
+            "fn main() -> i64 { let x: i64 = 1; let p: *const i64 = 0 as *const i64; return *p; }",
+        ),
+        (
+            "E0402",
+            "unsafe_fn_call",
+            // SAFETY-REVIEW: negative test fixture verifying E0402 safety slug in compact/JSON output
+            "unsafe fn d() -> i64 { return 1; }\nfn main() -> i64 { return d(); }",
+        ),
+        (
+            "E0403",
+            "unsafe_extern_ffi_call",
+            // SAFETY-REVIEW: negative test fixture verifying E0403 safety slug in compact/JSON output
+            "extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() -> i64 { return abs(-1) as i64; }",
+        ),
+        (
+            "E0404",
+            "unsafe_static_mut_access",
+            "static mut G: i64 = 0;\nfn main() -> i64 { return G; }",
+        ),
+    ];
+
+    for (code, expected_slug, src) in cases {
+        let diags = check_source(src).expect_err("expected unsafe boundary error");
+        let target: Vec<_> = diags.into_iter().filter(|d| d.code == code).collect();
+        assert!(
+            !target.is_empty(),
+            "expected diagnostic {} for source:\n{}",
+            code,
+            src
+        );
+
+        let compact = render_diagnostics_formatted(
+            src,
+            "probe.ichor",
+            &target,
+            &RenderOptions {
+                format: OutputFormat::Compact,
+                color: ColorMode::Never,
+                is_tty_override: None,
+            },
+        );
+        assert!(
+            compact.contains(expected_slug),
+            "compact output for {} must contain `{}`, got:\n{}",
+            code,
+            expected_slug,
+            compact
+        );
+        assert!(
+            !compact.contains("c_backend_") && !compact.contains("c_compiler_"),
+            "compact output for {} must not contain C-backend slug, got:\n{}",
+            code,
+            compact
+        );
+
+        let json_str = render_diagnostics_formatted(
+            src,
+            "probe.ichor",
+            &target,
+            &RenderOptions {
+                format: OutputFormat::Json,
+                color: ColorMode::Never,
+                is_tty_override: None,
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+        let diag_obj = &parsed["diagnostics"][0];
+        assert_eq!(diag_obj["code"], code);
+        assert_eq!(diag_obj["code_name"], expected_slug);
+        assert_eq!(diag_obj["category"], "type");
+    }
+}
+

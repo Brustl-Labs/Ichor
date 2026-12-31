@@ -1,0 +1,16 @@
+// category: unsafe-boundary
+// description: Calling an unsafe effect operation from safe code outside unsafe
+// expect-error: E0402
+// expect-substring: unsafe
+
+effect LowLevel {
+    unsafe fn raw_op(x: i64) -> i64;
+}
+
+fn use_op() -> i64 needs LowLevel {
+    return LowLevel::raw_op(10);
+}
+
+fn main() -> i64 {
+    return 0;
+}
