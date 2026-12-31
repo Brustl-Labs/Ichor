@@ -30,6 +30,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -1473,10 +1474,49 @@ typedef struct {
     ichor_x509_free_fn x509_free;
     ichor_evp_pkey_free_fn evp_pkey_free;
     ichor_x509_store_add_cert_fn x509_store_add_cert;
+    int (*openssl_init_ssl)(uint64_t, const void*);
+    int (*openssl_init_crypto)(uint64_t, const void*);
     void (*openssl_thread_stop)(void);
 } ichor_tls_api_t;
 
 static ichor_tls_api_t ichor_tls_api = {0};
+
+#ifdef _WIN32
+static volatile LONG ichor_tls_ready = 0;
+#else
+static _Atomic int ichor_tls_ready = 0;
+
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+extern void ichor_task_rt_shutdown_default(void) __attribute__((weak));
+#endif
+
+static void ichor_eco_tls_atexit(void) {
+    /* Ensure default async worker threads exit BEFORE OpenSSL's OPENSSL_cleanup()
+     * tears down global state and deletes pthread_key_t destructors. */
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (ichor_task_rt_shutdown_default) {
+        ichor_task_rt_shutdown_default();
+    }
+#elif defined(__APPLE__)
+    void (*fn)(void) = (void (*)(void))(uintptr_t)dlsym(RTLD_DEFAULT, "ichor_task_rt_shutdown_default");
+    if (fn) {
+        fn();
+    }
+#endif
+}
+#endif
+
+void ichor_tls_thread_stop(void);
+void ichor_tls_thread_stop(void) {
+#ifdef _WIN32
+    int ready = InterlockedCompareExchange(&ichor_tls_ready, 0, 0) != 0;
+#else
+    int ready = atomic_load_explicit(&ichor_tls_ready, memory_order_acquire) != 0;
+#endif
+    if (ready && ichor_tls_api.openssl_thread_stop) {
+        ichor_tls_api.openssl_thread_stop();
+    }
+}
 
 typedef struct {
     ichor_ossl_ssl_ctx* ctx;
@@ -1609,6 +1649,8 @@ static void ichor_tls_load_once(void) {
     ichor_tls_api.x509_free = (ichor_x509_free_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "X509_free");
     ichor_tls_api.evp_pkey_free = (ichor_evp_pkey_free_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "EVP_PKEY_free");
     ichor_tls_api.x509_store_add_cert = (ichor_x509_store_add_cert_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "X509_STORE_add_cert");
+    ichor_tls_api.openssl_init_ssl = (int (*)(uint64_t, const void*))(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "OPENSSL_init_ssl");
+    ichor_tls_api.openssl_init_crypto = (int (*)(uint64_t, const void*))(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "OPENSSL_init_crypto");
     ichor_tls_api.openssl_thread_stop = (void (*)(void))(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "OPENSSL_thread_stop");
 
     ichor_tls_api.available = (
@@ -1625,7 +1667,26 @@ static void ichor_tls_load_once(void) {
         ichor_tls_api.bio_read && ichor_tls_api.bio_write &&
         ichor_tls_api.bio_ctrl
     ) ? 1 : 0;
+#ifndef _WIN32
+    if (ichor_tls_api.available) {
+        /* Eagerly initialize OpenSSL so its atexit(OPENSSL_cleanup) handler is
+         * registered BEFORE we register ichor_eco_tls_atexit. Because atexit runs
+         * in LIFO order, ichor_eco_tls_atexit will shut down and join async worker
+         * threads while OpenSSL is still alive so per-thread state is freed cleanly. */
+        if (ichor_tls_api.openssl_init_ssl) {
+            (void)ichor_tls_api.openssl_init_ssl(0, NULL);
+        } else if (ichor_tls_api.openssl_init_crypto) {
+            (void)ichor_tls_api.openssl_init_crypto(0, NULL);
+        }
+        (void)atexit(ichor_eco_tls_atexit);
+    }
+#endif
     ichor_tls_api.initialized = 1;
+#ifdef _WIN32
+    (void)InterlockedExchange(&ichor_tls_ready, 1);
+#else
+    atomic_store_explicit(&ichor_tls_ready, 1, memory_order_release);
+#endif
 }
 
 #ifdef _WIN32
