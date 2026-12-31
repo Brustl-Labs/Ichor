@@ -1919,6 +1919,21 @@ fn emit_stmt(
                                 return;
                             }
                         }
+                        if matches!(op, BinaryOp::Rem)
+                            && matches!(elem.as_ref(), Type::F32 | Type::F64)
+                        {
+                            let fmod_fn = match elem.as_ref() {
+                                Type::F32 => "fmodf",
+                                Type::F64 => "fmod",
+                                _ => unreachable!(),
+                            };
+                            let _ = writeln!(
+                                out,
+                                "    for (size_t _si = 0; _si < {}; ++_si) {{ ({}).data[_si] = {}(({}).data[_si], ({}).data[_si]); }}",
+                                lanes, lhs, fmod_fn, l_s, r_s
+                            );
+                            return;
+                        }
                         let op_s = match op {
                             BinaryOp::Add => "+",
                             BinaryOp::Sub => "-",
@@ -1993,6 +2008,35 @@ fn emit_stmt(
                                     emit_operand(r)
                                 );
                                 return;
+                            }
+                        }
+                    }
+                    if matches!(op, BinaryOp::Rem) {
+                        if let Some(ty) = operand_type(l, func, structs)
+                            .or_else(|| operand_type(r, func, structs))
+                        {
+                            match ty {
+                                Type::F32 => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {} = fmodf((float)({}), (float)({}));",
+                                        lhs,
+                                        emit_operand(l),
+                                        emit_operand(r)
+                                    );
+                                    return;
+                                }
+                                Type::F64 => {
+                                    let _ = writeln!(
+                                        out,
+                                        "    {} = fmod((double)({}), (double)({}));",
+                                        lhs,
+                                        emit_operand(l),
+                                        emit_operand(r)
+                                    );
+                                    return;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -2919,11 +2963,16 @@ pub fn compile_via_c_with_link_options(
     {
         link_cmd.arg("-pthread");
     }
+    let mut has_lm = false;
     if slices.needs_eco {
         for flag in resolved_linker.build_eco_link_args() {
+            if flag == "-lm" {
+                has_lm = true;
+            }
             link_cmd.arg(flag);
         }
-    } else {
+    }
+    if !has_lm && resolved_linker.platform != crate::linker::TargetPlatform::Windows {
         link_cmd.arg("-lm");
     }
     link_options.apply_to_command(&mut link_cmd);

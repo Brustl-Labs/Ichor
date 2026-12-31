@@ -413,3 +413,84 @@ fn main() {
         "expected FMA `vfmadd*` instructions in LLVM release binary"
     );
 }
+
+#[test]
+fn diff_float_rem_f32_and_f64_across_backends() {
+    let src = r#"
+        #[inline(never)]
+        fn rem_f64(a: f64, b: f64) -> f64 {
+            return a % b;
+        }
+
+        #[inline(never)]
+        fn rem_f32(a: f32, b: f32) -> f32 {
+            return a % b;
+        }
+
+        fn main() {
+            // Positive operands (both constant and runtime call)
+            let p64: f64 = 7.5 % 2.0;
+            let p32: f32 = (7.5 as f32) % (2.0 as f32);
+            println_f64(p64);
+            println_f32(p32);
+
+            // Negative dividend and divisor preserve dividend sign per IEEE 754 / fmod
+            println_f64(rem_f64(-7.5, 2.0));
+            println_f64(rem_f64(7.5, -2.0));
+            println_f64(rem_f64(-7.5, -2.0));
+
+            println_f32(rem_f32(-7.5 as f32, 2.0 as f32));
+            println_f32(rem_f32(7.5 as f32, -2.0 as f32));
+            println_f32(rem_f32(-7.5 as f32, -2.0 as f32));
+
+            // Zero dividend
+            println_f64(rem_f64(0.0, 2.5));
+            println_f32(rem_f32(0.0 as f32, 2.5 as f32));
+
+            // Zero divisor produces NaN (NaN == NaN is false)
+            let nan64: f64 = rem_f64(7.5, 0.0);
+            let nan32: f32 = rem_f32(7.5 as f32, 0.0 as f32);
+            println_bool(!(nan64 == nan64));
+            println_bool(!(nan32 == nan32));
+        }
+    "#;
+
+    let expected_stdout = concat!(
+        "1.500000\n",
+        "1.500000\n",
+        "-1.500000\n",
+        "1.500000\n",
+        "-1.500000\n",
+        "-1.500000\n",
+        "1.500000\n",
+        "-1.500000\n",
+        "0.000000\n",
+        "0.000000\n",
+        "true\n",
+        "true\n",
+    );
+
+    let (clif_code, clif_out) =
+        compile_and_run_with(src, Backend::Cranelift, 0, LtoMode::None);
+    let (llvm_code, llvm_out) =
+        compile_and_run_with(src, Backend::Llvm, 3, LtoMode::None);
+    let (c_code, c_out) =
+        compile_and_run_with(src, Backend::C, 2, LtoMode::None);
+
+    assert_eq!(clif_code, 0, "Cranelift exit code");
+    assert_eq!(llvm_code, 0, "LLVM exit code");
+    assert_eq!(c_code, 0, "C exit code");
+
+    assert_eq!(
+        clif_out, llvm_out,
+        "stdout mismatch between Cranelift and LLVM:\n--- Cranelift ---\n{}\n--- LLVM ---\n{}",
+        clif_out, llvm_out
+    );
+    assert_eq!(
+        c_out, llvm_out,
+        "stdout mismatch between C and LLVM:\n--- C ---\n{}\n--- LLVM ---\n{}",
+        c_out, llvm_out
+    );
+    assert_eq!(clif_out, expected_stdout, "unexpected float rem stdout");
+}
+
