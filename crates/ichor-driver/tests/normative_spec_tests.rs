@@ -157,12 +157,12 @@ fn caller() {
 fn normative_borrow_by_default_and_explicit_move_semantics() {
     let valid_borrow = r#"
 struct Buf { len: i64 }
-fn inspect(b: Buf) -> i64 { b.len }
+fn inspect(b: view Buf) -> i64 { b.len }
 fn consume(move b: Buf) -> i64 { b.len }
 fn ok() -> i64 {
     let b = Buf { len: 42 }
-    let a = inspect(b)
-    let c = inspect(b)
+    let a = inspect(&b)
+    let c = inspect(&b)
     let d = consume(move b)
     a + c + d
 }
@@ -173,12 +173,12 @@ fn ok() -> i64 {
 
     let use_after_explicit_move = r#"
 struct Buf { len: i64 }
-fn inspect(b: Buf) -> i64 { b.len }
+fn inspect(b: view Buf) -> i64 { b.len }
 fn consume(move b: Buf) -> i64 { b.len }
 fn bad() -> i64 {
     let b = Buf { len: 42 }
     let _ = consume(move b)
-    inspect(b)
+    inspect(&b)
 }
 "#;
     let diags = check_source_with_options(
