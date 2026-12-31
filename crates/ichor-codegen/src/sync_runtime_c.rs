@@ -92,6 +92,29 @@ ICHOR_RT_API int64_t ichor_task_rt_monotonic_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
+#if defined(__linux__)
+static inline void ichor_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
+    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+}
+
+static inline int ichor_futex_wait_abs_ns(_Atomic uint32_t* addr, uint32_t expected, int64_t abs_mono_ns) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(abs_mono_ns / 1000000000LL);
+    ts.tv_nsec = (long)(abs_mono_ns % 1000000000LL);
+    long rc = syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_BITSET_PRIVATE, expected, &ts, NULL, FUTEX_BITSET_MATCH_ANY);
+    if (rc < 0) return -errno;
+    return 0;
+}
+
+static inline void ichor_futex_wake_one(_Atomic uint32_t* addr) {
+    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+static inline void ichor_futex_wake_all(_Atomic uint32_t* addr) {
+    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+}
+#endif
+
 /* ======================== Memory Ordering & Atomics ======================== */
 
 static inline memory_order ichor_to_mem_order(int64_t ord) {
@@ -417,33 +440,205 @@ ICHOR_RT_API int64_t ichor_sync_latch_count(uint64_t h) {
 
 /* ======================== Bounded & Unbounded MPMC Channels ======================== */
 
+#if defined(__SANITIZE_THREAD__)
+#define ICHOR_CHAN_SPIN_ITERS 16
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ICHOR_CHAN_SPIN_ITERS 16
+#else
+#define ICHOR_CHAN_SPIN_ITERS 256
+#endif
+#else
+#define ICHOR_CHAN_SPIN_ITERS 256
+#endif
+
 typedef struct {
+    _Atomic uint64_t seq;
+    int64_t data;
+} ichor_chan_cell_t;
+
+typedef struct {
+    /* Lock-free bounded Vyukov ring state (cache-line separated) */
+    _Alignas(64) _Atomic uint64_t enq_pos;
+    _Alignas(64) _Atomic uint64_t deq_pos;
+    _Alignas(64) _Atomic uint32_t recv_waiters;
+    _Atomic uint32_t recv_futex;
+    _Atomic uint32_t send_waiters;
+    _Atomic uint32_t send_futex;
+    _Atomic uint32_t closed_atomic;
+    _Atomic bool boxed_atomic;
+    _Alignas(64) ichor_chan_cell_t* ring;
+    uint64_t ring_cap;
+    uint64_t ring_mask;
+    int64_t cap;
+    bool bounded;
+    /* Guarded path for unbounded channels and non-Linux condvar fallback */
     _Alignas(64) pthread_mutex_t mu;
     pthread_cond_t not_empty;
     pthread_cond_t not_full;
     int64_t* buf;
-    int64_t cap;
     int64_t head;
     int64_t tail;
     int64_t len;
-    bool bounded;
     bool closed;
     bool boxed;
 } ichor_chan_t;
 
+static inline void ichor_chan_wake_recv(ichor_chan_t* ch, bool wake_all) {
+#if defined(__linux__)
+    atomic_fetch_add_explicit(&ch->recv_futex, 1u, memory_order_acq_rel);
+    if (wake_all) {
+        ichor_futex_wake_all(&ch->recv_futex);
+    } else {
+        ichor_futex_wake_one(&ch->recv_futex);
+    }
+#else
+    pthread_mutex_lock(&ch->mu);
+    atomic_fetch_add_explicit(&ch->recv_futex, 1u, memory_order_acq_rel);
+    if (wake_all) {
+        pthread_cond_broadcast(&ch->not_empty);
+    } else {
+        pthread_cond_signal(&ch->not_empty);
+    }
+    pthread_mutex_unlock(&ch->mu);
+#endif
+}
+
+static inline void ichor_chan_wake_send(ichor_chan_t* ch, bool wake_all) {
+#if defined(__linux__)
+    atomic_fetch_add_explicit(&ch->send_futex, 1u, memory_order_acq_rel);
+    if (wake_all) {
+        ichor_futex_wake_all(&ch->send_futex);
+    } else {
+        ichor_futex_wake_one(&ch->send_futex);
+    }
+#else
+    pthread_mutex_lock(&ch->mu);
+    atomic_fetch_add_explicit(&ch->send_futex, 1u, memory_order_acq_rel);
+    if (wake_all) {
+        pthread_cond_broadcast(&ch->not_full);
+    } else {
+        pthread_cond_signal(&ch->not_full);
+    }
+    pthread_mutex_unlock(&ch->mu);
+#endif
+}
+
+static inline int64_t ichor_chan_try_push_bounded(ichor_chan_t* ch, int64_t val) {
+    if (atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) != 0u) {
+        return -1;
+    }
+    ichor_chan_cell_t* cell;
+    uint64_t pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
+    for (;;) {
+        if (atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) != 0u) {
+            return -1;
+        }
+        if ((uint64_t)ch->cap < ch->ring_cap) {
+            uint64_t deq = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);
+            if ((int64_t)(pos - deq) >= ch->cap) {
+                return 1; /* full */
+            }
+        }
+        cell = &ch->ring[pos & ch->ring_mask];
+        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)pos;
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &ch->enq_pos, &pos, pos + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                break;
+            }
+        } else if (diff < 0) {
+            uint64_t deq = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);
+            if ((int64_t)(pos - deq) < (int64_t)ch->ring_cap) {
+                ichor_sync_cpu_relax();
+                pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
+                continue;
+            }
+            return 1; /* full */
+        } else {
+            pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);
+        }
+    }
+    cell->data = val;
+    atomic_store_explicit(&cell->seq, pos + 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&ch->recv_waiters, memory_order_relaxed) > 0u) {
+        ichor_chan_wake_recv(ch, false);
+    }
+    return 0;
+}
+
+static inline int64_t ichor_chan_try_pop_bounded(ichor_chan_t* ch, int64_t* out_val) {
+    ichor_chan_cell_t* cell;
+    uint64_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+    for (;;) {
+        cell = &ch->ring[pos & ch->ring_mask];
+        uint64_t seq = atomic_load_explicit(&cell->seq, memory_order_acquire);
+        intptr_t diff = (intptr_t)seq - (intptr_t)(pos + 1);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &ch->deq_pos, &pos, pos + 1,
+                    memory_order_relaxed, memory_order_relaxed)) {
+                break;
+            }
+        } else if (diff < 0) {
+            uint64_t enq = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
+            if ((int64_t)(enq - pos) > 0) {
+                ichor_sync_cpu_relax();
+                pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+                continue;
+            }
+            return (atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) != 0u) ? -1 : 1;
+        } else {
+            pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);
+        }
+    }
+    int64_t val = cell->data;
+    atomic_store_explicit(&cell->seq, pos + ch->ring_cap, memory_order_release);
+    if (out_val) *out_val = val;
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&ch->send_waiters, memory_order_relaxed) > 0u) {
+        ichor_chan_wake_send(ch, false);
+    }
+    return 0;
+}
+
 ICHOR_RT_API uint64_t ichor_sync_chan_bounded_create(int64_t cap) {
     if (cap <= 0) cap = 1;
-    if ((uint64_t)cap > (uint64_t)(SIZE_MAX / sizeof(int64_t))) return 0;
+    uint64_t ring_cap = 2;
+    while (ring_cap < (uint64_t)cap) {
+        if (ring_cap > (uint64_t)(SIZE_MAX / sizeof(ichor_chan_cell_t)) / 2) return 0;
+        ring_cap <<= 1;
+    }
+    if (ring_cap > (uint64_t)(SIZE_MAX / sizeof(ichor_chan_cell_t))) return 0;
     ichor_chan_t* ch = NULL;
     if (posix_memalign((void**)&ch, 64, sizeof(ichor_chan_t)) != 0 || !ch) return 0;
     memset(ch, 0, sizeof(ichor_chan_t));
-    ch->buf = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
-    if (!ch->buf) { free(ch); return 0; }
+    if (posix_memalign((void**)&ch->ring, 64, (size_t)ring_cap * sizeof(ichor_chan_cell_t)) != 0 || !ch->ring) {
+        free(ch);
+        return 0;
+    }
+    for (uint64_t i = 0; i < ring_cap; ++i) {
+        atomic_init(&ch->ring[i].seq, i);
+        ch->ring[i].data = 0;
+    }
+    atomic_init(&ch->enq_pos, 0);
+    atomic_init(&ch->deq_pos, 0);
+    atomic_init(&ch->recv_waiters, 0u);
+    atomic_init(&ch->recv_futex, 0u);
+    atomic_init(&ch->send_waiters, 0u);
+    atomic_init(&ch->send_futex, 0u);
+    atomic_init(&ch->closed_atomic, 0u);
+    atomic_init(&ch->boxed_atomic, false);
+    ch->ring_cap = ring_cap;
+    ch->ring_mask = ring_cap - 1;
+    ch->cap = cap;
+    ch->bounded = true;
     pthread_mutex_init(&ch->mu, NULL);
     pthread_cond_init(&ch->not_empty, NULL);
     pthread_cond_init(&ch->not_full, NULL);
-    ch->cap = cap;
-    ch->bounded = true;
     return (uint64_t)(uintptr_t)ch;
 }
 
@@ -464,7 +659,16 @@ ICHOR_RT_API uint64_t ichor_sync_chan_unbounded_create(void) {
 ICHOR_RT_API void ichor_sync_chan_destroy(uint64_t h) {
     if (!h) return;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
-    if (ch->boxed && ch->buf && ch->cap > 0) {
+    if (ch->bounded) {
+        if (atomic_load_explicit(&ch->boxed_atomic, memory_order_acquire) && ch->ring) {
+            int64_t v = 0;
+            while (ichor_chan_try_pop_bounded(ch, &v) == 0) {
+                void* ptr = (void*)(uintptr_t)v;
+                if (ptr) free(ptr);
+            }
+        }
+        free(ch->ring);
+    } else if (ch->boxed && ch->buf && ch->cap > 0) {
         for (int64_t i = 0; i < ch->len; ++i) {
             void* ptr = (void*)(uintptr_t)ch->buf[(ch->head + i) % ch->cap];
             if (ptr) free(ptr);
@@ -497,18 +701,47 @@ static inline bool ichor_chan_grow_locked(ichor_chan_t* ch) {
 static inline int64_t ichor_sync_chan_send_impl(uint64_t h, int64_t val, bool boxed) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
-    pthread_mutex_lock(&ch->mu);
-    if (boxed) ch->boxed = true;
     if (ch->bounded) {
-        while (!ch->closed && ch->len >= ch->cap) {
-            pthread_cond_wait(&ch->not_full, &ch->mu);
+        if (boxed) {
+            atomic_store_explicit(&ch->boxed_atomic, true, memory_order_release);
+        }
+        int64_t rc = ichor_chan_try_push_bounded(ch, val);
+        if (rc <= 0) return rc;
+        for (;;) {
+            for (int spin = 0; spin < ICHOR_CHAN_SPIN_ITERS; ++spin) {
+                ichor_sync_cpu_relax();
+                rc = ichor_chan_try_push_bounded(ch, val);
+                if (rc <= 0) return rc;
+            }
+            uint32_t fut_val = atomic_load_explicit(&ch->send_futex, memory_order_acquire);
+            atomic_fetch_add_explicit(&ch->send_waiters, 1u, memory_order_seq_cst);
+            rc = ichor_chan_try_push_bounded(ch, val);
+            if (rc <= 0) {
+                atomic_fetch_sub_explicit(&ch->send_waiters, 1u, memory_order_relaxed);
+                return rc;
+            }
+#if defined(__linux__)
+            ichor_futex_wait(&ch->send_futex, fut_val);
+#else
+            pthread_mutex_lock(&ch->mu);
+            if (atomic_load_explicit(&ch->send_futex, memory_order_acquire) == fut_val &&
+                atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) == 0u) {
+                pthread_cond_wait(&ch->not_full, &ch->mu);
+            }
+            pthread_mutex_unlock(&ch->mu);
+#endif
+            atomic_fetch_sub_explicit(&ch->send_waiters, 1u, memory_order_relaxed);
+            rc = ichor_chan_try_push_bounded(ch, val);
+            if (rc <= 0) return rc;
         }
     }
+    pthread_mutex_lock(&ch->mu);
+    if (boxed) ch->boxed = true;
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         return -1;
     }
-    if (!ch->bounded && ch->len >= ch->cap) {
+    if (ch->len >= ch->cap) {
         if (!ichor_chan_grow_locked(ch)) {
             pthread_mutex_unlock(&ch->mu);
             return -12;
@@ -533,16 +766,15 @@ ICHOR_RT_API int64_t ichor_sync_chan_send_boxed(uint64_t h, int64_t val) {
 ICHOR_RT_API int64_t ichor_sync_chan_try_send(uint64_t h, int64_t val) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        return ichor_chan_try_push_bounded(ch, val);
+    }
     pthread_mutex_lock(&ch->mu);
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         return -1;
     }
-    if (ch->bounded && ch->len >= ch->cap) {
-        pthread_mutex_unlock(&ch->mu);
-        return 1; /* full */
-    }
-    if (!ch->bounded && ch->len >= ch->cap) {
+    if (ch->len >= ch->cap) {
         if (!ichor_chan_grow_locked(ch)) {
             pthread_mutex_unlock(&ch->mu);
             return -12;
@@ -559,6 +791,50 @@ ICHOR_RT_API int64_t ichor_sync_chan_try_send(uint64_t h, int64_t val) {
 ICHOR_RT_API int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        int64_t val = 0;
+        int64_t rc = ichor_chan_try_pop_bounded(ch, &val);
+        if (rc == 0) {
+            if (out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
+            return 0;
+        }
+        if (rc < 0) return -1;
+        for (;;) {
+            for (int spin = 0; spin < ICHOR_CHAN_SPIN_ITERS; ++spin) {
+                ichor_sync_cpu_relax();
+                rc = ichor_chan_try_pop_bounded(ch, &val);
+                if (rc == 0) {
+                    if (out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
+                    return 0;
+                }
+                if (rc < 0) return -1;
+            }
+            uint32_t fut_val = atomic_load_explicit(&ch->recv_futex, memory_order_acquire);
+            atomic_fetch_add_explicit(&ch->recv_waiters, 1u, memory_order_seq_cst);
+            rc = ichor_chan_try_pop_bounded(ch, &val);
+            if (rc <= 0) {
+                atomic_fetch_sub_explicit(&ch->recv_waiters, 1u, memory_order_relaxed);
+                if (rc == 0 && out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
+                return rc;
+            }
+#if defined(__linux__)
+            ichor_futex_wait(&ch->recv_futex, fut_val);
+#else
+            pthread_mutex_lock(&ch->mu);
+            if (atomic_load_explicit(&ch->recv_futex, memory_order_acquire) == fut_val &&
+                atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) == 0u) {
+                pthread_cond_wait(&ch->not_empty, &ch->mu);
+            }
+            pthread_mutex_unlock(&ch->mu);
+#endif
+            atomic_fetch_sub_explicit(&ch->recv_waiters, 1u, memory_order_relaxed);
+            rc = ichor_chan_try_pop_bounded(ch, &val);
+            if (rc <= 0) {
+                if (rc == 0 && out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
+                return rc;
+            }
+        }
+    }
     pthread_mutex_lock(&ch->mu);
     while (ch->len == 0 && !ch->closed) {
         pthread_cond_wait(&ch->not_empty, &ch->mu);
@@ -571,7 +847,6 @@ ICHOR_RT_API int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
     ch->head = (ch->head + 1) % ch->cap;
     ch->len -= 1;
     if (out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
-    if (ch->bounded) pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->mu);
     return 0;
 }
@@ -579,6 +854,12 @@ ICHOR_RT_API int64_t ichor_sync_chan_recv(uint64_t h, uint64_t out_ptr) {
 ICHOR_RT_API int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
     if (!h) return -1;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        int64_t val = 0;
+        int64_t rc = ichor_chan_try_pop_bounded(ch, &val);
+        if (rc == 0 && out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
+        return rc;
+    }
     pthread_mutex_lock(&ch->mu);
     if (ch->len == 0) {
         int64_t rc = ch->closed ? -1 : 1;
@@ -589,7 +870,6 @@ ICHOR_RT_API int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
     ch->head = (ch->head + 1) % ch->cap;
     ch->len -= 1;
     if (out_ptr) *((int64_t*)(uintptr_t)out_ptr) = val;
-    if (ch->bounded) pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->mu);
     return 0;
 }
@@ -597,6 +877,17 @@ ICHOR_RT_API int64_t ichor_sync_chan_try_recv(uint64_t h, uint64_t out_ptr) {
 ICHOR_RT_API void ichor_sync_chan_close(uint64_t h) {
     if (!h) return;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        atomic_store_explicit(&ch->closed_atomic, 1u, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&ch->recv_waiters, memory_order_relaxed) > 0u) {
+            ichor_chan_wake_recv(ch, true);
+        }
+        if (atomic_load_explicit(&ch->send_waiters, memory_order_relaxed) > 0u) {
+            ichor_chan_wake_send(ch, true);
+        }
+        return;
+    }
     pthread_mutex_lock(&ch->mu);
     ch->closed = true;
     pthread_cond_broadcast(&ch->not_empty);
@@ -607,6 +898,9 @@ ICHOR_RT_API void ichor_sync_chan_close(uint64_t h) {
 ICHOR_RT_API bool ichor_sync_chan_is_closed(uint64_t h) {
     if (!h) return true;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        return atomic_load_explicit(&ch->closed_atomic, memory_order_acquire) != 0u;
+    }
     pthread_mutex_lock(&ch->mu);
     bool c = ch->closed;
     pthread_mutex_unlock(&ch->mu);
@@ -616,6 +910,14 @@ ICHOR_RT_API bool ichor_sync_chan_is_closed(uint64_t h) {
 ICHOR_RT_API int64_t ichor_sync_chan_len(uint64_t h) {
     if (!h) return 0;
     ichor_chan_t* ch = (ichor_chan_t*)(uintptr_t)h;
+    if (ch->bounded) {
+        uint64_t enq = atomic_load_explicit(&ch->enq_pos, memory_order_acquire);
+        uint64_t deq = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);
+        int64_t diff = (int64_t)(enq - deq);
+        if (diff < 0) return 0;
+        if (diff > ch->cap) return ch->cap;
+        return diff;
+    }
     pthread_mutex_lock(&ch->mu);
     int64_t l = ch->len;
     pthread_mutex_unlock(&ch->mu);
@@ -710,28 +1012,7 @@ ICHOR_RT_API void ichor_task_rt_cancel_token_destroy(uint64_t h) {
 #define ICHOR_LOCAL_FREE_MAX      128
 #define ICHOR_LOCAL_FREE_BATCH    32
 
-#if defined(__linux__)
-static inline void ichor_futex_wait(_Atomic uint32_t* addr, uint32_t expected) {
-    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
-}
-
-static inline int ichor_futex_wait_abs_ns(_Atomic uint32_t* addr, uint32_t expected, int64_t abs_mono_ns) {
-    struct timespec ts;
-    ts.tv_sec = (time_t)(abs_mono_ns / 1000000000LL);
-    ts.tv_nsec = (long)(abs_mono_ns % 1000000000LL);
-    long rc = syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_BITSET_PRIVATE, expected, &ts, NULL, FUTEX_BITSET_MATCH_ANY);
-    if (rc < 0) return -errno;
-    return 0;
-}
-
-static inline void ichor_futex_wake_one(_Atomic uint32_t* addr) {
-    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
-}
-
-static inline void ichor_futex_wake_all(_Atomic uint32_t* addr) {
-    (void)syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
-}
-#else
+#if !defined(__linux__)
 #define ICHOR_TASK_WAIT_BUCKETS 64
 typedef struct {
     _Alignas(64) pthread_mutex_t mu;
@@ -764,7 +1045,7 @@ struct ichor_race_s;
 struct ichor_io_op_s;
 
 typedef struct ichor_task_s {
-    ichor_task_kind_t kind;
+    _Alignas(64) ichor_task_kind_t kind;
     ichor_task_fn_t fn;
     ichor_poll_fn_t poll_fn;
     ichor_void_fn_t void_fn;
@@ -777,6 +1058,7 @@ typedef struct ichor_task_s {
     ichor_cancel_tok_t* cancel_tok;
     int64_t result;
     struct ichor_task_s* next; /* for global overflow / blocking queue / slab freelist */
+    struct ichor_task_s* scope_next; /* lock-free intrusive scope task list */
     _Atomic int64_t poll_state;
     _Atomic int64_t refcount; /* 1 for handle + 1 for runtime execution (or 1 for detached) */
     _Atomic int64_t cancelled;
@@ -787,6 +1069,9 @@ typedef struct ichor_task_s {
     uint8_t from_slab;
     uint8_t _pad;
 } ichor_task_t;
+
+_Static_assert(_Alignof(ichor_task_t) >= 64 && (sizeof(ichor_task_t) % 64) == 0,
+               "ichor_task_t must be 64-byte cache-line aligned");
 
 typedef struct ichor_race_s {
     _Atomic uint32_t state; /* 0 = pending, 1 = has_waiter, 2 = done */
@@ -805,16 +1090,16 @@ typedef struct ichor_scope_group_s {
     bool cancel_on_error;
     pthread_mutex_t mu;
     pthread_cond_t done_cv;
-    ichor_task_t** tasks;
-    size_t len;
-    size_t cap;
-    _Atomic int64_t remaining;
+    _Alignas(64) _Atomic(ichor_task_t*) task_head;
+    _Atomic int64_t task_count;
+    _Alignas(64) _Atomic int64_t remaining;
+    _Atomic uint32_t done;
     _Atomic int64_t failed;
     _Atomic(struct ichor_worker_s*) waiter_worker;
     int64_t first_err;
-    int64_t completed;
-    int64_t cancelled;
-    int64_t sum;
+    _Alignas(64) _Atomic int64_t completed;
+    _Atomic int64_t cancelled;
+    _Atomic int64_t sum;
 } ichor_scope_group_t;
 
 typedef struct {
@@ -1037,9 +1322,63 @@ static ichor_task_pool_t ichor_g_task_pool = {
     .slab_count = 0
 };
 
+typedef struct {
+    ichor_task_t* head;
+    int64_t count;
+} ichor_tls_task_cache_t;
+
 static _Thread_local ichor_worker_t* ichor_tls_worker = NULL;
 static _Thread_local ichor_task_t* ichor_tls_current_task = NULL;
 static _Thread_local int64_t ichor_tls_coop_budget = ICHOR_COOP_BUDGET_INIT;
+static _Thread_local ichor_tls_task_cache_t ichor_tls_nonworker_cache = { NULL, 0 };
+static _Thread_local bool ichor_tls_nonworker_key_set = false;
+static pthread_once_t ichor_tls_cache_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t ichor_tls_cache_key;
+
+static void ichor_tls_nonworker_cache_dtor(void* arg) {
+    ichor_tls_task_cache_t* c = (ichor_tls_task_cache_t*)arg;
+    if (!c || !c->head || c->count <= 0) return;
+    ichor_task_t* head = c->head;
+    ichor_task_t* tail = head;
+    while (tail->next) {
+        tail = tail->next;
+    }
+    c->head = NULL;
+    c->count = 0;
+    pthread_mutex_lock(&ichor_g_task_pool.mu);
+    tail->next = ichor_g_task_pool.free_head;
+    ichor_g_task_pool.free_head = head;
+    pthread_mutex_unlock(&ichor_g_task_pool.mu);
+}
+
+static void ichor_tls_cache_key_init(void) {
+    pthread_key_create(&ichor_tls_cache_key, ichor_tls_nonworker_cache_dtor);
+}
+
+static inline void ichor_tls_nonworker_ensure_key(void) {
+    if (!ichor_tls_nonworker_key_set) {
+        pthread_once(&ichor_tls_cache_key_once, ichor_tls_cache_key_init);
+        pthread_setspecific(ichor_tls_cache_key, &ichor_tls_nonworker_cache);
+        ichor_tls_nonworker_key_set = true;
+    }
+}
+
+static inline void ichor_task_pool_flush_nonworker(int64_t count) {
+    if (count <= 0 || !ichor_tls_nonworker_cache.head) return;
+    ichor_task_t* head = ichor_tls_nonworker_cache.head;
+    ichor_task_t* tail = head;
+    int64_t n = 1;
+    while (n < count && tail->next) {
+        tail = tail->next;
+        n += 1;
+    }
+    ichor_tls_nonworker_cache.head = tail->next;
+    ichor_tls_nonworker_cache.count -= n;
+    pthread_mutex_lock(&ichor_g_task_pool.mu);
+    tail->next = ichor_g_task_pool.free_head;
+    ichor_g_task_pool.free_head = head;
+    pthread_mutex_unlock(&ichor_g_task_pool.mu);
+}
 
 ICHOR_RT_API bool ichor_task_rt_current_cancelled(void) {
     ichor_task_t* t = ichor_tls_current_task;
@@ -1115,10 +1454,13 @@ static inline void ichor_task_pool_return(ichor_task_t* t) {
             ichor_task_pool_flush_local(w, ICHOR_LOCAL_FREE_MAX / 2);
         }
     } else {
-        pthread_mutex_lock(&ichor_g_task_pool.mu);
-        t->next = ichor_g_task_pool.free_head;
-        ichor_g_task_pool.free_head = t;
-        pthread_mutex_unlock(&ichor_g_task_pool.mu);
+        ichor_tls_nonworker_ensure_key();
+        t->next = ichor_tls_nonworker_cache.head;
+        ichor_tls_nonworker_cache.head = t;
+        ichor_tls_nonworker_cache.count += 1;
+        if (ichor_tls_nonworker_cache.count >= ICHOR_LOCAL_FREE_MAX) {
+            ichor_task_pool_flush_nonworker(ICHOR_LOCAL_FREE_MAX / 2);
+        }
     }
 }
 
@@ -1200,43 +1542,47 @@ static inline void ichor_task_complete(ichor_task_t* t, int64_t res) {
 
     ichor_scope_group_t* g = t->group;
     if (g) {
-        pthread_mutex_lock(&g->mu);
         if (g->cancel_on_error) {
             if (res < 0) {
                 if (res == -125) {
-                    g->cancelled += 1;
+                    atomic_fetch_add_explicit(&g->cancelled, 1, memory_order_relaxed);
                 }
                 if (atomic_exchange_explicit(&g->failed, 1, memory_order_acq_rel) == 0) {
+                    pthread_mutex_lock(&g->mu);
                     g->first_err = res;
                     if (g->cancel) {
                         atomic_store_explicit(&g->cancel->cancelled, 1, memory_order_release);
                     }
-                    for (size_t i = 0; i < g->len; ++i) {
-                        ichor_task_t* sib = g->tasks[i];
-                        if (sib && sib != t) {
+                    ichor_task_t* sib = atomic_load_explicit(&g->task_head, memory_order_acquire);
+                    while (sib) {
+                        if (sib != t) {
                             atomic_store_explicit(&sib->cancelled, 1, memory_order_release);
                             if (sib->kind == ICHOR_TASK_KIND_POLL) {
                                 ichor_task_rt_waker_wake((uint64_t)(uintptr_t)sib);
                             }
                         }
+                        sib = sib->scope_next;
                     }
+                    pthread_mutex_unlock(&g->mu);
                 }
             } else {
-                g->completed += 1;
-                g->sum += res;
+                atomic_fetch_add_explicit(&g->completed, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g->sum, res, memory_order_relaxed);
             }
         } else {
-            g->completed += 1;
+            atomic_fetch_add_explicit(&g->completed, 1, memory_order_relaxed);
         }
         int64_t rem = atomic_fetch_sub_explicit(&g->remaining, 1, memory_order_acq_rel) - 1;
         if (rem == 0) {
+            pthread_mutex_lock(&g->mu);
+            atomic_store_explicit(&g->done, 1u, memory_order_release);
             ichor_worker_t* gw = atomic_exchange_explicit(&g->waiter_worker, NULL, memory_order_acq_rel);
             if (gw) {
                 ichor_worker_unpark(gw);
             }
             pthread_cond_broadcast(&g->done_cv);
+            pthread_mutex_unlock(&g->mu);
         }
-        pthread_mutex_unlock(&g->mu);
     }
 }
 
@@ -2863,20 +3209,41 @@ static inline ichor_task_t* ichor_alloc_task(
             pthread_mutex_unlock(&ichor_g_task_pool.mu);
         }
     } else {
-        pthread_mutex_lock(&ichor_g_task_pool.mu);
-        if (!ichor_g_task_pool.free_head) {
-            ichor_task_pool_grow_locked();
+        if (ichor_tls_nonworker_cache.head) {
+            t = ichor_tls_nonworker_cache.head;
+            ichor_tls_nonworker_cache.head = t->next;
+            ichor_tls_nonworker_cache.count -= 1;
+        } else {
+            ichor_tls_nonworker_ensure_key();
+            pthread_mutex_lock(&ichor_g_task_pool.mu);
+            if (!ichor_g_task_pool.free_head) {
+                ichor_task_pool_grow_locked();
+            }
+            if (ichor_g_task_pool.free_head) {
+                t = ichor_g_task_pool.free_head;
+                ichor_task_t* cur = t->next;
+                int64_t n = 0;
+                ichor_task_t* batch_head = cur;
+                ichor_task_t* batch_tail = NULL;
+                while (cur && n < ICHOR_LOCAL_FREE_BATCH - 1) {
+                    batch_tail = cur;
+                    cur = cur->next;
+                    n += 1;
+                }
+                ichor_g_task_pool.free_head = cur;
+                if (batch_tail) {
+                    batch_tail->next = ichor_tls_nonworker_cache.head;
+                    ichor_tls_nonworker_cache.head = batch_head;
+                    ichor_tls_nonworker_cache.count += n;
+                }
+            }
+            pthread_mutex_unlock(&ichor_g_task_pool.mu);
         }
-        if (ichor_g_task_pool.free_head) {
-            t = ichor_g_task_pool.free_head;
-            ichor_g_task_pool.free_head = t->next;
-        }
-        pthread_mutex_unlock(&ichor_g_task_pool.mu);
     }
 
     if (!t) {
-        t = (ichor_task_t*)calloc(1, sizeof(ichor_task_t));
-        if (!t) return NULL;
+        if (posix_memalign((void**)&t, 64, sizeof(ichor_task_t)) != 0 || !t) return NULL;
+        memset(t, 0, sizeof(ichor_task_t));
         t->from_slab = 0;
     }
 
@@ -2904,6 +3271,7 @@ static inline ichor_task_t* ichor_alloc_task(
     ichor_cancel_tok_retain(t->cancel_tok);
     t->result = 0;
     t->next = NULL;
+    t->scope_next = NULL;
     atomic_store_explicit(&t->poll_state, ICHOR_TASK_POLL_SCHEDULED, memory_order_relaxed);
     atomic_store_explicit(&t->cancelled, 0, memory_order_relaxed);
     atomic_store_explicit(&t->wait_state, ICHOR_TASK_RUNNING, memory_order_relaxed);
@@ -3256,105 +3624,119 @@ ICHOR_RT_API void ichor_sync_rwlock_set(uint64_t h, int64_t v) {
 /* ======================== Unified Executor Scope Group & Detached Tasks ======================== */
 
 static inline ichor_scope_group_t* ichor_scope_group_new(ichor_rt_t* rt, uint64_t parent_cancel_h, bool cancel_on_error) {
-    ichor_scope_group_t* g = (ichor_scope_group_t*)calloc(1, sizeof(ichor_scope_group_t));
-    if (!g) return NULL;
+    ichor_scope_group_t* g = NULL;
+    if (posix_memalign((void**)&g, 64, sizeof(ichor_scope_group_t)) != 0 || !g) return NULL;
+    memset(g, 0, sizeof(ichor_scope_group_t));
     g->rt = rt;
     g->cancel = (ichor_cancel_tok_t*)(uintptr_t)ichor_task_rt_cancel_token_create(parent_cancel_h);
     g->cancel_on_error = cancel_on_error;
     pthread_mutex_init(&g->mu, NULL);
     pthread_cond_init(&g->done_cv, NULL);
-    atomic_init(&g->remaining, 0);
+    atomic_init(&g->task_head, NULL);
+    atomic_init(&g->task_count, 0);
+    /* Start remaining at 1 (owner guard) so it cannot drop to 0 while spawns are in flight. */
+    atomic_init(&g->remaining, 1);
+    atomic_init(&g->done, 0u);
     atomic_init(&g->failed, 0);
+    atomic_init(&g->waiter_worker, NULL);
+    atomic_init(&g->completed, 0);
+    atomic_init(&g->cancelled, 0);
+    atomic_init(&g->sum, 0);
     return g;
 }
 
-static inline void ichor_scope_group_track_locked(ichor_scope_group_t* g, ichor_task_t* t) {
-    if (g->len >= g->cap) {
-        size_t new_cap = g->cap ? g->cap * 2 : 16;
-        ichor_task_t** next = (ichor_task_t**)realloc(g->tasks, new_cap * sizeof(ichor_task_t*));
-        if (next) {
-            g->tasks = next;
-            g->cap = new_cap;
+static inline void ichor_scope_group_track(ichor_scope_group_t* g, ichor_task_t* t) {
+    ichor_task_t* head = atomic_load_explicit(&g->task_head, memory_order_relaxed);
+    for (;;) {
+        t->scope_next = head;
+        if (atomic_compare_exchange_weak_explicit(
+                &g->task_head, &head, t,
+                memory_order_release, memory_order_relaxed)) {
+            break;
         }
     }
-    if (g->len < g->cap) {
-        g->tasks[g->len++] = t;
-    } else {
-        ichor_task_release(t);
-    }
+    atomic_fetch_add_explicit(&g->task_count, 1, memory_order_relaxed);
 }
 
 static inline void ichor_scope_group_wait_and_free(ichor_scope_group_t* g, int64_t* out_stats) {
     if (!g) return;
-    ichor_worker_t* w = ichor_tls_worker;
-    if (w && w->rt == g->rt) {
-        uint64_t my_bit = 1ULL << w->worker_id;
-        while (atomic_load_explicit(&g->remaining, memory_order_acquire) > 0) {
-            ichor_task_t* help = ichor_worker_find_task(w);
-            if (help) {
-                ichor_rt_exec_task(w->rt, help);
-                continue;
-            }
-            if (atomic_load_explicit(&w->reactor.active_ops, memory_order_acquire) > 0) {
-                ichor_reactor_poll(&w->reactor, 0);
-                if (atomic_load_explicit(&g->remaining, memory_order_acquire) <= 0) break;
-                help = ichor_worker_find_task(w);
+    /* Release owner guard. If rem == 0, all tasks already completed before this point. */
+    int64_t rem = atomic_fetch_sub_explicit(&g->remaining, 1, memory_order_acq_rel) - 1;
+    if (rem > 0) {
+        ichor_worker_t* w = ichor_tls_worker;
+        if (w && w->rt == g->rt) {
+            uint64_t my_bit = 1ULL << w->worker_id;
+            while (atomic_load_explicit(&g->done, memory_order_acquire) == 0u) {
+                ichor_task_t* help = ichor_worker_find_task(w);
                 if (help) {
                     ichor_rt_exec_task(w->rt, help);
                     continue;
                 }
-            }
-            atomic_store_explicit(&w->park_state, ICHOR_WORKER_PARKED, memory_order_relaxed);
-            atomic_store_explicit(&g->waiter_worker, w, memory_order_release);
-            atomic_fetch_or_explicit(&w->rt->parked_workers, my_bit, memory_order_seq_cst);
-            if (atomic_load_explicit(&g->remaining, memory_order_acquire) <= 0) {
-                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
-                atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
-                break;
-            }
-            help = ichor_worker_find_task(w);
-            if (help) {
-                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
-                atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
-                ichor_rt_exec_task(w->rt, help);
-                continue;
-            }
-            if (w->reactor.backend != ICHOR_REACTOR_NONE) {
-                if (atomic_load_explicit(&w->park_state, memory_order_acquire) == ICHOR_WORKER_PARKED) {
-                    ichor_reactor_poll(&w->reactor, -1);
+                if (atomic_load_explicit(&w->reactor.active_ops, memory_order_acquire) > 0) {
+                    ichor_reactor_poll(&w->reactor, 0);
+                    if (atomic_load_explicit(&g->done, memory_order_acquire) != 0u) break;
+                    help = ichor_worker_find_task(w);
+                    if (help) {
+                        ichor_rt_exec_task(w->rt, help);
+                        continue;
+                    }
                 }
-            } else {
+                atomic_store_explicit(&w->park_state, ICHOR_WORKER_PARKED, memory_order_relaxed);
+                atomic_store_explicit(&g->waiter_worker, w, memory_order_release);
+                atomic_fetch_or_explicit(&w->rt->parked_workers, my_bit, memory_order_seq_cst);
+                if (atomic_load_explicit(&g->done, memory_order_acquire) != 0u) {
+                    atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
+                    break;
+                }
+                help = ichor_worker_find_task(w);
+                if (help) {
+                    atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
+                    ichor_rt_exec_task(w->rt, help);
+                    continue;
+                }
+                if (w->reactor.backend != ICHOR_REACTOR_NONE) {
+                    if (atomic_load_explicit(&w->park_state, memory_order_acquire) == ICHOR_WORKER_PARKED) {
+                        ichor_reactor_poll(&w->reactor, -1);
+                    }
+                } else {
+                    ichor_sync_cpu_relax();
+                }
+                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
+            }
+            atomic_store_explicit(&g->waiter_worker, NULL, memory_order_release);
+            /* Ensure the last completing worker has finished cond_broadcast + unlock before destroying g->mu. */
+            pthread_mutex_lock(&g->mu);
+            pthread_mutex_unlock(&g->mu);
+        } else {
+            for (int spin = 0; spin < 64; ++spin) {
+                if (atomic_load_explicit(&g->done, memory_order_acquire) != 0u) break;
                 ichor_sync_cpu_relax();
             }
-            atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
-            atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
+            pthread_mutex_lock(&g->mu);
+            while (atomic_load_explicit(&g->done, memory_order_acquire) == 0u) {
+                pthread_cond_wait(&g->done_cv, &g->mu);
+            }
+            pthread_mutex_unlock(&g->mu);
         }
-        atomic_store_explicit(&g->waiter_worker, NULL, memory_order_release);
-        /* Ensure the last completing worker has finished cond_broadcast + unlock before destroying g->mu. */
-        pthread_mutex_lock(&g->mu);
-        pthread_mutex_unlock(&g->mu);
-    } else {
-        pthread_mutex_lock(&g->mu);
-        while (atomic_load_explicit(&g->remaining, memory_order_acquire) > 0) {
-            pthread_cond_wait(&g->done_cv, &g->mu);
-        }
-        pthread_mutex_unlock(&g->mu);
     }
 
     if (out_stats) {
         out_stats[0] = (atomic_load_explicit(&g->failed, memory_order_acquire) == 0) ? 1 : 0;
         out_stats[1] = g->first_err;
-        out_stats[2] = g->completed;
-        out_stats[3] = g->cancelled;
-        out_stats[4] = g->sum;
+        out_stats[2] = atomic_load_explicit(&g->completed, memory_order_acquire);
+        out_stats[3] = atomic_load_explicit(&g->cancelled, memory_order_acquire);
+        out_stats[4] = atomic_load_explicit(&g->sum, memory_order_acquire);
     }
 
-    for (size_t i = 0; i < g->len; ++i) {
-        if (g->tasks[i]) {
-            ichor_task_release(g->tasks[i]);
-        }
+    ichor_task_t* cur = atomic_load_explicit(&g->task_head, memory_order_acquire);
+    while (cur) {
+        ichor_task_t* next = cur->scope_next;
+        ichor_task_release(cur);
+        cur = next;
     }
-    free(g->tasks);
     if (g->cancel) {
         ichor_cancel_tok_release(g->cancel);
     }
@@ -3378,10 +3760,8 @@ ICHOR_RT_API void ichor_task_rt_scope_spawn(uint64_t scope_h, uint64_t fn_ptr, u
         (uint64_t)(uintptr_t)g->cancel, false, false, g, 2
     );
     if (!t) return;
-    pthread_mutex_lock(&g->mu);
     atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
-    ichor_scope_group_track_locked(g, t);
-    pthread_mutex_unlock(&g->mu);
+    ichor_scope_group_track(g, t);
     atomic_fetch_add_explicit(&g->rt->active_tasks, 1, memory_order_acq_rel);
     ichor_rt_schedule_task(g->rt, t);
 }
@@ -3394,10 +3774,8 @@ ICHOR_RT_API void ichor_task_rt_scope_spawn_poll(uint64_t scope_h, uint64_t poll
         (uint64_t)(uintptr_t)g->cancel, true, false, g, 2
     );
     if (!t) return;
-    pthread_mutex_lock(&g->mu);
     atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
-    ichor_scope_group_track_locked(g, t);
-    pthread_mutex_unlock(&g->mu);
+    ichor_scope_group_track(g, t);
     atomic_fetch_add_explicit(&g->rt->active_tasks, 1, memory_order_acq_rel);
     ichor_rt_schedule_task(g->rt, t);
 }
@@ -3410,29 +3788,12 @@ ICHOR_RT_API void ichor_task_rt_scope_spawn_blocking(uint64_t scope_h, uint64_t 
         (uint64_t)(uintptr_t)g->cancel, false, false, g, 2
     );
     if (!t) return;
-    pthread_mutex_lock(&g->mu);
     atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
-    ichor_scope_group_track_locked(g, t);
-    pthread_mutex_unlock(&g->mu);
+    ichor_scope_group_track(g, t);
     if (!ichor_rt_enqueue_blocking_task(g->rt, t)) {
-        pthread_mutex_lock(&g->mu);
-        for (size_t i = g->len; i > 0; --i) {
-            if (g->tasks[i - 1] == t) {
-                g->tasks[i - 1] = g->tasks[g->len - 1];
-                g->len -= 1;
-                ichor_task_release(t);
-                break;
-            }
-        }
-        int64_t rem = atomic_fetch_sub_explicit(&g->remaining, 1, memory_order_acq_rel) - 1;
-        if (rem == 0) {
-            ichor_worker_t* gw = atomic_exchange_explicit(&g->waiter_worker, NULL, memory_order_acq_rel);
-            if (gw) {
-                ichor_worker_unpark(gw);
-            }
-            pthread_cond_broadcast(&g->done_cv);
-        }
-        pthread_mutex_unlock(&g->mu);
+        atomic_fetch_sub_explicit(&g->task_count, 1, memory_order_relaxed);
+        /* Owner guard keeps remaining >= 1 during spawn; release execution ref only (list holds the other ref). */
+        atomic_fetch_sub_explicit(&g->remaining, 1, memory_order_acq_rel);
         ichor_task_release(t);
     }
 }
@@ -3443,17 +3804,14 @@ ICHOR_RT_API void ichor_task_rt_scope_cancel(uint64_t scope_h) {
     if (g->cancel) {
         atomic_store_explicit(&g->cancel->cancelled, 1, memory_order_release);
     }
-    pthread_mutex_lock(&g->mu);
-    for (size_t i = 0; i < g->len; ++i) {
-        ichor_task_t* t = g->tasks[i];
-        if (t) {
-            atomic_store_explicit(&t->cancelled, 1, memory_order_release);
-            if (t->kind == ICHOR_TASK_KIND_POLL) {
-                ichor_task_rt_waker_wake((uint64_t)(uintptr_t)t);
-            }
+    ichor_task_t* t = atomic_load_explicit(&g->task_head, memory_order_acquire);
+    while (t) {
+        atomic_store_explicit(&t->cancelled, 1, memory_order_release);
+        if (t->kind == ICHOR_TASK_KIND_POLL) {
+            ichor_task_rt_waker_wake((uint64_t)(uintptr_t)t);
         }
+        t = t->scope_next;
     }
-    pthread_mutex_unlock(&g->mu);
 }
 
 ICHOR_RT_API bool ichor_task_rt_scope_is_cancelled(uint64_t scope_h) {
@@ -3465,10 +3823,7 @@ ICHOR_RT_API bool ichor_task_rt_scope_is_cancelled(uint64_t scope_h) {
 ICHOR_RT_API int64_t ichor_task_rt_scope_task_count(uint64_t scope_h) {
     if (!scope_h) return 0;
     ichor_scope_group_t* g = (ichor_scope_group_t*)(uintptr_t)scope_h;
-    pthread_mutex_lock(&g->mu);
-    int64_t n = (int64_t)g->len;
-    pthread_mutex_unlock(&g->mu);
-    return n;
+    return atomic_load_explicit(&g->task_count, memory_order_acquire);
 }
 
 ICHOR_RT_API void ichor_task_rt_scope_join_all(uint64_t scope_h, uint64_t out_stats_ptr) {
@@ -3500,10 +3855,8 @@ ICHOR_RT_API void ichor_sync_scope_spawn(uint64_t scope_h, void* (*fn)(void*), v
         fn(arg);
         return;
     }
-    pthread_mutex_lock(&g->mu);
     atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
-    ichor_scope_group_track_locked(g, t);
-    pthread_mutex_unlock(&g->mu);
+    ichor_scope_group_track(g, t);
     atomic_fetch_add_explicit(&g->rt->active_tasks, 1, memory_order_acq_rel);
     ichor_rt_schedule_task(g->rt, t);
 }
@@ -3534,10 +3887,8 @@ ICHOR_RT_API void ichor_sync_scope_spawn_poll(uint64_t scope_h, uint64_t poll_fn
         free(frame_ptr);
         return;
     }
-    pthread_mutex_lock(&g->mu);
     atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
-    ichor_scope_group_track_locked(g, t);
-    pthread_mutex_unlock(&g->mu);
+    ichor_scope_group_track(g, t);
     atomic_fetch_add_explicit(&g->rt->active_tasks, 1, memory_order_acq_rel);
     ichor_rt_schedule_task(g->rt, t);
 }

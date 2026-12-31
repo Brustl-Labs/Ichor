@@ -49,11 +49,9 @@ fn channel_try_send(ch: &Channel, value: i64) -> i64 {
 }
 
 fn channel_recv(ch: &Channel) -> RecvResult {
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, 0);
-    let rc = sync_chan_recv(ch.handle, slot);
-    let val = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    let mut val: i64 = 0;
+    // SAFETY: `val` is a valid mutable stack `i64` out-parameter for `sync_chan_recv`.
+    let rc = unsafe { sync_chan_recv(ch.handle, (&mut val as *mut i64) as u64) };
     if rc == 0 {
         return RecvResult { ok: true, closed: false, value: val };
     }
@@ -61,11 +59,9 @@ fn channel_recv(ch: &Channel) -> RecvResult {
 }
 
 fn channel_try_recv(ch: &Channel) -> RecvResult {
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, 0);
-    let rc = sync_chan_try_recv(ch.handle, slot);
-    let val = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    let mut val: i64 = 0;
+    // SAFETY: `val` is a valid mutable stack `i64` out-parameter for `sync_chan_try_recv`.
+    let rc = unsafe { sync_chan_try_recv(ch.handle, (&mut val as *mut i64) as u64) };
     if rc == 0 {
         return RecvResult { ok: true, closed: false, value: val };
     }

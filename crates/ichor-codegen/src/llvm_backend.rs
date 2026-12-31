@@ -3269,6 +3269,316 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_sync_atomic_intrinsic(
+        &mut self,
+        dest: Option<LocalId>,
+        callee: &str,
+        args: &[Operand],
+    ) -> bool {
+        fn const_ord(op: &Operand) -> Option<i64> {
+            match op {
+                Operand::ConstInt(v, _) => Some(*v),
+                _ => None,
+            }
+        }
+        fn rmw_ordering(ord: i64) -> &'static str {
+            match ord {
+                0 => "monotonic",
+                1 => "acquire",
+                2 => "release",
+                3 => "acq_rel",
+                _ => "seq_cst",
+            }
+        }
+        fn load_ordering(ord: i64) -> &'static str {
+            match ord {
+                0 => "monotonic",
+                1..=3 => "acquire",
+                _ => "seq_cst",
+            }
+        }
+        fn store_ordering(ord: i64) -> &'static str {
+            match ord {
+                0 => "monotonic",
+                1..=3 => "release",
+                _ => "seq_cst",
+            }
+        }
+        fn cas_fail_ordering(succ: i64, fail: i64) -> &'static str {
+            let f = load_ordering(fail);
+            match succ {
+                0 | 2 => "monotonic",
+                1 | 3 => {
+                    if f == "monotonic" {
+                        "monotonic"
+                    } else {
+                        "acquire"
+                    }
+                }
+                _ => f,
+            }
+        }
+
+        // Map `std/sync/atomic.ichor` wrapper calls to their underlying `sync_atomic_*` op
+        // when their signature matches `AtomicI64` (so callers of `atomic_*` with constant
+        // orderings also emit native LLVM atomic instructions directly).
+        let (norm_op, from_atomic_ref) = if callee.starts_with("sync_atomic_") {
+            (callee, false)
+        } else {
+            let mapped = match callee {
+                "atomic_load" => Some("sync_atomic_load"),
+                "atomic_store" => Some("sync_atomic_store"),
+                "atomic_fetch_add" => Some("sync_atomic_fetch_add"),
+                "atomic_fetch_sub" => Some("sync_atomic_fetch_sub"),
+                "atomic_swap" => Some("sync_atomic_swap"),
+                "atomic_compare_exchange" => Some("sync_atomic_cas"),
+                "atomic_fetch_and" => Some("sync_atomic_fetch_and"),
+                "atomic_fetch_or" => Some("sync_atomic_fetch_or"),
+                "atomic_fetch_xor" => Some("sync_atomic_fetch_xor"),
+                "atomic_fence" => Some("sync_atomic_fence"),
+                _ => None,
+            };
+            let Some(op) = mapped else {
+                return false;
+            };
+            let Some((_, _, ptypes)) = self.fn_sigs.get(callee) else {
+                return false;
+            };
+            if op == "sync_atomic_fence" {
+                if ptypes.len() != 1 || ptypes[0] != Type::I64 {
+                    return false;
+                }
+                (op, false)
+            } else {
+                let is_atomic_ref = matches!(
+                    ptypes.first(),
+                    Some(Type::Ref { mutable: false, inner })
+                        if matches!(inner.as_ref(), Type::Struct(name) if name == "AtomicI64")
+                );
+                if !is_atomic_ref {
+                    return false;
+                }
+                (op, true)
+            }
+        };
+
+        let emit_handle = |this: &mut Self, op: &Operand| -> String {
+            let (raw, _) = this.emit_scalar_operand(op);
+            if from_atomic_ref {
+                let h = this.fresh();
+                let _ = writeln!(this.out, "  {} = load i64, ptr {}, align 8", h, raw);
+                h
+            } else {
+                raw
+            }
+        };
+
+        match norm_op {
+            "sync_atomic_fence" if args.len() == 1 => {
+                let Some(ord) = const_ord(&args[0]) else {
+                    return false;
+                };
+                match ord {
+                    0 => {} // memory_order_relaxed fence is a no-op in C11
+                    1 => {
+                        let _ = writeln!(self.out, "  fence acquire");
+                    }
+                    2 => {
+                        let _ = writeln!(self.out, "  fence release");
+                    }
+                    3 => {
+                        let _ = writeln!(self.out, "  fence acq_rel");
+                    }
+                    _ => {
+                        let _ = writeln!(self.out, "  fence seq_cst");
+                    }
+                }
+                true
+            }
+            "sync_atomic_load" if args.len() == 2 => {
+                let Some(ord) = const_ord(&args[1]) else {
+                    return false;
+                };
+                let ll_ord = load_ordering(ord);
+                let h = emit_handle(self, &args[0]);
+                let uid = self.next_reg;
+                self.next_reg += 1;
+                let is_null = self.fresh();
+                let ok_bb = format!("atom_ok_{}", uid);
+                let null_bb = format!("atom_null_{}", uid);
+                let done_bb = format!("atom_done_{}", uid);
+                let _ = writeln!(self.out, "  {} = icmp eq i64 {}, 0", is_null, h);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    is_null, null_bb, ok_bb
+                );
+                let _ = writeln!(self.out, "{}:", ok_bb);
+                let p = self.fresh();
+                let v = self.fresh();
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, h);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = load atomic i64, ptr {} {}, align 8",
+                    v, p, ll_ord
+                );
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", null_bb);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", done_bb);
+                let res = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = phi i64 [ {}, %{} ], [ 0, %{} ]",
+                    res, v, ok_bb, null_bb
+                );
+                if let Some(d) = dest {
+                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                }
+                true
+            }
+            "sync_atomic_store" if args.len() == 3 => {
+                let Some(ord) = const_ord(&args[2]) else {
+                    return false;
+                };
+                let ll_ord = store_ordering(ord);
+                let h = emit_handle(self, &args[0]);
+                let (val, _) = self.emit_scalar_operand(&args[1]);
+                let uid = self.next_reg;
+                self.next_reg += 1;
+                let is_null = self.fresh();
+                let ok_bb = format!("atom_ok_{}", uid);
+                let done_bb = format!("atom_done_{}", uid);
+                let _ = writeln!(self.out, "  {} = icmp eq i64 {}, 0", is_null, h);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    is_null, done_bb, ok_bb
+                );
+                let _ = writeln!(self.out, "{}:", ok_bb);
+                let p = self.fresh();
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, h);
+                let _ = writeln!(
+                    self.out,
+                    "  store atomic i64 {}, ptr {} {}, align 8",
+                    val, p, ll_ord
+                );
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", done_bb);
+                true
+            }
+            "sync_atomic_fetch_add"
+            | "sync_atomic_fetch_sub"
+            | "sync_atomic_swap"
+            | "sync_atomic_fetch_and"
+            | "sync_atomic_fetch_or"
+            | "sync_atomic_fetch_xor"
+                if args.len() == 3 =>
+            {
+                let Some(ord) = const_ord(&args[2]) else {
+                    return false;
+                };
+                let ll_ord = rmw_ordering(ord);
+                let op_name = match norm_op {
+                    "sync_atomic_fetch_add" => "add",
+                    "sync_atomic_fetch_sub" => "sub",
+                    "sync_atomic_swap" => "xchg",
+                    "sync_atomic_fetch_and" => "and",
+                    "sync_atomic_fetch_or" => "or",
+                    "sync_atomic_fetch_xor" => "xor",
+                    _ => unreachable!(),
+                };
+                let h = emit_handle(self, &args[0]);
+                let (rhs, _) = self.emit_scalar_operand(&args[1]);
+                let uid = self.next_reg;
+                self.next_reg += 1;
+                let is_null = self.fresh();
+                let ok_bb = format!("atom_ok_{}", uid);
+                let null_bb = format!("atom_null_{}", uid);
+                let done_bb = format!("atom_done_{}", uid);
+                let _ = writeln!(self.out, "  {} = icmp eq i64 {}, 0", is_null, h);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    is_null, null_bb, ok_bb
+                );
+                let _ = writeln!(self.out, "{}:", ok_bb);
+                let p = self.fresh();
+                let prev = self.fresh();
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, h);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = atomicrmw {} ptr {}, i64 {} {}, align 8",
+                    prev, op_name, p, rhs, ll_ord
+                );
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", null_bb);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", done_bb);
+                let res = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = phi i64 [ {}, %{} ], [ 0, %{} ]",
+                    res, prev, ok_bb, null_bb
+                );
+                if let Some(d) = dest {
+                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                }
+                true
+            }
+            "sync_atomic_cas" if args.len() == 5 => {
+                let (Some(succ), Some(fail)) = (const_ord(&args[3]), const_ord(&args[4])) else {
+                    return false;
+                };
+                let succ_ord = rmw_ordering(succ);
+                let fail_ord = cas_fail_ordering(succ, fail);
+                let h = emit_handle(self, &args[0]);
+                let (exp, _) = self.emit_scalar_operand(&args[1]);
+                let (des, _) = self.emit_scalar_operand(&args[2]);
+                let uid = self.next_reg;
+                self.next_reg += 1;
+                let is_null = self.fresh();
+                let ok_bb = format!("atom_ok_{}", uid);
+                let null_bb = format!("atom_null_{}", uid);
+                let done_bb = format!("atom_done_{}", uid);
+                let _ = writeln!(self.out, "  {} = icmp eq i64 {}, 0", is_null, h);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    is_null, null_bb, ok_bb
+                );
+                let _ = writeln!(self.out, "{}:", ok_bb);
+                let p = self.fresh();
+                let cx = self.fresh();
+                let ok1 = self.fresh();
+                let ok8 = self.fresh();
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, h);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = cmpxchg ptr {}, i64 {}, i64 {} {} {}, align 8",
+                    cx, p, exp, des, succ_ord, fail_ord
+                );
+                let _ = writeln!(self.out, "  {} = extractvalue {{ i64, i1 }} {}, 1", ok1, cx);
+                let _ = writeln!(self.out, "  {} = zext i1 {} to i8", ok8, ok1);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", null_bb);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", done_bb);
+                let res = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = phi i8 [ {}, %{} ], [ 0, %{} ]",
+                    res, ok8, ok_bb, null_bb
+                );
+                if let Some(d) = dest {
+                    let _ = writeln!(self.out, "  store i8 {}, ptr %_l{}, align 1", res, d);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn emit_call(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) {
         if let Some(target_fn) = callee.strip_prefix("__ichor_fn_addr_") {
             if let Some(d) = dest {
@@ -3622,6 +3932,12 @@ impl<'a> FnEmitter<'a> {
         if let Some((sym, arg_ll_ty)) = builtin {
             let (v, _) = self.emit_scalar_operand(&args[0]);
             let _ = writeln!(self.out, "  call void {}({} noundef {})", sym, arg_ll_ty, v);
+            return;
+        }
+
+        if (callee.starts_with("sync_atomic_") || callee.starts_with("atomic_"))
+            && self.emit_sync_atomic_intrinsic(dest, callee, args)
+        {
             return;
         }
 
