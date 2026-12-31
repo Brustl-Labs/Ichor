@@ -1,0 +1,26 @@
+// expect-error: E0500
+// category: effect-safety
+// description: Providing a handler whose operation declares needs Clock without Clock in scope must fail with E0500
+
+effect Clock {
+    fn now() -> i64
+}
+
+effect Logger {
+    fn log(code: i64)
+}
+
+struct BadLogger {}
+
+impl Logger for BadLogger {
+    fn log(&self, _code: i64) needs Clock {
+        let _ = Clock::now();
+    }
+}
+
+fn main() {
+    let lg = BadLogger {};
+    provide Logger = lg {
+        Logger::log(42);
+    }
+}

@@ -900,6 +900,15 @@ struct ActiveHandler {
     handler_type: String,
     local_id: Option<LocalId>,
     is_ref: bool,
+    is_mutable_ref: bool,
+}
+
+fn handler_requires_mut(handler_type: &str, eff_name: &str, typed: &TypedProgram) -> bool {
+    typed
+        .effect_impls
+        .get(&(handler_type.to_string(), eff_name.to_string()))
+        .map(|info| info.methods.values().any(|m| m.self_mutable))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -1014,7 +1023,7 @@ fn lower_fn_specialized(
     b.current_bb = b.new_block();
 
     let mut params = Vec::new();
-    // Prepend hidden `&mut HandlerType` parameters in canonical effect order (omitting ZST handlers)
+    // Prepend hidden handler reference parameters in canonical effect order (omitting ZST handlers)
     for (eff_name, handler_type) in handler_tuple {
         if is_zst_handler(handler_type, typed) {
             b.active_handlers[0].insert(
@@ -1023,11 +1032,13 @@ fn lower_fn_specialized(
                     handler_type: handler_type.clone(),
                     local_id: None,
                     is_ref: false,
+                    is_mutable_ref: false,
                 },
             );
         } else {
+            let needs_mut = handler_requires_mut(handler_type, eff_name, typed);
             let hty = Type::Ref {
-                mutable: true,
+                mutable: needs_mut,
                 inner: Box::new(Type::Struct(handler_type.clone())),
             };
             let lid = b.alloc_local(format!("__eff_{}", eff_name), hty);
@@ -1038,6 +1049,7 @@ fn lower_fn_specialized(
                     handler_type: handler_type.clone(),
                     local_id: Some(lid),
                     is_ref: true,
+                    is_mutable_ref: needs_mut,
                 },
             );
         }
@@ -1099,9 +1111,33 @@ impl<'a> MirBuilder<'a> {
         if needed_raw.is_empty() {
             return (callee.to_string(), args);
         }
-        let mut needed = needed_raw.clone();
+
+        // Compute transitive closure of required effects including `needs` declared on active handler methods.
+        let mut queue: std::collections::VecDeque<String> = needed_raw.iter().cloned().collect();
+        let mut visited: std::collections::HashSet<String> = needed_raw.iter().cloned().collect();
+        while let Some(eff) = queue.pop_front() {
+            let Some(active) = self.lookup_active_handler(&eff) else {
+                return (callee.to_string(), args);
+            };
+            if let Some(impl_info) = self
+                .typed
+                .effect_impls
+                .get(&(active.handler_type.clone(), eff.clone()))
+            {
+                for method_info in impl_info.methods.values() {
+                    if let Some(method_needs) = self.typed.fn_needs.get(&method_info.mangled_name) {
+                        for m_eff in method_needs {
+                            if visited.insert(m_eff.clone()) {
+                                queue.push_back(m_eff.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut needed: Vec<String> = visited.into_iter().collect();
         needed.sort();
-        needed.dedup();
 
         let mut handler_tuple = Vec::with_capacity(needed.len());
         let mut hidden_args = Vec::new();
@@ -1109,20 +1145,27 @@ impl<'a> MirBuilder<'a> {
             let Some(active) = self.lookup_active_handler(eff) else {
                 return (callee.to_string(), args);
             };
+            let needs_mut = handler_requires_mut(&active.handler_type, eff, self.typed);
             handler_tuple.push((eff.clone(), active.handler_type.clone()));
             if let Some(lid) = active.local_id {
                 if active.is_ref {
+                    assert!(
+                        !needs_mut || active.is_mutable_ref,
+                        "MIR soundness invariant violated: immutable `&{}` handler forwarded for mutating effect `{}`",
+                        active.handler_type,
+                        eff
+                    );
                     hidden_args.push(Operand::Copy(Place::Local(lid)));
                 } else {
                     let ref_ty = Type::Ref {
-                        mutable: true,
+                        mutable: needs_mut,
                         inner: Box::new(Type::Struct(active.handler_type.clone())),
                     };
                     let ref_tmp = self.alloc_temp(ref_ty);
                     self.push_stmt(MirStmt::Assign(
                         Place::Local(ref_tmp),
                         Rvalue::Ref {
-                            mutable: true,
+                            mutable: needs_mut,
                             place: Place::Local(lid),
                         },
                     ));
@@ -3007,7 +3050,7 @@ impl<'a> MirBuilder<'a> {
                                 .typed
                                 .effect_impls
                                 .get(&(active.handler_type.clone(), eff_name.clone()))
-                                .and_then(|ops| ops.get(op_name))
+                                .and_then(|info| info.methods.get(op_name))
                                 .cloned()
                             {
                                 let mut call_args = Vec::with_capacity(lowered.len() + 1);
@@ -3015,6 +3058,14 @@ impl<'a> MirBuilder<'a> {
                                     if let Some(lid) = active.local_id {
                                         if active.is_ref {
                                             if method_info.self_by_ref {
+                                                assert!(
+                                                    !method_info.self_mutable
+                                                        || active.is_mutable_ref,
+                                                    "MIR soundness invariant violated: immutable `&{}` handler passed to `&mut self` effect method `{}::{}`",
+                                                    active.handler_type,
+                                                    eff_name,
+                                                    op_name
+                                                );
                                                 call_args.push(Operand::Copy(Place::Local(lid)));
                                             } else {
                                                 call_args.push(Operand::Copy(Place::Deref(lid)));
@@ -3237,7 +3288,10 @@ impl<'a> MirBuilder<'a> {
                         .get(&binding_expr.key())
                         .cloned()
                         .unwrap_or(Type::Unit);
-                    let is_ref = matches!(binding_ty, Type::Ref { .. });
+                    let (is_ref, is_mutable_ref) = match &binding_ty {
+                        Type::Ref { mutable, .. } => (true, *mutable),
+                        _ => (false, false),
+                    };
                     if let (Some(eff_name), Some(handler_type)) =
                         (eff_path.last(), extract_mir_handler_type(&binding_ty))
                     {
@@ -3249,6 +3303,7 @@ impl<'a> MirBuilder<'a> {
                                         handler_type,
                                         local_id: None,
                                         is_ref: false,
+                                        is_mutable_ref: false,
                                     },
                                 );
                             }
@@ -3269,6 +3324,7 @@ impl<'a> MirBuilder<'a> {
                                         handler_type,
                                         local_id: Some(lid),
                                         is_ref,
+                                        is_mutable_ref,
                                     },
                                 );
                             }

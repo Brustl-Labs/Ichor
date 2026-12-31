@@ -367,6 +367,12 @@ pub struct EffectImplMethod {
 }
 
 #[derive(Debug, Clone)]
+pub struct EffectImplInfo {
+    pub effect_type_args: HashMap<String, Type>,
+    pub methods: HashMap<String, EffectImplMethod>,
+}
+
+#[derive(Debug, Clone)]
 pub struct FnSig {
     pub name: String,
     pub is_unsafe: bool,
@@ -393,7 +399,7 @@ pub struct TypedProgram {
     pub warnings: Vec<Diagnostic>,
     pub lowered_program: Option<Program>,
     pub effects: HashMap<String, EffectInfo>,
-    pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
+    pub effect_impls: HashMap<(String, String), EffectImplInfo>,
     pub fn_needs: HashMap<String, Vec<String>>,
     pub fn_fails: HashMap<String, Vec<Type>>,
     pub fails_result_enums: HashMap<String, (Type, Vec<Type>)>,
@@ -535,10 +541,11 @@ pub fn check_single_impl_method_with_env(
         &method.name,
         method.is_unsafe,
     );
-    checker.available_effects = method
+    checker.active_effects = method
         .needs
         .iter()
         .filter_map(|p| p.last().cloned())
+        .map(|eff_name| (eff_name, ActiveEffectBinding::from_needs()))
         .collect();
     checker.current_fails = env
         .impl_method_fails
@@ -793,7 +800,7 @@ pub struct TypeEnv {
     pub impl_method_needs: HashMap<(String, String), Vec<String>>,
     pub impl_method_fails: HashMap<(String, String), Vec<Type>>,
     pub effects: HashMap<String, EffectInfo>,
-    pub effect_impls: HashMap<(String, String), HashMap<String, EffectImplMethod>>,
+    pub effect_impls: HashMap<(String, String), EffectImplInfo>,
     pub struct_generics: HashMap<String, Vec<String>>,
     pub struct_is_tuple: HashMap<String, bool>,
     pub fn_generics: HashMap<String, Vec<String>>,
@@ -1361,11 +1368,63 @@ fn infer_type_params(pattern: &Type, concrete: &Type, out: &mut HashMap<String, 
     }
 }
 
-fn extract_handler_type_name(ty: &Type) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandlerMutability {
+    Owned,
+    MutRef,
+    SharedRef,
+}
+
+fn extract_handler_type_info(ty: &Type) -> Option<(String, HandlerMutability)> {
     match ty {
-        Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.clone()),
-        Type::Ref { inner, .. } | Type::Box(inner) => extract_handler_type_name(inner),
+        Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
+            Some((n.clone(), HandlerMutability::Owned))
+        }
+        Type::Box(inner) => {
+            let (name, _) = extract_handler_type_info(inner)?;
+            Some((name, HandlerMutability::Owned))
+        }
+        Type::Ref { mutable, inner } => {
+            let (name, inner_mut) = extract_handler_type_info(inner)?;
+            let cap = if *mutable {
+                match inner_mut {
+                    HandlerMutability::SharedRef => HandlerMutability::SharedRef,
+                    HandlerMutability::Owned | HandlerMutability::MutRef => {
+                        HandlerMutability::MutRef
+                    }
+                }
+            } else {
+                HandlerMutability::SharedRef
+            };
+            Some((name, cap))
+        }
         _ => None,
+    }
+}
+
+fn collect_async_frame_targets(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
+            out.push(s["__AsyncFrame_".len()..].to_string());
+        }
+        Type::Tuple(elems) => {
+            for e in elems {
+                collect_async_frame_targets(e, out);
+            }
+        }
+        Type::Generic { args, .. } => {
+            for a in args {
+                collect_async_frame_targets(a, out);
+            }
+        }
+        Type::Ref { inner, .. }
+        | Type::RawPtr { inner, .. }
+        | Type::Box(inner)
+        | Type::Slice(inner)
+        | Type::Array { elem: inner, .. } => {
+            collect_async_frame_targets(inner, out);
+        }
+        _ => {}
     }
 }
 
@@ -1475,8 +1534,13 @@ pub fn validate_and_record_effect_impl(
             },
         );
     }
-    env.effect_impls
-        .insert((handler_type.to_string(), effect_name.to_string()), recorded);
+    env.effect_impls.insert(
+        (handler_type.to_string(), effect_name.to_string()),
+        EffectImplInfo {
+            effect_type_args: effect_subst.clone(),
+            methods: recorded,
+        },
+    );
 }
 
 fn check_program_impl(
@@ -2681,6 +2745,9 @@ fn check_program_impl(
         }
     }
 
+    let mut fn_inferred_effect_args: HashMap<String, HashMap<String, HashMap<String, Type>>> =
+        HashMap::new();
+
     let check_work_item = |item: &BodyWorkItem<'_>,
                            impl_ctxs: &[ImplMethodCtx],
                            structs_ref: &HashMap<String, StructInfo>,
@@ -2693,6 +2760,10 @@ fn check_program_impl(
                            local_methods: &mut HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
                            local_try_errs: &mut HashMap<(ModuleId, LocalExprId), Type>,
                            local_synth_enums: &mut HashMap<String, EnumInfo>,
+                           local_inferred_eff_args: &mut HashMap<
+                               String,
+                               HashMap<String, HashMap<String, Type>>,
+                           >,
                            local_warnings: &mut Vec<Diagnostic>,
                            local_errs: &mut Vec<Diagnostic>| {
         match item {
@@ -2712,6 +2783,10 @@ fn check_program_impl(
                 local_methods.extend(checker.method_resolutions);
                 local_try_errs.extend(checker.try_catch_err_types);
                 local_synth_enums.extend(checker.synthesized_enums);
+                if !checker.inferred_needs_effect_args.is_empty() {
+                    local_inferred_eff_args
+                        .insert(f.name.clone(), checker.inferred_needs_effect_args);
+                }
                 local_warnings.extend(checker.warnings);
                 local_errs.extend(checker.errors);
             }
@@ -2727,10 +2802,11 @@ fn check_program_impl(
                     m.is_unsafe,
                 );
                 // Seed method available effects strictly from `m.needs` (not top-level `env.fn_needs`)
-                checker.available_effects = m
+                checker.active_effects = m
                     .needs
                     .iter()
                     .filter_map(|p| p.last().cloned())
+                    .map(|eff_name| (eff_name, ActiveEffectBinding::from_needs()))
                     .collect();
                 checker.current_fails = env_ref
                     .impl_method_fails
@@ -2783,6 +2859,7 @@ fn check_program_impl(
             HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
             HashMap<(ModuleId, LocalExprId), Type>,
             HashMap<String, EnumInfo>,
+            HashMap<String, HashMap<String, HashMap<String, Type>>>,
             Vec<Diagnostic>,
             Vec<Diagnostic>,
         );
@@ -2802,6 +2879,7 @@ fn check_program_impl(
                     let mut local_methods = HashMap::new();
                     let mut local_try_errs = HashMap::new();
                     let mut local_synth_enums = HashMap::new();
+                    let mut local_inferred_eff_args = HashMap::new();
                     let mut local_warnings = Vec::new();
                     let mut local_errs = Vec::new();
                     for item in chunk {
@@ -2818,6 +2896,7 @@ fn check_program_impl(
                             &mut local_methods,
                             &mut local_try_errs,
                             &mut local_synth_enums,
+                            &mut local_inferred_eff_args,
                             &mut local_warnings,
                             &mut local_errs,
                         );
@@ -2828,6 +2907,7 @@ fn check_program_impl(
                         local_methods,
                         local_try_errs,
                         local_synth_enums,
+                        local_inferred_eff_args,
                         local_warnings,
                         local_errs,
                     )
@@ -2835,12 +2915,13 @@ fn check_program_impl(
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (lt, lp, lm, lte, lse, lw, le) in results {
+        for (lt, lp, lm, lte, lse, lie, lw, le) in results {
             expr_types.extend(lt);
             pattern_binding_types.extend(lp);
             method_resolutions.extend(lm);
             try_catch_err_types.extend(lte);
             extra_synthesized_enums.extend(lse);
+            fn_inferred_effect_args.extend(lie);
             warnings.extend(lw);
             errors.extend(le);
         }
@@ -2859,6 +2940,7 @@ fn check_program_impl(
                 &mut method_resolutions,
                 &mut try_catch_err_types,
                 &mut extra_synthesized_enums,
+                &mut fn_inferred_effect_args,
                 &mut warnings,
                 &mut errors,
             );
@@ -2950,7 +3032,13 @@ fn check_program_impl(
     }
 
     if errors.is_empty() {
-        check_effect_mono_recursion_depth(program, &expr_types, &env, &mut errors);
+        check_effect_mono_recursion_depth(
+            program,
+            &expr_types,
+            &env,
+            &fn_inferred_effect_args,
+            &mut errors,
+        );
     }
 
     (
@@ -2982,6 +3070,7 @@ fn check_effect_mono_recursion_depth(
     program: &Program,
     expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     env: &TypeEnv,
+    fn_inferred_effect_args: &HashMap<String, HashMap<String, HashMap<String, Type>>>,
     errors: &mut Vec<Diagnostic>,
 ) {
     if env.fn_needs.is_empty() {
@@ -2993,70 +3082,71 @@ fn check_effect_mono_recursion_depth(
             fn_defs.insert(f.name.as_str(), f);
         }
     }
-    #[allow(clippy::too_many_arguments)]
+    struct MonoWalkCtx<'a> {
+        fn_defs: &'a HashMap<&'a str, &'a FnDef>,
+        expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
+        env: &'a TypeEnv,
+        fn_inferred_effect_args: &'a HashMap<String, HashMap<String, HashMap<String, Type>>>,
+    }
+
     fn walk_block<'a>(
         block: &'a Block,
         handlers: &HashMap<String, String>,
         depth: usize,
-        fn_defs: &HashMap<&'a str, &'a FnDef>,
-        expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
-        env: &TypeEnv,
+        ctx: &MonoWalkCtx<'a>,
         visited: &mut HashSet<(String, Vec<(String, String)>)>,
         errors: &mut Vec<Diagnostic>,
     ) {
         for stmt in &block.stmts {
             match &stmt.kind {
                 StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
-                    walk_expr(init, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(init, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::Assign { target, value } => {
-                    walk_expr(target, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                    walk_expr(value, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(target, handlers, depth, ctx, visited, errors);
+                    walk_expr(value, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::Expr(e) => {
-                    walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(e, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::If {
                     cond,
                     then_block,
                     else_block,
                 } => {
-                    walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                    walk_block(then_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(cond, handlers, depth, ctx, visited, errors);
+                    walk_block(then_block, handlers, depth, ctx, visited, errors);
                     if let Some(eb) = else_block {
-                        walk_block(eb, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                        walk_block(eb, handlers, depth, ctx, visited, errors);
                     }
                 }
                 StmtKind::While { cond, body } => {
-                    walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(cond, handlers, depth, ctx, visited, errors);
+                    walk_block(body, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::For { iter, body, .. } => {
-                    walk_expr(iter, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(iter, handlers, depth, ctx, visited, errors);
+                    walk_block(body, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::Loop { body } | StmtKind::Scope { body } => {
-                    walk_block(body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_block(body, handlers, depth, ctx, visited, errors);
                 }
                 StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
-                    walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(e, handlers, depth, ctx, visited, errors);
                 }
                 _ => {}
             }
         }
         if let Some(t) = &block.tail_expr {
-            walk_expr(t, handlers, depth, fn_defs, expr_types, env, visited, errors);
+            walk_expr(t, handlers, depth, ctx, visited, errors);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn walk_expr<'a>(
         expr: &'a Expr,
         handlers: &HashMap<String, String>,
         depth: usize,
-        fn_defs: &HashMap<&'a str, &'a FnDef>,
-        expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
-        env: &TypeEnv,
+        ctx: &MonoWalkCtx<'a>,
         visited: &mut HashSet<(String, Vec<(String, String)>)>,
         errors: &mut Vec<Diagnostic>,
     ) {
@@ -3064,22 +3154,53 @@ fn check_effect_mono_recursion_depth(
             ExprKind::Provide { bindings, body } => {
                 let mut inner = handlers.clone();
                 for (eff_path, be) in bindings {
-                    walk_expr(be, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(be, handlers, depth, ctx, visited, errors);
                     if let Some(ename) = eff_path.last() {
-                        if let Some(htype) =
-                            expr_types.get(&be.key()).and_then(extract_handler_type_name)
+                        if let Some((htype, _)) =
+                            ctx.expr_types.get(&be.key()).and_then(extract_handler_type_info)
                         {
                             inner.insert(ename.clone(), htype);
                         }
                     }
                 }
-                walk_block(body, &inner, depth, fn_defs, expr_types, env, visited, errors);
+                walk_block(body, &inner, depth, ctx, visited, errors);
             }
             ExprKind::Call { callee, args, .. } => {
                 for a in args {
-                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(a, handlers, depth, ctx, visited, errors);
                 }
-                if let Some(needed) = env.fn_needs.get(callee) {
+                if let Some(inferred_by_eff) = ctx.fn_inferred_effect_args.get(callee) {
+                    let mut effs: Vec<&String> = inferred_by_eff.keys().collect();
+                    effs.sort();
+                    for eff in effs {
+                        let inferred_args = &inferred_by_eff[eff];
+                        if let Some(handler_name) = handlers.get(eff) {
+                            if let Some(impl_info) =
+                                ctx.env.effect_impls.get(&(handler_name.clone(), eff.clone()))
+                            {
+                                let mut params: Vec<&String> = inferred_args.keys().collect();
+                                params.sort();
+                                for tp in params {
+                                    if let (Some(inferred_ty), Some(concrete_ty)) =
+                                        (inferred_args.get(tp), impl_info.effect_type_args.get(tp))
+                                    {
+                                        if !types_compatible(inferred_ty, concrete_ty) {
+                                            errors.push(Diagnostic::error(
+                                                "E0226",
+                                                format!(
+                                                    "effect `{}` type mismatch in call to `{}`: active handler `{}` implements `{}<{}>`, but `{}` uses `{}` as `{}`",
+                                                    eff, callee, handler_name, eff, concrete_ty, callee, tp, inferred_ty
+                                                ),
+                                                expr.span,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(needed) = ctx.env.fn_needs.get(callee) {
                     if !needed.is_empty() {
                         let mut tuple: Vec<(String, String)> = needed
                             .iter()
@@ -3101,16 +3222,14 @@ fn check_effect_mono_recursion_depth(
                             }
                             let key = (callee.clone(), tuple.clone());
                             if visited.insert(key) {
-                                if let Some(callee_def) = fn_defs.get(callee.as_str()) {
+                                if let Some(callee_def) = ctx.fn_defs.get(callee.as_str()) {
                                     let callee_handlers: HashMap<String, String> =
                                         tuple.into_iter().collect();
                                     walk_block(
                                         &callee_def.body,
                                         &callee_handlers,
                                         depth + 1,
-                                        fn_defs,
-                                        expr_types,
-                                        env,
+                                        ctx,
                                         visited,
                                         errors,
                                     );
@@ -3121,17 +3240,17 @@ fn check_effect_mono_recursion_depth(
                 }
             }
             ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
-                walk_block(b, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_block(b, handlers, depth, ctx, visited, errors);
             }
             ExprKind::IfExpr {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                walk_expr(cond, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                walk_block(then_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(cond, handlers, depth, ctx, visited, errors);
+                walk_block(then_block, handlers, depth, ctx, visited, errors);
                 if let Some(eb) = else_branch {
-                    walk_expr(eb, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(eb, handlers, depth, ctx, visited, errors);
                 }
             }
             ExprKind::TryCatch {
@@ -3139,8 +3258,8 @@ fn check_effect_mono_recursion_depth(
                 catch_block,
                 ..
             } => {
-                walk_block(try_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                walk_block(catch_block, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_block(try_block, handlers, depth, ctx, visited, errors);
+                walk_block(catch_block, handlers, depth, ctx, visited, errors);
             }
             ExprKind::Unary { expr: e, .. }
             | ExprKind::Borrow { expr: e, .. }
@@ -3151,54 +3270,51 @@ fn check_effect_mono_recursion_depth(
             | ExprKind::Await(e)
             | ExprKind::Move(e)
             | ExprKind::MutArg(e) => {
-                walk_expr(e, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(e, handlers, depth, ctx, visited, errors);
             }
             ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Index {
                 base: lhs,
                 index: rhs,
             } => {
-                walk_expr(lhs, handlers, depth, fn_defs, expr_types, env, visited, errors);
-                walk_expr(rhs, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(lhs, handlers, depth, ctx, visited, errors);
+                walk_expr(rhs, handlers, depth, ctx, visited, errors);
             }
             ExprKind::PathCall { args, .. } | ExprKind::ArrayLit(args) => {
                 for a in args {
-                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(a, handlers, depth, ctx, visited, errors);
                 }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                walk_expr(receiver, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(receiver, handlers, depth, ctx, visited, errors);
                 for a in args {
-                    walk_expr(a, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(a, handlers, depth, ctx, visited, errors);
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                walk_expr(scrutinee, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                walk_expr(scrutinee, handlers, depth, ctx, visited, errors);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        walk_expr(g, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                        walk_expr(g, handlers, depth, ctx, visited, errors);
                     }
-                    walk_expr(&arm.body, handlers, depth, fn_defs, expr_types, env, visited, errors);
+                    walk_expr(&arm.body, handlers, depth, ctx, visited, errors);
                 }
             }
             _ => {}
         }
     }
 
+    let walk_ctx = MonoWalkCtx {
+        fn_defs: &fn_defs,
+        expr_types,
+        env,
+        fn_inferred_effect_args,
+    };
     let mut visited = std::collections::HashSet::new();
     for item in &program.items {
         if let Item::Function(f) = item {
             if f.needs.is_empty() {
-                walk_block(
-                    &f.body,
-                    &HashMap::new(),
-                    0,
-                    &fn_defs,
-                    expr_types,
-                    env,
-                    &mut visited,
-                    errors,
-                );
+                walk_block(&f.body, &HashMap::new(), 0, &walk_ctx, &mut visited, errors);
             }
         }
     }
@@ -3538,6 +3654,27 @@ fn resolve_type_opt_env(
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActiveEffectBinding {
+    effect_type_args: HashMap<String, Type>,
+    handler_type: Option<Type>,
+    handler_name: Option<String>,
+    handler_span: Option<Span>,
+    from_needs: bool,
+}
+
+impl ActiveEffectBinding {
+    fn from_needs() -> Self {
+        Self {
+            effect_type_args: HashMap::new(),
+            handler_type: None,
+            handler_name: None,
+            handler_span: None,
+            from_needs: true,
+        }
+    }
+}
+
 struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
     functions: &'a HashMap<String, FnSig>,
@@ -3549,8 +3686,8 @@ struct FnChecker<'a> {
     self_type: Option<Type>,
     assoc_types: HashMap<String, Type>,
     current_fails: Vec<Type>,
-    available_effects: std::collections::HashSet<String>,
-    provided_effect_handlers: HashMap<String, (Type, Span)>,
+    active_effects: HashMap<String, ActiveEffectBinding>,
+    inferred_needs_effect_args: HashMap<String, HashMap<String, Type>>,
     closure_effect_collector: Option<Vec<String>>,
     in_try_depth: usize,
     try_error_collectors: Vec<Vec<Type>>,
@@ -3614,9 +3751,13 @@ impl<'a> FnChecker<'a> {
         let current_fails = env
             .and_then(|e| e.fn_fails.get(fn_name).cloned())
             .unwrap_or_default();
-        let available_effects = env
+        let active_effects = env
             .and_then(|e| e.fn_needs.get(fn_name))
-            .map(|ns| ns.iter().cloned().collect())
+            .map(|ns| {
+                ns.iter()
+                    .map(|eff| (eff.clone(), ActiveEffectBinding::from_needs()))
+                    .collect()
+            })
             .unwrap_or_default();
         Self {
             structs,
@@ -3629,8 +3770,8 @@ impl<'a> FnChecker<'a> {
             self_type: None,
             assoc_types: HashMap::new(),
             current_fails,
-            available_effects,
-            provided_effect_handlers: HashMap::new(),
+            active_effects,
+            inferred_needs_effect_args: HashMap::new(),
             closure_effect_collector: None,
             in_try_depth: 0,
             try_error_collectors: Vec::new(),
@@ -3655,7 +3796,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn require_effect(&mut self, eff: &str, msg: String, span: Span) {
-        if self.available_effects.contains(eff) {
+        if self.active_effects.contains_key(eff) {
             return;
         }
         if let Some(ref mut collected) = self.closure_effect_collector {
@@ -5470,6 +5611,20 @@ impl<'a> FnChecker<'a> {
                     Type::Struct(s) if s == "__YieldNow" => Type::Unit,
                     Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
                         let target_fn = &s["__AsyncFrame_".len()..];
+                        if let Some(needed) =
+                            self.env.and_then(|e| e.fn_needs.get(target_fn)).cloned()
+                        {
+                            for eff in &needed {
+                                self.require_effect(
+                                    eff,
+                                    format!(
+                                        "awaiting async future `{}` requires effect `{}` which is not provided or declared in `needs`",
+                                        target_fn, eff
+                                    ),
+                                    expr.span,
+                                );
+                            }
+                        }
                         self.functions
                             .get(target_fn)
                             .map(|sig| sig.return_type.clone())
@@ -5712,8 +5867,7 @@ impl<'a> FnChecker<'a> {
                 let exp_ret = exp_fn.map(|(_, er)| er.clone());
                 // Do NOT inherit enclosing `provide` / `needs` effects or `fails` / `try` contexts silently:
                 // infer required effects from the closure body and isolate error propagation.
-                let prev_effects = std::mem::take(&mut self.available_effects);
-                let prev_provided = std::mem::take(&mut self.provided_effect_handlers);
+                let prev_effects = std::mem::take(&mut self.active_effects);
                 let prev_collector = self.closure_effect_collector.replace(Vec::new());
                 let prev_fails = std::mem::take(&mut self.current_fails);
                 let prev_in_try_depth = std::mem::replace(&mut self.in_try_depth, 0);
@@ -5736,8 +5890,7 @@ impl<'a> FnChecker<'a> {
                     .map(canonicalize_effects)
                     .unwrap_or_default();
                 self.closure_effect_collector = prev_collector;
-                self.available_effects = prev_effects;
-                self.provided_effect_handlers = prev_provided;
+                self.active_effects = prev_effects;
                 self.scopes.pop();
                 Type::Closure {
                     params: param_tys,
@@ -5920,14 +6073,22 @@ impl<'a> FnChecker<'a> {
                 }
             }
             ExprKind::Provide { bindings, body } => {
-                let prev_effects = self.available_effects.clone();
-                let prev_provided = self.provided_effect_handlers.clone();
+                let prev_effects = self.active_effects.clone();
+                let mut bound_effects: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for (eff_path, binding_expr) in bindings {
                     let handler_ty = self.check_expr(binding_expr, None);
                     if let Some(eff_name) = eff_path.last() {
                         let effect_exists = self
                             .env
                             .is_some_and(|e| e.effects.contains_key(eff_name));
+                        let mut active_binding = ActiveEffectBinding {
+                            effect_type_args: HashMap::new(),
+                            handler_type: Some(handler_ty.clone()),
+                            handler_name: None,
+                            handler_span: Some(binding_expr.span),
+                            from_needs: false,
+                        };
                         if !effect_exists {
                             self.errors.push(Diagnostic::error(
                                 "E0502",
@@ -5935,14 +6096,83 @@ impl<'a> FnChecker<'a> {
                                 binding_expr.span,
                             ));
                         } else if !handler_ty.is_error() {
-                            let handler_name = extract_handler_type_name(&handler_ty);
-                            let implements_effect = handler_name.as_ref().is_some_and(|hname| {
-                                self.env.is_some_and(|e| {
+                            let handler_info = extract_handler_type_info(&handler_ty);
+                            let impl_info = handler_info.as_ref().and_then(|(hname, _)| {
+                                self.env.and_then(|e| {
                                     e.effect_impls
-                                        .contains_key(&(hname.clone(), eff_name.clone()))
+                                        .get(&(hname.clone(), eff_name.clone()))
+                                        .cloned()
                                 })
                             });
-                            if !implements_effect {
+                            if let (Some((hname, hmut)), Some(impl_info)) =
+                                (handler_info, impl_info)
+                            {
+                                active_binding.handler_name = Some(hname.clone());
+                                active_binding.effect_type_args =
+                                    impl_info.effect_type_args.clone();
+
+                                let mut op_names: Vec<&String> = impl_info.methods.keys().collect();
+                                op_names.sort();
+
+                                // Requirement 4: reject immutable `&Handler` if any operation requires `&mut self`
+                                if hmut == HandlerMutability::SharedRef {
+                                    if let Some(mut_op) = op_names
+                                        .iter()
+                                        .find(|op| impl_info.methods[**op].self_mutable)
+                                    {
+                                        self.errors.push(
+                                            Diagnostic::error(
+                                                "E0501",
+                                                format!(
+                                                    "cannot provide immutable reference `{}` as handler for effect `{}`: operation `{}` requires `&mut self`",
+                                                    handler_ty, eff_name, mut_op
+                                                ),
+                                                binding_expr.span,
+                                            )
+                                            .with_note(
+                                                "provide `&mut <handler>` or an owned handler value instead",
+                                                None,
+                                            ),
+                                        );
+                                    }
+                                }
+
+                                // Requirement 5: require handler method `needs` from outer scope or earlier bindings
+                                for op_name in op_names {
+                                    let method_info = &impl_info.methods[op_name];
+                                    let mut method_needs: Vec<String> = Vec::new();
+                                    if let Some(env) = self.env {
+                                        if let Some(ns) = env.fn_needs.get(&method_info.mangled_name)
+                                        {
+                                            for n in ns {
+                                                if !method_needs.contains(n) {
+                                                    method_needs.push(n.clone());
+                                                }
+                                            }
+                                        }
+                                        if let Some(ns) = env
+                                            .impl_method_needs
+                                            .get(&(hname.clone(), op_name.clone()))
+                                        {
+                                            for n in ns {
+                                                if !method_needs.contains(n) {
+                                                    method_needs.push(n.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for needed_eff in method_needs {
+                                        self.require_effect(
+                                            &needed_eff,
+                                            format!(
+                                                "handler `{}` for effect `{}` requires effect `{}` in operation `{}`, which is not provided or declared in `needs`",
+                                                hname, eff_name, needed_eff, op_name
+                                            ),
+                                            binding_expr.span,
+                                        );
+                                    }
+                                }
+                            } else {
                                 self.errors.push(Diagnostic::error(
                                     "E0501",
                                     format!(
@@ -5953,14 +6183,36 @@ impl<'a> FnChecker<'a> {
                                 ));
                             }
                         }
-                        self.available_effects.insert(eff_name.clone());
-                        self.provided_effect_handlers
-                            .insert(eff_name.clone(), (handler_ty, binding_expr.span));
+                        bound_effects.insert(eff_name.clone());
+                        self.active_effects
+                            .insert(eff_name.clone(), active_binding);
                     }
                 }
                 let body_ty = self.check_block(body, expected);
-                self.available_effects = prev_effects;
-                self.provided_effect_handlers = prev_provided;
+                self.active_effects = prev_effects;
+
+                // Requirement 7: reject async futures whose required effects are scoped to this `provide`
+                let mut escaped_frames = Vec::new();
+                collect_async_frame_targets(&body_ty, &mut escaped_frames);
+                for target_fn in escaped_frames {
+                    if let Some(needed) = self.env.and_then(|e| e.fn_needs.get(&target_fn)).cloned()
+                    {
+                        for eff in &needed {
+                            if bound_effects.contains(eff)
+                                || !self.active_effects.contains_key(eff)
+                            {
+                                self.errors.push(Diagnostic::error(
+                                    "E0500",
+                                    format!(
+                                        "async future `{}` requiring effect `{}` cannot escape its `provide` block",
+                                        target_fn, eff
+                                    ),
+                                    body.span,
+                                ));
+                            }
+                        }
+                    }
+                }
                 body_ty
             }
         };
@@ -7736,6 +7988,20 @@ impl<'a> FnChecker<'a> {
                     Type::Struct(s) if s == "__YieldNow" => return Type::Unit,
                     Type::Struct(s) if s.starts_with("__AsyncFrame_") => {
                         let target_fn = &s["__AsyncFrame_".len()..];
+                        if let Some(needed) =
+                            self.env.and_then(|e| e.fn_needs.get(target_fn)).cloned()
+                        {
+                            for eff in &needed {
+                                self.require_effect(
+                                    eff,
+                                    format!(
+                                        "`block_on` on async future `{}` requires effect `{}` which is not provided or declared in `needs`",
+                                        target_fn, eff
+                                    ),
+                                    args[0].span,
+                                );
+                            }
+                        }
                         return self
                             .functions
                             .get(target_fn)
@@ -7908,7 +8174,7 @@ impl<'a> FnChecker<'a> {
                             {
                                 for eff in &worker_needs {
                                     if is_scoped {
-                                        let had_effect = self.available_effects.contains(eff);
+                                        let had_effect = self.active_effects.contains_key(eff);
                                         self.require_effect(
                                             eff,
                                             format!(
@@ -7918,8 +8184,14 @@ impl<'a> FnChecker<'a> {
                                             args[0].span,
                                         );
                                         if had_effect && self.check_concurrency_bounds {
-                                            if let Some((handler_ty, handler_span)) =
-                                                self.provided_effect_handlers.get(eff).cloned()
+                                            if let Some((handler_ty, handler_name, handler_span)) =
+                                                self.active_effects.get(eff).and_then(|b| {
+                                                    b.handler_type.as_ref().zip(b.handler_span).map(
+                                                        |(t, s)| {
+                                                            (t.clone(), b.handler_name.clone(), s)
+                                                        },
+                                                    )
+                                                })
                                             {
                                                 if !handler_ty.is_error() {
                                                     let empty_enums = HashMap::new();
@@ -7953,16 +8225,15 @@ impl<'a> FnChecker<'a> {
                                                             ),
                                                         );
                                                     }
-                                                    if let Some(hname) =
-                                                        extract_handler_type_name(&handler_ty)
-                                                    {
-                                                        if let Some(impl_methods) = self.env.and_then(
+                                                    if let Some(hname) = handler_name {
+                                                        if let Some(impl_info) = self.env.and_then(
                                                             |e| {
                                                                 e.effect_impls
                                                                     .get(&(hname.clone(), eff.clone()))
                                                             },
                                                         ) {
-                                                            let mut mut_ops: Vec<&str> = impl_methods
+                                                            let mut mut_ops: Vec<&str> = impl_info
+                                                                .methods
                                                                 .iter()
                                                                 .filter(|(_, m)| m.self_mutable)
                                                                 .map(|(op, _)| op.as_str())
@@ -8748,7 +9019,11 @@ impl<'a> FnChecker<'a> {
                             span,
                         ));
                     }
-                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    let mut subst: HashMap<String, Type> = self
+                        .active_effects
+                        .get(prefix)
+                        .map(|b| b.effect_type_args.clone())
+                        .unwrap_or_default();
                     if let Some(exp) = expected {
                         infer_type_params(&op_sig.return_type, exp, &mut subst);
                     }
@@ -8770,6 +9045,27 @@ impl<'a> FnChecker<'a> {
                     }
                     for arg in args.iter().skip(op_sig.params.len()) {
                         self.check_expr(arg, None);
+                    }
+                    if let Some(binding) = self.active_effects.get_mut(prefix) {
+                        if binding.from_needs {
+                            for gp in &eff.generics {
+                                if let Some(inferred_ty) = subst.get(gp) {
+                                    if !inferred_ty.is_error()
+                                        && !matches!(inferred_ty, Type::TypeParam(_))
+                                    {
+                                        binding
+                                            .effect_type_args
+                                            .entry(gp.clone())
+                                            .or_insert_with(|| inferred_ty.clone());
+                                        self.inferred_needs_effect_args
+                                            .entry(prefix.clone())
+                                            .or_default()
+                                            .entry(gp.clone())
+                                            .or_insert_with(|| inferred_ty.clone());
+                                    }
+                                }
+                            }
+                        }
                     }
                     return subst_type_params(&op_sig.return_type, &subst);
                 } else {

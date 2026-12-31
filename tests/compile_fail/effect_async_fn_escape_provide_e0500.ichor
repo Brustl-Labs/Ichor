@@ -1,0 +1,30 @@
+// expect-error: E0500
+// category: effect-safety
+// description: An async fn requiring Logger must not escape its enclosing provide block before awaiting
+
+effect Logger {
+    fn log(code: i64)
+}
+
+struct ConsoleLogger {}
+
+impl Logger for ConsoleLogger {
+    fn log(&self, _code: i64) {}
+}
+
+async fn log_later() -> i64 needs Logger {
+    Logger::log(42);
+    1
+}
+
+async fn caller() -> i64 {
+    let lg = ConsoleLogger {};
+    let fut = provide Logger = lg {
+        log_later()
+    };
+    fut.await
+}
+
+fn main() {
+    let _ = block_on(caller());
+}

@@ -2180,6 +2180,15 @@ fn resolve_symbols_from_signatures(
                     env.impl_method_fails
                         .insert((target_name.clone(), m.name.clone()), canonical);
                 }
+                if !m.needs.is_empty() {
+                    let needs: Vec<String> = m
+                        .needs
+                        .iter()
+                        .filter_map(|p| p.last().cloned())
+                        .collect();
+                    env.impl_method_needs
+                        .insert((target_name.clone(), m.name.clone()), needs);
+                }
                 let method_fn_sig = FnSig {
                     name: m.name.clone(),
                     is_unsafe: m.is_unsafe,

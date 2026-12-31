@@ -1,0 +1,28 @@
+// expect-error: E0205
+// category: effect-safety
+// description: Calling State<i64>::get() inside provide must not unify T with an incompatible expected type like str
+
+effect State<T> {
+    fn get() -> T
+    fn set(val: T)
+}
+
+struct IntState {
+    val: i64,
+}
+
+impl State<i64> for IntState {
+    fn get(&self) -> i64 {
+        self.val
+    }
+    fn set(&mut self, val: i64) {
+        self.val = val;
+    }
+}
+
+fn main() {
+    let mut st = IntState { val: 42 };
+    provide State = &mut st {
+        let _s: str = State::get();
+    }
+}
