@@ -111,7 +111,7 @@ fn eco_intrinsic_required_capability(name: &str) -> Option<HostCapability> {
     if name.starts_with("eco_sqlite_") {
         return Some(HostCapability::Db);
     }
-    if name.starts_with("eco_tcp_") {
+    if name.starts_with("eco_tcp_") || name.starts_with("eco_tls_") {
         return Some(HostCapability::Net);
     }
     if matches!(name, "eco_io_write_stdout") {

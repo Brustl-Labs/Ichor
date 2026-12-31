@@ -29,16 +29,55 @@ fn inc_push_hex_i64(b: &mut ByteBuf, val: i64) {
     }
 }
 
-fn inc_make_cache_path(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> ByteBuf {
+fn inc_make_cache_path_buf(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: &ByteBuf) -> ByteBuf {
     let mut out = bb_new();
     bb_push_buf(&mut out, cache_dir);
     bb_push_cstr(&mut out, "/entry_");
     let eh = loader_hash_bytes(entry_path.ptr, entry_path.len);
     inc_push_hex_i64(&mut out, eh);
     bb_push_cstr(&mut out, "_");
-    bb_push_cstr(&mut out, tag);
+    bb_push_buf(&mut out, tag);
     bb_push_cstr(&mut out, ".db");
     return out;
+}
+
+fn inc_make_cache_path(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> ByteBuf {
+    let mut tag_buf = bb_new();
+    bb_push_cstr(&mut tag_buf, tag);
+    let out = inc_make_cache_path_buf(cache_dir, entry_path, &tag_buf);
+    bb_free(tag_buf);
+    return out;
+}
+
+fn inc_make_build_tag(
+    backend_mode: i64,
+    emit_c_only: bool,
+    opt_level: i64,
+    output_path: &ByteBuf,
+    rt_path: &ByteBuf,
+) -> ByteBuf {
+    let mut key = bb_new();
+    bb_push_cstr(&mut key, "build:b=");
+    bb_push_i64(&mut key, backend_mode);
+    bb_push_cstr(&mut key, ":e=");
+    if emit_c_only {
+        bb_push_cstr(&mut key, "1");
+    } else {
+        bb_push_cstr(&mut key, "0");
+    }
+    bb_push_cstr(&mut key, ":o=");
+    bb_push_i64(&mut key, opt_level);
+    bb_push_cstr(&mut key, ":out=");
+    bb_push_buf(&mut key, output_path);
+    bb_push_cstr(&mut key, ":rt=");
+    bb_push_buf(&mut key, rt_path);
+    let kh = loader_hash_bytes(key.ptr, key.len);
+    bb_free(key);
+
+    let mut tag = bb_new();
+    bb_push_cstr(&mut tag, "build_");
+    inc_push_hex_i64(&mut tag, kh);
+    return tag;
 }
 
 fn inc_ensure_cache_dir(cache_dir: &ByteBuf) {
@@ -50,10 +89,16 @@ fn inc_ensure_cache_dir(cache_dir: &ByteBuf) {
     bb_free(cmd);
 }
 
-// Writes `<path>\t<hex_hash>\n` for every loaded module in `loader`.
-fn inc_write_manifest(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8, loader: &Loader) -> i64 {
+// Writes `<path>\t<hex_hash>\n` for every loaded module in `loader` and optional `extra_dep_path`.
+fn inc_write_manifest_with_tag(
+    cache_dir: &ByteBuf,
+    entry_path: &ByteBuf,
+    tag: &ByteBuf,
+    loader: &Loader,
+    extra_dep_path: &ByteBuf,
+) -> i64 {
     inc_ensure_cache_dir(cache_dir);
-    let cpath = inc_make_cache_path(cache_dir, entry_path, tag);
+    let cpath = inc_make_cache_path_buf(cache_dir, entry_path, tag);
     let mut data = bb_with_cap(512);
     let mut i = 0;
     while i < loader.visited_count {
@@ -66,16 +111,54 @@ fn inc_write_manifest(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8,
         bb_push_byte(&mut data, 10); // '\n'
         i += 1;
     }
+    if extra_dep_path.len > 0 {
+        let fb = fs_read_file(extra_dep_path.ptr, extra_dep_path.len);
+        if fb.err == 0 {
+            let rh = loader_hash_bytes(fb.ptr, fb.len);
+            bb_push_buf(&mut data, extra_dep_path);
+            bb_push_byte(&mut data, 9); // '\t'
+            inc_push_hex_i64(&mut data, rh);
+            bb_push_byte(&mut data, 10); // '\n'
+        }
+        fs_free_file_bytes(fb);
+    }
     let werr = fs_write_file(cpath.ptr, cpath.len, data.ptr, data.len);
     bb_free(data);
     bb_free(cpath);
     return werr;
 }
 
+// Writes `<path>\t<hex_hash>\n` for every loaded module in `loader`.
+fn inc_write_manifest(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8, loader: &Loader) -> i64 {
+    let mut tag_buf = bb_new();
+    bb_push_cstr(&mut tag_buf, tag);
+    let empty = bb_new();
+    let werr = inc_write_manifest_with_tag(cache_dir, entry_path, &tag_buf, loader, &empty);
+    bb_free(empty);
+    bb_free(tag_buf);
+    return werr;
+}
+
+fn inc_write_build_manifest(
+    cache_dir: &ByteBuf,
+    entry_path: &ByteBuf,
+    backend_mode: i64,
+    emit_c_only: bool,
+    opt_level: i64,
+    output_path: &ByteBuf,
+    rt_path: &ByteBuf,
+    loader: &Loader,
+) -> i64 {
+    let tag = inc_make_build_tag(backend_mode, emit_c_only, opt_level, output_path, rt_path);
+    let werr = inc_write_manifest_with_tag(cache_dir, entry_path, &tag, loader, rt_path);
+    bb_free(tag);
+    return werr;
+}
+
 // Verifies whether all modules recorded in the manifest are unchanged on disk.
 // Returns module count (> 0) on cache hit, or 0 on cache miss.
-fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> i64 {
-    let cpath = inc_make_cache_path(cache_dir, entry_path, tag);
+fn inc_check_manifest_hit_with_tag(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: &ByteBuf) -> i64 {
+    let cpath = inc_make_cache_path_buf(cache_dir, entry_path, tag);
     if !fs_exists(cpath.ptr, cpath.len) {
         bb_free(cpath);
         return 0;
@@ -149,6 +232,29 @@ fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const
         return mod_count;
     }
     return 0;
+}
+
+fn inc_check_manifest_hit(cache_dir: &ByteBuf, entry_path: &ByteBuf, tag: *const u8) -> i64 {
+    let mut tag_buf = bb_new();
+    bb_push_cstr(&mut tag_buf, tag);
+    let hit = inc_check_manifest_hit_with_tag(cache_dir, entry_path, &tag_buf);
+    bb_free(tag_buf);
+    return hit;
+}
+
+fn inc_check_build_manifest_hit(
+    cache_dir: &ByteBuf,
+    entry_path: &ByteBuf,
+    backend_mode: i64,
+    emit_c_only: bool,
+    opt_level: i64,
+    output_path: &ByteBuf,
+    rt_path: &ByteBuf,
+) -> i64 {
+    let tag = inc_make_build_tag(backend_mode, emit_c_only, opt_level, output_path, rt_path);
+    let hit = inc_check_manifest_hit_with_tag(cache_dir, entry_path, &tag);
+    bb_free(tag);
+    return hit;
 }
 
 // Evaluates a single candidate test `.ichor` file against the incremental cache.

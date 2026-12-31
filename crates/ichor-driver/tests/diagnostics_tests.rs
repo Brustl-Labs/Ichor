@@ -524,7 +524,7 @@ fn unsafe_boundary_diagnostics_report_safety_slugs_in_compact_and_json() {
     let cases = [
         (
             "E0401",
-            "unsafe_raw_pointer_deref",
+            "unsafe_raw_ptr_deref",
             "fn main() -> i64 { let x: i64 = 1; let p: *const i64 = 0 as *const i64; return *p; }",
         ),
         (
@@ -535,7 +535,7 @@ fn unsafe_boundary_diagnostics_report_safety_slugs_in_compact_and_json() {
         ),
         (
             "E0403",
-            "unsafe_extern_call",
+            "unsafe_extern_ffi_call",
             // SAFETY-REVIEW: negative test fixture verifying E0403 safety slug in compact/JSON output
             "extern \"C\" { fn abs(x: i32) -> i32; }\nfn main() -> i64 { return abs(-1) as i64; }",
         ),

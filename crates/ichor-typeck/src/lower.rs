@@ -41,9 +41,9 @@ pub fn mangle_type_expr(ty: &TypeExpr) -> String {
         TypeExprKind::Array { elem, len } => format!("arr_{}_{}", mangle_type_expr(elem), len),
         TypeExprKind::Simd { elem, lanes } => format!("simd_{}_{}", mangle_type_expr(elem), lanes),
         TypeExprKind::FnPtr {
-            is_unsafe,
             params,
             ret,
+            is_unsafe,
         } => {
             let mut s = if *is_unsafe {
                 "unsafe_fn".to_string()
@@ -1955,7 +1955,12 @@ impl LowerCtx {
                 // Determine parameter & return types (from explicit annotations, expected FnPtr, or default i64)
                 let (exp_params, exp_ret) = match expected {
                     Some(TypeExpr {
-                        kind: TypeExprKind::FnPtr { params: ep, ret: er, .. },
+                        kind:
+                            TypeExprKind::FnPtr {
+                                params: ep,
+                                ret: er,
+                                ..
+                            },
                         ..
                     }) => (Some(ep.clone()), er.as_ref().map(|r| r.as_ref().clone())),
                     _ => (None, None),
@@ -2336,7 +2341,6 @@ impl LowerCtx {
                     "retain" | "filter_cloned" => {
                         let pred = TypeExpr {
                             kind: TypeExprKind::FnPtr {
-                                is_unsafe: false,
                                 params: vec![TypeExpr {
                                     kind: TypeExprKind::Ref {
                                         mutable: false,
@@ -2345,6 +2349,7 @@ impl LowerCtx {
                                     span,
                                 }],
                                 ret: Some(Box::new(bool_ty)),
+                                is_unsafe: false,
                             },
                             span,
                         };
@@ -2385,9 +2390,9 @@ impl LowerCtx {
                     "filter" | "any" | "all" | "find" => {
                         let pred = TypeExpr {
                             kind: TypeExprKind::FnPtr {
-                                is_unsafe: false,
                                 params: vec![yielded],
                                 ret: Some(Box::new(bool_ty)),
+                                is_unsafe: false,
                             },
                             span,
                         };
@@ -2396,9 +2401,9 @@ impl LowerCtx {
                     "map" => {
                         let fn_hint = TypeExpr {
                             kind: TypeExprKind::FnPtr {
-                                is_unsafe: false,
                                 params: vec![yielded],
                                 ret: Some(Box::new(elem)),
+                                is_unsafe: false,
                             },
                             span,
                         };
@@ -2414,9 +2419,9 @@ impl LowerCtx {
                             });
                         let f_hint = TypeExpr {
                             kind: TypeExprKind::FnPtr {
-                                is_unsafe: false,
                                 params: vec![acc_ty.clone(), yielded],
                                 ret: Some(Box::new(acc_ty)),
+                                is_unsafe: false,
                             },
                             span,
                         };
@@ -2900,14 +2905,14 @@ fn subst_type_expr(ty: &TypeExpr, subst: &HashMap<String, TypeExpr>) -> TypeExpr
             span: ty.span,
         },
         TypeExprKind::FnPtr {
-            is_unsafe,
             params,
             ret,
+            is_unsafe,
         } => TypeExpr {
             kind: TypeExprKind::FnPtr {
-                is_unsafe: *is_unsafe,
                 params: params.iter().map(|p| subst_type_expr(p, subst)).collect(),
                 ret: ret.as_ref().map(|r| Box::new(subst_type_expr(r, subst))),
+                is_unsafe: *is_unsafe,
             },
             span: ty.span,
         },

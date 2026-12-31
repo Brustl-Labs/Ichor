@@ -1609,8 +1609,8 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Unsafe if self.peek_at(1).kind == TokenKind::Fn => {
-                self.bump(); // `unsafe`
-                self.bump(); // `fn`
+                self.bump();
+                self.bump();
                 self.expect(&TokenKind::LParen, "`(`")?;
                 self.grouping_depth += 1;
                 let mut params = Vec::new();
@@ -1631,9 +1631,9 @@ impl<'a> Parser<'a> {
                 };
                 Ok(TypeExpr {
                     kind: TypeExprKind::FnPtr {
-                        is_unsafe: true,
                         params,
                         ret,
+                        is_unsafe: true,
                     },
                     span: tok.span.merge(end),
                 })
@@ -1660,9 +1660,9 @@ impl<'a> Parser<'a> {
                 };
                 Ok(TypeExpr {
                     kind: TypeExprKind::FnPtr {
-                        is_unsafe: false,
                         params,
                         ret,
+                        is_unsafe: false,
                     },
                     span: tok.span.merge(end),
                 })

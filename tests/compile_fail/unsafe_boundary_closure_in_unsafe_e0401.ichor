@@ -1,0 +1,14 @@
+// category: unsafe-boundary
+// description: Closure defined inside an unsafe block must not inherit enclosing unsafe_depth
+// expect-error: E0401
+// expect-substring: unsafe
+
+fn main() -> i64 {
+    let x: i64 = 42;
+    let f = unsafe {
+        let p: *const i64 = &x as *const i64;
+        let g = |q: *const i64| *q;
+        g(p)
+    };
+    return f;
+}

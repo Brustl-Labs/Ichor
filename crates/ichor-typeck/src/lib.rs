@@ -243,19 +243,19 @@ impl fmt::Display for Type {
                 is_extern,
             } => {
                 let s: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-                let prefix = if *is_extern {
-                    "extern "
-                } else if *is_unsafe {
-                    "unsafe "
-                } else {
-                    ""
+                let prefix = match (*is_unsafe, *is_extern) {
+                    // SAFETY-REVIEW: Display formatting for extern/unsafe function pointer types.
+                    (_, true) => "extern \"C\" fn",
+                    // SAFETY-REVIEW: Display formatting for unsafe function pointer types.
+                    (true, false) => "unsafe fn",
+                    (false, false) => "fn",
                 };
                 if effects.is_empty() {
-                    write!(f, "{}fn({}) -> {}", prefix, s.join(", "), ret)
+                    write!(f, "{}({}) -> {}", prefix, s.join(", "), ret)
                 } else {
                     write!(
                         f,
-                        "{}fn({}) -> {} needs {}",
+                        "{}({}) -> {} needs {}",
                         prefix,
                         s.join(", "),
                         ret,
@@ -878,21 +878,23 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
                 ret: r1,
                 effects: e1,
                 is_unsafe: u1,
-                is_extern: x1,
+                is_extern: ext1,
             },
             Type::FnPtr {
                 params: p2,
                 ret: r2,
                 effects: e2,
                 is_unsafe: u2,
-                is_extern: x2,
+                is_extern: ext2,
             },
         ) => {
-            p1.len() == p2.len()
+            let actual_requires_unsafe = *u1 || *ext1;
+            let expected_allows_unsafe = *u2 || *ext2;
+            (!actual_requires_unsafe || expected_allows_unsafe)
+                && p1.len() == p2.len()
                 && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(x, y))
                 && types_compatible(r1, r2)
                 && e1.iter().all(|eff| e2.contains(eff))
-                && (!(*u1 || *x1) || (*u2 || *x2))
         }
         _ => false,
     }
@@ -2985,9 +2987,9 @@ fn resolve_type_opt_env(
             assoc_types,
         )?))),
         TypeExprKind::FnPtr {
-            is_unsafe,
             params,
             ret,
+            is_unsafe,
         } => {
             let mut rp = Vec::new();
             for p in params {
@@ -4181,8 +4183,8 @@ impl<'a> FnChecker<'a> {
                             self.errors.push(
                                 Diagnostic::error(
                                     "E0403",
-                                    // SAFETY-REVIEW: diagnostic string literal enforcing E0403 unsafe boundary
-                                    "call to extern FFI function pointer requires an `unsafe` block or `unsafe fn`",
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                                    "call through extern FFI function pointer requires an `unsafe` block or `unsafe fn`",
                                     expr.span,
                                 )
                                 .with_note(
@@ -4194,8 +4196,8 @@ impl<'a> FnChecker<'a> {
                             self.errors.push(
                                 Diagnostic::error(
                                     "E0402",
-                                    // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
-                                    "call to unsafe function pointer requires an `unsafe` block or `unsafe fn`",
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                    "call through unsafe function pointer requires an `unsafe` block or `unsafe fn`",
                                     expr.span,
                                 )
                                 .with_note(
@@ -7318,6 +7320,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Unit;
             }
+            "task_rt_io_op_destroy_owned" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::U64], span);
+                return Type::Unit;
+            }
             "sync_atomic_load" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::I64;
@@ -7543,7 +7549,7 @@ impl<'a> FnChecker<'a> {
                     Diagnostic::error(
                         "E0403",
                         format!(
-                            // SAFETY-REVIEW: diagnostic string literal enforcing E0403 unsafe boundary
+                            // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
                             "call to extern FFI function pointer `{}` requires an `unsafe` block or `unsafe fn`",
                             callee
                         ),
@@ -7559,7 +7565,7 @@ impl<'a> FnChecker<'a> {
                     Diagnostic::error(
                         "E0402",
                         format!(
-                            // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
+                            // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
                             "call to unsafe function pointer `{}` requires an `unsafe` block or `unsafe fn`",
                             callee
                         ),
@@ -7790,7 +7796,7 @@ impl<'a> FnChecker<'a> {
                             Diagnostic::error(
                                 "E0402",
                                 format!(
-                                    // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
                                     "call to unsafe effect operation `{}::{}` requires an `unsafe` block or `unsafe fn`",
                                     prefix, method
                                 ),
@@ -7920,7 +7926,7 @@ impl<'a> FnChecker<'a> {
                         Diagnostic::error(
                             "E0402",
                             format!(
-                                // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
                                 "call to unsafe associated function `{}::{}` requires an `unsafe` block or `unsafe fn`",
                                 prefix, method
                             ),
@@ -8017,7 +8023,7 @@ impl<'a> FnChecker<'a> {
                         Diagnostic::error(
                             "E0402",
                             format!(
-                                // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
                                 "call to unsafe method `{}::{}` requires an `unsafe` block or `unsafe fn`",
                                 tname, method
                             ),
@@ -8076,7 +8082,7 @@ impl<'a> FnChecker<'a> {
                         Diagnostic::error(
                             "E0402",
                             format!(
-                                // SAFETY-REVIEW: diagnostic string literal enforcing E0402 unsafe boundary
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
                                 "call to unsafe method `{}::{}` requires an `unsafe` block or `unsafe fn`",
                                 tname, method
                             ),

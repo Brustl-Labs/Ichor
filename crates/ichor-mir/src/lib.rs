@@ -354,9 +354,9 @@ fn resolve_type_expr_for_mir(te: &TypeExpr) -> Type {
             Type::Tuple(elems.iter().map(resolve_type_expr_for_mir).collect())
         }
         TypeExprKind::FnPtr {
-            is_unsafe,
             params,
             ret,
+            is_unsafe,
         } => Type::FnPtr {
             params: params.iter().map(resolve_type_expr_for_mir).collect(),
             ret: Box::new(

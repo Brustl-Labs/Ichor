@@ -79,6 +79,32 @@ int64_t ichor_eco_gpu_read_pixel(uint64_t handle, int64_t x, int64_t y);
 int64_t ichor_eco_gpu_present(uint64_t handle);
 int64_t ichor_eco_gpu_export_ppm(uint64_t handle, uint64_t path_ptr, int64_t path_len);
 
+/* ============================================================================
+ * 5. Dynamic OpenSSL 1.1 / 3.x Memory-BIO TLS Bridge (eco_tls_*)
+ * ============================================================================ */
+
+bool ichor_eco_tls_is_available(void);
+uint64_t ichor_eco_tls_ctx_new(int64_t is_server);
+int64_t ichor_eco_tls_ctx_free(uint64_t ctx_handle);
+int64_t ichor_eco_tls_ctx_set_verify(uint64_t ctx_handle, int64_t verify_peer);
+int64_t ichor_eco_tls_ctx_load_ca_file(uint64_t ctx_handle, uint64_t path_ptr, int64_t path_len);
+int64_t ichor_eco_tls_ctx_load_ca_pem(uint64_t ctx_handle, uint64_t pem_ptr, int64_t pem_len);
+int64_t ichor_eco_tls_ctx_load_cert_key_file(uint64_t ctx_handle, uint64_t cert_ptr, int64_t cert_len, uint64_t key_ptr, int64_t key_len);
+int64_t ichor_eco_tls_ctx_load_cert_key_pem(uint64_t ctx_handle, uint64_t cert_ptr, int64_t cert_len, uint64_t key_ptr, int64_t key_len);
+int64_t ichor_eco_tls_ctx_set_alpn(uint64_t ctx_handle, uint64_t protos_ptr, int64_t protos_len);
+uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint64_t sni_ptr, int64_t sni_len);
+int64_t ichor_eco_tls_session_free(uint64_t sess_handle);
+int64_t ichor_eco_tls_handshake(uint64_t sess_handle);
+int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap);
+int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_len);
+int64_t ichor_eco_tls_shutdown(uint64_t sess_handle);
+int64_t ichor_eco_tls_feed_cipher(uint64_t sess_handle, uint64_t src_ptr, int64_t src_len);
+int64_t ichor_eco_tls_drain_cipher(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap);
+int64_t ichor_eco_tls_pending_cipher(uint64_t sess_handle);
+int64_t ichor_eco_tls_alpn_selected(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap);
+int64_t ichor_eco_tls_protocol_version(uint64_t sess_handle);
+int64_t ichor_eco_tls_peer_sni(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -55,14 +55,16 @@ struct WasmFnCtx {
     break_depth: i64,
     cont_depth: i64,
     fn_idx_offset: i64,
+    tmp_local: i64,
 }
 
-fn wctx_new(fn_idx_offset: i64) -> WasmFnCtx {
+fn wctx_new(fn_idx_offset: i64, tmp_local: i64) -> WasmFnCtx {
     return WasmFnCtx {
         in_loop: 0,
         break_depth: 0,
         cont_depth: 0,
         fn_idx_offset: fn_idx_offset,
+        tmp_local: tmp_local,
     };
 }
 
@@ -231,9 +233,13 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
             if sc == 0 {
                 wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
             } else {
-                bb_push_byte(&mut *out, 32); // local.get
-                wasm_push_uleb(&mut *out, sa);
                 wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+                bb_push_byte(&mut *out, 33); // 0x21 local.set tmp
+                wasm_push_uleb(&mut *out, c.tmp_local);
+                bb_push_byte(&mut *out, 32); // 0x20 local.get sa
+                wasm_push_uleb(&mut *out, sa);
+                bb_push_byte(&mut *out, 32); // 0x20 local.get tmp
+                wasm_push_uleb(&mut *out, c.tmp_local);
                 wasm_emit_binop(&mut *out, sc);
             }
             bb_push_byte(&mut *out, 33); // local.set
@@ -596,17 +602,14 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         let p_count = ir_fn_param_count(ir, ci);
         let local_count = ir_fn_local_count(ir, ci);
         let body_blk = ir_fn_body_blk(ir, ci);
-        let extra_locals = local_count - p_count;
+        let extra_locals = (local_count - p_count) + 1;
+        let tmp_local = local_count;
 
-        let mut ctx = wctx_new(fn_idx_offset);
+        let mut ctx = wctx_new(fn_idx_offset, tmp_local);
         let mut body = bb_new();
-        if extra_locals > 0 {
-            wasm_push_uleb(&mut body, 1);
-            wasm_push_uleb(&mut body, extra_locals);
-            bb_push_byte(&mut body, 126); // i64
-        } else {
-            wasm_push_uleb(&mut body, 0);
-        }
+        wasm_push_uleb(&mut body, 1);
+        wasm_push_uleb(&mut body, extra_locals);
+        bb_push_byte(&mut body, 126); // i64
 
         wasm_emit_block(&mut body, &mut ctx, ir, body_blk);
         let tail = ir_blk_tail(ir, body_blk);

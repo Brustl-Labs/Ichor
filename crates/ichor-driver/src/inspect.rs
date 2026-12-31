@@ -238,9 +238,9 @@ fn format_type_expr(ty: &TypeExpr) -> String {
         }
         TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
         TypeExprKind::FnPtr {
-            is_unsafe,
             params,
             ret,
+            is_unsafe,
         } => {
             let pstrs: Vec<String> = params.iter().map(format_type_expr).collect();
             let prefix = if *is_unsafe { "unsafe " } else { "" };

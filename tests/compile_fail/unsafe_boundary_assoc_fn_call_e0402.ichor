@@ -1,0 +1,18 @@
+// category: unsafe-boundary
+// description: Calling an unsafe associated function outside an unsafe block
+// expect-error: E0402
+// expect-substring: unsafe
+
+struct RawMem {
+    addr: i64,
+}
+
+impl RawMem {
+    unsafe fn from_raw(addr: i64) -> i64 {
+        return addr;
+    }
+}
+
+fn main() -> i64 {
+    return RawMem::from_raw(42);
+}

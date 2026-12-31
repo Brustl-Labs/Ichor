@@ -350,12 +350,12 @@ impl BinWriter {
                 self.write_type_expr(inner);
             }
             TypeExprKind::FnPtr {
-                is_unsafe,
                 params,
                 ret,
+                is_unsafe,
             } => {
                 self.write_u8(12);
-                self.write_bool(*is_unsafe);
+                self.write_u8(u8::from(*is_unsafe));
                 self.write_u32(params.len() as u32);
                 for p in params {
                     self.write_type_expr(p);
@@ -955,7 +955,16 @@ impl<'a> BinReader<'a> {
             }
             11 => TypeExprKind::Slice(Box::new(self.read_type_expr(depth + 1)?)),
             12 => {
-                let is_unsafe = self.read_bool()?;
+                let is_unsafe = match self.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    other => {
+                        return Err(CacheLoadError::CorruptData(format!(
+                            "invalid FnPtr is_unsafe tag {}",
+                            other
+                        )))
+                    }
+                };
                 let count = self.read_u32()? as usize;
                 let mut params = Vec::with_capacity(count.min(64));
                 for _ in 0..count {
@@ -972,9 +981,9 @@ impl<'a> BinReader<'a> {
                     }
                 };
                 TypeExprKind::FnPtr {
-                    is_unsafe,
                     params,
                     ret,
+                    is_unsafe,
                 }
             }
             other => {
@@ -1869,18 +1878,18 @@ mod tests {
 
         let fn_ptr_with_ret = TypeExpr {
             kind: TypeExprKind::FnPtr {
-                is_unsafe: false,
                 params: vec![named_ty("i32", Span::new(50, 53)), slice_ty.clone()],
                 ret: Some(Box::new(tuple_ty.clone())),
+                is_unsafe: true,
             },
             span: Span::new(46, 70),
         };
 
         let fn_ptr_no_ret = TypeExpr {
             kind: TypeExprKind::FnPtr {
-                is_unsafe: true,
                 params: vec![named_ty("bool", Span::new(71, 75))],
                 ret: None,
+                is_unsafe: false,
             },
             span: Span::new(70, 80),
         };

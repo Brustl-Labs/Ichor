@@ -1228,3 +1228,727 @@ int64_t ichor_eco_gpu_export_ppm(uint64_t handle, uint64_t path_ptr, int64_t pat
     fclose(f);
     return 0;
 }
+
+/* ============================================================================
+ * 5. Dynamic OpenSSL 1.1 / 3.x Memory-BIO TLS Bridge (eco_tls_*)
+ *    Loads libssl and libcrypto via dlopen (POSIX) or LoadLibraryA (Win32) at
+ *    runtime so no mandatory -lssl / -lcrypto linker flags are required.
+ *    Uses memory BIOs exclusively (zero blocking socket I/O in C).
+ * ============================================================================ */
+
+typedef struct ichor_ossl_ssl_method ichor_ossl_ssl_method;
+typedef struct ichor_ossl_ssl_ctx ichor_ossl_ssl_ctx;
+typedef struct ichor_ossl_ssl ichor_ossl_ssl;
+typedef struct ichor_ossl_bio_method ichor_ossl_bio_method;
+typedef struct ichor_ossl_bio ichor_ossl_bio;
+typedef struct ichor_ossl_x509 ichor_ossl_x509;
+typedef struct ichor_ossl_x509_store ichor_ossl_x509_store;
+typedef struct ichor_ossl_evp_pkey ichor_ossl_evp_pkey;
+
+#define ICHOR_SSL_VERIFY_NONE 0
+#define ICHOR_SSL_VERIFY_PEER 1
+#define ICHOR_SSL_FILETYPE_PEM 1
+#define ICHOR_SSL_CTRL_SET_TLSEXT_HOSTNAME 55
+#define ICHOR_SSL_CTRL_SET_MIN_PROTO_VERSION 123
+#define ICHOR_TLSEXT_NAMETYPE_HOST_NAME 0
+#define ICHOR_TLS1_2_VERSION 0x0303
+#define ICHOR_SSL_ERROR_NONE 0
+#define ICHOR_SSL_ERROR_SSL 1
+#define ICHOR_SSL_ERROR_WANT_READ 2
+#define ICHOR_SSL_ERROR_WANT_WRITE 3
+#define ICHOR_SSL_ERROR_SYSCALL 5
+#define ICHOR_SSL_ERROR_ZERO_RETURN 6
+#define ICHOR_BIO_CTRL_PENDING 10
+#define ICHOR_BIO_C_SET_BUF_MEM_EOF_RETURN 130
+#define ICHOR_SSL_TLSEXT_ERR_OK 0
+#define ICHOR_SSL_TLSEXT_ERR_NOACK 3
+#define ICHOR_OPENSSL_NPN_NEGOTIATED 1
+
+typedef int (*ichor_ossl_alpn_select_cb_t)(
+    ichor_ossl_ssl* ssl,
+    const unsigned char** out,
+    unsigned char* outlen,
+    const unsigned char* in,
+    unsigned int inlen,
+    void* arg
+);
+
+typedef const ichor_ossl_ssl_method* (*ichor_tls_method_fn)(void);
+typedef ichor_ossl_ssl_ctx* (*ichor_ssl_ctx_new_fn)(const ichor_ossl_ssl_method*);
+typedef void (*ichor_ssl_ctx_free_fn)(ichor_ossl_ssl_ctx*);
+typedef long (*ichor_ssl_ctx_ctrl_fn)(ichor_ossl_ssl_ctx*, int, long, void*);
+typedef void (*ichor_ssl_ctx_set_verify_fn)(ichor_ossl_ssl_ctx*, int, void*);
+typedef int (*ichor_ssl_ctx_set_default_verify_paths_fn)(ichor_ossl_ssl_ctx*);
+typedef int (*ichor_ssl_ctx_load_verify_locations_fn)(ichor_ossl_ssl_ctx*, const char*, const char*);
+typedef ichor_ossl_x509_store* (*ichor_ssl_ctx_get_cert_store_fn)(const ichor_ossl_ssl_ctx*);
+typedef int (*ichor_ssl_ctx_use_cert_file_fn)(ichor_ossl_ssl_ctx*, const char*, int);
+typedef int (*ichor_ssl_ctx_use_key_file_fn)(ichor_ossl_ssl_ctx*, const char*, int);
+typedef int (*ichor_ssl_ctx_use_cert_fn)(ichor_ossl_ssl_ctx*, ichor_ossl_x509*);
+typedef int (*ichor_ssl_ctx_use_key_fn)(ichor_ossl_ssl_ctx*, ichor_ossl_evp_pkey*);
+typedef int (*ichor_ssl_ctx_check_key_fn)(const ichor_ossl_ssl_ctx*);
+typedef int (*ichor_ssl_ctx_set_alpn_protos_fn)(ichor_ossl_ssl_ctx*, const unsigned char*, unsigned int);
+typedef void (*ichor_ssl_ctx_set_alpn_select_cb_fn)(ichor_ossl_ssl_ctx*, ichor_ossl_alpn_select_cb_t, void*);
+typedef int (*ichor_ssl_select_next_proto_fn)(unsigned char**, unsigned char*, const unsigned char*, unsigned int, const unsigned char*, unsigned int);
+typedef ichor_ossl_ssl* (*ichor_ssl_new_fn)(ichor_ossl_ssl_ctx*);
+typedef void (*ichor_ssl_free_fn)(ichor_ossl_ssl*);
+typedef void (*ichor_ssl_set_bio_fn)(ichor_ossl_ssl*, ichor_ossl_bio*, ichor_ossl_bio*);
+typedef void (*ichor_ssl_set_state_fn)(ichor_ossl_ssl*);
+typedef int (*ichor_ssl_do_handshake_fn)(ichor_ossl_ssl*);
+typedef int (*ichor_ssl_read_fn)(ichor_ossl_ssl*, void*, int);
+typedef int (*ichor_ssl_write_fn)(ichor_ossl_ssl*, const void*, int);
+typedef int (*ichor_ssl_shutdown_fn)(ichor_ossl_ssl*);
+typedef int (*ichor_ssl_get_error_fn)(const ichor_ossl_ssl*, int);
+typedef long (*ichor_ssl_get_verify_result_fn)(const ichor_ossl_ssl*);
+typedef long (*ichor_ssl_ctrl_fn)(ichor_ossl_ssl*, int, long, void*);
+typedef int (*ichor_ssl_set1_host_fn)(ichor_ossl_ssl*, const char*);
+typedef void (*ichor_ssl_get0_alpn_selected_fn)(const ichor_ossl_ssl*, const unsigned char**, unsigned int*);
+typedef int (*ichor_ssl_version_fn)(const ichor_ossl_ssl*);
+typedef const char* (*ichor_ssl_get_servername_fn)(const ichor_ossl_ssl*, int);
+typedef const ichor_ossl_bio_method* (*ichor_bio_s_mem_fn)(void);
+typedef ichor_ossl_bio* (*ichor_bio_new_fn)(const ichor_ossl_bio_method*);
+typedef ichor_ossl_bio* (*ichor_bio_new_mem_buf_fn)(const void*, int);
+typedef int (*ichor_bio_free_fn)(ichor_ossl_bio*);
+typedef int (*ichor_bio_read_fn)(ichor_ossl_bio*, void*, int);
+typedef int (*ichor_bio_write_fn)(ichor_ossl_bio*, const void*, int);
+typedef long (*ichor_bio_ctrl_fn)(ichor_ossl_bio*, int, long, void*);
+typedef ichor_ossl_x509* (*ichor_pem_read_bio_x509_fn)(ichor_ossl_bio*, ichor_ossl_x509**, void*, void*);
+typedef ichor_ossl_evp_pkey* (*ichor_pem_read_bio_pkey_fn)(ichor_ossl_bio*, ichor_ossl_evp_pkey**, void*, void*);
+typedef void (*ichor_x509_free_fn)(ichor_ossl_x509*);
+typedef void (*ichor_evp_pkey_free_fn)(ichor_ossl_evp_pkey*);
+typedef int (*ichor_x509_store_add_cert_fn)(ichor_ossl_x509_store*, ichor_ossl_x509*);
+
+typedef struct {
+    int initialized;
+    int available;
+    void* ssl_lib;
+    void* crypto_lib;
+    ichor_tls_method_fn tls_client_method;
+    ichor_tls_method_fn tls_server_method;
+    ichor_ssl_ctx_new_fn ssl_ctx_new;
+    ichor_ssl_ctx_free_fn ssl_ctx_free;
+    ichor_ssl_ctx_ctrl_fn ssl_ctx_ctrl;
+    ichor_ssl_ctx_set_verify_fn ssl_ctx_set_verify;
+    ichor_ssl_ctx_set_default_verify_paths_fn ssl_ctx_set_default_verify_paths;
+    ichor_ssl_ctx_load_verify_locations_fn ssl_ctx_load_verify_locations;
+    ichor_ssl_ctx_get_cert_store_fn ssl_ctx_get_cert_store;
+    ichor_ssl_ctx_use_cert_file_fn ssl_ctx_use_cert_file;
+    ichor_ssl_ctx_use_key_file_fn ssl_ctx_use_key_file;
+    ichor_ssl_ctx_use_cert_fn ssl_ctx_use_cert;
+    ichor_ssl_ctx_use_key_fn ssl_ctx_use_key;
+    ichor_ssl_ctx_check_key_fn ssl_ctx_check_key;
+    ichor_ssl_ctx_set_alpn_protos_fn ssl_ctx_set_alpn_protos;
+    ichor_ssl_ctx_set_alpn_select_cb_fn ssl_ctx_set_alpn_select_cb;
+    ichor_ssl_select_next_proto_fn ssl_select_next_proto;
+    ichor_ssl_new_fn ssl_new;
+    ichor_ssl_free_fn ssl_free;
+    ichor_ssl_set_bio_fn ssl_set_bio;
+    ichor_ssl_set_state_fn ssl_set_connect_state;
+    ichor_ssl_set_state_fn ssl_set_accept_state;
+    ichor_ssl_do_handshake_fn ssl_do_handshake;
+    ichor_ssl_read_fn ssl_read;
+    ichor_ssl_write_fn ssl_write;
+    ichor_ssl_shutdown_fn ssl_shutdown;
+    ichor_ssl_get_error_fn ssl_get_error;
+    ichor_ssl_get_verify_result_fn ssl_get_verify_result;
+    ichor_ssl_ctrl_fn ssl_ctrl;
+    ichor_ssl_set1_host_fn ssl_set1_host;
+    ichor_ssl_get0_alpn_selected_fn ssl_get0_alpn_selected;
+    ichor_ssl_version_fn ssl_version;
+    ichor_ssl_get_servername_fn ssl_get_servername;
+    ichor_bio_s_mem_fn bio_s_mem;
+    ichor_bio_new_fn bio_new;
+    ichor_bio_new_mem_buf_fn bio_new_mem_buf;
+    ichor_bio_free_fn bio_free;
+    ichor_bio_read_fn bio_read;
+    ichor_bio_write_fn bio_write;
+    ichor_bio_ctrl_fn bio_ctrl;
+    ichor_pem_read_bio_x509_fn pem_read_bio_x509;
+    ichor_pem_read_bio_pkey_fn pem_read_bio_pkey;
+    ichor_x509_free_fn x509_free;
+    ichor_evp_pkey_free_fn evp_pkey_free;
+    ichor_x509_store_add_cert_fn x509_store_add_cert;
+    void (*openssl_thread_stop)(void);
+} ichor_tls_api_t;
+
+static ichor_tls_api_t ichor_tls_api = {0};
+
+typedef struct {
+    ichor_ossl_ssl_ctx* ctx;
+    int is_server;
+    int verify_peer;
+    unsigned char* alpn_wire;
+    unsigned int alpn_wire_len;
+} ichor_tls_ctx_t;
+
+typedef struct {
+    ichor_ossl_ssl* ssl;
+    ichor_ossl_bio* rbio;
+    ichor_ossl_bio* wbio;
+    int is_server;
+} ichor_tls_session_t;
+
+static void* ichor_tls_sym2(void* primary, void* secondary, const char* name) {
+    void* p = primary ? ichor_eco_dl_sym(primary, name) : NULL;
+    if (!p && secondary) {
+        p = ichor_eco_dl_sym(secondary, name);
+    }
+    return p;
+}
+
+static int ichor_tls_ensure_loaded(void) {
+    if (ichor_tls_api.initialized) return ichor_tls_api.available;
+    ichor_tls_api.initialized = 1;
+#ifdef _WIN32
+    const char* ssl_candidates[] = {
+        "libssl-3-x64.dll",
+        "libssl-1_1-x64.dll",
+        "libssl-3.dll",
+        "libssl-1_1.dll",
+        "libssl.dll",
+        NULL
+    };
+    const char* crypto_candidates[] = {
+        "libcrypto-3-x64.dll",
+        "libcrypto-1_1-x64.dll",
+        "libcrypto-3.dll",
+        "libcrypto-1_1.dll",
+        "libcrypto.dll",
+        NULL
+    };
+#else
+    const char* ssl_candidates[] = {
+        "libssl.so.3",
+        "libssl.so.1.1",
+        "libssl.so",
+        "libssl.3.dylib",
+        "libssl.1.1.dylib",
+        "libssl.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+        NULL
+    };
+    const char* crypto_candidates[] = {
+        "libcrypto.so.3",
+        "libcrypto.so.1.1",
+        "libcrypto.so",
+        "libcrypto.3.dylib",
+        "libcrypto.1.1.dylib",
+        "libcrypto.dylib",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        NULL
+    };
+#endif
+    void* h_crypto = NULL;
+    for (int i = 0; crypto_candidates[i] != NULL; i++) {
+        h_crypto = ichor_eco_dl_open(crypto_candidates[i]);
+        if (h_crypto != NULL) break;
+    }
+    void* h_ssl = NULL;
+    for (int i = 0; ssl_candidates[i] != NULL; i++) {
+        h_ssl = ichor_eco_dl_open(ssl_candidates[i]);
+        if (h_ssl != NULL) break;
+    }
+    if (h_ssl == NULL) {
+        ichor_tls_api.available = 0;
+        return 0;
+    }
+    if (h_crypto == NULL) {
+        h_crypto = h_ssl;
+    }
+    ichor_tls_api.ssl_lib = h_ssl;
+    ichor_tls_api.crypto_lib = h_crypto;
+
+    ichor_tls_api.tls_client_method = (ichor_tls_method_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "TLS_client_method");
+    ichor_tls_api.tls_server_method = (ichor_tls_method_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "TLS_server_method");
+    ichor_tls_api.ssl_ctx_new = (ichor_ssl_ctx_new_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_new");
+    ichor_tls_api.ssl_ctx_free = (ichor_ssl_ctx_free_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_free");
+    ichor_tls_api.ssl_ctx_ctrl = (ichor_ssl_ctx_ctrl_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_ctrl");
+    ichor_tls_api.ssl_ctx_set_verify = (ichor_ssl_ctx_set_verify_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_set_verify");
+    ichor_tls_api.ssl_ctx_set_default_verify_paths = (ichor_ssl_ctx_set_default_verify_paths_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_set_default_verify_paths");
+    ichor_tls_api.ssl_ctx_load_verify_locations = (ichor_ssl_ctx_load_verify_locations_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_load_verify_locations");
+    ichor_tls_api.ssl_ctx_get_cert_store = (ichor_ssl_ctx_get_cert_store_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_get_cert_store");
+    ichor_tls_api.ssl_ctx_use_cert_file = (ichor_ssl_ctx_use_cert_file_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_use_certificate_file");
+    ichor_tls_api.ssl_ctx_use_key_file = (ichor_ssl_ctx_use_key_file_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_use_PrivateKey_file");
+    ichor_tls_api.ssl_ctx_use_cert = (ichor_ssl_ctx_use_cert_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_use_certificate");
+    ichor_tls_api.ssl_ctx_use_key = (ichor_ssl_ctx_use_key_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_use_PrivateKey");
+    ichor_tls_api.ssl_ctx_check_key = (ichor_ssl_ctx_check_key_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_check_private_key");
+    ichor_tls_api.ssl_ctx_set_alpn_protos = (ichor_ssl_ctx_set_alpn_protos_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_set_alpn_protos");
+    ichor_tls_api.ssl_ctx_set_alpn_select_cb = (ichor_ssl_ctx_set_alpn_select_cb_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_CTX_set_alpn_select_cb");
+    ichor_tls_api.ssl_select_next_proto = (ichor_ssl_select_next_proto_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_select_next_proto");
+    ichor_tls_api.ssl_new = (ichor_ssl_new_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_new");
+    ichor_tls_api.ssl_free = (ichor_ssl_free_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_free");
+    ichor_tls_api.ssl_set_bio = (ichor_ssl_set_bio_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_set_bio");
+    ichor_tls_api.ssl_set_connect_state = (ichor_ssl_set_state_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_set_connect_state");
+    ichor_tls_api.ssl_set_accept_state = (ichor_ssl_set_state_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_set_accept_state");
+    ichor_tls_api.ssl_do_handshake = (ichor_ssl_do_handshake_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_do_handshake");
+    ichor_tls_api.ssl_read = (ichor_ssl_read_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_read");
+    ichor_tls_api.ssl_write = (ichor_ssl_write_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_write");
+    ichor_tls_api.ssl_shutdown = (ichor_ssl_shutdown_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_shutdown");
+    ichor_tls_api.ssl_get_error = (ichor_ssl_get_error_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_get_error");
+    ichor_tls_api.ssl_get_verify_result = (ichor_ssl_get_verify_result_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_get_verify_result");
+    ichor_tls_api.ssl_ctrl = (ichor_ssl_ctrl_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_ctrl");
+    ichor_tls_api.ssl_set1_host = (ichor_ssl_set1_host_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_set1_host");
+    ichor_tls_api.ssl_get0_alpn_selected = (ichor_ssl_get0_alpn_selected_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_get0_alpn_selected");
+    ichor_tls_api.ssl_version = (ichor_ssl_version_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_version");
+    ichor_tls_api.ssl_get_servername = (ichor_ssl_get_servername_fn)(uintptr_t)ichor_tls_sym2(h_ssl, h_crypto, "SSL_get_servername");
+    ichor_tls_api.bio_s_mem = (ichor_bio_s_mem_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_s_mem");
+    ichor_tls_api.bio_new = (ichor_bio_new_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_new");
+    ichor_tls_api.bio_new_mem_buf = (ichor_bio_new_mem_buf_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_new_mem_buf");
+    ichor_tls_api.bio_free = (ichor_bio_free_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_free");
+    ichor_tls_api.bio_read = (ichor_bio_read_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_read");
+    ichor_tls_api.bio_write = (ichor_bio_write_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_write");
+    ichor_tls_api.bio_ctrl = (ichor_bio_ctrl_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "BIO_ctrl");
+    ichor_tls_api.pem_read_bio_x509 = (ichor_pem_read_bio_x509_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "PEM_read_bio_X509");
+    ichor_tls_api.pem_read_bio_pkey = (ichor_pem_read_bio_pkey_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "PEM_read_bio_PrivateKey");
+    ichor_tls_api.x509_free = (ichor_x509_free_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "X509_free");
+    ichor_tls_api.evp_pkey_free = (ichor_evp_pkey_free_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "EVP_PKEY_free");
+    ichor_tls_api.x509_store_add_cert = (ichor_x509_store_add_cert_fn)(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "X509_STORE_add_cert");
+    ichor_tls_api.openssl_thread_stop = (void (*)(void))(uintptr_t)ichor_tls_sym2(h_crypto, h_ssl, "OPENSSL_thread_stop");
+
+    ichor_tls_api.available = (
+        ichor_tls_api.tls_client_method && ichor_tls_api.tls_server_method &&
+        ichor_tls_api.ssl_ctx_new && ichor_tls_api.ssl_ctx_free &&
+        ichor_tls_api.ssl_ctx_ctrl && ichor_tls_api.ssl_ctx_set_verify &&
+        ichor_tls_api.ssl_new && ichor_tls_api.ssl_free &&
+        ichor_tls_api.ssl_set_bio && ichor_tls_api.ssl_set_connect_state &&
+        ichor_tls_api.ssl_set_accept_state && ichor_tls_api.ssl_do_handshake &&
+        ichor_tls_api.ssl_read && ichor_tls_api.ssl_write &&
+        ichor_tls_api.ssl_shutdown && ichor_tls_api.ssl_get_error &&
+        ichor_tls_api.ssl_ctrl && ichor_tls_api.bio_s_mem &&
+        ichor_tls_api.bio_new && ichor_tls_api.bio_free &&
+        ichor_tls_api.bio_read && ichor_tls_api.bio_write &&
+        ichor_tls_api.bio_ctrl
+    ) ? 1 : 0;
+    return ichor_tls_api.available;
+}
+
+static int ichor_tls_server_alpn_cb(
+    ichor_ossl_ssl* ssl,
+    const unsigned char** out,
+    unsigned char* outlen,
+    const unsigned char* in,
+    unsigned int inlen,
+    void* arg
+) {
+    (void)ssl;
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)arg;
+    if (!w || !w->alpn_wire || w->alpn_wire_len == 0 || !ichor_tls_api.ssl_select_next_proto) {
+        return ICHOR_SSL_TLSEXT_ERR_NOACK;
+    }
+    unsigned char* selected = NULL;
+    unsigned char selected_len = 0;
+    int rc = ichor_tls_api.ssl_select_next_proto(
+        &selected,
+        &selected_len,
+        w->alpn_wire,
+        w->alpn_wire_len,
+        in,
+        inlen
+    );
+    if (rc == ICHOR_OPENSSL_NPN_NEGOTIATED && selected && selected_len > 0) {
+        *out = selected;
+        *outlen = selected_len;
+        return ICHOR_SSL_TLSEXT_ERR_OK;
+    }
+    return ICHOR_SSL_TLSEXT_ERR_NOACK;
+}
+
+static int ichor_tls_encode_alpn_wire(
+    const char* csv,
+    int64_t csv_len,
+    unsigned char** out_buf,
+    unsigned int* out_len
+) {
+    if (!csv || csv_len <= 0) return -EINVAL;
+    unsigned char* buf = (unsigned char*)malloc((size_t)csv_len + 2);
+    if (!buf) return -ENOMEM;
+    size_t wpos = 0;
+    int64_t i = 0;
+    while (i < csv_len) {
+        while (i < csv_len && (csv[i] == ',' || csv[i] == ' ')) i++;
+        int64_t start = i;
+        while (i < csv_len && csv[i] != ',') i++;
+        int64_t end = i;
+        while (end > start && csv[end - 1] == ' ') end--;
+        int64_t plen = end - start;
+        if (plen <= 0) continue;
+        if (plen > 255) {
+            free(buf);
+            return -EINVAL;
+        }
+        buf[wpos++] = (unsigned char)plen;
+        memcpy(buf + wpos, csv + start, (size_t)plen);
+        wpos += (size_t)plen;
+    }
+    if (wpos == 0) {
+        free(buf);
+        return -EINVAL;
+    }
+    *out_buf = buf;
+    *out_len = (unsigned int)wpos;
+    return 0;
+}
+
+bool ichor_eco_tls_is_available(void) {
+    return ichor_tls_ensure_loaded() != 0;
+}
+
+uint64_t ichor_eco_tls_ctx_new(int64_t is_server) {
+    if (!ichor_tls_ensure_loaded()) return 0;
+    const ichor_ossl_ssl_method* method = is_server
+        ? ichor_tls_api.tls_server_method()
+        : ichor_tls_api.tls_client_method();
+    if (!method) return 0;
+    ichor_ossl_ssl_ctx* ctx = ichor_tls_api.ssl_ctx_new(method);
+    if (!ctx) return 0;
+    /* Enforce minimum TLS 1.2 */
+    (void)ichor_tls_api.ssl_ctx_ctrl(ctx, ICHOR_SSL_CTRL_SET_MIN_PROTO_VERSION, ICHOR_TLS1_2_VERSION, NULL);
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)calloc(1, sizeof(ichor_tls_ctx_t));
+    if (!w) {
+        ichor_tls_api.ssl_ctx_free(ctx);
+        return 0;
+    }
+    w->ctx = ctx;
+    w->is_server = is_server ? 1 : 0;
+    if (!w->is_server) {
+        /* Default-secure: enable peer & hostname verification with system CA store */
+        w->verify_peer = 1;
+        ichor_tls_api.ssl_ctx_set_verify(ctx, ICHOR_SSL_VERIFY_PEER, NULL);
+        if (ichor_tls_api.ssl_ctx_set_default_verify_paths) {
+            (void)ichor_tls_api.ssl_ctx_set_default_verify_paths(ctx);
+        }
+    } else {
+        w->verify_peer = 0;
+        ichor_tls_api.ssl_ctx_set_verify(ctx, ICHOR_SSL_VERIFY_NONE, NULL);
+    }
+    return (uint64_t)(uintptr_t)w;
+}
+
+int64_t ichor_eco_tls_ctx_free(uint64_t ctx_handle) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0) return -EINVAL;
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    if (w->ctx) ichor_tls_api.ssl_ctx_free(w->ctx);
+    if (w->alpn_wire) free(w->alpn_wire);
+    free(w);
+    return 0;
+}
+
+int64_t ichor_eco_tls_ctx_set_verify(uint64_t ctx_handle, int64_t verify_peer) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0) return -EINVAL;
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    w->verify_peer = verify_peer ? 1 : 0;
+    ichor_tls_api.ssl_ctx_set_verify(
+        w->ctx,
+        w->verify_peer ? ICHOR_SSL_VERIFY_PEER : ICHOR_SSL_VERIFY_NONE,
+        NULL
+    );
+    return 0;
+}
+
+int64_t ichor_eco_tls_ctx_load_ca_file(uint64_t ctx_handle, uint64_t path_ptr, int64_t path_len) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 || path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        return -EINVAL;
+    }
+    if (!ichor_tls_api.ssl_ctx_load_verify_locations) return -ENOSYS;
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    return ichor_tls_api.ssl_ctx_load_verify_locations(w->ctx, path_buf, NULL) == 1 ? 0 : -1;
+}
+
+int64_t ichor_eco_tls_ctx_load_ca_pem(uint64_t ctx_handle, uint64_t pem_ptr, int64_t pem_len) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 || pem_ptr == 0 || pem_len <= 0) {
+        return -EINVAL;
+    }
+    if (!ichor_tls_api.bio_new_mem_buf || !ichor_tls_api.pem_read_bio_x509 ||
+        !ichor_tls_api.ssl_ctx_get_cert_store || !ichor_tls_api.x509_store_add_cert ||
+        !ichor_tls_api.x509_free) {
+        return -ENOSYS;
+    }
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    ichor_ossl_x509_store* store = ichor_tls_api.ssl_ctx_get_cert_store(w->ctx);
+    if (!store) return -1;
+    ichor_ossl_bio* bio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)pem_ptr, (int)pem_len);
+    if (!bio) return -ENOMEM;
+    int added = 0;
+    while (1) {
+        ichor_ossl_x509* cert = ichor_tls_api.pem_read_bio_x509(bio, NULL, NULL, NULL);
+        if (!cert) break;
+        if (ichor_tls_api.x509_store_add_cert(store, cert) == 1) {
+            added++;
+        }
+        ichor_tls_api.x509_free(cert);
+    }
+    ichor_tls_api.bio_free(bio);
+    return added > 0 ? 0 : -1;
+}
+
+int64_t ichor_eco_tls_ctx_load_cert_key_file(
+    uint64_t ctx_handle,
+    uint64_t cert_ptr,
+    int64_t cert_len,
+    uint64_t key_ptr,
+    int64_t key_len
+) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 ||
+        cert_ptr == 0 || cert_len <= 0 || cert_len >= 4096 ||
+        key_ptr == 0 || key_len <= 0 || key_len >= 4096) {
+        return -EINVAL;
+    }
+    if (!ichor_tls_api.ssl_ctx_use_cert_file || !ichor_tls_api.ssl_ctx_use_key_file) {
+        return -ENOSYS;
+    }
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    char cert_buf[4096];
+    char key_buf[4096];
+    memcpy(cert_buf, (const void*)(uintptr_t)cert_ptr, (size_t)cert_len);
+    cert_buf[cert_len] = '\0';
+    memcpy(key_buf, (const void*)(uintptr_t)key_ptr, (size_t)key_len);
+    key_buf[key_len] = '\0';
+    if (ichor_tls_api.ssl_ctx_use_cert_file(w->ctx, cert_buf, ICHOR_SSL_FILETYPE_PEM) != 1) return -1;
+    if (ichor_tls_api.ssl_ctx_use_key_file(w->ctx, key_buf, ICHOR_SSL_FILETYPE_PEM) != 1) return -2;
+    if (ichor_tls_api.ssl_ctx_check_key && ichor_tls_api.ssl_ctx_check_key(w->ctx) != 1) return -3;
+    return 0;
+}
+
+int64_t ichor_eco_tls_ctx_load_cert_key_pem(
+    uint64_t ctx_handle,
+    uint64_t cert_ptr,
+    int64_t cert_len,
+    uint64_t key_ptr,
+    int64_t key_len
+) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 ||
+        cert_ptr == 0 || cert_len <= 0 || key_ptr == 0 || key_len <= 0) {
+        return -EINVAL;
+    }
+    if (!ichor_tls_api.bio_new_mem_buf || !ichor_tls_api.pem_read_bio_x509 ||
+        !ichor_tls_api.pem_read_bio_pkey || !ichor_tls_api.ssl_ctx_use_cert ||
+        !ichor_tls_api.ssl_ctx_use_key || !ichor_tls_api.x509_free ||
+        !ichor_tls_api.evp_pkey_free) {
+        return -ENOSYS;
+    }
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    ichor_ossl_bio* cbio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)cert_ptr, (int)cert_len);
+    if (!cbio) return -ENOMEM;
+    ichor_ossl_x509* cert = ichor_tls_api.pem_read_bio_x509(cbio, NULL, NULL, NULL);
+    ichor_tls_api.bio_free(cbio);
+    if (!cert) return -1;
+    int crc = ichor_tls_api.ssl_ctx_use_cert(w->ctx, cert);
+    ichor_tls_api.x509_free(cert);
+    if (crc != 1) return -1;
+
+    ichor_ossl_bio* kbio = ichor_tls_api.bio_new_mem_buf((const void*)(uintptr_t)key_ptr, (int)key_len);
+    if (!kbio) return -ENOMEM;
+    ichor_ossl_evp_pkey* pkey = ichor_tls_api.pem_read_bio_pkey(kbio, NULL, NULL, NULL);
+    ichor_tls_api.bio_free(kbio);
+    if (!pkey) return -2;
+    int krc = ichor_tls_api.ssl_ctx_use_key(w->ctx, pkey);
+    ichor_tls_api.evp_pkey_free(pkey);
+    if (krc != 1) return -2;
+
+    if (ichor_tls_api.ssl_ctx_check_key && ichor_tls_api.ssl_ctx_check_key(w->ctx) != 1) return -3;
+    return 0;
+}
+
+int64_t ichor_eco_tls_ctx_set_alpn(uint64_t ctx_handle, uint64_t protos_ptr, int64_t protos_len) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 || protos_ptr == 0 || protos_len <= 0) {
+        return -EINVAL;
+    }
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    unsigned char* wire = NULL;
+    unsigned int wire_len = 0;
+    int rc = ichor_tls_encode_alpn_wire((const char*)(uintptr_t)protos_ptr, protos_len, &wire, &wire_len);
+    if (rc != 0) return (int64_t)rc;
+    if (w->alpn_wire) free(w->alpn_wire);
+    w->alpn_wire = wire;
+    w->alpn_wire_len = wire_len;
+    if (w->is_server) {
+        if (!ichor_tls_api.ssl_ctx_set_alpn_select_cb) return -ENOSYS;
+        ichor_tls_api.ssl_ctx_set_alpn_select_cb(w->ctx, ichor_tls_server_alpn_cb, w);
+        return 0;
+    } else {
+        if (!ichor_tls_api.ssl_ctx_set_alpn_protos) return -ENOSYS;
+        return ichor_tls_api.ssl_ctx_set_alpn_protos(w->ctx, w->alpn_wire, w->alpn_wire_len) == 0 ? 0 : -1;
+    }
+}
+
+uint64_t ichor_eco_tls_session_new(uint64_t ctx_handle, int64_t is_server, uint64_t sni_ptr, int64_t sni_len) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0) return 0;
+    ichor_tls_ctx_t* w = (ichor_tls_ctx_t*)(uintptr_t)ctx_handle;
+    ichor_ossl_ssl* ssl = ichor_tls_api.ssl_new(w->ctx);
+    if (!ssl) return 0;
+    const ichor_ossl_bio_method* bm = ichor_tls_api.bio_s_mem();
+    ichor_ossl_bio* rbio = ichor_tls_api.bio_new(bm);
+    ichor_ossl_bio* wbio = ichor_tls_api.bio_new(bm);
+    if (!rbio || !wbio) {
+        if (rbio) ichor_tls_api.bio_free(rbio);
+        if (wbio) ichor_tls_api.bio_free(wbio);
+        ichor_tls_api.ssl_free(ssl);
+        return 0;
+    }
+    /* Return -1 (retry/WANT_READ) when memory BIO is empty instead of EOF */
+    (void)ichor_tls_api.bio_ctrl(rbio, ICHOR_BIO_C_SET_BUF_MEM_EOF_RETURN, -1, NULL);
+    (void)ichor_tls_api.bio_ctrl(wbio, ICHOR_BIO_C_SET_BUF_MEM_EOF_RETURN, -1, NULL);
+    ichor_tls_api.ssl_set_bio(ssl, rbio, wbio);
+
+    if (is_server) {
+        ichor_tls_api.ssl_set_accept_state(ssl);
+    } else {
+        ichor_tls_api.ssl_set_connect_state(ssl);
+        if (sni_ptr != 0 && sni_len > 0 && sni_len < 256) {
+            char sni_buf[256];
+            memcpy(sni_buf, (const void*)(uintptr_t)sni_ptr, (size_t)sni_len);
+            sni_buf[sni_len] = '\0';
+            (void)ichor_tls_api.ssl_ctrl(
+                ssl,
+                ICHOR_SSL_CTRL_SET_TLSEXT_HOSTNAME,
+                ICHOR_TLSEXT_NAMETYPE_HOST_NAME,
+                sni_buf
+            );
+            if (w->verify_peer && ichor_tls_api.ssl_set1_host) {
+                (void)ichor_tls_api.ssl_set1_host(ssl, sni_buf);
+            }
+        }
+    }
+
+    ichor_tls_session_t* s = (ichor_tls_session_t*)calloc(1, sizeof(ichor_tls_session_t));
+    if (!s) {
+        ichor_tls_api.ssl_free(ssl);
+        return 0;
+    }
+    s->ssl = ssl;
+    s->rbio = rbio;
+    s->wbio = wbio;
+    s->is_server = is_server ? 1 : 0;
+    return (uint64_t)(uintptr_t)s;
+}
+
+int64_t ichor_eco_tls_session_free(uint64_t sess_handle) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    if (s->ssl) {
+        /* SSL_free also frees attached rbio and wbio */
+        ichor_tls_api.ssl_free(s->ssl);
+    }
+    free(s);
+    if (ichor_tls_api.openssl_thread_stop) {
+        ichor_tls_api.openssl_thread_stop();
+    }
+    return 0;
+}
+
+int64_t ichor_eco_tls_handshake(uint64_t sess_handle) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    int rc = ichor_tls_api.ssl_do_handshake(s->ssl);
+    if (rc == 1) return 0;
+    int err = ichor_tls_api.ssl_get_error(s->ssl, rc);
+    if (err == ICHOR_SSL_ERROR_WANT_READ) return 1;
+    if (err == ICHOR_SSL_ERROR_WANT_WRITE) return 2;
+    if (ichor_tls_api.ssl_get_verify_result) {
+        long vr = ichor_tls_api.ssl_get_verify_result(s->ssl);
+        if (vr != 0) return -2; /* X.509 certificate verification failed */
+    }
+    return -3;
+}
+
+int64_t ichor_eco_tls_read(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0 || dst_ptr == 0 || dst_cap <= 0) return -EINVAL;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    int cap = dst_cap > 2147483647 ? 2147483647 : (int)dst_cap;
+    int n = ichor_tls_api.ssl_read(s->ssl, (void*)(uintptr_t)dst_ptr, cap);
+    if (n > 0) return (int64_t)n;
+    int err = ichor_tls_api.ssl_get_error(s->ssl, n);
+    if (err == ICHOR_SSL_ERROR_ZERO_RETURN) return 0;
+    if (err == ICHOR_SSL_ERROR_WANT_READ) return -11;
+    if (err == ICHOR_SSL_ERROR_WANT_WRITE) return -12;
+    return -5;
+}
+
+int64_t ichor_eco_tls_write(uint64_t sess_handle, uint64_t src_ptr, int64_t src_len) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    if (src_ptr == 0 || src_len <= 0) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    int len = src_len > 2147483647 ? 2147483647 : (int)src_len;
+    int n = ichor_tls_api.ssl_write(s->ssl, (const void*)(uintptr_t)src_ptr, len);
+    if (n > 0) return (int64_t)n;
+    int err = ichor_tls_api.ssl_get_error(s->ssl, n);
+    if (err == ICHOR_SSL_ERROR_WANT_READ) return -11;
+    if (err == ICHOR_SSL_ERROR_WANT_WRITE) return -12;
+    return -5;
+}
+
+int64_t ichor_eco_tls_shutdown(uint64_t sess_handle) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    int rc = ichor_tls_api.ssl_shutdown(s->ssl);
+    if (rc >= 0) return 0;
+    int err = ichor_tls_api.ssl_get_error(s->ssl, rc);
+    if (err == ICHOR_SSL_ERROR_WANT_READ) return 1;
+    if (err == ICHOR_SSL_ERROR_WANT_WRITE) return 2;
+    return -5;
+}
+
+int64_t ichor_eco_tls_feed_cipher(uint64_t sess_handle, uint64_t src_ptr, int64_t src_len) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    if (src_ptr == 0 || src_len <= 0) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    int len = src_len > 2147483647 ? 2147483647 : (int)src_len;
+    int n = ichor_tls_api.bio_write(s->rbio, (const void*)(uintptr_t)src_ptr, len);
+    return n >= 0 ? (int64_t)n : -5;
+}
+
+int64_t ichor_eco_tls_drain_cipher(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0 || dst_ptr == 0 || dst_cap <= 0) return -EINVAL;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    long pending = ichor_tls_api.bio_ctrl(s->wbio, ICHOR_BIO_CTRL_PENDING, 0, NULL);
+    if (pending <= 0) return 0;
+    int cap = dst_cap > 2147483647 ? 2147483647 : (int)dst_cap;
+    int n = ichor_tls_api.bio_read(s->wbio, (void*)(uintptr_t)dst_ptr, cap);
+    return n > 0 ? (int64_t)n : 0;
+}
+
+int64_t ichor_eco_tls_pending_cipher(uint64_t sess_handle) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    long pending = ichor_tls_api.bio_ctrl(s->wbio, ICHOR_BIO_CTRL_PENDING, 0, NULL);
+    return pending > 0 ? (int64_t)pending : 0;
+}
+
+int64_t ichor_eco_tls_alpn_selected(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0 || dst_ptr == 0 || dst_cap <= 0) return -EINVAL;
+    if (!ichor_tls_api.ssl_get0_alpn_selected) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    const unsigned char* data = NULL;
+    unsigned int len = 0;
+    ichor_tls_api.ssl_get0_alpn_selected(s->ssl, &data, &len);
+    if (!data || len == 0) return 0;
+    int64_t n = (int64_t)len;
+    if (n > dst_cap) n = dst_cap;
+    memcpy((void*)(uintptr_t)dst_ptr, data, (size_t)n);
+    return n;
+}
+
+int64_t ichor_eco_tls_protocol_version(uint64_t sess_handle) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0) return -EINVAL;
+    if (!ichor_tls_api.ssl_version) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    return (int64_t)ichor_tls_api.ssl_version(s->ssl);
+}
+
+int64_t ichor_eco_tls_peer_sni(uint64_t sess_handle, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_tls_ensure_loaded() || sess_handle == 0 || dst_ptr == 0 || dst_cap <= 0) return -EINVAL;
+    if (!ichor_tls_api.ssl_get_servername) return 0;
+    ichor_tls_session_t* s = (ichor_tls_session_t*)(uintptr_t)sess_handle;
+    const char* name = ichor_tls_api.ssl_get_servername(s->ssl, ICHOR_TLSEXT_NAMETYPE_HOST_NAME);
+    if (!name) return 0;
+    size_t slen = strlen(name);
+    int64_t n = (int64_t)slen;
+    if (n > dst_cap) n = dst_cap;
+    if (n > 0) memcpy((void*)(uintptr_t)dst_ptr, name, (size_t)n);
+    return n;
+}
+

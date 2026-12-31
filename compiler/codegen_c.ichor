@@ -621,10 +621,37 @@ fn cg_emit_indent(out: &mut ByteBuf, depth: i64) {
     }
 }
 
-fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
+fn cg_is_simple_rhs(ast: &Ast, ex_id: i64) -> bool {
+    let k = ast_ex_kind(ast, ex_id);
+    return k == ex_int() || k == ex_float() || k == ex_bool() || k == ex_ident();
+}
+
+fn cg_emit_rhs_to_tmp(out: &mut ByteBuf, ast: &Ast, ex_id: i64, depth: i64) {
+    if ast_ex_kind(ast, ex_id) == ex_unsafe() {
+        let ublk = ast_ex_a(ast, ex_id);
+        let utail = ast_blk_tail(ast, ublk);
+        cg_emit_indent(&mut *out, depth);
+        bb_push_cstr(&mut *out, "\{\n");
+        cg_emit_block_stmts(&mut *out, ast, ublk, depth + 1);
+        if utail >= 0 {
+            cg_emit_rhs_to_tmp(&mut *out, ast, utail, depth + 1);
+        } else {
+            cg_emit_indent(&mut *out, depth + 1);
+            bb_push_cstr(&mut *out, "_ichor_rhs = 0;\n");
+        }
+        cg_emit_indent(&mut *out, depth);
+        bb_push_cstr(&mut *out, "\}\n");
+    } else {
+        cg_emit_indent(&mut *out, depth);
+        bb_push_cstr(&mut *out, "_ichor_rhs = ");
+        cg_emit_expr(&mut *out, ast, ex_id);
+        bb_push_cstr(&mut *out, ";\n");
+    }
+}
+
+fn cg_emit_block_stmts(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
     let start = ast_blk_start(ast, blk_id);
     let count = ast_blk_count(ast, blk_id);
-    let tail = ast_blk_tail(ast, blk_id);
 
     let mut i = 0;
     while i < count {
@@ -659,17 +686,38 @@ fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
                 }
             }
         } else if sk == st_assign() {
-            cg_emit_indent(&mut *out, depth);
-            cg_emit_expr(&mut *out, ast, sa);
-            if sc == 0 {
-                bb_push_cstr(&mut *out, " = ");
+            let rhs_is_unsafe = ast_ex_kind(ast, sb) == ex_unsafe();
+            if rhs_is_unsafe || (sc != 0 && !cg_is_simple_rhs(ast, sb)) {
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "\{\n");
+                cg_emit_indent(&mut *out, depth + 1);
+                cg_emit_c_type(&mut *out, ast, ast_ex_ty(ast, sb));
+                bb_push_cstr(&mut *out, " _ichor_rhs;\n");
+                cg_emit_rhs_to_tmp(&mut *out, ast, sb, depth + 1);
+                cg_emit_indent(&mut *out, depth + 1);
+                cg_emit_expr(&mut *out, ast, sa);
+                if sc == 0 {
+                    bb_push_cstr(&mut *out, " = _ichor_rhs;\n");
+                } else {
+                    bb_push_cstr(&mut *out, " ");
+                    cg_emit_op(&mut *out, sc);
+                    bb_push_cstr(&mut *out, "= _ichor_rhs;\n");
+                }
+                cg_emit_indent(&mut *out, depth);
+                bb_push_cstr(&mut *out, "\}\n");
             } else {
-                bb_push_cstr(&mut *out, " ");
-                cg_emit_op(&mut *out, sc);
-                bb_push_cstr(&mut *out, "= ");
+                cg_emit_indent(&mut *out, depth);
+                cg_emit_expr(&mut *out, ast, sa);
+                if sc == 0 {
+                    bb_push_cstr(&mut *out, " = ");
+                } else {
+                    bb_push_cstr(&mut *out, " ");
+                    cg_emit_op(&mut *out, sc);
+                    bb_push_cstr(&mut *out, "= ");
+                }
+                cg_emit_expr(&mut *out, ast, sb);
+                bb_push_cstr(&mut *out, ";\n");
             }
-            cg_emit_expr(&mut *out, ast, sb);
-            bb_push_cstr(&mut *out, ";\n");
         } else if sk == st_expr() {
             let ek = ast_ex_kind(ast, sa);
             if ek == ex_unsafe() || ek == ex_verify() {
@@ -758,6 +806,11 @@ fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
         }
         i += 1;
     }
+}
+
+fn cg_emit_block(out: &mut ByteBuf, ast: &Ast, blk_id: i64, depth: i64) {
+    cg_emit_block_stmts(&mut *out, ast, blk_id, depth);
+    let tail = ast_blk_tail(ast, blk_id);
 
     if tail >= 0 {
         let tek = ast_ex_kind(ast, tail);

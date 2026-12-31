@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Coercing an unsafe fn to a safe fn pointer type must be rejected
+// expect-error: E0205
+// expect-substring: type mismatch
+
+unsafe fn danger(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn main() -> i64 {
+    let f: fn(i64) -> i64 = danger;
+    return f(41);
+}
