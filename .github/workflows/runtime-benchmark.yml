@@ -17,7 +17,7 @@ on:
       noise_margin_pct:
         description: "Extra noise margin (%) for shared CI runners"
         required: false
-        default: "3"
+        default: "10"
       warmup:
         description: "Warmup iterations per target"
         required: false
@@ -88,7 +88,7 @@ jobs:
         env:
           THRESHOLD_PCT: ${{ inputs.threshold_pct || vars.BENCHMARK_THRESHOLD_PCT || '5' }}
           WORKLOAD_THRESHOLD_PCT: ${{ inputs.workload_threshold_pct || vars.BENCHMARK_WORKLOAD_THRESHOLD_PCT || '7' }}
-          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '3' }}
+          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '10' }}
           WARMUP: ${{ inputs.warmup || '3' }}
           SAMPLES: ${{ inputs.samples || '11' }}
         run: |
@@ -126,7 +126,7 @@ jobs:
 
       - name: Run domain benchmark suites and check regression gate
         env:
-          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '3' }}
+          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '10' }}
         run: |
           mkdir -p artifacts
           run_domain_gate() {

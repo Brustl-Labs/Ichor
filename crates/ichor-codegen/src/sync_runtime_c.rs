@@ -2577,6 +2577,10 @@ static inline ichor_task_t* ichor_worker_find_task(ichor_worker_t* w) {
     return NULL;
 }
 
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+extern void ichor_tls_thread_stop(void) __attribute__((weak));
+#endif
+
 static void* ichor_worker_main(void* arg) {
     ichor_worker_t* w = (ichor_worker_t*)arg;
     ichor_rt_t* rt = w->rt;
@@ -2654,6 +2658,11 @@ static void* ichor_worker_main(void* arg) {
         ichor_task_pool_flush_local(w, w->local_free_count);
     }
     ichor_tls_worker = NULL;
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (ichor_tls_thread_stop) {
+        ichor_tls_thread_stop();
+    }
+#endif
     return NULL;
 }
 
@@ -2691,6 +2700,11 @@ static void* ichor_blocking_worker_main(void* arg) {
         }
         ichor_task_release(task);
     }
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    if (ichor_tls_thread_stop) {
+        ichor_tls_thread_stop();
+    }
+#endif
     return NULL;
 }
 
@@ -2899,25 +2913,31 @@ static inline ichor_task_t* ichor_alloc_task(
 }
 
 static pthread_once_t ichor_default_rt_once = PTHREAD_ONCE_INIT;
-static uint64_t ichor_default_rt_handle = 0;
+static _Atomic uint64_t ichor_default_rt_handle = 0;
 
 static void ichor_default_rt_atexit(void) {
-    if (ichor_default_rt_handle != 0) {
-        ichor_task_rt_destroy(ichor_default_rt_handle);
-        ichor_default_rt_handle = 0;
+    uint64_t h = atomic_exchange_explicit(&ichor_default_rt_handle, 0, memory_order_acq_rel);
+    if (h != 0) {
+        ichor_task_rt_destroy(h);
     }
 }
 
+void ichor_task_rt_shutdown_default(void);
+void ichor_task_rt_shutdown_default(void) {
+    ichor_default_rt_atexit();
+}
+
 static void ichor_default_rt_init(void) {
-    ichor_default_rt_handle = ichor_task_rt_create(0);
-    if (ichor_default_rt_handle != 0) {
+    uint64_t h = ichor_task_rt_create(0);
+    atomic_store_explicit(&ichor_default_rt_handle, h, memory_order_release);
+    if (h != 0) {
         atexit(ichor_default_rt_atexit);
     }
 }
 
 ICHOR_RT_API uint64_t ichor_task_rt_default(void) {
     pthread_once(&ichor_default_rt_once, ichor_default_rt_init);
-    return ichor_default_rt_handle;
+    return atomic_load_explicit(&ichor_default_rt_handle, memory_order_acquire);
 }
 
 ICHOR_RT_API uint64_t ichor_task_rt_spawn(uint64_t rt_h, uint64_t fn_ptr, uint64_t arg) {
