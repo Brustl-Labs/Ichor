@@ -37,6 +37,19 @@ fn loader_free(l: Loader) {
     ib_free(l.visited_hashes);
 }
 
+fn loader_wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    let mask = 4294967295 as u64;
+    let a_lo = a & mask;
+    let a_hi = a >> (32 as u64);
+    let b_lo = b & mask;
+    let b_hi = b >> (32 as u64);
+    let p0 = a_lo * b_lo;
+    let p1 = (a_lo * b_hi) & mask;
+    let p2 = (a_hi * b_lo) & mask;
+    let hi = ((p0 >> (32 as u64)) + p1 + p2) & mask;
+    return (hi << (32 as u64)) | (p0 & mask);
+}
+
 fn loader_hash_bytes(ptr: u64, len: i64) -> i64 {
     let mut h = 2166136261 as u64;
     let prime = 1099511628211 as u64;
@@ -45,11 +58,11 @@ fn loader_hash_bytes(ptr: u64, len: i64) -> i64 {
         // SAFETY: `0 <= i < len` within the loaded source buffer.
         let byte = unsafe { mem_rt_read_u8(ptr, i) };
         let b = byte as u64;
-        h = (h ^ b) * prime;
+        h = loader_wrapping_mul_u64(h ^ b, prime);
         i += 1;
     }
     h = h ^ (h >> (33 as u64));
-    h = h * (4902865225728275645 as u64);
+    h = loader_wrapping_mul_u64(h, 4902865225728275645 as u64);
     h = h ^ (h >> (33 as u64));
     return h as i64;
 }
