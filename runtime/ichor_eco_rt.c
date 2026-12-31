@@ -5,6 +5,7 @@
 #include "ichor_eco_rt.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,11 +29,46 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 #endif
+
+static inline int64_t ichor_sat_add_i64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+
+static inline int64_t ichor_sat_sub_i64(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    return a - b;
+}
+
+static inline int64_t ichor_sat_mul_i64(int64_t a, int64_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) return INT64_MAX;
+        } else {
+            if (b < INT64_MIN / a) return INT64_MIN;
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) return INT64_MIN;
+        } else {
+            if (a < INT64_MAX / b) return INT64_MAX;
+        }
+    }
+    return a * b;
+}
+
+static inline uint64_t ichor_abs_diff_i64(int64_t a, int64_t b) {
+    return (a >= b) ? ((uint64_t)a - (uint64_t)b) : ((uint64_t)b - (uint64_t)a);
+}
 
 /* ============================================================================
  * 1. Byte/Text Output Helper (eco_io_*)
@@ -53,15 +89,24 @@ int64_t ichor_eco_io_write_stdout(uint64_t ptr, int64_t len) {
  * ============================================================================ */
 
 #ifdef _WIN32
-static int ichor_eco_wsa_started = 0;
+static INIT_ONCE ichor_eco_wsa_once = INIT_ONCE_STATIC_INIT;
+static int ichor_eco_wsa_init_rc = 0;
 
-static int ichor_eco_tcp_init(void) {
-    if (ichor_eco_wsa_started) return 0;
+static BOOL CALLBACK ichor_eco_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
     WSADATA wsa;
     int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
-    if (rc != 0) return -rc;
-    ichor_eco_wsa_started = 1;
-    return 0;
+    ichor_eco_wsa_init_rc = (rc != 0) ? -rc : 0;
+    return TRUE;
+}
+
+static int ichor_eco_tcp_init(void) {
+    if (!InitOnceExecuteOnce(&ichor_eco_wsa_once, ichor_eco_wsa_init_cb, NULL, NULL)) {
+        return -1;
+    }
+    return ichor_eco_wsa_init_rc;
 }
 
 static int64_t ichor_eco_tcp_last_err(void) {
@@ -321,7 +366,7 @@ int64_t ichor_eco_tcp_connect_timeout_ms(uint64_t host_ptr, int64_t host_len, in
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%lld", (long long)port);
 
-    int64_t deadline_ms = ichor_eco_monotonic_ms() + timeout_ms;
+    int64_t deadline_ms = ichor_sat_add_i64(ichor_eco_monotonic_ms(), timeout_ms);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -714,9 +759,7 @@ static void* ichor_eco_dl_sym(void* handle, const char* sym) {
 }
 #endif
 
-static int ichor_sqlite_ensure_loaded(void) {
-    if (ichor_sq_api.initialized) return ichor_sq_api.available;
-    ichor_sq_api.initialized = 1;
+static void ichor_sqlite_load_once(void) {
 #ifdef _WIN32
     const char* candidates[] = {
         "sqlite3.dll",
@@ -740,7 +783,8 @@ static int ichor_sqlite_ensure_loaded(void) {
     }
     if (h == NULL) {
         ichor_sq_api.available = 0;
-        return 0;
+        ichor_sq_api.initialized = 1;
+        return;
     }
     ichor_sq_api.lib = h;
     ichor_sq_api.open = (ichor_sq_open_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_open");
@@ -775,6 +819,28 @@ static int ichor_sqlite_ensure_loaded(void) {
         ichor_sq_api.exec && ichor_sq_api.prepare_v2 && ichor_sq_api.step &&
         ichor_sq_api.finalize && ichor_sq_api.bind_int64 && ichor_sq_api.bind_text &&
         ichor_sq_api.col_int64 && ichor_sq_api.col_text) ? 1 : 0;
+    ichor_sq_api.initialized = 1;
+}
+
+#ifdef _WIN32
+static INIT_ONCE ichor_sq_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ichor_sqlite_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    ichor_sqlite_load_once();
+    return TRUE;
+}
+#else
+static pthread_once_t ichor_sq_once = PTHREAD_ONCE_INIT;
+#endif
+
+static int ichor_sqlite_ensure_loaded(void) {
+#ifdef _WIN32
+    (void)InitOnceExecuteOnce(&ichor_sq_once, ichor_sqlite_init_cb, NULL, NULL);
+#else
+    (void)pthread_once(&ichor_sq_once, ichor_sqlite_load_once);
+#endif
     return ichor_sq_api.available;
 }
 
@@ -806,7 +872,10 @@ int64_t ichor_eco_sqlite_close(uint64_t db_handle) {
 }
 
 int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 || sql_len <= 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 ||
+        sql_len <= 0 || sql_len > INT_MAX || (uint64_t)sql_len >= SIZE_MAX) {
+        return -1;
+    }
     char* sql = (char*)malloc((size_t)sql_len + 1);
     if (!sql) return -12;
     memcpy(sql, (const void*)(uintptr_t)sql_ptr, (size_t)sql_len);
@@ -819,7 +888,10 @@ int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_
 }
 
 uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 || sql_len <= 0) return 0;
+    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 ||
+        sql_len <= 0 || sql_len > INT_MAX) {
+        return 0;
+    }
     ichor_sqlite3_stmt* stmt = NULL;
     int rc = ichor_sq_api.prepare_v2(
         (ichor_sqlite3*)(uintptr_t)db_handle,
@@ -833,32 +905,38 @@ uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t 
 }
 
 int64_t ichor_eco_sqlite_bind_i64(uint64_t stmt, int64_t idx, int64_t val) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
     return (int64_t)ichor_sq_api.bind_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
 }
 
 int64_t ichor_eco_sqlite_bind_f64(uint64_t stmt, int64_t idx, double val) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
     return (int64_t)ichor_sq_api.bind_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
 }
 
 int64_t ichor_eco_sqlite_bind_text(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX ||
+        len < 0 || len > INT_MAX || (ptr == 0 && len > 0)) {
+        return -1;
+    }
     /* SQLITE_TRANSIENT == ((void(*)(void*))-1) so SQLite makes a safe internal copy */
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
     const char* s = (ptr != 0 && len > 0) ? (const char*)(uintptr_t)ptr : "";
-    return (int64_t)ichor_sq_api.bind_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, s, (int)(len > 0 ? len : 0), transient_dtor);
+    return (int64_t)ichor_sq_api.bind_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, s, (int)len, transient_dtor);
 }
 
 int64_t ichor_eco_sqlite_bind_blob(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX ||
+        len < 0 || len > INT_MAX || (ptr == 0 && len > 0)) {
+        return -1;
+    }
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
     const void* b = (ptr != 0 && len > 0) ? (const void*)(uintptr_t)ptr : "";
-    return (int64_t)ichor_sq_api.bind_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, b, (int)(len > 0 ? len : 0), transient_dtor);
+    return (int64_t)ichor_sq_api.bind_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, b, (int)len, transient_dtor);
 }
 
 int64_t ichor_eco_sqlite_bind_null(uint64_t stmt, int64_t idx) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
     return (int64_t)ichor_sq_api.bind_null((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx);
 }
 
@@ -888,27 +966,27 @@ int64_t ichor_eco_sqlite_col_count(uint64_t stmt) {
 }
 
 int64_t ichor_eco_sqlite_col_type(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 5;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 5;
     return (int64_t)ichor_sq_api.col_type((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
 int64_t ichor_eco_sqlite_col_i64(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0;
     return ichor_sq_api.col_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
 double ichor_eco_sqlite_col_f64(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0.0;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0.0;
     return ichor_sq_api.col_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
 int64_t ichor_eco_sqlite_col_bytes(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0;
     return (int64_t)ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
 }
 
 int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || dst_ptr == 0 || dst_cap <= 0) return 0;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX || dst_ptr == 0 || dst_cap <= 0) return 0;
     const unsigned char* txt = ichor_sq_api.col_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     if (!txt || n <= 0) return 0;
@@ -918,7 +996,7 @@ int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col, uint64_t dst_
 }
 
 int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || dst_ptr == 0 || dst_cap <= 0) return 0;
+    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX || dst_ptr == 0 || dst_cap <= 0) return 0;
     const void* blob = ichor_sq_api.col_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
     if (!blob || n <= 0) return 0;
@@ -1041,6 +1119,7 @@ int64_t ichor_eco_gpu_clear(uint64_t handle, int64_t rgba) {
 
 int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t rgba) {
     if (handle == 0) return -1;
+    if (w <= 0 || h <= 0) return 0;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     uint8_t r = (uint8_t)((rgba >> 24) & 0xFF);
     uint8_t g = (uint8_t)((rgba >> 16) & 0xFF);
@@ -1048,8 +1127,10 @@ int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_t y, int64_t w
     uint8_t a = (uint8_t)(rgba & 0xFF);
     int64_t x0 = x < 0 ? 0 : x;
     int64_t y0 = y < 0 ? 0 : y;
-    int64_t x1 = (x + w) > s->width ? s->width : (x + w);
-    int64_t y1 = (y + h) > s->height ? s->height : (y + h);
+    int64_t x_end = ichor_sat_add_i64(x, w);
+    int64_t y_end = ichor_sat_add_i64(y, h);
+    int64_t x1 = x_end > s->width ? s->width : x_end;
+    int64_t y1 = y_end > s->height ? s->height : y_end;
     for (int64_t py = y0; py < y1; py++) {
         for (int64_t px = x0; px < x1; px++) {
             ichor_gpu_blend_pixel(s, px, py, r, g, b, a);
@@ -1060,10 +1141,17 @@ int64_t ichor_eco_gpu_fill_rect(uint64_t handle, int64_t x, int64_t y, int64_t w
 
 int64_t ichor_eco_gpu_stroke_rect(uint64_t handle, int64_t x, int64_t y, int64_t w, int64_t h, int64_t thickness, int64_t rgba) {
     if (handle == 0 || thickness <= 0) return -1;
+    if (w <= 0 || h <= 0) return 0;
+    int64_t y_bot = ichor_sat_sub_i64(ichor_sat_add_i64(y, h), thickness);
+    int64_t x_right = ichor_sat_sub_i64(ichor_sat_add_i64(x, w), thickness);
+    int64_t y_mid = ichor_sat_add_i64(y, thickness);
+    int64_t h_mid = ichor_sat_sub_i64(h, ichor_sat_mul_i64(2, thickness));
     ichor_eco_gpu_fill_rect(handle, x, y, w, thickness, rgba);
-    ichor_eco_gpu_fill_rect(handle, x, y + h - thickness, w, thickness, rgba);
-    ichor_eco_gpu_fill_rect(handle, x, y + thickness, thickness, h - 2 * thickness, rgba);
-    ichor_eco_gpu_fill_rect(handle, x + w - thickness, y + thickness, thickness, h - 2 * thickness, rgba);
+    ichor_eco_gpu_fill_rect(handle, x, y_bot, w, thickness, rgba);
+    if (h_mid > 0) {
+        ichor_eco_gpu_fill_rect(handle, x, y_mid, thickness, h_mid, rgba);
+        ichor_eco_gpu_fill_rect(handle, x_right, y_mid, thickness, h_mid, rgba);
+    }
     return 0;
 }
 
@@ -1072,26 +1160,33 @@ int64_t ichor_eco_gpu_fill_rounded_rect(uint64_t handle, int64_t x, int64_t y, i
     if (radius <= 0) return ichor_eco_gpu_fill_rect(handle, x, y, w, h, rgba);
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
     int64_t rad = radius;
-    if (rad * 2 > w) rad = w / 2;
-    if (rad * 2 > h) rad = h / 2;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
     uint8_t r = (uint8_t)((rgba >> 24) & 0xFF);
     uint8_t g = (uint8_t)((rgba >> 16) & 0xFF);
     uint8_t b = (uint8_t)((rgba >> 8) & 0xFF);
     uint8_t a = (uint8_t)(rgba & 0xFF);
     int64_t x0 = x < 0 ? 0 : x;
     int64_t y0 = y < 0 ? 0 : y;
-    int64_t x1 = (x + w) > s->width ? s->width : (x + w);
-    int64_t y1 = (y + h) > s->height ? s->height : (y + h);
-    double r2 = (double)(rad * rad);
+    int64_t x_end = ichor_sat_add_i64(x, w);
+    int64_t y_end = ichor_sat_add_i64(y, h);
+    int64_t x1 = x_end > s->width ? s->width : x_end;
+    int64_t y1 = y_end > s->height ? s->height : y_end;
+    int64_t left_inner = ichor_sat_add_i64(x, rad);
+    int64_t right_inner = ichor_sat_sub_i64(x_end, rad);
+    int64_t top_inner = ichor_sat_add_i64(y, rad);
+    int64_t bot_inner = ichor_sat_sub_i64(y_end, rad);
+    double rad_d = (double)rad;
+    double r2 = rad_d * rad_d;
     for (int64_t py = y0; py < y1; py++) {
         for (int64_t px = x0; px < x1; px++) {
-            int64_t dx = 0, dy = 0;
-            if (px < x + rad) dx = (x + rad) - px;
-            else if (px >= x + w - rad) dx = px - (x + w - rad - 1);
-            if (py < y + rad) dy = (y + rad) - py;
-            else if (py >= y + h - rad) dy = py - (y + h - rad - 1);
-            if (dx > 0 && dy > 0) {
-                double dist2 = (double)(dx * dx + dy * dy);
+            double dx = 0.0, dy = 0.0;
+            if (px < left_inner) dx = (double)left_inner - (double)px;
+            else if (px >= right_inner) dx = (double)px - ((double)right_inner - 1.0);
+            if (py < top_inner) dy = (double)top_inner - (double)py;
+            else if (py >= bot_inner) dy = (double)py - ((double)bot_inner - 1.0);
+            if (dx > 0.0 && dy > 0.0) {
+                double dist2 = dx * dx + dy * dy;
                 if (dist2 > r2) continue;
             }
             ichor_gpu_blend_pixel(s, px, py, r, g, b, a);
@@ -1103,14 +1198,20 @@ int64_t ichor_eco_gpu_fill_rounded_rect(uint64_t handle, int64_t x, int64_t y, i
 int64_t ichor_eco_gpu_draw_line(uint64_t handle, int64_t x0, int64_t y0, int64_t x1, int64_t y1, int64_t thickness, int64_t rgba) {
     if (handle == 0) return -1;
     int64_t t = thickness > 0 ? thickness : 1;
-    int64_t dx = x1 > x0 ? (x1 - x0) : (x0 - x1);
-    int64_t dy = y1 > y0 ? (y1 - y0) : (y0 - y1);
+    uint64_t udx = ichor_abs_diff_i64(x1, x0);
+    uint64_t udy = ichor_abs_diff_i64(y1, y0);
+    if (udx > (uint64_t)(INT64_MAX / 4) || udy > (uint64_t)(INT64_MAX / 4)) {
+        return -EINVAL;
+    }
+    int64_t dx = (int64_t)udx;
+    int64_t dy = (int64_t)udy;
     int64_t sx = x0 < x1 ? 1 : -1;
     int64_t sy = y0 < y1 ? 1 : -1;
     int64_t err = dx - dy;
     int64_t cx = x0, cy = y0;
+    int64_t half_t = t / 2;
     while (1) {
-        ichor_eco_gpu_fill_rect(handle, cx - t / 2, cy - t / 2, t, t, rgba);
+        ichor_eco_gpu_fill_rect(handle, ichor_sat_sub_i64(cx, half_t), ichor_sat_sub_i64(cy, half_t), t, t, rgba);
         if (cx == x1 && cy == y1) break;
         int64_t e2 = 2 * err;
         if (e2 > -dy) { err -= dy; cx += sx; }
@@ -1177,17 +1278,20 @@ int64_t ichor_eco_gpu_draw_text(uint64_t handle, int64_t x, int64_t y, uint64_t 
     int64_t sc = scale > 0 ? scale : 1;
     const char* s = (const char*)(uintptr_t)ptr;
     int64_t cx = x;
+    int64_t step = ichor_sat_mul_i64(6, sc);
     for (int64_t i = 0; i < len; i++) {
         uint8_t rows[7];
         ichor_gpu_glyph_5x7(s[i], rows);
         for (int row = 0; row < 7; row++) {
+            int64_t py = ichor_sat_add_i64(y, ichor_sat_mul_i64((int64_t)row, sc));
             for (int col = 0; col < 5; col++) {
                 if (rows[row] & (1 << (4 - col))) {
-                    ichor_eco_gpu_fill_rect(handle, cx + col * sc, y + row * sc, sc, sc, rgba);
+                    int64_t px = ichor_sat_add_i64(cx, ichor_sat_mul_i64((int64_t)col, sc));
+                    ichor_eco_gpu_fill_rect(handle, px, py, sc, sc, rgba);
                 }
             }
         }
-        cx += 6 * sc;
+        cx = ichor_sat_add_i64(cx, step);
     }
     return len;
 }
@@ -1206,7 +1310,9 @@ int64_t ichor_eco_gpu_read_pixel(uint64_t handle, int64_t x, int64_t y) {
 int64_t ichor_eco_gpu_present(uint64_t handle) {
     if (handle == 0) return -1;
     ichor_gpu_surface_t* s = (ichor_gpu_surface_t*)(uintptr_t)handle;
-    s->frame_count += 1;
+    if (s->frame_count < INT64_MAX) {
+        s->frame_count += 1;
+    }
     return s->frame_count;
 }
 
@@ -1395,9 +1501,7 @@ static void* ichor_tls_sym2(void* primary, void* secondary, const char* name) {
     return p;
 }
 
-static int ichor_tls_ensure_loaded(void) {
-    if (ichor_tls_api.initialized) return ichor_tls_api.available;
-    ichor_tls_api.initialized = 1;
+static void ichor_tls_load_once(void) {
 #ifdef _WIN32
     const char* ssl_candidates[] = {
         "libssl-3-x64.dll",
@@ -1451,7 +1555,8 @@ static int ichor_tls_ensure_loaded(void) {
     }
     if (h_ssl == NULL) {
         ichor_tls_api.available = 0;
-        return 0;
+        ichor_tls_api.initialized = 1;
+        return;
     }
     if (h_crypto == NULL) {
         h_crypto = h_ssl;
@@ -1520,6 +1625,28 @@ static int ichor_tls_ensure_loaded(void) {
         ichor_tls_api.bio_read && ichor_tls_api.bio_write &&
         ichor_tls_api.bio_ctrl
     ) ? 1 : 0;
+    ichor_tls_api.initialized = 1;
+}
+
+#ifdef _WIN32
+static INIT_ONCE ichor_tls_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK ichor_tls_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    ichor_tls_load_once();
+    return TRUE;
+}
+#else
+static pthread_once_t ichor_tls_once = PTHREAD_ONCE_INIT;
+#endif
+
+static int ichor_tls_ensure_loaded(void) {
+#ifdef _WIN32
+    (void)InitOnceExecuteOnce(&ichor_tls_once, ichor_tls_init_cb, NULL, NULL);
+#else
+    (void)pthread_once(&ichor_tls_once, ichor_tls_load_once);
+#endif
     return ichor_tls_api.available;
 }
 
@@ -1659,7 +1786,7 @@ int64_t ichor_eco_tls_ctx_load_ca_file(uint64_t ctx_handle, uint64_t path_ptr, i
 }
 
 int64_t ichor_eco_tls_ctx_load_ca_pem(uint64_t ctx_handle, uint64_t pem_ptr, int64_t pem_len) {
-    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 || pem_ptr == 0 || pem_len <= 0) {
+    if (!ichor_tls_ensure_loaded() || ctx_handle == 0 || pem_ptr == 0 || pem_len <= 0 || pem_len > INT_MAX) {
         return -EINVAL;
     }
     if (!ichor_tls_api.bio_new_mem_buf || !ichor_tls_api.pem_read_bio_x509 ||
@@ -1721,7 +1848,8 @@ int64_t ichor_eco_tls_ctx_load_cert_key_pem(
     int64_t key_len
 ) {
     if (!ichor_tls_ensure_loaded() || ctx_handle == 0 ||
-        cert_ptr == 0 || cert_len <= 0 || key_ptr == 0 || key_len <= 0) {
+        cert_ptr == 0 || cert_len <= 0 || cert_len > INT_MAX ||
+        key_ptr == 0 || key_len <= 0 || key_len > INT_MAX) {
         return -EINVAL;
     }
     if (!ichor_tls_api.bio_new_mem_buf || !ichor_tls_api.pem_read_bio_x509 ||

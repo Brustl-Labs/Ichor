@@ -25,11 +25,38 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 static int ichor_rt_saved_argc = 0;
 static char** ichor_rt_saved_argv = NULL;
 static _Thread_local int64_t ichor_rt_saved_errno = 0;
 static _Thread_local char ichor_rt_cwd_buf[4096];
+static _Thread_local char ichor_rt_getenv_buf[8192];
+
+#ifdef _WIN32
+static SRWLOCK ichor_rt_env_lock = SRWLOCK_INIT;
+static void ichor_rt_env_mutex_lock(void) {
+    AcquireSRWLockExclusive(&ichor_rt_env_lock);
+}
+static void ichor_rt_env_mutex_unlock(void) {
+    ReleaseSRWLockExclusive(&ichor_rt_env_lock);
+}
+#else
+static pthread_mutex_t ichor_rt_env_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ichor_rt_env_mutex_lock(void) {
+    (void)pthread_mutex_lock(&ichor_rt_env_lock);
+}
+static void ichor_rt_env_mutex_unlock(void) {
+    (void)pthread_mutex_unlock(&ichor_rt_env_lock);
+}
+#endif
 
 void ichor_rt_init_args(int argc, char** argv) {
     ichor_rt_saved_argc = argc;
@@ -62,27 +89,37 @@ void ichor_rt_free(uint64_t ptr) {
 }
 
 int64_t ichor_rt_read_u8(uint64_t ptr, int64_t idx) {
-    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[idx];
+    if (ptr == 0 || idx < 0) return 0;
+    return (int64_t)((const uint8_t*)(uintptr_t)ptr)[(size_t)idx];
 }
 
 void ichor_rt_write_u8(uint64_t ptr, int64_t idx, int64_t val) {
-    ((uint8_t*)(uintptr_t)ptr)[idx] = (uint8_t)val;
+    if (ptr == 0 || idx < 0) return;
+    ((uint8_t*)(uintptr_t)ptr)[(size_t)idx] = (uint8_t)val;
 }
 
 int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx) {
-    return ((const int64_t*)(uintptr_t)ptr)[idx];
+    if (ptr == 0 || idx < 0 || (uint64_t)idx > SIZE_MAX / sizeof(int64_t)) return 0;
+    int64_t val = 0;
+    memcpy(&val, (const uint8_t*)(uintptr_t)ptr + (size_t)idx * sizeof(int64_t), sizeof(int64_t));
+    return val;
 }
 
 void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val) {
-    ((int64_t*)(uintptr_t)ptr)[idx] = val;
+    if (ptr == 0 || idx < 0 || (uint64_t)idx > SIZE_MAX / sizeof(int64_t)) return;
+    memcpy((uint8_t*)(uintptr_t)ptr + (size_t)idx * sizeof(int64_t), &val, sizeof(int64_t));
 }
 
 uint64_t ichor_rt_read_u64(uint64_t ptr, int64_t idx) {
-    return ((const uint64_t*)(uintptr_t)ptr)[idx];
+    if (ptr == 0 || idx < 0 || (uint64_t)idx > SIZE_MAX / sizeof(uint64_t)) return 0;
+    uint64_t val = 0;
+    memcpy(&val, (const uint8_t*)(uintptr_t)ptr + (size_t)idx * sizeof(uint64_t), sizeof(uint64_t));
+    return val;
 }
 
 void ichor_rt_write_u64(uint64_t ptr, int64_t idx, uint64_t val) {
-    ((uint64_t*)(uintptr_t)ptr)[idx] = val;
+    if (ptr == 0 || idx < 0 || (uint64_t)idx > SIZE_MAX / sizeof(uint64_t)) return;
+    memcpy((uint8_t*)(uintptr_t)ptr + (size_t)idx * sizeof(uint64_t), &val, sizeof(uint64_t));
 }
 
 void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len) {
@@ -151,9 +188,11 @@ int64_t ichor_rt_getenv_len(uint64_t name_ptr, int64_t name_len) {
     char key[4096];
     memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
     key[name_len] = '\0';
+    ichor_rt_env_mutex_lock();
     const char* val = getenv(key);
-    if (val == NULL) return -1;
-    return (int64_t)strlen(val);
+    int64_t len = (val == NULL) ? -1 : (int64_t)strlen(val);
+    ichor_rt_env_mutex_unlock();
+    return len;
 }
 
 uint64_t ichor_rt_getenv_ptr(uint64_t name_ptr, int64_t name_len) {
@@ -161,15 +200,33 @@ uint64_t ichor_rt_getenv_ptr(uint64_t name_ptr, int64_t name_len) {
     char key[4096];
     memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
     key[name_len] = '\0';
+    ichor_rt_env_mutex_lock();
     const char* val = getenv(key);
-    if (val == NULL) return 0;
-    return (uint64_t)(uintptr_t)val;
+    if (val == NULL) {
+        ichor_rt_env_mutex_unlock();
+        return 0;
+    }
+    size_t len = strlen(val);
+    if (len >= sizeof(ichor_rt_getenv_buf)) {
+        len = sizeof(ichor_rt_getenv_buf) - 1;
+    }
+    if (len > 0) {
+        memcpy(ichor_rt_getenv_buf, val, len);
+    }
+    ichor_rt_getenv_buf[len] = '\0';
+    ichor_rt_env_mutex_unlock();
+    return (uint64_t)(uintptr_t)ichor_rt_getenv_buf;
 }
 
 int64_t ichor_rt_setenv(uint64_t name_ptr, int64_t name_len, uint64_t val_ptr, int64_t val_len) {
-    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096 || val_len < 0) {
+    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096 || val_len < 0 ||
+        (val_ptr == 0 && val_len > 0)) {
         ichor_rt_saved_errno = EINVAL;
         return -EINVAL;
+    }
+    if ((uint64_t)val_len >= SIZE_MAX) {
+        ichor_rt_saved_errno = ENOMEM;
+        return -ENOMEM;
     }
     char key[4096];
     memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
@@ -179,31 +236,44 @@ int64_t ichor_rt_setenv(uint64_t name_ptr, int64_t name_len, uint64_t val_ptr, i
         ichor_rt_saved_errno = ENOMEM;
         return -ENOMEM;
     }
-    if (val_ptr != 0 && val_len > 0) {
+    if (val_len > 0) {
         memcpy(val, (const void*)(uintptr_t)val_ptr, (size_t)val_len);
     }
     val[val_len] = '\0';
+    ichor_rt_env_mutex_lock();
+#ifdef _WIN32
+    int rc = _putenv_s(key, val);
+    int saved_err = (rc != 0) ? rc : 0;
+#else
     int rc = setenv(key, val, 1);
+    int saved_err = (rc != 0) ? errno : 0;
+#endif
+    ichor_rt_env_mutex_unlock();
     free(val);
     if (rc != 0) {
-        ichor_rt_saved_errno = errno;
-        return -errno;
+        ichor_rt_saved_errno = saved_err;
+        return -saved_err;
     }
     return 0;
 }
 
 int64_t ichor_rt_getenv_copy(uint64_t name_ptr, int64_t name_len, uint64_t dst, int64_t cap) {
-    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096) return -1;
+    if (name_ptr == 0 || name_len <= 0 || name_len >= 4096 || cap < 0) return -1;
     char key[4096];
     memcpy(key, (const void*)(uintptr_t)name_ptr, (size_t)name_len);
     key[name_len] = '\0';
+    ichor_rt_env_mutex_lock();
     const char* val = getenv(key);
-    if (val == NULL) return -1;
+    if (val == NULL) {
+        ichor_rt_env_mutex_unlock();
+        return -1;
+    }
     int64_t len = (int64_t)strlen(val);
     if (len > cap) len = cap;
     if (len > 0 && dst != 0) {
         memcpy((void*)(uintptr_t)dst, val, (size_t)len);
     }
+    ichor_rt_env_mutex_unlock();
     return len;
 }
 

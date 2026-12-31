@@ -2628,7 +2628,12 @@ pub fn compile_via_c_with_link_options(
     if let Some(ref eco_lib) = cached_eco_lib {
         link_cmd.arg(eco_lib);
     }
-    if slices.needs_sync || sanitizer == SanitizerMode::Thread {
+    if (slices.needs_sync
+        || slices.needs_rt
+        || slices.needs_eco
+        || sanitizer == SanitizerMode::Thread)
+        && resolved_linker.platform != crate::linker::TargetPlatform::Windows
+    {
         link_cmd.arg("-pthread");
     }
     if slices.needs_eco {

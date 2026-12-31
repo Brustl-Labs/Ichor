@@ -1504,6 +1504,9 @@ pub fn link_objects_via_cranelift_with_eco_options_and_sanitizer(
     cmd.arg(&rt_obj);
     if let Some(eco_lib) = eco_static_lib {
         cmd.arg(eco_lib);
+        if resolved_linker.platform != crate::linker::TargetPlatform::Windows {
+            cmd.arg("-pthread");
+        }
         for flag in resolved_linker.build_eco_link_args() {
             cmd.arg(flag);
         }

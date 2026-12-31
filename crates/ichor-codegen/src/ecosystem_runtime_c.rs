@@ -157,7 +157,7 @@ fn compute_eco_cache_key(
         h2 = fnv1a_64(h2, bytes);
         h2 = fnv1a_64(h2, &[0x5a]);
     };
-    feed(b"ichor-eco-rt-static-lib-v1");
+    feed(b"ichor-eco-rt-static-lib-v2");
     feed(compiler.as_bytes());
     feed(&[opt_level]);
     feed(eco_static_lib_filename(platform).as_bytes());
@@ -206,6 +206,51 @@ pub fn ensure_eco_runtime_static_lib(
     ensure_eco_runtime_static_lib_in_dir(
         compiler, opt_level, target, sanitizer, platform, &cache_dir,
     )
+}
+
+/// Builds the C compiler flags used to compile `runtime/ichor_eco_rt.c`.
+pub fn build_eco_compile_args(
+    opt_level: u8,
+    target: &TargetConfig,
+    sanitizer: SanitizerMode,
+    platform: TargetPlatform,
+) -> Vec<String> {
+    let opt_flag = match opt_level {
+        0 => "-O0",
+        1 => "-O1",
+        2 => "-O2",
+        _ => "-O3",
+    };
+
+    let mut args = vec!["-std=c11".to_string(), opt_flag.to_string()];
+    if platform != TargetPlatform::Windows {
+        args.push("-fPIC".to_string());
+        args.push("-pthread".to_string());
+    }
+    if let Some(cpu) = &target.target_cpu {
+        args.push(format!("-march={}", cpu));
+    }
+    for feat in &target.target_features {
+        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+            if enabled {
+                args.push(format!("-m{}", clang_name));
+            } else {
+                args.push(format!("-mno-{}", clang_name));
+            }
+        }
+    }
+    if target.fast_math {
+        args.push("-ffast-math".to_string());
+    } else {
+        args.push("-ffp-contract=off".to_string());
+    }
+    if sanitizer == SanitizerMode::Thread && platform == TargetPlatform::Windows {
+        args.push("-pthread".to_string());
+    }
+    for flag in sanitizer.compiler_flags() {
+        args.push(flag.to_string());
+    }
+    args
 }
 
 /// Compiles and caches `libichor_eco_rt.a` (`ichor_eco_rt.lib` on Windows) in `cache_dir`,
@@ -269,40 +314,9 @@ pub fn ensure_eco_runtime_static_lib_in_dir(
         ));
     }
 
-    let opt_flag = match opt_level {
-        0 => "-O0",
-        1 => "-O1",
-        2 => "-O2",
-        _ => "-O3",
-    };
-
     let mut compile_cmd = Command::new(cc);
-    compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-    if platform != TargetPlatform::Windows {
-        compile_cmd.arg("-fPIC");
-    }
-    if let Some(cpu) = &target.target_cpu {
-        compile_cmd.arg(format!("-march={}", cpu));
-    }
-    for feat in &target.target_features {
-        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                compile_cmd.arg(format!("-m{}", clang_name));
-            } else {
-                compile_cmd.arg(format!("-mno-{}", clang_name));
-            }
-        }
-    }
-    if target.fast_math {
-        compile_cmd.arg("-ffast-math");
-    } else {
-        compile_cmd.arg("-ffp-contract=off");
-    }
-    if sanitizer == SanitizerMode::Thread {
-        compile_cmd.arg("-pthread");
-    }
-    for flag in sanitizer.compiler_flags() {
-        compile_cmd.arg(flag);
+    for arg in build_eco_compile_args(opt_level, target, sanitizer, platform) {
+        compile_cmd.arg(arg);
     }
 
     let compile_out = compile_cmd
@@ -485,5 +499,38 @@ mod tests {
         assert!(lib_o0.is_file());
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn eco_compile_args_omit_fwrapv_and_enable_pthread_on_posix() {
+        let target = TargetConfig::default();
+        for platform in [TargetPlatform::Linux, TargetPlatform::MacOs] {
+            for san in [
+                SanitizerMode::None,
+                SanitizerMode::Undefined,
+                SanitizerMode::AddressAndUndefined,
+            ] {
+                let args = build_eco_compile_args(2, &target, san, platform);
+                assert!(
+                    !args.iter().any(|a| a == "-fwrapv"),
+                    "eco runtime compile args must omit -fwrapv on {:?} for {:?}",
+                    platform,
+                    san
+                );
+                assert!(
+                    args.iter().any(|a| a == "-pthread"),
+                    "eco runtime compile args must include -pthread on {:?}",
+                    platform
+                );
+            }
+        }
+        let win_args = build_eco_compile_args(
+            2,
+            &target,
+            SanitizerMode::Undefined,
+            TargetPlatform::Windows,
+        );
+        assert!(!win_args.iter().any(|a| a == "-fwrapv"));
+        assert!(!win_args.iter().any(|a| a == "-pthread"));
     }
 }
