@@ -346,28 +346,74 @@ fn test_llvm_release_assembly_contains_avx2_and_fma() {
         .unwrap()
         .parent()
         .unwrap();
-    let src = load_source_file(&workspace_root.join("benchmarks/workloads/vec_fma.ichor"))
+    let vec_fma_src = load_source_file(&workspace_root.join("benchmarks/workloads/vec_fma.ichor"))
         .expect("load vec_fma.ichor");
 
-    let bin = temp_bin_path("avx2_fma");
-    let opts = CompileOptions {
+    let bench_bin = temp_bin_path("avx2_strict");
+    let bench_opts = CompileOptions {
         backend: Backend::Llvm,
         opt_level: 3,
         emit: EmitKind::Binary,
-        output_path: Some(bin.clone()),
+        output_path: Some(bench_bin.clone()),
         ..Default::default()
     };
-    compile_source(&src, &opts).expect("LLVM release build of vec_fma.ichor");
+    compile_source(&vec_fma_src, &bench_opts).expect("LLVM release build of vec_fma.ichor");
 
-    let objdump = Command::new("objdump")
+    let bench_objdump = Command::new("objdump")
         .arg("-d")
-        .arg(&bin)
+        .arg(&bench_bin)
         .output()
-        .expect("run objdump -d");
-    let _ = std::fs::remove_file(&bin);
-    assert!(objdump.status.success(), "objdump failed");
+        .expect("run objdump -d on vec_fma");
+    let _ = std::fs::remove_file(&bench_bin);
+    assert!(bench_objdump.status.success(), "objdump failed");
 
-    let disasm = String::from_utf8_lossy(&objdump.stdout);
+    let bench_disasm = String::from_utf8_lossy(&bench_objdump.stdout);
+    let bench_has_wide_simd = bench_disasm.contains("%ymm") || bench_disasm.contains("%zmm");
+    assert!(
+        bench_has_wide_simd,
+        "expected AVX2/AVX-512 (`%ymm` or `%zmm`) vector instructions in vec_fma.ichor LLVM release binary"
+    );
+
+    // Benchmarks use strict IEEE-754 arithmetic for cross-language parity with Rust;
+    // verify FMA (`vfmadd*`) contraction explicitly on a `#[fast_math]` kernel.
+    let fast_math_src = r#"
+#[fast_math]
+#[inline(never)]
+fn fma_accum(a: &[f64; 4096], b: &[f64; 4096], out: &mut [f64; 4096], scale: f64) {
+    let mut i = 0;
+    while i < 4096 {
+        out[i] = out[i] + a[i] * b[i] * scale;
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut a = [1.25; 4096];
+    let mut b = [2.5; 4096];
+    let mut c = [0.0; 4096];
+    fma_accum(&a, &b, &mut c, 0.125);
+    println_i64(c[0] as i64);
+}
+"#;
+    let fma_bin = temp_bin_path("avx2_fma");
+    let fma_opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 3,
+        emit: EmitKind::Binary,
+        output_path: Some(fma_bin.clone()),
+        ..Default::default()
+    };
+    compile_source(fast_math_src, &fma_opts).expect("LLVM release build of #[fast_math] FMA kernel");
+
+    let fma_objdump = Command::new("objdump")
+        .arg("-d")
+        .arg(&fma_bin)
+        .output()
+        .expect("run objdump -d on #[fast_math] FMA kernel");
+    let _ = std::fs::remove_file(&fma_bin);
+    assert!(fma_objdump.status.success(), "objdump failed");
+
+    let disasm = String::from_utf8_lossy(&fma_objdump.stdout);
     let has_wide_simd = disasm.contains("%ymm") || disasm.contains("%zmm");
     let has_fma = disasm.contains("vfmadd");
     assert!(

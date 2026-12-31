@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import platform
 import re
@@ -218,8 +219,39 @@ def _build_target(
     ctx: Dict[str, str],
     repo_root: Path,
 ) -> Path:
-    build_cmd = _format_cmd(target_cfg["build_cmd"], ctx)
-    proc = subprocess.run(build_cmd, cwd=str(repo_root), capture_output=True, text=True)
+    if target_name == "blood":
+        stage_dir = Path(ctx["build_dir"]) / "blood_stage"
+        pkg_dir = stage_dir / "pkg"
+        db_dir = stage_dir / "db"
+        cache_dir = stage_dir / "cache"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "package.blood").write_text(
+            'Package {\n    name: "bench"\n    version: "0.1.0"\n    entry: "bench.main"\n}\n',
+            encoding="utf-8",
+        )
+        shutil.copy2(ctx["source"], pkg_dir / "main.blood")
+        build_cmd = [
+            ctx["blood_bin"],
+            "--db",
+            str(db_dir),
+            "build",
+            "--release",
+            "-o",
+            ctx["bin"],
+        ]
+        env = dict(os.environ)
+        env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+        env["BLOOD_CACHE_DIR"] = str(cache_dir)
+        proc = subprocess.run(
+            build_cmd, cwd=str(pkg_dir), env=env, capture_output=True, text=True
+        )
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    else:
+        build_cmd = _format_cmd(target_cfg["build_cmd"], ctx)
+        proc = subprocess.run(
+            build_cmd, cwd=str(repo_root), capture_output=True, text=True
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"Build failed for {suite_id}/{target_name}: cmd={build_cmd}\n"
@@ -233,17 +265,29 @@ def _build_target(
     return bin_path
 
 
-def _load_baseline_medians(baseline_path: Optional[Path]) -> Dict[str, float]:
+def _load_baseline_metrics(
+    baseline_path: Optional[Path],
+) -> Tuple[Dict[str, float], Dict[str, float]]:
     if baseline_path is None:
-        return {}
+        return {}, {}
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
     medians: Dict[str, float] = {}
+    rust_ratios: Dict[str, float] = {}
     for s in data.get("suites", []):
         sid = s.get("id")
+        if not sid:
+            continue
         ichor_stats = (s.get("targets") or {}).get("ichor", {}).get("runtime")
-        if sid and isinstance(ichor_stats, dict) and "median_ms" in ichor_stats:
+        if isinstance(ichor_stats, dict) and "median_ms" in ichor_stats:
             medians[sid] = float(ichor_stats["median_ms"])
-    return medians
+        for comp in s.get("comparisons", []):
+            if comp.get("competitor") == "rust":
+                im = float(comp.get("ichor_median_ms", 0.0))
+                rm = float(comp.get("competitor_median_ms", 0.0))
+                if im > 0.0 and rm > 0.0:
+                    rust_ratios[sid] = im / rm
+                    break
+    return medians, rust_ratios
 
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
@@ -285,6 +329,17 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                     f"**{c['speedup_ratio']:.2f}x** [{ci[0]:.2f}x, {ci[1]:.2f}x] | "
                     f"`{c['winner']}` | `{reg_status}` |"
                 )
+    summary = report.get("summary") or {}
+    gm_rust = summary.get("geomean_ichor_vs_rust")
+    gm_blood = summary.get("geomean_ichor_vs_blood")
+    if gm_rust is not None or gm_blood is not None:
+        rust_str = f"{gm_rust:.4f}x" if gm_rust is not None else "n/a"
+        blood_str = f"{gm_blood:.4f}x" if gm_blood is not None else "n/a"
+        lines.append("")
+        lines.append(
+            f"**Domain Geometric Mean Ratios** (`< 1.000x` = Ichor faster): "
+            f"Ichor/Rust = **{rust_str}** | Ichor/Blood = **{blood_str}**"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -304,6 +359,7 @@ def run_benchmark_manifest(
     require_blood: bool = False,
     strict_toolchains: bool = False,
     baseline_path: Optional[Path] = None,
+    noise_margin_pct: float = 0.0,
     bootstrap_resamples: Optional[int] = None,
     bootstrap_seed: Optional[int] = None,
     platform_override: Optional[str] = None,
@@ -370,7 +426,7 @@ def run_benchmark_manifest(
         warnings.append(pin_warning)
         print(f"WARNING: {pin_warning}", file=sys.stderr)
 
-    baseline_medians = _load_baseline_medians(baseline_path)
+    baseline_medians, baseline_rust_ratios = _load_baseline_metrics(baseline_path)
     selected_suites = list(manifest["suites"])
     if suite_filter:
         wanted = set(suite_filter)
@@ -596,10 +652,21 @@ def run_benchmark_manifest(
                 }
 
             ichor_median = target_summaries["ichor"]["runtime"]["median_ms"]
+            cur_rust_ratio: Optional[float] = None
+            for comp in comparisons:
+                if comp.get("competitor") == "rust":
+                    im = float(comp.get("ichor_median_ms", 0.0))
+                    rm = float(comp.get("competitor_median_ms", 0.0))
+                    if im > 0.0 and rm > 0.0:
+                        cur_rust_ratio = im / rm
+                        break
             reg_gate = evaluate_regression_gate(
                 ichor_median_ms=ichor_median,
                 max_regression_pct=float(suite["max_regression_pct"]),
                 baseline_median_ms=baseline_medians.get(sid),
+                noise_margin_pct=noise_margin_pct,
+                ichor_vs_rust_ratio=cur_rust_ratio,
+                baseline_ichor_vs_rust_ratio=baseline_rust_ratios.get(sid),
             )
             if not reg_gate["passed"]:
                 any_regression_failed = True
@@ -630,6 +697,28 @@ def run_benchmark_manifest(
                 }
             )
 
+    def _geomean(vals: List[float]) -> Optional[float]:
+        if not vals:
+            return None
+        return round(math.exp(sum(math.log(v) for v in vals) / len(vals)), 6)
+
+    rust_ratios: List[float] = []
+    blood_ratios: List[float] = []
+    ready_count = 0
+    for sr in suite_reports:
+        if sr.get("status") != "ready":
+            continue
+        ready_count += 1
+        for comp in sr.get("comparisons", []):
+            ichor_m = float(comp.get("ichor_median_ms", 0.0))
+            comp_m = float(comp.get("competitor_median_ms", 0.0))
+            if ichor_m > 0.0 and comp_m > 0.0:
+                ratio = ichor_m / comp_m
+                if comp.get("competitor") == "rust":
+                    rust_ratios.append(ratio)
+                elif comp.get("competitor") == "blood":
+                    blood_ratios.append(ratio)
+
     report = {
         "schema_version": manifest["schema_version"],
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -649,6 +738,11 @@ def run_benchmark_manifest(
         },
         "toolchains": toolchain_report,
         "suites": suite_reports,
+        "summary": {
+            "suites_ready": ready_count,
+            "geomean_ichor_vs_rust": _geomean(rust_ratios),
+            "geomean_ichor_vs_blood": _geomean(blood_ratios),
+        },
         "overall_regression_passed": not any_regression_failed,
     }
 
@@ -692,6 +786,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Previous JSON report for regression gate comparison",
     )
+    parser.add_argument(
+        "--noise-margin-pct",
+        type=float,
+        default=0.0,
+        help="Extra noise margin (%) added to suite max_regression_pct for shared CI runners",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Write JSON report to file")
     parser.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
     args = parser.parse_args(argv)
@@ -714,6 +814,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_blood=args.require_blood,
             strict_toolchains=args.strict_toolchains,
             baseline_path=args.baseline,
+            noise_margin_pct=args.noise_margin_pct,
         )
     except ParityGateError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

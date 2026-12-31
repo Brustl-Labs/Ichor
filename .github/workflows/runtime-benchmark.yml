@@ -9,19 +9,23 @@ on:
       threshold_pct:
         description: "Max allowed geomean ratio regression (%)"
         required: false
-        default: "10"
+        default: "5"
+      workload_threshold_pct:
+        description: "Max allowed per-workload ratio regression (%)"
+        required: false
+        default: "7"
       noise_margin_pct:
         description: "Extra noise margin (%) for shared CI runners"
         required: false
-        default: "5"
+        default: "3"
       warmup:
         description: "Warmup iterations per target"
         required: false
-        default: "2"
+        default: "3"
       samples:
         description: "Timed samples per target"
         required: false
-        default: "7"
+        default: "11"
 
 permissions:
   contents: read
@@ -46,38 +50,100 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache Blood toolchain (v0.0.23)
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/v0.0.23
+          key: blood-0.0.23-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install pinned anomalyco/blood toolchain (v0.0.23)
+        run: |
+          set -euo pipefail
+          BLOOD_VERSION="0.0.23"
+          BLOOD_SHA256="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+          BLOOD_DIR="$HOME/.blood/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.blood/bin"
+          if [ ! -x "$BLOOD_DIR/blood" ]; then
+            mkdir -p "$BLOOD_DIR"
+            ARCHIVE="/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$ARCHIVE"
+            echo "${BLOOD_SHA256}  ${ARCHIVE}" | sha256sum -c -
+            tar -xzf "$ARCHIVE" -C "$BLOOD_DIR"
+            rm -f "$ARCHIVE"
+          fi
+          ln -sf "$BLOOD_DIR/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
       - name: Build ichor compiler and benchmark runner (release)
         run: cargo build --release -p ichor-cli -p ichor-bench-runner
 
       - name: Run benchmark runner unit and integration tests
-        run: cargo test -p ichor-bench-runner
+        run: |
+          cargo test -p ichor-bench-runner
+          python3 -m unittest -v bench/test_bench.py
 
       - name: Run paired runtime benchmarks and check regression gate
         env:
-          THRESHOLD_PCT: ${{ inputs.threshold_pct || vars.BENCHMARK_THRESHOLD_PCT || '10' }}
-          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '5' }}
-          WARMUP: ${{ inputs.warmup || '2' }}
-          SAMPLES: ${{ inputs.samples || '7' }}
+          THRESHOLD_PCT: ${{ inputs.threshold_pct || vars.BENCHMARK_THRESHOLD_PCT || '5' }}
+          WORKLOAD_THRESHOLD_PCT: ${{ inputs.workload_threshold_pct || vars.BENCHMARK_WORKLOAD_THRESHOLD_PCT || '7' }}
+          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '3' }}
+          WARMUP: ${{ inputs.warmup || '3' }}
+          SAMPLES: ${{ inputs.samples || '11' }}
         run: |
           mkdir -p artifacts
+          run_micro_gate() {
+            ./target/release/ichor-bench-runner run \
+              --workloads-dir benchmarks/workloads \
+              --ichor-bin ./target/release/ichor \
+              --ichor-backend llvm \
+              --blood-bin "$HOME/.blood/bin/blood" \
+              --require-blood \
+              --warmup "$WARMUP" \
+              --samples "$SAMPLES" \
+              --output-json artifacts/runtime-benchmark-report.json \
+              --markdown-summary artifacts/runtime-benchmark-summary.md \
+              --baseline benchmarks/baseline.json \
+              --threshold-pct "$THRESHOLD_PCT" \
+              --workload-threshold-pct "$WORKLOAD_THRESHOLD_PCT" \
+              --noise-margin-pct "$NOISE_MARGIN_PCT" \
+              --fail-on-regression
+          }
           set +e
-          ./target/release/ichor-bench-runner run \
-            --workloads-dir benchmarks/workloads \
-            --workloads alloc_bench,fib_rec,mem_copy,sieve,sum_loop,vec_fma \
-            --ichor-bin ./target/release/ichor \
-            --ichor-backend llvm \
-            --warmup "$WARMUP" \
-            --samples "$SAMPLES" \
-            --output-json artifacts/runtime-benchmark-report.json \
-            --markdown-summary artifacts/runtime-benchmark-summary.md \
-            --baseline benchmarks/baseline.json \
-            --threshold-pct "$THRESHOLD_PCT" \
-            --noise-margin-pct "$NOISE_MARGIN_PCT" \
-            --fail-on-regression
+          run_micro_gate
           STATUS=$?
+          if [ "$STATUS" -ne 0 ]; then
+            echo "Initial microbenchmark gate failed (exit=$STATUS); running 1 confirmation pass to rule out transient shared-runner jitter..."
+            run_micro_gate
+            STATUS=$?
+          fi
           set -e
           if [ -f artifacts/runtime-benchmark-summary.md ]; then
             cat artifacts/runtime-benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$STATUS"
+
+      - name: Run domain benchmark suites and check regression gate
+        env:
+          NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '3' }}
+        run: |
+          mkdir -p artifacts
+          set +e
+          python3 bench/runner.py \
+            --manifest bench/manifest.json \
+            --ichor-bin ./target/release/ichor \
+            --blood-bin "$HOME/.blood/bin/blood" \
+            --require-blood \
+            --baseline bench/baseline.json \
+            --noise-margin-pct "$NOISE_MARGIN_PCT" \
+            --json-out artifacts/domain-benchmark-report.json \
+            --md-out artifacts/domain-benchmark-summary.md
+          STATUS=$?
+          set -e
+          if [ -f artifacts/domain-benchmark-summary.md ]; then
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
+            cat artifacts/domain-benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$STATUS"
 
@@ -89,4 +155,6 @@ jobs:
           path: |
             artifacts/runtime-benchmark-report.json
             artifacts/runtime-benchmark-summary.md
+            artifacts/domain-benchmark-report.json
+            artifacts/domain-benchmark-summary.md
           retention-days: 90

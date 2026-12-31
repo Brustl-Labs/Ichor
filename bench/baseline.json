@@ -1,0 +1,827 @@
+{
+  "schema_version": "1.0.0",
+  "timestamp_utc": "2026-12-31T14:44:11.671788+00:00",
+  "manifest_path": "bench/manifest.json",
+  "hardware": {
+    "os": "Linux",
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "kernel": "6.18.65",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cpu_count": 4,
+    "memory_total_kb": 8149632,
+    "python_version": "3.12.16"
+  },
+  "cpu_pinning": {
+    "requested_core": 0,
+    "taskset_used": true,
+    "warnings": []
+  },
+  "config": {
+    "warmup_iters": 2,
+    "abba_blocks": 5,
+    "bootstrap_resamples": 2000,
+    "bootstrap_seed": 20260101,
+    "competitors": [
+      "rust",
+      "blood"
+    ]
+  },
+  "toolchains": {
+    "ichor": {
+      "binary": "/app/Ichor/target/release/ichor",
+      "available": true,
+      "locked_version": "0.1.0",
+      "detected_version": "0.1.0",
+      "raw_version": "ichor 0.1.0",
+      "lock_matched": true,
+      "enforcement": "warn"
+    },
+    "rust": {
+      "binary": "/opt/cargo/bin/rustc",
+      "available": true,
+      "locked_version": "1.100.1",
+      "detected_version": "1.100.1",
+      "raw_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "lock_matched": true,
+      "enforcement": "warn"
+    },
+    "blood": {
+      "binary": "/home/jules/.blood/blood",
+      "available": true,
+      "locked_version": "0.0.23",
+      "detected_version": "0.0.23",
+      "raw_version": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
+      "lock_matched": true,
+      "enforcement": "warn"
+    }
+  },
+  "suites": [
+    {
+      "id": "hash_agg_1brc",
+      "name": "1BRC-Style Hash Table Aggregation & Sort",
+      "domain": "data_structures_aggregation",
+      "status": "ready",
+      "dataset": {
+        "id": "stations_1brc_v1",
+        "path": "bench/datasets/stations_1brc_v1.csv",
+        "seed": 1001,
+        "sha256": "c008755d5b849f5255a80b88702388b862edede7c36b6152359ef6fd8984e2fe"
+      },
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "expected_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+        "all_passed": true
+      },
+      "abba_schedule": [
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "abba_sequences": {
+        "rust": [
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor"
+        ],
+        "blood": [
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor"
+        ]
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.ichor",
+          "runtime": {
+            "n": 20,
+            "median_ms": 13.5105,
+            "p95_ms": 14.007,
+            "mean_ms": 13.5644,
+            "min_ms": 13.3011,
+            "max_ms": 14.6723,
+            "iqr_ms": 0.182,
+            "ci95_ms": [
+              13.4091,
+              13.5729
+            ]
+          },
+          "samples_ms": [
+            13.3011,
+            13.972,
+            13.6749,
+            13.5716,
+            13.3344,
+            13.5318,
+            13.7335,
+            13.5942,
+            14.6723,
+            13.5638,
+            13.4022,
+            13.4905,
+            13.5306,
+            13.382,
+            13.3054,
+            13.452,
+            13.4758,
+            13.5741,
+            13.3101,
+            13.416
+          ],
+          "parity": {
+            "suite_id": "hash_agg_1brc",
+            "target": "ichor",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "actual_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "output_bytes": 14,
+            "passed": true
+          }
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.rs",
+          "runtime": {
+            "n": 10,
+            "median_ms": 13.7541,
+            "p95_ms": 14.2469,
+            "mean_ms": 13.7968,
+            "min_ms": 13.4683,
+            "max_ms": 14.2675,
+            "iqr_ms": 0.3262,
+            "ci95_ms": [
+              13.5562,
+              14.0424
+            ]
+          },
+          "samples_ms": [
+            13.8869,
+            13.6342,
+            14.2217,
+            13.8632,
+            14.2675,
+            13.5179,
+            13.5562,
+            13.4683,
+            13.907,
+            13.645
+          ],
+          "parity": {
+            "suite_id": "hash_agg_1brc",
+            "target": "rust",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "actual_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "output_bytes": 14,
+            "passed": true
+          }
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/hash_agg_1brc/main.blood",
+          "runtime": {
+            "n": 10,
+            "median_ms": 13.2234,
+            "p95_ms": 14.7231,
+            "mean_ms": 13.4997,
+            "min_ms": 13.0552,
+            "max_ms": 15.5475,
+            "iqr_ms": 0.3024,
+            "ci95_ms": [
+              13.1207,
+              13.4813
+            ]
+          },
+          "samples_ms": [
+            13.1996,
+            13.7154,
+            13.3715,
+            13.1158,
+            13.0552,
+            13.2473,
+            13.1682,
+            13.4561,
+            15.5475,
+            13.1207
+          ],
+          "parity": {
+            "suite_id": "hash_agg_1brc",
+            "target": "blood",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "actual_digest": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366",
+            "output_bytes": 14,
+            "passed": true
+          }
+        }
+      },
+      "comparisons": [
+        {
+          "competitor": "rust",
+          "ichor_median_ms": 13.5829,
+          "competitor_median_ms": 13.7541,
+          "speedup_ratio": 1.0126,
+          "speedup_ci95": [
+            0.9913,
+            1.032
+          ],
+          "winner": "tie"
+        },
+        {
+          "competitor": "blood",
+          "ichor_median_ms": 13.434,
+          "competitor_median_ms": 13.2234,
+          "speedup_ratio": 0.9843,
+          "speedup_ci95": [
+            0.9754,
+            1.0048
+          ],
+          "winner": "tie"
+        }
+      ],
+      "regression_gate": {
+        "max_regression_pct": 5.0,
+        "baseline_median_ms": null,
+        "observed_regression_pct": null,
+        "passed": true,
+        "status": "no_baseline"
+      }
+    },
+    {
+      "id": "stream_log_scan",
+      "name": "Zero-Copy Structured CLI Log Stream Scanner",
+      "domain": "zero_copy_io_streaming",
+      "status": "ready",
+      "dataset": {
+        "id": "cli_logs_v1",
+        "path": "bench/datasets/cli_logs_v1.log",
+        "seed": 2002,
+        "sha256": "2b868dedf3f42e629843dd45cde663fdd5905391c741435c96f90edda9be44cb"
+      },
+      "parity": {
+        "method": "crc32",
+        "source": "stdout",
+        "expected_digest": "b15aa60e",
+        "all_passed": true
+      },
+      "abba_schedule": [
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "abba_sequences": {
+        "rust": [
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor"
+        ],
+        "blood": [
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor"
+        ]
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.ichor",
+          "runtime": {
+            "n": 20,
+            "median_ms": 29.9683,
+            "p95_ms": 31.4484,
+            "mean_ms": 30.2947,
+            "min_ms": 29.7061,
+            "max_ms": 31.5805,
+            "iqr_ms": 0.6296,
+            "ci95_ms": [
+              29.8872,
+              30.4723
+            ]
+          },
+          "samples_ms": [
+            29.8115,
+            29.8357,
+            31.5805,
+            29.9613,
+            30.4503,
+            31.1892,
+            29.9027,
+            29.9069,
+            29.8594,
+            30.5141,
+            31.4414,
+            31.2997,
+            29.8731,
+            30.2148,
+            29.8256,
+            29.7061,
+            29.9752,
+            30.4944,
+            29.9013,
+            30.1515
+          ],
+          "parity": {
+            "suite_id": "stream_log_scan",
+            "target": "ichor",
+            "method": "crc32",
+            "source": "stdout",
+            "expected_digest": "b15aa60e",
+            "actual_digest": "b15aa60e",
+            "output_bytes": 51,
+            "passed": true
+          }
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.rs",
+          "runtime": {
+            "n": 10,
+            "median_ms": 17.4745,
+            "p95_ms": 17.759,
+            "mean_ms": 17.4401,
+            "min_ms": 17.0629,
+            "max_ms": 17.851,
+            "iqr_ms": 0.2174,
+            "ci95_ms": [
+              17.272,
+              17.5614
+            ]
+          },
+          "samples_ms": [
+            17.0629,
+            17.851,
+            17.6466,
+            17.4658,
+            17.5395,
+            17.0783,
+            17.2729,
+            17.4729,
+            17.5353,
+            17.4762
+          ],
+          "parity": {
+            "suite_id": "stream_log_scan",
+            "target": "rust",
+            "method": "crc32",
+            "source": "stdout",
+            "expected_digest": "b15aa60e",
+            "actual_digest": "b15aa60e",
+            "output_bytes": 51,
+            "passed": true
+          }
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/stream_log_scan/main.blood",
+          "runtime": {
+            "n": 10,
+            "median_ms": 17.4777,
+            "p95_ms": 17.8663,
+            "mean_ms": 17.4703,
+            "min_ms": 17.0749,
+            "max_ms": 18.0863,
+            "iqr_ms": 0.1744,
+            "ci95_ms": [
+              17.284,
+              17.57
+            ]
+          },
+          "samples_ms": [
+            17.465,
+            17.126,
+            17.0749,
+            18.0863,
+            17.4956,
+            17.442,
+            17.4903,
+            17.5975,
+            17.57,
+            17.3553
+          ],
+          "parity": {
+            "suite_id": "stream_log_scan",
+            "target": "blood",
+            "method": "crc32",
+            "source": "stdout",
+            "expected_digest": "b15aa60e",
+            "actual_digest": "b15aa60e",
+            "output_bytes": 51,
+            "passed": true
+          }
+        }
+      },
+      "comparisons": [
+        {
+          "competitor": "rust",
+          "ichor_median_ms": 29.9341,
+          "competitor_median_ms": 17.4745,
+          "speedup_ratio": 0.5838,
+          "speedup_ci95": [
+            0.5669,
+            0.5869
+          ],
+          "winner": "rust"
+        },
+        {
+          "competitor": "blood",
+          "ichor_median_ms": 30.0633,
+          "competitor_median_ms": 17.4777,
+          "speedup_ratio": 0.5814,
+          "speedup_ci95": [
+            0.5675,
+            0.5866
+          ],
+          "winner": "blood"
+        }
+      ],
+      "regression_gate": {
+        "max_regression_pct": 5.0,
+        "baseline_median_ms": null,
+        "observed_regression_pct": null,
+        "passed": true,
+        "status": "no_baseline"
+      }
+    },
+    {
+      "id": "async_work_scheduler",
+      "name": "Lightweight Work-Stealing Task Scheduler",
+      "domain": "lightweight_concurrency_async",
+      "status": "pending",
+      "status_reason": "Ichor lightweight async/task scheduler runtime is not yet implemented in the compiler; Rust multi-threaded reference baseline is ready.",
+      "dataset_id": "task_graph_v1",
+      "targets": {
+        "ichor": {
+          "status": "pending",
+          "source": "bench/workloads/async_work_scheduler/main.ichor"
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/async_work_scheduler/main.rs"
+        },
+        "blood": {
+          "status": "pending",
+          "source": "bench/workloads/async_work_scheduler/main.blood"
+        }
+      }
+    },
+    {
+      "id": "arena_tree_walk",
+      "name": "Arena Pool Allocation & Tree DFS Traversal",
+      "domain": "memory_alloc_traversal",
+      "status": "ready",
+      "dataset": {
+        "id": "arena_graph_v1",
+        "path": "bench/datasets/arena_graph_v1.txt",
+        "seed": 4004,
+        "sha256": "a8cc34c028d598ebfd89de0f9edfcfecb43a82d0800cb4f30a31863aaf996ab3"
+      },
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "expected_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+        "all_passed": true
+      },
+      "abba_schedule": [
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A",
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "abba_sequences": {
+        "rust": [
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor",
+          "ichor",
+          "rust",
+          "rust",
+          "ichor"
+        ],
+        "blood": [
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor",
+          "ichor",
+          "blood",
+          "blood",
+          "ichor"
+        ]
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.ichor",
+          "runtime": {
+            "n": 20,
+            "median_ms": 6.0826,
+            "p95_ms": 6.7943,
+            "mean_ms": 6.1779,
+            "min_ms": 5.8101,
+            "max_ms": 6.9022,
+            "iqr_ms": 0.252,
+            "ci95_ms": [
+              6.0066,
+              6.1854
+            ]
+          },
+          "samples_ms": [
+            5.8101,
+            5.9188,
+            5.9398,
+            6.1064,
+            5.9382,
+            6.7887,
+            6.0158,
+            6.0909,
+            6.0747,
+            6.0488,
+            6.1616,
+            6.3263,
+            6.9022,
+            6.0905,
+            6.4944,
+            5.9539,
+            6.6492,
+            6.2092,
+            6.0407,
+            5.9973
+          ],
+          "parity": {
+            "suite_id": "arena_tree_walk",
+            "target": "ichor",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "actual_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "output_bytes": 19,
+            "passed": true
+          }
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.rs",
+          "runtime": {
+            "n": 10,
+            "median_ms": 6.576,
+            "p95_ms": 6.7994,
+            "mean_ms": 6.6109,
+            "min_ms": 6.4659,
+            "max_ms": 6.807,
+            "iqr_ms": 0.1591,
+            "ci95_ms": [
+              6.5176,
+              6.705
+            ]
+          },
+          "samples_ms": [
+            6.5084,
+            6.4659,
+            6.5549,
+            6.5444,
+            6.6184,
+            6.5176,
+            6.5971,
+            6.79,
+            6.705,
+            6.807
+          ],
+          "parity": {
+            "suite_id": "arena_tree_walk",
+            "target": "rust",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "actual_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "output_bytes": 19,
+            "passed": true
+          }
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/arena_tree_walk/main.blood",
+          "runtime": {
+            "n": 10,
+            "median_ms": 5.8858,
+            "p95_ms": 6.6182,
+            "mean_ms": 6.0092,
+            "min_ms": 5.6997,
+            "max_ms": 6.9763,
+            "iqr_ms": 0.2693,
+            "ci95_ms": [
+              5.7991,
+              6.1511
+            ]
+          },
+          "samples_ms": [
+            5.8777,
+            6.1511,
+            6.1805,
+            6.9763,
+            5.8749,
+            5.7991,
+            5.8939,
+            5.6997,
+            5.8958,
+            5.7427
+          ],
+          "parity": {
+            "suite_id": "arena_tree_walk",
+            "target": "blood",
+            "method": "sha256",
+            "source": "stdout",
+            "expected_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "actual_digest": "6ce36eb2c2d033f5464ad5b215ce450de3599e1321243ca94823df9231f14a86",
+            "output_bytes": 19,
+            "passed": true
+          }
+        }
+      },
+      "comparisons": [
+        {
+          "competitor": "rust",
+          "ichor_median_ms": 6.0323,
+          "competitor_median_ms": 6.576,
+          "speedup_ratio": 1.0901,
+          "speedup_ci95": [
+            1.0744,
+            1.1217
+          ],
+          "winner": "ichor"
+        },
+        {
+          "competitor": "blood",
+          "ichor_median_ms": 6.1854,
+          "competitor_median_ms": 5.8858,
+          "speedup_ratio": 0.9516,
+          "speedup_ci95": [
+            0.9046,
+            0.9966
+          ],
+          "winner": "blood"
+        }
+      ],
+      "regression_gate": {
+        "max_regression_pct": 5.0,
+        "baseline_median_ms": null,
+        "observed_regression_pct": null,
+        "passed": true,
+        "status": "no_baseline"
+      }
+    }
+  ],
+  "summary": {
+    "suites_ready": 3,
+    "geomean_ichor_vs_rust": 1.157749,
+    "geomean_ichor_vs_blood": 1.224594
+  },
+  "overall_regression_passed": true
+}

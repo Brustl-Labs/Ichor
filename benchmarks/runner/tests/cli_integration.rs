@@ -478,3 +478,110 @@ fn test_baseline_compare_exits_nonzero_on_simulated_regression() {
         stdout
     );
 }
+
+#[test]
+fn test_require_blood_fails_when_blood_unavailable() {
+    let tmp = TempDir::new("require_blood");
+    let wl_dir = tmp.path.join("workloads");
+    fs::create_dir_all(&wl_dir).unwrap();
+    create_sample_workloads(&wl_dir);
+
+    let mock_ichor = tmp.path.join("mock_ichor");
+    create_mock_ichor(&mock_ichor);
+
+    let output = Command::new(runner_bin())
+        .args([
+            "run",
+            "--workloads-dir",
+            wl_dir.to_str().unwrap(),
+            "--ichor-bin",
+            mock_ichor.to_str().unwrap(),
+            "--blood-bin",
+            "none",
+            "--require-blood",
+            "--warmup",
+            "0",
+            "--samples",
+            "1",
+        ])
+        .output()
+        .expect("run ichor-bench-runner");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when --require-blood is set and blood is unavailable"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--require-blood"),
+        "expected --require-blood error message, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_compare_single_workload_regression_fails_with_passing_geomean() {
+    let tmp = TempDir::new("compare_wl_gate");
+    let base_path = tmp.path.join("baseline.json");
+    let cur_path = tmp.path.join("current.json");
+    let md_path = tmp.path.join("summary.md");
+
+    let base_json = r#"{
+  "schema_version": "1.0.0",
+  "summary": {
+    "geomean_ichor_vs_rust": 1.0000,
+    "geomean_ichor_vs_blood": 0.9000
+  },
+  "workloads": [
+    { "name": "sum_loop", "ratios": { "ichor_vs_rust": 1.0000 } },
+    { "name": "vec_fma", "ratios": { "ichor_vs_rust": 1.0000 } }
+  ]
+}"#;
+    let cur_json = r#"{
+  "schema_version": "1.0.0",
+  "summary": {
+    "geomean_ichor_vs_rust": 1.0200,
+    "geomean_ichor_vs_blood": 0.9000
+  },
+  "workloads": [
+    { "name": "sum_loop", "ratios": { "ichor_vs_rust": 1.1500 } },
+    { "name": "vec_fma", "ratios": { "ichor_vs_rust": 0.9000 } }
+  ]
+}"#;
+
+    fs::write(&base_path, base_json).unwrap();
+    fs::write(&cur_path, cur_json).unwrap();
+
+    let out = Command::new(runner_bin())
+        .args([
+            "compare",
+            "--baseline",
+            base_path.to_str().unwrap(),
+            "--current",
+            cur_path.to_str().unwrap(),
+            "--threshold-pct",
+            "5",
+            "--workload-threshold-pct",
+            "7",
+            "--noise-margin-pct",
+            "3",
+            "--markdown-summary",
+            md_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run compare with workload threshold");
+
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when sum_loop regresses +15% (> 7% + 3%)"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[REGRESSION] sum_loop"));
+    assert!(stdout.contains("[PASS] vec_fma"));
+    assert!(stdout.contains("Overall gate: FAIL"));
+
+    let md = fs::read_to_string(&md_path).expect("read markdown summary");
+    assert!(md.contains("Per-Workload Regression Checks"));
+    assert!(md.contains("| `sum_loop` |"));
+    assert!(md.contains("| FAIL |"));
+}

@@ -1,6 +1,6 @@
 namespace bench
 
-fn copy_buf(dst: Vec<i64>, src: Vec<i64>) {
+fn copy_buf(mut dst: Vec<i64>, src: Vec<i64>) {
     let i: i64 = 0
     while i < 8192 {
         dst[i.to_u64()] = src[i.to_u64()]
@@ -32,10 +32,10 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     while iter < 8000 {
         let idx1: i64 = iter & 8191
         a[idx1.to_u64()] = (a[idx1.to_u64()] + iter) & 65535
-        copy_buf(b, a)
+        copy_buf(mut b, a)
         let idx2: i64 = (iter + 7) & 8191
         b[idx2.to_u64()] = (b[idx2.to_u64()] ^ 255) & 65535
-        copy_buf(a, b)
+        copy_buf(mut a, b)
         acc = (acc + a[idx1.to_u64()]) & 2147483647
         iter += 1
     }
