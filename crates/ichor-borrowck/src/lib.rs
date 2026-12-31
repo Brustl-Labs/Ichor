@@ -2029,7 +2029,7 @@ impl<'a> BorrowChecker<'a> {
                 s.params.iter().map(|(_, _, t)| t.clone()).collect(),
             )
         } else if let Some((_, info)) = self.find_var(callee) {
-            if let Type::FnPtr { params, ret, .. } = &info.ty {
+            if let Type::FnPtr { params, ret, .. } | Type::Closure { params, ret, .. } = &info.ty {
                 (self.type_contains_ref(ret), params.clone())
             } else {
                 (false, Vec::new())
@@ -2436,7 +2436,7 @@ impl<'a> BorrowChecker<'a> {
 
         self.check_expr(callee, false);
         let callee_ty = self.expr_types.get(&callee.key()).cloned();
-        if let Some(Type::FnPtr { params, ret, .. }) = callee_ty {
+        if let Some(Type::FnPtr { params, ret, .. } | Type::Closure { params, ret, .. }) = callee_ty {
             let returns_ref = self.type_contains_ref(&ret);
             let mut temp_holders: Vec<(String, bool)> = Vec::new();
             let mut returned_origins = BTreeSet::new();

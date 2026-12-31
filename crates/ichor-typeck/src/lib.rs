@@ -79,6 +79,12 @@ pub enum Type {
         is_unsafe: bool,
         is_extern: bool,
     },
+    Closure {
+        params: Vec<Type>,
+        ret: Box<Type>,
+        effects: Vec<String>,
+        captures: Box<Vec<(String, Type)>>,
+    },
     TypeParam(String),
     Ref { mutable: bool, inner: Box<Type> },
     RawPtr { mutable: bool, inner: Box<Type> },
@@ -114,6 +120,7 @@ impl Type {
             Type::Ref { mutable: false, .. } => true,
             Type::Array { elem, .. } => elem.is_copy(),
             Type::Tuple(elems) => elems.iter().all(|e| e.is_copy()),
+            Type::Closure { captures, .. } => captures.is_empty(),
             Type::Box(_)
             | Type::Struct(_)
             | Type::Enum(_)
@@ -257,6 +264,37 @@ impl fmt::Display for Type {
                         f,
                         "{}({}) -> {} needs {}",
                         prefix,
+                        s.join(", "),
+                        ret,
+                        effects.join(", ")
+                    )
+                }
+            }
+            Type::Closure {
+                params,
+                ret,
+                effects,
+                captures,
+            } => {
+                let s: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                if captures.is_empty() {
+                    if effects.is_empty() {
+                        write!(f, "fn({}) -> {}", s.join(", "), ret)
+                    } else {
+                        write!(
+                            f,
+                            "fn({}) -> {} needs {}",
+                            s.join(", "),
+                            ret,
+                            effects.join(", ")
+                        )
+                    }
+                } else if effects.is_empty() {
+                    write!(f, "closure({}) -> {}", s.join(", "), ret)
+                } else {
+                    write!(
+                        f,
+                        "closure({}) -> {} needs {}",
                         s.join(", "),
                         ret,
                         effects.join(", ")
@@ -795,6 +833,37 @@ fn mangle_resolved_type(ty: &Type) -> String {
             }
             s
         }
+        Type::Closure {
+            params,
+            ret,
+            effects,
+            captures,
+        } => {
+            let mut s = "closure".to_string();
+            for p in params {
+                s.push('_');
+                s.push_str(&mangle_resolved_type(p));
+            }
+            s.push_str("_to_");
+            s.push_str(&mangle_resolved_type(ret));
+            if !effects.is_empty() {
+                s.push_str("_needs");
+                for ef in effects {
+                    s.push('_');
+                    s.push_str(ef);
+                }
+            }
+            if !captures.is_empty() {
+                s.push_str("_cap");
+                for (cname, cty) in captures.iter() {
+                    s.push('_');
+                    s.push_str(cname);
+                    s.push('_');
+                    s.push_str(&mangle_resolved_type(cty));
+                }
+            }
+            s
+        }
         Type::Error => "err".to_string(),
     }
 }
@@ -892,7 +961,51 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
             let expected_allows_unsafe = *u2 || *ext2;
             (!actual_requires_unsafe || expected_allows_unsafe)
                 && p1.len() == p2.len()
-                && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(x, y))
+                && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(y, x))
+                && types_compatible(r1, r2)
+                && e1.iter().all(|eff| e2.contains(eff))
+        }
+        (
+            Type::Closure {
+                params: p1,
+                ret: r1,
+                effects: e1,
+                captures,
+            },
+            Type::FnPtr {
+                params: p2,
+                ret: r2,
+                effects: e2,
+                ..
+            },
+        ) => {
+            captures.is_empty()
+                && p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(y, x))
+                && types_compatible(r1, r2)
+                && e1.iter().all(|eff| e2.contains(eff))
+        }
+        (
+            Type::Closure {
+                params: p1,
+                ret: r1,
+                effects: e1,
+                captures: c1,
+            },
+            Type::Closure {
+                params: p2,
+                ret: r2,
+                effects: e2,
+                captures: c2,
+            },
+        ) => {
+            c1.len() == c2.len()
+                && c1
+                    .iter()
+                    .zip(c2.iter())
+                    .all(|((n1, t1), (n2, t2))| n1 == n2 && types_compatible(t1, t2))
+                && p1.len() == p2.len()
+                && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(y, x))
                 && types_compatible(r1, r2)
                 && e1.iter().all(|eff| e2.contains(eff))
         }
@@ -948,6 +1061,22 @@ fn subst_type_params(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             is_unsafe: *is_unsafe,
             is_extern: *is_extern,
         },
+        Type::Closure {
+            params,
+            ret,
+            effects,
+            captures,
+        } => Type::Closure {
+            params: params.iter().map(|p| subst_type_params(p, subst)).collect(),
+            ret: Box::new(subst_type_params(ret, subst)),
+            effects: effects.clone(),
+            captures: Box::new(
+                captures
+                    .iter()
+                    .map(|(n, t)| (n.clone(), subst_type_params(t, subst)))
+                    .collect(),
+            ),
+        },
         other => other.clone(),
     }
 }
@@ -984,6 +1113,28 @@ fn infer_type_params(pattern: &Type, concrete: &Type, out: &mut HashMap<String, 
                 ..
             },
             Type::FnPtr {
+                params: p2,
+                ret: r2,
+                ..
+            }
+            | Type::Closure {
+                params: p2,
+                ret: r2,
+                ..
+            },
+        )
+        | (
+            Type::Closure {
+                params: p1,
+                ret: r1,
+                ..
+            },
+            Type::Closure {
+                params: p2,
+                ret: r2,
+                ..
+            }
+            | Type::FnPtr {
                 params: p2,
                 ret: r2,
                 ..
@@ -3098,6 +3249,7 @@ struct FnChecker<'a> {
     assoc_types: HashMap<String, Type>,
     current_fails: Vec<Type>,
     available_effects: std::collections::HashSet<String>,
+    provided_effect_handlers: HashMap<String, (Type, Span)>,
     closure_effect_collector: Option<Vec<String>>,
     in_try_depth: usize,
     expected_return: Type,
@@ -3166,6 +3318,7 @@ impl<'a> FnChecker<'a> {
             assoc_types: HashMap::new(),
             current_fails,
             available_effects,
+            provided_effect_handlers: HashMap::new(),
             closure_effect_collector: None,
             in_try_depth: 0,
             expected_return,
@@ -4171,14 +4324,24 @@ impl<'a> FnChecker<'a> {
             } => self.check_call(callee, type_args, args, expected, expr.span),
             ExprKind::CallExpr { callee, args } => {
                 let callee_ty = self.check_expr(callee, None);
-                match callee_ty {
+                let callable = match callee_ty {
                     Type::FnPtr {
                         params,
                         ret,
                         effects,
                         is_unsafe,
                         is_extern,
-                    } => {
+                    } => Ok((params, ret, effects, is_unsafe, is_extern)),
+                    Type::Closure {
+                        params,
+                        ret,
+                        effects,
+                        ..
+                    } => Ok((params, ret, effects, false, false)),
+                    other => Err(other),
+                };
+                match callable {
+                    Ok((params, ret, effects, is_unsafe, is_extern)) => {
                         if is_extern && self.unsafe_depth == 0 {
                             self.errors.push(
                                 Diagnostic::error(
@@ -4245,13 +4408,13 @@ impl<'a> FnChecker<'a> {
                         }
                         *ret
                     }
-                    Type::Error => {
+                    Err(Type::Error) => {
                         for a in args {
                             self.check_expr(a, None);
                         }
                         Type::Error
                     }
-                    other => {
+                    Err(other) => {
                         for a in args {
                             self.check_expr(a, None);
                         }
@@ -4835,9 +4998,23 @@ impl<'a> FnChecker<'a> {
                         params: ep,
                         ret: er,
                         ..
+                    })
+                    | Some(Type::Closure {
+                        params: ep,
+                        ret: er,
+                        ..
                     }) => Some((ep.as_slice(), er.as_ref())),
                     _ => None,
                 };
+                let mut bound_params: std::collections::HashSet<String> =
+                    params.iter().map(|(n, _)| n.clone()).collect();
+                let mut captured_names: Vec<String> = Vec::new();
+                collect_closure_captures_expr(body, &mut bound_params, &self.scopes, &mut captured_names);
+                let captures: Vec<(String, Type)> = captured_names
+                    .into_iter()
+                    .filter_map(|name| self.lookup(&name).map(|ty| (name, ty)))
+                    .collect();
+
                 self.scopes.push(HashMap::new());
                 let mut param_tys = Vec::new();
                 for (i, (pname, opt_ty)) in params.iter().enumerate() {
@@ -4856,8 +5033,9 @@ impl<'a> FnChecker<'a> {
                 }
                 let exp_ret = exp_fn.map(|(_, er)| er.clone());
                 // Do NOT inherit enclosing `provide` / `needs` effects silently:
-                // infer required effects from the closure body and attach them to `Type::FnPtr`.
+                // infer required effects from the closure body and attach them to `Type::Closure`.
                 let prev_effects = std::mem::take(&mut self.available_effects);
+                let prev_provided = std::mem::take(&mut self.provided_effect_handlers);
                 let prev_collector = self.closure_effect_collector.replace(Vec::new());
                 let prev_unsafe_depth = self.unsafe_depth;
                 self.unsafe_depth = 0;
@@ -4870,13 +5048,13 @@ impl<'a> FnChecker<'a> {
                     .unwrap_or_default();
                 self.closure_effect_collector = prev_collector;
                 self.available_effects = prev_effects;
+                self.provided_effect_handlers = prev_provided;
                 self.scopes.pop();
-                Type::FnPtr {
+                Type::Closure {
                     params: param_tys,
                     ret: Box::new(exp_ret.unwrap_or(body_ty)),
                     effects: collected,
-                    is_unsafe: false,
-                    is_extern: false,
+                    captures: Box::new(captures),
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -5117,6 +5295,7 @@ impl<'a> FnChecker<'a> {
             }
             ExprKind::Provide { bindings, body } => {
                 let prev_effects = self.available_effects.clone();
+                let prev_provided = self.provided_effect_handlers.clone();
                 for (eff_path, binding_expr) in bindings {
                     let handler_ty = self.check_expr(binding_expr, None);
                     if let Some(eff_name) = eff_path.last() {
@@ -5149,10 +5328,13 @@ impl<'a> FnChecker<'a> {
                             }
                         }
                         self.available_effects.insert(eff_name.clone());
+                        self.provided_effect_handlers
+                            .insert(eff_name.clone(), (handler_ty, binding_expr.span));
                     }
                 }
                 let body_ty = self.check_block(body, expected);
                 self.available_effects = prev_effects;
+                self.provided_effect_handlers = prev_provided;
                 body_ty
             }
         };
@@ -7099,6 +7281,7 @@ impl<'a> FnChecker<'a> {
                             {
                                 for eff in &worker_needs {
                                     if is_scoped {
+                                        let had_effect = self.available_effects.contains(eff);
                                         self.require_effect(
                                             eff,
                                             format!(
@@ -7107,6 +7290,100 @@ impl<'a> FnChecker<'a> {
                                             ),
                                             args[0].span,
                                         );
+                                        if had_effect && self.check_concurrency_bounds {
+                                            if let Some((handler_ty, handler_span)) =
+                                                self.provided_effect_handlers.get(eff).cloned()
+                                            {
+                                                if !handler_ty.is_error() {
+                                                    let empty_enums = HashMap::new();
+                                                    let empty_sg = HashMap::new();
+                                                    let cctx = ConcurrencyCtx {
+                                                        structs: self.structs,
+                                                        enums: self
+                                                            .env
+                                                            .map(|e| &e.enums)
+                                                            .unwrap_or(&empty_enums),
+                                                        trait_impls: self.trait_impls,
+                                                        struct_generics: self
+                                                            .env
+                                                            .map(|e| &e.struct_generics)
+                                                            .unwrap_or(&empty_sg),
+                                                        type_param_bounds: &self.type_param_bounds,
+                                                    };
+                                                    if let Err(mut violation) =
+                                                        check_type_sync(&handler_ty, &cctx)
+                                                    {
+                                                        if violation.field_span.is_none() {
+                                                            violation.field_span =
+                                                                Some(handler_span);
+                                                        }
+                                                        self.errors.push(
+                                                            build_trait_violation_diagnostic(
+                                                                "spawn_scoped",
+                                                                &handler_ty,
+                                                                &violation,
+                                                                args[0].span,
+                                                            ),
+                                                        );
+                                                    }
+                                                    if let Some(hname) =
+                                                        extract_handler_type_name(&handler_ty)
+                                                    {
+                                                        if let Some(impl_methods) = self.env.and_then(
+                                                            |e| {
+                                                                e.effect_impls
+                                                                    .get(&(hname.clone(), eff.clone()))
+                                                            },
+                                                        ) {
+                                                            let mut mut_ops: Vec<&str> = impl_methods
+                                                                .iter()
+                                                                .filter(|(_, m)| m.self_mutable)
+                                                                .map(|(op, _)| op.as_str())
+                                                                .collect();
+                                                            mut_ops.sort_unstable();
+                                                            if let Some(op_name) = mut_ops.first() {
+                                                                self.errors.push(
+                                                                    Diagnostic::error(
+                                                                        "E0606",
+                                                                        format!(
+                                                                            "cannot share effect `{}` handler `{}` across `spawn_scoped` tasks: operation `{}` requires `&mut self`",
+                                                                            eff, hname, op_name
+                                                                        ),
+                                                                        args[0].span,
+                                                                    )
+                                                                    .with_secondary_span(
+                                                                        handler_span,
+                                                                        format!(
+                                                                            "effect `{}` is provided by `{}` here",
+                                                                            eff, hname
+                                                                        ),
+                                                                    )
+                                                                    .with_note(
+                                                                        "use `&self` with interior synchronization (`Mutex`, `RwLock`, or `AtomicI64`) for effect handlers shared across `spawn_scoped` tasks",
+                                                                        None,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                self.errors.push(
+                                                    Diagnostic::error(
+                                                        "E0602",
+                                                        format!(
+                                                            "cannot share abstract effect `{}` across `spawn_scoped` tasks: concrete handler cannot be proven `Sync` and read-only (`&self`)",
+                                                            eff
+                                                        ),
+                                                        args[0].span,
+                                                    )
+                                                    .with_note(
+                                                        "provide a concrete `Sync` read-only handler via `provide` before entering `scope`",
+                                                        None,
+                                                    ),
+                                                );
+                                            }
+                                        }
                                     } else {
                                         self.errors.push(Diagnostic::error(
                                             "E0500",
@@ -7184,7 +7461,10 @@ impl<'a> FnChecker<'a> {
                 };
                 let actual_arg_ty = self.check_expr(&args[1], expected_param_ty.as_ref());
                 if let Some(ref exp_ty) = expected_param_ty {
-                    if !actual_arg_ty.is_error() && !exp_ty.is_error() && &actual_arg_ty != exp_ty {
+                    if !actual_arg_ty.is_error()
+                        && !exp_ty.is_error()
+                        && !types_compatible(&actual_arg_ty, exp_ty)
+                    {
                         self.errors.push(Diagnostic::error(
                             "E0226",
                             format!(
@@ -7536,14 +7816,23 @@ impl<'a> FnChecker<'a> {
         }
 
         // Check local closure / FnPtr variable call
-        if let Some(Type::FnPtr {
-            params,
-            ret,
-            effects,
-            is_unsafe,
-            is_extern,
-        }) = self.lookup(callee)
-        {
+        let local_callable = match self.lookup(callee) {
+            Some(Type::FnPtr {
+                params,
+                ret,
+                effects,
+                is_unsafe,
+                is_extern,
+            }) => Some((params, ret, effects, is_unsafe, is_extern)),
+            Some(Type::Closure {
+                params,
+                ret,
+                effects,
+                ..
+            }) => Some((params, ret, effects, false, false)),
+            _ => None,
+        };
+        if let Some((params, ret, effects, is_unsafe, is_extern)) = local_callable {
             if is_extern && self.unsafe_depth == 0 {
                 self.errors.push(
                     Diagnostic::error(
@@ -8329,7 +8618,7 @@ impl<'a> FnChecker<'a> {
                         let mapped_elem = args
                             .first()
                             .map(|a| match self.check_expr(a, Some(&fn_hint)) {
-                                Type::FnPtr { ret, .. } => *ret,
+                                Type::FnPtr { ret, .. } | Type::Closure { ret, .. } => *ret,
                                 other => other,
                             })
                             .unwrap_or(elem);
@@ -8484,6 +8773,264 @@ impl<'a> FnChecker<'a> {
                 ));
             }
         }
+    }
+}
+
+fn collect_pattern_binding_names(pat: &Pattern, bound: &mut std::collections::HashSet<String>) {
+    match &pat.kind {
+        PatternKind::Wildcard
+        | PatternKind::IntLit(_)
+        | PatternKind::FloatLit(_)
+        | PatternKind::CharLit(_)
+        | PatternKind::StringLit(_)
+        | PatternKind::BoolLit(_)
+        | PatternKind::Range { .. }
+        | PatternKind::Path(_) => {}
+        PatternKind::Binding { name, .. } => {
+            bound.insert(name.clone());
+        }
+        PatternKind::Or(pats) | PatternKind::Tuple(pats) | PatternKind::Slice(pats) => {
+            for p in pats {
+                collect_pattern_binding_names(p, bound);
+            }
+        }
+        PatternKind::TupleVariant { fields, .. } => {
+            for p in fields {
+                collect_pattern_binding_names(p, bound);
+            }
+        }
+        PatternKind::StructVariant { fields, .. } => {
+            for (fname, opt_p) in fields {
+                if let Some(p) = opt_p {
+                    collect_pattern_binding_names(p, bound);
+                } else {
+                    bound.insert(fname.clone());
+                }
+            }
+        }
+    }
+}
+
+fn scope_contains_var(scopes: &[HashMap<String, Type>], name: &str) -> bool {
+    scopes.iter().rev().any(|s| s.contains_key(name))
+}
+
+fn record_captured_var(
+    name: &str,
+    bound: &std::collections::HashSet<String>,
+    outer_scopes: &[HashMap<String, Type>],
+    out: &mut Vec<String>,
+) {
+    if !bound.contains(name)
+        && scope_contains_var(outer_scopes, name)
+        && !out.iter().any(|existing| existing == name)
+    {
+        out.push(name.to_string());
+    }
+}
+
+fn collect_closure_captures_expr(
+    expr: &Expr,
+    bound: &mut std::collections::HashSet<String>,
+    outer_scopes: &[HashMap<String, Type>],
+    out: &mut Vec<String>,
+) {
+    match &expr.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Error => {}
+        ExprKind::Ident(n) => record_captured_var(n, bound, outer_scopes, out),
+        ExprKind::PathExpr(segs) => {
+            if segs.len() == 1 {
+                record_captured_var(&segs[0], bound, outer_scopes, out);
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Borrow { expr: inner, .. }
+        | ExprKind::Move(inner)
+        | ExprKind::MutArg(inner)
+        | ExprKind::Deref(inner)
+        | ExprKind::FieldAccess { base: inner, .. }
+        | ExprKind::TupleIndex { base: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryOp(inner)
+        | ExprKind::Await(inner) => {
+            collect_closure_captures_expr(inner, bound, outer_scopes, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            collect_closure_captures_expr(lhs, bound, outer_scopes, out);
+            collect_closure_captures_expr(rhs, bound, outer_scopes, out);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            record_captured_var(callee, bound, outer_scopes, out);
+            for a in args {
+                collect_closure_captures_expr(a, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_closure_captures_expr(callee, bound, outer_scopes, out);
+            for a in args {
+                collect_closure_captures_expr(a, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_closure_captures_expr(receiver, bound, outer_scopes, out);
+            for a in args {
+                collect_closure_captures_expr(a, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::PathCall { args, .. }
+        | ExprKind::SimdAssociatedCall { args, .. }
+        | ExprKind::Tuple(args)
+        | ExprKind::ArrayLit(args)
+        | ExprKind::StringInterp { exprs: args, .. } => {
+            for a in args {
+                collect_closure_captures_expr(a, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_closure_captures_expr(v, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    collect_closure_captures_expr(e, bound, outer_scopes, out);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, e) in fs {
+                    collect_closure_captures_expr(e, bound, outer_scopes, out);
+                }
+            }
+        },
+        ExprKind::Closure { params, body } => {
+            let mut inner_bound = bound.clone();
+            for (p, _) in params {
+                inner_bound.insert(p.clone());
+            }
+            collect_closure_captures_expr(body, &mut inner_bound, outer_scopes, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_closure_captures_expr(scrutinee, bound, outer_scopes, out);
+            for arm in arms {
+                let mut arm_bound = bound.clone();
+                collect_pattern_binding_names(&arm.pat, &mut arm_bound);
+                if let Some(g) = &arm.guard {
+                    collect_closure_captures_expr(g, &mut arm_bound, outer_scopes, out);
+                }
+                collect_closure_captures_expr(&arm.body, &mut arm_bound, outer_scopes, out);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_closure_captures_expr(cond, bound, outer_scopes, out);
+            collect_closure_captures_block(then_block, bound, outer_scopes, out);
+            if let Some(eb) = else_branch {
+                collect_closure_captures_expr(eb, bound, outer_scopes, out);
+            }
+        }
+        ExprKind::LoopExpr(b) | ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
+            collect_closure_captures_block(b, bound, outer_scopes, out);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_pat,
+            catch_block,
+        } => {
+            collect_closure_captures_block(try_block, bound, outer_scopes, out);
+            let mut catch_bound = bound.clone();
+            collect_pattern_binding_names(catch_pat, &mut catch_bound);
+            collect_closure_captures_block(catch_block, &catch_bound, outer_scopes, out);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, ex) in bindings {
+                collect_closure_captures_expr(ex, bound, outer_scopes, out);
+            }
+            collect_closure_captures_block(body, bound, outer_scopes, out);
+        }
+    }
+}
+
+fn collect_closure_captures_block(
+    block: &Block,
+    bound: &std::collections::HashSet<String>,
+    outer_scopes: &[HashMap<String, Type>],
+    out: &mut Vec<String>,
+) {
+    let mut inner_bound = bound.clone();
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let { name, init, .. } => {
+                collect_closure_captures_expr(init, &mut inner_bound, outer_scopes, out);
+                inner_bound.insert(name.clone());
+            }
+            StmtKind::LetPat { pat, init, .. } => {
+                collect_closure_captures_expr(init, &mut inner_bound, outer_scopes, out);
+                collect_pattern_binding_names(pat, &mut inner_bound);
+            }
+            StmtKind::Assign { target, value } => {
+                collect_closure_captures_expr(target, &mut inner_bound, outer_scopes, out);
+                collect_closure_captures_expr(value, &mut inner_bound, outer_scopes, out);
+            }
+            StmtKind::Expr(e) => {
+                collect_closure_captures_expr(e, &mut inner_bound, outer_scopes, out);
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                collect_closure_captures_expr(cond, &mut inner_bound, outer_scopes, out);
+                collect_closure_captures_block(then_block, &inner_bound, outer_scopes, out);
+                if let Some(eb) = else_block {
+                    collect_closure_captures_block(eb, &inner_bound, outer_scopes, out);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                collect_closure_captures_expr(cond, &mut inner_bound, outer_scopes, out);
+                collect_closure_captures_block(body, &inner_bound, outer_scopes, out);
+            }
+            StmtKind::For { pat, iter, body } => {
+                collect_closure_captures_expr(iter, &mut inner_bound, outer_scopes, out);
+                let mut loop_bound = inner_bound.clone();
+                collect_pattern_binding_names(pat, &mut loop_bound);
+                collect_closure_captures_block(body, &loop_bound, outer_scopes, out);
+            }
+            StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                collect_closure_captures_block(body, &inner_bound, outer_scopes, out);
+            }
+            StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
+                collect_closure_captures_expr(e, &mut inner_bound, outer_scopes, out);
+            }
+            StmtKind::Return(None)
+            | StmtKind::BreakVal(None)
+            | StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Error => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_closure_captures_expr(tail, &mut inner_bound, outer_scopes, out);
     }
 }
 

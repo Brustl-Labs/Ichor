@@ -564,3 +564,138 @@ fn fails_needs_provide_spec_fixture_builds_and_runs() {
         );
     }
 }
+
+#[test]
+fn a4_spawn_scoped_validates_sync_readonly_effects_and_runs_worker() {
+    // 1. &mut self handler rejected with E0606
+    let mut_handler = r#"
+effect Counter {
+    fn inc() -> i64
+}
+struct MyCounter {
+    n: i64,
+}
+impl Counter for MyCounter {
+    fn inc(&mut self) -> i64 {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+fn worker(x: i64) needs Counter {
+    let _ = x;
+    let _ = Counter::inc();
+}
+fn main() {
+    let mut c = MyCounter { n: 0 };
+    provide Counter = c {
+        scope {
+            spawn_scoped(worker, 1);
+        }
+    }
+}
+"#;
+    assert_check_fails_with(
+        mut_handler,
+        "E0606",
+        "spawn_scoped with &mut self effect handler",
+    );
+
+    // 2. !Sync handler rejected with E0602
+    let non_sync_handler = r#"
+effect Config {
+    fn get() -> i64
+}
+struct BadConfig {
+    val: i64,
+}
+impl !Sync for BadConfig {}
+impl Config for BadConfig {
+    fn get(&self) -> i64 {
+        self.val
+    }
+}
+fn worker(x: i64) needs Config {
+    let _ = x;
+    let _ = Config::get();
+}
+fn main() {
+    let cfg = BadConfig { val: 40 };
+    provide Config = cfg {
+        scope {
+            spawn_scoped(worker, 2);
+        }
+    }
+}
+"#;
+    assert_check_fails_with(
+        non_sync_handler,
+        "E0602",
+        "spawn_scoped with !Sync effect handler",
+    );
+
+    // 3. Valid Sync read-only handler emits specialized worker in MIR and executes cleanly
+    let sync_readonly = r#"
+effect Config {
+    fn get() -> i64
+}
+struct MyConfig {
+    val: i64,
+}
+impl Config for MyConfig {
+    fn get(&self) -> i64 {
+        self.val
+    }
+}
+fn worker(x: i64) needs Config {
+    let v = Config::get();
+    println_i64(v + x);
+}
+fn main() -> i64 {
+    let cfg = MyConfig { val: 40 };
+    provide Config = cfg {
+        scope {
+            spawn_scoped(worker, 2);
+        }
+    }
+    0
+}
+"#;
+    assert_check_ok(
+        sync_readonly,
+        "spawn_scoped with Sync read-only effect handler",
+    );
+
+    let mir_opts = CompileOptions {
+        emit: EmitKind::Mir,
+        ..CompileOptions::default()
+    };
+    let mir_res = compile_source(sync_readonly, &mir_opts)
+        .expect("MIR emission for Sync read-only spawn_scoped worker must succeed");
+    let mir_text = mir_res.emitted_text.unwrap_or_default();
+    assert!(
+        mir_text.contains("fn worker__eff__Config_MyConfig("),
+        "expected specialized worker in MIR output, got:\n{}",
+        mir_text
+    );
+    assert!(
+        mir_text.contains("sync_scope_spawn_typed::worker__eff__Config_MyConfig"),
+        "expected specialized sync_scope_spawn_typed call in MIR output, got:\n{}",
+        mir_text
+    );
+
+    for backend in [Backend::C, Backend::Llvm] {
+        let (code, stdout) = compile_and_run(sync_readonly, backend);
+        assert_eq!(
+            code, 0,
+            "Sync read-only spawn_scoped effect worker failed on {:?} (stdout: {})",
+            backend, stdout
+        );
+        assert_eq!(
+            stdout.trim(),
+            "42",
+            "unexpected output from Sync read-only spawn_scoped worker on {:?}",
+            backend
+        );
+    }
+}
+

@@ -55,6 +55,7 @@ fn clif_scalar_type(ty: &Type, ptr_ty: types::Type) -> types::Type {
         | Type::Tuple(_)
         | Type::Slice(_)
         | Type::FnPtr { .. }
+        | Type::Closure { .. }
         | Type::TypeParam(_) => ptr_ty,
         Type::Struct(_) | Type::Array { .. } | Type::Simd { .. } => ptr_ty,
     }

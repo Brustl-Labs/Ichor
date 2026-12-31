@@ -135,6 +135,16 @@ fn check_trait_inner(
         | Type::Simd { .. }
         | Type::Error => Ok(()),
 
+        Type::Closure { captures, .. } => {
+            for (cap_name, cap_ty) in captures.iter() {
+                if let Err(mut v) = check_trait_inner(cap_ty, trait_kind, ctx, visiting) {
+                    v.field_path.push(format!("closure.{}", cap_name));
+                    return Err(v);
+                }
+            }
+            Ok(())
+        }
+
         Type::TypeParam(name) => {
             let has_bound = ctx
                 .type_param_bounds

@@ -391,6 +391,7 @@ pub fn layout_of(ty: &Type, structs: &HashMap<String, StructLayout>) -> TypeLayo
         | Type::RawPtr { .. }
         | Type::Box(_)
         | Type::FnPtr { .. }
+        | Type::Closure { .. }
         | Type::TypeParam(_) => TypeLayout { size: 8, align: 8 },
         Type::I32 | Type::U32 | Type::F32 | Type::Char => TypeLayout { size: 4, align: 4 },
         Type::I16 | Type::U16 => TypeLayout { size: 2, align: 2 },
@@ -475,6 +476,22 @@ pub fn normalize_mir_type(ty: &Type) -> Type {
             effects: effects.clone(),
             is_unsafe: *is_unsafe,
             is_extern: *is_extern,
+        },
+        Type::Closure {
+            params,
+            ret,
+            effects,
+            captures,
+        } => Type::Closure {
+            params: params.iter().map(normalize_mir_type).collect(),
+            ret: Box::new(normalize_mir_type(ret)),
+            effects: effects.clone(),
+            captures: Box::new(
+                captures
+                    .iter()
+                    .map(|(n, t)| (n.clone(), normalize_mir_type(t)))
+                    .collect(),
+            ),
         },
         other => other.clone(),
     }
@@ -2138,13 +2155,15 @@ impl<'a> MirBuilder<'a> {
                                     .get(worker_name)
                                     .is_some_and(|s| s.is_async);
                                 if is_async_worker {
+                                    let (resolved_callee, resolved_args) =
+                                        self.resolve_effectful_call(worker_name, vec![arg_op]);
                                     let frame_ty =
                                         Type::Struct(format!("__AsyncFrame_{}", worker_name));
                                     let frame_tmp = self.alloc_temp(frame_ty);
                                     self.push_stmt(MirStmt::Call {
                                         dest: Some(frame_tmp),
-                                        callee: worker_name.clone(),
-                                        args: vec![arg_op],
+                                        callee: resolved_callee,
+                                        args: resolved_args,
                                     });
                                     self.push_stmt(MirStmt::Call {
                                         dest: None,
@@ -2155,13 +2174,15 @@ impl<'a> MirBuilder<'a> {
                                         ],
                                     });
                                 } else {
+                                    let (resolved_worker, resolved_args) =
+                                        self.resolve_effectful_call(worker_name, vec![arg_op]);
+                                    let mut spawn_args = Vec::with_capacity(1 + resolved_args.len());
+                                    spawn_args.push(Operand::Copy(Place::Local(scope_local)));
+                                    spawn_args.extend(resolved_args);
                                     self.push_stmt(MirStmt::Call {
                                         dest: None,
-                                        callee: format!("sync_scope_spawn_typed::{}", worker_name),
-                                        args: vec![
-                                            Operand::Copy(Place::Local(scope_local)),
-                                            arg_op,
-                                        ],
+                                        callee: format!("sync_scope_spawn_typed::{}", resolved_worker),
+                                        args: spawn_args,
                                     });
                                 }
                             }

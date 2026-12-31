@@ -417,6 +417,7 @@ fn supports_type(
         | Type::F64
         | Type::Str
         | Type::FnPtr { .. }
+        | Type::Closure { .. }
         | Type::RawPtr { .. }
         | Type::Simd { .. }
         | Type::Char

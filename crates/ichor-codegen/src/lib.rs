@@ -537,7 +537,8 @@ fn type_needs_c_backend(ty: &ichor_typeck::Type) -> bool {
     match ty {
         ichor_typeck::Type::RawPtr { .. }
         | ichor_typeck::Type::Str
-        | ichor_typeck::Type::FnPtr { .. } => true,
+        | ichor_typeck::Type::FnPtr { .. }
+        | ichor_typeck::Type::Closure { .. } => true,
         ichor_typeck::Type::Struct(n) if ichor_typeck::Type::is_lock_guard_struct(n) => true,
         ichor_typeck::Type::Ref { inner, .. }
         | ichor_typeck::Type::Box(inner)

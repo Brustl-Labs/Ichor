@@ -1,0 +1,16 @@
+// category: data-race
+// description: Closure capturing an impl !Send struct cannot cross chan_send boundary
+// expect-error: E0601
+// expect-substring: ns
+
+struct NotSend {
+    val: i64,
+}
+
+impl !Send for NotSend {}
+
+fn main() {
+    let ns = NotSend { val: 1 };
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, || -> i64 { ns.val });
+}

@@ -355,10 +355,15 @@ pub fn generate_c_cgus(
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
     let extern_names: HashSet<String> = mir.extern_fns.iter().map(|e| e.name.clone()).collect();
-    let mut fn_param_tys: HashMap<String, Type> = HashMap::new();
+    let mut fn_param_tys: HashMap<String, Vec<Type>> = HashMap::new();
     for func in &mir.functions {
-        if let Some(&pid) = func.params.first() {
-            fn_param_tys.insert(func.name.clone(), func.locals[pid].ty.clone());
+        let ptys: Vec<Type> = func
+            .params
+            .iter()
+            .map(|&pid| func.locals[pid].ty.clone())
+            .collect();
+        if !ptys.is_empty() {
+            fn_param_tys.insert(func.name.clone(), ptys);
         }
     }
 
@@ -432,17 +437,42 @@ pub fn generate_c_cgus(
                         .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"));
                     if let Some(wname) = worker {
                         if emitted_tramps.insert(wname.to_string()) {
-                            if let Some(pty) = fn_param_tys.get(wname) {
-                                let cty = c_type(pty);
-                                let _ = writeln!(
-                                    hdr,
-                                    "static __attribute__((unused)) void* __ichor_tramp_{}(void* __raw) {{",
-                                    wname
-                                );
-                                let _ = writeln!(hdr, "    {} __val = *({}*)__raw;", cty, cty);
-                                hdr.push_str("    free(__raw);\n");
-                                let _ = writeln!(hdr, "    ichor_fn_{}(__val);", wname);
-                                hdr.push_str("    return NULL;\n}\n\n");
+                            if let Some(ptys) = fn_param_tys.get(wname) {
+                                if ptys.len() == 1 {
+                                    let cty = c_type(&ptys[0]);
+                                    let _ = writeln!(
+                                        hdr,
+                                        "static __attribute__((unused)) void* __ichor_tramp_{}(void* __raw) {{",
+                                        wname
+                                    );
+                                    let _ = writeln!(hdr, "    {} __val = *({}*)__raw;", cty, cty);
+                                    hdr.push_str("    free(__raw);\n");
+                                    let _ = writeln!(hdr, "    ichor_fn_{}(__val);", wname);
+                                    hdr.push_str("    return NULL;\n}\n\n");
+                                } else if ptys.len() > 1 {
+                                    let _ = writeln!(hdr, "typedef struct {{");
+                                    for (idx, pty) in ptys.iter().enumerate() {
+                                        let _ = writeln!(hdr, "    {} f{};", c_type(pty), idx);
+                                    }
+                                    let _ = writeln!(hdr, "}} __ichor_tramp_args_{};", wname);
+                                    let _ = writeln!(
+                                        hdr,
+                                        "static __attribute__((unused)) void* __ichor_tramp_{}(void* __raw) {{",
+                                        wname
+                                    );
+                                    let _ = writeln!(
+                                        hdr,
+                                        "    __ichor_tramp_args_{} __args = *(__ichor_tramp_args_{}*)__raw;",
+                                        wname, wname
+                                    );
+                                    hdr.push_str("    free(__raw);\n");
+                                    let arg_list = (0..ptys.len())
+                                        .map(|idx| format!("__args.f{}", idx))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let _ = writeln!(hdr, "    ichor_fn_{}({});", wname, arg_list);
+                                    hdr.push_str("    return NULL;\n}\n\n");
+                                }
                             }
                         }
                     }
@@ -906,10 +936,15 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     out.push('\n');
 
     // Emit typed pthread trampolines for `spawn_scoped` and `spawn_detached`
-    let mut fn_param_tys: HashMap<String, Type> = HashMap::new();
+    let mut fn_param_tys: HashMap<String, Vec<Type>> = HashMap::new();
     for func in &mir.functions {
-        if let Some(&pid) = func.params.first() {
-            fn_param_tys.insert(func.name.clone(), func.locals[pid].ty.clone());
+        let ptys: Vec<Type> = func
+            .params
+            .iter()
+            .map(|&pid| func.locals[pid].ty.clone())
+            .collect();
+        if !ptys.is_empty() {
+            fn_param_tys.insert(func.name.clone(), ptys);
         }
     }
     let mut emitted_tramps = std::collections::HashSet::new();
@@ -923,17 +958,42 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
                         .or_else(|| callee.strip_prefix("sync_detached_spawn_typed::"));
                     if let Some(wname) = worker {
                         if emitted_tramps.insert(wname.to_string()) {
-                            if let Some(pty) = fn_param_tys.get(wname) {
-                                let cty = c_type(pty);
-                                let _ = writeln!(
-                                    out,
-                                    "static void* __ichor_tramp_{}(void* __raw) {{",
-                                    wname
-                                );
-                                let _ = writeln!(out, "    {} __val = *({}*)__raw;", cty, cty);
-                                out.push_str("    free(__raw);\n");
-                                let _ = writeln!(out, "    ichor_fn_{}(__val);", wname);
-                                out.push_str("    return NULL;\n}\n\n");
+                            if let Some(ptys) = fn_param_tys.get(wname) {
+                                if ptys.len() == 1 {
+                                    let cty = c_type(&ptys[0]);
+                                    let _ = writeln!(
+                                        out,
+                                        "static void* __ichor_tramp_{}(void* __raw) {{",
+                                        wname
+                                    );
+                                    let _ = writeln!(out, "    {} __val = *({}*)__raw;", cty, cty);
+                                    out.push_str("    free(__raw);\n");
+                                    let _ = writeln!(out, "    ichor_fn_{}(__val);", wname);
+                                    out.push_str("    return NULL;\n}\n\n");
+                                } else if ptys.len() > 1 {
+                                    let _ = writeln!(out, "typedef struct {{");
+                                    for (idx, pty) in ptys.iter().enumerate() {
+                                        let _ = writeln!(out, "    {} f{};", c_type(pty), idx);
+                                    }
+                                    let _ = writeln!(out, "}} __ichor_tramp_args_{};", wname);
+                                    let _ = writeln!(
+                                        out,
+                                        "static void* __ichor_tramp_{}(void* __raw) {{",
+                                        wname
+                                    );
+                                    let _ = writeln!(
+                                        out,
+                                        "    __ichor_tramp_args_{} __args = *(__ichor_tramp_args_{}*)__raw;",
+                                        wname, wname
+                                    );
+                                    out.push_str("    free(__raw);\n");
+                                    let arg_list = (0..ptys.len())
+                                        .map(|idx| format!("__args.f{}", idx))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let _ = writeln!(out, "    ichor_fn_{}({});", wname, arg_list);
+                                    out.push_str("    return NULL;\n}\n\n");
+                                }
                             }
                         }
                     }
@@ -1095,7 +1155,7 @@ fn mangle_type(ty: &Type) -> String {
         Type::Generic { name, .. } => format!("G_{}", name),
         Type::Tuple(elems) => format!("T_{}", elems.len()),
         Type::Slice(inner) => format!("SL_{}", mangle_type(inner)),
-        Type::FnPtr { .. } => "fnptr".into(),
+        Type::FnPtr { .. } | Type::Closure { .. } => "fnptr".into(),
         Type::TypeParam(p) => format!("TP_{}", p),
         Type::Ref { mutable: false, inner } => format!("R_{}", mangle_type(inner)),
         Type::Ref { mutable: true, inner } => format!("RM_{}", mangle_type(inner)),
@@ -1128,7 +1188,7 @@ fn c_type(ty: &Type) -> String {
         Type::Str => "ichor_str_t".into(),
         Type::Unit | Type::Never | Type::Error => "uint8_t".into(),
         Type::Struct(s) | Type::Enum(s) => format!("ichor_struct_{}", s),
-        Type::FnPtr { .. } => "uintptr_t".into(),
+        Type::FnPtr { .. } | Type::Closure { .. } => "uintptr_t".into(),
         Type::Generic { .. }
         | Type::Tuple(_)
         | Type::Slice(_)
@@ -1182,7 +1242,7 @@ fn emit_fn_body(
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
-    fn_param_tys: &HashMap<String, Type>,
+    fn_param_tys: &HashMap<String, Vec<Type>>,
     overflow_checks: bool,
 ) {
     emit_fn_sig(out, func);
@@ -1354,7 +1414,7 @@ fn emit_stmt(
     func: &MirFunction,
     structs: &HashMap<String, StructInfo>,
     extern_names: &std::collections::HashSet<String>,
-    fn_param_tys: &HashMap<String, Type>,
+    fn_param_tys: &HashMap<String, Vec<Type>>,
     overflow_checks: bool,
 ) {
     match stmt {
@@ -1436,9 +1496,9 @@ fn emit_stmt(
                 return;
             }
             if let Some(wname) = callee.strip_prefix("sync_scope_spawn_typed::") {
-                if args.len() == 2 {
-                    if let Some(pty) = fn_param_tys.get(wname) {
-                        let cty = c_type(pty);
+                if let Some(ptys) = fn_param_tys.get(wname) {
+                    if ptys.len() == 1 && args.len() == 2 {
+                        let cty = c_type(&ptys[0]);
                         let _ = writeln!(
                             out,
                             "    {{ {}* __sbox = ({}*)malloc(sizeof({})); *__sbox = {}; ichor_sync_scope_spawn({}, __ichor_tramp_{}, (void*)__sbox); }}",
@@ -1449,23 +1509,45 @@ fn emit_stmt(
                             emit_operand(&args[0]),
                             wname
                         );
+                    } else if ptys.len() > 1 && args.len() == 1 + ptys.len() {
+                        let _ = write!(
+                            out,
+                            "    {{ __ichor_tramp_args_{}* __sbox = (__ichor_tramp_args_{}*)malloc(sizeof(__ichor_tramp_args_{}));",
+                            wname, wname, wname
+                        );
+                        for idx in 0..ptys.len() {
+                            let _ = write!(
+                                out,
+                                " __sbox->f{} = {};",
+                                idx,
+                                emit_operand(&args[1 + idx])
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            " ichor_sync_scope_spawn({}, __ichor_tramp_{}, (void*)__sbox); }}",
+                            emit_operand(&args[0]),
+                            wname
+                        );
                     }
                 }
                 return;
             }
             if let Some(wname) = callee.strip_prefix("sync_detached_spawn_typed::") {
                 if args.len() == 1 {
-                    if let Some(pty) = fn_param_tys.get(wname) {
-                        let cty = c_type(pty);
-                        let _ = writeln!(
-                            out,
-                            "    {{ {}* __dbox = ({}*)malloc(sizeof({})); *__dbox = {}; ichor_sync_thread_spawn_detached(__ichor_tramp_{}, (void*)__dbox); }}",
-                            cty,
-                            cty,
-                            cty,
-                            emit_operand(&args[0]),
-                            wname
-                        );
+                    if let Some(ptys) = fn_param_tys.get(wname) {
+                        if let Some(pty) = ptys.first() {
+                            let cty = c_type(pty);
+                            let _ = writeln!(
+                                out,
+                                "    {{ {}* __dbox = ({}*)malloc(sizeof({})); *__dbox = {}; ichor_sync_thread_spawn_detached(__ichor_tramp_{}, (void*)__dbox); }}",
+                                cty,
+                                cty,
+                                cty,
+                                emit_operand(&args[0]),
+                                wname
+                            );
+                        }
                     }
                 }
                 return;

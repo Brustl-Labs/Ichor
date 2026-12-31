@@ -1,0 +1,15 @@
+// category: data-race
+// description: Closure capturing a raw pointer (*mut i64) cannot cross chan_send boundary
+// expect-error: E0601
+// expect-substring: p
+
+fn main() {
+    let mut x: i64 = 10;
+    // SAFETY-REVIEW: negative compile-fail fixture verifying raw pointer capture is rejected by E0601
+    let p: *mut i64 = unsafe { &mut x as *mut i64 };
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, || -> i64 {
+        let _ = p;
+        1
+    });
+}

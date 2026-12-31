@@ -948,4 +948,161 @@ fn main() {
     );
 }
 
+#[test]
+fn test_closure_captures_and_fnptr_contravariance_soundness() {
+    let write_and_check = |name: &str, src: &str| {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ichor_closure_sound_{}_{}_{}.ichor",
+            name,
+            std::process::id(),
+            id
+        ));
+        std::fs::write(&path, src).expect("write temp probe");
+        let res = check_file(&path);
+        let _ = std::fs::remove_file(&path);
+        res
+    };
+
+    // C1: closure capturing *mut i64 fails E0601 in chan_send, spawn_detached, and spawn_scoped
+    let c1_chan = r#"
+fn main() {
+    let mut x: i64 = 10;
+    // SAFETY-REVIEW: negative test verifying raw pointer closure capture is rejected by E0601
+    let p: *mut i64 = unsafe { &mut x as *mut i64 };
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, || -> i64 { let _ = p; 1 });
+}
+"#;
+    let diags = write_and_check("c1_chan", c1_chan)
+        .expect_err("closure capturing *mut i64 in chan_send must fail check_file");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601" && d.message.contains("p")),
+        "expected E0601 naming captured variable `p`, got:\n{:?}",
+        diags
+    );
+
+    let c1_detached = r#"
+fn worker(f: fn(i64) -> i64) {
+    let _ = f(1);
+}
+fn main() {
+    let mut x: i64 = 10;
+    // SAFETY-REVIEW: negative test verifying raw pointer closure capture is rejected in spawn_detached
+    let p: *mut i64 = unsafe { &mut x as *mut i64 };
+    let c = |n: i64| -> i64 { let _ = p; n + 1 };
+    spawn_detached(worker, c);
+}
+"#;
+    let diags = write_and_check("c1_detached", c1_detached)
+        .expect_err("closure capturing *mut i64 in spawn_detached must fail check_file");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601" && d.message.contains("p")),
+        "expected E0601 naming captured variable `p` in spawn_detached, got:\n{:?}",
+        diags
+    );
+
+    let c1_scoped = r#"
+fn worker(f: fn(i64) -> i64) {
+    let _ = f(1);
+}
+fn main() {
+    let mut x: i64 = 10;
+    // SAFETY-REVIEW: negative test verifying raw pointer closure capture is rejected in spawn_scoped
+    let p: *mut i64 = unsafe { &mut x as *mut i64 };
+    let c = |n: i64| -> i64 { let _ = p; n + 1 };
+    scope {
+        spawn_scoped(worker, c);
+    }
+}
+"#;
+    let diags = write_and_check("c1_scoped", c1_scoped)
+        .expect_err("closure capturing *mut i64 in spawn_scoped must fail check_file");
+    assert!(
+        diags.iter().any(|d| d.code == "E0601" && d.message.contains("p")),
+        "expected E0601 naming captured variable `p` in spawn_scoped, got:\n{:?}",
+        diags
+    );
+
+    // C5: closure capturing impl !Send struct fails E0601
+    let c5 = r#"
+struct NotSend { val: i64 }
+impl !Send for NotSend {}
+fn main() {
+    let ns = NotSend { val: 1 };
+    let ch = sync_chan_unbounded_create();
+    chan_send(ch, || -> i64 { ns.val });
+}
+"#;
+    let diags = write_and_check("c5", c5)
+        .expect_err("closure capturing !Send struct must fail check_file");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E0601" && d.message.contains("ns")),
+        "expected E0601 naming captured variable `ns`, got:\n{:?}",
+        diags
+    );
+
+    // Positive: non-capturing closure coerces to fn(i64) -> i64 and is Send
+    let non_capturing_ok = r#"
+fn worker(f: fn(i64) -> i64) {
+    let _ = f(1);
+}
+fn main() {
+    let c = |n: i64| -> i64 { n + 1 };
+    spawn_detached(worker, c);
+}
+"#;
+    if let Err(diags) = write_and_check("non_capturing_ok", non_capturing_ok) {
+        panic!(
+            "non-capturing closure passed to spawn_detached must succeed, got:\n{}",
+            render_diagnostics("non_capturing_ok.ichor", non_capturing_ok, &diags)
+        );
+    }
+
+    // C2: FnPtr parameter contravariance rejects fn(&mut i64) where fn(&i64) is expected
+    let c2_bad = r#"
+fn mutate(r: &mut i64) {
+    *r = 999;
+}
+fn call_readonly(f: fn(&i64), r: &i64) {
+    f(r);
+}
+fn main() {
+    let x: i64 = 42;
+    call_readonly(mutate, &x);
+}
+"#;
+    let diags = write_and_check("c2_bad", c2_bad)
+        .expect_err("passing fn(&mut i64) where fn(&i64) is expected must fail");
+    assert!(
+        diags.iter().any(|d| d.code == "E0226"),
+        "expected E0226 type mismatch for contravariant FnPtr param, got:\n{:?}",
+        diags
+    );
+
+    // Control: direct &mut i64 -> &i64 argument coercion and fn(&i64) -> fn(&mut i64) still work
+    let c2_ok = r#"
+fn read_only(r: &i64) -> i64 {
+    *r
+}
+fn call_with_mut(f: fn(&mut i64) -> i64, r: &mut i64) -> i64 {
+    f(r)
+}
+fn main() {
+    let mut x: i64 = 42;
+    let _ = read_only(&mut x);
+    let _ = call_with_mut(read_only, &mut x);
+}
+"#;
+    if let Err(diags) = write_and_check("c2_ok", c2_ok) {
+        panic!(
+            "direct &mut -> & coercion and contravariant fn(&i64) -> fn(&mut i64) must succeed, got:\n{}",
+            render_diagnostics("c2_ok.ichor", c2_ok, &diags)
+        );
+    }
+}
+
+
 
