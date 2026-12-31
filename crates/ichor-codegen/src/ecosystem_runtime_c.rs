@@ -107,6 +107,29 @@ pub fn eco_intrinsic_signature(callee: &str) -> Option<(&'static [Type], Type)> 
         // Byte/Text Output Helper (eco_io_*)
         "eco_io_write_stdout" => Some((&[U64, I64], I64)),
 
+        // Dynamic OpenSSL Memory-BIO TLS Bridge (eco_tls_*)
+        "eco_tls_is_available" => Some((&[], Bool)),
+        "eco_tls_ctx_new" => Some((&[I64], U64)),
+        "eco_tls_ctx_free" => Some((&[U64], I64)),
+        "eco_tls_ctx_set_verify" => Some((&[U64, I64], I64)),
+        "eco_tls_ctx_load_ca_file" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_ctx_load_ca_pem" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_ctx_load_cert_key_file" => Some((&[U64, U64, I64, U64, I64], I64)),
+        "eco_tls_ctx_load_cert_key_pem" => Some((&[U64, U64, I64, U64, I64], I64)),
+        "eco_tls_ctx_set_alpn" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_session_new" => Some((&[U64, I64, U64, I64], U64)),
+        "eco_tls_session_free" => Some((&[U64], I64)),
+        "eco_tls_handshake" => Some((&[U64], I64)),
+        "eco_tls_read" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_write" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_shutdown" => Some((&[U64], I64)),
+        "eco_tls_feed_cipher" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_drain_cipher" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_pending_cipher" => Some((&[U64], I64)),
+        "eco_tls_alpn_selected" => Some((&[U64, U64, I64], I64)),
+        "eco_tls_protocol_version" => Some((&[U64], I64)),
+        "eco_tls_peer_sni" => Some((&[U64, U64, I64], I64)),
+
         _ => None,
     }
 }
@@ -409,7 +432,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(header_count, 51, "expected 51 ichor_eco_* declarations");
+        assert_eq!(header_count, 72, "expected 72 ichor_eco_* declarations");
     }
 
     #[test]

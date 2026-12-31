@@ -15,6 +15,7 @@ import std::bytes::bytes;
 import std::encoding::json;
 import std::encoding::protobuf;
 import std::net::tcp;
+import std::net::tls;
 import std::time;
 
 // ============================================================================
@@ -66,8 +67,16 @@ fn h2_err_protocol_error() -> i64 { return 1; }
 fn h2_err_internal_error() -> i64 { return 2; }
 fn h2_err_flow_control_error() -> i64 { return 3; }
 fn h2_err_frame_size_error() -> i64 { return 6; }
+fn h2_err_refused_stream() -> i64 { return 7; }
 fn h2_err_cancel() -> i64 { return 8; }
 fn h2_err_compression_error() -> i64 { return 9; }
+
+fn h2_stream_state_idle() -> i64 { return 0; }
+fn h2_stream_state_open() -> i64 { return 1; }
+fn h2_stream_state_half_closed_local() -> i64 { return 2; }
+fn h2_stream_state_half_closed_remote() -> i64 { return 3; }
+fn h2_stream_state_closed() -> i64 { return 4; }
+fn h2_stream_state_reset() -> i64 { return 5; }
 
 fn h2_setting_header_table_size() -> i64 { return 1; }
 fn h2_setting_enable_push() -> i64 { return 2; }
@@ -1224,6 +1233,7 @@ struct GrpcHeadersView {
     has_grpc_status: bool,
     has_timeout: bool,
     timeout_ms: i64,
+    is_https: bool,
 }
 
 // Parses gRPC `grpc-timeout` header value per gRPC over HTTP/2 spec:
@@ -1328,8 +1338,9 @@ fn grpc_put_content_type_grpc(dst: &mut BytesMut) {
     buf_put_ascii4(&mut *dst, 103, 114, 112, 99); // grpc
 }
 
-fn grpc_encode_request_headers_with_timeout(
+fn grpc_encode_request_headers_scheme_timeout(
     dst: &mut BytesMut,
+    use_https: bool,
     method_path: &Slice,
     authority: &Slice,
     metadata: &Slice,
@@ -1337,8 +1348,12 @@ fn grpc_encode_request_headers_with_timeout(
 ) -> i64 {
     // :method = POST (static index 3)
     if hpack_encode_indexed(&mut *dst, 3) != 0 { return -1; }
-    // :scheme = http (static index 6)
-    if hpack_encode_indexed(&mut *dst, 6) != 0 { return -1; }
+    // :scheme = https (static index 7) or http (static index 6)
+    let mut scheme_idx = 6;
+    if use_https {
+        scheme_idx = 7;
+    }
+    if hpack_encode_indexed(&mut *dst, scheme_idx) != 0 { return -1; }
     // :path = method_path (static name index 4, literal without indexing)
     if hpack_encode_literal_indexed_name(&mut *dst, 4, method_path, false) != 0 { return -1; }
 
@@ -1410,6 +1425,40 @@ fn grpc_encode_request_headers_with_timeout(
         if mrc != 0 { return -1; }
     }
     return 0;
+}
+
+fn grpc_encode_request_headers_with_timeout(
+    dst: &mut BytesMut,
+    method_path: &Slice,
+    authority: &Slice,
+    metadata: &Slice,
+    timeout_ms: i64,
+) -> i64 {
+    return grpc_encode_request_headers_scheme_timeout(
+        &mut *dst,
+        false,
+        method_path,
+        authority,
+        metadata,
+        timeout_ms,
+    );
+}
+
+fn grpc_encode_request_headers_scheme(
+    dst: &mut BytesMut,
+    use_https: bool,
+    method_path: &Slice,
+    authority: &Slice,
+    metadata: &Slice,
+) -> i64 {
+    return grpc_encode_request_headers_scheme_timeout(
+        &mut *dst,
+        use_https,
+        method_path,
+        authority,
+        metadata,
+        0,
+    );
 }
 
 fn grpc_encode_request_headers_ex(
@@ -1544,6 +1593,26 @@ fn grpc_hdr_eq_grpc_timeout(name: &Slice) -> bool {
     return eq;
 }
 
+fn grpc_hdr_eq_scheme(name: &Slice) -> bool {
+    if name.len != 7 { return false; }
+    let mut exp = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut exp.buf, 58, 115, 99, 104); // :sch
+    buf_put_ascii3(&mut exp.buf, 101, 109, 101); // eme
+    let eq = slice_eq(name, &bytes_mut_as_slice(&exp.buf));
+    bytes_mut_free(exp.buf);
+    return eq;
+}
+
+fn grpc_val_eq_https(val: &Slice) -> bool {
+    if val.len != 5 { return false; }
+    let mut exp = bytes_mut_with_capacity(8);
+    buf_put_ascii4(&mut exp.buf, 104, 116, 116, 112); // http
+    bytes_mut_put_u8(&mut exp.buf, 115); // s
+    let eq = slice_eq(val, &bytes_mut_as_slice(&exp.buf));
+    bytes_mut_free(exp.buf);
+    return eq;
+}
+
 fn grpc_hdr_eq_x_grpc_metadata(name: &Slice) -> bool {
     if name.len != 15 { return false; }
     let mut exp = bytes_mut_with_capacity(16);
@@ -1580,6 +1649,7 @@ fn grpc_decode_headers_hpack(
     let mut has_grpc_status = false;
     let mut has_timeout = false;
     let mut timeout_ms = 0;
+    let mut is_https = false;
 
     let mut tmp_n = bytes_mut_with_capacity(64);
     let mut tmp_v = bytes_mut_with_capacity(128);
@@ -1702,6 +1772,8 @@ fn grpc_decode_headers_hpack(
             }
             has_timeout = true;
             timeout_ms = to_opt.value;
+        } else if grpc_hdr_eq_scheme(&ns) {
+            is_https = grpc_val_eq_https(&vs);
         } else if grpc_hdr_eq_x_grpc_metadata(&ns) {
             meta_off = bytes_mut_len(&*arena);
             meta_len = vs.len;
@@ -1736,6 +1808,7 @@ fn grpc_decode_headers_hpack(
         has_grpc_status: has_grpc_status,
         has_timeout: has_timeout,
         timeout_ms: timeout_ms,
+        is_https: is_https,
     };
 }
 
@@ -1752,6 +1825,7 @@ fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
     let mut has_grpc_status = false;
     let mut has_timeout = false;
     let mut timeout_ms = 0;
+    let mut is_https = false;
 
     let mut cur = cursor_new(slice_from_raw(payload.ptr, payload.len));
     let mut ok = true;
@@ -1764,7 +1838,9 @@ fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
         if (fb & 128) != 0 {
             let idx_opt = hpack_decode_int(&mut cur, 7);
             if !idx_opt.found || idx_opt.value <= 0 { ok = false; break; }
-            if idx_opt.value == 8 { http_status = 200; }
+            if idx_opt.value == 6 { is_https = false; }
+            else if idx_opt.value == 7 { is_https = true; }
+            else if idx_opt.value == 8 { http_status = 200; }
             else if idx_opt.value == 12 { http_status = 400; }
             else if idx_opt.value == 13 { http_status = 404; }
             else if idx_opt.value == 14 { http_status = 500; }
@@ -1851,11 +1927,12 @@ fn grpc_decode_headers(payload: &Slice) -> GrpcHeadersView {
         has_grpc_status: has_grpc_status,
         has_timeout: has_timeout,
         timeout_ms: timeout_ms,
+        is_https: is_https,
     };
 }
 
 // ============================================================================
-// RFC 9113 HTTP/2 Connection State Machine (Handshake, Flow Control, Control Frames)
+// RFC 9113 HTTP/2 Connection State Machine (Per-Stream Table, Flow Control, Control Frames)
 // ============================================================================
 
 struct H2Conn {
@@ -1863,39 +1940,48 @@ struct H2Conn {
     peer_max_frame_size: i64,
     peer_header_table_size: i64,
     peer_initial_window_size: i64,
+    local_initial_window_size: i64,
+    local_max_concurrent_streams: i64,
+    peer_max_concurrent_streams: i64,
     conn_send_window: i64,
     conn_recv_window: i64,
-    stream_send_window: i64,
-    stream_recv_window: i64,
+    streams: BytesMut, // 40 bytes per stream: [stream_id, state, send_window, recv_window, rst_error_code]
+    stream_count: i64,
+    active_stream_count: i64,
+    last_rst_stream_id: i64,
+    last_rst_error_code: i64,
     peer_settings_received: bool,
     settings_acked: bool,
     goaway_received: bool,
     goaway_last_stream_id: i64,
     goaway_error_code: i64,
-    rst_stream_id: i64,
-    rst_error_code: i64,
     last_error_code: i64,
     pings_handled: i64,
     decode_tbl: HpackDynTable,
 }
 
 fn h2_conn_new() -> H2Conn {
+    let st = bytes_mut_with_capacity(640);
     return H2Conn {
         local_max_frame_size: h2_default_max_frame_size(),
         peer_max_frame_size: h2_default_max_frame_size(),
         peer_header_table_size: 4096,
         peer_initial_window_size: h2_default_window_size(),
+        local_initial_window_size: h2_default_window_size(),
+        local_max_concurrent_streams: 100,
+        peer_max_concurrent_streams: 100,
         conn_send_window: h2_default_window_size(),
         conn_recv_window: h2_default_window_size(),
-        stream_send_window: h2_default_window_size(),
-        stream_recv_window: h2_default_window_size(),
+        streams: st.buf,
+        stream_count: 0,
+        active_stream_count: 0,
+        last_rst_stream_id: 0,
+        last_rst_error_code: 0,
         peer_settings_received: false,
         settings_acked: false,
         goaway_received: false,
         goaway_last_stream_id: 0,
         goaway_error_code: 0,
-        rst_stream_id: 0,
-        rst_error_code: 0,
         last_error_code: 0,
         pings_handled: 0,
         decode_tbl: hpack_dyn_new(4096),
@@ -1903,7 +1989,211 @@ fn h2_conn_new() -> H2Conn {
 }
 
 fn h2_conn_free(conn: H2Conn) {
+    bytes_mut_free(conn.streams);
     hpack_dyn_free(conn.decode_tbl);
+}
+
+fn h2_stream_is_active_state(st: i64) -> bool {
+    return st == h2_stream_state_open()
+        || st == h2_stream_state_half_closed_local()
+        || st == h2_stream_state_half_closed_remote();
+}
+
+fn h2_conn_stream_find(conn: &H2Conn, stream_id: i64) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let mut i = 0;
+    while i < conn.stream_count {
+        if mem_read_i64(conn.streams.ptr, i * 5) == stream_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn h2_conn_stream_ensure(conn: &mut H2Conn, stream_id: i64) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let existing = h2_conn_stream_find(&*conn, stream_id);
+    if existing >= 0 {
+        return existing;
+    }
+    if bytes_mut_try_reserve(&mut conn.streams, 40) != 0 {
+        return -1;
+    }
+    let slot = conn.stream_count;
+    let base = slot * 5;
+    mem_write_i64(conn.streams.ptr, base + 0, stream_id);
+    mem_write_i64(conn.streams.ptr, base + 1, h2_stream_state_open());
+    mem_write_i64(conn.streams.ptr, base + 2, conn.peer_initial_window_size);
+    mem_write_i64(conn.streams.ptr, base + 3, conn.local_initial_window_size);
+    mem_write_i64(conn.streams.ptr, base + 4, 0);
+    conn.stream_count += 1;
+    conn.active_stream_count += 1;
+    let new_streams_len = conn.stream_count * 40;
+    bytes_mut_set_len(&mut conn.streams, new_streams_len);
+    return slot;
+}
+
+fn h2_conn_stream_set_state(conn: &mut H2Conn, slot: i64, new_state: i64) {
+    let old_state = mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+    let was_active = h2_stream_is_active_state(old_state);
+    let is_active = h2_stream_is_active_state(new_state);
+    if was_active && !is_active {
+        if conn.active_stream_count > 0 {
+            conn.active_stream_count -= 1;
+        }
+    } else if !was_active && is_active {
+        conn.active_stream_count += 1;
+    }
+    mem_write_i64(conn.streams.ptr, slot * 5 + 1, new_state);
+}
+
+fn h2_conn_stream_state(conn: &H2Conn, stream_id: i64) -> i64 {
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot < 0 {
+        return h2_stream_state_idle();
+    }
+    return mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+}
+
+fn h2_conn_stream_send_window(conn: &H2Conn, stream_id: i64) -> i64 {
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot < 0 {
+        return conn.peer_initial_window_size;
+    }
+    return mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+}
+
+fn h2_conn_stream_recv_window(conn: &H2Conn, stream_id: i64) -> i64 {
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot < 0 {
+        return conn.local_initial_window_size;
+    }
+    return mem_read_i64(conn.streams.ptr, slot * 5 + 3);
+}
+
+fn h2_conn_stream_set_send_window(conn: &mut H2Conn, stream_id: i64, win: i64) -> i64 {
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
+    mem_write_i64(conn.streams.ptr, slot * 5 + 2, win);
+    return 0;
+}
+
+fn h2_conn_stream_set_recv_window(conn: &mut H2Conn, stream_id: i64, win: i64) -> i64 {
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
+    mem_write_i64(conn.streams.ptr, slot * 5 + 3, win);
+    return 0;
+}
+
+fn h2_conn_stream_is_reset(conn: &H2Conn, stream_id: i64) -> bool {
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot < 0 {
+        return false;
+    }
+    return mem_read_i64(conn.streams.ptr, slot * 5 + 1) == h2_stream_state_reset();
+}
+
+fn h2_conn_stream_rst_error(conn: &H2Conn, stream_id: i64) -> i64 {
+    let slot = h2_conn_stream_find(conn, stream_id);
+    if slot < 0 {
+        return 0;
+    }
+    return mem_read_i64(conn.streams.ptr, slot * 5 + 4);
+}
+
+fn h2_conn_active_streams(conn: &H2Conn) -> i64 {
+    return conn.active_stream_count;
+}
+
+fn h2_conn_stream_on_recv_headers(conn: &mut H2Conn, stream_id: i64, end_stream: bool) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let existing = h2_conn_stream_find(&*conn, stream_id);
+    if existing < 0 {
+        if conn.local_max_concurrent_streams > 0
+            && conn.active_stream_count >= conn.local_max_concurrent_streams
+        {
+            conn.last_error_code = h2_err_refused_stream();
+            return -2;
+        }
+    }
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
+    if end_stream {
+        let cur_st = mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+        if cur_st == h2_stream_state_half_closed_local() {
+            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+        } else if cur_st == h2_stream_state_open() {
+            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_remote());
+        }
+    }
+    return slot;
+}
+
+fn h2_conn_stream_on_send_headers(conn: &mut H2Conn, stream_id: i64, end_stream: bool) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let existing = h2_conn_stream_find(&*conn, stream_id);
+    if existing < 0 {
+        if conn.peer_max_concurrent_streams > 0
+            && conn.active_stream_count >= conn.peer_max_concurrent_streams
+        {
+            conn.last_error_code = h2_err_refused_stream();
+            return -2;
+        }
+    }
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
+    if end_stream {
+        let cur_st = mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+        if cur_st == h2_stream_state_half_closed_remote() {
+            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+        } else if cur_st == h2_stream_state_open() {
+            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_local());
+        }
+    }
+    return slot;
+}
+
+fn h2_conn_stream_on_recv_end_stream(conn: &mut H2Conn, stream_id: i64) {
+    let slot = h2_conn_stream_find(&*conn, stream_id);
+    if slot < 0 {
+        return;
+    }
+    let cur_st = mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+    if cur_st == h2_stream_state_half_closed_local() {
+        h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+    } else if cur_st == h2_stream_state_open() {
+        h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_remote());
+    }
+}
+
+fn h2_conn_stream_on_send_end_stream(conn: &mut H2Conn, stream_id: i64) {
+    let slot = h2_conn_stream_find(&*conn, stream_id);
+    if slot < 0 {
+        return;
+    }
+    let cur_st = mem_read_i64(conn.streams.ptr, slot * 5 + 1);
+    if cur_st == h2_stream_state_half_closed_remote() {
+        h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_closed());
+    } else if cur_st == h2_stream_state_open() {
+        h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_half_closed_local());
+    }
 }
 
 fn h2_conn_apply_settings(conn: &mut H2Conn, payload: &Slice) -> i64 {
@@ -1926,21 +2216,29 @@ fn h2_conn_apply_settings(conn: &mut H2Conn, payload: &Slice) -> i64 {
                 capped = h2_max_allowed_frame_size();
             }
             conn.peer_max_frame_size = capped;
+        } else if id == h2_setting_max_concurrent_streams() {
+            conn.peer_max_concurrent_streams = val;
         } else if id == h2_setting_initial_window_size() {
             if val < 0 || val > h2_max_window_size() {
                 return -1;
             }
-            // RFC 9113 Section 6.9.2: apply delta to stream send window (may temporarily go negative).
+            // RFC 9113 Section 6.9.2: apply delta to every open / half-closed(remote) stream send window.
             let delta = val - conn.peer_initial_window_size;
-            if delta > 0 && conn.stream_send_window > h2_max_window_size() - delta {
-                conn.last_error_code = h2_err_flow_control_error();
-                return -1;
+            let mut si = 0;
+            while si < conn.stream_count {
+                let st = mem_read_i64(conn.streams.ptr, si * 5 + 1);
+                if st == h2_stream_state_open() || st == h2_stream_state_half_closed_remote() {
+                    let sw = mem_read_i64(conn.streams.ptr, si * 5 + 2);
+                    if delta > 0 && sw > h2_max_window_size() - delta {
+                        conn.last_error_code = h2_err_flow_control_error();
+                        return -1;
+                    }
+                    mem_write_i64(conn.streams.ptr, si * 5 + 2, sw + delta);
+                }
+                si += 1;
             }
-            conn.stream_send_window += delta;
             conn.peer_initial_window_size = val;
         } else if id == h2_setting_header_table_size() {
-            // Peer's SETTINGS_HEADER_TABLE_SIZE configures the peer's decoder (our encoder),
-            // NOT our local decoder table `conn.decode_tbl`.
             conn.peer_header_table_size = val;
         }
         pos += 6;
@@ -1949,9 +2247,10 @@ fn h2_conn_apply_settings(conn: &mut H2Conn, payload: &Slice) -> i64 {
     return 0;
 }
 
-// Handles an incoming HTTP/2 control frame (SETTINGS, PING, WINDOW_UPDATE, GOAWAY, RST_STREAM).
-// Returns 1 if handled as a control frame, 0 if it is a data/headers frame for the caller, -1 on protocol error.
-fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Frame) -> i64 {
+// Applies a control frame's pure state mutations (without sending ACK/PING responses).
+// Returns: 1 = handled (no reply needed), 2 = SETTINGS needs ACK, 3 = PING needs ACK,
+//          0 = application frame (HEADERS/DATA/CONTINUATION), -1 = protocol error.
+fn h2_conn_process_control_state(conn: &mut H2Conn, f: &H2Frame) -> i64 {
     if f.frame_type == h2_frame_settings() {
         if f.stream_id != 0 {
             return -1;
@@ -1964,20 +2263,15 @@ fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Fra
         if h2_conn_apply_settings(&mut *conn, &f.payload) != 0 {
             return -1;
         }
-        if h2_send_settings_ack(stream) <= 0 {
-            return -1;
-        }
-        return 1;
+        return 2;
     }
     if f.frame_type == h2_frame_ping() {
         if f.stream_id != 0 || f.payload.len != 8 {
             return -1;
         }
         if (f.flags & h2_flag_ack()) == 0 {
-            if h2_send_ping(stream, &f.payload, true) <= 0 {
-                return -1;
-            }
             conn.pings_handled += 1;
+            return 3;
         }
         return 1;
     }
@@ -1994,14 +2288,21 @@ fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Fra
         }
         if f.stream_id == 0 {
             if conn.conn_send_window > h2_max_window_size() - inc {
+                conn.last_error_code = h2_err_flow_control_error();
                 return -1;
             }
             conn.conn_send_window += inc;
         } else {
-            if conn.stream_send_window > h2_max_window_size() - inc {
+            let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+            if slot < 0 {
                 return -1;
             }
-            conn.stream_send_window += inc;
+            let sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+            if sw > h2_max_window_size() - inc {
+                conn.last_error_code = h2_err_flow_control_error();
+                return -1;
+            }
+            mem_write_i64(conn.streams.ptr, slot * 5 + 2, sw + inc);
         }
         return 1;
     }
@@ -2030,14 +2331,38 @@ fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Fra
             | (buf_read_u8(f.payload.ptr, 1) << 16)
             | (buf_read_u8(f.payload.ptr, 2) << 8)
             | buf_read_u8(f.payload.ptr, 3);
-        conn.rst_stream_id = f.stream_id;
-        conn.rst_error_code = ec;
+        let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+        if slot >= 0 {
+            h2_conn_stream_set_state(&mut *conn, slot, h2_stream_state_reset());
+            mem_write_i64(conn.streams.ptr, slot * 5 + 4, ec);
+        }
+        conn.last_rst_stream_id = f.stream_id;
+        conn.last_rst_error_code = ec;
         return 1;
     }
     if f.frame_type == h2_frame_priority() {
         return 1;
     }
     return 0;
+}
+
+// Handles an incoming HTTP/2 control frame (SETTINGS, PING, WINDOW_UPDATE, GOAWAY, RST_STREAM).
+// Returns 1 if handled as a control frame, 0 if it is a data/headers frame for the caller, -1 on protocol error.
+fn h2_conn_handle_control_frame(conn: &mut H2Conn, stream: &TcpStream, f: &H2Frame) -> i64 {
+    let rc = h2_conn_process_control_state(&mut *conn, f);
+    if rc == 2 {
+        if h2_send_settings_ack(stream) <= 0 {
+            return -1;
+        }
+        return 1;
+    }
+    if rc == 3 {
+        if h2_send_ping(stream, &f.payload, true) <= 0 {
+            return -1;
+        }
+        return 1;
+    }
+    return rc;
 }
 
 // Reads the next non-control frame (HEADERS or DATA), automatically processing
@@ -2140,6 +2465,15 @@ fn h2_conn_next_app_frame_timeout(
                     return h2_invalid_frame();
                 }
                 let final_payload = bytes_mut_as_slice(&*scratch);
+                let hrc = h2_conn_stream_on_recv_headers(
+                    &mut *conn,
+                    hdr_stream_id,
+                    (hdr_flags & h2_flag_end_stream()) != 0,
+                );
+                if hrc == -2 {
+                    h2_send_rst_stream(stream, hdr_stream_id, h2_err_refused_stream());
+                    return h2_invalid_frame();
+                }
                 return H2Frame {
                     valid: true,
                     frame_type: h2_frame_headers(),
@@ -2148,26 +2482,49 @@ fn h2_conn_next_app_frame_timeout(
                     payload: final_payload,
                 };
             }
-            if f.frame_type == h2_frame_data() && f.payload.len > 0 {
-                let consumed = f.payload.len;
-                conn.conn_recv_window -= consumed;
-                conn.stream_recv_window -= consumed;
-                if conn.conn_recv_window < 0 || conn.stream_recv_window < 0 {
-                    conn.last_error_code = h2_err_flow_control_error();
-                    h2_send_goaway(stream, 0, h2_err_flow_control_error());
+            if f.frame_type == h2_frame_headers() {
+                let hrc = h2_conn_stream_on_recv_headers(
+                    &mut *conn,
+                    f.stream_id,
+                    (f.flags & h2_flag_end_stream()) != 0,
+                );
+                if hrc == -2 {
+                    h2_send_rst_stream(stream, f.stream_id, h2_err_refused_stream());
                     return h2_invalid_frame();
                 }
-                // Replenish connection and stream flow control windows
-                h2_send_window_update(stream, 0, consumed);
-                conn.conn_recv_window += consumed;
-                if f.stream_id > 0 {
-                    h2_send_window_update(stream, f.stream_id, consumed);
-                    conn.stream_recv_window += consumed;
+            }
+            if f.frame_type == h2_frame_data() {
+                if f.payload.len > 0 {
+                    let consumed = f.payload.len;
+                    conn.conn_recv_window -= consumed;
+                    let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+                    let mut srw = conn.local_initial_window_size;
+                    if slot >= 0 {
+                        srw = mem_read_i64(conn.streams.ptr, slot * 5 + 3) - consumed;
+                        mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw);
+                    }
+                    if conn.conn_recv_window < 0 || srw < 0 {
+                        conn.last_error_code = h2_err_flow_control_error();
+                        h2_send_goaway(stream, 0, h2_err_flow_control_error());
+                        return h2_invalid_frame();
+                    }
+                    // Replenish connection and per-stream flow control windows
+                    h2_send_window_update(stream, 0, consumed);
+                    conn.conn_recv_window += consumed;
+                    if f.stream_id > 0 {
+                        h2_send_window_update(stream, f.stream_id, consumed);
+                        if slot >= 0 {
+                            mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw + consumed);
+                        }
+                    }
+                }
+                if (f.flags & h2_flag_end_stream()) != 0 {
+                    h2_conn_stream_on_recv_end_stream(&mut *conn, f.stream_id);
                 }
             }
             return f;
         }
-        if conn.goaway_received || conn.rst_stream_id > 0 {
+        if conn.goaway_received || f.frame_type == h2_frame_rst_stream() {
             return f;
         }
         guard += 1;
@@ -2329,12 +2686,17 @@ fn h2_conn_send_data(
         return sent;
     }
 
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
     let mut offset = 0;
     let mut ctrl_scratch = bytes_mut_with_capacity(256);
     while offset < data.len {
         let mut avail_win = conn.conn_send_window;
-        if conn.stream_send_window < avail_win {
-            avail_win = conn.stream_send_window;
+        let cur_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+        if cur_sw < avail_win {
+            avail_win = cur_sw;
         }
         let mut wait_guard = 0;
         while avail_win <= 0 && wait_guard < 64 {
@@ -2345,13 +2707,14 @@ fn h2_conn_send_data(
                 return -1;
             }
             let handled = h2_conn_handle_control_frame(&mut *conn, stream, &cf);
-            if handled <= 0 || conn.goaway_received || conn.rst_stream_id == stream_id {
+            if handled <= 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
                 bytes_mut_free(ctrl_scratch.buf);
                 return -1;
             }
             avail_win = conn.conn_send_window;
-            if conn.stream_send_window < avail_win {
-                avail_win = conn.stream_send_window;
+            let next_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+            if next_sw < avail_win {
+                avail_win = next_sw;
             }
             wait_guard += 1;
         }
@@ -2387,9 +2750,13 @@ fn h2_conn_send_data(
             return -1;
         }
         conn.conn_send_window -= chunk;
-        conn.stream_send_window -= chunk;
+        let post_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2) - chunk;
+        mem_write_i64(conn.streams.ptr, slot * 5 + 2, post_sw);
         total_wire += sent;
         offset += chunk;
+    }
+    if end_stream {
+        h2_conn_stream_on_send_end_stream(&mut *conn, stream_id);
     }
     bytes_mut_free(ctrl_scratch.buf);
     return total_wire;
@@ -2624,4 +2991,813 @@ fn grpc_server_send_trailers(
     bytes_mut_free(wire.buf);
     bytes_mut_free(tr_buf.buf);
     return sent;
+}
+
+// ============================================================================
+// Unified NetStream (TCP / TLS) Non-Blocking Async HTTP/2 & gRPC Transport
+// ============================================================================
+
+async fn h2_send_preface_async(stream: &NetStream) -> i64 {
+    let mut b = bytes_mut_with_capacity(24);
+    if h2_write_preface(&mut b.buf) != 0 {
+        bytes_mut_free(b.buf);
+        return -1;
+    }
+    let s = bytes_mut_as_slice(&b.buf);
+    let sent = await net_stream_write_all_async(stream, &s);
+    bytes_mut_free(b.buf);
+    return sent;
+}
+
+async fn h2_read_and_verify_preface_async(stream: &NetStream) -> bool {
+    let mut expected = bytes_mut_with_capacity(24);
+    h2_write_preface(&mut expected.buf);
+    let exp_s = bytes_mut_as_slice(&expected.buf);
+
+    let mut actual = bytes_mut_with_capacity(24);
+    let n = await net_stream_read_exact_async(stream, &mut actual.buf, 24);
+    let act_s = bytes_mut_as_slice(&actual.buf);
+    let ok = (n == 24) && slice_eq(&act_s, &exp_s);
+
+    bytes_mut_free(actual.buf);
+    bytes_mut_free(expected.buf);
+    return ok;
+}
+
+async fn h2_read_frame_async_limited(
+    stream: &NetStream,
+    scratch: &mut BytesMut,
+    max_frame_size: i64,
+) -> H2Frame {
+    bytes_mut_clear(&mut *scratch);
+    if (await net_stream_read_exact_async(stream, &mut *scratch, 9)) != 9 {
+        return h2_invalid_frame();
+    }
+    let hdr_s = bytes_mut_as_slice(&*scratch);
+    let len = (buf_read_u8(hdr_s.ptr, 0) << 16)
+        | (buf_read_u8(hdr_s.ptr, 1) << 8)
+        | buf_read_u8(hdr_s.ptr, 2);
+    let ftype = buf_read_u8(hdr_s.ptr, 3);
+    let flags = buf_read_u8(hdr_s.ptr, 4);
+    let sid = ((buf_read_u8(hdr_s.ptr, 5) & 127) << 24)
+        | (buf_read_u8(hdr_s.ptr, 6) << 16)
+        | (buf_read_u8(hdr_s.ptr, 7) << 8)
+        | buf_read_u8(hdr_s.ptr, 8);
+    if len < 0 || len > max_frame_size || len > h2_max_allowed_frame_size() {
+        return h2_invalid_frame();
+    }
+    if len > 0 {
+        if (await net_stream_read_exact_async(stream, &mut *scratch, len)) != len {
+            return h2_invalid_frame();
+        }
+    }
+    let full = bytes_mut_as_slice(&*scratch);
+    let payload = slice_subslice(&full, 9, 9 + len);
+    return H2Frame {
+        valid: true,
+        frame_type: ftype,
+        flags: flags,
+        stream_id: sid,
+        payload: payload,
+    };
+}
+
+async fn h2_send_settings_async(
+    stream: &NetStream,
+    max_frame_size: i64,
+    initial_window_size: i64,
+    max_concurrent_streams: i64,
+) -> i64 {
+    let mut mfs = max_frame_size;
+    if mfs < h2_default_max_frame_size() {
+        mfs = h2_default_max_frame_size();
+    }
+    if mfs > h2_max_allowed_frame_size() {
+        mfs = h2_max_allowed_frame_size();
+    }
+    let mut payload = bytes_mut_with_capacity(24);
+    bytes_mut_put_u16_be(&mut payload.buf, h2_setting_enable_push());
+    bytes_mut_put_u32_be(&mut payload.buf, 0);
+    bytes_mut_put_u16_be(&mut payload.buf, h2_setting_max_frame_size());
+    bytes_mut_put_u32_be(&mut payload.buf, mfs);
+    if initial_window_size > 0 && initial_window_size <= h2_max_window_size() {
+        bytes_mut_put_u16_be(&mut payload.buf, h2_setting_initial_window_size());
+        bytes_mut_put_u32_be(&mut payload.buf, initial_window_size);
+    }
+    if max_concurrent_streams > 0 {
+        bytes_mut_put_u16_be(&mut payload.buf, h2_setting_max_concurrent_streams());
+        bytes_mut_put_u32_be(&mut payload.buf, max_concurrent_streams);
+    }
+    let ps = bytes_mut_as_slice(&payload.buf);
+    let mut wire = bytes_mut_with_capacity(9 + ps.len);
+    h2_write_frame(&mut wire.buf, h2_frame_settings(), h2_flag_none(), 0, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(payload.buf);
+    return sent;
+}
+
+async fn h2_send_settings_ack_async(stream: &NetStream) -> i64 {
+    let empty = slice_empty();
+    let mut wire = bytes_mut_with_capacity(9);
+    h2_write_frame(&mut wire.buf, h2_frame_settings(), h2_flag_ack(), 0, &empty);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    return sent;
+}
+
+async fn h2_send_ping_async(stream: &NetStream, opaque8: &Slice, is_ack: bool) -> i64 {
+    if opaque8.len != 8 {
+        return -1;
+    }
+    let mut flags = h2_flag_none();
+    if is_ack {
+        flags = h2_flag_ack();
+    }
+    let mut wire = bytes_mut_with_capacity(17);
+    h2_write_frame(&mut wire.buf, h2_frame_ping(), flags, 0, opaque8);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    return sent;
+}
+
+async fn h2_send_goaway_async(stream: &NetStream, last_stream_id: i64, error_code: i64) -> i64 {
+    let mut p = bytes_mut_with_capacity(8);
+    bytes_mut_put_u32_be(&mut p.buf, last_stream_id & 2147483647);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(17);
+    h2_write_frame(&mut wire.buf, h2_frame_goaway(), h2_flag_none(), 0, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+async fn h2_send_rst_stream_async(stream: &NetStream, stream_id: i64, error_code: i64) -> i64 {
+    if stream_id <= 0 {
+        return -1;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(13);
+    h2_write_frame(&mut wire.buf, h2_frame_rst_stream(), h2_flag_none(), stream_id, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+async fn h2_send_window_update_async(stream: &NetStream, stream_id: i64, increment: i64) -> i64 {
+    if increment <= 0 || increment > h2_max_window_size() {
+        return -1;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, increment & 2147483647);
+    let ps = bytes_mut_as_slice(&p.buf);
+    let mut wire = bytes_mut_with_capacity(13);
+    h2_write_frame(&mut wire.buf, h2_frame_window_update(), h2_flag_none(), stream_id, &ps);
+    let ws = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &ws);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(p.buf);
+    return sent;
+}
+
+fn h2_append_goaway(wire: &mut BytesMut, last_stream_id: i64, error_code: i64) {
+    let mut p = bytes_mut_with_capacity(8);
+    bytes_mut_put_u32_be(&mut p.buf, last_stream_id & 2147483647);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    h2_write_frame(&mut *wire, h2_frame_goaway(), h2_flag_none(), 0, &ps);
+    bytes_mut_free(p.buf);
+}
+
+fn h2_append_rst_stream(wire: &mut BytesMut, stream_id: i64, error_code: i64) {
+    if stream_id <= 0 {
+        return;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, error_code);
+    let ps = bytes_mut_as_slice(&p.buf);
+    h2_write_frame(&mut *wire, h2_frame_rst_stream(), h2_flag_none(), stream_id, &ps);
+    bytes_mut_free(p.buf);
+}
+
+fn h2_append_window_update(wire: &mut BytesMut, stream_id: i64, increment: i64) {
+    if increment <= 0 || increment > h2_max_window_size() {
+        return;
+    }
+    let mut p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut p.buf, increment & 2147483647);
+    let ps = bytes_mut_as_slice(&p.buf);
+    h2_write_frame(&mut *wire, h2_frame_window_update(), h2_flag_none(), stream_id, &ps);
+    bytes_mut_free(p.buf);
+}
+
+fn h2_append_settings(
+    wire: &mut BytesMut,
+    max_frame_size: i64,
+    initial_window_size: i64,
+    max_concurrent_streams: i64,
+) {
+    let mut p = bytes_mut_with_capacity(24);
+    if max_frame_size >= 16384 && max_frame_size <= 16777215 {
+        bytes_mut_put_u16_be(&mut p.buf, h2_setting_max_frame_size());
+        bytes_mut_put_u32_be(&mut p.buf, max_frame_size);
+    }
+    if initial_window_size >= 0 && initial_window_size <= h2_max_window_size() {
+        bytes_mut_put_u16_be(&mut p.buf, h2_setting_initial_window_size());
+        bytes_mut_put_u32_be(&mut p.buf, initial_window_size);
+    }
+    if max_concurrent_streams > 0 {
+        bytes_mut_put_u16_be(&mut p.buf, h2_setting_max_concurrent_streams());
+        bytes_mut_put_u32_be(&mut p.buf, max_concurrent_streams);
+    }
+    let ps = bytes_mut_as_slice(&p.buf);
+    h2_write_frame(&mut *wire, h2_frame_settings(), h2_flag_none(), 0, &ps);
+    bytes_mut_free(p.buf);
+}
+
+fn h2_conn_encode_control_reply(conn: &mut H2Conn, f: &H2Frame, tx_wire: &mut BytesMut) -> i64 {
+    let rc = h2_conn_process_control_state(&mut *conn, f);
+    if rc == 2 {
+        let empty = slice_empty();
+        h2_write_frame(&mut *tx_wire, h2_frame_settings(), h2_flag_ack(), 0, &empty);
+        return 1;
+    }
+    if rc == 3 {
+        h2_write_frame(&mut *tx_wire, h2_frame_ping(), h2_flag_ack(), 0, &f.payload);
+        return 1;
+    }
+    return rc;
+}
+
+async fn h2_conn_handle_control_frame_async(conn: &mut H2Conn, stream: &NetStream, f: &H2Frame) -> i64 {
+    let mut tx_wire = bytes_mut_with_capacity(32);
+    let rc = h2_conn_encode_control_reply(&mut *conn, f, &mut tx_wire.buf);
+    let tx_s = bytes_mut_as_slice(&tx_wire.buf);
+    if tx_s.len > 0 {
+        let sent = await net_stream_write_all_async(stream, &tx_s);
+        bytes_mut_free(tx_wire.buf);
+        if sent <= 0 {
+            return -1;
+        }
+        return rc;
+    }
+    bytes_mut_free(tx_wire.buf);
+    return rc;
+}
+
+async fn h2_conn_next_app_frame_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    scratch: &mut BytesMut,
+) -> H2Frame {
+    let mut guard = 0;
+    let mut tx_wire = bytes_mut_with_capacity(64);
+    let mut in_cont = false;
+    let mut hdr_stream_id = 0;
+    let mut hdr_flags = 0;
+    let mut hdr_acc = bytes_mut_with_capacity(0);
+    while guard < 128 {
+        bytes_mut_clear(&mut tx_wire.buf);
+        let max_fs = conn.local_max_frame_size;
+        let f = await h2_read_frame_async_limited(stream, &mut *scratch, max_fs);
+        if !f.valid {
+            bytes_mut_free(hdr_acc.buf);
+            bytes_mut_free(tx_wire.buf);
+            return h2_invalid_frame();
+        }
+        if in_cont {
+            if f.frame_type != h2_frame_continuation() || f.stream_id != hdr_stream_id {
+                conn.last_error_code = h2_err_protocol_error();
+                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
+                let tx_s = bytes_mut_as_slice(&tx_wire.buf);
+                let _ = await net_stream_write_all_async(stream, &tx_s);
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+            if bytes_mut_len(&hdr_acc.buf) + f.payload.len > h2_max_allowed_frame_size() {
+                conn.last_error_code = h2_err_frame_size_error();
+                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_frame_size_error());
+                let tx_s = bytes_mut_as_slice(&tx_wire.buf);
+                let _ = await net_stream_write_all_async(stream, &tx_s);
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+            if bytes_mut_put_slice(&mut hdr_acc.buf, &f.payload) != 0 {
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+            if (f.flags & h2_flag_end_headers()) != 0 {
+                bytes_mut_clear(&mut *scratch);
+                let acc_s = bytes_mut_as_slice(&hdr_acc.buf);
+                let copy_rc = bytes_mut_put_slice(&mut *scratch, &acc_s);
+                bytes_mut_free(hdr_acc.buf);
+                if copy_rc != 0 {
+                    bytes_mut_free(tx_wire.buf);
+                    return h2_invalid_frame();
+                }
+                let final_payload = bytes_mut_as_slice(&*scratch);
+                let hrc = h2_conn_stream_on_recv_headers(
+                    &mut *conn,
+                    hdr_stream_id,
+                    (hdr_flags & h2_flag_end_stream()) != 0,
+                );
+                if hrc == -2 {
+                    h2_append_rst_stream(&mut tx_wire.buf, hdr_stream_id, h2_err_refused_stream());
+                    let tx_s = bytes_mut_as_slice(&tx_wire.buf);
+                    let _ = await net_stream_write_all_async(stream, &tx_s);
+                    bytes_mut_free(tx_wire.buf);
+                    return h2_invalid_frame();
+                }
+                bytes_mut_free(tx_wire.buf);
+                return H2Frame {
+                    valid: true,
+                    frame_type: h2_frame_headers(),
+                    flags: hdr_flags,
+                    stream_id: hdr_stream_id,
+                    payload: final_payload,
+                };
+            }
+            guard += 1;
+            continue;
+        }
+
+        let handled = h2_conn_encode_control_reply(&mut *conn, &f, &mut tx_wire.buf);
+        if handled < 0 {
+            bytes_mut_free(hdr_acc.buf);
+            bytes_mut_free(tx_wire.buf);
+            return h2_invalid_frame();
+        }
+        let mut fail_after_tx = false;
+        let mut return_f_after_tx = false;
+        if handled == 0 {
+            if f.frame_type == h2_frame_continuation() {
+                conn.last_error_code = h2_err_protocol_error();
+                h2_append_goaway(&mut tx_wire.buf, 0, h2_err_protocol_error());
+                fail_after_tx = true;
+            } else if f.frame_type == h2_frame_headers() && (f.flags & h2_flag_end_headers()) == 0 {
+                hdr_stream_id = f.stream_id;
+                hdr_flags = (f.flags & 215) | h2_flag_end_headers();
+                let first_blk = h2_headers_frame_block(&f);
+                bytes_mut_free(hdr_acc.buf);
+                hdr_acc = bytes_mut_with_capacity(first_blk.len + 256);
+                if bytes_mut_put_slice(&mut hdr_acc.buf, &first_blk) != 0 {
+                    bytes_mut_free(hdr_acc.buf);
+                    bytes_mut_free(tx_wire.buf);
+                    return h2_invalid_frame();
+                }
+                in_cont = true;
+            } else {
+                if f.frame_type == h2_frame_headers() {
+                    let hrc = h2_conn_stream_on_recv_headers(
+                        &mut *conn,
+                        f.stream_id,
+                        (f.flags & h2_flag_end_stream()) != 0,
+                    );
+                    if hrc == -2 {
+                        h2_append_rst_stream(&mut tx_wire.buf, f.stream_id, h2_err_refused_stream());
+                        fail_after_tx = true;
+                    } else {
+                        return_f_after_tx = true;
+                    }
+                } else if f.frame_type == h2_frame_data() {
+                    if f.payload.len > 0 {
+                        let consumed = f.payload.len;
+                        conn.conn_recv_window -= consumed;
+                        let slot = h2_conn_stream_ensure(&mut *conn, f.stream_id);
+                        let mut srw = conn.local_initial_window_size;
+                        if slot >= 0 {
+                            srw = mem_read_i64(conn.streams.ptr, slot * 5 + 3) - consumed;
+                            mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw);
+                        }
+                        if conn.conn_recv_window < 0 || srw < 0 {
+                            conn.last_error_code = h2_err_flow_control_error();
+                            h2_append_goaway(&mut tx_wire.buf, 0, h2_err_flow_control_error());
+                            fail_after_tx = true;
+                        } else {
+                            h2_append_window_update(&mut tx_wire.buf, 0, consumed);
+                            conn.conn_recv_window += consumed;
+                            if f.stream_id > 0 {
+                                h2_append_window_update(&mut tx_wire.buf, f.stream_id, consumed);
+                                if slot >= 0 {
+                                    mem_write_i64(conn.streams.ptr, slot * 5 + 3, srw + consumed);
+                                }
+                            }
+                            return_f_after_tx = true;
+                        }
+                    } else {
+                        return_f_after_tx = true;
+                    }
+                    if !fail_after_tx && (f.flags & h2_flag_end_stream()) != 0 {
+                        h2_conn_stream_on_recv_end_stream(&mut *conn, f.stream_id);
+                    }
+                } else {
+                    return_f_after_tx = true;
+                }
+            }
+        } else if conn.goaway_received || f.frame_type == h2_frame_rst_stream() {
+            return_f_after_tx = true;
+        }
+
+        let tx_s = bytes_mut_as_slice(&tx_wire.buf);
+        if tx_s.len > 0 {
+            let sent = await net_stream_write_all_async(stream, &tx_s);
+            if sent <= 0 && !fail_after_tx {
+                bytes_mut_free(hdr_acc.buf);
+                bytes_mut_free(tx_wire.buf);
+                return h2_invalid_frame();
+            }
+        }
+        if fail_after_tx {
+            bytes_mut_free(hdr_acc.buf);
+            bytes_mut_free(tx_wire.buf);
+            return h2_invalid_frame();
+        }
+        if return_f_after_tx {
+            bytes_mut_free(hdr_acc.buf);
+            bytes_mut_free(tx_wire.buf);
+            return f;
+        }
+        guard += 1;
+    }
+    bytes_mut_free(hdr_acc.buf);
+    bytes_mut_free(tx_wire.buf);
+    return h2_invalid_frame();
+}
+
+async fn h2_client_handshake_async(conn: &mut H2Conn, stream: &NetStream) -> i64 {
+    let mut tx_wire = bytes_mut_with_capacity(64);
+    h2_write_preface(&mut tx_wire.buf);
+    h2_append_settings(
+        &mut tx_wire.buf,
+        conn.local_max_frame_size,
+        conn.local_initial_window_size,
+        conn.local_max_concurrent_streams,
+    );
+    let init_s = bytes_mut_as_slice(&tx_wire.buf);
+    if (await net_stream_write_all_async(stream, &init_s)) <= 0 {
+        bytes_mut_free(tx_wire.buf);
+        return -1;
+    }
+    let mut scratch = bytes_mut_with_capacity(256);
+    let mut guard = 0;
+    let mut ok = false;
+    while guard < 16 {
+        let max_fs = conn.local_max_frame_size;
+        let f = await h2_read_frame_async_limited(stream, &mut scratch.buf, max_fs);
+        if !f.valid {
+            break;
+        }
+        bytes_mut_clear(&mut tx_wire.buf);
+        let rc = h2_conn_encode_control_reply(&mut *conn, &f, &mut tx_wire.buf);
+        if rc < 0 {
+            break;
+        }
+        let reply_s = bytes_mut_as_slice(&tx_wire.buf);
+        if reply_s.len > 0 {
+            if (await net_stream_write_all_async(stream, &reply_s)) <= 0 {
+                break;
+            }
+        }
+        if conn.peer_settings_received {
+            ok = true;
+            break;
+        }
+        guard += 1;
+    }
+    bytes_mut_free(scratch.buf);
+    bytes_mut_free(tx_wire.buf);
+    if ok { return 0; }
+    return -1;
+}
+
+async fn h2_server_handshake_async(conn: &mut H2Conn, stream: &NetStream) -> i64 {
+    if !(await h2_read_and_verify_preface_async(stream)) {
+        return -1;
+    }
+    let mut tx_wire = bytes_mut_with_capacity(64);
+    h2_append_settings(
+        &mut tx_wire.buf,
+        conn.local_max_frame_size,
+        conn.local_initial_window_size,
+        conn.local_max_concurrent_streams,
+    );
+    let init_s = bytes_mut_as_slice(&tx_wire.buf);
+    if (await net_stream_write_all_async(stream, &init_s)) <= 0 {
+        bytes_mut_free(tx_wire.buf);
+        return -1;
+    }
+    let mut scratch = bytes_mut_with_capacity(256);
+    let mut guard = 0;
+    let mut ok = false;
+    while guard < 16 {
+        let max_fs = conn.local_max_frame_size;
+        let f = await h2_read_frame_async_limited(stream, &mut scratch.buf, max_fs);
+        if !f.valid {
+            break;
+        }
+        bytes_mut_clear(&mut tx_wire.buf);
+        let rc = h2_conn_encode_control_reply(&mut *conn, &f, &mut tx_wire.buf);
+        if rc < 0 {
+            break;
+        }
+        let reply_s = bytes_mut_as_slice(&tx_wire.buf);
+        if reply_s.len > 0 {
+            if (await net_stream_write_all_async(stream, &reply_s)) <= 0 {
+                break;
+            }
+        }
+        if conn.peer_settings_received {
+            ok = true;
+            break;
+        }
+        guard += 1;
+    }
+    bytes_mut_free(scratch.buf);
+    bytes_mut_free(tx_wire.buf);
+    if ok { return 0; }
+    return -1;
+}
+
+async fn h2_conn_send_data_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    data: &Slice,
+    end_stream: bool,
+) -> i64 {
+    let mut total_wire = 0;
+    if data.len == 0 {
+        let mut wire = bytes_mut_with_capacity(16);
+        let mut flags = h2_flag_none();
+        if end_stream {
+            flags = h2_flag_end_stream();
+        }
+        if h2_write_frame(&mut wire.buf, h2_frame_data(), flags, stream_id, data) != 0 {
+            bytes_mut_free(wire.buf);
+            return -1;
+        }
+        let wire_s = bytes_mut_as_slice(&wire.buf);
+        let sent = await net_stream_write_all_async(stream, &wire_s);
+        bytes_mut_free(wire.buf);
+        if sent > 0 && end_stream {
+            h2_conn_stream_on_send_end_stream(&mut *conn, stream_id);
+        }
+        return sent;
+    }
+    let slot = h2_conn_stream_ensure(&mut *conn, stream_id);
+    if slot < 0 {
+        return -1;
+    }
+    let mut offset = 0;
+    let mut ctrl_scratch = bytes_mut_with_capacity(256);
+    let mut tx_wire = bytes_mut_with_capacity(32);
+    while offset < data.len {
+        let mut avail_win = conn.conn_send_window;
+        let cur_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+        if cur_sw < avail_win {
+            avail_win = cur_sw;
+        }
+        let mut wait_guard = 0;
+        while avail_win <= 0 && wait_guard < 64 {
+            let max_fs = conn.local_max_frame_size;
+            let cf = await h2_read_frame_async_limited(stream, &mut ctrl_scratch.buf, max_fs);
+            if !cf.valid {
+                bytes_mut_free(tx_wire.buf);
+                bytes_mut_free(ctrl_scratch.buf);
+                return -1;
+            }
+            bytes_mut_clear(&mut tx_wire.buf);
+            let handled = h2_conn_encode_control_reply(&mut *conn, &cf, &mut tx_wire.buf);
+            let reply_s = bytes_mut_as_slice(&tx_wire.buf);
+            if reply_s.len > 0 {
+                if (await net_stream_write_all_async(stream, &reply_s)) <= 0 {
+                    bytes_mut_free(tx_wire.buf);
+                    bytes_mut_free(ctrl_scratch.buf);
+                    return -1;
+                }
+            }
+            if handled <= 0 || conn.goaway_received || h2_conn_stream_is_reset(&*conn, stream_id) {
+                bytes_mut_free(tx_wire.buf);
+                bytes_mut_free(ctrl_scratch.buf);
+                return -1;
+            }
+            avail_win = conn.conn_send_window;
+            let next_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2);
+            if next_sw < avail_win {
+                avail_win = next_sw;
+            }
+            wait_guard += 1;
+        }
+        if avail_win <= 0 {
+            bytes_mut_free(tx_wire.buf);
+            bytes_mut_free(ctrl_scratch.buf);
+            return -1;
+        }
+        let mut chunk = data.len - offset;
+        if conn.peer_max_frame_size > 0 && chunk > conn.peer_max_frame_size {
+            chunk = conn.peer_max_frame_size;
+        }
+        if chunk > avail_win {
+            chunk = avail_win;
+        }
+        let mut flags = h2_flag_none();
+        if end_stream && (offset + chunk == data.len) {
+            flags = h2_flag_end_stream();
+        }
+        let sub = slice_subslice(data, offset, offset + chunk);
+        let mut wire = bytes_mut_with_capacity(16 + chunk);
+        if h2_write_frame(&mut wire.buf, h2_frame_data(), flags, stream_id, &sub) != 0 {
+            bytes_mut_free(wire.buf);
+            bytes_mut_free(tx_wire.buf);
+            bytes_mut_free(ctrl_scratch.buf);
+            return -1;
+        }
+        let wire_s = bytes_mut_as_slice(&wire.buf);
+        let sent = await net_stream_write_all_async(stream, &wire_s);
+        bytes_mut_free(wire.buf);
+        if sent <= 0 {
+            bytes_mut_free(tx_wire.buf);
+            bytes_mut_free(ctrl_scratch.buf);
+            return -1;
+        }
+        conn.conn_send_window -= chunk;
+        let post_sw = mem_read_i64(conn.streams.ptr, slot * 5 + 2) - chunk;
+        mem_write_i64(conn.streams.ptr, slot * 5 + 2, post_sw);
+        total_wire += sent;
+        offset += chunk;
+    }
+    if end_stream {
+        h2_conn_stream_on_send_end_stream(&mut *conn, stream_id);
+    }
+    bytes_mut_free(tx_wire.buf);
+    bytes_mut_free(ctrl_scratch.buf);
+    return total_wire;
+}
+
+async fn grpc_client_send_unary_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    method_path: &Slice,
+    authority: &Slice,
+    metadata: &Slice,
+    req_pb: &Slice,
+) -> i64 {
+    if h2_conn_stream_on_send_headers(&mut *conn, stream_id, false) < 0 {
+        return -1;
+    }
+    let mut hdr_buf = bytes_mut_with_capacity(128);
+    if grpc_encode_request_headers_scheme(
+        &mut hdr_buf.buf,
+        stream.is_tls,
+        method_path,
+        authority,
+        metadata,
+    ) != 0 {
+        bytes_mut_free(hdr_buf.buf);
+        return -1;
+    }
+    let hdr_s = bytes_mut_as_slice(&hdr_buf.buf);
+    let mut hdr_wire = bytes_mut_with_capacity(16 + hdr_s.len);
+    if h2_write_frame(
+        &mut hdr_wire.buf,
+        h2_frame_headers(),
+        h2_flag_end_headers(),
+        stream_id,
+        &hdr_s,
+    ) != 0 {
+        bytes_mut_free(hdr_wire.buf);
+        bytes_mut_free(hdr_buf.buf);
+        return -1;
+    }
+    let hdr_sent = await net_stream_write_all_async(stream, &bytes_mut_as_slice(&hdr_wire.buf));
+    bytes_mut_free(hdr_wire.buf);
+    bytes_mut_free(hdr_buf.buf);
+    if hdr_sent <= 0 {
+        return -1;
+    }
+    let mut lpm_buf = bytes_mut_with_capacity(16 + req_pb.len);
+    grpc_encode_lpm(&mut lpm_buf.buf, false, req_pb);
+    let lpm_s = bytes_mut_as_slice(&lpm_buf.buf);
+    let data_sent = await h2_conn_send_data_async(&mut *conn, stream, stream_id, &lpm_s, true);
+    bytes_mut_free(lpm_buf.buf);
+    if data_sent <= 0 {
+        return -1;
+    }
+    return hdr_sent + data_sent;
+}
+
+async fn grpc_server_send_response_headers_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+) -> i64 {
+    let _ = h2_conn_stream_ensure(&mut *conn, stream_id);
+    let mut hdr_buf = bytes_mut_with_capacity(64);
+    if grpc_encode_response_headers(&mut hdr_buf.buf) != 0 {
+        bytes_mut_free(hdr_buf.buf);
+        return -1;
+    }
+    let hdr_s = bytes_mut_as_slice(&hdr_buf.buf);
+    let mut wire = bytes_mut_with_capacity(16 + hdr_s.len);
+    h2_write_frame(&mut wire.buf, h2_frame_headers(), h2_flag_end_headers(), stream_id, &hdr_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &wire_s);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(hdr_buf.buf);
+    return sent;
+}
+
+async fn grpc_server_send_message_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    resp_pb: &Slice,
+) -> i64 {
+    let mut lpm_buf = bytes_mut_with_capacity(16 + resp_pb.len);
+    grpc_encode_lpm(&mut lpm_buf.buf, false, resp_pb);
+    let lpm_s = bytes_mut_as_slice(&lpm_buf.buf);
+    let sent = await h2_conn_send_data_async(&mut *conn, stream, stream_id, &lpm_s, false);
+    bytes_mut_free(lpm_buf.buf);
+    return sent;
+}
+
+async fn grpc_server_send_trailers_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    status: i64,
+    message: &Slice,
+) -> i64 {
+    let mut tr_buf = bytes_mut_with_capacity(64);
+    if grpc_encode_trailers(&mut tr_buf.buf, status, message) != 0 {
+        bytes_mut_free(tr_buf.buf);
+        return -1;
+    }
+    let tr_s = bytes_mut_as_slice(&tr_buf.buf);
+    let mut wire = bytes_mut_with_capacity(32 + tr_s.len);
+    let flags = h2_flag_end_stream() | h2_flag_end_headers();
+    h2_write_frame(&mut wire.buf, h2_frame_headers(), flags, stream_id, &tr_s);
+    let wire_s = bytes_mut_as_slice(&wire.buf);
+    let sent = await net_stream_write_all_async(stream, &wire_s);
+    bytes_mut_free(wire.buf);
+    bytes_mut_free(tr_buf.buf);
+    if sent > 0 {
+        h2_conn_stream_on_send_end_stream(&mut *conn, stream_id);
+    }
+    return sent;
+}
+
+async fn grpc_read_lpm_message_async(
+    conn: &mut H2Conn,
+    stream: &NetStream,
+    stream_id: i64,
+    lpm_acc: &mut BytesMut,
+    scratch: &mut BytesMut,
+) -> i64 {
+    let mut guard = 0;
+    while guard < 1024 {
+        let cur_s = bytes_mut_as_slice(&*lpm_acc);
+        let msg = grpc_lpm_buf_try_decode(&cur_s);
+        if msg.valid {
+            return 1;
+        }
+        let f = await h2_conn_next_app_frame_async(&mut *conn, stream, &mut *scratch);
+        if !f.valid {
+            return -1;
+        }
+        if f.frame_type != h2_frame_data() || f.stream_id != stream_id {
+            return -1;
+        }
+        let data_s = h2_data_frame_payload(&f);
+        if grpc_lpm_buf_append(&mut *lpm_acc, &data_s) != 0 {
+            return -1;
+        }
+        let after_s = bytes_mut_as_slice(&*lpm_acc);
+        let after_msg = grpc_lpm_buf_try_decode(&after_s);
+        if after_msg.valid {
+            return 1;
+        }
+        if (f.flags & h2_flag_end_stream()) != 0 {
+            if after_s.len == 0 {
+                return 0;
+            }
+            return -1;
+        }
+        guard += 1;
+    }
+    return -1;
 }
