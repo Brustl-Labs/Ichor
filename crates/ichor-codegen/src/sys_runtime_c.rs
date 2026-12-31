@@ -115,6 +115,16 @@ ICHOR_RT_API uint64_t ichor_sys_random_u64(void) {
     return val;
 }
 
+static inline bool ichor_sys_uring_direct_io_env(void) {
+    const char* v = getenv("ICHOR_URING_DIRECT_IO");
+    return (v != NULL && v[0] == '1' && v[1] == '\0');
+}
+
+static inline bool ichor_sys_uring_sqpoll_env(void) {
+    const char* v = getenv("ICHOR_URING_SQPOLL");
+    return (v != NULL && v[0] == '1' && v[1] == '\0');
+}
+
 ICHOR_RT_API int64_t ichor_sys_open_temp(void) {
     char tmpl[] = "/tmp/ichor_io_XXXXXX";
     int fd = mkstemp(tmpl);
@@ -123,6 +133,24 @@ ICHOR_RT_API int64_t ichor_sys_open_temp(void) {
         return -errno;
     }
     unlink(tmpl);
+#if defined(__linux__) && defined(O_DIRECT)
+    if (ichor_sys_uring_direct_io_env()) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0 && fcntl(fd, F_SETFL, fl | O_DIRECT) == 0) {
+            void* probe = NULL;
+            if (posix_memalign(&probe, 4096, 4096) == 0 && probe) {
+                memset(probe, 0, 4096);
+                ssize_t pw = pwrite(fd, probe, 4096, 0);
+                free(probe);
+                if (pw < 0 && errno == EINVAL) {
+                    (void)fcntl(fd, F_SETFL, fl);
+                } else {
+                    (void)ftruncate(fd, 0);
+                }
+            }
+        }
+    }
+#endif
     return (int64_t)fd;
 }
 
@@ -265,6 +293,19 @@ ICHOR_RT_API int64_t ichor_sys_splice(int64_t fd_in, int64_t off_in, int64_t fd_
     do {
         n = splice((int)fd_in, pin, (int)fd_out, pout, (size_t)len, sflags);
     } while (n < 0 && errno == EINTR);
+#if defined(O_DIRECT)
+    if (n < 0 && errno == EINVAL && ichor_sys_uring_direct_io_env()) {
+        int fl_in = fcntl((int)fd_in, F_GETFL, 0);
+        int fl_out = fcntl((int)fd_out, F_GETFL, 0);
+        if ((fl_in >= 0 && (fl_in & O_DIRECT)) || (fl_out >= 0 && (fl_out & O_DIRECT))) {
+            if (fl_in >= 0 && (fl_in & O_DIRECT)) (void)fcntl((int)fd_in, F_SETFL, fl_in & ~O_DIRECT);
+            if (fl_out >= 0 && (fl_out & O_DIRECT)) (void)fcntl((int)fd_out, F_SETFL, fl_out & ~O_DIRECT);
+            do {
+                n = splice((int)fd_in, pin, (int)fd_out, pout, (size_t)len, sflags);
+            } while (n < 0 && errno == EINTR);
+        }
+    }
+#endif
     if (n < 0) {
         ichor_rt_set_last_errno(errno);
         return -errno;
@@ -465,8 +506,11 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
     struct io_uring_params p;
     long fd = -1;
 
-    if ((config_flags & 1) != 0) {
-        /* Explicit SQPOLL mode: try SQPOLL | SINGLE_ISSUER first, fall back to SQPOLL on EINVAL */
+    bool explicit_sqpoll = (config_flags & 1) != 0;
+    bool env_sqpoll = (!explicit_sqpoll) && ichor_sys_uring_sqpoll_env();
+
+    if (explicit_sqpoll || env_sqpoll) {
+        /* SQPOLL mode: try SQPOLL | SINGLE_ISSUER first, fall back to SQPOLL on EINVAL */
         uint32_t idle = (sq_thread_idle_ms > 0) ? (uint32_t)sq_thread_idle_ms : 1000U;
         uint32_t candidates[2] = {
             IORING_SETUP_SQPOLL | IORING_SETUP_SINGLE_ISSUER,
@@ -480,7 +524,8 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
             if (fd >= 0) break;
             if (errno != EINVAL) break;
         }
-    } else {
+    }
+    if (fd < 0 && !explicit_sqpoll) {
         /* Default unprivileged high-throughput path: probe modern flags with graceful EINVAL fallback */
         uint32_t candidates[4] = {
             IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN,

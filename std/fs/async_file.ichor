@@ -48,11 +48,7 @@ fn __poll_FileReadFuture(f: &mut FileReadFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    f.__result = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    f.__result = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     return st;
@@ -98,11 +94,7 @@ fn __poll_FileWriteFuture(f: &mut FileWriteFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    f.__result = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    f.__result = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     return st;
@@ -119,38 +111,8 @@ struct FileReadAllFuture {
 }
 
 fn fs_read_file_async(path_ptr: u64, path_len: i64) -> FileReadAllFuture {
-    // SAFETY: `ichor_rt_open` validates path length and invokes POSIX `open(2)`.
-    let fd = unsafe { ichor_rt_open(path_ptr, path_len, fs_open_rdonly(), 0) };
-    if fd < 0 {
-        return FileReadAllFuture {
-            fd: -1,
-            buf: 0 as u64,
-            size: 0,
-            total: 0,
-            err: fd,
-            op_handle: 0 as u64,
-            __result: FileBytes { ptr: 0 as u64, len: 0, err: fd },
-        };
-    }
-    // SAFETY: `fd` is a valid open file descriptor.
-    let sz = unsafe { ichor_rt_file_size(fd) };
-    if sz < 0 {
-        // SAFETY: Closing open descriptor `fd` on error path.
-        unsafe { ichor_rt_close(fd); }
-        return FileReadAllFuture {
-            fd: -1,
-            buf: 0 as u64,
-            size: 0,
-            total: 0,
-            err: sz,
-            op_handle: 0 as u64,
-            __result: FileBytes { ptr: 0 as u64, len: 0, err: sz },
-        };
-    }
-    let buf = mem_rt_alloc(sz + 1);
-    if buf == (0 as u64) {
-        // SAFETY: Closing open descriptor `fd` on allocation failure.
-        unsafe { ichor_rt_close(fd); }
+    let open_op = task_rt_io_file_open_start(path_ptr, path_len, fs_open_rdonly(), 0, 0 as u64);
+    if open_op == (0 as u64) {
         return FileReadAllFuture {
             fd: -1,
             buf: 0 as u64,
@@ -162,12 +124,12 @@ fn fs_read_file_async(path_ptr: u64, path_len: i64) -> FileReadAllFuture {
         };
     }
     return FileReadAllFuture {
-        fd: fd,
-        buf: buf,
-        size: sz,
-        total: 0,
+        fd: -1,
+        buf: 0 as u64,
+        size: 0,
+        total: -2,
         err: 0,
-        op_handle: 0 as u64,
+        op_handle: open_op,
         __result: FileBytes { ptr: 0 as u64, len: 0, err: 0 },
     };
 }
@@ -179,10 +141,14 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
     }
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            task_rt_io_op_destroy_owned(f.op_handle, f.fd, f.buf);
+            if f.total == -2 {
+                task_rt_io_op_destroy(f.op_handle);
+            } else {
+                task_rt_io_op_destroy_owned(f.op_handle, f.fd, f.buf);
+                f.fd = -1;
+                f.buf = 0 as u64;
+            }
             f.op_handle = 0 as u64;
-            f.fd = -1;
-            f.buf = 0 as u64;
         } else {
             if f.fd >= 0 {
                 // SAFETY: Closing open descriptor `f.fd` on cancellation with no active op.
@@ -198,6 +164,59 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
         f.__result = FileBytes { ptr: 0 as u64, len: 0, err: -125 };
         return 2;
     }
+    if f.total == -2 {
+        let _ = task_rt_io_op_set_waker(f.op_handle, waker);
+        let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+        if st == 0 {
+            return 0;
+        }
+        let fd = task_rt_io_op_result(f.op_handle);
+        task_rt_io_op_destroy(f.op_handle);
+        f.op_handle = 0 as u64;
+        if fd < 0 {
+            f.err = fd;
+            f.__result = FileBytes { ptr: 0 as u64, len: 0, err: fd };
+            return 1;
+        }
+        f.fd = fd;
+        f.total = -1;
+    }
+    if f.total == -1 {
+        if f.op_handle == (0 as u64) {
+            f.op_handle = task_rt_io_file_size_start(f.fd, waker);
+        }
+        let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+        if st == 0 {
+            return 0;
+        }
+        let sz = task_rt_io_op_result(f.op_handle);
+        task_rt_io_op_destroy(f.op_handle);
+        f.op_handle = 0 as u64;
+        if sz < 0 {
+            if f.fd >= 0 {
+                // SAFETY: Closing open descriptor `f.fd` on size error.
+                unsafe { ichor_rt_close(f.fd); }
+                f.fd = -1;
+            }
+            f.err = sz;
+            f.__result = FileBytes { ptr: 0 as u64, len: 0, err: sz };
+            return 1;
+        }
+        let buf = mem_rt_alloc(sz + 1);
+        if buf == (0 as u64) {
+            if f.fd >= 0 {
+                // SAFETY: Closing open descriptor `f.fd` on allocation failure.
+                unsafe { ichor_rt_close(f.fd); }
+                f.fd = -1;
+            }
+            f.err = -12;
+            f.__result = FileBytes { ptr: 0 as u64, len: 0, err: -12 };
+            return 1;
+        }
+        f.buf = buf;
+        f.size = sz;
+        f.total = 0;
+    }
     while f.total < f.size {
         if f.op_handle == (0 as u64) {
             f.op_handle = task_rt_io_file_read_start(
@@ -212,11 +231,7 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
         if st == 0 {
             return 0;
         }
-        let slot = mem_alloc(8, 8);
-        mem_write_i64(slot, 0, -1);
-        let _ = task_rt_io_op_poll(f.op_handle, slot);
-        let n = mem_read_i64(slot, 0);
-        mem_dealloc(slot, 8, 8);
+        let n = task_rt_io_op_result(f.op_handle);
         task_rt_io_op_destroy(f.op_handle);
         f.op_handle = 0 as u64;
         if n < 0 {
@@ -273,26 +288,31 @@ struct FileWriteAllFuture {
 }
 
 fn fs_write_file_async(path_ptr: u64, path_len: i64, data_ptr: u64, data_len: i64) -> FileWriteAllFuture {
-    // SAFETY: `ichor_rt_open` validates path length and opens/creates the target file.
-    let fd = unsafe { ichor_rt_open(path_ptr, path_len, fs_open_wronly_creat_trunc(), 420) };
-    if fd < 0 {
+    let open_op = task_rt_io_file_open_start(
+        path_ptr,
+        path_len,
+        fs_open_wronly_creat_trunc(),
+        420,
+        0 as u64
+    );
+    if open_op == (0 as u64) {
         return FileWriteAllFuture {
             fd: -1,
             data_ptr: data_ptr,
             data_len: data_len,
             written: 0,
-            err: fd,
+            err: -12,
             op_handle: 0 as u64,
-            __result: fd,
+            __result: -12,
         };
     }
     return FileWriteAllFuture {
-        fd: fd,
+        fd: -1,
         data_ptr: data_ptr,
         data_len: data_len,
-        written: 0,
+        written: -1,
         err: 0,
-        op_handle: 0 as u64,
+        op_handle: open_op,
         __result: 0,
     };
 }
@@ -304,9 +324,13 @@ fn __poll_FileWriteAllFuture(f: &mut FileWriteAllFuture, waker: u64) -> i64 {
     }
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            task_rt_io_op_destroy_owned(f.op_handle, f.fd, 0 as u64);
+            if f.written < 0 {
+                task_rt_io_op_destroy(f.op_handle);
+            } else {
+                task_rt_io_op_destroy_owned(f.op_handle, f.fd, 0 as u64);
+                f.fd = -1;
+            }
             f.op_handle = 0 as u64;
-            f.fd = -1;
         } else if f.fd >= 0 {
             // SAFETY: Closing open descriptor `f.fd` on cancellation with no active op.
             unsafe { ichor_rt_close(f.fd); }
@@ -314,6 +338,23 @@ fn __poll_FileWriteAllFuture(f: &mut FileWriteAllFuture, waker: u64) -> i64 {
         }
         f.__result = -125;
         return 2;
+    }
+    if f.written < 0 {
+        let _ = task_rt_io_op_set_waker(f.op_handle, waker);
+        let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+        if st == 0 {
+            return 0;
+        }
+        let fd = task_rt_io_op_result(f.op_handle);
+        task_rt_io_op_destroy(f.op_handle);
+        f.op_handle = 0 as u64;
+        if fd < 0 {
+            f.err = fd;
+            f.__result = fd;
+            return 1;
+        }
+        f.fd = fd;
+        f.written = 0;
     }
     while f.written < f.data_len {
         if f.op_handle == (0 as u64) {
@@ -329,11 +370,7 @@ fn __poll_FileWriteAllFuture(f: &mut FileWriteAllFuture, waker: u64) -> i64 {
         if st == 0 {
             return 0;
         }
-        let slot = mem_alloc(8, 8);
-        mem_write_i64(slot, 0, -1);
-        let _ = task_rt_io_op_poll(f.op_handle, slot);
-        let n = mem_read_i64(slot, 0);
-        mem_dealloc(slot, 8, 8);
+        let n = task_rt_io_op_result(f.op_handle);
         task_rt_io_op_destroy(f.op_handle);
         f.op_handle = 0 as u64;
         if n <= 0 {

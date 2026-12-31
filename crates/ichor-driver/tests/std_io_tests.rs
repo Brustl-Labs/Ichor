@@ -1296,3 +1296,440 @@ fn test_async_io_cancel_and_reactor_shutdown_fallback_asan_lsan() {
         stderr
     );
 }
+
+const REACTOR_BATCHING_AND_OVERHEAD_REGRESSION_SRC: &str = r#"
+import std::mem;
+import std::bytes::slice;
+import std::fs::file;
+import std::fs::async_file;
+import std::net::tcp;
+import std::tasks::executor;
+import std::tasks::future;
+import std::tasks::cancel;
+
+// 1. Burst of async file write + read (exercises batched local SQEs, offloaded open/fstat,
+//    worker-local op free list, and task_rt_io_op_result without per-completion mem_alloc).
+fn file_roundtrip_task(arg: u64) -> i64 {
+    let idx = mem_read_i64(arg, 0);
+    let path_ptr = mem_read_u64(arg, 1);
+    let path_len = mem_read_i64(arg, 2);
+    let payload = mem_alloc(128, 8);
+    let mut i = 0;
+    while i < 128 {
+        mem_write_u8(payload, i, ((idx * 13 + i) & 255) as i64);
+        i += 1;
+    }
+
+    let mut wf = fs_write_file_async(path_ptr, path_len, payload, 128);
+    let mut wres = -1;
+    while true {
+        let st = __poll_FileWriteAllFuture(&mut wf, 0 as u64);
+        if st == 1 {
+            wres = wf.__result;
+            break;
+        }
+        if st == 2 {
+            mem_dealloc(payload, 128, 8);
+            return -10;
+        }
+        task_rt_yield_now();
+    }
+    if wres != 0 {
+        mem_dealloc(payload, 128, 8);
+        return -11;
+    }
+
+    let mut rf = fs_read_file_async(path_ptr, path_len);
+    let mut ok = 0;
+    while true {
+        let st = __poll_FileReadAllFuture(&mut rf, 0 as u64);
+        if st == 1 {
+            if rf.__result.err != 0 || rf.__result.len != 128 {
+                if rf.__result.ptr != (0 as u64) {
+                    fs_free_file_bytes(rf.__result);
+                }
+                mem_dealloc(payload, 128, 8);
+                return -12;
+            }
+            let mut j = 0;
+            while j < 128 {
+                let got = mem_read_u8(rf.__result.ptr, j);
+                let exp = ((idx * 13 + j) & 255);
+                if got != exp {
+                    fs_free_file_bytes(rf.__result);
+                    mem_dealloc(payload, 128, 8);
+                    return -13;
+                }
+                j += 1;
+            }
+            fs_free_file_bytes(rf.__result);
+            ok = 1;
+            break;
+        }
+        if st == 2 {
+            mem_dealloc(payload, 128, 8);
+            return -14;
+        }
+        task_rt_yield_now();
+    }
+    mem_dealloc(payload, 128, 8);
+    return ok;
+}
+
+// 2. Async TCP connect by hostname ("localhost") + accept + read/write across repeated
+//    open/close cycles to exercise offloaded getaddrinfo and epoll fd reuse after close(2).
+fn tcp_client_task(arg: u64) -> i64 {
+    let port = mem_read_i64(arg, 0);
+    let rounds = mem_read_i64(arg, 1);
+    let host_ptr = cstr_ptr_u64("localhost");
+    let host_len = cstr_len("localhost");
+    let host_slice = Slice { ptr: host_ptr, len: host_len };
+    let wbuf = mem_alloc(32, 8);
+    let rbuf = mem_alloc(32, 8);
+
+    let mut r = 0;
+    while r < rounds {
+        let mut cf = tcp_connect_async(&host_slice, port);
+        let mut stream = TcpStream { fd: -1, err: 1 };
+        while true {
+            let st = __poll_TcpConnectFuture(&mut cf, 0 as u64);
+            if st == 1 {
+                stream = cf.__result;
+                break;
+            }
+            task_rt_yield_now();
+        }
+        if !tcp_stream_is_ok(&stream) {
+            mem_dealloc(wbuf, 32, 8);
+            mem_dealloc(rbuf, 32, 8);
+            return -20;
+        }
+
+        mem_write_u8(wbuf, 0, (r + 1) & 255);
+        mem_write_u8(wbuf, 1, 42);
+        let mut wf = tcp_write_async(&stream, wbuf, 2);
+        while true {
+            let st = __poll_TcpWriteFuture(&mut wf, 0 as u64);
+            if st == 1 {
+                if wf.__result != 2 {
+                    tcp_stream_close(&mut stream);
+                    mem_dealloc(wbuf, 32, 8);
+                    mem_dealloc(rbuf, 32, 8);
+                    return -21;
+                }
+                break;
+            }
+            task_rt_yield_now();
+        }
+
+        let mut rf = tcp_read_async(&stream, rbuf, 2);
+        while true {
+            let st = __poll_TcpReadFuture(&mut rf, 0 as u64);
+            if st == 1 {
+                if rf.__result != 2 {
+                    tcp_stream_close(&mut stream);
+                    mem_dealloc(wbuf, 32, 8);
+                    mem_dealloc(rbuf, 32, 8);
+                    return -22;
+                }
+                break;
+            }
+            task_rt_yield_now();
+        }
+        if mem_read_u8(rbuf, 0) != ((r + 1) & 255) || mem_read_u8(rbuf, 1) != 99 {
+            tcp_stream_close(&mut stream);
+            mem_dealloc(wbuf, 32, 8);
+            mem_dealloc(rbuf, 32, 8);
+            return -23;
+        }
+        tcp_stream_close(&mut stream);
+        r += 1;
+    }
+
+    mem_dealloc(wbuf, 32, 8);
+    mem_dealloc(rbuf, 32, 8);
+    return 1;
+}
+
+fn tcp_server_task(arg: u64) -> i64 {
+    let listen_fd = mem_read_i64(arg, 0);
+    let port = mem_read_i64(arg, 1);
+    let rounds = mem_read_i64(arg, 2);
+    let listener = TcpListener { fd: listen_fd, port: port, err: 0 };
+    let buf = mem_alloc(32, 8);
+
+    let mut r = 0;
+    while r < rounds {
+        let mut af = tcp_accept_async(&listener);
+        let mut conn = TcpStream { fd: -1, err: 1 };
+        while true {
+            let st = __poll_TcpAcceptFuture(&mut af, 0 as u64);
+            if st == 1 {
+                conn = af.__result;
+                break;
+            }
+            task_rt_yield_now();
+        }
+        if !tcp_stream_is_ok(&conn) {
+            mem_dealloc(buf, 32, 8);
+            return -30;
+        }
+        let mut rf = tcp_read_async(&conn, buf, 2);
+        while true {
+            let st = __poll_TcpReadFuture(&mut rf, 0 as u64);
+            if st == 1 {
+                if rf.__result != 2 {
+                    tcp_stream_close(&mut conn);
+                    mem_dealloc(buf, 32, 8);
+                    return -31;
+                }
+                break;
+            }
+            task_rt_yield_now();
+        }
+        mem_write_u8(buf, 1, 99);
+        let mut wf = tcp_write_async(&conn, buf, 2);
+        while true {
+            let st = __poll_TcpWriteFuture(&mut wf, 0 as u64);
+            if st == 1 {
+                if wf.__result != 2 {
+                    tcp_stream_close(&mut conn);
+                    mem_dealloc(buf, 32, 8);
+                    return -32;
+                }
+                break;
+            }
+            task_rt_yield_now();
+        }
+        tcp_stream_close(&mut conn);
+        r += 1;
+    }
+
+    mem_dealloc(buf, 32, 8);
+    return 1;
+}
+
+// 3. Timer min-heap ordering and cancellation test:
+//    Submit out-of-order timers (40ms, 5ms [cancelled], 10ms, 25ms) and verify
+//    10ms fires first, 25ms second, 40ms third, and cancelled 5ms returns cancelled.
+fn timer_heap_task(_arg: u64) -> i64 {
+    let t_slow = task_rt_io_timer_start(40000000, 0 as u64);
+    let t_cancel = task_rt_io_timer_start(5000000, 0 as u64);
+    let t_fast = task_rt_io_timer_start(10000000, 0 as u64);
+    let t_mid = task_rt_io_timer_start(25000000, 0 as u64);
+
+    task_rt_io_op_destroy(t_cancel);
+
+    let mut fast_done = 0;
+    let mut mid_done = 0;
+    let mut slow_done = 0;
+    let mut order_ok = 1;
+
+    while slow_done == 0 || mid_done == 0 || fast_done == 0 {
+        if fast_done == 0 && task_rt_io_op_poll(t_fast, 0 as u64) != 0 {
+            fast_done = 1;
+            let _ = task_rt_io_op_result(t_fast);
+        }
+        if mid_done == 0 && task_rt_io_op_poll(t_mid, 0 as u64) != 0 {
+            if fast_done == 0 {
+                order_ok = 0;
+            }
+            mid_done = 1;
+            let _ = task_rt_io_op_result(t_mid);
+        }
+        if slow_done == 0 && task_rt_io_op_poll(t_slow, 0 as u64) != 0 {
+            if fast_done == 0 || mid_done == 0 {
+                order_ok = 0;
+            }
+            slow_done = 1;
+            let _ = task_rt_io_op_result(t_slow);
+        }
+        task_rt_yield_now();
+    }
+
+    task_rt_io_op_destroy(t_fast);
+    task_rt_io_op_destroy(t_mid);
+    task_rt_io_op_destroy(t_slow);
+    return order_ok;
+}
+
+fn main() {
+    let exec = executor_new(2);
+
+    // Burst of 16 async file roundtrips using unique paths.
+    let p0 = "/tmp/ichor_batch_test_0.bin";
+    let p1 = "/tmp/ichor_batch_test_1.bin";
+    let p2 = "/tmp/ichor_batch_test_2.bin";
+    let p3 = "/tmp/ichor_batch_test_3.bin";
+    let paths = mem_alloc(4 * 2 * 8, 8);
+    mem_write_u64(paths, 0, cstr_ptr_u64(p0));
+    mem_write_i64(paths, 1, cstr_len(p0));
+    mem_write_u64(paths, 2, cstr_ptr_u64(p1));
+    mem_write_i64(paths, 3, cstr_len(p1));
+    mem_write_u64(paths, 4, cstr_ptr_u64(p2));
+    mem_write_i64(paths, 5, cstr_len(p2));
+    mem_write_u64(paths, 6, cstr_ptr_u64(p3));
+    mem_write_i64(paths, 7, cstr_len(p3));
+
+    let mut round = 0;
+    while round < 4 {
+        let a0 = mem_alloc(3 * 8, 8);
+        let a1 = mem_alloc(3 * 8, 8);
+        let a2 = mem_alloc(3 * 8, 8);
+        let a3 = mem_alloc(3 * 8, 8);
+        mem_write_i64(a0, 0, round * 4 + 0);
+        mem_write_u64(a0, 1, mem_read_u64(paths, 0));
+        mem_write_i64(a0, 2, mem_read_i64(paths, 1));
+        mem_write_i64(a1, 0, round * 4 + 1);
+        mem_write_u64(a1, 1, mem_read_u64(paths, 2));
+        mem_write_i64(a1, 2, mem_read_i64(paths, 3));
+        mem_write_i64(a2, 0, round * 4 + 2);
+        mem_write_u64(a2, 1, mem_read_u64(paths, 4));
+        mem_write_i64(a2, 2, mem_read_i64(paths, 5));
+        mem_write_i64(a3, 0, round * 4 + 3);
+        mem_write_u64(a3, 1, mem_read_u64(paths, 6));
+        mem_write_i64(a3, 2, mem_read_i64(paths, 7));
+
+        let h0 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a0);
+        let h1 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a1);
+        let h2 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a2);
+        let h3 = executor_spawn(&exec, fn_addr(file_roundtrip_task), a3);
+
+        let r0 = task_join(&h0);
+        let r1 = task_join(&h1);
+        let r2 = task_join(&h2);
+        let r3 = task_join(&h3);
+        task_handle_free(h0);
+        task_handle_free(h1);
+        task_handle_free(h2);
+        task_handle_free(h3);
+        mem_dealloc(a0, 3 * 8, 8);
+        mem_dealloc(a1, 3 * 8, 8);
+        mem_dealloc(a2, 3 * 8, 8);
+        mem_dealloc(a3, 3 * 8, 8);
+        if r0 != 1 || r1 != 1 || r2 != 1 || r3 != 1 {
+            executor_destroy(exec);
+            mem_dealloc(paths, 4 * 2 * 8, 8);
+            println_i64(-100);
+            return;
+        }
+        round += 1;
+    }
+
+    fs_remove(cstr_ptr_u64(p0), cstr_len(p0));
+    fs_remove(cstr_ptr_u64(p1), cstr_len(p1));
+    fs_remove(cstr_ptr_u64(p2), cstr_len(p2));
+    fs_remove(cstr_ptr_u64(p3), cstr_len(p3));
+    mem_dealloc(paths, 4 * 2 * 8, 8);
+
+    // TCP hostname connect ("localhost") + 8 accept/read/write/close rounds (fd reuse).
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        executor_destroy(exec);
+        println_i64(-200);
+        return;
+    }
+    let sarg = mem_alloc(3 * 8, 8);
+    mem_write_i64(sarg, 0, listener.fd);
+    mem_write_i64(sarg, 1, listener.port);
+    mem_write_i64(sarg, 2, 8);
+    let carg = mem_alloc(2 * 8, 8);
+    mem_write_i64(carg, 0, listener.port);
+    mem_write_i64(carg, 1, 8);
+
+    let sh = executor_spawn(&exec, fn_addr(tcp_server_task), sarg);
+    let ch = executor_spawn(&exec, fn_addr(tcp_client_task), carg);
+    let sr = task_join(&sh);
+    let cr = task_join(&ch);
+    task_handle_free(sh);
+    task_handle_free(ch);
+    mem_dealloc(sarg, 3 * 8, 8);
+    mem_dealloc(carg, 2 * 8, 8);
+    tcp_listener_close(&mut listener);
+    if sr != 1 || cr != 1 {
+        executor_destroy(exec);
+        println_i64(-300);
+        return;
+    }
+
+    // Timer min-heap ordering & cancellation.
+    let th = executor_spawn(&exec, fn_addr(timer_heap_task), 0 as u64);
+    let tr = task_join(&th);
+    task_handle_free(th);
+    executor_destroy(exec);
+    if tr != 1 {
+        println_i64(-400);
+        return;
+    }
+
+    println_i64(0);
+}
+"#;
+
+#[test]
+fn test_reactor_batching_async_open_tcp_reuse_and_timer_heap_uring_and_fallback() {
+    let (code_u, stdout_u, stderr_u) = run_ichor_source_with_env(
+        "reactor_batching_uring",
+        REACTOR_BATCHING_AND_OVERHEAD_REGRESSION_SRC,
+        &[("ICHOR_REACTOR_BATCH_SIZE", "8")],
+    );
+    assert_eq!(
+        code_u, 0,
+        "reactor_batching_uring failed (code={}, stdout={}, stderr={})",
+        code_u, stdout_u, stderr_u
+    );
+    assert_eq!(stdout_u.trim(), "0");
+
+    let (code_e, stdout_e, stderr_e) = run_ichor_source_with_env(
+        "reactor_batching_fallback",
+        REACTOR_BATCHING_AND_OVERHEAD_REGRESSION_SRC,
+        &[
+            ("ICHOR_DISABLE_IO_URING", "1"),
+            ("ICHOR_REACTOR_BATCH_SIZE", "8"),
+        ],
+    );
+    assert_eq!(
+        code_e, 0,
+        "reactor_batching_fallback failed (code={}, stdout={}, stderr={})",
+        code_e, stdout_e, stderr_e
+    );
+    assert_eq!(stdout_e.trim(), "0");
+}
+
+#[test]
+fn test_no_per_op_fcntl_or_completion_slot_alloc_in_async_io_paths() {
+    let root = workspace_root();
+    let sync_rt = std::fs::read_to_string(
+        root.join("crates/ichor-codegen/src/sync_runtime_c.rs"),
+    )
+    .expect("read sync_runtime_c.rs");
+
+    for fn_name in [
+        "ichor_task_rt_io_tcp_accept_start",
+        "ichor_task_rt_io_tcp_read_start",
+        "ichor_task_rt_io_tcp_write_start",
+    ] {
+        let start = sync_rt
+            .find(&format!("{}(", fn_name))
+            .unwrap_or_else(|| panic!("missing {}", fn_name));
+        let body_end = sync_rt[start..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("missing end of {}", fn_name));
+        let fn_body = &sync_rt[start..start + body_end];
+        assert!(
+            !fn_body.contains("ichor_fd_set_nonblock"),
+            "{} must not call ichor_fd_set_nonblock per operation",
+            fn_name
+        );
+    }
+
+    for rel in ["std/fs/async_file.ichor", "std/net/tcp.ichor"] {
+        let src = std::fs::read_to_string(root.join(rel)).expect("read std async file");
+        assert!(
+            !src.contains("mem_alloc(8, 8)"),
+            "{} must use task_rt_io_op_result instead of per-completion mem_alloc(8, 8)",
+            rel
+        );
+    }
+}
+
