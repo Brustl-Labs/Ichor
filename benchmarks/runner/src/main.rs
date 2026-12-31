@@ -25,11 +25,16 @@ RUN OPTIONS:
     --ichor-backend <BACKEND>   Ichor backend: llvm|c|native|cranelift (default: llvm)
     --rustc-bin <PATH>          Path to rustc binary (default: rustc on PATH)
     --blood-bin <PATH|none>     Path to anomalyco/blood binary (auto-detected if omitted)
+    --require-blood             Fail if Blood compiler or any .blood workload is missing
+    --cpu-core <N>              CPU core for Linux taskset -c pinning (default: 0)
+    --no-taskset                Disable Linux taskset CPU pinning
     --output-json <PATH>        Write versioned JSON report to PATH
     --update-baseline <PATH>    Write/update saved baseline JSON at PATH
     --markdown-summary <PATH>   Write Markdown summary table to PATH
     --baseline <PATH>           Compare current run against saved baseline JSON
     --threshold-pct <PCT>       Max allowed geomean ratio regression % (default: 10.0)
+    --workload-threshold-pct <PCT>
+                                Max allowed per-workload ratio regression % (default: threshold-pct)
     --noise-margin-pct <PCT>    Extra noise margin % for shared CI runners (default: 5.0)
     --fail-on-regression        Exit non-zero if baseline comparison regresses
     -h, --help                  Show this help message
@@ -76,6 +81,7 @@ fn cmd_compare(args: &[String]) -> Result<ExitCode, String> {
     let mut baseline_path: Option<PathBuf> = None;
     let mut current_path: Option<PathBuf> = None;
     let mut threshold_pct: f64 = 10.0;
+    let mut workload_threshold_pct: Option<f64> = None;
     let mut noise_margin_pct: f64 = 5.0;
     let mut markdown_path: Option<PathBuf> = None;
 
@@ -95,6 +101,10 @@ fn cmd_compare(args: &[String]) -> Result<ExitCode, String> {
             "--threshold-pct" => {
                 let v = next_arg(args, &mut i, "--threshold-pct")?;
                 threshold_pct = parse_f64(&v, "--threshold-pct")?;
+            }
+            "--workload-threshold-pct" => {
+                let v = next_arg(args, &mut i, "--workload-threshold-pct")?;
+                workload_threshold_pct = Some(parse_f64(&v, "--workload-threshold-pct")?);
             }
             "--noise-margin-pct" => {
                 let v = next_arg(args, &mut i, "--noise-margin-pct")?;
@@ -117,7 +127,13 @@ fn cmd_compare(args: &[String]) -> Result<ExitCode, String> {
 
     let base_json = load_report_json(&baseline_path)?;
     let cur_json = load_report_json(&current_path)?;
-    let result = compare_reports(&base_json, &cur_json, threshold_pct, noise_margin_pct)?;
+    let result = compare_reports(
+        &base_json,
+        &cur_json,
+        threshold_pct,
+        noise_margin_pct,
+        workload_threshold_pct,
+    )?;
     print!("{}", result.render_text());
 
     if let Some(md_path) = markdown_path {
@@ -140,11 +156,15 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut ichor_backend = "llvm".to_string();
     let mut rustc_bin: Option<String> = None;
     let mut blood_bin: Option<String> = None;
+    let mut require_blood = false;
+    let mut cpu_core: Option<usize> = Some(0);
+    let mut disable_taskset = false;
     let mut output_json: Option<PathBuf> = None;
     let mut update_baseline: Option<PathBuf> = None;
     let mut markdown_summary: Option<PathBuf> = None;
     let mut baseline_path: Option<PathBuf> = None;
     let mut threshold_pct: f64 = 10.0;
+    let mut workload_threshold_pct: Option<f64> = None;
     let mut noise_margin_pct: f64 = 5.0;
     let mut fail_on_regression = false;
 
@@ -187,6 +207,16 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             "--blood-bin" => {
                 blood_bin = Some(next_arg(args, &mut i, "--blood-bin")?);
             }
+            "--require-blood" => {
+                require_blood = true;
+            }
+            "--cpu-core" => {
+                let v = next_arg(args, &mut i, "--cpu-core")?;
+                cpu_core = Some(parse_usize(&v, "--cpu-core")?);
+            }
+            "--no-taskset" => {
+                disable_taskset = true;
+            }
             "--output-json" => {
                 output_json = Some(PathBuf::from(next_arg(args, &mut i, "--output-json")?));
             }
@@ -211,6 +241,10 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
                 let v = next_arg(args, &mut i, "--threshold-pct")?;
                 threshold_pct = parse_f64(&v, "--threshold-pct")?;
             }
+            "--workload-threshold-pct" => {
+                let v = next_arg(args, &mut i, "--workload-threshold-pct")?;
+                workload_threshold_pct = Some(parse_f64(&v, "--workload-threshold-pct")?);
+            }
             "--noise-margin-pct" => {
                 let v = next_arg(args, &mut i, "--noise-margin-pct")?;
                 noise_margin_pct = parse_f64(&v, "--noise-margin-pct")?;
@@ -232,6 +266,9 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         ichor_backend,
         rustc_bin,
         blood_bin,
+        require_blood,
+        cpu_core,
+        disable_taskset,
     };
 
     let report = run_benchmarks(&config)?;
@@ -253,7 +290,13 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
 
     if let Some(ref base_path) = baseline_path {
         let base_json = load_report_json(base_path)?;
-        let cmp = compare_reports(&base_json, &report_json, threshold_pct, noise_margin_pct)?;
+        let cmp = compare_reports(
+            &base_json,
+            &report_json,
+            threshold_pct,
+            noise_margin_pct,
+            workload_threshold_pct,
+        )?;
         println!();
         print!("{}", cmp.render_text());
         md_content.push_str(&cmp.render_markdown());

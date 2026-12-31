@@ -1,6 +1,6 @@
 namespace bench
 
-fn init_arrays(a: Vec<f64>, b: Vec<f64>) {
+fn init_arrays(mut a: Vec<f64>, mut b: Vec<f64>) {
     let i: i64 = 0
     while i < 4096 {
         a[i.to_u64()] = ((i & 7) + 1).to_f64() * 0.25
@@ -9,7 +9,7 @@ fn init_arrays(a: Vec<f64>, b: Vec<f64>) {
     }
 }
 
-fn fma_accum(a: Vec<f64>, b: Vec<f64>, out: Vec<f64>, scale: f64) {
+fn fma_accum(a: Vec<f64>, b: Vec<f64>, mut out: Vec<f64>, scale: f64) {
     let i: i64 = 0
     while i < 4096 {
         let idx = i.to_u64()
@@ -33,11 +33,11 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let a: Vec<f64> = Vec.filled(4096, 0.0)
     let b: Vec<f64> = Vec.filled(4096, 0.0)
     let c: Vec<f64> = Vec.filled(4096, 0.0)
-    init_arrays(a, b)
+    init_arrays(mut a, mut b)
 
     let step: i64 = 0
     while step < 20000 {
-        fma_accum(a, b, c, 0.125)
+        fma_accum(a, b, mut c, 0.125)
         step += 1
     }
 

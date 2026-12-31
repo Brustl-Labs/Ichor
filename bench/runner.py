@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import platform
 import re
@@ -218,8 +219,39 @@ def _build_target(
     ctx: Dict[str, str],
     repo_root: Path,
 ) -> Path:
-    build_cmd = _format_cmd(target_cfg["build_cmd"], ctx)
-    proc = subprocess.run(build_cmd, cwd=str(repo_root), capture_output=True, text=True)
+    if target_name == "blood":
+        stage_dir = Path(ctx["build_dir"]) / "blood_stage"
+        pkg_dir = stage_dir / "pkg"
+        db_dir = stage_dir / "db"
+        cache_dir = stage_dir / "cache"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "package.blood").write_text(
+            'Package {\n    name: "bench"\n    version: "0.1.0"\n    entry: "bench.main"\n}\n',
+            encoding="utf-8",
+        )
+        shutil.copy2(ctx["source"], pkg_dir / "main.blood")
+        build_cmd = [
+            ctx["blood_bin"],
+            "--db",
+            str(db_dir),
+            "build",
+            "--release",
+            "-o",
+            ctx["bin"],
+        ]
+        env = dict(os.environ)
+        env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+        env["BLOOD_CACHE_DIR"] = str(cache_dir)
+        proc = subprocess.run(
+            build_cmd, cwd=str(pkg_dir), env=env, capture_output=True, text=True
+        )
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    else:
+        build_cmd = _format_cmd(target_cfg["build_cmd"], ctx)
+        proc = subprocess.run(
+            build_cmd, cwd=str(repo_root), capture_output=True, text=True
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"Build failed for {suite_id}/{target_name}: cmd={build_cmd}\n"
@@ -285,6 +317,17 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                     f"**{c['speedup_ratio']:.2f}x** [{ci[0]:.2f}x, {ci[1]:.2f}x] | "
                     f"`{c['winner']}` | `{reg_status}` |"
                 )
+    summary = report.get("summary") or {}
+    gm_rust = summary.get("geomean_ichor_vs_rust")
+    gm_blood = summary.get("geomean_ichor_vs_blood")
+    if gm_rust is not None or gm_blood is not None:
+        rust_str = f"{gm_rust:.4f}x" if gm_rust is not None else "n/a"
+        blood_str = f"{gm_blood:.4f}x" if gm_blood is not None else "n/a"
+        lines.append("")
+        lines.append(
+            f"**Domain Geometric Mean Ratios** (`< 1.000x` = Ichor faster): "
+            f"Ichor/Rust = **{rust_str}** | Ichor/Blood = **{blood_str}**"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -630,6 +673,28 @@ def run_benchmark_manifest(
                 }
             )
 
+    def _geomean(vals: List[float]) -> Optional[float]:
+        if not vals:
+            return None
+        return round(math.exp(sum(math.log(v) for v in vals) / len(vals)), 6)
+
+    rust_ratios: List[float] = []
+    blood_ratios: List[float] = []
+    ready_count = 0
+    for sr in suite_reports:
+        if sr.get("status") != "ready":
+            continue
+        ready_count += 1
+        for comp in sr.get("comparisons", []):
+            ichor_m = float(comp.get("ichor_median_ms", 0.0))
+            comp_m = float(comp.get("competitor_median_ms", 0.0))
+            if ichor_m > 0.0 and comp_m > 0.0:
+                ratio = ichor_m / comp_m
+                if comp.get("competitor") == "rust":
+                    rust_ratios.append(ratio)
+                elif comp.get("competitor") == "blood":
+                    blood_ratios.append(ratio)
+
     report = {
         "schema_version": manifest["schema_version"],
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -649,6 +714,11 @@ def run_benchmark_manifest(
         },
         "toolchains": toolchain_report,
         "suites": suite_reports,
+        "summary": {
+            "suites_ready": ready_count,
+            "geomean_ichor_vs_rust": _geomean(rust_ratios),
+            "geomean_ichor_vs_blood": _geomean(blood_ratios),
+        },
         "overall_regression_passed": not any_regression_failed,
     }
 

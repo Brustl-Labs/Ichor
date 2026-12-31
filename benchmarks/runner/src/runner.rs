@@ -28,6 +28,9 @@ pub struct RunConfig {
     pub ichor_backend: String,
     pub rustc_bin: Option<String>,
     pub blood_bin: Option<String>,
+    pub require_blood: bool,
+    pub cpu_core: Option<usize>,
+    pub disable_taskset: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -789,11 +792,109 @@ fn discover_workloads(
         .collect())
 }
 
-fn execute_binary_with_retry(bin: &Path) -> Result<(Output, f64), String> {
+pub fn generate_abba_indices(num_targets: usize, samples_per_target: usize) -> Vec<usize> {
+    if num_targets == 0 || samples_per_target == 0 {
+        return Vec::new();
+    }
+    let mut schedule = Vec::with_capacity(num_targets * samples_per_target);
+    for round in 0..samples_per_target {
+        if round % 2 == 0 {
+            for idx in 0..num_targets {
+                schedule.push(idx);
+            }
+        } else {
+            for idx in (0..num_targets).rev() {
+                schedule.push(idx);
+            }
+        }
+    }
+    schedule
+}
+
+pub fn build_pinned_command_args(
+    bin: &Path,
+    cpu_core: Option<usize>,
+    target_os: &str,
+    taskset_path: Option<&Path>,
+) -> (Vec<String>, bool, Option<String>) {
+    let bin_str = bin.to_string_lossy().into_owned();
+    let core = match cpu_core {
+        Some(c) => c,
+        None => return (vec![bin_str], false, None),
+    };
+    if target_os != "linux" {
+        return (
+            vec![bin_str],
+            false,
+            Some(format!(
+                "CPU pinning via taskset is only supported on Linux (detected platform: {}); falling back without taskset.",
+                target_os
+            )),
+        );
+    }
+    match taskset_path {
+        Some(ts) => (
+            vec![
+                ts.to_string_lossy().into_owned(),
+                "-c".to_string(),
+                core.to_string(),
+                bin_str,
+            ],
+            true,
+            None,
+        ),
+        None => (
+            vec![bin_str],
+            false,
+            Some("taskset binary not found in PATH; falling back without CPU pinning.".to_string()),
+        ),
+    }
+}
+
+fn resolve_taskset_pinning(
+    cpu_core: Option<usize>,
+    disable_taskset: bool,
+) -> (Option<(PathBuf, usize)>, Option<String>) {
+    if disable_taskset {
+        return (None, None);
+    }
+    let core = match cpu_core {
+        Some(c) => c,
+        None => return (None, None),
+    };
+    let taskset_bin = if env::consts::OS == "linux" {
+        find_on_path("taskset")
+    } else {
+        None
+    };
+    let (_, used, warning) = build_pinned_command_args(
+        Path::new("true"),
+        Some(core),
+        env::consts::OS,
+        taskset_bin.as_deref(),
+    );
+    if used {
+        (taskset_bin.map(|p| (p, core)), None)
+    } else {
+        (None, warning)
+    }
+}
+
+fn execute_binary_with_retry(
+    bin: &Path,
+    taskset: Option<(&Path, usize)>,
+) -> Result<(Output, f64), String> {
     const MAX_ATTEMPTS: usize = 40;
     for attempt in 0..MAX_ATTEMPTS {
+        let mut cmd = if let Some((ts_bin, core)) = taskset {
+            let mut c = Command::new(ts_bin);
+            c.arg("-c").arg(core.to_string()).arg(bin);
+            c
+        } else {
+            Command::new(bin)
+        };
         let start = Instant::now();
-        match Command::new(bin).output() {
+        match cmd.output() {
             Ok(out) => {
                 let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
                 return Ok((out, elapsed_ms));
@@ -908,42 +1009,56 @@ fn compile_blood(
     Ok(elapsed_ms)
 }
 
-fn verify_and_time_binary(
-    bin: &Path,
+fn time_targets_abba(
+    targets: &[(&str, PathBuf, f64)],
     warmup: usize,
     samples: usize,
-) -> Result<(String, RuntimeStats), String> {
-    let (verify_out, _) = execute_binary_with_retry(bin)?;
-    if !verify_out.status.success() {
-        return Err(format!(
-            "binary {} exited with status {:?}",
-            bin.display(),
-            verify_out.status.code()
-        ));
+    taskset: Option<(&Path, usize)>,
+) -> Result<Vec<RuntimeStats>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
     }
-    let stdout = String::from_utf8_lossy(&verify_out.stdout)
-        .trim()
-        .to_string();
+    if samples == 0 {
+        return Err("samples must be >= 1".to_string());
+    }
 
+    // Interleaved warmup rounds across all targets
     for _ in 0..warmup {
-        let (out, _) = execute_binary_with_retry(bin)?;
-        if !out.status.success() {
-            return Err(format!("warmup execution failed for {}", bin.display()));
+        for (lang, bin, _) in targets {
+            let (out, _) = execute_binary_with_retry(bin, taskset)?;
+            if !out.status.success() {
+                return Err(format!(
+                    "warmup execution failed for target '{}' ({})",
+                    lang,
+                    bin.display()
+                ));
+            }
         }
     }
 
-    let mut timings = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        let (out, elapsed_ms) = execute_binary_with_retry(bin)?;
+    // ABBA alternating timed execution schedule
+    let schedule = generate_abba_indices(targets.len(), samples);
+    let mut per_target_timings: Vec<Vec<f64>> = vec![Vec::with_capacity(samples); targets.len()];
+    for idx in schedule {
+        let (lang, ref bin, _) = targets[idx];
+        let (out, elapsed_ms) = execute_binary_with_retry(bin, taskset)?;
         if !out.status.success() {
-            return Err(format!("timed execution failed for {}", bin.display()));
+            return Err(format!(
+                "timed execution failed for target '{}' ({})",
+                lang,
+                bin.display()
+            ));
         }
-        timings.push(elapsed_ms);
+        per_target_timings[idx].push(elapsed_ms);
     }
 
-    let stats = compute_runtime_stats(&timings)
-        .ok_or_else(|| "samples must be >= 1".to_string())?;
-    Ok((stdout, stats))
+    let mut stats_out = Vec::with_capacity(targets.len());
+    for timings in &per_target_timings {
+        let stats = compute_runtime_stats(timings)
+            .ok_or_else(|| "samples must be >= 1".to_string())?;
+        stats_out.push(stats);
+    }
+    Ok(stats_out)
 }
 
 struct TempDirGuard {
@@ -989,6 +1104,35 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
         detect_ichor_compiler(config.ichor_bin.as_deref(), &config.ichor_backend)?;
     let rust_compiler = detect_rust_compiler(config.rustc_bin.as_deref());
     let blood_compiler = detect_blood_compiler(config.blood_bin.as_deref());
+
+    if config.require_blood {
+        if blood_compiler.binary.is_none() {
+            return Err(format!(
+                "--require-blood was specified, but Blood compiler is unavailable: {}",
+                blood_compiler
+                    .reason
+                    .as_deref()
+                    .unwrap_or("blood binary not found")
+            ));
+        }
+        for wl in &workloads {
+            if wl.blood_src.is_none() {
+                return Err(format!(
+                    "--require-blood was specified, but workload '{}' is missing {}.blood in {}",
+                    wl.name,
+                    wl.name,
+                    config.workloads_dir.display()
+                ));
+            }
+        }
+    }
+
+    let (taskset_cfg, pin_warning) =
+        resolve_taskset_pinning(config.cpu_core, config.disable_taskset);
+    if let Some(ref warn) = pin_warning {
+        eprintln!("WARNING: {}", warn);
+    }
+    let taskset_ref = taskset_cfg.as_ref().map(|(p, c)| (p.as_path(), *c));
 
     let tmp_guard = TempDirGuard::new("suite")?;
     let mut workload_reports = Vec::with_capacity(workloads.len());
@@ -1088,8 +1232,9 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
 
         // Parity check pass BEFORE recording any timing samples.
         let mut reference_stdout: Option<(String, String)> = None; // (lang, stdout)
+        let mut verified_stdouts: Vec<String> = Vec::with_capacity(compiled_bins.len());
         for (lang, bin, _) in &compiled_bins {
-            let (out, _) = execute_binary_with_retry(bin)?;
+            let (out, _) = execute_binary_with_retry(bin, taskset_ref)?;
             if !out.status.success() {
                 return Err(format!(
                     "parity check failed: workload '{}' target '{}' exited with {:?}",
@@ -1113,8 +1258,9 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                     ));
                 }
             } else {
-                reference_stdout = Some((lang.to_string(), stdout));
+                reference_stdout = Some((lang.to_string(), stdout.clone()));
             }
+            verified_stdouts.push(stdout);
         }
 
         let (parity_verified, verified_stdout, stdout_checksum) = match reference_stdout {
@@ -1126,9 +1272,13 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             None => (false, None, None),
         };
 
-        // Phase 2: Warmup + monotonic-clock timed samples.
-        for (lang, bin, compile_ms) in &compiled_bins {
-            let (stdout, stats) = verify_and_time_binary(bin, config.warmup, config.samples)?;
+        // Phase 2: Interleaved warmup + ABBA monotonic-clock timed samples with optional taskset pinning.
+        let all_stats = time_targets_abba(&compiled_bins, config.warmup, config.samples, taskset_ref)?;
+        for (((lang, _, compile_ms), stats), stdout) in compiled_bins
+            .iter()
+            .zip(all_stats)
+            .zip(verified_stdouts)
+        {
             let target = TargetResult {
                 status: "ok".to_string(),
                 reason: None,
@@ -1216,4 +1366,50 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             geomean_speedup_vs_blood,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_abba_indices_two_and_three_targets() {
+        // 2 targets, 2 samples => A, B, B, A
+        assert_eq!(generate_abba_indices(2, 2), vec![0, 1, 1, 0]);
+        // 2 targets, 3 samples => A, B, B, A, A, B
+        assert_eq!(generate_abba_indices(2, 3), vec![0, 1, 1, 0, 0, 1]);
+        // 3 targets, 2 samples => A, B, C, C, B, A
+        assert_eq!(generate_abba_indices(3, 2), vec![0, 1, 2, 2, 1, 0]);
+        // Single target => [0, 0, 0]
+        assert_eq!(generate_abba_indices(1, 3), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn test_build_pinned_command_args_linux_and_non_linux_fallback() {
+        let bin = Path::new("/tmp/bench_bin");
+        let ts = Path::new("/usr/bin/taskset");
+
+        let (args, used, warn) = build_pinned_command_args(bin, Some(0), "linux", Some(ts));
+        assert!(used);
+        assert!(warn.is_none());
+        assert_eq!(args, vec!["/usr/bin/taskset", "-c", "0", "/tmp/bench_bin"]);
+
+        let (args_mac, used_mac, warn_mac) =
+            build_pinned_command_args(bin, Some(0), "macos", Some(ts));
+        assert!(!used_mac);
+        assert!(warn_mac.as_deref().unwrap_or("").contains("Linux"));
+        assert_eq!(args_mac, vec!["/tmp/bench_bin"]);
+
+        let (args_missing, used_missing, warn_missing) =
+            build_pinned_command_args(bin, Some(0), "linux", None);
+        assert!(!used_missing);
+        assert!(warn_missing.as_deref().unwrap_or("").contains("taskset"));
+        assert_eq!(args_missing, vec!["/tmp/bench_bin"]);
+
+        let (args_none, used_none, warn_none) =
+            build_pinned_command_args(bin, None, "linux", Some(ts));
+        assert!(!used_none);
+        assert!(warn_none.is_none());
+        assert_eq!(args_none, vec!["/tmp/bench_bin"]);
+    }
 }

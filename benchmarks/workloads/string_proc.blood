@@ -1,0 +1,98 @@
+namespace bench
+
+fn init_text(mut buf: Vec<i64>) {
+    let i: i64 = 0
+    while i < 4096 {
+        let u = i.to_u64()
+        let m = i & 15
+        if m == 0 {
+            buf[u] = 32
+        } else if m == 1 {
+            buf[u] = 73
+        } else if m == 2 {
+            buf[u] = 67
+        } else if m == 3 {
+            buf[u] = 72
+        } else if m == 4 {
+            buf[u] = 79
+        } else if m == 5 {
+            buf[u] = 82
+        } else if m == 10 {
+            buf[u] = 32
+        } else {
+            buf[u] = 65 + ((i * 7 + 3) % 26)
+        }
+        i += 1
+    }
+}
+
+fn to_lower(mut buf: Vec<i64>) {
+    let i: i64 = 0
+    while i < 4096 {
+        let u = i.to_u64()
+        let c = buf[u]
+        if c >= 65 && c <= 90 {
+            buf[u] = c + 32
+        }
+        i += 1
+    }
+}
+
+fn count_words(buf: Vec<i64>) -> i64 {
+    let words: i64 = 0
+    let in_word: i64 = 0
+    let i: i64 = 0
+    while i < 4096 {
+        let c = buf[i.to_u64()]
+        if c == 32 {
+            in_word = 0
+        } else if in_word == 0 {
+            words += 1
+            in_word = 1
+        }
+        i += 1
+    }
+    words
+}
+
+fn find_pattern_icho(buf: Vec<i64>) -> i64 {
+    let count: i64 = 0
+    let i: i64 = 0
+    while i < 4093 {
+        let u = i.to_u64()
+        if buf[u] == 105 && buf[u + 1] == 99 && buf[u + 2] == 104 && buf[u + 3] == 111 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+fn fnv1a_hash(buf: Vec<i64>) -> i64 {
+    let h: i64 = 2166136261
+    let i: i64 = 0
+    while i < 4096 {
+        h = ((h ^ buf[i.to_u64()]) * 16777619) & 2147483647
+        i += 1
+    }
+    h
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text: Vec<i64> = Vec.filled(4096, 0)
+    init_text(mut text)
+
+    let total: i64 = 0
+    let iter: i64 = 0
+    while iter < 3000 {
+        let pos = (iter * 13) & 4095
+        text[pos.to_u64()] = 65 + (iter % 26)
+        to_lower(mut text)
+        let w = count_words(text)
+        let p = find_pattern_icho(text)
+        let h = fnv1a_hash(text)
+        total = (total + w + p * 17 + (h & 65535)) & 2147483647
+        iter += 1
+    }
+    std.sys.Stdio.write_out("${total}\n")?
+}

@@ -93,7 +93,7 @@
         "rust": {
           "status": "ready",
           "source": "bench/workloads/hash_agg_1brc/main.rs",
-          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}", "{dataset}"]
         },
         "blood": {
@@ -127,7 +127,7 @@
         "rust": {
           "status": "ready",
           "source": "bench/workloads/stream_log_scan/main.rs",
-          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}", "{dataset}"]
         },
         "blood": {
@@ -162,7 +162,7 @@
         "rust": {
           "status": "ready",
           "source": "bench/workloads/async_work_scheduler/main.rs",
-          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}", "{dataset}"]
         },
         "blood": {
@@ -196,7 +196,7 @@
         "rust": {
           "status": "ready",
           "source": "bench/workloads/arena_tree_walk/main.rs",
-          "build_cmd": ["{rustc_bin}", "-O", "{source}", "-o", "{bin}"],
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}", "{dataset}"]
         },
         "blood": {

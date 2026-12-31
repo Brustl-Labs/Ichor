@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
-  "timestamp_utc": "2026-12-26T13:30:47Z",
-  "git_commit": "fea864b78ad1127fc1e5a9f5b7c852520a3b80fb",
+  "timestamp_utc": "2026-12-31T14:41:32Z",
+  "git_commit": "bf1e1e44f664683f07c1fab6f00d2c660aab4455",
   "host": {
     "os": "linux",
     "arch": "x86_64",
@@ -27,12 +27,12 @@
       "reason": null
     },
     "blood": {
-      "status": "skipped",
-      "binary": null,
-      "version": null,
-      "backend": null,
+      "status": "available",
+      "binary": "/home/jules/.blood/bin/blood",
+      "version": "blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)",
+      "backend": "release",
       "flags": ["build", "--release"],
-      "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood"
+      "reason": null
     }
   },
   "config": {
@@ -51,45 +51,114 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 609.0977,
+          "compile_ms": 290.9464,
           "runtime": {
             "n": 7,
-            "median_ms": 7.1983,
-            "q1_ms": 7.055,
-            "q3_ms": 7.4904,
-            "iqr_ms": 0.4354,
-            "min_ms": 7.0297,
-            "max_ms": 7.7549,
-            "samples_ms": [7.6162, 7.1983, 7.7549, 7.3646, 7.0504, 7.0297, 7.0597]
+            "median_ms": 8.8825,
+            "q1_ms": 8.822,
+            "q3_ms": 9.044,
+            "iqr_ms": 0.222,
+            "min_ms": 8.8043,
+            "max_ms": 9.9554,
+            "samples_ms": [8.8825, 9.1206, 9.9554, 8.8043, 8.833, 8.9675, 8.8111]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 177.5664,
+          "compile_ms": 165.4378,
           "runtime": {
             "n": 7,
-            "median_ms": 8.8779,
-            "q1_ms": 8.8551,
-            "q3_ms": 8.9291,
-            "iqr_ms": 0.074,
-            "min_ms": 8.5687,
-            "max_ms": 9.0182,
-            "samples_ms": [8.9078, 8.8598, 9.0182, 8.8503, 8.8779, 8.5687, 8.9503]
+            "median_ms": 10.4426,
+            "q1_ms": 10.323,
+            "q3_ms": 10.6638,
+            "iqr_ms": 0.3408,
+            "min_ms": 10.1323,
+            "max_ms": 11.4409,
+            "samples_ms": [10.8454, 10.2277, 11.4409, 10.4182, 10.4426, 10.1323, 10.4822]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1643.3196,
+          "runtime": {
+            "n": 7,
+            "median_ms": 8.8401,
+            "q1_ms": 8.6989,
+            "q3_ms": 8.9655,
+            "iqr_ms": 0.2666,
+            "min_ms": 8.5511,
+            "max_ms": 9.1069,
+            "samples_ms": [8.6098, 8.5511, 8.9351, 8.996, 8.788, 8.8401, 9.1069]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.810819,
-        "rust_over_ichor_speedup": 1.233321,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 0.850595,
+        "rust_over_ichor_speedup": 1.175648,
+        "ichor_vs_blood": 1.004797,
+        "blood_over_ichor_speedup": 0.995226
+      }
+    },
+    {
+      "name": "branch_heavy",
+      "category": "compute",
+      "parity_verified": true,
+      "verified_stdout": "1875160008",
+      "stdout_checksum_fnv1a64": "0b8c142ab86c7a7b",
+      "targets": {
+        "ichor": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 117.3633,
+          "runtime": {
+            "n": 7,
+            "median_ms": 75.144,
+            "q1_ms": 74.5924,
+            "q3_ms": 76.7676,
+            "iqr_ms": 2.1752,
+            "min_ms": 73.997,
+            "max_ms": 77.9306,
+            "samples_ms": [76.6393, 77.9306, 75.144, 76.8959, 74.5919, 74.5929, 73.997]
+          }
+        },
+        "rust": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 157.037,
+          "runtime": {
+            "n": 7,
+            "median_ms": 106.4439,
+            "q1_ms": 104.2013,
+            "q3_ms": 108.5513,
+            "iqr_ms": 4.35,
+            "min_ms": 102.5059,
+            "max_ms": 109.5263,
+            "samples_ms": [105.0395, 103.3632, 107.6859, 106.4439, 109.5263, 109.4167, 102.5059]
+          }
+        },
+        "blood": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1701.5277,
+          "runtime": {
+            "n": 7,
+            "median_ms": 93.0497,
+            "q1_ms": 91.4767,
+            "q3_ms": 94.6841,
+            "iqr_ms": 3.2074,
+            "min_ms": 90.2657,
+            "max_ms": 103.3527,
+            "samples_ms": [93.4332, 93.0497, 90.2657, 92.353, 90.6003, 103.3527, 95.935]
+          }
+        }
+      },
+      "ratios": {
+        "ichor_vs_rust": 0.705949,
+        "rust_over_ichor_speedup": 1.416532,
+        "ichor_vs_blood": 0.807568,
+        "blood_over_ichor_speedup": 1.238286
       }
     },
     {
@@ -102,45 +171,114 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 104.8858,
+          "compile_ms": 95.4851,
           "runtime": {
             "n": 7,
-            "median_ms": 150.6806,
-            "q1_ms": 150.1659,
-            "q3_ms": 158.0211,
-            "iqr_ms": 7.8552,
-            "min_ms": 149.7011,
-            "max_ms": 164.9179,
-            "samples_ms": [162.7807, 150.4446, 150.6806, 153.2615, 149.8873, 149.7011, 164.9179]
+            "median_ms": 152.1413,
+            "q1_ms": 151.9461,
+            "q3_ms": 153.1293,
+            "iqr_ms": 1.1833,
+            "min_ms": 151.5765,
+            "max_ms": 154.8098,
+            "samples_ms": [151.8732, 152.0189, 152.1413, 154.8098, 152.5313, 153.7273, 151.5765]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 163.9054,
+          "compile_ms": 152.2276,
           "runtime": {
             "n": 7,
-            "median_ms": 163.8288,
-            "q1_ms": 160.7994,
-            "q3_ms": 165.2776,
-            "iqr_ms": 4.4782,
-            "min_ms": 159.952,
-            "max_ms": 170.0961,
-            "samples_ms": [166.3665, 160.1351, 164.1886, 170.0961, 161.4636, 159.952, 163.8288]
+            "median_ms": 162.8249,
+            "q1_ms": 162.5946,
+            "q3_ms": 163.0905,
+            "iqr_ms": 0.4958,
+            "min_ms": 161.9987,
+            "max_ms": 169.0684,
+            "samples_ms": [161.9987, 162.5189, 162.6704, 163.2374, 169.0684, 162.9436, 162.8249]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1670.0289,
+          "runtime": {
+            "n": 7,
+            "median_ms": 235.3634,
+            "q1_ms": 234.6445,
+            "q3_ms": 237.1572,
+            "iqr_ms": 2.5127,
+            "min_ms": 234.2321,
+            "max_ms": 239.9402,
+            "samples_ms": [234.4023, 234.8868, 235.3634, 238.4365, 234.2321, 235.8779, 239.9402]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.919744,
-        "rust_over_ichor_speedup": 1.087259,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 0.934386,
+        "rust_over_ichor_speedup": 1.070221,
+        "ichor_vs_blood": 0.64641,
+        "blood_over_ichor_speedup": 1.547006
+      }
+    },
+    {
+      "name": "func_calls",
+      "category": "compute",
+      "parity_verified": true,
+      "verified_stdout": "91631613",
+      "stdout_checksum_fnv1a64": "9395177f0b59a9b3",
+      "targets": {
+        "ichor": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 117.4661,
+          "runtime": {
+            "n": 7,
+            "median_ms": 66.5072,
+            "q1_ms": 66.3272,
+            "q3_ms": 66.837,
+            "iqr_ms": 0.5098,
+            "min_ms": 66.1252,
+            "max_ms": 68.2644,
+            "samples_ms": [67.1425, 68.2644, 66.1252, 66.5072, 66.5315, 66.2424, 66.412]
+          }
+        },
+        "rust": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 163.5757,
+          "runtime": {
+            "n": 7,
+            "median_ms": 58.2213,
+            "q1_ms": 57.9158,
+            "q3_ms": 58.5628,
+            "iqr_ms": 0.6471,
+            "min_ms": 57.8199,
+            "max_ms": 60.2729,
+            "samples_ms": [60.2729, 57.9044, 57.8199, 58.267, 57.9271, 58.2213, 58.8587]
+          }
+        },
+        "blood": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1572.1359,
+          "runtime": {
+            "n": 7,
+            "median_ms": 110.5422,
+            "q1_ms": 110.1664,
+            "q3_ms": 111.0524,
+            "iqr_ms": 0.8861,
+            "min_ms": 109.7619,
+            "max_ms": 111.8643,
+            "samples_ms": [111.4508, 110.3446, 111.8643, 109.7619, 110.5422, 110.6541, 109.9882]
+          }
+        }
+      },
+      "ratios": {
+        "ichor_vs_rust": 1.142317,
+        "rust_over_ichor_speedup": 0.875413,
+        "ichor_vs_blood": 0.601645,
+        "blood_over_ichor_speedup": 1.66211
       }
     },
     {
@@ -153,45 +291,54 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 149.1562,
+          "compile_ms": 131.8216,
           "runtime": {
             "n": 7,
-            "median_ms": 31.2353,
-            "q1_ms": 30.6856,
-            "q3_ms": 32.0478,
-            "iqr_ms": 1.3622,
-            "min_ms": 30.6099,
-            "max_ms": 36.475,
-            "samples_ms": [36.475, 30.633, 30.7382, 31.2353, 32.1838, 31.9118, 30.6099]
+            "median_ms": 32.4774,
+            "q1_ms": 32.2586,
+            "q3_ms": 32.9152,
+            "iqr_ms": 0.6566,
+            "min_ms": 32.1747,
+            "max_ms": 34.2841,
+            "samples_ms": [34.2841, 32.8593, 32.9711, 32.2439, 32.2733, 32.1747, 32.4774]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 178.0003,
+          "compile_ms": 171.6167,
           "runtime": {
             "n": 7,
-            "median_ms": 31.9397,
-            "q1_ms": 31.6929,
-            "q3_ms": 32.5652,
-            "iqr_ms": 0.8723,
-            "min_ms": 31.3622,
-            "max_ms": 33.3267,
-            "samples_ms": [31.3622, 32.5847, 33.3267, 31.4935, 31.8922, 31.9397, 32.5457]
+            "median_ms": 33.0802,
+            "q1_ms": 32.855,
+            "q3_ms": 33.6659,
+            "iqr_ms": 0.8109,
+            "min_ms": 32.738,
+            "max_ms": 34.0998,
+            "samples_ms": [34.0998, 33.0802, 33.9741, 32.738, 32.9088, 33.3577, 32.8011]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1601.5933,
+          "runtime": {
+            "n": 7,
+            "median_ms": 38.1441,
+            "q1_ms": 37.278,
+            "q3_ms": 40.8734,
+            "iqr_ms": 3.5954,
+            "min_ms": 36.7386,
+            "max_ms": 52.7045,
+            "samples_ms": [38.1441, 43.3132, 38.4337, 52.7045, 36.8297, 36.7386, 37.7263]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.977945,
-        "rust_over_ichor_speedup": 1.022552,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 0.981777,
+        "rust_over_ichor_speedup": 1.018561,
+        "ichor_vs_blood": 0.851439,
+        "blood_over_ichor_speedup": 1.174483
       }
     },
     {
@@ -204,45 +351,114 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 208.012,
+          "compile_ms": 137.384,
           "runtime": {
             "n": 7,
-            "median_ms": 31.4969,
-            "q1_ms": 31.4653,
-            "q3_ms": 31.6795,
-            "iqr_ms": 0.2141,
-            "min_ms": 31.1709,
-            "max_ms": 40.6944,
-            "samples_ms": [31.4969, 31.4528, 40.6944, 31.5306, 31.8283, 31.4779, 31.1709]
+            "median_ms": 31.3971,
+            "q1_ms": 31.2204,
+            "q3_ms": 31.7942,
+            "iqr_ms": 0.5738,
+            "min_ms": 31.192,
+            "max_ms": 32.2115,
+            "samples_ms": [31.2143, 32.2115, 32.143, 31.192, 31.3971, 31.2264, 31.4454]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 177.9248,
+          "compile_ms": 166.8097,
           "runtime": {
             "n": 7,
-            "median_ms": 34.0297,
-            "q1_ms": 33.3026,
-            "q3_ms": 35.7969,
-            "iqr_ms": 2.4943,
-            "min_ms": 32.9362,
-            "max_ms": 40.6449,
-            "samples_ms": [32.9362, 33.6611, 40.6449, 35.8154, 35.7784, 32.944, 34.0297]
+            "median_ms": 35.7168,
+            "q1_ms": 34.6306,
+            "q3_ms": 36.2193,
+            "iqr_ms": 1.5887,
+            "min_ms": 34.2698,
+            "max_ms": 37.2581,
+            "samples_ms": [36.6916, 34.7117, 35.7168, 35.7471, 37.2581, 34.5495, 34.2698]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1575.3556,
+          "runtime": {
+            "n": 7,
+            "median_ms": 37.0628,
+            "q1_ms": 36.9605,
+            "q3_ms": 37.9692,
+            "iqr_ms": 1.0087,
+            "min_ms": 36.7512,
+            "max_ms": 39.3938,
+            "samples_ms": [37.1705, 36.7512, 37.0317, 37.0628, 39.3938, 38.7679, 36.8893]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.925571,
-        "rust_over_ichor_speedup": 1.080414,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 0.879058,
+        "rust_over_ichor_speedup": 1.137581,
+        "ichor_vs_blood": 0.847133,
+        "blood_over_ichor_speedup": 1.180452
+      }
+    },
+    {
+      "name": "string_proc",
+      "category": "memory",
+      "parity_verified": true,
+      "verified_stdout": "105328932",
+      "stdout_checksum_fnv1a64": "25351f5f3a240444",
+      "targets": {
+        "ichor": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 177.5885,
+          "runtime": {
+            "n": 7,
+            "median_ms": 40.9869,
+            "q1_ms": 40.7932,
+            "q3_ms": 41.8173,
+            "iqr_ms": 1.0242,
+            "min_ms": 40.2085,
+            "max_ms": 44.3649,
+            "samples_ms": [40.9869, 42.5444, 44.3649, 40.91, 40.2085, 40.6763, 41.0902]
+          }
+        },
+        "rust": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 198.8737,
+          "runtime": {
+            "n": 7,
+            "median_ms": 39.2133,
+            "q1_ms": 38.79,
+            "q3_ms": 39.3105,
+            "iqr_ms": 0.5205,
+            "min_ms": 38.3441,
+            "max_ms": 39.4373,
+            "samples_ms": [39.2133, 39.3393, 39.2816, 38.3441, 38.9856, 38.5944, 39.4373]
+          }
+        },
+        "blood": {
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1587.4534,
+          "runtime": {
+            "n": 7,
+            "median_ms": 52.7138,
+            "q1_ms": 52.4222,
+            "q3_ms": 52.8743,
+            "iqr_ms": 0.4521,
+            "min_ms": 52.0937,
+            "max_ms": 53.2298,
+            "samples_ms": [52.7763, 52.7138, 52.9722, 53.2298, 52.3197, 52.0937, 52.5248]
+          }
+        }
+      },
+      "ratios": {
+        "ichor_vs_rust": 1.045229,
+        "rust_over_ichor_speedup": 0.956728,
+        "ichor_vs_blood": 0.777536,
+        "blood_over_ichor_speedup": 1.286114
       }
     },
     {
@@ -255,45 +471,54 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 112.4501,
+          "compile_ms": 105.5623,
           "runtime": {
             "n": 7,
-            "median_ms": 102.1136,
-            "q1_ms": 101.7499,
-            "q3_ms": 103.8242,
-            "iqr_ms": 2.0743,
-            "min_ms": 101.1417,
-            "max_ms": 104.6069,
-            "samples_ms": [102.1136, 104.1712, 101.1417, 103.4772, 102.1057, 104.6069, 101.3942]
+            "median_ms": 104.0669,
+            "q1_ms": 102.8581,
+            "q3_ms": 104.1671,
+            "iqr_ms": 1.309,
+            "min_ms": 102.2121,
+            "max_ms": 104.2696,
+            "samples_ms": [104.2045, 103.0952, 104.0669, 102.6209, 104.1297, 102.2121, 104.2696]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 173.8459,
+          "compile_ms": 154.1656,
           "runtime": {
             "n": 7,
-            "median_ms": 81.5616,
-            "q1_ms": 81.2468,
-            "q3_ms": 81.6987,
-            "iqr_ms": 0.4519,
-            "min_ms": 80.8054,
-            "max_ms": 82.1172,
-            "samples_ms": [81.6454, 81.183, 82.1172, 81.5616, 81.7519, 80.8054, 81.3105]
+            "median_ms": 82.4815,
+            "q1_ms": 82.4007,
+            "q3_ms": 83.3657,
+            "iqr_ms": 0.965,
+            "min_ms": 82.324,
+            "max_ms": 84.3486,
+            "samples_ms": [83.9655, 82.3309, 82.324, 82.4815, 84.3486, 82.4705, 82.766]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1608.0673,
+          "runtime": {
+            "n": 7,
+            "median_ms": 82.2822,
+            "q1_ms": 82.0525,
+            "q3_ms": 82.4678,
+            "iqr_ms": 0.4152,
+            "min_ms": 81.982,
+            "max_ms": 83.0769,
+            "samples_ms": [83.0769, 82.4547, 82.0102, 82.0949, 81.982, 82.2822, 82.4809]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 1.25198,
-        "rust_over_ichor_speedup": 0.798735,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 1.2617,
+        "rust_over_ichor_speedup": 0.792581,
+        "ichor_vs_blood": 1.264755,
+        "blood_over_ichor_speedup": 0.790667
       }
     },
     {
@@ -306,54 +531,63 @@
         "ichor": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 163.7406,
+          "compile_ms": 135.6962,
           "runtime": {
             "n": 7,
-            "median_ms": 36.021,
-            "q1_ms": 34.9094,
-            "q3_ms": 41.7372,
-            "iqr_ms": 6.8278,
-            "min_ms": 33.9602,
-            "max_ms": 49.3703,
-            "samples_ms": [33.9602, 47.1186, 35.1166, 36.3558, 36.021, 49.3703, 34.7022]
+            "median_ms": 32.6641,
+            "q1_ms": 32.4586,
+            "q3_ms": 33.2027,
+            "iqr_ms": 0.7441,
+            "min_ms": 32.2478,
+            "max_ms": 33.6763,
+            "samples_ms": [32.9683, 32.6273, 32.6641, 33.6763, 33.4371, 32.2478, 32.2899]
           }
         },
         "rust": {
           "status": "ok",
           "reason": null,
-          "compile_ms": 204.2881,
+          "compile_ms": 170.9159,
           "runtime": {
             "n": 7,
-            "median_ms": 44.0457,
-            "q1_ms": 41.9479,
-            "q3_ms": 44.4975,
-            "iqr_ms": 2.5497,
-            "min_ms": 40.65,
-            "max_ms": 48.9158,
-            "samples_ms": [44.0457, 41.4696, 44.1436, 44.8515, 48.9158, 42.4261, 40.65]
+            "median_ms": 39.047,
+            "q1_ms": 37.8439,
+            "q3_ms": 39.4716,
+            "iqr_ms": 1.6277,
+            "min_ms": 37.5263,
+            "max_ms": 39.6559,
+            "samples_ms": [39.6536, 39.047, 39.6559, 39.2896, 37.7276, 37.5263, 37.9602]
           }
         },
         "blood": {
-          "status": "skipped",
-          "reason": "anomalyco/blood compiler not found on PATH or ~/.blood/bin/blood",
-          "compile_ms": null,
-          "runtime": null
+          "status": "ok",
+          "reason": null,
+          "compile_ms": 1683.967,
+          "runtime": {
+            "n": 7,
+            "median_ms": 38.2335,
+            "q1_ms": 37.9167,
+            "q3_ms": 38.7448,
+            "iqr_ms": 0.8281,
+            "min_ms": 37.4341,
+            "max_ms": 40.0669,
+            "samples_ms": [37.8209, 38.2335, 38.5143, 38.0125, 38.9753, 40.0669, 37.4341]
+          }
         }
       },
       "ratios": {
-        "ichor_vs_rust": 0.81781,
-        "rust_over_ichor_speedup": 1.222778,
-        "ichor_vs_blood": null,
-        "blood_over_ichor_speedup": null
+        "ichor_vs_rust": 0.836532,
+        "rust_over_ichor_speedup": 1.195411,
+        "ichor_vs_blood": 0.854332,
+        "blood_over_ichor_speedup": 1.170505
       }
     }
   ],
   "summary": {
-    "workloads_total": 6,
-    "workloads_parity_verified": 6,
-    "geomean_ichor_vs_rust": 0.940288,
-    "geomean_speedup_vs_rust": 1.063504,
-    "geomean_ichor_vs_blood": null,
-    "geomean_speedup_vs_blood": null
+    "workloads_total": 9,
+    "workloads_parity_verified": 9,
+    "geomean_ichor_vs_rust": 0.946598,
+    "geomean_speedup_vs_rust": 1.056415,
+    "geomean_ichor_vs_blood": 0.832097,
+    "geomean_speedup_vs_blood": 1.201783
   }
 }
