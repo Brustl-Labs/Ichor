@@ -1449,4 +1449,464 @@ fn test_subprocess_timeout_helper_kills_hanging_child_with_stderr() {
     );
 }
 
+fn compile_and_run_c_runtime_under_asan(test_name: &str, c_main: &str) {
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let c_path = std::env::temp_dir().join(format!(
+        "ichor_rt_asan_{}_{}_{}.c",
+        test_name,
+        std::process::id(),
+        id
+    ));
+    let bin_path = std::env::temp_dir().join(format!(
+        "ichor_rt_asan_{}_{}_{}",
+        test_name,
+        std::process::id(),
+        id
+    ));
+
+    let mut full_src = String::new();
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    full_src.push_str(
+        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <errno.h>\n",
+    );
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_BODY);
+    full_src.push_str(c_main);
+
+    std::fs::write(&c_path, &full_src).expect("write ASan C harness");
+
+    let compile_out = Command::new("gcc")
+        .args([
+            "-std=c11",
+            "-O1",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+            "-g",
+            "-pthread",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke gcc for ASan harness");
+    let _ = std::fs::remove_file(&c_path);
+
+    assert!(
+        compile_out.status.success(),
+        "failed to compile ASan C harness `{}`:\n{}",
+        test_name,
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        .env("UBSAN_OPTIONS", "halt_on_error=1");
+    let run_out = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, test_name);
+    let _ = std::fs::remove_file(&bin_path);
+
+    let code = run_out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert_eq!(
+        code, 0,
+        "ASan harness `{}` failed (code={}, stdout={}, stderr={})",
+        test_name, code, stdout, stderr
+    );
+}
+
+#[test]
+fn test_tsan_worker_race_two_win_val_synchronization() {
+    let c_main = r#"
+static int64_t race_branch_a(uint64_t arg) {
+    return (int64_t)(10000ULL + arg);
+}
+
+static int64_t race_branch_b(uint64_t arg) {
+    return (int64_t)(20000ULL + arg);
+}
+
+static int64_t worker_race_driver(uint64_t rt_h) {
+    int64_t bad = 0;
+    for (uint64_t i = 0; i < 250; ++i) {
+        int64_t out[3] = { -1, 0, 0 };
+        ichor_task_rt_race_two(
+            rt_h,
+            (uint64_t)(uintptr_t)race_branch_a,
+            i,
+            (uint64_t)(uintptr_t)race_branch_b,
+            i,
+            (uint64_t)(uintptr_t)out
+        );
+        int64_t expected = (out[0] == 0) ? (int64_t)(10000ULL + i)
+                         : (out[0] == 1) ? (int64_t)(20000ULL + i)
+                         : -999;
+        if (out[1] != expected) {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(4);
+    if (!rt) return 1;
+    uint64_t h1 = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)worker_race_driver, rt);
+    uint64_t h2 = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)worker_race_driver, rt);
+    int64_t b1 = ichor_task_rt_join(h1);
+    int64_t b2 = ichor_task_rt_join(h2);
+    ichor_task_rt_handle_destroy(h1);
+    ichor_task_rt_handle_destroy(h2);
+    ichor_task_rt_destroy(rt);
+    if (b1 != 0 || b2 != 0) {
+        fprintf(stderr, "worker race_two mismatch: b1=%lld b2=%lld\n", (long long)b1, (long long)b2);
+        return 2;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("worker_race_two_win_val", "", c_main);
+}
+
+#[test]
+fn test_tsan_and_asan_waker_clone_post_completion_wake_and_drop() {
+    let c_main = r#"
+typedef struct {
+    int64_t state;
+    int64_t result;
+    _Atomic uint64_t cloned_waker;
+} clone_waker_frame_t;
+
+static int64_t poll_clone_and_complete(uint64_t frame_ptr, uint64_t waker_h) {
+    clone_waker_frame_t* f = (clone_waker_frame_t*)(uintptr_t)frame_ptr;
+    uint64_t cloned = ichor_task_rt_waker_clone(waker_h);
+    atomic_store_explicit(&f->cloned_waker, cloned, memory_order_release);
+    f->result = 77;
+    return ICHOR_POLL_READY;
+}
+
+static int64_t dummy_sync_task(uint64_t arg) {
+    return (int64_t)arg + 1;
+}
+
+static void* wake_after_done_thread(void* raw) {
+    uint64_t wh = (uint64_t)(uintptr_t)raw;
+    for (int i = 0; i < 16; ++i) {
+        ichor_task_rt_waker_wake(wh);
+    }
+    return NULL;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(2);
+    if (!rt) return 1;
+
+    uint64_t saved[64];
+    for (int i = 0; i < 64; ++i) {
+        clone_waker_frame_t frame;
+        memset(&frame, 0, sizeof(frame));
+        atomic_init(&frame.cloned_waker, 0);
+
+        uint64_t th = ichor_task_rt_spawn_poll(
+            rt,
+            (uint64_t)(uintptr_t)poll_clone_and_complete,
+            (uint64_t)(uintptr_t)&frame,
+            0
+        );
+        int64_t res = ichor_task_rt_join(th);
+        ichor_task_rt_handle_destroy(th);
+        if (res != 77) {
+            ichor_task_rt_destroy(rt);
+            return 2;
+        }
+        saved[i] = atomic_load_explicit(&frame.cloned_waker, memory_order_acquire);
+        if (!saved[i]) {
+            ichor_task_rt_destroy(rt);
+            return 3;
+        }
+    }
+
+    /* Churn the task pool before waking and dropping post-completion wakers. */
+    for (int i = 0; i < 128; ++i) {
+        uint64_t dh = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)dummy_sync_task, (uint64_t)i);
+        (void)ichor_task_rt_join(dh);
+        ichor_task_rt_handle_destroy(dh);
+    }
+
+    for (int i = 0; i < 64; ++i) {
+        pthread_t t1, t2;
+        if (pthread_create(&t1, NULL, wake_after_done_thread, (void*)(uintptr_t)saved[i]) != 0) return 4;
+        if (pthread_create(&t2, NULL, wake_after_done_thread, (void*)(uintptr_t)saved[i]) != 0) return 5;
+        pthread_join(t1, NULL);
+        pthread_join(t2, NULL);
+        ichor_task_rt_waker_drop(saved[i]);
+    }
+
+    ichor_task_rt_destroy(rt);
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("waker_clone_post_completion", "", c_main);
+    compile_and_run_c_runtime_under_asan("waker_clone_post_completion", c_main);
+}
+
+#[test]
+fn test_tsan_and_asan_scope_spawn_blocking_fast_complete_and_cancellation() {
+    let c_main = r#"
+static int64_t fast_blocking_ok(uint64_t arg) {
+    return (int64_t)arg + 1;
+}
+
+static int64_t fast_blocking_fail(uint64_t arg) {
+    (void)arg;
+    return -7;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(4);
+    if (!rt) return 1;
+
+    /* 1. Fast-completing blocking tasks + concurrent scope cancellation */
+    for (int iter = 0; iter < 60; ++iter) {
+        uint64_t sc = ichor_task_rt_scope_create(rt, 0);
+        if (!sc) {
+            ichor_task_rt_destroy(rt);
+            return 2;
+        }
+        for (int j = 0; j < 8; ++j) {
+            ichor_task_rt_scope_spawn_blocking(
+                sc,
+                (uint64_t)(uintptr_t)((j == 3 && (iter % 2 == 0)) ? fast_blocking_fail : fast_blocking_ok),
+                (uint64_t)j
+            );
+        }
+        if (iter % 3 == 0) {
+            ichor_task_rt_scope_cancel(sc);
+        }
+        int64_t stats[5] = { 0, 0, 0, 0, 0 };
+        ichor_task_rt_scope_join_all(sc, (uint64_t)(uintptr_t)stats);
+        if (iter % 2 == 1 && iter % 3 != 0 && stats[0] != 1) {
+            fprintf(stderr, "expected ok scope on iter %d, got ok=%lld err=%lld\n",
+                    iter, (long long)stats[0], (long long)stats[1]);
+            ichor_task_rt_destroy(rt);
+            return 3;
+        }
+    }
+
+    /* 2. Enqueue failure rollback when runtime is shutting down */
+    ichor_rt_t* raw_rt = (ichor_rt_t*)(uintptr_t)rt;
+    uint64_t sc_sd = ichor_task_rt_scope_create(rt, 0);
+    if (!sc_sd) {
+        ichor_task_rt_destroy(rt);
+        return 4;
+    }
+    atomic_store_explicit(&raw_rt->shutdown, 1, memory_order_release);
+    ichor_task_rt_scope_spawn_blocking(sc_sd, (uint64_t)(uintptr_t)fast_blocking_ok, 1);
+    int64_t sd_stats[5] = { 0, 0, 0, 0, 0 };
+    ichor_task_rt_scope_join_all(sc_sd, (uint64_t)(uintptr_t)sd_stats);
+    atomic_store_explicit(&raw_rt->shutdown, 0, memory_order_release);
+    if (sd_stats[0] != 1 || sd_stats[2] != 0) {
+        fprintf(stderr, "unexpected shutdown rollback stats: ok=%lld completed=%lld\n",
+                (long long)sd_stats[0], (long long)sd_stats[2]);
+        ichor_task_rt_destroy(rt);
+        return 5;
+    }
+
+    ichor_task_rt_destroy(rt);
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("scope_spawn_blocking_fast_cancel", "", c_main);
+    compile_and_run_c_runtime_under_asan("scope_spawn_blocking_fast_cancel", c_main);
+}
+
+#[test]
+fn test_asan_channel_capacity_overflow_and_boxed_cleanup() {
+    let c_main = r#"
+int main(void) {
+    /* 1. Overflow capacity must be rejected cleanly */
+    if (ichor_sync_chan_bounded_create((1LL << 61) + 1) != 0) {
+        fprintf(stderr, "expected bounded channel overflow cap (2^61+1) to fail\n");
+        return 1;
+    }
+    if (ichor_sync_chan_bounded_create(INT64_MAX) != 0) {
+        fprintf(stderr, "expected bounded channel INT64_MAX cap to fail\n");
+        return 2;
+    }
+
+    /* 2. ichor_chan_grow_locked overflow guard */
+    ichor_chan_t fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.cap = 0;
+    if (ichor_chan_grow_locked(&fake)) return 3;
+    fake.cap = (INT64_MAX / 2) + 1;
+    if (ichor_chan_grow_locked(&fake)) return 4;
+    fake.cap = (int64_t)(SIZE_MAX / sizeof(int64_t));
+    if (ichor_chan_grow_locked(&fake)) return 5;
+
+    /* 3. Unread boxed pointers are reclaimed on destroy (LSan verifies zero leaks) */
+    uint64_t bch = ichor_sync_chan_bounded_create(4);
+    if (!bch) return 6;
+    for (int i = 0; i < 3; ++i) {
+        int64_t* p = (int64_t*)malloc(sizeof(int64_t));
+        if (!p) return 7;
+        *p = 100 + i;
+        if (ichor_sync_chan_send_boxed(bch, (int64_t)(uintptr_t)p) != 0) {
+            free(p);
+            ichor_sync_chan_destroy(bch);
+            return 8;
+        }
+    }
+    /* Closed boxed channel returns -1 and caller frees */
+    ichor_sync_chan_close(bch);
+    int64_t* rejected = (int64_t*)malloc(sizeof(int64_t));
+    if (!rejected) return 9;
+    *rejected = 999;
+    if (ichor_sync_chan_send_boxed(bch, (int64_t)(uintptr_t)rejected) != -1) {
+        ichor_sync_chan_destroy(bch);
+        return 10;
+    }
+    free(rejected);
+    ichor_sync_chan_destroy(bch);
+
+    /* 4. Unboxed integer channels must never pass raw integer payloads to free() */
+    uint64_t ich = ichor_sync_chan_bounded_create(4);
+    if (!ich) return 11;
+    if (ichor_sync_chan_send(ich, 0x12345678LL) != 0) return 12;
+    if (ichor_sync_chan_send(ich, 42LL) != 0) return 13;
+    ichor_sync_chan_destroy(ich);
+
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_asan("channel_overflow_and_boxed_cleanup", c_main);
+}
+
+#[test]
+fn test_asan_ichor_boxed_channel_closed_and_unread_destroy() {
+    let src = r#"
+import std::sync;
+
+struct Payload {
+    a: i64,
+    b: i64,
+}
+
+fn main() {
+    let ch = channel_bounded(4);
+    let rc1 = chan_send(&ch, Payload { a: 10, b: 20 });
+    let rc2 = chan_send(&ch, Payload { a: 30, b: 40 });
+    channel_close(&ch);
+    let rc3 = chan_send(&ch, Payload { a: 50, b: 60 });
+    channel_free(ch);
+
+    if rc1 == 0 && rc2 == 0 && rc3 == -1 {
+        println_i64(0);
+    } else {
+        println_i64(1);
+    }
+}
+"#;
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_src = workspace_root().join("target").join(format!(
+        "ichor_boxed_chan_asan_{}_{}.ichor",
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&tmp_src, src).expect("write boxed channel test source");
+
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_boxed_chan_asan_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let opts = CompileOptions {
+        backend: Backend::C,
+        opt_level: 1,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        sanitizer: SanitizerMode::AddressAndUndefined,
+        ..CompileOptions::default()
+    };
+    let compiled = compile_file(&tmp_src, &opts);
+    if let Err(diags) = compiled {
+        let _ = std::fs::remove_file(&tmp_src);
+        panic!(
+            "failed to compile boxed channel ASan test:\n{}",
+            render_diagnostics("boxed_chan_asan", src, &diags)
+        );
+    }
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        .env("UBSAN_OPTIONS", "halt_on_error=1");
+    let out = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, "boxed_chan_asan");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        out.status.success(),
+        "boxed channel ASan+LSan test failed (code={:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+
+    /* Also verify LLVM IR lowering emits NULL check, ichor_sync_chan_send_boxed, and free-on-error */
+    let llvm_opts = CompileOptions {
+        backend: Backend::Llvm,
+        opt_level: 1,
+        emit: EmitKind::LlvmIr,
+        output_path: None,
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    let llvm_res = compile_file(&tmp_src, &llvm_opts);
+    let _ = std::fs::remove_file(&tmp_src);
+    let ll_ir = match llvm_res {
+        Ok(res) => res
+            .emitted_text
+            .expect("EmitKind::LlvmIr must populate emitted_text"),
+        Err(diags) => panic!(
+            "failed to emit LLVM IR for boxed channel test:\n{}",
+            render_diagnostics("boxed_chan_llvm", src, &diags)
+        ),
+    };
+    assert!(
+        ll_ir.contains("ichor_sync_chan_send_boxed"),
+        "expected LLVM IR to call ichor_sync_chan_send_boxed"
+    );
+    assert!(
+        ll_ir.contains("icmp eq ptr") && ll_ir.contains("null"),
+        "expected LLVM IR to check malloc for NULL"
+    );
+    assert!(
+        ll_ir.contains("call void @free(ptr noundef"),
+        "expected LLVM IR to free boxed allocation on send error"
+    );
+    if Command::new("clang").arg("--version").output().is_ok() {
+        let ll_path = std::env::temp_dir().join(format!(
+            "ichor_boxed_chan_llvm_{}_{}.ll",
+            std::process::id(),
+            id
+        ));
+        let obj_path = ll_path.with_extension("o");
+        std::fs::write(&ll_path, &ll_ir).expect("write temp LLVM IR");
+        let clang_out = Command::new("clang")
+            .args(["-O1", "-c"])
+            .arg(&ll_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("invoke clang to verify LLVM IR");
+        let _ = std::fs::remove_file(&ll_path);
+        let _ = std::fs::remove_file(&obj_path);
+        assert!(
+            clang_out.status.success(),
+            "clang rejected emitted boxed-channel LLVM IR:\n{}",
+            String::from_utf8_lossy(&clang_out.stderr)
+        );
+    }
+}
+
+
 

@@ -1484,18 +1484,19 @@ fn emit_stmt(
                         if let Some(d) = dest {
                             let _ = writeln!(
                                 out,
-                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); *__cbox = {}; _l{} = ichor_sync_chan_send({}, (int64_t)(uintptr_t)__cbox); }}",
+                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); if (!__cbox) {{ _l{} = -12; }} else {{ *__cbox = {}; int64_t __cbox_rc = ichor_sync_chan_send_boxed({}, (int64_t)(uintptr_t)__cbox); if (__cbox_rc != 0) {{ free(__cbox); }} _l{} = __cbox_rc; }} }}",
                                 cty,
                                 cty,
                                 cty,
-                                val_expr,
                                 d,
-                                emit_operand(&args[0])
+                                val_expr,
+                                emit_operand(&args[0]),
+                                d
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); *__cbox = {}; ichor_sync_chan_send({}, (int64_t)(uintptr_t)__cbox); }}",
+                                "    {{ {}* __cbox = ({}*)malloc(sizeof({})); if (__cbox) {{ *__cbox = {}; if (ichor_sync_chan_send_boxed({}, (int64_t)(uintptr_t)__cbox) != 0) {{ free(__cbox); }} }} }}",
                                 cty,
                                 cty,
                                 cty,
