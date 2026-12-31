@@ -109,7 +109,7 @@ pub fn compute_runtime_cache_key(
         h2 = fnv1a_64(h2, bytes);
         h2 = fnv1a_64(h2, &[0x5a]);
     };
-    feed(b"ichor-c-rt-cache-v2");
+    feed(b"ichor-c-rt-cache-v3");
     feed(compiler.as_bytes());
     feed(&[opt_level]);
     let lto_tag: &[u8] = match lto {
@@ -132,6 +132,51 @@ pub fn compute_runtime_cache_key(
     format!("{:016x}{:016x}", h1, h2)
 }
 
+/// Builds the C compiler flags used to compile cached C11 runtime objects.
+pub fn build_runtime_compile_args(
+    opt_level: u8,
+    lto: LtoMode,
+    target: &TargetConfig,
+    sanitizer: SanitizerMode,
+    uses_pthread: bool,
+) -> Vec<String> {
+    let opt_flag = match opt_level {
+        0 => "-O0",
+        1 => "-O1",
+        2 => "-O2",
+        _ => "-O3",
+    };
+
+    let mut args = vec!["-std=c11".to_string(), opt_flag.to_string()];
+    if let Some(cpu) = &target.target_cpu {
+        args.push(format!("-march={}", cpu));
+    }
+    for feat in &target.target_features {
+        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+            if enabled {
+                args.push(format!("-m{}", clang_name));
+            } else {
+                args.push(format!("-mno-{}", clang_name));
+            }
+        }
+    }
+    if target.fast_math {
+        args.push("-ffast-math".to_string());
+    } else {
+        args.push("-ffp-contract=off".to_string());
+    }
+    if lto == LtoMode::Thin {
+        args.push("-flto=thin".to_string());
+    }
+    if uses_pthread {
+        args.push("-pthread".to_string());
+    }
+    for flag in sanitizer.compiler_flags() {
+        args.push(flag.to_string());
+    }
+    args
+}
+
 /// Compiles (or reuses from `cache_dir`) the C11 runtime object file for the given slices and flags.
 /// Uses a temporary output file and atomic `std::fs::rename` so concurrent builds never observe a
 /// partially written object file.
@@ -145,7 +190,8 @@ pub fn ensure_cached_c_runtime_in_dir(
     cache_dir: &Path,
 ) -> Result<PathBuf, Diagnostic> {
     let rt_src = slices.build_runtime_source();
-    let uses_pthread = slices.needs_sync || sanitizer == SanitizerMode::Thread;
+    let uses_pthread = !cfg!(target_os = "windows")
+        && (slices.needs_sync || slices.needs_rt || sanitizer == SanitizerMode::Thread);
     let key = compute_runtime_cache_key(
         &rt_src,
         compiler,
@@ -185,40 +231,9 @@ pub fn ensure_cached_c_runtime_in_dir(
         )
     })?;
 
-    let opt_flag = match opt_level {
-        0 => "-O0",
-        1 => "-O1",
-        2 => "-O2",
-        _ => "-O3",
-    };
-
     let mut cmd = Command::new(compiler);
-    cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-    if let Some(cpu) = &target.target_cpu {
-        cmd.arg(format!("-march={}", cpu));
-    }
-    for feat in &target.target_features {
-        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                cmd.arg(format!("-m{}", clang_name));
-            } else {
-                cmd.arg(format!("-mno-{}", clang_name));
-            }
-        }
-    }
-    if target.fast_math {
-        cmd.arg("-ffast-math");
-    } else {
-        cmd.arg("-ffp-contract=off");
-    }
-    if lto == LtoMode::Thin {
-        cmd.arg("-flto=thin");
-    }
-    if uses_pthread {
-        cmd.arg("-pthread");
-    }
-    for flag in sanitizer.compiler_flags() {
-        cmd.arg(flag);
+    for arg in build_runtime_compile_args(opt_level, lto, target, sanitizer, uses_pthread) {
+        cmd.arg(arg);
     }
 
     let status = cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
@@ -465,5 +480,72 @@ mod tests {
         assert_eq!(mtime_thin_1, mtime_thin_2);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn runtime_compile_args_omit_fwrapv_and_detect_signed_overflow_under_ubsan() {
+        let target = TargetConfig::default();
+        for san in [
+            SanitizerMode::None,
+            SanitizerMode::Undefined,
+            SanitizerMode::AddressAndUndefined,
+        ] {
+            let args = build_runtime_compile_args(1, LtoMode::None, &target, san, true);
+            assert!(
+                !args.iter().any(|a| a == "-fwrapv"),
+                "runtime compile args must omit -fwrapv for {:?}",
+                san
+            );
+            assert!(
+                args.iter().any(|a| a == "-pthread"),
+                "runtime compile args must include -pthread when uses_pthread is true"
+            );
+        }
+
+        // Verify that an intentional signed overflow aborts when compiled with runtime UBSan flags.
+        let cc = if crate::linker::find_in_path("gcc").is_some() {
+            "gcc"
+        } else {
+            crate::linker::find_c_driver()
+        };
+        let work_dir = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_rt_ubsan_overflow_test"),
+            "dir",
+        );
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let src_path = work_dir.join("overflow.c");
+        let bin_path = work_dir.join("overflow_bin");
+        std::fs::write(
+            &src_path,
+            "#include <limits.h>\n#include <stdint.h>\nint main(void) {\n    volatile int64_t x = INT64_MAX;\n    volatile int64_t y = x + 10;\n    return (int)(y == 0);\n}\n",
+        )
+        .unwrap();
+
+        let args = build_runtime_compile_args(
+            1,
+            LtoMode::None,
+            &target,
+            SanitizerMode::Undefined,
+            !cfg!(target_os = "windows"),
+        );
+        let mut cmd = Command::new(cc);
+        for arg in &args {
+            cmd.arg(arg);
+        }
+        for flag in SanitizerMode::Undefined.link_flags() {
+            cmd.arg(flag);
+        }
+        let build_out = cmd.arg(&src_path).arg("-o").arg(&bin_path).output().unwrap();
+        if build_out.status.success() {
+            let run_out = Command::new(&bin_path)
+                .env("UBSAN_OPTIONS", "halt_on_error=1")
+                .output()
+                .unwrap();
+            assert!(
+                !run_out.status.success(),
+                "signed integer overflow must abort under UBSan when -fwrapv is omitted"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

@@ -1151,7 +1151,7 @@ fn codegen_compile_c_to_bin(c_src: &ByteBuf, out_path: &ByteBuf, opt_level: i64)
     bb_push_buf(&mut cmd, &tmp_c);
     bb_push_cstr(&mut cmd, "\" -o \"");
     bb_push_buf(&mut cmd, out_path);
-    bb_push_cstr(&mut cmd, "\"");
+    bb_push_cstr(&mut cmd, "\" -pthread");
 
     let rc = process_exec(cmd.ptr, cmd.len);
     fs_remove(tmp_c.ptr, tmp_c.len);

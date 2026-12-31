@@ -1044,6 +1044,9 @@ pub fn compile_native_with_eco(
         cmd.arg(arg);
     }
     cmd.arg(&tmp_obj).arg(&eco_lib);
+    if resolved_linker.platform != crate::linker::TargetPlatform::Windows {
+        cmd.arg("-pthread");
+    }
     for flag in resolved_linker.build_eco_link_args() {
         cmd.arg(flag);
     }
