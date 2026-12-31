@@ -7,17 +7,17 @@
 - **Compile-Time Memory Safety (Zero GC)**: Enforces ownership, move semantics, mutability, aliasing XOR mutability (`&T` vs `&mut T`), NLL-style borrow release, dangling-reference rejection, and deterministic RAII `Drop` elaboration at compile time.
 - **Explicit `unsafe` & Default-Deny Capability Manifests**: Restricts raw pointer dereferencing (`E0401`), `unsafe fn` calls (`E0402`), `extern` FFI calls (`E0403`), `static mut` access (`E0404`), and unchecked pointer/reference casts (`E0405`) to explicit `unsafe` blocks, and enforces default-deny, non-inheriting third-party package capabilities (`ichor.toml` / `ichor.lock`, `E0501`–`E0503`). See [SECURITY.md](SECURITY.md) and [docs/unsafe-and-capabilities.md](docs/unsafe-and-capabilities.md).
 - **Multi-Tier Native Backend Architecture**:
-  - **`--backend=cranelift` / `--dev` (Pure-Rust Cranelift Dev Backend)**: Lowers Ichor MIR directly to native `x86_64` ELF object files in memory via Cranelift with zero external LLVM build dependencies — delivering fast sub-second dev compiles (~40ms) with full language support (`Box<T>`, structs, arrays, floats, RAII drops).
+  - **`--backend=native` (Direct `x86_64` Linux ELF64)**: Lowers MIR directly to `x86_64` machine code and emits standalone static ELF64 executables on `x86_64` Linux with zero external assembler or linker invocations — achieving **sub-millisecond** compile latency and **>320K LOC/s** throughput.
+  - **`--backend=cranelift` (Pure-Rust Cranelift Dev Backend)**: Lowers Ichor MIR directly to native object files in memory via Cranelift `0.116` with zero external LLVM build dependencies — delivering fast sub-second dev compiles (~40ms) with full language support (`Box<T>`, structs, arrays, floats, RAII drops); used by `--dev` / `--backend=auto` at `-O0` whenever `native` is not applicable, and by default for `ichor test --dev`.
   - **`--backend=llvm` / `--release` (Textual LLVM 18 IR Release Backend)**: Translates Ichor MIR into LLVM 18 IR with `noalias`, `noundef`, `dereferenceable`, `inbounds`, and `!llvm.loop` vectorization metadata, compiled via host `clang -O3 -march=native` (with optional `--lto=thin` and PGO) for AVX2 + FMA vectorized native executables.
-  - **`--backend=native` (Direct x86\_64 Linux ELF64)**: Lowers MIR directly to x86\_64 machine code and emits standalone static ELF64 executables with zero external assembler or linker invocations — achieving **sub-millisecond** compile latency and **>320K LOC/s** throughput.
-  - **`--backend=c` (Optimizing C11 Native Backend)**: Lowers MIR to strict, zero-cost C11 (`restrict` hints on `&mut` parameters, unboxed structs/arrays, deterministic `free()` drops) and compiles with `clang`/`cc -O3`.
-- **Parallel & Incremental by Design**: Modular 10-crate compiler architecture with zero external dependencies, parallel per-function type/borrow checking and MIR lowering (`std::thread::scope`), and content-addressed incremental binary caching (`--cache`).
+  - **`--backend=c` (Optimizing C11 Native Backend)**: Lowers MIR to strict, zero-cost C11 (`restrict` hints on `&mut` parameters, unboxed structs/arrays, deterministic `free()` drops) and compiles with `clang`/`cc -O3`; also handles sanitizer instrumentation and C runtime intrinsics.
+- **Parallel & Incremental by Design**: Modular 18-crate Rust workspace (17 crates under `crates/` plus `benchmarks/runner`) with a focused external dependency footprint (Cranelift `0.116` in `ichor-codegen`, `serde`/`serde_json` for diagnostics/tooling/LSP, and `flate2`/`tar` in `ichor-manifest`; `ichor-std` and `ichor-bench-runner` have zero dependencies), parallel per-function type/borrow checking and MIR lowering (`std::thread::scope`), demand-driven incremental frontend queries (`ichor-query`), and content-addressed binary caching (`--cache`).
 
 ## Quick Start
 
 ### Prerequisites
 - Rust toolchain (`cargo` / `rustc` 1.75+)
-- C11 compiler (`clang` or `gcc`) for `--backend=c`
+- C11 compiler (`clang` or `gcc`) for `--backend=c` and linking `--backend=cranelift` (`clang` is required for `--backend=llvm`; standalone `--backend=native` builds on `x86_64` Linux require no external toolchain)
 - Python 3.8+ for running the benchmark suite
 
 ### Build
@@ -88,7 +88,7 @@ cargo test --workspace
 
 ### Property-Based Testing & Seed Persistence
 
-Ichor includes a zero-dependency host-language property testing harness (`crates/ichor-proptest`) that runs automatically as part of `cargo test --workspace`. It provides bounded-depth `.ichor` token, AST, typed-program, ownership/borrow, and standard-library collection generators with automatic shrinking and deterministic seed replay.
+Ichor includes an in-house host-language property testing harness (`crates/ichor-proptest`, with no external property-testing crate dependencies) that runs automatically as part of `cargo test --workspace`. It provides bounded-depth `.ichor` token, AST, typed-program, ownership/borrow, and standard-library collection generators with automatic shrinking and deterministic seed replay.
 
 - **Run the property suite directly**:
   ```bash
@@ -209,6 +209,20 @@ make bootstrap
 ```
 
 See [docs/self-hosting.md](docs/self-hosting.md) for the full ecosystem layout, bootstrap stages, and native/platform API interop boundary.
+
+## Workspace Layout & Dependencies
+
+The root `Cargo.toml` defines **18 workspace members** (17 crates under `crates/` plus `benchmarks/runner`; `fuzz` and `editors/zed` are excluded from the default workspace):
+
+- **Core compiler pipeline**: `ichor-span`, `ichor-lexer`, `ichor-ast`, `ichor-parser`, `ichor-typeck`, `ichor-borrowck`, `ichor-mir`, `ichor-codegen`, `ichor-query`, `ichor-driver`, `ichor-cli`.
+- **Packaging, formatting, linting & IDE tooling**: `ichor-manifest`, `ichor-fmt`, `ichor-lint`, `ichor-lsp`.
+- **Standard library, testing & benchmarking**: `ichor-std`, `ichor-proptest`, `ichor-bench-runner` (`benchmarks/runner`).
+
+**External dependency footprint**:
+- `ichor-codegen` depends on **Cranelift `0.116`** (`cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-object`, `cranelift-native`, and their transitive crates) to power `--backend=cranelift`.
+- `ichor-span`, `ichor-fmt`, `ichor-lint`, and `ichor-lsp` depend on **`serde` / `serde_json`** for structured diagnostics, tooling reports, and LSP JSON-RPC (also used as dev-dependencies in `ichor-driver` and `ichor-cli`).
+- `ichor-manifest` depends on **`flate2`** and **`tar`** for package archive handling.
+- All other compiler/testing crates (`ichor-lexer`, `ichor-ast`, `ichor-parser`, `ichor-typeck`, `ichor-borrowck`, `ichor-mir`, `ichor-query`, `ichor-driver`, `ichor-cli`, `ichor-proptest`) declare only workspace path dependencies as runtime dependencies, while `ichor-std` and `ichor-bench-runner` have **zero dependencies** (neither workspace nor external).
 
 ## Architecture & Normative Specifications
 
