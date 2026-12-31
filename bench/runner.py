@@ -265,17 +265,29 @@ def _build_target(
     return bin_path
 
 
-def _load_baseline_medians(baseline_path: Optional[Path]) -> Dict[str, float]:
+def _load_baseline_metrics(
+    baseline_path: Optional[Path],
+) -> Tuple[Dict[str, float], Dict[str, float]]:
     if baseline_path is None:
-        return {}
+        return {}, {}
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
     medians: Dict[str, float] = {}
+    rust_ratios: Dict[str, float] = {}
     for s in data.get("suites", []):
         sid = s.get("id")
+        if not sid:
+            continue
         ichor_stats = (s.get("targets") or {}).get("ichor", {}).get("runtime")
-        if sid and isinstance(ichor_stats, dict) and "median_ms" in ichor_stats:
+        if isinstance(ichor_stats, dict) and "median_ms" in ichor_stats:
             medians[sid] = float(ichor_stats["median_ms"])
-    return medians
+        for comp in s.get("comparisons", []):
+            if comp.get("competitor") == "rust":
+                im = float(comp.get("ichor_median_ms", 0.0))
+                rm = float(comp.get("competitor_median_ms", 0.0))
+                if im > 0.0 and rm > 0.0:
+                    rust_ratios[sid] = im / rm
+                    break
+    return medians, rust_ratios
 
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
@@ -347,6 +359,7 @@ def run_benchmark_manifest(
     require_blood: bool = False,
     strict_toolchains: bool = False,
     baseline_path: Optional[Path] = None,
+    noise_margin_pct: float = 0.0,
     bootstrap_resamples: Optional[int] = None,
     bootstrap_seed: Optional[int] = None,
     platform_override: Optional[str] = None,
@@ -413,7 +426,7 @@ def run_benchmark_manifest(
         warnings.append(pin_warning)
         print(f"WARNING: {pin_warning}", file=sys.stderr)
 
-    baseline_medians = _load_baseline_medians(baseline_path)
+    baseline_medians, baseline_rust_ratios = _load_baseline_metrics(baseline_path)
     selected_suites = list(manifest["suites"])
     if suite_filter:
         wanted = set(suite_filter)
@@ -639,10 +652,21 @@ def run_benchmark_manifest(
                 }
 
             ichor_median = target_summaries["ichor"]["runtime"]["median_ms"]
+            cur_rust_ratio: Optional[float] = None
+            for comp in comparisons:
+                if comp.get("competitor") == "rust":
+                    im = float(comp.get("ichor_median_ms", 0.0))
+                    rm = float(comp.get("competitor_median_ms", 0.0))
+                    if im > 0.0 and rm > 0.0:
+                        cur_rust_ratio = im / rm
+                        break
             reg_gate = evaluate_regression_gate(
                 ichor_median_ms=ichor_median,
                 max_regression_pct=float(suite["max_regression_pct"]),
                 baseline_median_ms=baseline_medians.get(sid),
+                noise_margin_pct=noise_margin_pct,
+                ichor_vs_rust_ratio=cur_rust_ratio,
+                baseline_ichor_vs_rust_ratio=baseline_rust_ratios.get(sid),
             )
             if not reg_gate["passed"]:
                 any_regression_failed = True
@@ -762,6 +786,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Previous JSON report for regression gate comparison",
     )
+    parser.add_argument(
+        "--noise-margin-pct",
+        type=float,
+        default=0.0,
+        help="Extra noise margin (%) added to suite max_regression_pct for shared CI runners",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Write JSON report to file")
     parser.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
     args = parser.parse_args(argv)
@@ -784,6 +814,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_blood=args.require_blood,
             strict_toolchains=args.strict_toolchains,
             baseline_path=args.baseline,
+            noise_margin_pct=args.noise_margin_pct,
         )
     except ParityGateError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -222,6 +222,33 @@ class TestStatisticsAndRegressionGate(unittest.TestCase):
         self.assertFalse(bad["passed"])
         self.assertEqual(bad["status"], "fail")
 
+        # Hardware-normalized Ichor/Rust ratio gate: even if raw wall-clock ms is 40% slower
+        # on a slower CI runner, an unchanged Ichor/Rust ratio passes.
+        ratio_ok = evaluate_regression_gate(
+            140.0,
+            max_regression_pct=5.0,
+            baseline_median_ms=100.0,
+            noise_margin_pct=3.0,
+            ichor_vs_rust_ratio=1.06,
+            baseline_ichor_vs_rust_ratio=1.00,
+        )
+        self.assertTrue(ratio_ok["passed"])
+        self.assertEqual(ratio_ok["metric"], "ichor_vs_rust_ratio")
+        self.assertEqual(ratio_ok["status"], "pass")
+
+        # A real Ichor/Rust ratio regression above max_regression_pct + noise_margin_pct fails.
+        ratio_bad = evaluate_regression_gate(
+            95.0,
+            max_regression_pct=5.0,
+            baseline_median_ms=100.0,
+            noise_margin_pct=3.0,
+            ichor_vs_rust_ratio=1.10,
+            baseline_ichor_vs_rust_ratio=1.00,
+        )
+        self.assertFalse(ratio_bad["passed"])
+        self.assertEqual(ratio_bad["metric"], "ichor_vs_rust_ratio")
+        self.assertEqual(ratio_bad["status"], "fail")
+
 
 class TestAbbaAndTaskset(unittest.TestCase):
     def test_abba_schedule_order(self) -> None:
