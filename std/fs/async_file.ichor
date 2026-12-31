@@ -179,18 +179,21 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
     }
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            task_rt_io_op_destroy(f.op_handle);
+            task_rt_io_op_destroy_owned(f.op_handle, f.fd, f.buf);
             f.op_handle = 0 as u64;
-        }
-        if f.fd >= 0 {
-            // SAFETY: Closing open descriptor `f.fd` on cancellation.
-            unsafe { ichor_rt_close(f.fd); }
             f.fd = -1;
-        }
-        if f.buf != (0 as u64) {
-            // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
-            unsafe { mem_rt_free(f.buf); }
             f.buf = 0 as u64;
+        } else {
+            if f.fd >= 0 {
+                // SAFETY: Closing open descriptor `f.fd` on cancellation with no active op.
+                unsafe { ichor_rt_close(f.fd); }
+                f.fd = -1;
+            }
+            if f.buf != (0 as u64) {
+                // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
+                unsafe { mem_rt_free(f.buf); }
+                f.buf = 0 as u64;
+            }
         }
         f.__result = FileBytes { ptr: 0 as u64, len: 0, err: -125 };
         return 2;
@@ -301,11 +304,11 @@ fn __poll_FileWriteAllFuture(f: &mut FileWriteAllFuture, waker: u64) -> i64 {
     }
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            task_rt_io_op_destroy(f.op_handle);
+            task_rt_io_op_destroy_owned(f.op_handle, f.fd, 0 as u64);
             f.op_handle = 0 as u64;
-        }
-        if f.fd >= 0 {
-            // SAFETY: Closing open descriptor `f.fd` on cancellation.
+            f.fd = -1;
+        } else if f.fd >= 0 {
+            // SAFETY: Closing open descriptor `f.fd` on cancellation with no active op.
             unsafe { ichor_rt_close(f.fd); }
             f.fd = -1;
         }

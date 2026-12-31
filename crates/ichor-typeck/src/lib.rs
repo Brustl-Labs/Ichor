@@ -7239,6 +7239,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 return Type::Unit;
             }
+            "task_rt_io_op_destroy_owned" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::U64], span);
+                return Type::Unit;
+            }
             "sync_atomic_load" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 return Type::I64;
