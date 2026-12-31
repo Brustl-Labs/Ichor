@@ -1,0 +1,1 @@
+fn main() { let unused_var = 42; let x = 1; println_i64(x); }

@@ -4,9 +4,9 @@ pub mod fingerprint;
 pub mod pipeline;
 
 pub use cache::{
-    load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig, CachedFnSig, CachedImplSig,
-    CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, DiskCacheData,
-    CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_MAGIC,
+    decode_disk_cache, load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig,
+    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
+    CachedTraitSig, DiskCacheData, CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_MAGIC,
 };
 pub use engine::{MemoMeta, ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 pub use fingerprint::{

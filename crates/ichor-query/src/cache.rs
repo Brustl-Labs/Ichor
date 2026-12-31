@@ -1642,6 +1642,14 @@ pub fn load_disk_cache(
         return Err(CacheLoadError::NotFound);
     }
     let bytes = std::fs::read(path).map_err(|e| CacheLoadError::Io(e.to_string()))?;
+    decode_disk_cache(&bytes, expected_compiler_version)
+}
+
+/// Decodes and validates a binary query cache payload in memory without touching the filesystem.
+pub fn decode_disk_cache(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+) -> Result<DiskCacheData, CacheLoadError> {
     if bytes.len() < CACHE_MAGIC.len() + 4 + 8 {
         return Err(CacheLoadError::CorruptData("cache file too short".into()));
     }

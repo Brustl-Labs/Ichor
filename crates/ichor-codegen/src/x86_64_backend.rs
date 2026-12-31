@@ -965,6 +965,7 @@ pub fn compile_native_with_eco(
     output_path: &Path,
     overflow_checks: bool,
     resolved_linker: &crate::linker::ResolvedLinker,
+    sanitizer: crate::SanitizerMode,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
     let obj_bytes = emit_elf64_relocatable_with_eco(mir, overflow_checks)?;
@@ -981,7 +982,7 @@ pub fn compile_native_with_eco(
         None,
         2,
         &crate::TargetConfig::default(),
-        crate::SanitizerMode::None,
+        sanitizer,
         resolved_linker.platform,
     )?;
     let codegen_us = codegen_start.elapsed().as_micros();
@@ -996,6 +997,9 @@ pub fn compile_native_with_eco(
     }
     cmd.arg(&tmp_obj).arg(&eco_lib);
     for flag in resolved_linker.build_eco_link_args() {
+        cmd.arg(flag);
+    }
+    for flag in sanitizer.link_flags() {
         cmd.arg(flag);
     }
     let status = cmd.arg("-o").arg(output_path).output();

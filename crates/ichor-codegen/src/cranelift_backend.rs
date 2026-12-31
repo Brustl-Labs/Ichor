@@ -1469,6 +1469,24 @@ pub fn link_objects_via_cranelift_with_eco_and_options(
     eco_static_lib: Option<&Path>,
     link_options: &crate::LinkOptions,
 ) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_eco_options_and_sanitizer(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        eco_static_lib,
+        link_options,
+        crate::SanitizerMode::None,
+    )
+}
+
+pub fn link_objects_via_cranelift_with_eco_options_and_sanitizer(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    eco_static_lib: Option<&Path>,
+    link_options: &crate::LinkOptions,
+    sanitizer: crate::SanitizerMode,
+) -> Result<u128, Diagnostic> {
     let rt_obj = ensure_runtime_shim_object()?;
 
     let link_start = std::time::Instant::now();
@@ -1488,6 +1506,9 @@ pub fn link_objects_via_cranelift_with_eco_and_options(
         for flag in resolved_linker.build_eco_link_args() {
             cmd.arg(flag);
         }
+    }
+    for flag in sanitizer.link_flags() {
+        cmd.arg(flag);
     }
     link_options.apply_to_command(&mut cmd);
     let status = cmd.arg("-o").arg(output_path).output();
@@ -1529,6 +1550,7 @@ pub fn compile_via_cranelift(
         overflow_checks,
         resolved_linker,
         &crate::LinkOptions::default(),
+        crate::SanitizerMode::None,
     )
 }
 
@@ -1539,6 +1561,7 @@ pub fn compile_via_cranelift_with_link_options(
     overflow_checks: bool,
     resolved_linker: &crate::linker::ResolvedLinker,
     link_options: &crate::LinkOptions,
+    sanitizer: crate::SanitizerMode,
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
     let obj_bytes = compile_to_object(mir, opt_level, overflow_checks)?;
@@ -1557,7 +1580,7 @@ pub fn compile_via_cranelift_with_link_options(
             None,
             opt_level,
             &crate::TargetConfig::default(),
-            crate::SanitizerMode::None,
+            sanitizer,
             resolved_linker.platform,
         )?)
     } else {
@@ -1565,12 +1588,13 @@ pub fn compile_via_cranelift_with_link_options(
     };
     let codegen_us = codegen_start.elapsed().as_micros();
 
-    let res = link_objects_via_cranelift_with_eco_and_options(
+    let res = link_objects_via_cranelift_with_eco_options_and_sanitizer(
         std::slice::from_ref(&tmp_obj),
         output_path,
         resolved_linker,
         eco_lib.as_deref(),
         link_options,
+        sanitizer,
     );
     let _ = std::fs::remove_file(&tmp_obj);
     let link_us = res?;

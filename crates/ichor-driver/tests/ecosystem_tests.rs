@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ichor_driver::{
     compile_file, render_diagnostics, Backend, CompileOptions, EmitKind, ExecCommandExt,
+    SanitizerMode,
 };
 
 static ECO_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -33,19 +34,22 @@ fn run_ichor_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
         emit: EmitKind::Binary,
         output_path: Some(bin.clone()),
         cache_dir: None,
+        sanitizer: SanitizerMode::AddressAndUndefined,
         ..CompileOptions::default()
     };
 
     if let Err(diags) = compile_file(&path, &opts) {
         let src = std::fs::read_to_string(&path).unwrap_or_default();
         panic!(
-            "failed to compile `{}`:\n{}",
+            "failed to compile `{}` under ASan+UBSan:\n{}",
             rel_path,
             render_diagnostics(rel_path, &src, &diags)
         );
     }
 
     let output = Command::new(&bin)
+        .env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         .output_retry()
         .expect("failed to execute compiled ecosystem test binary");
     let _ = std::fs::remove_file(&bin);
@@ -53,6 +57,12 @@ fn run_ichor_file(rel_path: &str, opt_level: u8) -> (i32, String, String) {
     let code = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        !stderr.contains("AddressSanitizer") && !stderr.contains("runtime error:"),
+        "sanitizer error in `{}`:\n{}",
+        rel_path,
+        stderr
+    );
     (code, stdout, stderr)
 }
 

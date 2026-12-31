@@ -1,0 +1,9 @@
+[package]
+name = "demo"
+version = "0.1.0"
+
+[capabilities]
+allow = [".Stdio", ".Fs"]
+
+[dependencies]
+foo = "^1.2.0"

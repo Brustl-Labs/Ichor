@@ -84,6 +84,46 @@ pub const ALL_TARGETS: &[TargetDescriptor] = &[
         structure_aware: targets::codegen_grammar::CodegenGrammarTarget::STRUCTURE_AWARE,
         run: targets::codegen_grammar::CodegenGrammarTarget::run,
     },
+    TargetDescriptor {
+        name: targets::cranelift_codegen::CraneliftCodegenTarget::NAME,
+        structure_aware: targets::cranelift_codegen::CraneliftCodegenTarget::STRUCTURE_AWARE,
+        run: targets::cranelift_codegen::CraneliftCodegenTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::llvm_codegen::LlvmCodegenTarget::NAME,
+        structure_aware: targets::llvm_codegen::LlvmCodegenTarget::STRUCTURE_AWARE,
+        run: targets::llvm_codegen::LlvmCodegenTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::ffi_eco_rt::FfiEcoRtTarget::NAME,
+        structure_aware: targets::ffi_eco_rt::FfiEcoRtTarget::STRUCTURE_AWARE,
+        run: targets::ffi_eco_rt::FfiEcoRtTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::lsp::LspTarget::NAME,
+        structure_aware: targets::lsp::LspTarget::STRUCTURE_AWARE,
+        run: targets::lsp::LspTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::fmt::FmtTarget::NAME,
+        structure_aware: targets::fmt::FmtTarget::STRUCTURE_AWARE,
+        run: targets::fmt::FmtTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::lint::LintTarget::NAME,
+        structure_aware: targets::lint::LintTarget::STRUCTURE_AWARE,
+        run: targets::lint::LintTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::manifest::ManifestTarget::NAME,
+        structure_aware: targets::manifest::ManifestTarget::STRUCTURE_AWARE,
+        run: targets::manifest::ManifestTarget::run,
+    },
+    TargetDescriptor {
+        name: targets::query::QueryTarget::NAME,
+        structure_aware: targets::query::QueryTarget::STRUCTURE_AWARE,
+        run: targets::query::QueryTarget::run,
+    },
 ];
 
 /// Looks up a fuzz target by its canonical name.
@@ -135,6 +175,14 @@ export_c_target!(ichor_fuzz_target_fuzz_std_ichor, targets::std_ichor::StdIchorT
 export_c_target!(ichor_fuzz_target_fuzz_typeck_grammar, targets::typeck_grammar::TypeckGrammarTarget);
 export_c_target!(ichor_fuzz_target_fuzz_borrowck_grammar, targets::borrowck_grammar::BorrowckGrammarTarget);
 export_c_target!(ichor_fuzz_target_fuzz_codegen_grammar, targets::codegen_grammar::CodegenGrammarTarget);
+export_c_target!(ichor_fuzz_target_fuzz_cranelift_codegen, targets::cranelift_codegen::CraneliftCodegenTarget);
+export_c_target!(ichor_fuzz_target_fuzz_llvm_codegen, targets::llvm_codegen::LlvmCodegenTarget);
+export_c_target!(ichor_fuzz_target_fuzz_ffi_eco_rt, targets::ffi_eco_rt::FfiEcoRtTarget);
+export_c_target!(ichor_fuzz_target_fuzz_lsp, targets::lsp::LspTarget);
+export_c_target!(ichor_fuzz_target_fuzz_fmt, targets::fmt::FmtTarget);
+export_c_target!(ichor_fuzz_target_fuzz_lint, targets::lint::LintTarget);
+export_c_target!(ichor_fuzz_target_fuzz_manifest, targets::manifest::ManifestTarget);
+export_c_target!(ichor_fuzz_target_fuzz_query, targets::query::QueryTarget);
 
 /// C ABI entry point for libFuzzer's `LLVMFuzzerCustomMutator` and AFL++ custom mutators.
 ///

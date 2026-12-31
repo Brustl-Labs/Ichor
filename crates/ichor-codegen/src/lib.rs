@@ -428,6 +428,7 @@ pub fn compile_to_executable(
                     output_path,
                     overflow_checks,
                     &resolved,
+                    options.sanitizer,
                 )?;
                 Ok(CodegenResult {
                     backend: Backend::Native,
@@ -461,6 +462,7 @@ pub fn compile_to_executable(
                 overflow_checks,
                 &resolved,
                 &options.link_options,
+                options.sanitizer,
             )?;
             Ok(CodegenResult {
                 backend: Backend::Cranelift,
@@ -488,6 +490,7 @@ pub fn compile_to_executable(
                 options.codegen_units,
                 options.thinlto_cache_dir.as_deref(),
                 &options.link_options,
+                options.sanitizer,
             )?;
             Ok(CodegenResult {
                 backend: Backend::Llvm,

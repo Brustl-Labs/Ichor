@@ -63,11 +63,19 @@ ALL_TARGETS=(
     fuzz_typeck_grammar
     fuzz_borrowck_grammar
     fuzz_codegen_grammar
+    fuzz_cranelift_codegen
+    fuzz_llvm_codegen
+    fuzz_ffi_eco_rt
+    fuzz_lsp
+    fuzz_fmt
+    fuzz_lint
+    fuzz_manifest
+    fuzz_query
 )
 
 is_structure_aware() {
     case "$1" in
-        fuzz_typeck_grammar|fuzz_borrowck_grammar|fuzz_codegen_grammar) return 0 ;;
+        fuzz_typeck_grammar|fuzz_borrowck_grammar|fuzz_codegen_grammar|fuzz_cranelift_codegen|fuzz_llvm_codegen) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -91,15 +99,22 @@ if [[ -n "$ICHOR_RUST_SAN_FLAGS" ]]; then
     RUST_FLAGS="${RUST_FLAGS:+${RUST_FLAGS} }${ICHOR_RUST_SAN_FLAGS}"
 fi
 
+CARGO_EXTRA_ARGS=()
+if [[ "$SANITIZER" == "msan" ]]; then
+    CARGO_EXTRA_ARGS+=(-Zbuild-std)
+fi
+
 echo "==> Building libichor_fuzz.a (backend=$BACKEND, sanitizer=$SANITIZER, profile=$PROFILE_DIR, target=$HOST_TRIPLE)"
 if [[ -n "$RUST_FLAGS" ]]; then
     ICHOR_FUZZ_EXTERNAL_C_OBJ=1 RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUST_FLAGS" cargo build \
+        "${CARGO_EXTRA_ARGS[@]}" \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
         "${CARGO_PROFILE_ARGS[@]}" \
         --lib \
         --target "$HOST_TRIPLE"
 else
     ICHOR_FUZZ_EXTERNAL_C_OBJ=1 cargo build \
+        "${CARGO_EXTRA_ARGS[@]}" \
         --manifest-path "$FUZZ_DIR/Cargo.toml" \
         "${CARGO_PROFILE_ARGS[@]}" \
         --lib \
@@ -115,8 +130,11 @@ ICHOR_C_BUILD_DIR="$FUZZ_DIR/target/ichor-c-obj/$BACKEND/$SANITIZER"
 mkdir -p "$ICHOR_C_BUILD_DIR"
 GEN_C="$ICHOR_C_BUILD_DIR/ichor_std_fuzz_dispatch.c"
 ICHOR_STD_OBJ="$ICHOR_C_BUILD_DIR/ichor_std_fuzz_dispatch.o"
+ICHOR_ECO_C="$REPO_ROOT/runtime/ichor_eco_rt.c"
+ICHOR_ECO_OBJ="$ICHOR_C_BUILD_DIR/ichor_eco_rt.o"
 rm -f "$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.c" \
-      "$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.o"
+      "$OUT_DIR/$BACKEND/$SANITIZER/ichor_std_fuzz_dispatch.o" \
+      "$OUT_DIR/$BACKEND/$SANITIZER/ichor_eco_rt.o"
 echo "==> Emitting C source for compiled .ichor stdlib fuzz dispatcher -> $GEN_C"
 cargo run \
     --manifest-path "$FUZZ_DIR/Cargo.toml" \
@@ -137,9 +155,11 @@ case "$BACKEND" in
         elif [[ "$SANITIZER" == "msan" ]]; then
             SAN_NO_LINK_FLAG="-fsanitize=fuzzer-no-link,memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer"
         fi
-        echo "==> Compiling .ichor stdlib fuzz dispatcher (libFuzzer coverage + $SANITIZER)"
+        echo "==> Compiling .ichor stdlib fuzz dispatcher and eco runtime (libFuzzer coverage + $SANITIZER)"
         # shellcheck disable=SC2086
         "$CC_BIN" -std=c11 -O1 -g $SAN_NO_LINK_FLAG -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        # shellcheck disable=SC2086
+        "$CC_BIN" -std=c11 -fwrapv -O1 -g $SAN_NO_LINK_FLAG -I"$REPO_ROOT/runtime" -c "$ICHOR_ECO_C" -o "$ICHOR_ECO_OBJ"
         ;;
     afl)
         AFL_CC="${AFL_CC:-afl-clang-fast}"
@@ -147,15 +167,19 @@ case "$BACKEND" in
             echo "error: '$AFL_CC' not found in PATH; install AFL++ to build AFL++ binaries" >&2
             exit 1
         fi
-        echo "==> Compiling .ichor stdlib fuzz dispatcher (AFL++ coverage + $SANITIZER)"
+        echo "==> Compiling .ichor stdlib fuzz dispatcher and eco runtime (AFL++ coverage + $SANITIZER)"
         # shellcheck disable=SC2086
         env $ICHOR_AFL_ENV "$AFL_CC" -std=c11 -O1 -g $ICHOR_C_SAN_FLAGS -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        # shellcheck disable=SC2086
+        env $ICHOR_AFL_ENV "$AFL_CC" -std=c11 -fwrapv -O1 -g $ICHOR_C_SAN_FLAGS -I"$REPO_ROOT/runtime" -c "$ICHOR_ECO_C" -o "$ICHOR_ECO_OBJ"
         ;;
     replay)
         CC_BIN="${CC:-cc}"
-        echo "==> Compiling .ichor stdlib fuzz dispatcher (replay + $SANITIZER)"
+        echo "==> Compiling .ichor stdlib fuzz dispatcher and eco runtime (replay + $SANITIZER)"
         # shellcheck disable=SC2086
         "$CC_BIN" -std=c11 -O1 -g $ICHOR_C_SAN_FLAGS -c "$GEN_C" -o "$ICHOR_STD_OBJ"
+        # shellcheck disable=SC2086
+        "$CC_BIN" -std=c11 -fwrapv -O1 -g $ICHOR_C_SAN_FLAGS -I"$REPO_ROOT/runtime" -c "$ICHOR_ECO_C" -o "$ICHOR_ECO_OBJ"
         ;;
 esac
 
@@ -186,6 +210,7 @@ for t in "${TARGETS[@]}"; do
             "$CC_BIN" -O1 -g $SAN_FLAG "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/libfuzzer_driver.c" \
                 "$ICHOR_STD_OBJ" \
+                "$ICHOR_ECO_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"
@@ -201,6 +226,7 @@ for t in "${TARGETS[@]}"; do
             env $ICHOR_AFL_ENV "$AFL_CC" -O1 -g $ICHOR_C_SAN_FLAGS "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/afl_driver.c" \
                 "$ICHOR_STD_OBJ" \
+                "$ICHOR_ECO_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"
@@ -212,6 +238,7 @@ for t in "${TARGETS[@]}"; do
             "$CC_BIN" -O1 -g $ICHOR_C_SAN_FLAGS "${EXTRA_DEFS[@]}" \
                 "$FUZZ_DIR/drivers/replay_driver.c" \
                 "$ICHOR_STD_OBJ" \
+                "$ICHOR_ECO_OBJ" \
                 "$STATICLIB" \
                 -lpthread -ldl -lm \
                 -o "$OUT_BIN"
