@@ -4517,11 +4517,8 @@ pub fn compile_via_llvm_with_link_options(
     };
 
     // Determine required C11 runtime bridge slices
-    let needs_sys = crate::c_backend::program_uses_sys_intrinsics(mir);
-    let needs_sync = crate::c_backend::program_uses_sync_intrinsics(mir);
-    let needs_eco = crate::c_backend::program_uses_eco_intrinsics(mir);
-    let needs_rt = crate::c_backend::program_uses_rt_bridge(mir) || needs_sys;
-    let needs_bridge = needs_sys || needs_sync || needs_rt;
+    let slices = crate::c_runtime_cache::RuntimeSlices::from_mir_for_llvm(mir);
+    let rt_cache_dir = crate::c_runtime_cache::default_c_runtime_cache_dir();
 
     let mut temp_guard = crate::cgu::TempFileGuard::new();
     let mut cgu_paths: Vec<(std::path::PathBuf, std::path::PathBuf)> =
@@ -4538,18 +4535,10 @@ pub fn compile_via_llvm_with_link_options(
         cgu_paths.push((ll_path, o_path));
     }
 
-    let rt_paths = if needs_bridge {
-        let rt_c = temp_guard.track(crate::cgu::unique_temp_path(output_path, "ichor_rt.c"));
-        let rt_o = temp_guard.track(crate::cgu::unique_temp_path(output_path, "ichor_rt.o"));
-        Some((rt_c, rt_o))
-    } else {
-        None
-    };
-
-    // Compile all N `.ll` CGUs (and optional C11 runtime bridge + cached eco static lib) in parallel.
+    // Compile all N `.ll` CGUs (and optional cached C11 runtime bridge + cached eco static lib) in parallel.
     type LlvmCompileResults = (
         Vec<Result<(), Diagnostic>>,
-        Result<(), Diagnostic>,
+        Result<Option<std::path::PathBuf>, Diagnostic>,
         Result<Option<std::path::PathBuf>, Diagnostic>,
     );
     let (cgu_results, rt_result, eco_result): LlvmCompileResults =
@@ -4621,79 +4610,25 @@ pub fn compile_via_llvm_with_link_options(
                 })
                 .collect();
 
-            let rt_handle = rt_paths.as_ref().map(|(rt_c_path, rt_o_path)| {
-                s.spawn(move || {
-                    let mut rt_src = String::with_capacity(32768);
-                    if needs_sys {
-                        rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
-                    } else if needs_sync {
-                        rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-                    } else if needs_rt {
-                        rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
-                    }
-                    rt_src.push_str("#include <stdint.h>\n");
-                    rt_src.push_str("#include <stdbool.h>\n");
-                    rt_src.push_str("#include <stdio.h>\n");
-                    rt_src.push_str("#include <stdlib.h>\n");
-                    rt_src.push_str("#include <string.h>\n\n");
-                    rt_src.push_str("#define ICHOR_RT_API\n\n");
-                    if needs_rt {
-                        rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
-                        rt_src.push('\n');
-                    }
-                    if needs_sys {
-                        rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
-                        rt_src.push('\n');
-                    }
-                    if needs_sync {
-                        rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
-                        rt_src.push('\n');
-                    }
+            let rt_handle = if slices.any() {
+                let cache_dir_ref = &rt_cache_dir;
+                Some(s.spawn(move || {
+                    crate::c_runtime_cache::ensure_cached_c_runtime_in_dir(
+                        slices,
+                        "clang",
+                        opt_level,
+                        lto,
+                        target,
+                        crate::SanitizerMode::None,
+                        cache_dir_ref,
+                    )
+                    .map(Some)
+                }))
+            } else {
+                None
+            };
 
-                    std::fs::write(rt_c_path, &rt_src).map_err(|e| {
-                        Diagnostic::error(
-                            "E0410",
-                            format!("failed to write temporary C11 runtime bridge file: {}", e),
-                            Span::dummy(),
-                        )
-                    })?;
-
-                    let mut rt_cmd = Command::new("clang");
-                    rt_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-                    if lto == LtoMode::Thin {
-                        rt_cmd.arg("-flto=thin");
-                    }
-                    if needs_sync {
-                        rt_cmd.arg("-pthread");
-                    }
-                    let rt_status = rt_cmd
-                        .arg("-c")
-                        .arg("-o")
-                        .arg(rt_o_path)
-                        .arg(rt_c_path)
-                        .output();
-                    let _ = std::fs::remove_file(rt_c_path);
-
-                    match rt_status {
-                        Ok(out) if out.status.success() => Ok(()),
-                        Ok(out) => Err(Diagnostic::error(
-                            "E0411",
-                            format!(
-                                "LLVM C11 runtime bridge compilation failed (clang): {}",
-                                String::from_utf8_lossy(&out.stderr)
-                            ),
-                            Span::dummy(),
-                        )),
-                        Err(e) => Err(Diagnostic::error(
-                            "E0412",
-                            format!("failed to invoke `clang` for C11 runtime bridge: {}", e),
-                            Span::dummy(),
-                        )),
-                    }
-                })
-            });
-
-            let eco_handle = if needs_eco {
+            let eco_handle = if slices.needs_eco {
                 let eco_platform = resolved_linker.platform;
                 Some(s.spawn(move || {
                     crate::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
@@ -4715,7 +4650,7 @@ pub fn compile_via_llvm_with_link_options(
                 .collect();
             let rt_res = match rt_handle {
                 Some(h) => h.join().expect("LLVM runtime bridge thread panicked"),
-                None => Ok(()),
+                None => Ok(None),
             };
             let eco_res = match eco_handle {
                 Some(h) => h.join().expect("LLVM eco runtime cache thread panicked"),
@@ -4727,7 +4662,7 @@ pub fn compile_via_llvm_with_link_options(
     for res in cgu_results {
         res?;
     }
-    rt_result?;
+    let cached_rt_obj = rt_result?;
     let cached_eco_lib = eco_result?;
 
     let codegen_us = codegen_start.elapsed().as_micros();
@@ -4759,17 +4694,17 @@ pub fn compile_via_llvm_with_link_options(
     for (_, o_path) in &cgu_paths {
         link_cmd.arg(o_path);
     }
-    if let Some((_, ref rt_o)) = rt_paths {
+    if let Some(ref rt_o) = cached_rt_obj {
         link_cmd.arg(rt_o);
     }
     if let Some(ref eco_lib) = cached_eco_lib {
         link_cmd.arg(eco_lib);
     }
-    if needs_sync {
+    if slices.needs_sync {
         link_cmd.arg("-pthread");
     }
     let mut has_lm = false;
-    if needs_eco {
+    if slices.needs_eco {
         for flag in resolved_linker.build_eco_link_args() {
             if flag == "-lm" {
                 has_lm = true;
@@ -5037,5 +4972,174 @@ mod tests {
             .expect("run multi-CGU LLVM executable");
         assert_eq!(status.code(), Some(42));
         let _ = std::fs::remove_file(&out_bin);
+    }
+
+    fn make_sys_sync_mir() -> MirProgram {
+        MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![MirFunction {
+                name: "main".to_string(),
+                params: Vec::new(),
+                return_type: Type::I64,
+                multiversion: None,
+                fast_math: false,
+                locals: vec![
+                    LocalDecl {
+                        id: 0,
+                        name: "_ret".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 1,
+                        name: "ts".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 2,
+                        name: "cpus".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                ],
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Call {
+                            dest: Some(1),
+                            callee: "sys_monotonic_ns".to_string(),
+                            args: Vec::new(),
+                        },
+                        MirStmt::Call {
+                            dest: Some(2),
+                            callee: "sync_hw_concurrency".to_string(),
+                            args: Vec::new(),
+                        },
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(0, Type::I64)),
+                        ),
+                    ],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn compile_via_llvm_reuses_cached_c_runtime_and_handles_thinlto() {
+        let mir = make_sys_sync_mir();
+        let slices = crate::c_runtime_cache::RuntimeSlices::from_mir_for_llvm(&mir);
+        assert!(slices.needs_sys);
+        assert!(slices.needs_sync);
+        assert!(slices.needs_rt);
+
+        let target = TargetConfig::default();
+        let resolved = crate::linker::resolve_linker(None).expect("resolve host linker");
+        let cache_dir = crate::c_runtime_cache::default_c_runtime_cache_dir();
+
+        // First non-LTO compile populates (or hits) the shared C11 runtime cache.
+        let out_none_1 = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_llvm_rt_cache_none_1"),
+            "exe",
+        );
+        let res1 = compile_via_llvm(
+            &mir,
+            &out_none_1,
+            3,
+            false,
+            LtoMode::None,
+            &PgoMode::None,
+            &target,
+            &resolved,
+            None,
+            None,
+        );
+        assert!(res1.is_ok(), "LLVM LtoMode::None compile 1 failed: {:?}", res1.err());
+        let status1 = crate::command_status(&mut Command::new(&out_none_1))
+            .expect("run LLVM LtoMode::None executable 1");
+        assert_eq!(status1.code(), Some(0));
+        let _ = std::fs::remove_file(&out_none_1);
+
+        let rt_src = slices.build_runtime_source();
+        let key_none = crate::c_runtime_cache::compute_runtime_cache_key(
+            &rt_src,
+            "clang",
+            3,
+            LtoMode::None,
+            &target,
+            crate::SanitizerMode::None,
+            slices.needs_sync,
+        );
+        let cached_none_obj = cache_dir.join(format!("ichor_rt_{}.o", key_none));
+        assert!(cached_none_obj.exists(), "expected cached LtoMode::None runtime object");
+        let mtime1 = std::fs::metadata(&cached_none_obj).unwrap().modified().unwrap();
+
+        // Second non-LTO compile must hit the cache (mtime unchanged).
+        let out_none_2 = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_llvm_rt_cache_none_2"),
+            "exe",
+        );
+        let res2 = compile_via_llvm(
+            &mir,
+            &out_none_2,
+            3,
+            false,
+            LtoMode::None,
+            &PgoMode::None,
+            &target,
+            &resolved,
+            None,
+            None,
+        );
+        assert!(res2.is_ok(), "LLVM LtoMode::None compile 2 failed: {:?}", res2.err());
+        let mtime2 = std::fs::metadata(&cached_none_obj).unwrap().modified().unwrap();
+        assert_eq!(mtime1, mtime2, "warm LLVM build must reuse cached C11 runtime object");
+        let status2 = crate::command_status(&mut Command::new(&out_none_2))
+            .expect("run LLVM LtoMode::None executable 2");
+        assert_eq!(status2.code(), Some(0));
+        let _ = std::fs::remove_file(&out_none_2);
+
+        // ThinLTO compile must use a distinct cache key and link cleanly without colliding.
+        let key_thin = crate::c_runtime_cache::compute_runtime_cache_key(
+            &rt_src,
+            "clang",
+            3,
+            LtoMode::Thin,
+            &target,
+            crate::SanitizerMode::None,
+            slices.needs_sync,
+        );
+        assert_ne!(key_none, key_thin);
+
+        let out_thin = crate::cgu::unique_temp_path(
+            &std::env::temp_dir().join("ichor_llvm_rt_cache_thin"),
+            "exe",
+        );
+        let res_thin = compile_via_llvm(
+            &mir,
+            &out_thin,
+            3,
+            false,
+            LtoMode::Thin,
+            &PgoMode::None,
+            &target,
+            &resolved,
+            None,
+            None,
+        );
+        assert!(res_thin.is_ok(), "LLVM LtoMode::Thin compile failed: {:?}", res_thin.err());
+        let cached_thin_obj = cache_dir.join(format!("ichor_rt_{}.o", key_thin));
+        assert!(cached_thin_obj.exists(), "expected cached LtoMode::Thin runtime object");
+        let status_thin = crate::command_status(&mut Command::new(&out_thin))
+            .expect("run LLVM LtoMode::Thin executable");
+        assert_eq!(status_thin.code(), Some(0));
+        let _ = std::fs::remove_file(&out_thin);
     }
 }

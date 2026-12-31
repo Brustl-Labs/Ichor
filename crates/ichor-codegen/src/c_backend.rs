@@ -8,7 +8,10 @@ use ichor_mir::*;
 use ichor_span::{Diagnostic, Span};
 use ichor_typeck::{StructInfo, Type};
 
-use crate::{parse_target_feature, SanitizerMode, TargetConfig};
+use crate::c_runtime_cache::{
+    default_c_runtime_cache_dir, ensure_cached_c_runtime_in_dir, RuntimeSlices,
+};
+use crate::{parse_target_feature, LtoMode, SanitizerMode, TargetConfig};
 
 pub(crate) fn program_uses_sys_intrinsics(mir: &MirProgram) -> bool {
     for func in &mir.functions {
@@ -86,163 +89,69 @@ pub struct CCguOutput {
     pub cgu_sources: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RuntimeSlices {
-    needs_sys: bool,
-    needs_sync: bool,
-    needs_eco: bool,
-    needs_rt: bool,
-}
-
-impl RuntimeSlices {
-    fn from_mir(mir: &MirProgram) -> Self {
-        let needs_sys = program_uses_sys_intrinsics(mir);
-        let needs_rt =
-            program_uses_rt_bridge(mir) || program_uses_mem_intrinsics(mir) || needs_sys;
-        Self {
-            needs_sys,
-            needs_sync: program_uses_sync_intrinsics(mir),
-            needs_eco: program_uses_eco_intrinsics(mir),
-            needs_rt,
-        }
-    }
-
-    fn any(self) -> bool {
-        self.needs_sys || self.needs_sync || self.needs_rt
-    }
-
-    fn build_runtime_source(self) -> String {
-        let mut rt_src = String::with_capacity(32768);
-        if self.needs_sys {
-            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_HEADERS);
-        } else if self.needs_sync {
-            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
-        } else if self.needs_rt {
-            rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
-        }
-        rt_src.push_str("#include <stdint.h>\n");
-        rt_src.push_str("#include <stdbool.h>\n");
-        rt_src.push_str("#include <stdio.h>\n");
-        rt_src.push_str("#include <stdlib.h>\n");
-        rt_src.push_str("#include <string.h>\n\n");
-        rt_src.push_str("#define ICHOR_RT_API\n\n");
-        if self.needs_rt {
-            rt_src.push_str(crate::rt_bridge_c::RT_BRIDGE_C);
-            rt_src.push('\n');
-        }
-        if self.needs_sys {
-            rt_src.push_str(crate::sys_runtime_c::SYS_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        if self.needs_sync {
-            rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
-            rt_src.push('\n');
-        }
-        rt_src
-    }
-
-    fn emit_extern_decls(self, out: &mut String, mir_externs: &HashSet<String>) {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut emit_from = |src: &str| {
-            for line in src.lines() {
-                if let Some(rest) = line.strip_prefix("ICHOR_RT_API ") {
-                    if let Some(brace_idx) = rest.find('{') {
-                        let sig = rest[..brace_idx].trim();
-                        if !sig.is_empty() && seen.insert(sig.to_string()) {
-                            let _ = writeln!(out, "extern {};", sig);
-                        }
+fn emit_runtime_extern_decls(
+    slices: RuntimeSlices,
+    out: &mut String,
+    mir_externs: &HashSet<String>,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut emit_from = |src: &str| {
+        for line in src.lines() {
+            if let Some(rest) = line.strip_prefix("ICHOR_RT_API ") {
+                if let Some(brace_idx) = rest.find('{') {
+                    let sig = rest[..brace_idx].trim();
+                    if !sig.is_empty() && seen.insert(sig.to_string()) {
+                        let _ = writeln!(out, "extern {};", sig);
                     }
                 }
             }
-        };
-        if self.needs_sys {
-            emit_from(crate::sys_runtime_c::SYS_RUNTIME_BODY);
         }
-        if self.needs_sync {
-            emit_from(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
-        }
-        if self.needs_eco {
-            crate::ecosystem_runtime_c::emit_eco_extern_decls(out);
-        }
-        if self.needs_rt {
-            const RT_PROTOS: &[(&str, &str)] = &[
-                ("ichor_rt_init_args", "void ichor_rt_init_args(int argc, char** argv)"),
-                ("ichor_rt_alloc", "uint64_t ichor_rt_alloc(int64_t size)"),
-                ("ichor_rt_realloc", "uint64_t ichor_rt_realloc(uint64_t ptr, int64_t new_size)"),
-                ("ichor_rt_free", "void ichor_rt_free(uint64_t ptr)"),
-                ("ichor_rt_read_u8", "int64_t ichor_rt_read_u8(uint64_t ptr, int64_t idx)"),
-                ("ichor_rt_write_u8", "void ichor_rt_write_u8(uint64_t ptr, int64_t idx, int64_t val)"),
-                ("ichor_rt_read_i64", "int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx)"),
-                ("ichor_rt_write_i64", "void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val)"),
-                ("ichor_rt_read_u64", "uint64_t ichor_rt_read_u64(uint64_t ptr, int64_t idx)"),
-                ("ichor_rt_write_u64", "void ichor_rt_write_u64(uint64_t ptr, int64_t idx, uint64_t val)"),
-                ("ichor_rt_memcpy", "void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len)"),
-                ("ichor_rt_memset", "void ichor_rt_memset(uint64_t dst, int64_t val, int64_t len)"),
-                ("ichor_rt_argc", "int64_t ichor_rt_argc(void)"),
-                ("ichor_rt_argv_ptr", "uint64_t ichor_rt_argv_ptr(int64_t idx)"),
-                ("ichor_rt_argv_len", "int64_t ichor_rt_argv_len(int64_t idx)"),
-                ("ichor_rt_last_errno", "int64_t ichor_rt_last_errno(void)"),
-                ("ichor_rt_set_last_errno", "void ichor_rt_set_last_errno(int64_t err)"),
-                ("ichor_rt_open", "int64_t ichor_rt_open(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode)"),
-                ("ichor_rt_unlink", "int64_t ichor_rt_unlink(uint64_t path_ptr, int64_t path_len)"),
-                ("ichor_rt_close", "int64_t ichor_rt_close(int64_t fd)"),
-                ("ichor_rt_file_size", "int64_t ichor_rt_file_size(int64_t fd)"),
-                ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
-                ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
-                ("ichor_rt_clock_monotonic", "int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out)"),
-            ];
-            for &(name, sig) in RT_PROTOS {
-                if !mir_externs.contains(name) && seen.insert(sig.to_string()) {
-                    let _ = writeln!(out, "extern {};", sig);
-                }
+    };
+    if slices.needs_sys {
+        emit_from(crate::sys_runtime_c::SYS_RUNTIME_BODY);
+    }
+    if slices.needs_sync {
+        emit_from(crate::sync_runtime_c::SYNC_RUNTIME_BODY);
+    }
+    if slices.needs_eco {
+        crate::ecosystem_runtime_c::emit_eco_extern_decls(out);
+    }
+    if slices.needs_rt {
+        const RT_PROTOS: &[(&str, &str)] = &[
+            ("ichor_rt_init_args", "void ichor_rt_init_args(int argc, char** argv)"),
+            ("ichor_rt_alloc", "uint64_t ichor_rt_alloc(int64_t size)"),
+            ("ichor_rt_realloc", "uint64_t ichor_rt_realloc(uint64_t ptr, int64_t new_size)"),
+            ("ichor_rt_free", "void ichor_rt_free(uint64_t ptr)"),
+            ("ichor_rt_read_u8", "int64_t ichor_rt_read_u8(uint64_t ptr, int64_t idx)"),
+            ("ichor_rt_write_u8", "void ichor_rt_write_u8(uint64_t ptr, int64_t idx, int64_t val)"),
+            ("ichor_rt_read_i64", "int64_t ichor_rt_read_i64(uint64_t ptr, int64_t idx)"),
+            ("ichor_rt_write_i64", "void ichor_rt_write_i64(uint64_t ptr, int64_t idx, int64_t val)"),
+            ("ichor_rt_read_u64", "uint64_t ichor_rt_read_u64(uint64_t ptr, int64_t idx)"),
+            ("ichor_rt_write_u64", "void ichor_rt_write_u64(uint64_t ptr, int64_t idx, uint64_t val)"),
+            ("ichor_rt_memcpy", "void ichor_rt_memcpy(uint64_t dst, uint64_t src, int64_t len)"),
+            ("ichor_rt_memset", "void ichor_rt_memset(uint64_t dst, int64_t val, int64_t len)"),
+            ("ichor_rt_argc", "int64_t ichor_rt_argc(void)"),
+            ("ichor_rt_argv_ptr", "uint64_t ichor_rt_argv_ptr(int64_t idx)"),
+            ("ichor_rt_argv_len", "int64_t ichor_rt_argv_len(int64_t idx)"),
+            ("ichor_rt_last_errno", "int64_t ichor_rt_last_errno(void)"),
+            ("ichor_rt_set_last_errno", "void ichor_rt_set_last_errno(int64_t err)"),
+            ("ichor_rt_open", "int64_t ichor_rt_open(uint64_t path_ptr, int64_t path_len, int64_t flags, int64_t mode)"),
+            ("ichor_rt_unlink", "int64_t ichor_rt_unlink(uint64_t path_ptr, int64_t path_len)"),
+            ("ichor_rt_close", "int64_t ichor_rt_close(int64_t fd)"),
+            ("ichor_rt_file_size", "int64_t ichor_rt_file_size(int64_t fd)"),
+            ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
+            ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
+            ("ichor_rt_clock_monotonic", "int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out)"),
+        ];
+        for &(name, sig) in RT_PROTOS {
+            if !mir_externs.contains(name) && seen.insert(sig.to_string()) {
+                let _ = writeln!(out, "extern {};", sig);
             }
         }
-        if !seen.is_empty() {
-            out.push('\n');
-        }
     }
-}
-
-fn fnv1a_64(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+    if !seen.is_empty() {
+        out.push('\n');
     }
-    hash
-}
-
-fn compute_runtime_cache_key(
-    rt_src: &str,
-    compiler: &str,
-    opt_level: u8,
-    target: &TargetConfig,
-    sanitizer: SanitizerMode,
-    uses_pthread: bool,
-) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    let mut feed = |bytes: &[u8]| {
-        h1 = fnv1a_64(h1, bytes);
-        h1 = fnv1a_64(h1, &[0xff]);
-        h2 = fnv1a_64(h2, bytes);
-        h2 = fnv1a_64(h2, &[0x5a]);
-    };
-    feed(b"ichor-c-rt-cache-v1");
-    feed(compiler.as_bytes());
-    feed(&[opt_level]);
-    if let Some(cpu) = &target.target_cpu {
-        feed(cpu.as_bytes());
-    } else {
-        feed(b"<default-cpu>");
-    }
-    for feat in &target.target_features {
-        feed(feat.as_bytes());
-    }
-    feed(&[if target.fast_math { 1 } else { 0 }]);
-    feed(sanitizer.as_str().as_bytes());
-    feed(&[if uses_pthread { 1 } else { 0 }]);
-    feed(rt_src.as_bytes());
-    format!("{:016x}{:016x}", h1, h2)
 }
 
 fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_map: &HashMap<String, StructInfo>) {
@@ -348,7 +257,7 @@ pub fn generate_c_cgus(
     codegen_units: Option<usize>,
     header_name: &str,
 ) -> CCguOutput {
-    let slices = RuntimeSlices::from_mir(mir);
+    let slices = RuntimeSlices::from_mir_for_c(mir);
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
         .iter()
@@ -385,7 +294,7 @@ pub fn generate_c_cgus(
     emit_common_type_and_helper_defs(&mut hdr, mir, &struct_map);
 
     // Emit extern prototypes for any active C runtime slices (compiled in cached runtime `.o`)
-    slices.emit_extern_decls(&mut hdr, &extern_names);
+    emit_runtime_extern_decls(slices, &mut hdr, &extern_names);
 
     // Emit `extern` declarations for module statics (actual definitions live only in CGU 0)
     for st in &mir.statics {
@@ -605,127 +514,6 @@ pub fn generate_c_cgus(
         common_header: hdr,
         cgu_sources,
     }
-}
-
-fn ensure_cached_c_runtime_in_dir(
-    slices: RuntimeSlices,
-    compiler: &str,
-    opt_level: u8,
-    target: &TargetConfig,
-    sanitizer: SanitizerMode,
-    cache_dir: &Path,
-) -> Result<PathBuf, Diagnostic> {
-    let rt_src = slices.build_runtime_source();
-    let uses_pthread = slices.needs_sync || sanitizer == SanitizerMode::Thread;
-    let key = compute_runtime_cache_key(&rt_src, compiler, opt_level, target, sanitizer, uses_pthread);
-    let cache_obj_path = cache_dir.join(format!("ichor_rt_{}.o", key));
-
-    if cache_obj_path
-        .metadata()
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
-    {
-        return Ok(cache_obj_path);
-    }
-
-    std::fs::create_dir_all(cache_dir).map_err(|e| {
-        Diagnostic::error(
-            "E0440",
-            format!("failed to create C runtime cache directory: {}", e),
-            Span::dummy(),
-        )
-    })?;
-
-    let mut tmp_guard = crate::cgu::TempFileGuard::new();
-    let tmp_c = tmp_guard.track(crate::cgu::unique_temp_path(&cache_obj_path, "rt.c"));
-    let tmp_o = tmp_guard.track(crate::cgu::unique_temp_path(&cache_obj_path, "rt.tmp.o"));
-
-    std::fs::write(&tmp_c, &rt_src).map_err(|e| {
-        Diagnostic::error(
-            "E0440",
-            format!("failed to write temporary C runtime source: {}", e),
-            Span::dummy(),
-        )
-    })?;
-
-    let opt_flag = match opt_level {
-        0 => "-O0",
-        1 => "-O1",
-        2 => "-O2",
-        _ => "-O3",
-    };
-
-    let mut cmd = Command::new(compiler);
-    cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
-    if let Some(cpu) = &target.target_cpu {
-        cmd.arg(format!("-march={}", cpu));
-    }
-    for feat in &target.target_features {
-        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                cmd.arg(format!("-m{}", clang_name));
-            } else {
-                cmd.arg(format!("-mno-{}", clang_name));
-            }
-        }
-    }
-    if target.fast_math {
-        cmd.arg("-ffast-math");
-    } else {
-        cmd.arg("-ffp-contract=off");
-    }
-    if uses_pthread {
-        cmd.arg("-pthread");
-    }
-    for flag in sanitizer.compiler_flags() {
-        cmd.arg(flag);
-    }
-
-    let status = cmd.arg("-c").arg("-o").arg(&tmp_o).arg(&tmp_c).output();
-    let _ = std::fs::remove_file(&tmp_c);
-
-    match status {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            return Err(Diagnostic::error(
-                "E0441",
-                format!(
-                    "cached C runtime compilation failed ({}): {}",
-                    compiler,
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                Span::dummy(),
-            ));
-        }
-        Err(e) => {
-            return Err(Diagnostic::error(
-                "E0442",
-                format!(
-                    "failed to invoke C compiler `{}` for cached C runtime: {}",
-                    compiler, e
-                ),
-                Span::dummy(),
-            ));
-        }
-    }
-
-    // Atomically publish the compiled runtime object so concurrent processes never observe a
-    // partially written file.
-    if let Err(rename_err) = std::fs::rename(&tmp_o, &cache_obj_path) {
-        if !cache_obj_path
-            .metadata()
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-        {
-            return Err(Diagnostic::error(
-                "E0440",
-                format!("failed to atomically store cached C runtime object: {}", rename_err),
-                Span::dummy(),
-            ));
-        }
-    }
-
-    Ok(cache_obj_path)
 }
 
 /// Generates strict, zero-cost C11 source code from Ichor MIR.
@@ -2632,7 +2420,7 @@ pub fn compile_via_c_with_link_options(
 ) -> Result<(u128, u128), Diagnostic> {
     let codegen_start = std::time::Instant::now();
 
-    let slices = RuntimeSlices::from_mir(mir);
+    let slices = RuntimeSlices::from_mir_for_c(mir);
     let opt_flag = match opt_level {
         0 => "-O0",
         1 => "-O1",
@@ -2677,7 +2465,7 @@ pub fn compile_via_c_with_link_options(
         cgu_paths.push((c_path, o_path));
     }
 
-    let rt_cache_dir = std::env::temp_dir().join("ichor-c-rt-cache");
+    let rt_cache_dir = default_c_runtime_cache_dir();
 
     type CguCompileResults = (
         Vec<Result<(), Diagnostic>>,
@@ -2761,6 +2549,7 @@ pub fn compile_via_c_with_link_options(
                         slices,
                         compiler,
                         opt_level,
+                        LtoMode::None,
                         target,
                         sanitizer,
                         cache_dir_ref,
@@ -3020,6 +2809,7 @@ mod tests {
             slices,
             compiler,
             2,
+            LtoMode::None,
             &target,
             SanitizerMode::None,
             &cache_dir,
@@ -3033,6 +2823,7 @@ mod tests {
             slices,
             compiler,
             2,
+            LtoMode::None,
             &target,
             SanitizerMode::None,
             &cache_dir,
@@ -3047,6 +2838,7 @@ mod tests {
             slices,
             compiler,
             0,
+            LtoMode::None,
             &target,
             SanitizerMode::None,
             &cache_dir,
@@ -3056,11 +2848,35 @@ mod tests {
         assert!(p3.exists());
 
         // Changing target / sanitizer must produce distinct cache keys
-        let k_default = compute_runtime_cache_key("src", compiler, 2, &target, SanitizerMode::None, false);
-        let k_san = compute_runtime_cache_key("src", compiler, 2, &target, SanitizerMode::Address, false);
+        let k_default = crate::c_runtime_cache::compute_runtime_cache_key(
+            "src",
+            compiler,
+            2,
+            LtoMode::None,
+            &target,
+            SanitizerMode::None,
+            false,
+        );
+        let k_san = crate::c_runtime_cache::compute_runtime_cache_key(
+            "src",
+            compiler,
+            2,
+            LtoMode::None,
+            &target,
+            SanitizerMode::Address,
+            false,
+        );
         let mut target_fm = target.clone();
         target_fm.fast_math = true;
-        let k_fm = compute_runtime_cache_key("src", compiler, 2, &target_fm, SanitizerMode::None, false);
+        let k_fm = crate::c_runtime_cache::compute_runtime_cache_key(
+            "src",
+            compiler,
+            2,
+            LtoMode::None,
+            &target_fm,
+            SanitizerMode::None,
+            false,
+        );
         assert_ne!(k_default, k_san);
         assert_ne!(k_default, k_fm);
 
