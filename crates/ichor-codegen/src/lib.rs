@@ -25,9 +25,12 @@ pub use exec::{
     DEFAULT_ETXTBSY_MAX_ATTEMPTS,
 };
 pub use x86_64_backend::{
-    compile_module_artifact, link_module_artifacts, link_module_artifacts_to_file,
-    supports_program as native_supports_mir, NativeModuleArtifact, NATIVE_MODULE_MAGIC,
-    NATIVE_MODULE_VERSION,
+    compile_module_artifact, is_host_supported as native_host_supported,
+    is_supported_target_arch_os as native_supports_target_arch_os, link_module_artifacts,
+    link_module_artifacts_to_file, supports_program as native_supports_mir,
+    validate_host_target as validate_native_target,
+    validate_target_for_arch_os as validate_native_target_for_arch_os, NativeModuleArtifact,
+    NATIVE_MODULE_MAGIC, NATIVE_MODULE_VERSION,
 };
 pub use linker::{
     default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, find_c_driver,
@@ -345,21 +348,18 @@ fn program_requires_llvm(mir: &MirProgram, target: &TargetConfig) -> bool {
     false
 }
 
-pub fn compile_to_executable(
+/// Resolves the concrete backend for a given `(arch, os)` target, validating that
+/// explicit `Backend::Native` requests are supported on the target architecture/OS
+/// before running codegen or MIR eligibility checks.
+pub fn select_backend_for_target(
     mir: &MirProgram,
-    output_path: &Path,
-    options: CodegenOptions,
-) -> Result<CodegenResult, Diagnostic> {
-    // Always validate an explicit linker override upfront (even if Backend::Native is selected)
-    // so invalid `--linker` or `ICHOR_LINKER` values consistently fail with E0436.
-    let explicit_resolved = if let Some(ref spec) = options.linker {
-        Some(resolve_linker(Some(spec.as_str()))?)
-    } else {
-        None
-    };
-
-    let chosen = match options.backend {
+    options: &CodegenOptions,
+    arch: &str,
+    os: &str,
+) -> Result<Backend, Diagnostic> {
+    match options.backend {
         Backend::Native => {
+            x86_64_backend::validate_target_for_arch_os(arch, os)?;
             if options.sanitizer.is_enabled() {
                 return Err(Diagnostic::error(
                     "E0405",
@@ -377,41 +377,65 @@ pub fn compile_to_executable(
                     Span::dummy(),
                 ));
             }
-            Backend::Native
+            Ok(Backend::Native)
         }
         Backend::Cranelift => {
             if options.sanitizer.is_enabled() || uses_c_runtime_intrinsics(mir) {
-                Backend::C
+                Ok(Backend::C)
             } else {
-                Backend::Cranelift
+                Ok(Backend::Cranelift)
             }
         }
         Backend::Llvm => {
             if options.sanitizer.is_enabled() {
-                Backend::C
+                Ok(Backend::C)
             } else {
-                Backend::Llvm
+                Ok(Backend::Llvm)
             }
         }
-        Backend::C => Backend::C,
+        Backend::C => Ok(Backend::C),
         Backend::Auto => {
             if options.sanitizer.is_enabled() {
-                Backend::C
+                Ok(Backend::C)
             } else if program_requires_llvm(mir, &options.target) || options.opt_level >= 3 {
-                Backend::Llvm
+                Ok(Backend::Llvm)
             } else if uses_c_runtime_intrinsics(mir) {
-                Backend::C
+                Ok(Backend::C)
             } else if options.opt_level == 0 {
-                if options.link_options.is_empty() && x86_64_backend::supports_program(mir) {
-                    Backend::Native
+                if options.link_options.is_empty()
+                    && x86_64_backend::is_supported_target_arch_os(arch, os)
+                    && x86_64_backend::supports_program_mir(mir)
+                {
+                    Ok(Backend::Native)
                 } else {
-                    Backend::Cranelift
+                    Ok(Backend::Cranelift)
                 }
             } else {
-                Backend::C
+                Ok(Backend::C)
             }
         }
+    }
+}
+
+pub fn compile_to_executable(
+    mir: &MirProgram,
+    output_path: &Path,
+    options: CodegenOptions,
+) -> Result<CodegenResult, Diagnostic> {
+    // Always validate an explicit linker override upfront (even if Backend::Native is selected)
+    // so invalid `--linker` or `ICHOR_LINKER` values consistently fail with E0436.
+    let explicit_resolved = if let Some(ref spec) = options.linker {
+        Some(resolve_linker(Some(spec.as_str()))?)
+    } else {
+        None
     };
+
+    let chosen = select_backend_for_target(
+        mir,
+        &options,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    )?;
 
     let overflow_checks = options.overflow_checks_enabled();
 
@@ -662,5 +686,107 @@ mod tests {
             !mir_uses_c_runtime_intrinsics(&mir),
             "eco_* calls must not trigger silent fallback to Backend::C"
         );
+    }
+
+    fn simple_i64_mir() -> MirProgram {
+        MirProgram {
+            structs: Vec::new(),
+            layouts: std::collections::HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![ichor_mir::MirFunction {
+                name: "main".to_string(),
+                params: Vec::new(),
+                return_type: ichor_typeck::Type::I64,
+                multiversion: None,
+                fast_math: false,
+                locals: vec![ichor_mir::LocalDecl {
+                    id: 0,
+                    name: "_ret".to_string(),
+                    ty: ichor_typeck::Type::I64,
+                    alias: ichor_mir::AliasMeta::default(),
+                }],
+                blocks: vec![ichor_mir::BasicBlock {
+                    id: 0,
+                    stmts: vec![ichor_mir::MirStmt::Assign(
+                        ichor_mir::Place::Local(0),
+                        ichor_mir::Rvalue::Use(ichor_mir::Operand::ConstInt(
+                            42,
+                            ichor_typeck::Type::I64,
+                        )),
+                    )],
+                    terminator: ichor_mir::Terminator::Return(Some(
+                        ichor_mir::Operand::Copy(ichor_mir::Place::Local(0)),
+                    )),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn native_backend_rejects_unsupported_targets_with_e0400() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::Native,
+            ..CodegenOptions::default()
+        };
+
+        for (arch, os) in [
+            ("aarch64", "linux"),
+            ("aarch64", "android"),
+            ("x86_64", "macos"),
+            ("x86_64", "windows"),
+        ] {
+            let err = select_backend_for_target(&mir, &opts, arch, os)
+                .expect_err("Backend::Native must fail on unsupported target");
+            assert_eq!(err.code, "E0400");
+            assert!(
+                err.message.contains("x86_64") && err.message.contains("Linux"),
+                "unexpected message for {}-{}: {}",
+                arch,
+                os,
+                err.message
+            );
+            assert!(err.message.contains("--backend=auto"));
+            assert!(err.message.contains("--backend=cranelift"));
+            assert!(err.message.contains("--backend=llvm"));
+            assert!(err.message.contains("--backend=c"));
+        }
+
+        assert_eq!(
+            select_backend_for_target(&mir, &opts, "x86_64", "linux").unwrap(),
+            Backend::Native
+        );
+    }
+
+    #[test]
+    fn auto_backend_falls_back_to_cranelift_on_non_x86_64_linux() {
+        let mir = simple_i64_mir();
+        let opts = CodegenOptions {
+            backend: Backend::Auto,
+            opt_level: 0,
+            ..CodegenOptions::default()
+        };
+
+        assert_eq!(
+            select_backend_for_target(&mir, &opts, "x86_64", "linux").unwrap(),
+            Backend::Native
+        );
+        for (arch, os) in [
+            ("aarch64", "linux"),
+            ("aarch64", "android"),
+            ("x86_64", "macos"),
+            ("x86_64", "windows"),
+        ] {
+            assert_eq!(
+                select_backend_for_target(&mir, &opts, arch, os).unwrap(),
+                Backend::Cranelift,
+                "expected Auto fallback to Cranelift on {}-{}",
+                arch,
+                os
+            );
+        }
     }
 }
