@@ -1192,9 +1192,11 @@ fn format_static_init(st: &MirStatic) -> String {
         Type::U32 | Type::Char => format!("{}", st.init_int as u32),
         Type::I64 => format!("{}", st.init_int),
         Type::U64 => format!("{}", st.init_int as u64),
-        Type::RawPtr { .. } | Type::Ref { .. } | Type::Box(_) | Type::FnPtr { .. } => {
-            "null".to_string()
-        }
+        Type::RawPtr { .. }
+        | Type::Ref { .. }
+        | Type::Box(_)
+        | Type::FnPtr { .. }
+        | Type::Closure { .. } => "null".to_string(),
         _ => "zeroinitializer".to_string(),
     }
 }
@@ -1214,7 +1216,11 @@ fn format_llvm_bytes(bytes: &[u8]) -> String {
 fn is_pointer_type(ty: &Type) -> bool {
     matches!(
         ty,
-        Type::RawPtr { .. } | Type::Ref { .. } | Type::Box(_) | Type::FnPtr { .. }
+        Type::RawPtr { .. }
+            | Type::Ref { .. }
+            | Type::Box(_)
+            | Type::FnPtr { .. }
+            | Type::Closure { .. }
     )
 }
 
@@ -1304,7 +1310,8 @@ fn emit_typed_spawn_trampolines(
                     if let Some(wname) = worker {
                         if emitted_tramps.insert(wname.to_string()) {
                             if let Some((_, wret_ty, ptypes)) = fn_sigs.get(wname) {
-                                if let Some(pty) = ptypes.first() {
+                                if ptypes.len() == 1 {
+                                    let pty = &ptypes[0];
                                     let p_layout = layout_of(pty, &mir.layouts);
                                     let p_ll = llvm_type(pty);
                                     let ret_is_agg = is_aggregate(wret_ty);
@@ -1369,6 +1376,80 @@ fn emit_typed_spawn_trampolines(
                                         );
                                     }
                                     out.push_str("  ret ptr null\n}\n\n");
+                                } else if ptypes.len() > 1 {
+                                    let field_lls: Vec<String> =
+                                        ptypes.iter().map(llvm_type).collect();
+                                    let pack_ty = format!("{{ {} }}", field_lls.join(", "));
+                                    let ret_is_agg = is_aggregate(wret_ty);
+                                    let _ = writeln!(
+                                        out,
+                                        "define internal ptr @__ichor_tramp_{}(ptr noundef %__raw) nounwind {{\nentry:",
+                                        wname
+                                    );
+                                    let mut call_args = Vec::new();
+                                    if ret_is_agg {
+                                        let rl = layout_of(wret_ty, &mir.layouts);
+                                        let _ = writeln!(
+                                            out,
+                                            "  %__sret = alloca {}, align {}",
+                                            llvm_type(wret_ty),
+                                            rl.align
+                                        );
+                                        call_args.push(format!(
+                                            "ptr noundef nonnull align {} %__sret",
+                                            rl.align
+                                        ));
+                                    }
+                                    for (idx, pty) in ptypes.iter().enumerate() {
+                                        let p_layout = layout_of(pty, &mir.layouts);
+                                        let p_ll = &field_lls[idx];
+                                        let _ = writeln!(
+                                            out,
+                                            "  %__fp_{} = getelementptr inbounds {}, ptr %__raw, i32 0, i32 {}",
+                                            idx, pack_ty, idx
+                                        );
+                                        if is_aggregate(pty) {
+                                            let _ = writeln!(
+                                                out,
+                                                "  %__val_{} = alloca {}, align {}",
+                                                idx, p_ll, p_layout.align
+                                            );
+                                            let _ = writeln!(
+                                                out,
+                                                "  call void @llvm.memcpy.p0.p0.i64(ptr align {} %__val_{}, ptr align {} %__fp_{}, i64 {}, i1 false)",
+                                                p_layout.align, idx, p_layout.align, idx, p_layout.size
+                                            );
+                                            call_args.push(format!(
+                                                "ptr noundef nonnull align {} %__val_{}",
+                                                p_layout.align, idx
+                                            ));
+                                        } else {
+                                            let _ = writeln!(
+                                                out,
+                                                "  %__val_{} = load {}, ptr %__fp_{}, align {}",
+                                                idx, p_ll, idx, p_layout.align
+                                            );
+                                            call_args.push(format!("{} noundef %__val_{}", p_ll, idx));
+                                        }
+                                    }
+                                    out.push_str("  call void @free(ptr noundef %__raw)\n");
+                                    if **wret_ty == Type::Unit || ret_is_agg {
+                                        let _ = writeln!(
+                                            out,
+                                            "  call void @ichor_fn_{}({})",
+                                            wname,
+                                            call_args.join(", ")
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            out,
+                                            "  call {} @ichor_fn_{}({})",
+                                            llvm_type(wret_ty),
+                                            wname,
+                                            call_args.join(", ")
+                                        );
+                                    }
+                                    out.push_str("  ret ptr null\n}\n\n");
                                 }
                             }
                         }
@@ -1397,6 +1478,7 @@ fn llvm_type(ty: &Type) -> String {
         | Type::Tuple(_)
         | Type::Slice(_)
         | Type::FnPtr { .. }
+        | Type::Closure { .. }
         | Type::TypeParam(_) => "ptr".into(),
         Type::Str => "{ ptr, i64 }".into(),
         Type::Struct(name) | Type::Enum(name) => format!("%struct.{}", name),
@@ -3218,45 +3300,101 @@ impl<'a> FnEmitter<'a> {
         }
 
         if let Some(wname) = callee.strip_prefix("sync_scope_spawn_typed::") {
-            if args.len() == 2 {
-                if let Some((_, _, ptypes)) = self.fn_sigs.get(wname).cloned() {
-                    if let Some(pty) = ptypes.first() {
-                        let (scope_h, _) = self.emit_scalar_operand(&args[0]);
-                        let l = self.layout(pty);
-                        let sbox = self.fresh();
+            if let Some((_, _, ptypes)) = self.fn_sigs.get(wname).cloned() {
+                if ptypes.len() == 1 && args.len() == 2 {
+                    let pty = &ptypes[0];
+                    let (scope_h, _) = self.emit_scalar_operand(&args[0]);
+                    let l = self.layout(pty);
+                    let sbox = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call noalias ptr @malloc(i64 noundef {})",
+                        sbox,
+                        l.size.max(1)
+                    );
+                    if is_aggregate(pty) && !matches!(pty, Type::Simd { .. }) {
+                        let (aptr, _) = self.emit_aggregate_ptr(&args[1]);
                         let _ = writeln!(
                             self.out,
-                            "  {} = call noalias ptr @malloc(i64 noundef {})",
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                            l.align, sbox, l.align, aptr, l.size
+                        );
+                    } else {
+                        let (aval, _) = self.emit_value_operand(&args[1]);
+                        let _ = writeln!(
+                            self.out,
+                            "  store {} {}, ptr {}, align {}",
+                            llvm_type(pty),
+                            aval,
                             sbox,
-                            l.size.max(1)
+                            l.align
+                        );
+                    }
+                    self.intrinsics.insert(
+                        "declare void @ichor_sync_scope_spawn(i64, ptr, ptr)".to_string(),
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @ichor_sync_scope_spawn(i64 {}, ptr @__ichor_tramp_{}, ptr {})",
+                        scope_h, wname, sbox
+                    );
+                } else if ptypes.len() > 1 && args.len() == 1 + ptypes.len() {
+                    let (scope_h, _) = self.emit_scalar_operand(&args[0]);
+                    let field_lls: Vec<String> = ptypes.iter().map(llvm_type).collect();
+                    let pack_ty = format!("{{ {} }}", field_lls.join(", "));
+                    let sz_ptr = self.fresh();
+                    let sz_i64 = self.fresh();
+                    let sbox = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = getelementptr {}, ptr null, i32 1",
+                        sz_ptr, pack_ty
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = ptrtoint ptr {} to i64",
+                        sz_i64, sz_ptr
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = call noalias ptr @malloc(i64 noundef {})",
+                        sbox, sz_i64
+                    );
+                    for (idx, pty) in ptypes.iter().enumerate() {
+                        let l = self.layout(pty);
+                        let fptr = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = getelementptr inbounds {}, ptr {}, i32 0, i32 {}",
+                            fptr, pack_ty, sbox, idx
                         );
                         if is_aggregate(pty) && !matches!(pty, Type::Simd { .. }) {
-                            let (aptr, _) = self.emit_aggregate_ptr(&args[1]);
+                            let (aptr, _) = self.emit_aggregate_ptr(&args[1 + idx]);
                             let _ = writeln!(
                                 self.out,
                                 "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
-                                l.align, sbox, l.align, aptr, l.size
+                                l.align, fptr, l.align, aptr, l.size
                             );
                         } else {
-                            let (aval, _) = self.emit_value_operand(&args[1]);
+                            let (aval, _) = self.emit_value_operand(&args[1 + idx]);
                             let _ = writeln!(
                                 self.out,
                                 "  store {} {}, ptr {}, align {}",
-                                llvm_type(pty),
+                                field_lls[idx],
                                 aval,
-                                sbox,
+                                fptr,
                                 l.align
                             );
                         }
-                        self.intrinsics.insert(
-                            "declare void @ichor_sync_scope_spawn(i64, ptr, ptr)".to_string(),
-                        );
-                        let _ = writeln!(
-                            self.out,
-                            "  call void @ichor_sync_scope_spawn(i64 {}, ptr @__ichor_tramp_{}, ptr {})",
-                            scope_h, wname, sbox
-                        );
                     }
+                    self.intrinsics.insert(
+                        "declare void @ichor_sync_scope_spawn(i64, ptr, ptr)".to_string(),
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @ichor_sync_scope_spawn(i64 {}, ptr @__ichor_tramp_{}, ptr {})",
+                        scope_h, wname, sbox
+                    );
                 }
             }
             return;

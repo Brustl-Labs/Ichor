@@ -1,0 +1,17 @@
+// category: mutable-aliasing
+// description: Contravariant FnPtr parameters reject fn(&mut i64) where fn(&i64) is expected
+// expect-error: E0226
+// expect-substring: fn(&i64)
+
+fn mutate(r: &mut i64) {
+    *r = 999;
+}
+
+fn call_readonly(f: fn(&i64), r: &i64) {
+    f(r);
+}
+
+fn main() {
+    let x: i64 = 42;
+    call_readonly(mutate, &x);
+}
