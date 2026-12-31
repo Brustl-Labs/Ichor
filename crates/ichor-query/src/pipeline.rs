@@ -832,9 +832,8 @@ fn collect_cap_summary_in_item(item: &Item, summary: &mut CachedCapabilitySummar
         Item::Function(f) => {
             if f.is_unsafe {
                 // SAFETY-REVIEW: capability summary metadata string enforcing E0501 unsafe gate
-                summary
-                    .unsafe_uses
-                    .push((format!("declare `unsafe fn {}`", f.name), f.span));
+                let action = format!("declare `unsafe fn {}`", f.name);
+                summary.unsafe_uses.push((action, f.span));
             }
             let mut callees = Vec::new();
             collect_cap_summary_in_block(&f.body, summary, &mut Some(&mut callees));
@@ -877,9 +876,8 @@ fn collect_cap_summary_in_item(item: &Item, summary: &mut CachedCapabilitySummar
             for m in &imp.methods {
                 if m.is_unsafe {
                     // SAFETY-REVIEW: capability summary metadata string enforcing E0501 unsafe gate
-                    summary
-                        .unsafe_uses
-                        .push((format!("declare `unsafe fn {}`", m.name), m.span));
+                    let action = format!("declare `unsafe fn {}`", m.name);
+                    summary.unsafe_uses.push((action, m.span));
                 }
                 collect_cap_summary_in_block(&m.body, summary, &mut None);
             }
