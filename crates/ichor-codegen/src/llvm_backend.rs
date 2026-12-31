@@ -547,6 +547,7 @@ fn generate_llvm_ir_for_cgu(
         .collect();
 
     // Emit cross-CGU `declare` statements for user functions referenced across CGU boundaries.
+    let mut available_externally_fns: Vec<&MirFunction> = Vec::new();
     if is_multi_cgu {
         let mut cross_cgu_refs: BTreeSet<String> = BTreeSet::new();
         for func in &cgu_functions {
@@ -564,13 +565,41 @@ fn generate_llvm_ir_for_cgu(
         for fname in &cross_cgu_refs {
             if !local_fn_names.contains(fname.as_str()) {
                 if let Some(target_fn) = fn_by_name.get(fname.as_str()) {
-                    let decl = format_user_fn_declare(
-                        mir,
-                        target_fn,
-                        &format!("ichor_fn_{}", target_fn.name),
-                    );
-                    let _ = writeln!(out, "{}", decl);
-                    emitted_any_decl = true;
+                    let is_tiny_leaf = target_fn.name != "main"
+                        && target_fn.multiversion.is_none()
+                        && target_fn.blocks.len() <= 2
+                        && target_fn
+                            .blocks
+                            .iter()
+                            .map(|bb| bb.stmts.len())
+                            .sum::<usize>()
+                            <= 16
+                        && {
+                            let mut nested = BTreeSet::new();
+                            collect_referenced_user_fns(target_fn, &fn_sigs, &mut nested);
+                            nested.is_empty()
+                        }
+                        && !target_fn.blocks.iter().any(|bb| {
+                            bb.stmts.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    MirStmt::Call { callee, .. }
+                                        if callee.starts_with("sync_scope_spawn_typed::")
+                                            || callee.starts_with("sync_detached_spawn_typed::")
+                                )
+                            })
+                        });
+                    if is_tiny_leaf {
+                        available_externally_fns.push(target_fn);
+                    } else {
+                        let decl = format_user_fn_declare(
+                            mir,
+                            target_fn,
+                            &format!("ichor_fn_{}", target_fn.name),
+                        );
+                        let _ = writeln!(out, "{}", decl);
+                        emitted_any_decl = true;
+                    }
                 }
             }
         }
@@ -730,6 +759,28 @@ fn generate_llvm_ir_for_cgu(
             };
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
         }
+    }
+
+    for func in &available_externally_fns {
+        let mut emitter = FnEmitter {
+            out: &mut fn_buf,
+            mir,
+            func,
+            structs: &struct_map,
+            fn_sigs: &fn_sigs,
+            extern_sigs: &extern_sigs,
+            intrinsics: &mut intrinsics,
+            str_globals: &mut str_globals,
+            next_str_id: &mut next_str_id,
+            target,
+            overflow_checks,
+            next_reg: 0,
+        };
+        emitter.emit_function_with_linkage(
+            &format!("ichor_fn_{}", func.name),
+            "#0",
+            "available_externally ",
+        );
     }
 
     if need_cpu_init && is_primary_cgu {
@@ -1566,6 +1617,11 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_function_named(&mut self, sym_name: &str, attr_group: &str, is_internal: bool) {
+        let linkage = if is_internal { "internal " } else { "" };
+        self.emit_function_with_linkage(sym_name, attr_group, linkage);
+    }
+
+    fn emit_function_with_linkage(&mut self, sym_name: &str, attr_group: &str, linkage: &str) {
         let ret_is_agg = is_aggregate(&self.func.return_type);
         let ret_str = if self.func.return_type == Type::Unit || ret_is_agg {
             "void".to_string()
@@ -1573,7 +1629,6 @@ impl<'a> FnEmitter<'a> {
             format!("noundef {}", llvm_type(&self.func.return_type))
         };
 
-        let linkage = if is_internal { "internal " } else { "" };
         let _ = write!(self.out, "define {}{} @{}(", linkage, ret_str, sym_name);
 
         let mut param_parts = Vec::new();
