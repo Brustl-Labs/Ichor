@@ -71,6 +71,19 @@ fn slice_split_at(s: &Slice, mid: i64) -> SlicePair {
     };
 }
 
+fn slice_ctz16(bits: u64) -> i64 {
+    let mut b = bits;
+    let mut idx = 0;
+    while idx < 16 {
+        if (b & (1 as u64)) != (0 as u64) {
+            return idx;
+        }
+        b = b >> (1 as u64);
+        idx += 1;
+    }
+    return 16;
+}
+
 fn slice_eq(a: &Slice, b: &Slice) -> bool {
     if a.len != b.len {
         return false;
@@ -81,7 +94,17 @@ fn slice_eq(a: &Slice, b: &Slice) -> bool {
     if a.ptr == b.ptr {
         return true;
     }
+    let sa = buf_as_slice_u8(a.ptr, a.len);
+    let sb = buf_as_slice_u8(b.ptr, b.len);
     let mut i = 0;
+    while i + 16 <= a.len {
+        let va = Simd<u8, 16>::load(sa, i);
+        let vb = Simd<u8, 16>::load(sb, i);
+        if !simd_all(simd_eq(va, vb)) {
+            return false;
+        }
+        i += 16;
+    }
     while i < a.len {
         if buf_read_u8(a.ptr, i) != buf_read_u8(b.ptr, i) {
             return false;
@@ -112,7 +135,17 @@ fn slice_find_byte(s: &Slice, needle: i64) -> OptionI64 {
         return none_i64();
     }
     let target = needle & 255;
+    let su = buf_as_slice_u8(s.ptr, s.len);
+    let nv = Simd<u8, 16>::splat(target as u8);
     let mut i = 0;
+    while i + 16 <= s.len {
+        let v = Simd<u8, 16>::load(su, i);
+        let bits = simd_bitmask(simd_eq(v, nv));
+        if bits != (0 as u64) {
+            return some_i64(i + slice_ctz16(bits));
+        }
+        i += 16;
+    }
     while i < s.len {
         if buf_read_u8(s.ptr, i) == target {
             return some_i64(i);
@@ -127,7 +160,23 @@ fn slice_find_crlf(s: &Slice) -> OptionI64 {
     if s.ptr == (0 as u64) || s.len < 2 {
         return none_i64();
     }
+    let su = buf_as_slice_u8(s.ptr, s.len);
+    let cr_v = Simd<u8, 16>::splat(13 as u8);
+    let lf_v = Simd<u8, 16>::splat(10 as u8);
     let mut i = 0;
+    while i + 17 <= s.len {
+        let v0 = Simd<u8, 16>::load(su, i);
+        let v1 = Simd<u8, 16>::load(su, i + 1);
+        let cr_bits = simd_bitmask(simd_eq(v0, cr_v));
+        if cr_bits != (0 as u64) {
+            let lf_bits = simd_bitmask(simd_eq(v1, lf_v));
+            let both = cr_bits & lf_bits;
+            if both != (0 as u64) {
+                return some_i64(i + slice_ctz16(both));
+            }
+        }
+        i += 16;
+    }
     let limit = s.len - 1;
     while i < limit {
         if buf_read_u8(s.ptr, i) == 13 && buf_read_u8(s.ptr, i + 1) == 10 {

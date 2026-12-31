@@ -1,0 +1,11 @@
+// std/collections/mod.ichor
+// Root collections module re-exporting standard collection types.
+
+import std::collections::vec;
+import std::collections::map;
+import std::collections::hash_map;
+import std::collections::hash_set;
+import std::collections::btree_map;
+import std::collections::slot_map;
+import std::collections::arena;
+import std::collections::soa;

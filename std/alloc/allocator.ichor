@@ -85,6 +85,22 @@ fn layout_array_u8(count: i64) -> Layout {
     return Layout { size: count, align: 1, valid: true };
 }
 
+fn layout_array<T>(count: i64) -> Layout {
+    let elem_size = size_of::<T>();
+    let elem_align = align_of::<T>();
+    if count < 0 || elem_size < 0 || !layout_is_power_of_two(elem_align) {
+        return Layout { size: 0, align: 1, valid: false };
+    }
+    if count == 0 || elem_size == 0 {
+        return Layout { size: 0, align: elem_align, valid: true };
+    }
+    let max_i64 = 9_223_372_036_854_775_807;
+    if count > max_i64 / elem_size {
+        return Layout { size: 0, align: elem_align, valid: false };
+    }
+    return Layout { size: count * elem_size, align: elem_align, valid: true };
+}
+
 // ============================================================================
 // Allocation Result
 // ============================================================================
@@ -353,4 +369,36 @@ fn buf_copy_bytes(dst: u64, src: u64, len_bytes: i64) {
 
 fn buf_zero_bytes(dst: u64, len_bytes: i64) {
     mem_zero_bytes(dst, len_bytes);
+}
+
+fn buf_read<T>(ptr: u64, idx: i64) -> T {
+    return mem_read::<T>(ptr, idx);
+}
+
+fn buf_write<T>(ptr: u64, idx: i64, val: T) {
+    mem_write::<T>(ptr, idx, val);
+}
+
+fn buf_ref<T>(ptr: u64, idx: i64) -> &T {
+    return mem_ref::<T>(ptr, idx);
+}
+
+fn buf_ref_mut<T>(ptr: u64, idx: i64) -> &mut T {
+    return mem_ref_mut::<T>(ptr, idx);
+}
+
+fn buf_as_slice<T>(ptr: u64, len: i64) -> &[T] {
+    return mem_slice::<T>(ptr, len);
+}
+
+fn buf_as_slice_mut<T>(ptr: u64, len: i64) -> &mut [T] {
+    return mem_slice_mut::<T>(ptr, len);
+}
+
+fn buf_as_slice_u8(ptr: u64, len: i64) -> &[u8] {
+    return mem_slice::<u8>(ptr, len);
+}
+
+fn buf_as_slice_u8_mut(ptr: u64, len: i64) -> &mut [u8] {
+    return mem_slice_mut::<u8>(ptr, len);
 }

@@ -1385,6 +1385,9 @@ fn llvm_type(ty: &Type) -> String {
         Type::I64 | Type::U64 => "i64".into(),
         Type::F32 => "float".into(),
         Type::F64 => "double".into(),
+        Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)) => {
+            "{ ptr, i64 }".into()
+        }
         Type::Ref { .. }
         | Type::RawPtr { .. }
         | Type::Box(_)
@@ -1740,6 +1743,38 @@ impl<'a> FnEmitter<'a> {
         let _ = writeln!(self.out, "{}:", ok_bb);
     }
 
+    fn emit_dynamic_simd_bounds_check(&mut self, off_i64: &str, len_i64: &str, lanes: usize) {
+        let uid = self.next_reg;
+        self.next_reg += 1;
+        let trap_bb = format!("simd_oob_{}", uid);
+        let check2_bb = format!("simd_chk2_{}", uid);
+        let ok_bb = format!("simd_ok_{}", uid);
+        let too_short = self.fresh();
+        let _ = writeln!(
+            self.out,
+            "  {} = icmp slt i64 {}, {}",
+            too_short, len_i64, lanes
+        );
+        let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}",
+            too_short, trap_bb, check2_bb
+        );
+        let _ = writeln!(self.out, "{}:", check2_bb);
+        let max_off = self.fresh();
+        let oob = self.fresh();
+        let _ = writeln!(self.out, "  {} = sub i64 {}, {}", max_off, len_i64, lanes);
+        let _ = writeln!(self.out, "  {} = icmp ugt i64 {}, {}", oob, off_i64, max_off);
+        let _ = writeln!(
+            self.out,
+            "  br i1 {}, label %{}, label %{}",
+            oob, trap_bb, ok_bb
+        );
+        let _ = writeln!(self.out, "{}:", trap_bb);
+        self.out.push_str("  call void @llvm.trap()\n  unreachable\n");
+        let _ = writeln!(self.out, "{}:", ok_bb);
+    }
+
     fn emit_index_bounds_check(&mut self, idx_i64: &str, len: usize) {
         let uid = self.next_reg;
         self.next_reg += 1;
@@ -1808,14 +1843,26 @@ impl<'a> FnEmitter<'a> {
         vec_ty: &Type,
     ) {
         let (elem, lanes) = vec_ty.simd_parts().expect("simd vec_ty");
-        let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+        let (raw_val, base_ty) = self.emit_scalar_operand(base_ptr);
         let off_i64 = self.emit_offset_as_i64(offset);
         let (vec_val, _) = self.emit_value_operand(value);
-        let max_off = arr_len.saturating_sub(lanes);
-        self.emit_bounds_check(&off_i64, max_off);
+        let is_slice = matches!(base_ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)));
+        let ptr_val = if is_slice {
+            let p = self.fresh();
+            let len_v = self.fresh();
+            let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 0", p, raw_val);
+            let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 1", len_v, raw_val);
+            self.emit_dynamic_simd_bounds_check(&off_i64, &len_v, lanes);
+            p
+        } else {
+            let max_off = arr_len.saturating_sub(lanes);
+            self.emit_bounds_check(&off_i64, max_off);
+            raw_val
+        };
 
         let elem_ll = llvm_type(elem);
         let elem_l = self.layout(elem);
+        let mem_align = if is_slice { 1 } else { elem_l.align };
         let vec_ll = llvm_type(vec_ty);
         let gep = self.fresh();
         let _ = writeln!(
@@ -1840,13 +1887,13 @@ impl<'a> FnEmitter<'a> {
             let _ = writeln!(
                 self.out,
                 "  call void {}({} {}, ptr {}, i32 {}, <{} x i1> {})",
-                intr, vec_ll, vec_val, gep, elem_l.align, lanes, m_i1
+                intr, vec_ll, vec_val, gep, mem_align, lanes, m_i1
             );
         } else {
             let _ = writeln!(
                 self.out,
                 "  store {} {}, ptr {}, align {}",
-                vec_ll, vec_val, gep, elem_l.align
+                vec_ll, vec_val, gep, mem_align
             );
         }
     }
@@ -2213,13 +2260,25 @@ impl<'a> FnEmitter<'a> {
                 vec_ty,
             } => {
                 let (elem, lanes) = vec_ty.simd_parts().expect("simd");
-                let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+                let (raw_val, base_ty) = self.emit_scalar_operand(base_ptr);
                 let off_i64 = self.emit_offset_as_i64(offset);
-                let max_off = arr_len.saturating_sub(lanes);
-                self.emit_bounds_check(&off_i64, max_off);
+                let is_slice = matches!(base_ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)));
+                let ptr_val = if is_slice {
+                    let p = self.fresh();
+                    let len_v = self.fresh();
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 0", p, raw_val);
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 1", len_v, raw_val);
+                    self.emit_dynamic_simd_bounds_check(&off_i64, &len_v, lanes);
+                    p
+                } else {
+                    let max_off = arr_len.saturating_sub(lanes);
+                    self.emit_bounds_check(&off_i64, max_off);
+                    raw_val
+                };
 
                 let elem_ll = llvm_type(elem);
                 let elem_l = self.layout(elem);
+                let mem_align = if is_slice { 1 } else { elem_l.align };
                 let vec_ll = llvm_type(vec_ty);
                 let gep = self.fresh();
                 let _ = writeln!(
@@ -2231,7 +2290,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  {} = load {}, ptr {}, align {}",
-                    v, vec_ll, gep, elem_l.align
+                    v, vec_ll, gep, mem_align
                 );
                 let l = self.layout(vec_ty);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, v, dst_ptr, l.align);
@@ -2245,15 +2304,27 @@ impl<'a> FnEmitter<'a> {
                 vec_ty,
             } => {
                 let (elem, lanes) = vec_ty.simd_parts().expect("simd");
-                let (ptr_val, _) = self.emit_scalar_operand(base_ptr);
+                let (raw_val, base_ty) = self.emit_scalar_operand(base_ptr);
                 let off_i64 = self.emit_offset_as_i64(offset);
                 let (m_i8, _) = self.emit_value_operand(mask);
                 let (def_v, _) = self.emit_value_operand(default);
-                let max_off = arr_len.saturating_sub(lanes);
-                self.emit_bounds_check(&off_i64, max_off);
+                let is_slice = matches!(base_ty, Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)));
+                let ptr_val = if is_slice {
+                    let p = self.fresh();
+                    let len_v = self.fresh();
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 0", p, raw_val);
+                    let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 1", len_v, raw_val);
+                    self.emit_dynamic_simd_bounds_check(&off_i64, &len_v, lanes);
+                    p
+                } else {
+                    let max_off = arr_len.saturating_sub(lanes);
+                    self.emit_bounds_check(&off_i64, max_off);
+                    raw_val
+                };
 
                 let elem_ll = llvm_type(elem);
                 let elem_l = self.layout(elem);
+                let mem_align = if is_slice { 1 } else { elem_l.align };
                 let vec_ll = llvm_type(vec_ty);
                 let gep = self.fresh();
                 let _ = writeln!(
@@ -2276,7 +2347,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(
                     self.out,
                     "  {} = call {} {}(ptr {}, i32 {}, <{} x i1> {}, {} {})",
-                    v, vec_ll, intr, gep, elem_l.align, lanes, m_i1, vec_ll, def_v
+                    v, vec_ll, intr, gep, mem_align, lanes, m_i1, vec_ll, def_v
                 );
                 let l = self.layout(vec_ty);
                 let _ = writeln!(self.out, "  store {} {}, ptr {}, align {}", vec_ll, v, dst_ptr, l.align);
@@ -2730,6 +2801,120 @@ impl<'a> FnEmitter<'a> {
                     tr
                 };
                 let _ = writeln!(self.out, "  store i8 {}, ptr {}, align 1", byte_v, gep);
+                true
+            }
+            "mem_slice" | "mem_slice_mut" => {
+                let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
+                let len_v = self.emit_offset_as_i64(&args[1]);
+                let p = self.fresh();
+                let s1 = self.fresh();
+                let s2 = self.fresh();
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", p, ptr_v);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = insertvalue {{ ptr, i64 }} poison, ptr {}, 0",
+                    s1, p
+                );
+                let _ = writeln!(
+                    self.out,
+                    "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1",
+                    s2, s1, len_v
+                );
+                if let Some(d) = dest {
+                    let _ = writeln!(
+                        self.out,
+                        "  store {{ ptr, i64 }} {}, ptr %_l{}, align 8",
+                        s2, d
+                    );
+                }
+                true
+            }
+            "mem_read" => {
+                if let Some(d) = dest {
+                    let dst_ty = self.func.locals[d].ty.clone();
+                    let elem_l = self.layout(&dst_ty);
+                    let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
+                    let idx_v = self.emit_offset_as_i64(&args[1]);
+                    let byte_off = self.fresh();
+                    let base = self.fresh();
+                    let gep = self.fresh();
+                    let _ = writeln!(self.out, "  {} = mul i64 {}, {}", byte_off, idx_v, elem_l.size);
+                    let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", base, ptr_v);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = getelementptr i8, ptr {}, i64 {}",
+                        gep, base, byte_off
+                    );
+                    if is_aggregate(&dst_ty) {
+                        let _ = writeln!(
+                            self.out,
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr align {} %_l{}, ptr align 1 {}, i64 {}, i1 false)",
+                            elem_l.align, d, gep, elem_l.size
+                        );
+                    } else {
+                        let ll_ty = llvm_type(&dst_ty);
+                        let val = self.fresh();
+                        let _ = writeln!(self.out, "  {} = load {}, ptr {}, align 1", val, ll_ty, gep);
+                        let _ = writeln!(
+                            self.out,
+                            "  store {} {}, ptr %_l{}, align {}",
+                            ll_ty, val, d, elem_l.align
+                        );
+                    }
+                }
+                true
+            }
+            "mem_write" => {
+                let val_ty = self.infer_operand_type(&args[2]);
+                let elem_l = self.layout(&val_ty);
+                let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
+                let idx_v = self.emit_offset_as_i64(&args[1]);
+                let byte_off = self.fresh();
+                let base = self.fresh();
+                let gep = self.fresh();
+                let _ = writeln!(self.out, "  {} = mul i64 {}, {}", byte_off, idx_v, elem_l.size);
+                let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", base, ptr_v);
+                let _ = writeln!(
+                    self.out,
+                    "  {} = getelementptr i8, ptr {}, i64 {}",
+                    gep, base, byte_off
+                );
+                if is_aggregate(&val_ty) {
+                    let (src_ptr, _) = self.emit_aggregate_ptr(&args[2]);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr align 1 {}, ptr align {} {}, i64 {}, i1 false)",
+                        gep, elem_l.align, src_ptr, elem_l.size
+                    );
+                } else {
+                    let (val_v, _) = self.emit_scalar_operand(&args[2]);
+                    let ll_ty = llvm_type(&val_ty);
+                    let _ = writeln!(self.out, "  store {} {}, ptr {}, align 1", ll_ty, val_v, gep);
+                }
+                true
+            }
+            "mem_ref" | "mem_ref_mut" => {
+                if let Some(d) = dest {
+                    let dst_ty = self.func.locals[d].ty.clone();
+                    let inner_ty = match &dst_ty {
+                        Type::Ref { inner, .. } => inner.as_ref(),
+                        other => other,
+                    };
+                    let elem_l = self.layout(inner_ty);
+                    let (ptr_v, _) = self.emit_scalar_operand(&args[0]);
+                    let idx_v = self.emit_offset_as_i64(&args[1]);
+                    let byte_off = self.fresh();
+                    let base = self.fresh();
+                    let gep = self.fresh();
+                    let _ = writeln!(self.out, "  {} = mul i64 {}, {}", byte_off, idx_v, elem_l.size);
+                    let _ = writeln!(self.out, "  {} = inttoptr i64 {} to ptr", base, ptr_v);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = getelementptr i8, ptr {}, i64 {}",
+                        gep, base, byte_off
+                    );
+                    let _ = writeln!(self.out, "  store ptr {}, ptr %_l{}, align 8", gep, d);
+                }
                 true
             }
             "mem_copy_bytes" => {
@@ -3347,12 +3532,18 @@ impl<'a> FnEmitter<'a> {
                     }
                 } else if *dst_ty != Type::Unit {
                     let (val, _) = self.emit_scalar_operand(op);
+                    let ll_dst = llvm_type(dst_ty);
+                    let store_val = if ll_dst == "ptr" && val == "0" {
+                        "null"
+                    } else {
+                        val.as_str()
+                    };
                     let l = self.layout(dst_ty);
                     let _ = writeln!(
                         self.out,
                         "  store {} {}, ptr {}, align {}",
-                        llvm_type(dst_ty),
-                        val,
+                        ll_dst,
+                        store_val,
                         dst_ptr,
                         l.align
                     );
@@ -3973,6 +4164,16 @@ impl<'a> FnEmitter<'a> {
                     Type::I32 => format!("{}", *v as i32),
                     Type::I16 => format!("{}", *v as i16),
                     Type::I8 => format!("{}", *v as i8),
+                    Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Slice(_)) => {
+                        "zeroinitializer".to_string()
+                    }
+                    Type::Ref { .. } | Type::RawPtr { .. } | Type::Box(_) | Type::FnPtr { .. } => {
+                        if *v == 0 {
+                            "null".to_string()
+                        } else {
+                            format!("inttoptr (i64 {} to ptr)", v)
+                        }
+                    }
                     _ => format!("{}", v),
                 };
                 (s, ty.clone())
