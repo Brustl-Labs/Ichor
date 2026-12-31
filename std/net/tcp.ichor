@@ -240,13 +240,16 @@ fn tcp_accept_async(l: &TcpListener) -> TcpAcceptFuture {
 fn __poll_TcpAcceptFuture(f: &mut TcpAcceptFuture, waker: u64) -> i64 {
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            let slot = mem_alloc(8, 8);
-            mem_write_i64(slot, 0, -1);
-            let st = task_rt_io_op_poll(f.op_handle, slot);
-            let res = mem_read_i64(slot, 0);
-            mem_dealloc(slot, 8, 8);
-            if st == 1 && res >= 0 {
-                eco_tcp_close(res);
+            let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+            if st == 1 {
+                let slot = mem_alloc(8, 8);
+                mem_write_i64(slot, 0, -1);
+                let _ = task_rt_io_op_poll(f.op_handle, slot);
+                let res = mem_read_i64(slot, 0);
+                mem_dealloc(slot, 8, 8);
+                if res >= 0 {
+                    eco_tcp_close(res);
+                }
             }
             task_rt_io_op_destroy(f.op_handle);
             f.op_handle = 0 as u64;
@@ -314,13 +317,16 @@ fn tcp_connect_async(host: &Slice, port: i64) -> TcpConnectFuture {
 fn __poll_TcpConnectFuture(f: &mut TcpConnectFuture, waker: u64) -> i64 {
     if task_rt_current_cancelled() {
         if f.op_handle != (0 as u64) {
-            let slot = mem_alloc(8, 8);
-            mem_write_i64(slot, 0, -1);
-            let st = task_rt_io_op_poll(f.op_handle, slot);
-            let res = mem_read_i64(slot, 0);
-            mem_dealloc(slot, 8, 8);
-            if st == 1 && res >= 0 {
-                eco_tcp_close(res);
+            let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
+            if st == 1 {
+                let slot = mem_alloc(8, 8);
+                mem_write_i64(slot, 0, -1);
+                let _ = task_rt_io_op_poll(f.op_handle, slot);
+                let res = mem_read_i64(slot, 0);
+                mem_dealloc(slot, 8, 8);
+                if res >= 0 {
+                    eco_tcp_close(res);
+                }
             }
             task_rt_io_op_destroy(f.op_handle);
             f.op_handle = 0 as u64;
