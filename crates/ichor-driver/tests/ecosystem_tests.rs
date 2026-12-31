@@ -239,6 +239,17 @@ fn test_ecosystem_tcp_ipv4_ipv6_dns() {
 }
 
 #[test]
+fn test_ecosystem_tls_handshake_alpn_and_verification() {
+    let (code, stdout, stderr) = run_ichor_file("std/net/tls_test.ichor", 2);
+    assert_eq!(
+        code, 0,
+        "tls_test.ichor failed (code={}, stdout={}, stderr={})",
+        code, stdout, stderr
+    );
+    assert_eq!(stdout.trim(), "0");
+}
+
+#[test]
 fn test_ecosystem_http_loopback_client_server() {
     let (code, stdout, stderr) = run_ichor_file("std/net/http_test.ichor", 2);
     assert_eq!(

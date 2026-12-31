@@ -1737,13 +1737,13 @@ static inline int64_t ichor_reactor_try_ready_op(ichor_io_op_t* op, bool* again_
         }
         return (int64_t)cfd;
     } else if (op->op_kind == ICHOR_IO_OP_TCP_CONNECT) {
-        int so_err = 0;
-        socklen_t slen = sizeof(so_err);
         int cfd = op->fd;
         op->fd = -1;
         if (cfd < 0) {
             return -EBADF;
         }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
         if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0) {
             int e = errno;
             close(cfd);
@@ -2045,7 +2045,7 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
                     int cfd = op->fd;
                     op->fd = -1;
                     if (cfd < 0) {
-                        final_res = -EBADF;
+                        final_res = (res < 0) ? (int64_t)res : -EBADF;
                     } else if (res < 0) {
                         close(cfd);
                         final_res = (int64_t)res;
@@ -2125,17 +2125,14 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
                 }
             }
             ichor_io_op_t* rearm_list = NULL;
+            ichor_io_op_t* cancelled_list = NULL;
             while (ready_list) {
                 ichor_io_op_t* cur = ready_list;
                 ready_list = cur->next;
                 cur->next = NULL;
                 if (atomic_load_explicit(&cur->state, memory_order_acquire) == ICHOR_IO_STATE_CANCELLED) {
-                    if (cur->op_kind == ICHOR_IO_OP_TCP_CONNECT && cur->fd >= 0) {
-                        close(cur->fd);
-                        cur->fd = -1;
-                    }
-                    atomic_fetch_sub_explicit(&r->active_ops, 1, memory_order_acq_rel);
-                    ichor_io_op_release(cur);
+                    cur->next = cancelled_list;
+                    cancelled_list = cur;
                     continue;
                 }
                 bool again = false;
@@ -2156,6 +2153,17 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
                 r->poll_head = cur;
             }
             ichor_reactor_epoll_update_fd(r, fd, true);
+            while (cancelled_list) {
+                ichor_io_op_t* cur = cancelled_list;
+                cancelled_list = cur->next;
+                cur->next = NULL;
+                if (cur->op_kind == ICHOR_IO_OP_TCP_CONNECT && cur->fd >= 0) {
+                    close(cur->fd);
+                    cur->fd = -1;
+                }
+                atomic_fetch_sub_explicit(&r->active_ops, 1, memory_order_acq_rel);
+                ichor_io_op_release(cur);
+            }
         }
         ichor_reactor_fire_timers(r, NULL);
         return;
@@ -2212,8 +2220,13 @@ static inline void ichor_reactor_poll(ichor_reactor_t* r, int64_t max_wait_ns) {
                     op->next = r->poll_head;
                     r->poll_head = op;
                 } else {
+                    int e = errno;
+                    if (op->op_kind == ICHOR_IO_OP_TCP_CONNECT && op->fd >= 0) {
+                        close(op->fd);
+                        op->fd = -1;
+                    }
                     atomic_fetch_sub_explicit(&r->active_ops, 1, memory_order_acq_rel);
-                    ichor_io_op_complete(op, -(int64_t)errno);
+                    ichor_io_op_complete(op, -(int64_t)e);
                     ichor_io_op_release(op);
                 }
             } else {
@@ -4162,15 +4175,25 @@ ICHOR_RT_API int64_t ichor_task_rt_io_op_poll(uint64_t op_h, uint64_t out_res_pt
     return 0; /* Pending */
 }
 
-ICHOR_RT_API void ichor_task_rt_io_op_destroy(uint64_t op_h) {
-    if (!op_h) return;
+ICHOR_RT_API void ichor_task_rt_io_op_destroy_owned(uint64_t op_h, int64_t owned_fd, uint64_t owned_buf) {
+    if (!op_h) {
+        if (owned_fd >= 0) close((int)owned_fd);
+        if (owned_buf != 0) free((void*)(uintptr_t)owned_buf);
+        return;
+    }
     ichor_io_op_t* op = (ichor_io_op_t*)(uintptr_t)op_h;
+    if (owned_fd >= 0) {
+        atomic_store_explicit(&op->owned_fd, (int32_t)owned_fd, memory_order_release);
+    }
+    if (owned_buf != 0) {
+        atomic_store_explicit(&op->owned_buf, (uintptr_t)owned_buf, memory_order_release);
+    }
+    ichor_worker_t* w = op->owner_worker;
     int32_t exp = ICHOR_IO_STATE_PENDING;
     if (atomic_compare_exchange_strong_explicit(
             &op->state, &exp, ICHOR_IO_STATE_CANCELLED,
             memory_order_acq_rel, memory_order_acquire)) {
-        ichor_worker_t* w = op->owner_worker;
-        if (w) {
+        if (w && w->reactor.backend != ICHOR_REACTOR_NONE) {
             ichor_reactor_t* r = &w->reactor;
 #if defined(__linux__)
             if (r->backend == ICHOR_REACTOR_URING && op->op_kind != ICHOR_IO_OP_TIMER) {
@@ -4185,55 +4208,26 @@ ICHOR_RT_API void ichor_task_rt_io_op_destroy(uint64_t op_h) {
                     r->cancel_tail = op;
                 }
                 pthread_mutex_unlock(&r->mu);
-                if (w != ichor_tls_worker) {
-                    ichor_worker_unpark(w);
-                } else {
-                    ichor_reactor_poll(r, 0);
-                }
-            } else if (r->backend != ICHOR_REACTOR_NONE) {
-                if (w != ichor_tls_worker) {
-                    ichor_worker_unpark(w);
-                } else {
-                    ichor_reactor_poll(r, 0);
-                }
-            }
-#else
-            if (r->backend != ICHOR_REACTOR_NONE) {
-                if (w != ichor_tls_worker) {
-                    ichor_worker_unpark(w);
-                } else {
-                    ichor_reactor_poll(r, 0);
-                }
             }
 #endif
+            if (w != ichor_tls_worker) {
+                ichor_worker_unpark(w);
+            } else {
+                ichor_reactor_poll(r, 0);
+            }
         }
     } else if (exp == ICHOR_IO_STATE_READY) {
         if ((op->op_kind == ICHOR_IO_OP_TCP_ACCEPT || op->op_kind == ICHOR_IO_OP_TCP_CONNECT) &&
             op->result >= 0 &&
             atomic_exchange_explicit(&op->result_taken, 1, memory_order_acq_rel) == 0) {
             close((int)op->result);
+            op->result = -1;
         }
     }
     ichor_io_op_release(op);
 }
 
-ICHOR_RT_API void ichor_task_rt_io_op_destroy_owned(uint64_t op_h, int64_t owned_fd, uint64_t owned_buf) {
-    if (!op_h) {
-        if (owned_fd >= 0) {
-            close((int)owned_fd);
-        }
-        if (owned_buf != 0) {
-            free((void*)(uintptr_t)owned_buf);
-        }
-        return;
-    }
-    ichor_io_op_t* op = (ichor_io_op_t*)(uintptr_t)op_h;
-    if (owned_fd >= 0) {
-        atomic_store_explicit(&op->owned_fd, (int32_t)owned_fd, memory_order_release);
-    }
-    if (owned_buf != 0) {
-        atomic_store_explicit(&op->owned_buf, (uintptr_t)owned_buf, memory_order_release);
-    }
-    ichor_task_rt_io_op_destroy(op_h);
+ICHOR_RT_API void ichor_task_rt_io_op_destroy(uint64_t op_h) {
+    ichor_task_rt_io_op_destroy_owned(op_h, -1, 0);
 }
 "#;

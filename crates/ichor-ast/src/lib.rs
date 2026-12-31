@@ -435,6 +435,7 @@ pub enum TypeExprKind {
     FnPtr {
         params: Vec<TypeExpr>,
         ret: Option<Box<TypeExpr>>,
+        is_unsafe: bool,
     },
     Ref {
         mutable: bool,

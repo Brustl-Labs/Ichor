@@ -1342,7 +1342,7 @@ fn collect_type_refs(ty: &TypeExpr, out: &mut HashSet<String>) {
         | TypeExprKind::Box(t)
         | TypeExprKind::Array { elem: t, .. }
         | TypeExprKind::Simd { elem: t, .. } => collect_type_refs(t, out),
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr { params, ret, .. } => {
             for p in params {
                 collect_type_refs(p, out);
             }

@@ -4754,6 +4754,8 @@ mod tests {
             params: vec![view_i64()],
             ret: Box::new(view_i64()),
             effects: vec![],
+            is_unsafe: false,
+            is_extern: false,
         };
         typed.functions.insert(
             "bad_call_expr".into(),

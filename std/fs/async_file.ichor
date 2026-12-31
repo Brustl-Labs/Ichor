@@ -190,7 +190,7 @@ fn __poll_FileReadAllFuture(f: &mut FileReadAllFuture, waker: u64) -> i64 {
                 f.fd = -1;
             }
             if f.buf != (0 as u64) {
-                // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing.
+                // SAFETY: `f.buf` was allocated via `mem_rt_alloc` and is cleared immediately after freeing with no active op.
                 unsafe { mem_rt_free(f.buf); }
                 f.buf = 0 as u64;
             }

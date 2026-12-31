@@ -1608,6 +1608,36 @@ impl<'a> Parser<'a> {
                     })
                 }
             }
+            TokenKind::Unsafe if self.peek_at(1).kind == TokenKind::Fn => {
+                self.bump();
+                self.bump();
+                self.expect(&TokenKind::LParen, "`(`")?;
+                self.grouping_depth += 1;
+                let mut params = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    params.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.grouping_depth = self.grouping_depth.saturating_sub(1);
+                let mut end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                let ret = if self.eat(&TokenKind::Arrow) {
+                    let r = self.parse_type()?;
+                    end = r.span;
+                    Some(Box::new(r))
+                } else {
+                    None
+                };
+                Ok(TypeExpr {
+                    kind: TypeExprKind::FnPtr {
+                        params,
+                        ret,
+                        is_unsafe: true,
+                    },
+                    span: tok.span.merge(end),
+                })
+            }
             TokenKind::Fn => {
                 self.bump();
                 self.expect(&TokenKind::LParen, "`(`")?;
@@ -1629,7 +1659,11 @@ impl<'a> Parser<'a> {
                     None
                 };
                 Ok(TypeExpr {
-                    kind: TypeExprKind::FnPtr { params, ret },
+                    kind: TypeExprKind::FnPtr {
+                        params,
+                        ret,
+                        is_unsafe: false,
+                    },
                     span: tok.span.merge(end),
                 })
             }

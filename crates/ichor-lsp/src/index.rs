@@ -401,11 +401,16 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             format!("({})", parts.join(", "))
         }
         TypeExprKind::Slice(inner) => format!("[{}]", format_type_expr(inner)),
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr {
+            params,
+            ret,
+            is_unsafe,
+        } => {
             let parts: Vec<String> = params.iter().map(format_type_expr).collect();
+            let prefix = if *is_unsafe { "unsafe " } else { "" };
             match ret {
-                Some(r) => format!("fn({}) -> {}", parts.join(", "), format_type_expr(r)),
-                None => format!("fn({})", parts.join(", ")),
+                Some(r) => format!("{}fn({}) -> {}", prefix, parts.join(", "), format_type_expr(r)),
+                None => format!("{}fn({})", prefix, parts.join(", ")),
             }
         }
         TypeExprKind::Error => "<error>".to_string(),
@@ -1373,7 +1378,7 @@ fn visit_type_expr(ty: &TypeExpr, uri: &str, typed: &TypedProgram, index: &mut F
                 visit_type_expr(e, uri, typed, index);
             }
         }
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr { params, ret, .. } => {
             for p in params {
                 visit_type_expr(p, uri, typed, index);
             }

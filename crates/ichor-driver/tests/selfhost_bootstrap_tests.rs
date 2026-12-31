@@ -1225,4 +1225,496 @@ if(!WebAssembly.validate(b))process.exit(2);
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_stage1_opt0_bootstrap_no_overflow_trap() {
+    let root = workspace_root();
+    let dir = fresh_temp_dir("bootstrap_opt0");
+    let compiler_entry = root.join("compiler/main.ichor");
+    let stage1 = dir.join("ichorc_stage1_opt0");
+    let stage2 = dir.join("ichorc_stage2_opt0");
+    let stage1_c = dir.join("stage1_opt0.c");
+    let stage2_c = dir.join("stage2_opt0.c");
+
+    // Stage 0 -> Stage 1 with --opt=0 (enables Stage 0 checked-overflow traps)
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(stage1.clone()),
+        cache_dir: None,
+        ..CompileOptions::default()
+    };
+    if let Err(diags) = compile_file(&compiler_entry, &opts) {
+        let content = fs::read_to_string(&compiler_entry).unwrap_or_default();
+        panic!(
+            "Stage 0 (--opt=0) failed to compile `{}`:\n{}",
+            compiler_entry.display(),
+            render_diagnostics(&compiler_entry.display().to_string(), &content, &diags)
+        );
+    }
+
+    // Stage 1 (--opt=0) -> Stage 2 (--opt=0) must not trap with SIGILL (132)
+    let s1_build = Command::new(&stage1)
+        .current_dir(&root)
+        .args(["build", "compiler/main.ichor", "--opt=0", "-o"])
+        .arg(&stage2)
+        .output_retry()
+        .expect("stage1 opt0 build stage2");
+    assert!(
+        s1_build.status.success(),
+        "Stage 1 (--opt=0) failed to build Stage 2 ({:?}):\n{}",
+        s1_build.status,
+        String::from_utf8_lossy(&s1_build.stderr)
+    );
+
+    // Fixed-point check: Stage 1 and Stage 2 emit identical C
+    let e1 = Command::new(&stage1)
+        .current_dir(&root)
+        .args(["build", "compiler/main.ichor", "--emit=c", "-o"])
+        .arg(&stage1_c)
+        .output_retry()
+        .expect("stage1 opt0 emit C");
+    assert!(
+        e1.status.success(),
+        "Stage 1 emit C failed: {}",
+        String::from_utf8_lossy(&e1.stderr)
+    );
+
+    let e2 = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "compiler/main.ichor", "--emit=c", "-o"])
+        .arg(&stage2_c)
+        .output_retry()
+        .expect("stage2 opt0 emit C");
+    assert!(
+        e2.status.success(),
+        "Stage 2 emit C failed: {}",
+        String::from_utf8_lossy(&e2.stderr)
+    );
+
+    let c1 = fs::read(&stage1_c).expect("read stage1_opt0.c");
+    let c2 = fs::read(&stage2_c).expect("read stage2_opt0.c");
+    assert_eq!(
+        c1, c2,
+        "Stage 1 and Stage 2 (--opt=0) must emit bit-for-bit identical C"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_incremental_build_cache_key_and_runtime_invalidation() {
+    let root = workspace_root();
+    let dir = fresh_temp_dir("inc_build_key");
+    let stage2 = build_stage2_in(&dir);
+    let cache_dir = dir.join("cache");
+    let cache_arg = format!("--cache-dir={}", cache_dir.display());
+
+    let src = dir.join("prog.ichor");
+    fs::write(
+        &src,
+        "fn main() -> i64 {\n    println_i64(42);\n    return 0;\n}\n",
+    )
+    .expect("write prog.ichor");
+
+    let out_shared = dir.join("shared_out");
+
+    // 1. Build with --backend=native -> cold miss -> warm hit
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let b1 = Command::new(&stage2)
+            .args(["build", "--backend=native", "--incremental", &cache_arg])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&out_shared)
+            .output_retry()
+            .expect("native cold");
+        assert!(
+            b1.status.success(),
+            "native cold failed: {}",
+            String::from_utf8_lossy(&b1.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&b1.stdout).contains("incremental cache hit"));
+
+        let b2 = Command::new(&stage2)
+            .args(["build", "--backend=native", "--incremental", &cache_arg])
+            .arg(&src)
+            .args(["-o"])
+            .arg(&out_shared)
+            .output_retry()
+            .expect("native warm");
+        assert!(b2.status.success());
+        assert!(
+            String::from_utf8_lossy(&b2.stdout).contains("incremental cache hit"),
+            "expected native warm cache hit, got: {}",
+            String::from_utf8_lossy(&b2.stdout)
+        );
+    }
+
+    // 2. Same input and same output path, switched to --backend=c --opt=0 -> MUST MISS
+    let c0 = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "--backend=c", "--opt=0", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&out_shared)
+        .output_retry()
+        .expect("c opt0");
+    assert!(
+        c0.status.success(),
+        "c opt0 failed: {}",
+        String::from_utf8_lossy(&c0.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&c0.stdout).contains("incremental cache hit"),
+        "switching backend to C must not hit native cache"
+    );
+
+    // 3. Switch --opt=0 -> --opt=2 -> MUST MISS, then repeat --opt=2 -> MUST HIT
+    let c2_cold = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "--backend=c", "--opt=2", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&out_shared)
+        .output_retry()
+        .expect("c opt2 cold");
+    assert!(c2_cold.status.success());
+    assert!(
+        !String::from_utf8_lossy(&c2_cold.stdout).contains("incremental cache hit"),
+        "changing --opt must invalidate incremental cache"
+    );
+
+    let c2_warm = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "--backend=c", "--opt=2", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&out_shared)
+        .output_retry()
+        .expect("c opt2 warm");
+    assert!(c2_warm.status.success());
+    assert!(
+        String::from_utf8_lossy(&c2_warm.stdout).contains("incremental cache hit"),
+        "repeated C --opt=2 build should hit cache, got: {}",
+        String::from_utf8_lossy(&c2_warm.stdout)
+    );
+
+    // 4. Switch to --backend=wasm with same output path -> MUST MISS and write valid .wasm
+    let w1 = Command::new(&stage2)
+        .args(["build", "--backend=wasm", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&out_shared)
+        .output_retry()
+        .expect("wasm cold");
+    assert!(
+        w1.status.success(),
+        "wasm cold failed: {}",
+        String::from_utf8_lossy(&w1.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&w1.stdout).contains("incremental cache hit"),
+        "switching to --backend=wasm must not hit C cache"
+    );
+    let wbytes = fs::read(&out_shared).expect("read shared_out as wasm");
+    assert!(
+        wbytes.starts_with(b"\0asm\x01\0\0\0"),
+        "expected valid wasm header after backend switch"
+    );
+
+    // 5. Default output paths (a.wasm / a.out) must participate in incremental cache
+    let default_work = dir.join("default_work");
+    fs::create_dir_all(&default_work).expect("mkdir default_work");
+    let def_w1 = Command::new(&stage2)
+        .current_dir(&default_work)
+        .args(["build", "--backend=wasm", "--incremental", &cache_arg])
+        .arg(&src)
+        .output_retry()
+        .expect("default a.wasm cold");
+    assert!(def_w1.status.success());
+    assert!(!String::from_utf8_lossy(&def_w1.stdout).contains("incremental cache hit"));
+    assert!(default_work.join("a.wasm").exists());
+
+    let def_w2 = Command::new(&stage2)
+        .current_dir(&default_work)
+        .args(["build", "--backend=wasm", "--incremental", &cache_arg])
+        .arg(&src)
+        .output_retry()
+        .expect("default a.wasm warm");
+    assert!(def_w2.status.success());
+    assert!(
+        String::from_utf8_lossy(&def_w2.stdout).contains("incremental cache hit"),
+        "default a.wasm build should hit cache on second run, got: {}",
+        String::from_utf8_lossy(&def_w2.stdout)
+    );
+
+    // 6. `--emit=c --incremental` without `-o` writes to stdout and must never skip
+    let emit_stdout_1 = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "--emit=c", "--incremental", &cache_arg])
+        .arg(&src)
+        .output_retry()
+        .expect("emit c stdout 1");
+    assert!(emit_stdout_1.status.success());
+    let s1_out = String::from_utf8_lossy(&emit_stdout_1.stdout);
+    assert!(s1_out.contains("ichor_fn_main") && !s1_out.contains("incremental cache hit"));
+
+    let emit_stdout_2 = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "--emit=c", "--incremental", &cache_arg])
+        .arg(&src)
+        .output_retry()
+        .expect("emit c stdout 2");
+    assert!(emit_stdout_2.status.success());
+    let s2_out = String::from_utf8_lossy(&emit_stdout_2.stdout);
+    assert!(
+        s2_out.contains("ichor_fn_main") && !s2_out.contains("incremental cache hit"),
+        "--emit=c without -o must always emit C to stdout, never cache-skip"
+    );
+
+    // 7. Modifying runtime/ichor_rt.c (via ICHOR_RUNTIME_C) must invalidate C backend cache
+    let rt_copy = dir.join("ichor_rt_copy.c");
+    fs::copy(root.join("runtime/ichor_rt.c"), &rt_copy).expect("copy ichor_rt.c");
+    let rt_out = dir.join("rt_bin");
+
+    let rt_b1 = Command::new(&stage2)
+        .env("ICHOR_RUNTIME_C", &rt_copy)
+        .args(["build", "--backend=c", "--opt=1", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&rt_out)
+        .output_retry()
+        .expect("rt cold");
+    assert!(
+        rt_b1.status.success(),
+        "rt cold failed: {}",
+        String::from_utf8_lossy(&rt_b1.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&rt_b1.stdout).contains("incremental cache hit"));
+
+    let rt_b2 = Command::new(&stage2)
+        .env("ICHOR_RUNTIME_C", &rt_copy)
+        .args(["build", "--backend=c", "--opt=1", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&rt_out)
+        .output_retry()
+        .expect("rt warm");
+    assert!(rt_b2.status.success());
+    assert!(
+        String::from_utf8_lossy(&rt_b2.stdout).contains("incremental cache hit"),
+        "expected cache hit when ichor_rt.c is unchanged"
+    );
+
+    // Append a comment to ichor_rt_copy.c -> must invalidate cache!
+    let mut rt_contents = fs::read_to_string(&rt_copy).expect("read rt_copy");
+    rt_contents.push_str("\n/* cache invalidation probe */\n");
+    fs::write(&rt_copy, rt_contents).expect("update rt_copy");
+
+    let rt_b3 = Command::new(&stage2)
+        .env("ICHOR_RUNTIME_C", &rt_copy)
+        .args(["build", "--backend=c", "--opt=1", "--incremental", &cache_arg])
+        .arg(&src)
+        .args(["-o"])
+        .arg(&rt_out)
+        .output_retry()
+        .expect("rt invalidated");
+    assert!(
+        rt_b3.status.success(),
+        "rt rebuild failed: {}",
+        String::from_utf8_lossy(&rt_b3.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&rt_b3.stdout).contains("incremental cache hit"),
+        "modifying runtime/ichor_rt.c must invalidate C backend incremental cache"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_compound_assign_eval_order_parity_across_stage0_c_elf64_wasm() {
+    let dir = fresh_temp_dir("compound_assign_order");
+    let stage2 = build_stage2_in(&dir);
+
+    let src_path = dir.join("compound_order.ichor");
+    let s0_bin = dir.join("compound_s0");
+    let c_bin = dir.join("compound_c");
+    let elf_bin = dir.join("compound_elf");
+    let wasm_bin = dir.join("compound.wasm");
+
+    fs::write(
+        &src_path,
+        r#"
+fn main() -> i64 {
+    let mut x = 10;
+    // SAFETY: local mutation test for compound assignment RHS-before-LHS order.
+    x += unsafe { x = 100; 5 };
+    println_i64(x);
+
+    let mut y = 10;
+    // SAFETY: local mutation test for non-commutative `-=`.
+    y -= unsafe { y = 100; 5 };
+    println_i64(y);
+
+    let mut z = 10;
+    // SAFETY: local mutation test for non-commutative `/=`.
+    z /= unsafe { z = 100; 5 };
+    println_i64(z);
+
+    let mut p = 2;
+    // SAFETY: local mutation test for `*=` with RHS side effect.
+    p *= unsafe { p = 7; 3 };
+    println_i64(p);
+
+    let mut n = 1;
+    // SAFETY: nested compound assignment inside RHS unsafe block.
+    n += unsafe { n += 10; 5 };
+    println_i64(n);
+
+    return 0;
+}
+"#,
+    )
+    .expect("write compound_order.ichor");
+
+    let expected = "105\n95\n20\n21\n16\n";
+
+    // 1. Stage 0 reference
+    compile_with_stage0(&src_path, &s0_bin);
+    let s0_run = Command::new(&s0_bin).output_retry().expect("run stage0");
+    assert!(s0_run.status.success(), "Stage 0 run failed: {:?}", s0_run.status);
+    assert_eq!(
+        String::from_utf8_lossy(&s0_run.stdout),
+        expected,
+        "Stage 0 compound assignment output mismatch"
+    );
+
+    // 2. Stage 2 C backend
+    let cb = Command::new(&stage2)
+        .args(["build", "--backend=c", "--opt=1"])
+        .arg(&src_path)
+        .args(["-o"])
+        .arg(&c_bin)
+        .output_retry()
+        .expect("build C");
+    assert!(
+        cb.status.success(),
+        "C build failed:\n{}",
+        String::from_utf8_lossy(&cb.stderr)
+    );
+    let crun = Command::new(&c_bin).output_retry().expect("run C");
+    assert!(crun.status.success(), "C run failed: {:?}", crun.status);
+    assert_eq!(
+        String::from_utf8_lossy(&crun.stdout),
+        expected,
+        "Stage 2 C backend compound assignment output must match Stage 0"
+    );
+
+    // 3. Stage 2 ELF64 backend
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let eb = Command::new(&stage2)
+            .args(["build", "--backend=native"])
+            .arg(&src_path)
+            .args(["-o"])
+            .arg(&elf_bin)
+            .output_retry()
+            .expect("build ELF64");
+        assert!(
+            eb.status.success(),
+            "ELF64 build failed:\n{}",
+            String::from_utf8_lossy(&eb.stderr)
+        );
+        let erun = Command::new(&elf_bin).output_retry().expect("run ELF64");
+        assert!(erun.status.success(), "ELF64 run failed: {:?}", erun.status);
+        assert_eq!(
+            String::from_utf8_lossy(&erun.stdout),
+            expected,
+            "Stage 2 ELF64 backend compound assignment output must match Stage 0"
+        );
+    }
+
+    // 4. Stage 2 Wasm backend (executed under Node WASI)
+    let wb = Command::new(&stage2)
+        .args(["build", "--backend=wasm"])
+        .arg(&src_path)
+        .args(["-o"])
+        .arg(&wasm_bin)
+        .output_retry()
+        .expect("build Wasm");
+    assert!(
+        wb.status.success(),
+        "Wasm build failed:\n{}",
+        String::from_utf8_lossy(&wb.stderr)
+    );
+    let wbytes = fs::read(&wasm_bin).expect("read compound.wasm");
+    assert!(wbytes.starts_with(b"\0asm\x01\0\0\0"));
+
+    if let Ok(node_check) = Command::new("node").arg("--version").output() {
+        if node_check.status.success() {
+            let wasm_path_js = serde_json_escape(&wasm_bin.display().to_string());
+            let wasi_script = format!(
+                r#"const fs=require('fs');
+const b=fs.readFileSync({wasm_path_js});
+if(!WebAssembly.validate(b))process.exit(2);
+(async()=>{{
+  let WASI=null;
+  try{{({{WASI}}=require('node:wasi'));}}catch{{}}
+  if(WASI){{
+    const wasi=new WASI({{version:'preview1',returnOnExit:true}});
+    const imports=typeof wasi.getImportObject==='function'?wasi.getImportObject():{{wasi_snapshot_preview1:wasi.wasiImport}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    wasi.start(instance);
+  }}else{{
+    let mem=null;
+    const imports={{wasi_snapshot_preview1:{{fd_write:(fd,iovs,iovs_len,nwritten)=>{{
+      const dv=new DataView(mem.buffer);
+      let total=0;
+      for(let i=0;i<iovs_len;i++){{
+        const ptr=dv.getUint32(iovs+i*8,true);
+        const len=dv.getUint32(iovs+i*8+4,true);
+        const bytes=new Uint8Array(mem.buffer,ptr,len);
+        if(fd===1)fs.writeSync(1,bytes);
+        else if(fd===2)fs.writeSync(2,bytes);
+        total+=len;
+      }}
+      dv.setUint32(nwritten,total,true);
+      return 0;
+    }}}}}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    mem=instance.exports.memory;
+    if(!mem||typeof instance.exports._start!=='function')process.exit(3);
+    instance.exports._start();
+  }}
+}})().catch(e=>{{console.error(e);process.exit(4);}});"#
+            );
+            let mut wrun = Command::new("node")
+                .args(["-e", &wasi_script])
+                .output()
+                .expect("run compound Wasm under WASI");
+            if !wrun.status.success() {
+                if let Ok(retry) = Command::new("node")
+                    .args(["--experimental-wasi-unstable-preview1", "-e", &wasi_script])
+                    .output()
+                {
+                    wrun = retry;
+                }
+            }
+            assert!(
+                wrun.status.success(),
+                "Wasm WASI run failed ({:?}):\n{}",
+                wrun.status.code(),
+                String::from_utf8_lossy(&wrun.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&wrun.stdout),
+                expected,
+                "Stage 2 Wasm backend compound assignment output must match Stage 0"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

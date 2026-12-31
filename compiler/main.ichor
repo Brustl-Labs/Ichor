@@ -180,6 +180,16 @@ fn main() -> i64 {
         return 1;
     }
 
+    // Resolve effective output path before incremental cache checks.
+    // `--emit=c` without `-o` writes to stdout and must never be skipped by the cache.
+    if !is_check && !emit_c_only && output_path.len == 0 {
+        if backend_mode == 2 {
+            bb_push_cstr(&mut output_path, "a.wasm");
+        } else {
+            bb_push_cstr(&mut output_path, "a.out");
+        }
+    }
+
     // Incremental fast path: skip unchanged compilations when cache is valid
     if incremental {
         let mut can_skip = false;
@@ -190,7 +200,20 @@ fn main() -> i64 {
                 can_skip = true;
             }
         } else if output_path.len > 0 && fs_exists(output_path.ptr, output_path.len) {
-            hit_mods = inc_check_manifest_hit(&cache_dir, &input_path, "build");
+            let mut rt_path = bb_new();
+            if backend_mode == 0 {
+                cg_resolve_rt_bridge_path(&mut rt_path);
+            }
+            hit_mods = inc_check_build_manifest_hit(
+                &cache_dir,
+                &input_path,
+                backend_mode,
+                emit_c_only,
+                opt_level,
+                &output_path,
+                &rt_path,
+            );
+            bb_free(rt_path);
             if hit_mods > 0 {
                 can_skip = true;
             }
@@ -274,7 +297,18 @@ fn main() -> i64 {
         let werr = fs_write_file(output_path.ptr, output_path.len, wasm_bytes.ptr, wasm_bytes.len);
         bb_free(wasm_bytes);
         if werr == 0 && incremental {
-            inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+            let empty_rt = bb_new();
+            inc_write_build_manifest(
+                &cache_dir,
+                &input_path,
+                backend_mode,
+                emit_c_only,
+                opt_level,
+                &output_path,
+                &empty_rt,
+                &loader,
+            );
+            bb_free(empty_rt);
         }
         loader_free(loader);
         ast_free(ast);
@@ -309,7 +343,18 @@ fn main() -> i64 {
         let eerr = codegen_write_elf64_bin(&elf_bytes, &output_path);
         bb_free(elf_bytes);
         if eerr == 0 && incremental {
-            inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+            let empty_rt = bb_new();
+            inc_write_build_manifest(
+                &cache_dir,
+                &input_path,
+                backend_mode,
+                emit_c_only,
+                opt_level,
+                &output_path,
+                &empty_rt,
+                &loader,
+            );
+            bb_free(empty_rt);
         }
         loader_free(loader);
         ast_free(ast);
@@ -328,7 +373,19 @@ fn main() -> i64 {
             let werr = fs_write_file(output_path.ptr, output_path.len, c_src.ptr, c_src.len);
             bb_free(c_src);
             if werr == 0 && incremental {
-                inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+                let mut rt_path = bb_new();
+                cg_resolve_rt_bridge_path(&mut rt_path);
+                inc_write_build_manifest(
+                    &cache_dir,
+                    &input_path,
+                    backend_mode,
+                    emit_c_only,
+                    opt_level,
+                    &output_path,
+                    &rt_path,
+                    &loader,
+                );
+                bb_free(rt_path);
             }
             loader_free(loader);
             bb_free(input_path);
@@ -356,7 +413,19 @@ fn main() -> i64 {
     let cerr = codegen_compile_c_to_bin(&c_src, &output_path, opt_level);
     bb_free(c_src);
     if cerr == 0 && incremental {
-        inc_write_manifest(&cache_dir, &input_path, "build", &loader);
+        let mut rt_path = bb_new();
+        cg_resolve_rt_bridge_path(&mut rt_path);
+        inc_write_build_manifest(
+            &cache_dir,
+            &input_path,
+            backend_mode,
+            emit_c_only,
+            opt_level,
+            &output_path,
+            &rt_path,
+            &loader,
+        );
+        bb_free(rt_path);
     }
     loader_free(loader);
     bb_free(input_path);

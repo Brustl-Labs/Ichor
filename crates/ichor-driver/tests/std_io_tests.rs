@@ -808,3 +808,505 @@ fn main() -> i64 {
     assert_eq!(stdout_e.trim(), "0");
 }
 
+fn run_ichor_source_with_env(
+    name: &str,
+    src: &str,
+    envs: &[(&str, &str)],
+) -> (i32, String, String) {
+    let root = workspace_root();
+    let id = IO_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_src = std::env::temp_dir().join(format!(
+        "ichor_io_src_{}_{}_{}.ichor",
+        name,
+        std::process::id(),
+        id
+    ));
+    let bin = std::env::temp_dir().join(format!(
+        "ichor_io_bin_{}_{}_{}",
+        name,
+        std::process::id(),
+        id
+    ));
+    std::fs::write(&tmp_src, src).expect("write temp ichor source");
+    std::env::set_var("ICHOR_STD_PATH", root.join("std"));
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 2,
+        emit: EmitKind::Binary,
+        output_path: Some(bin.clone()),
+        cache_dir: None,
+        sanitizer: SanitizerMode::AddressAndUndefined,
+        ..CompileOptions::default()
+    };
+
+    let compiled = match compile_file(&tmp_src, &opts) {
+        Ok(res) => res,
+        Err(diags) => {
+            let _ = std::fs::remove_file(&tmp_src);
+            panic!(
+                "failed to compile `{}` under ASan+UBSan:\n{}",
+                name,
+                render_diagnostics(name, src, &diags)
+            );
+        }
+    };
+    let _ = std::fs::remove_file(&tmp_src);
+    assert_eq!(
+        compiled.backend_used,
+        Some(Backend::C),
+        "sanitizer builds must route `{}` through Backend::C",
+        name
+    );
+
+    let mut cmd = Command::new(&bin);
+    cmd.env("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1:symbolize=1")
+        .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output_retry()
+        .expect("failed to run compiled async cancellation test binary");
+    let _ = std::fs::remove_file(&bin);
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        !stderr.contains("AddressSanitizer")
+            && !stderr.contains("LeakSanitizer")
+            && !stderr.contains("runtime error:"),
+        "sanitizer error in `{}`:\n{}",
+        name,
+        stderr
+    );
+    (code, stdout, stderr)
+}
+
+const ASYNC_IO_CANCEL_REGRESSION_SRC: &str = r#"
+import std::mem;
+import std::sys::ffi;
+import std::fs::file;
+import std::fs::async_file;
+import std::net::tcp;
+import std::tasks::cancel;
+import std::tasks::executor;
+
+fn probe_lowest_fd() -> i64 {
+    let p_ptr = cstr_ptr_u64("/dev/null");
+    let p_len = cstr_len("/dev/null");
+    // SAFETY: Valid constant path `/dev/null` for probing lowest free file descriptor.
+    let fd = unsafe { ichor_rt_open(p_ptr, p_len, fs_open_rdonly(), 0) };
+    if fd >= 0 {
+        // SAFETY: Closing descriptor opened immediately above.
+        unsafe { ichor_rt_close(fd); }
+    }
+    return fd;
+}
+
+fn cancel_file_read_worker(arg: u64) -> i64 {
+    let path_ptr = mem_read_u64(arg, 0);
+    let path_len = mem_read_i64(arg, 1);
+    let tok_h = mem_read_u64(arg, 2);
+
+    let mut f = fs_read_file_async(path_ptr, path_len);
+    let st1 = __poll_FileReadAllFuture(&mut f, 0 as u64);
+    if st1 == 0 {
+        task_rt_cancel_token_cancel(tok_h);
+        let st2 = __poll_FileReadAllFuture(&mut f, 0 as u64);
+        if st2 != 2 {
+            return -10;
+        }
+        return 1;
+    }
+    if st1 == 1 {
+        if f.__result.ptr != (0 as u64) {
+            fs_free_file_bytes(f.__result);
+        }
+        return 2;
+    }
+    return -11;
+}
+
+fn cancel_file_write_worker(arg: u64) -> i64 {
+    let path_ptr = mem_read_u64(arg, 0);
+    let path_len = mem_read_i64(arg, 1);
+    let wbuf = mem_read_u64(arg, 2);
+    let wlen = mem_read_i64(arg, 3);
+    let tok_h = mem_read_u64(arg, 4);
+
+    let mut f = fs_write_file_async(path_ptr, path_len, wbuf, wlen);
+    let st1 = __poll_FileWriteAllFuture(&mut f, 0 as u64);
+    if st1 == 0 {
+        task_rt_cancel_token_cancel(tok_h);
+        let st2 = __poll_FileWriteAllFuture(&mut f, 0 as u64);
+        if st2 != 2 {
+            return -20;
+        }
+        return 1;
+    }
+    if st1 == 1 {
+        return 2;
+    }
+    return -21;
+}
+
+fn cancel_tcp_accept_pending_worker(arg: u64) -> i64 {
+    let listen_fd = mem_read_i64(arg, 0);
+    let port = mem_read_i64(arg, 1);
+    let tok_h = mem_read_u64(arg, 2);
+    let l = TcpListener { fd: listen_fd, port: port, err: 0 };
+
+    let mut f = tcp_accept_async(&l);
+    let st1 = __poll_TcpAcceptFuture(&mut f, 0 as u64);
+    if st1 != 0 {
+        if f.__result.fd >= 0 {
+            tcp_stream_close(&mut f.__result);
+        }
+        return -30;
+    }
+    task_rt_cancel_token_cancel(tok_h);
+    let st2 = __poll_TcpAcceptFuture(&mut f, 0 as u64);
+    if st2 != 2 {
+        return -31;
+    }
+    return 1;
+}
+
+fn start_tcp_accept_op_worker(arg: u64) -> i64 {
+    let listen_fd = mem_read_i64(arg, 0);
+    let out_op_slot = mem_read_u64(arg, 1);
+    let op = task_rt_io_tcp_accept_start(listen_fd, 0 as u64);
+    mem_write_u64(out_op_slot, 0, op);
+    return 1;
+}
+
+fn cancel_ready_tcp_accept_worker(arg: u64) -> i64 {
+    let listen_fd = mem_read_i64(arg, 0);
+    let op_h = mem_read_u64(arg, 1);
+    let tok_h = mem_read_u64(arg, 2);
+    task_rt_cancel_token_cancel(tok_h);
+    let mut f = TcpAcceptFuture {
+        listen_fd: listen_fd,
+        op_handle: op_h,
+        __result: TcpStream { fd: -1, err: 0 },
+    };
+    let st = __poll_TcpAcceptFuture(&mut f, 0 as u64);
+    if st != 2 {
+        return -42;
+    }
+    return 1;
+}
+
+fn start_tcp_connect_op_worker(arg: u64) -> i64 {
+    let port = mem_read_i64(arg, 0);
+    let out_op_slot = mem_read_u64(arg, 1);
+    let op = task_rt_io_tcp_connect_loopback_start(port, 0 as u64);
+    mem_write_u64(out_op_slot, 0, op);
+    return 1;
+}
+
+fn cancel_ready_tcp_connect_worker(arg: u64) -> i64 {
+    let port = mem_read_i64(arg, 0);
+    let op_h = mem_read_u64(arg, 1);
+    let tok_h = mem_read_u64(arg, 2);
+    task_rt_cancel_token_cancel(tok_h);
+    let mut f = TcpConnectFuture {
+        host_ptr: 0 as u64,
+        host_len: 0,
+        port: port,
+        is_loopback: true,
+        op_handle: op_h,
+        __result: TcpStream { fd: -1, err: 0 },
+    };
+    let st = __poll_TcpConnectFuture(&mut f, 0 as u64);
+    if st != 2 {
+        return -50;
+    }
+    return 1;
+}
+
+fn submit_inflight_accept_for_shutdown(arg: u64) -> i64 {
+    let listen_fd = mem_read_i64(arg, 0);
+    let out_op_slot = mem_read_u64(arg, 1);
+    let op = task_rt_io_tcp_accept_start(listen_fd, 0 as u64);
+    mem_write_u64(out_op_slot, 0, op);
+    return 1;
+}
+
+fn main() {
+    let path_ptr = cstr_ptr_u64("/tmp/ichor_async_cancel_test.bin");
+    let path_len = cstr_len("/tmp/ichor_async_cancel_test.bin");
+    let wpath_ptr = cstr_ptr_u64("/tmp/ichor_async_cancel_write_test.bin");
+    let wpath_len = cstr_len("/tmp/ichor_async_cancel_write_test.bin");
+
+    // Prepare a 256 KiB test payload file for async read/write cancellation tests.
+    let buf_len = 262144;
+    let payload = mem_alloc(buf_len, 8);
+    let mut bi = 0;
+    while bi < buf_len {
+        mem_write_u8(payload, bi, 65);
+        bi += 1;
+    }
+    let wrc = fs_write_file(path_ptr, path_len, payload, buf_len);
+    if wrc != 0 {
+        mem_dealloc(payload, buf_len, 8);
+        println_i64(-1);
+        return;
+    }
+
+    let fd_before = probe_lowest_fd();
+    let exec = executor_new(2);
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        executor_destroy(exec);
+        mem_dealloc(payload, buf_len, 8);
+        fs_remove(path_ptr, path_len);
+        println_i64(-2);
+        return;
+    }
+    let port = tcp_listener_port(&listener);
+
+    // 1. Cancel in-flight async file reads (24 iterations)
+    let mut i = 0;
+    while i < 24 {
+        let tok = cancel_token_new();
+        let arg = mem_alloc(3 * 8, 8);
+        mem_write_u64(arg, 0, path_ptr);
+        mem_write_i64(arg, 1, path_len);
+        mem_write_u64(arg, 2, tok.handle);
+        let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_file_read_worker), arg, &tok);
+        let rc = task_join(&h);
+        task_handle_free(h);
+        cancel_token_free(tok);
+        mem_dealloc(arg, 3 * 8, 8);
+        if rc < 0 {
+            tcp_listener_close(&mut listener);
+            executor_destroy(exec);
+            mem_dealloc(payload, buf_len, 8);
+            fs_remove(path_ptr, path_len);
+            println_i64(rc);
+            return;
+        }
+        i += 1;
+    }
+
+    // 2. Cancel in-flight async file writes (24 iterations)
+    i = 0;
+    while i < 24 {
+        let tok = cancel_token_new();
+        let arg = mem_alloc(5 * 8, 8);
+        mem_write_u64(arg, 0, wpath_ptr);
+        mem_write_i64(arg, 1, wpath_len);
+        mem_write_u64(arg, 2, payload);
+        mem_write_i64(arg, 3, buf_len);
+        mem_write_u64(arg, 4, tok.handle);
+        let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_file_write_worker), arg, &tok);
+        let rc = task_join(&h);
+        task_handle_free(h);
+        cancel_token_free(tok);
+        mem_dealloc(arg, 5 * 8, 8);
+        if rc < 0 {
+            tcp_listener_close(&mut listener);
+            executor_destroy(exec);
+            mem_dealloc(payload, buf_len, 8);
+            fs_remove(path_ptr, path_len);
+            fs_remove(wpath_ptr, wpath_len);
+            println_i64(rc);
+            return;
+        }
+        i += 1;
+    }
+
+    // 3a. Cancel pending async TCP accepts (24 iterations)
+    i = 0;
+    while i < 24 {
+        let tok = cancel_token_new();
+        let arg = mem_alloc(3 * 8, 8);
+        mem_write_i64(arg, 0, listener.fd);
+        mem_write_i64(arg, 1, port);
+        mem_write_u64(arg, 2, tok.handle);
+        let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_tcp_accept_pending_worker), arg, &tok);
+        let rc = task_join(&h);
+        task_handle_free(h);
+        cancel_token_free(tok);
+        mem_dealloc(arg, 3 * 8, 8);
+        if rc < 0 {
+            tcp_listener_close(&mut listener);
+            executor_destroy(exec);
+            mem_dealloc(payload, buf_len, 8);
+            fs_remove(path_ptr, path_len);
+            fs_remove(wpath_ptr, wpath_len);
+            println_i64(rc);
+            return;
+        }
+        i += 1;
+    }
+
+    // 3b. Cancel ready-before-cancel async TCP accepts (16 iterations)
+    i = 0;
+    while i < 16 {
+        let op_slot = mem_alloc(8, 8);
+        mem_write_u64(op_slot, 0, 0 as u64);
+        let sarg = mem_alloc(2 * 8, 8);
+        mem_write_i64(sarg, 0, listener.fd);
+        mem_write_u64(sarg, 1, op_slot);
+        let sh = executor_spawn(&exec, fn_addr(start_tcp_accept_op_worker), sarg);
+        let _ = task_join(&sh);
+        task_handle_free(sh);
+        mem_dealloc(sarg, 2 * 8, 8);
+        let op_h = mem_read_u64(op_slot, 0);
+        mem_dealloc(op_slot, 8, 8);
+
+        let mut cli = tcp_connect_loopback(port);
+        let mut spins = 0;
+        while task_rt_io_op_poll(op_h, 0 as u64) == 0 && spins < 5000 {
+            sync_sleep_ns(100000);
+            spins += 1;
+        }
+
+        let tok = cancel_token_new();
+        let arg = mem_alloc(3 * 8, 8);
+        mem_write_i64(arg, 0, listener.fd);
+        mem_write_u64(arg, 1, op_h);
+        mem_write_u64(arg, 2, tok.handle);
+        let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_ready_tcp_accept_worker), arg, &tok);
+        let rc = task_join(&h);
+        task_handle_free(h);
+        cancel_token_free(tok);
+        mem_dealloc(arg, 3 * 8, 8);
+        tcp_stream_close(&mut cli);
+        if rc < 0 {
+            tcp_listener_close(&mut listener);
+            executor_destroy(exec);
+            mem_dealloc(payload, buf_len, 8);
+            fs_remove(path_ptr, path_len);
+            fs_remove(wpath_ptr, wpath_len);
+            println_i64(rc);
+            return;
+        }
+        i += 1;
+    }
+
+    // 4. Cancel async TCP connects (16 iterations) and drain accepted server sockets
+    i = 0;
+    while i < 16 {
+        let op_slot = mem_alloc(8, 8);
+        mem_write_u64(op_slot, 0, 0 as u64);
+        let sarg = mem_alloc(2 * 8, 8);
+        mem_write_i64(sarg, 0, port);
+        mem_write_u64(sarg, 1, op_slot);
+        let sh = executor_spawn(&exec, fn_addr(start_tcp_connect_op_worker), sarg);
+        let _ = task_join(&sh);
+        task_handle_free(sh);
+        mem_dealloc(sarg, 2 * 8, 8);
+        let op_h = mem_read_u64(op_slot, 0);
+        mem_dealloc(op_slot, 8, 8);
+
+        let mut spins = 0;
+        while task_rt_io_op_poll(op_h, 0 as u64) == 0 && spins < 5000 {
+            sync_sleep_ns(100000);
+            spins += 1;
+        }
+
+        let tok = cancel_token_new();
+        let arg = mem_alloc(3 * 8, 8);
+        mem_write_i64(arg, 0, port);
+        mem_write_u64(arg, 1, op_h);
+        mem_write_u64(arg, 2, tok.handle);
+        let h = executor_spawn_with_cancel(&exec, fn_addr(cancel_ready_tcp_connect_worker), arg, &tok);
+        let rc = task_join(&h);
+        task_handle_free(h);
+        cancel_token_free(tok);
+        mem_dealloc(arg, 3 * 8, 8);
+        let mut srv_s = tcp_accept(&listener);
+        if tcp_stream_is_ok(&srv_s) {
+            tcp_stream_close(&mut srv_s);
+        }
+        if rc < 0 {
+            tcp_listener_close(&mut listener);
+            executor_destroy(exec);
+            mem_dealloc(payload, buf_len, 8);
+            fs_remove(path_ptr, path_len);
+            fs_remove(wpath_ptr, wpath_len);
+            println_i64(rc);
+            return;
+        }
+        i += 1;
+    }
+
+    // 5. Leave an in-flight io_uring/epoll accept op active across executor_destroy to verify zero leaks on shutdown
+    let op_slot = mem_alloc(8, 8);
+    mem_write_u64(op_slot, 0, 0 as u64);
+    let sarg = mem_alloc(2 * 8, 8);
+    mem_write_i64(sarg, 0, listener.fd);
+    mem_write_u64(sarg, 1, op_slot);
+    let sh = executor_spawn(&exec, fn_addr(submit_inflight_accept_for_shutdown), sarg);
+    let _ = task_join(&sh);
+    task_handle_free(sh);
+    mem_dealloc(sarg, 2 * 8, 8);
+    let inflight_op = mem_read_u64(op_slot, 0);
+    mem_dealloc(op_slot, 8, 8);
+
+    // Destroy executor while `inflight_op` is still tracked in io_uring/epoll.
+    executor_destroy(exec);
+    if inflight_op != (0 as u64) {
+        task_rt_io_op_destroy(inflight_op);
+    }
+    tcp_listener_close(&mut listener);
+    mem_dealloc(payload, buf_len, 8);
+    fs_remove(path_ptr, path_len);
+    fs_remove(wpath_ptr, wpath_len);
+
+    // Verify no file descriptors or sockets were leaked.
+    let fd_after = probe_lowest_fd();
+    if fd_after > fd_before {
+        println_i64(-(1000 + (fd_after - fd_before)));
+        return;
+    }
+    println_i64(0);
+}
+"#;
+
+#[test]
+fn test_async_io_cancel_and_reactor_shutdown_uring_asan_lsan() {
+    let (code, stdout, stderr) = run_ichor_source_with_env(
+        "async_io_cancel_uring",
+        ASYNC_IO_CANCEL_REGRESSION_SRC,
+        &[],
+    );
+    assert_eq!(
+        code, 0,
+        "async_io_cancel_uring failed (code={}, stdout={}, stderr={})",
+        code, stdout, stderr
+    );
+    assert_eq!(
+        stdout.trim(),
+        "0",
+        "expected 0 from async_io_cancel_uring, got stdout=`{}` stderr=`{}`",
+        stdout,
+        stderr
+    );
+}
+
+#[test]
+fn test_async_io_cancel_and_reactor_shutdown_fallback_asan_lsan() {
+    let (code, stdout, stderr) = run_ichor_source_with_env(
+        "async_io_cancel_fallback",
+        ASYNC_IO_CANCEL_REGRESSION_SRC,
+        &[("ICHOR_DISABLE_IO_URING", "1")],
+    );
+    assert_eq!(
+        code, 0,
+        "async_io_cancel_fallback failed (code={}, stdout={}, stderr={})",
+        code, stdout, stderr
+    );
+    assert_eq!(
+        stdout.trim(),
+        "0",
+        "expected 0 from async_io_cancel_fallback, got stdout=`{}` stderr=`{}`",
+        stdout,
+        stderr
+    );
+}

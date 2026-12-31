@@ -1064,6 +1064,8 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
             params: vec![Type::I64],
             ret: Box::new(Type::I64),
             effects: Vec::new(),
+            is_unsafe: false,
+            is_extern: false,
         },
     );
     expr_types.insert((ichor_ast::ModuleId::ROOT, ichor_ast::LocalExprId(2)), Type::I64);

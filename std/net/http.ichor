@@ -10,6 +10,7 @@ import std::bytes::cursor;
 import std::bytes::bytes;
 import std::encoding::json;
 import std::net::tcp;
+import std::net::tls;
 import std::time;
 
 // HTTP Method constants
@@ -1826,6 +1827,529 @@ fn http_client_send_request(
     }
     let wire = bytes_mut_as_slice(&out.buf);
     let sent = tcp_write_all(stream, &wire);
+    bytes_mut_free(out.buf);
+    return sent;
+}
+
+// ============================================================================
+// Unified NetStream (TCP / TLS) Sync & Non-Blocking Async HTTP/1.1 Transport
+// ============================================================================
+
+fn http_read_message_core_net(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    req_method: i64,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+) -> i64 {
+    if max_header_bytes <= 0 || max_body_bytes < 0 {
+        return -22;
+    }
+    let mut hdr_end = -1;
+    let mut scan_pos = 0;
+    let mut is_chunked = false;
+    let mut read_until_eof = false;
+    let mut total_target = -1;
+
+    while true {
+        let cur_slice = bytes_mut_as_slice(&*dst);
+        if hdr_end < 0 {
+            hdr_end = http_find_header_end_from(&cur_slice, scan_pos);
+            if hdr_end < 0 {
+                if cur_slice.len > max_header_bytes {
+                    return -1;
+                }
+                if cur_slice.len > 3 {
+                    scan_pos = cur_slice.len - 3;
+                }
+            } else {
+                if hdr_end + 4 > max_header_bytes {
+                    return -1;
+                }
+                let head = slice_subslice(&cur_slice, 0, hdr_end + 2);
+                let mut hcur = cursor_new(head);
+                let first_line_res = cursor_take_line_crlf(&mut hcur);
+                if !first_line_res.found {
+                    return -1;
+                }
+                let fl = first_line_res.slice;
+                let hdrs = cursor_remaining_slice(&hcur);
+                if !http_validate_headers(&hdrs) {
+                    return -1;
+                }
+                let mut is_response = false;
+                let mut resp_ver = 0;
+                if fl.len >= 12 {
+                    let head8 = slice_subslice(&fl, 0, 8);
+                    resp_ver = http_is_valid_version(&head8);
+                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                        is_response = true;
+                    }
+                }
+                if is_response {
+                    let after_ver = slice_subslice(&fl, 9, fl.len);
+                    let sp2 = slice_find_byte(&after_ver, 32);
+                    let mut code_end = after_ver.len;
+                    if sp2.found {
+                        code_end = sp2.value;
+                    }
+                    let code_slice = slice_subslice(&after_ver, 0, code_end);
+                    let code_opt = http_parse_strict_nonneg_dec(&code_slice);
+                    if !code_opt.found || code_opt.value < 100 || code_opt.value > 599 {
+                        return -1;
+                    }
+                    if req_method == http_method_head() || http_status_has_no_body(code_opt.value) {
+                        total_target = hdr_end + 4;
+                    } else {
+                        let te_state = http_analyze_transfer_encoding(&hdrs);
+                        if te_state < 0 {
+                            return -1;
+                        }
+                        let cl = http_extract_content_length(&hdrs);
+                        if cl < 0 {
+                            return -1;
+                        }
+                        if te_state == 1 {
+                            is_chunked = true;
+                        } else if http_has_content_length(&hdrs) {
+                            if cl > max_body_bytes {
+                                return -1;
+                            }
+                            total_target = hdr_end + 4 + cl;
+                        } else if !http_should_keep_alive(&hdrs, resp_ver == 11) || te_state == 2 {
+                            read_until_eof = true;
+                        } else {
+                            total_target = hdr_end + 4;
+                        }
+                    }
+                } else {
+                    let mut req_ver = 0;
+                    if fl.len >= 8 {
+                        let tail8 = slice_subslice(&fl, fl.len - 8, fl.len);
+                        req_ver = http_is_valid_version(&tail8);
+                    }
+                    if req_ver == 0 {
+                        return -1;
+                    }
+                    if !http_validate_request_host(&hdrs, req_ver) {
+                        return -1;
+                    }
+                    let te_state = http_analyze_transfer_encoding(&hdrs);
+                    if te_state < 0 || te_state == 2 {
+                        return -1;
+                    }
+                    let cl = http_extract_content_length(&hdrs);
+                    if cl < 0 {
+                        return -1;
+                    }
+                    if te_state == 1 {
+                        is_chunked = true;
+                    } else {
+                        if cl > max_body_bytes {
+                            return -1;
+                        }
+                        total_target = hdr_end + 4 + cl;
+                    }
+                }
+            }
+        }
+
+        if hdr_end >= 0 {
+            if read_until_eof {
+                let body_len = cur_slice.len - (hdr_end + 4);
+                if body_len > max_body_bytes {
+                    return -1;
+                }
+            } else if !is_chunked {
+                if cur_slice.len >= total_target {
+                    return total_target;
+                }
+            } else {
+                let body_start = hdr_end + 4;
+                let rem_body = slice_subslice(&cur_slice, body_start, cur_slice.len);
+                let ch_len = http_scan_chunked_body(&rem_body, max_body_bytes);
+                if ch_len < 0 {
+                    return -1;
+                }
+                if ch_len > 0 {
+                    return body_start + ch_len;
+                }
+                if rem_body.len > max_body_bytes + 65536 {
+                    return -1;
+                }
+            }
+        }
+
+        let n = net_stream_read_chunk(stream, &mut *dst, 4096);
+        if n < 0 {
+            return n;
+        }
+        if n == 0 {
+            if hdr_end >= 0 && read_until_eof {
+                let final_len = bytes_mut_len(&*dst);
+                if final_len - (hdr_end + 4) > max_body_bytes {
+                    return -1;
+                }
+                return final_len;
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+fn http_read_message_net(stream: &NetStream, dst: &mut BytesMut) -> i64 {
+    return http_read_message_core_net(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        http_default_max_header_bytes(),
+        http_default_max_body_bytes(),
+    );
+}
+
+fn http_server_send_json_net(stream: &NetStream, status: i64, json_body: &Slice) -> i64 {
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    http_put_json_content_type_slice(&mut ct_buf.buf);
+    let ct = bytes_mut_as_slice(&ct_buf.buf);
+    let mut out = bytes_mut_with_capacity(256 + json_body.len);
+    let wrc = http_write_response(&mut out.buf, status, &ct, json_body);
+    if wrc != 0 {
+        bytes_mut_free(out.buf);
+        bytes_mut_free(ct_buf.buf);
+        return -1;
+    }
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = net_stream_write_all(stream, &wire);
+    bytes_mut_free(out.buf);
+    bytes_mut_free(ct_buf.buf);
+    return sent;
+}
+
+fn http_client_send_request_net(
+    stream: &NetStream,
+    method: i64,
+    path: &Slice,
+    host: &Slice,
+    content_type: &Slice,
+    body: &Slice,
+) -> i64 {
+    let mut out = bytes_mut_with_capacity(256 + body.len);
+    let wrc = http_write_request(&mut out.buf, method, path, host, content_type, body);
+    if wrc != 0 {
+        bytes_mut_free(out.buf);
+        return -1;
+    }
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = net_stream_write_all(stream, &wire);
+    bytes_mut_free(out.buf);
+    return sent;
+}
+
+async fn http_read_message_core_async(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    req_method: i64,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+) -> i64 {
+    if max_header_bytes <= 0 || max_body_bytes < 0 {
+        return -22;
+    }
+    let mut hdr_end = -1;
+    let mut scan_pos = 0;
+    let mut is_chunked = false;
+    let mut read_until_eof = false;
+    let mut total_target = -1;
+
+    while true {
+        let cur_slice = bytes_mut_as_slice(&*dst);
+        if hdr_end < 0 {
+            hdr_end = http_find_header_end_from(&cur_slice, scan_pos);
+            if hdr_end < 0 {
+                if cur_slice.len > max_header_bytes {
+                    return -1;
+                }
+                if cur_slice.len > 3 {
+                    scan_pos = cur_slice.len - 3;
+                }
+            } else {
+                if hdr_end + 4 > max_header_bytes {
+                    return -1;
+                }
+                let head = slice_subslice(&cur_slice, 0, hdr_end + 2);
+                let mut hcur = cursor_new(head);
+                let first_line_res = cursor_take_line_crlf(&mut hcur);
+                if !first_line_res.found {
+                    return -1;
+                }
+                let fl = first_line_res.slice;
+                let hdrs = cursor_remaining_slice(&hcur);
+                if !http_validate_headers(&hdrs) {
+                    return -1;
+                }
+                let mut is_response = false;
+                let mut resp_ver = 0;
+                if fl.len >= 12 {
+                    let head8 = slice_subslice(&fl, 0, 8);
+                    resp_ver = http_is_valid_version(&head8);
+                    if resp_ver != 0 && buf_read_u8(fl.ptr, 8) == 32 {
+                        is_response = true;
+                    }
+                }
+                if is_response {
+                    let after_ver = slice_subslice(&fl, 9, fl.len);
+                    let sp2 = slice_find_byte(&after_ver, 32);
+                    let mut code_end = after_ver.len;
+                    if sp2.found {
+                        code_end = sp2.value;
+                    }
+                    let code_slice = slice_subslice(&after_ver, 0, code_end);
+                    let code_opt = http_parse_strict_nonneg_dec(&code_slice);
+                    if !code_opt.found || code_opt.value < 100 || code_opt.value > 599 {
+                        return -1;
+                    }
+                    if req_method == http_method_head() || http_status_has_no_body(code_opt.value) {
+                        total_target = hdr_end + 4;
+                    } else {
+                        let te_state = http_analyze_transfer_encoding(&hdrs);
+                        if te_state < 0 {
+                            return -1;
+                        }
+                        let cl = http_extract_content_length(&hdrs);
+                        if cl < 0 {
+                            return -1;
+                        }
+                        if te_state == 1 {
+                            is_chunked = true;
+                        } else if http_has_content_length(&hdrs) {
+                            if cl > max_body_bytes {
+                                return -1;
+                            }
+                            total_target = hdr_end + 4 + cl;
+                        } else if !http_should_keep_alive(&hdrs, resp_ver == 11) || te_state == 2 {
+                            read_until_eof = true;
+                        } else {
+                            total_target = hdr_end + 4;
+                        }
+                    }
+                } else {
+                    let mut req_ver = 0;
+                    if fl.len >= 8 {
+                        let tail8 = slice_subslice(&fl, fl.len - 8, fl.len);
+                        req_ver = http_is_valid_version(&tail8);
+                    }
+                    if req_ver == 0 {
+                        return -1;
+                    }
+                    if !http_validate_request_host(&hdrs, req_ver) {
+                        return -1;
+                    }
+                    let te_state = http_analyze_transfer_encoding(&hdrs);
+                    if te_state < 0 || te_state == 2 {
+                        return -1;
+                    }
+                    let cl = http_extract_content_length(&hdrs);
+                    if cl < 0 {
+                        return -1;
+                    }
+                    if te_state == 1 {
+                        is_chunked = true;
+                    } else {
+                        if cl > max_body_bytes {
+                            return -1;
+                        }
+                        total_target = hdr_end + 4 + cl;
+                    }
+                }
+            }
+        }
+
+        if hdr_end >= 0 {
+            if read_until_eof {
+                let body_len = cur_slice.len - (hdr_end + 4);
+                if body_len > max_body_bytes {
+                    return -1;
+                }
+            } else if !is_chunked {
+                if cur_slice.len >= total_target {
+                    return total_target;
+                }
+            } else {
+                let body_start = hdr_end + 4;
+                let rem_body = slice_subslice(&cur_slice, body_start, cur_slice.len);
+                let ch_len = http_scan_chunked_body(&rem_body, max_body_bytes);
+                if ch_len < 0 {
+                    return -1;
+                }
+                if ch_len > 0 {
+                    return body_start + ch_len;
+                }
+                if rem_body.len > max_body_bytes + 65536 {
+                    return -1;
+                }
+            }
+        }
+
+        let n = await net_stream_read_async(stream, &mut *dst, 4096);
+        if n < 0 {
+            return n;
+        }
+        if n == 0 {
+            if hdr_end >= 0 && read_until_eof {
+                let final_len = bytes_mut_len(&*dst);
+                if final_len - (hdr_end + 4) > max_body_bytes {
+                    return -1;
+                }
+                return final_len;
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+async fn http_read_message_limited_async(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+) -> i64 {
+    return await http_read_message_core_async(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        max_header_bytes,
+        max_body_bytes,
+    );
+}
+
+async fn http_read_message_async(stream: &NetStream, dst: &mut BytesMut) -> i64 {
+    return await http_read_message_limited_async(
+        stream,
+        &mut *dst,
+        http_default_max_header_bytes(),
+        http_default_max_body_bytes(),
+    );
+}
+
+async fn http_conn_read_response_async(
+    conn: &mut HttpConn,
+    stream: &NetStream,
+    req_method: i64,
+    msg_out: &mut BytesMut,
+) -> i64 {
+    bytes_mut_clear(&mut *msg_out);
+    if conn.closed || !conn.keep_alive {
+        return 0;
+    }
+    if bytes_mut_len(&conn.rx_buf) == 0 {
+        let first_n = await net_stream_read_async(stream, &mut conn.rx_buf, 4096);
+        if first_n == 0 {
+            conn.closed = true;
+            return 0;
+        }
+        if first_n < 0 {
+            conn.closed = true;
+            return first_n;
+        }
+    }
+    let max_hdr = conn.max_header_bytes;
+    let max_body = conn.max_body_bytes;
+    let msg_len = await http_read_message_core_async(
+        stream,
+        &mut conn.rx_buf,
+        req_method,
+        max_hdr,
+        max_body,
+    );
+    if msg_len <= 0 {
+        conn.closed = true;
+        return msg_len;
+    }
+    let full = bytes_mut_as_slice(&conn.rx_buf);
+    let msg_slice = slice_subslice(&full, 0, msg_len);
+    if bytes_mut_put_slice(&mut *msg_out, &msg_slice) != 0 {
+        conn.closed = true;
+        return -12;
+    }
+    let hdr_end = http_find_header_end(&msg_slice);
+    if hdr_end >= 0 {
+        let head = slice_subslice(&msg_slice, 0, hdr_end + 2);
+        let mut hcur = cursor_new(head);
+        let fl_res = cursor_take_line_crlf(&mut hcur);
+        let mut is_11 = true;
+        if fl_res.found {
+            let fl = fl_res.slice;
+            if fl.len >= 8 {
+                let tail8 = slice_subslice(&fl, fl.len - 8, fl.len);
+                let head8 = slice_subslice(&fl, 0, 8);
+                let vt = http_is_valid_version(&tail8);
+                let vh = http_is_valid_version(&head8);
+                if vt == 10 || vh == 10 {
+                    is_11 = false;
+                }
+            }
+        }
+        let hdrs = cursor_remaining_slice(&hcur);
+        conn.keep_alive = http_should_keep_alive(&hdrs, is_11);
+    }
+    let rem_len = full.len - msg_len;
+    if rem_len > 0 {
+        buf_copy_bytes(conn.rx_buf.ptr, conn.rx_buf.ptr + (msg_len as u64), rem_len);
+    }
+    bytes_mut_set_len(&mut conn.rx_buf, rem_len);
+    conn.messages_read += 1;
+    return msg_len;
+}
+
+async fn http_conn_read_message_async(
+    conn: &mut HttpConn,
+    stream: &NetStream,
+    msg_out: &mut BytesMut,
+) -> i64 {
+    return await http_conn_read_response_async(
+        &mut *conn,
+        stream,
+        http_method_unknown(),
+        &mut *msg_out
+    );
+}
+
+async fn http_server_send_json_async(stream: &NetStream, status: i64, json_body: &Slice) -> i64 {
+    let mut ct_buf = bytes_mut_with_capacity(24);
+    http_put_json_content_type_slice(&mut ct_buf.buf);
+    let ct = bytes_mut_as_slice(&ct_buf.buf);
+    let mut out = bytes_mut_with_capacity(256 + json_body.len);
+    let wrc = http_write_response(&mut out.buf, status, &ct, json_body);
+    if wrc != 0 {
+        bytes_mut_free(out.buf);
+        bytes_mut_free(ct_buf.buf);
+        return -1;
+    }
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = await net_stream_write_all_async(stream, &wire);
+    bytes_mut_free(out.buf);
+    bytes_mut_free(ct_buf.buf);
+    return sent;
+}
+
+async fn http_client_send_request_async(
+    stream: &NetStream,
+    method: i64,
+    path: &Slice,
+    host: &Slice,
+    content_type: &Slice,
+    body: &Slice,
+) -> i64 {
+    let mut out = bytes_mut_with_capacity(256 + body.len);
+    let wrc = http_write_request(&mut out.buf, method, path, host, content_type, body);
+    if wrc != 0 {
+        bytes_mut_free(out.buf);
+        return -1;
+    }
+    let wire = bytes_mut_as_slice(&out.buf);
+    let sent = await net_stream_write_all_async(stream, &wire);
     bytes_mut_free(out.buf);
     return sent;
 }

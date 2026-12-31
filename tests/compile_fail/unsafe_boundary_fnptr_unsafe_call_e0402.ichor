@@ -1,0 +1,13 @@
+// category: unsafe-boundary
+// description: Calling an unsafe fn indirectly through a function pointer outside an unsafe block
+// expect-error: E0402
+// expect-substring: unsafe
+
+unsafe fn danger(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn main() -> i64 {
+    let f = danger;
+    return f(41);
+}

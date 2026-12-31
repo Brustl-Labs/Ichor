@@ -10,7 +10,10 @@ import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::bytes;
 import std::encoding::json;
+import std::sync;
+import std::tasks;
 import std::net::tcp;
+import std::net::tls;
 import std::net::http;
 
 fn test_http_loopback_roundtrip() -> i64 {
@@ -690,6 +693,218 @@ fn test_http_bodyless_and_eof_responses() -> i64 {
     return 0;
 }
 
+fn http_test_cert_pem() -> Slice {
+    let p = cstr_ptr_u64("-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUcQoGDvRhhcFkLtVm7CHyjGOg90wwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIzMTA1MjgwOVoYDzIxMjYxMjA3\nMDUyODA5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAATXr+fQ6nv3JBAQKYF/dMwF+OrVGDVwfK7aeatbmHVi772GRFnWaMRY\n64h1W5gr3VQkvtVL+ytqZ2FmCJRg1iQqo28wbTAdBgNVHQ4EFgQU8ku1Z3t3DYvK\nry0PeEEJKL7pVUkwHwYDVR0jBBgwFoAU8ku1Z3t3DYvKry0PeEEJKL7pVUkwDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhALexH7ILaO4wNvvuEq44KjUFuTlogVWvCOIudalELRKeAiEA\n/smeSTIhpzvEn5UnTLCq3F6ZDsYCY4YWuN9CmEYfcW4=\n-----END CERTIFICATE-----\n");
+    let n = cstr_len("-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUcQoGDvRhhcFkLtVm7CHyjGOg90wwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIzMTA1MjgwOVoYDzIxMjYxMjA3\nMDUyODA5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAATXr+fQ6nv3JBAQKYF/dMwF+OrVGDVwfK7aeatbmHVi772GRFnWaMRY\n64h1W5gr3VQkvtVL+ytqZ2FmCJRg1iQqo28wbTAdBgNVHQ4EFgQU8ku1Z3t3DYvK\nry0PeEEJKL7pVUkwHwYDVR0jBBgwFoAU8ku1Z3t3DYvKry0PeEEJKL7pVUkwDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhALexH7ILaO4wNvvuEq44KjUFuTlogVWvCOIudalELRKeAiEA\n/smeSTIhpzvEn5UnTLCq3F6ZDsYCY4YWuN9CmEYfcW4=\n-----END CERTIFICATE-----\n");
+    return slice_from_raw(p, n);
+}
+
+fn http_test_key_pem() -> Slice {
+    let p = cstr_ptr_u64("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgS4fguNEy+lQo/Gt7\nYaETafquKYnG+yZ+5RPG5N6jslWhRANCAATXr+fQ6nv3JBAQKYF/dMwF+OrVGDVw\nfK7aeatbmHVi772GRFnWaMRY64h1W5gr3VQkvtVL+ytqZ2FmCJRg1iQq\n-----END PRIVATE KEY-----\n");
+    let n = cstr_len("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgS4fguNEy+lQo/Gt7\nYaETafquKYnG+yZ+5RPG5N6jslWhRANCAATXr+fQ6nv3JBAQKYF/dMwF+OrVGDVw\nfK7aeatbmHVi772GRFnWaMRY64h1W5gr3VQkvtVL+ytqZ2FmCJRg1iQq\n-----END PRIVATE KEY-----\n");
+    return slice_from_raw(p, n);
+}
+
+struct HttpAsyncArg {
+    fd: i64,
+    port: i64,
+    use_tls: bool,
+    cfg_handle: u64,
+    out_atom: u64,
+}
+
+async fn http_async_server_task(arg: &HttpAsyncArg) -> i64 {
+    let l = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let tcp = await tcp_accept_async(&l);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -1, ordering_release());
+        return -1;
+    }
+    let mut stream = net_stream_from_tcp(TcpStream { fd: -1, err: -1 });
+    if arg.use_tls {
+        let srv_cfg = TlsConfig { handle: arg.cfg_handle, is_server: true, err: 0 };
+        let tls = await tls_accept_async(tcp, &srv_cfg);
+        stream = net_stream_from_tls(tls);
+    } else {
+        stream = net_stream_from_tcp(tcp);
+    }
+    if !net_stream_is_ok(&stream) {
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -2, ordering_release());
+        return -2;
+    }
+    let mut conn = http_conn_new();
+    let mut msg = bytes_mut_with_capacity(512);
+    let rlen = await http_conn_read_message_async(&mut conn, &stream, &mut msg.buf);
+    if rlen <= 0 {
+        bytes_mut_free(msg.buf);
+        http_conn_free(conn);
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -3, ordering_release());
+        return -3;
+    }
+    let raw = bytes_mut_as_slice(&msg.buf);
+    let req = http_parse_request(&raw);
+    let exp_path = slice_from_raw(cstr_ptr_u64("/async/ping"), cstr_len("/async/ping"));
+    if !http_route_matches(&req, http_method_post(), &exp_path) {
+        bytes_mut_free(msg.buf);
+        http_conn_free(conn);
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -4, ordering_release());
+        return -4;
+    }
+    let k_val = slice_from_raw(cstr_ptr_u64("val"), cstr_len("val"));
+    let mut rj = json_writer_new(64);
+    json_begin_object(&mut rj);
+    json_put_key(&mut rj, &k_val);
+    json_put_i64(&mut rj, 42);
+    json_end_object(&mut rj);
+    let resp_body = json_writer_as_slice(&rj);
+    let sent = await http_server_send_json_async(&stream, http_status_ok(), &resp_body);
+    json_writer_free(rj);
+    bytes_mut_free(msg.buf);
+    http_conn_free(conn);
+    await net_stream_close_async(&mut stream);
+    if sent <= 0 {
+        sync_atomic_store(arg.out_atom, -5, ordering_release());
+        return -5;
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+async fn http_async_client_task(arg: &HttpAsyncArg) -> i64 {
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -10, ordering_release());
+        return -10;
+    }
+    let mut stream = net_stream_from_tcp(TcpStream { fd: -1, err: -1 });
+    if arg.use_tls {
+        let cli_cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+        let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+        let tls = await tls_connect_async(tcp, &cli_cfg, &sni);
+        stream = net_stream_from_tls(tls);
+    } else {
+        stream = net_stream_from_tcp(tcp);
+    }
+    if !net_stream_is_ok(&stream) {
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -11, ordering_release());
+        return -11;
+    }
+    let path = slice_from_raw(cstr_ptr_u64("/async/ping"), cstr_len("/async/ping"));
+    let host = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let ct = slice_from_raw(cstr_ptr_u64("application/json"), cstr_len("application/json"));
+    let k_ping = slice_from_raw(cstr_ptr_u64("ping"), cstr_len("ping"));
+    let mut qj = json_writer_new(32);
+    json_begin_object(&mut qj);
+    json_put_key(&mut qj, &k_ping);
+    json_put_i64(&mut qj, 1);
+    json_end_object(&mut qj);
+    let body = json_writer_as_slice(&qj);
+    let sent = await http_client_send_request_async(
+        &stream,
+        http_method_post(),
+        &path,
+        &host,
+        &ct,
+        &body
+    );
+    json_writer_free(qj);
+    if sent <= 0 {
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -12, ordering_release());
+        return -12;
+    }
+    let mut rx = bytes_mut_with_capacity(512);
+    let rlen = await http_read_message_async(&stream, &mut rx.buf);
+    if rlen <= 0 {
+        bytes_mut_free(rx.buf);
+        await net_stream_close_async(&mut stream);
+        sync_atomic_store(arg.out_atom, -13, ordering_release());
+        return -13;
+    }
+    let raw = bytes_mut_as_slice(&rx.buf);
+    let resp = http_parse_response(&raw);
+    let k_val = slice_from_raw(cstr_ptr_u64("val"), cstr_len("val"));
+    let vf = json_find_field(&resp.body, &k_val);
+    let vo = slice_parse_i64(&vf.raw);
+    let ok = resp.valid && resp.status_code == 200 && vf.found && vo.found && vo.value == 42;
+    bytes_mut_free(rx.buf);
+    await net_stream_close_async(&mut stream);
+    if !ok {
+        sync_atomic_store(arg.out_atom, -14, ordering_release());
+        return -14;
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+fn test_http_and_https_async() -> i64 {
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) { return 701; }
+    let port = tcp_listener_port(&listener);
+
+    // 1. Plaintext async HTTP/1.1 client + server concurrently in a single scope
+    let s1 = sync_atomic_create(0);
+    let c1 = sync_atomic_create(0);
+    let s1_arg = HttpAsyncArg { fd: listener.fd, port: port, use_tls: false, cfg_handle: 0 as u64, out_atom: s1 };
+    let c1_arg = HttpAsyncArg { fd: -1, port: port, use_tls: false, cfg_handle: 0 as u64, out_atom: c1 };
+    scope {
+        spawn_scoped(http_async_server_task, &s1_arg);
+        spawn_scoped(http_async_client_task, &c1_arg);
+    }
+    let sr1 = sync_atomic_load(s1, ordering_acquire());
+    let cr1 = sync_atomic_load(c1, ordering_acquire());
+    sync_atomic_destroy(s1);
+    sync_atomic_destroy(c1);
+    if sr1 != 1 || cr1 != 1 {
+        tcp_listener_close(&mut listener);
+        return 702;
+    }
+
+    // 2. Async HTTPS (TLS 1.3 + ALPN http/1.1 + SNI localhost) concurrently in a single scope
+    if tls_is_available() {
+        let cert_pem = http_test_cert_pem();
+        let key_pem = http_test_key_pem();
+        let alpn = slice_from_raw(cstr_ptr_u64("http/1.1"), cstr_len("http/1.1"));
+
+        let mut srv_cfg = tls_config_server();
+        let mut cli_cfg = tls_config_client();
+        if !tls_config_is_ok(&srv_cfg) || !tls_config_is_ok(&cli_cfg) {
+            tcp_listener_close(&mut listener);
+            return 703;
+        }
+        if tls_config_load_cert_key_pem(&mut srv_cfg, &cert_pem, &key_pem) != 0 { return 704; }
+        if tls_config_set_alpn(&mut srv_cfg, &alpn) != 0 { return 705; }
+        if tls_config_load_ca_pem(&mut cli_cfg, &cert_pem) != 0 { return 706; }
+        if tls_config_set_alpn(&mut cli_cfg, &alpn) != 0 { return 707; }
+
+        let s2 = sync_atomic_create(0);
+        let c2 = sync_atomic_create(0);
+        let s2_arg = HttpAsyncArg { fd: listener.fd, port: port, use_tls: true, cfg_handle: srv_cfg.handle, out_atom: s2 };
+        let c2_arg = HttpAsyncArg { fd: -1, port: port, use_tls: true, cfg_handle: cli_cfg.handle, out_atom: c2 };
+        scope {
+            spawn_scoped(http_async_server_task, &s2_arg);
+            spawn_scoped(http_async_client_task, &c2_arg);
+        }
+        let sr2 = sync_atomic_load(s2, ordering_acquire());
+        let cr2 = sync_atomic_load(c2, ordering_acquire());
+        sync_atomic_destroy(s2);
+        sync_atomic_destroy(c2);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        if sr2 != 1 || cr2 != 1 {
+            tcp_listener_close(&mut listener);
+            return 708;
+        }
+    }
+
+    tcp_listener_close(&mut listener);
+    return 0;
+}
+
 fn main() {
     let r1 = test_http_loopback_roundtrip();
     if r1 != 0 { println_i64(r1); return; }
@@ -702,5 +917,7 @@ fn main() {
     let r5 = test_http_rfc9112_smuggling_rejections();
     if r5 != 0 { println_i64(r5); return; }
     let r6 = test_http_bodyless_and_eof_responses();
-    println_i64(r6);
+    if r6 != 0 { println_i64(r6); return; }
+    let r7 = test_http_and_https_async();
+    println_i64(r7);
 }
