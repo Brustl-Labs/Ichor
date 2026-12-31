@@ -750,7 +750,7 @@ def run_benchmark_manifest(
     return report, exit_code
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Manifest-driven ABBA benchmark runner with SHA-256/CRC-32 parity gate"
     )
@@ -790,10 +790,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--noise-margin-pct",
         type=float,
         default=0.0,
-        help="Extra noise margin (%) added to suite max_regression_pct for shared CI runners",
+        help="Extra noise margin (%%) added to suite max_regression_pct for shared CI runners",
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Write JSON report to file")
     parser.add_argument("--md-out", type=Path, default=None, help="Write Markdown report to file")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     comps = [c.strip() for c in args.competitors.split(",") if c.strip()]
