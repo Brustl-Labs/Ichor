@@ -2804,6 +2804,9 @@ fn compile_single_module_object(
         effects: typed_skeleton.effects.clone(),
         effect_impls: typed_skeleton.effect_impls.clone(),
         fn_needs: typed_skeleton.fn_needs.clone(),
+        fn_fails: typed_skeleton.fn_fails.clone(),
+        fails_result_enums: typed_skeleton.fails_result_enums.clone(),
+        try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
     };
 
     let t_mir = Instant::now();
@@ -2943,6 +2946,9 @@ fn compile_single_module_native(
         effects: typed_skeleton.effects.clone(),
         effect_impls: typed_skeleton.effect_impls.clone(),
         fn_needs: typed_skeleton.fn_needs.clone(),
+        fn_fails: typed_skeleton.fn_fails.clone(),
+        fails_result_enums: typed_skeleton.fails_result_enums.clone(),
+        try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
     };
 
     let t_mir = Instant::now();

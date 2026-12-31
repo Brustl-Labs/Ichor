@@ -937,10 +937,19 @@ fn mangle_effect_spec(fn_name: &str, handler_tuple: &[(String, String)]) -> Stri
     s
 }
 
+#[derive(Clone)]
+struct TryCatchTarget {
+    catch_bb: BlockId,
+    err_local: LocalId,
+    err_ty: Type,
+    scope_depth: usize,
+}
+
 struct MirBuilder<'a> {
     typed: &'a TypedProgram,
     layouts: &'a HashMap<String, StructLayout>,
     return_type: Type,
+    fails_result_enum: Option<String>,
     locals: Vec<LocalDecl>,
     blocks: Vec<BasicBlock>,
     current_bb: BlockId,
@@ -951,6 +960,8 @@ struct MirBuilder<'a> {
     /// Explicit runtime drop-flag tree per droppable local
     local_drops: HashMap<LocalId, DropNode>,
     loop_stack: Vec<LoopTargets>,
+    /// Active `try`/`catch` handlers for `?` error propagation.
+    try_catch_stack: Vec<TryCatchTarget>,
     /// Active structured concurrency scopes: `(scope_drop_depth, scope_handle_local)`.
     scope_joins: Vec<(usize, LocalId)>,
     /// Lexical stack of active effect handlers from `provide` blocks or hidden parameters.
@@ -978,10 +989,15 @@ fn lower_fn_specialized(
     layouts: &HashMap<String, StructLayout>,
 ) -> (MirFunction, Vec<EffectSpecRequest>) {
     let sig = &typed.functions[&f.name];
+    let fails_result_enum = match &sig.return_type {
+        Type::Enum(en) if typed.fails_result_enums.contains_key(en) => Some(en.clone()),
+        _ => None,
+    };
     let mut b = MirBuilder {
         typed,
         layouts,
         return_type: sig.return_type.clone(),
+        fails_result_enum,
         locals: Vec::new(),
         blocks: Vec::new(),
         current_bb: 0,
@@ -989,6 +1005,7 @@ fn lower_fn_specialized(
         scope_drops: vec![Vec::new()],
         local_drops: HashMap::new(),
         loop_stack: Vec::new(),
+        try_catch_stack: Vec::new(),
         scope_joins: Vec::new(),
         active_handlers: vec![HashMap::new()],
         pending_specs: Vec::new(),
@@ -1035,13 +1052,19 @@ fn lower_fn_specialized(
 
     let tail_val = b.lower_block(&f.body);
     if !b.is_current_terminated() {
-        b.emit_drops_from_depth(0);
-        if let Some(val) = tail_val {
-            b.terminate(Terminator::Return(Some(val)));
-        } else if sig.return_type == Type::Unit {
-            b.terminate(Terminator::Return(None));
+        if b.fails_result_enum.is_some() {
+            let wrapped = b.wrap_return_value(tail_val);
+            b.emit_drops_from_depth(0);
+            b.terminate(Terminator::Return(wrapped));
         } else {
-            b.terminate(Terminator::Unreachable);
+            b.emit_drops_from_depth(0);
+            if let Some(val) = tail_val {
+                b.terminate(Terminator::Return(Some(val)));
+            } else if sig.return_type == Type::Unit {
+                b.terminate(Terminator::Return(None));
+            } else {
+                b.terminate(Terminator::Unreachable);
+            }
         }
     }
 
@@ -1641,8 +1664,9 @@ impl<'a> MirBuilder<'a> {
             }
             StmtKind::Return(opt_expr) => {
                 let val = opt_expr.as_ref().map(|e| self.lower_expr(e));
+                let ret_val = self.wrap_return_value(val);
                 self.emit_drops_from_depth(0);
-                self.terminate(Terminator::Return(val));
+                self.terminate(Terminator::Return(ret_val));
             }
             StmtKind::Break => {
                 if let Some(lt) = self.loop_stack.last() {
@@ -3030,12 +3054,73 @@ impl<'a> MirBuilder<'a> {
             }
             ExprKind::TryCatch {
                 try_block,
+                catch_pat,
                 catch_block,
-                ..
             } => {
-                let v = self.lower_block(try_block);
-                self.lower_block(catch_block);
-                v.unwrap_or(Operand::Unit)
+                let err_ty = self
+                    .typed
+                    .try_catch_err_types
+                    .get(&expr.key())
+                    .cloned()
+                    .unwrap_or(Type::Unit);
+                let err_local = self.alloc_temp(err_ty.clone());
+                let res_local = if ty != Type::Unit && ty != Type::Never {
+                    Some(self.alloc_temp(ty.clone()))
+                } else {
+                    None
+                };
+                let catch_bb = self.new_block();
+                let merge_bb = self.new_block();
+                let scope_depth = self.scope_drops.len();
+
+                self.try_catch_stack.push(TryCatchTarget {
+                    catch_bb,
+                    err_local,
+                    err_ty: err_ty.clone(),
+                    scope_depth,
+                });
+                let try_val = self.lower_block(try_block);
+                self.try_catch_stack.pop();
+
+                if !self.is_current_terminated() {
+                    if let Some(rl) = res_local {
+                        let v = try_val.unwrap_or(Operand::Unit);
+                        self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(v)));
+                    }
+                    self.terminate(Terminator::Goto(merge_bb));
+                }
+
+                self.current_bb = catch_bb;
+                self.scopes.push(HashMap::new());
+                self.scope_drops.push(Vec::new());
+                self.bind_catch_pattern(catch_pat, err_local, &err_ty);
+                let catch_val = self.lower_block(catch_block);
+                if !self.is_current_terminated() {
+                    if let Some(rl) = res_local {
+                        let v = catch_val.unwrap_or(Operand::Unit);
+                        self.push_stmt(MirStmt::Assign(Place::Local(rl), Rvalue::Use(v)));
+                    }
+                    let popped_drops = self.scope_drops.pop().unwrap_or_default();
+                    for lid in popped_drops.into_iter().rev() {
+                        self.emit_drop_for_local(lid);
+                    }
+                    self.scopes.pop();
+                    self.terminate(Terminator::Goto(merge_bb));
+                } else {
+                    self.scope_drops.pop();
+                    self.scopes.pop();
+                }
+
+                self.current_bb = merge_bb;
+                if let Some(rl) = res_local {
+                    if ty.is_copy() {
+                        Operand::Copy(Place::Local(rl))
+                    } else {
+                        Operand::Move(rl)
+                    }
+                } else {
+                    Operand::Unit
+                }
             }
             ExprKind::Provide { bindings, body } => {
                 self.scopes.push(HashMap::new());
@@ -3452,6 +3537,137 @@ impl<'a> MirBuilder<'a> {
         Operand::Copy(Place::Local(cmp))
     }
 
+    fn wrap_return_value(&mut self, val: Option<Operand>) -> Option<Operand> {
+        if let Some(res_en) = self.fails_result_enum.clone() {
+            let ok_fields_empty = self
+                .typed
+                .enums
+                .get(&res_en)
+                .and_then(|ei| ei.variants.iter().find(|v| v.name == "Ok"))
+                .map(|v| v.fields.is_empty())
+                .unwrap_or(true);
+            let payload = if ok_fields_empty {
+                Vec::new()
+            } else {
+                vec![val.unwrap_or(Operand::Unit)]
+            };
+            Some(self.build_enum_value(&res_en, "Ok", payload))
+        } else {
+            val
+        }
+    }
+
+    fn bind_catch_pattern(&mut self, pat: &Pattern, err_local: LocalId, err_ty: &Type) {
+        if let PatternKind::Binding { name, .. } = &pat.kind {
+            if *err_ty == Type::Unit {
+                let lid = self.alloc_local(name.clone(), Type::Unit);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), lid);
+                }
+            } else {
+                let lid = self.alloc_local(name.clone(), normalize_mir_type(err_ty));
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(lid),
+                    Rvalue::Use(Operand::Copy(Place::Local(err_local))),
+                ));
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), lid);
+                }
+                let scope_idx = self.scope_drops.len().saturating_sub(1);
+                self.register_droppable_local(lid, err_ty, scope_idx);
+            }
+        }
+    }
+
+    fn coerce_error_payload(
+        &mut self,
+        extracted: Option<(Operand, Type)>,
+        target_err_ty: &Type,
+    ) -> Operand {
+        if *target_err_ty == Type::Unit {
+            return Operand::Unit;
+        }
+        let Some((op, src_ty)) = extracted else {
+            return self.zero_operand_for_type(target_err_ty);
+        };
+        if normalize_mir_type(&src_ty) == normalize_mir_type(target_err_ty) {
+            return op;
+        }
+        let Type::Enum(ref target_en) = *target_err_ty else {
+            return op;
+        };
+        let Some(target_info) = self.typed.enums.get(target_en).cloned() else {
+            return op;
+        };
+        // Case A: src_ty is a single error type that matches one variant of target_en
+        let norm_src = normalize_mir_type(&src_ty);
+        if let Some(tv) = target_info.variants.iter().find(|v| {
+            v.fields
+                .first()
+                .map(|(_, ft)| normalize_mir_type(ft) == norm_src)
+                .unwrap_or(false)
+        }) {
+            return self.build_enum_value(target_en, &tv.name, vec![op]);
+        }
+        // Case B: src_ty is a narrower __FailsUnion_* enum being widened into target_en
+        if let Type::Enum(ref src_en) = src_ty {
+            if src_en.starts_with("__FailsUnion_") {
+                if let Some(src_info) = self.typed.enums.get(src_en).cloned() {
+                    let src_lid = self.alloc_temp(src_ty.clone());
+                    self.push_stmt(MirStmt::Assign(Place::Local(src_lid), Rvalue::Use(op)));
+                    let out_lid = self.alloc_temp(target_err_ty.clone());
+                    let done_bb = self.new_block();
+                    for sv in &src_info.variants {
+                        let is_sv = self.emit_tag_eq(src_lid, src_en, sv.tag);
+                        let match_bb = self.new_block();
+                        let next_bb = self.new_block();
+                        self.terminate(Terminator::Branch {
+                            cond: is_sv,
+                            then_bb: match_bb,
+                            else_bb: next_bb,
+                        });
+                        self.current_bb = match_bb;
+                        if let Some((_, sv_fty)) = sv.fields.first() {
+                            let sv_val = self.alloc_temp(sv_fty.clone());
+                            self.push_stmt(MirStmt::Assign(
+                                Place::Local(sv_val),
+                                Rvalue::Use(Operand::Copy(Place::Field {
+                                    base: Box::new(Place::Local(src_lid)),
+                                    struct_name: src_en.clone(),
+                                    field: format!("_v{}_0", sv.tag),
+                                    through_ptr: false,
+                                })),
+                            ));
+                            let norm_sv = normalize_mir_type(sv_fty);
+                            if let Some(tv) = target_info.variants.iter().find(|v| {
+                                v.fields
+                                    .first()
+                                    .map(|(_, ft)| normalize_mir_type(ft) == norm_sv)
+                                    .unwrap_or(false)
+                            }) {
+                                let widened = self.build_enum_value(
+                                    target_en,
+                                    &tv.name,
+                                    vec![Operand::Copy(Place::Local(sv_val))],
+                                );
+                                self.push_stmt(MirStmt::Assign(
+                                    Place::Local(out_lid),
+                                    Rvalue::Use(widened),
+                                ));
+                            }
+                        }
+                        self.terminate(Terminator::Goto(done_bb));
+                        self.current_bb = next_bb;
+                    }
+                    self.terminate(Terminator::Unreachable);
+                    self.current_bb = done_bb;
+                    return Operand::Copy(Place::Local(out_lid));
+                }
+            }
+        }
+        op
+    }
+
     fn lower_try(&mut self, inner: &Expr, unwrapped_ty: &Type) -> Operand {
         let inner_ty = self
             .typed
@@ -3507,14 +3723,10 @@ impl<'a> MirBuilder<'a> {
             else_bb: err_bb,
         });
 
-        // Early-return error branch
+        // Error propagation branch
         self.current_bb = err_bb;
-        let ret_en = match &self.return_type {
-            Type::Enum(en) | Type::Struct(en) => en.clone(),
-            _ => inner_en.clone(),
-        };
-        let err_ret_op = if let Some(ety) = err_field_ty {
-            let err_val = self.alloc_temp(ety);
+        let extracted_err = if let Some(ety) = err_field_ty {
+            let err_val = self.alloc_temp(ety.clone());
             self.push_stmt(MirStmt::Assign(
                 Place::Local(err_val),
                 Rvalue::Use(Operand::Copy(Place::Field {
@@ -3524,12 +3736,42 @@ impl<'a> MirBuilder<'a> {
                     through_ptr: false,
                 })),
             ));
-            self.build_enum_value(&ret_en, err_variant_name, vec![Operand::Copy(Place::Local(err_val))])
+            Some((Operand::Copy(Place::Local(err_val)), ety))
         } else {
-            self.build_enum_value(&ret_en, err_variant_name, Vec::new())
+            None
         };
-        self.emit_drops_from_depth(0);
-        self.terminate(Terminator::Return(Some(err_ret_op)));
+
+        if let Some(target) = self.try_catch_stack.last().cloned() {
+            if target.err_ty != Type::Unit {
+                let coerced = self.coerce_error_payload(extracted_err, &target.err_ty);
+                self.push_stmt(MirStmt::Assign(
+                    Place::Local(target.err_local),
+                    Rvalue::Use(coerced),
+                ));
+            }
+            self.emit_drops_from_depth(target.scope_depth);
+            self.terminate(Terminator::Goto(target.catch_bb));
+        } else {
+            let ret_en = match &self.return_type {
+                Type::Enum(en) | Type::Struct(en) => en.clone(),
+                _ => inner_en.clone(),
+            };
+            let ret_err_ty = self
+                .typed
+                .enums
+                .get(&ret_en)
+                .and_then(|ei| ei.variants.iter().find(|v| v.name == err_variant_name))
+                .and_then(|v| v.fields.first())
+                .map(|(_, t)| t.clone());
+            let err_ret_op = if let Some(target_ety) = ret_err_ty {
+                let coerced = self.coerce_error_payload(extracted_err, &target_ety);
+                self.build_enum_value(&ret_en, err_variant_name, vec![coerced])
+            } else {
+                self.build_enum_value(&ret_en, err_variant_name, Vec::new())
+            };
+            self.emit_drops_from_depth(0);
+            self.terminate(Terminator::Return(Some(err_ret_op)));
+        }
 
         // Unwrapped success branch
         self.current_bb = ok_bb;

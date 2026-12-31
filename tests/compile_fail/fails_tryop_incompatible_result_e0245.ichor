@@ -1,0 +1,27 @@
+// expect-error: E0245
+// category: type-safety
+// description: Applying `?` to `Result<i64, ErrA>` inside a `Result<i64, ErrB>` function must fail with an error-type mismatch (B3)
+
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+struct ErrA {
+    code: i64,
+}
+
+struct ErrB {
+    code: i64,
+}
+
+fn make_a() -> Result<i64, ErrA> {
+    Result::Err(ErrA { code: 1 })
+}
+
+fn caller_b() -> Result<i64, ErrB> {
+    let v = make_a()?
+    Result::Ok(v)
+}
+
+fn main() {}

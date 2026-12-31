@@ -1,0 +1,20 @@
+// expect-error: E0245
+// category: type-safety
+// description: A closure inside a `fails` function or `try` block must not propagate errors via `?` to the enclosing function (B5)
+
+struct MyErr {
+    code: i64,
+}
+
+fn fallible() -> i64 fails MyErr {
+    10
+}
+
+fn make_bad_closure() -> fn() -> i64 fails MyErr {
+    let f = || -> i64 {
+        fallible()?
+    }
+    f
+}
+
+fn main() {}
