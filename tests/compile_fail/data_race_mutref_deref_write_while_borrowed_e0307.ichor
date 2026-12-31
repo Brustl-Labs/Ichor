@@ -1,0 +1,12 @@
+// category: data-race
+// description: Mutating through &mut T dereference (*r = 2) while a shared reborrow &*r is still live
+// expect-error: E0307
+// expect-substring: r
+
+fn main() {
+    let mut x = 1;
+    let r = &mut x;
+    let s = &*r;
+    *r = 2;
+    println_i64(*s);
+}

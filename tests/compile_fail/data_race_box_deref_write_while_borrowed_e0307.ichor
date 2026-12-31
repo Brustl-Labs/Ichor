@@ -1,0 +1,11 @@
+// category: data-race
+// description: Mutating through Box<T> dereference (*b = 2) while a shared borrow of *b is still live
+// expect-error: E0307
+// expect-substring: b
+
+fn main() {
+    let mut b = box_new(1);
+    let r = &*b;
+    *b = 2;
+    println_i64(*r);
+}
