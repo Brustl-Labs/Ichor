@@ -1,4 +1,5 @@
 pub mod c_backend;
+pub mod c_runtime_cache;
 pub mod cgu;
 pub mod cranelift_backend;
 pub mod ecosystem_runtime_c;
