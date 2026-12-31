@@ -20,6 +20,10 @@ import std::io::traits;
 import std::io::splice;
 import std::fs::mmap;
 
+fn align_up_4096(ptr: u64) -> u64 {
+    return ((ptr + (4095 as u64)) / (4096 as u64)) * (4096 as u64);
+}
+
 fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i64) -> i64 {
     let er = io_engine_create(128, backend_pref);
     if er.err != 0 { return -1; }
@@ -28,23 +32,31 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     let fd = os_open_temp();
     if fd < 0 { io_engine_destroy(eng); return -2; }
 
-    let wr = bytes_mut_with_capacity(block_size);
-    let rr = bytes_mut_with_capacity(block_size);
-    let mut wbuf = wr.buf;
-    let rbuf = rr.buf;
+    let mut alloc = allocator_system();
+    let alloc_size = block_size + 4096;
+    let wmem = alloc_allocate(&mut alloc, layout_new(alloc_size, 4096));
+    let rmem = alloc_allocate(&mut alloc, layout_new(alloc_size, 4096));
+    if wmem.err != 0 || rmem.err != 0 {
+        if wmem.err == 0 { alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096)); }
+        if rmem.err == 0 { alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096)); }
+        os_close(fd);
+        io_engine_destroy(eng);
+        return -3;
+    }
+    let wptr = align_up_4096(wmem.ptr);
+    let rptr = align_up_4096(rmem.ptr);
     let mut i = 0;
     while i < block_size {
-        bytes_mut_put_u8(&mut wbuf, (i * 7 + 1) & 255);
+        buf_write_u8(wptr, i, (i * 7 + 1) & 255);
         i += 1;
     }
 
     let vl = iovec_list_new(2);
     let mut iovs = vl.list;
-    iovec_list_push_raw(&mut iovs, wbuf.ptr, block_size);
-    iovec_list_push_raw(&mut iovs, rbuf.ptr, block_size);
+    iovec_list_push_raw(&mut iovs, wptr, block_size);
+    iovec_list_push_raw(&mut iovs, rptr, block_size);
     io_register_buffers(&mut eng, &iovs);
 
-    let mut alloc = allocator_system();
     let fds_mem = alloc_allocate(&mut alloc, layout_array_i64(1));
     let mut use_fixed_file = false;
     if fds_mem.err == 0 && io_engine_active_backend(&eng) == io_backend_uring() {
@@ -62,8 +74,8 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
         if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
         io_unregister_buffers(&mut eng);
         iovec_list_free(iovs);
-        bytes_mut_free(wbuf);
-        bytes_mut_free(rbuf);
+        alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096));
+        alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096));
         os_close(fd);
         io_engine_destroy(eng);
         return -3;
@@ -80,7 +92,7 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
             if use_fixed_file {
                 io_set_next_sqe_flags(&mut eng, uring_sqe_flag_fixed_file());
             }
-            io_prep_write_fixed(&mut eng, target_fd, wbuf.ptr, block_size, (b + n) * block_size, 0, (b + n) as u64);
+            io_prep_write_fixed(&mut eng, target_fd, wptr, block_size, (b + n) * block_size, 0, (b + n) as u64);
             n += 1;
         }
         io_engine_submit_and_wait(&mut eng, n);
@@ -103,7 +115,7 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
             if use_fixed_file {
                 io_set_next_sqe_flags(&mut eng, uring_sqe_flag_fixed_file());
             }
-            io_prep_read_fixed(&mut eng, target_fd, rbuf.ptr, block_size, (b + n) * block_size, 1, (b + n) as u64);
+            io_prep_read_fixed(&mut eng, target_fd, rptr, block_size, (b + n) * block_size, 1, (b + n) as u64);
             n += 1;
         }
         io_engine_submit_and_wait(&mut eng, n);
@@ -125,8 +137,8 @@ fn bench_file_io_with_backend(backend_pref: i64, total_bytes: i64, block_size: i
     if fds_mem.err == 0 { alloc_deallocate(&mut alloc, fds_mem.ptr, layout_array_i64(1)); }
     io_unregister_buffers(&mut eng);
     iovec_list_free(iovs);
-    bytes_mut_free(wbuf);
-    bytes_mut_free(rbuf);
+    alloc_deallocate(&mut alloc, wmem.ptr, layout_new(alloc_size, 4096));
+    alloc_deallocate(&mut alloc, rmem.ptr, layout_new(alloc_size, 4096));
     os_close(fd);
     io_engine_destroy(eng);
     return elapsed;
@@ -181,16 +193,23 @@ fn bench_splice_and_mmap(total_bytes: i64) -> i64 {
     let src_fd = os_open_temp();
     let dst_fd = os_open_temp();
     let chunk = 65536;
-    let cr = bytes_mut_with_capacity(chunk);
-    let mut buf = cr.buf;
+    let chunk_alloc = chunk + 4096;
+    let mut alloc = allocator_system();
+    let cm = alloc_allocate(&mut alloc, layout_new(chunk_alloc, 4096));
+    if cm.err != 0 {
+        os_close(src_fd);
+        os_close(dst_fd);
+        return -1;
+    }
+    let cptr = align_up_4096(cm.ptr);
     let mut i = 0;
-    while i < chunk { bytes_mut_put_u8(&mut buf, (i * 13) & 255); i += 1; }
+    while i < chunk { buf_write_u8(cptr, i, (i * 13) & 255); i += 1; }
     let mut off = 0;
     while off < total_bytes {
-        os_pwrite(src_fd, buf.ptr, chunk, off);
+        os_pwrite(src_fd, cptr, chunk, off);
         off = off + chunk;
     }
-    bytes_mut_free(buf);
+    alloc_deallocate(&mut alloc, cm.ptr, layout_new(chunk_alloc, 4096));
 
     let t0 = os_monotonic_ns();
     let sr = splice_fd_to_fd(src_fd, 0, dst_fd, 0, total_bytes);

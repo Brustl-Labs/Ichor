@@ -242,11 +242,7 @@ fn __poll_TcpAcceptFuture(f: &mut TcpAcceptFuture, waker: u64) -> i64 {
         if f.op_handle != (0 as u64) {
             let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
             if st == 1 {
-                let slot = mem_alloc(8, 8);
-                mem_write_i64(slot, 0, -1);
-                let _ = task_rt_io_op_poll(f.op_handle, slot);
-                let res = mem_read_i64(slot, 0);
-                mem_dealloc(slot, 8, 8);
+                let res = task_rt_io_op_result(f.op_handle);
                 if res >= 0 {
                     eco_tcp_close(res);
                 }
@@ -268,11 +264,7 @@ fn __poll_TcpAcceptFuture(f: &mut TcpAcceptFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    let res = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    let res = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     if res < 0 {
@@ -319,11 +311,7 @@ fn __poll_TcpConnectFuture(f: &mut TcpConnectFuture, waker: u64) -> i64 {
         if f.op_handle != (0 as u64) {
             let st = task_rt_io_op_poll(f.op_handle, 0 as u64);
             if st == 1 {
-                let slot = mem_alloc(8, 8);
-                mem_write_i64(slot, 0, -1);
-                let _ = task_rt_io_op_poll(f.op_handle, slot);
-                let res = mem_read_i64(slot, 0);
-                mem_dealloc(slot, 8, 8);
+                let res = task_rt_io_op_result(f.op_handle);
                 if res >= 0 {
                     eco_tcp_close(res);
                 }
@@ -345,11 +333,7 @@ fn __poll_TcpConnectFuture(f: &mut TcpConnectFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    let res = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    let res = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     if res < 0 {
@@ -398,11 +382,7 @@ fn __poll_TcpReadFuture(f: &mut TcpReadFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    f.__result = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    f.__result = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     return st;
@@ -446,11 +426,7 @@ fn __poll_TcpWriteFuture(f: &mut TcpWriteFuture, waker: u64) -> i64 {
     if st == 0 {
         return 0;
     }
-    let slot = mem_alloc(8, 8);
-    mem_write_i64(slot, 0, -1);
-    let _ = task_rt_io_op_poll(f.op_handle, slot);
-    f.__result = mem_read_i64(slot, 0);
-    mem_dealloc(slot, 8, 8);
+    f.__result = task_rt_io_op_result(f.op_handle);
     task_rt_io_op_destroy(f.op_handle);
     f.op_handle = 0 as u64;
     return st;
