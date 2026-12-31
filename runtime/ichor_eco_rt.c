@@ -683,6 +683,7 @@ typedef struct ichor_sqlite3 ichor_sqlite3;
 typedef struct ichor_sqlite3_stmt ichor_sqlite3_stmt;
 
 typedef int (*ichor_sq_open_fn)(const char*, ichor_sqlite3**);
+typedef int (*ichor_sq_open_v2_fn)(const char*, ichor_sqlite3**, int, const char*);
 typedef int (*ichor_sq_close_fn)(ichor_sqlite3*);
 typedef int (*ichor_sq_exec_fn)(ichor_sqlite3*, const char*, void*, void*, char**);
 typedef void (*ichor_sq_free_fn)(void*);
@@ -706,12 +707,15 @@ typedef const void* (*ichor_sq_col_blob_fn)(ichor_sqlite3_stmt*, int);
 typedef int (*ichor_sq_changes_fn)(ichor_sqlite3*);
 typedef int64_t (*ichor_sq_last_insert_rowid_fn)(ichor_sqlite3*);
 typedef int (*ichor_sq_errcode_fn)(ichor_sqlite3*);
+typedef const char* (*ichor_sq_errmsg_fn)(ichor_sqlite3*);
+typedef int (*ichor_sq_busy_timeout_fn)(ichor_sqlite3*, int);
 
 typedef struct {
     int initialized;
     int available;
     void* lib;
     ichor_sq_open_fn open;
+    ichor_sq_open_v2_fn open_v2;
     ichor_sq_close_fn close_v2;
     ichor_sq_exec_fn exec;
     ichor_sq_free_fn sq_free;
@@ -735,6 +739,8 @@ typedef struct {
     ichor_sq_changes_fn changes;
     ichor_sq_last_insert_rowid_fn last_insert_rowid;
     ichor_sq_errcode_fn errcode;
+    ichor_sq_errmsg_fn errmsg;
+    ichor_sq_busy_timeout_fn busy_timeout;
 } ichor_sqlite_api_t;
 
 static ichor_sqlite_api_t ichor_sq_api = {0};
@@ -789,6 +795,7 @@ static void ichor_sqlite_load_once(void) {
     }
     ichor_sq_api.lib = h;
     ichor_sq_api.open = (ichor_sq_open_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_open");
+    ichor_sq_api.open_v2 = (ichor_sq_open_v2_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_open_v2");
     ichor_sq_api.close_v2 = (ichor_sq_close_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_close_v2");
     if (!ichor_sq_api.close_v2) {
         ichor_sq_api.close_v2 = (ichor_sq_close_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_close");
@@ -815,11 +822,38 @@ static void ichor_sqlite_load_once(void) {
     ichor_sq_api.changes = (ichor_sq_changes_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_changes");
     ichor_sq_api.last_insert_rowid = (ichor_sq_last_insert_rowid_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_last_insert_rowid");
     ichor_sq_api.errcode = (ichor_sq_errcode_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_errcode");
+    ichor_sq_api.errmsg = (ichor_sq_errmsg_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_errmsg");
+    ichor_sq_api.busy_timeout = (ichor_sq_busy_timeout_fn)(uintptr_t)ichor_eco_dl_sym(h, "sqlite3_busy_timeout");
 
-    ichor_sq_api.available = (ichor_sq_api.open && ichor_sq_api.close_v2 &&
-        ichor_sq_api.exec && ichor_sq_api.prepare_v2 && ichor_sq_api.step &&
-        ichor_sq_api.finalize && ichor_sq_api.bind_int64 && ichor_sq_api.bind_text &&
-        ichor_sq_api.col_int64 && ichor_sq_api.col_text) ? 1 : 0;
+    ichor_sq_api.available = (
+        ichor_sq_api.open &&
+        ichor_sq_api.open_v2 &&
+        ichor_sq_api.close_v2 &&
+        ichor_sq_api.exec &&
+        ichor_sq_api.sq_free &&
+        ichor_sq_api.prepare_v2 &&
+        ichor_sq_api.bind_int64 &&
+        ichor_sq_api.bind_double &&
+        ichor_sq_api.bind_text &&
+        ichor_sq_api.bind_blob &&
+        ichor_sq_api.bind_null &&
+        ichor_sq_api.step &&
+        ichor_sq_api.reset &&
+        ichor_sq_api.clear_bindings &&
+        ichor_sq_api.finalize &&
+        ichor_sq_api.col_count &&
+        ichor_sq_api.col_type &&
+        ichor_sq_api.col_int64 &&
+        ichor_sq_api.col_double &&
+        ichor_sq_api.col_bytes &&
+        ichor_sq_api.col_text &&
+        ichor_sq_api.col_blob &&
+        ichor_sq_api.changes &&
+        ichor_sq_api.last_insert_rowid &&
+        ichor_sq_api.errcode &&
+        ichor_sq_api.errmsg &&
+        ichor_sq_api.busy_timeout
+    ) ? 1 : 0;
     ichor_sq_api.initialized = 1;
 }
 
@@ -845,180 +879,742 @@ static int ichor_sqlite_ensure_loaded(void) {
     return ichor_sq_api.available;
 }
 
+/* Generational opaque handle tables for SQLite connections and statements */
+#define ICHOR_SQ_HANDLE_STMT_TAG 0x80000000u
+#define ICHOR_SQ_HANDLE_IDX_MASK 0x7FFFFFFFu
+
+typedef struct {
+    ichor_sqlite3* db;
+    uint32_t gen;
+    uint32_t active_ops;
+    int in_use;
+    int closing;
+} ichor_sq_conn_slot_t;
+
+typedef struct {
+    ichor_sqlite3_stmt* stmt;
+    uint64_t conn_handle;
+    uint32_t conn_idx;
+    uint32_t gen;
+    uint32_t active_ops;
+    int in_use;
+    int closing;
+} ichor_sq_stmt_slot_t;
+
+#ifdef _WIN32
+static SRWLOCK ichor_sq_table_lock = SRWLOCK_INIT;
+static inline void ichor_sq_lock(void) { AcquireSRWLockExclusive(&ichor_sq_table_lock); }
+static inline void ichor_sq_unlock(void) { ReleaseSRWLockExclusive(&ichor_sq_table_lock); }
+#else
+static pthread_mutex_t ichor_sq_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void ichor_sq_lock(void) { (void)pthread_mutex_lock(&ichor_sq_table_lock); }
+static inline void ichor_sq_unlock(void) { (void)pthread_mutex_unlock(&ichor_sq_table_lock); }
+#endif
+
+static ichor_sq_conn_slot_t* ichor_sq_conns = NULL;
+static uint32_t ichor_sq_conn_cap = 0;
+
+static ichor_sq_stmt_slot_t* ichor_sq_stmts = NULL;
+static uint32_t ichor_sq_stmt_cap = 0;
+
+static inline uint32_t ichor_sq_next_gen(uint32_t gen) {
+    gen++;
+    if (gen == 0u) gen = 1u;
+    return gen;
+}
+
+static inline uint64_t ichor_sq_make_conn_handle(uint32_t idx, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u);
+}
+
+static inline uint64_t ichor_sq_make_stmt_handle(uint32_t idx, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)((idx + 1u) | ICHOR_SQ_HANDLE_STMT_TAG);
+}
+
+static uint64_t ichor_sq_conn_register(ichor_sqlite3* db) {
+    if (!db) return 0;
+    ichor_sq_lock();
+    for (uint32_t i = 0; i < ichor_sq_conn_cap; i++) {
+        if (!ichor_sq_conns[i].in_use && ichor_sq_conns[i].active_ops == 0u) {
+            if (ichor_sq_conns[i].gen == 0u) ichor_sq_conns[i].gen = 1u;
+            ichor_sq_conns[i].db = db;
+            ichor_sq_conns[i].in_use = 1;
+            ichor_sq_conns[i].closing = 0;
+            uint64_t h = ichor_sq_make_conn_handle(i, ichor_sq_conns[i].gen);
+            ichor_sq_unlock();
+            return h;
+        }
+    }
+    uint32_t new_cap = (ichor_sq_conn_cap == 0u) ? 16u : (ichor_sq_conn_cap * 2u);
+    if (new_cap <= ichor_sq_conn_cap || new_cap >= ICHOR_SQ_HANDLE_IDX_MASK) {
+        ichor_sq_unlock();
+        return 0;
+    }
+    ichor_sq_conn_slot_t* grown = (ichor_sq_conn_slot_t*)realloc(
+        ichor_sq_conns, (size_t)new_cap * sizeof(ichor_sq_conn_slot_t)
+    );
+    if (!grown) {
+        ichor_sq_unlock();
+        return 0;
+    }
+    memset(grown + ichor_sq_conn_cap, 0, (size_t)(new_cap - ichor_sq_conn_cap) * sizeof(ichor_sq_conn_slot_t));
+    uint32_t idx = ichor_sq_conn_cap;
+    ichor_sq_conns = grown;
+    ichor_sq_conn_cap = new_cap;
+    ichor_sq_conns[idx].gen = 1u;
+    ichor_sq_conns[idx].db = db;
+    ichor_sq_conns[idx].active_ops = 0u;
+    ichor_sq_conns[idx].in_use = 1;
+    ichor_sq_conns[idx].closing = 0;
+    uint64_t h = ichor_sq_make_conn_handle(idx, ichor_sq_conns[idx].gen);
+    ichor_sq_unlock();
+    return h;
+}
+
+static int ichor_sq_conn_acquire(uint64_t handle, uint32_t* out_idx, ichor_sqlite3** out_db) {
+    if (handle == 0u) return 0;
+    uint32_t low = (uint32_t)(handle & 0xFFFFFFFFu);
+    if ((low & ICHOR_SQ_HANDLE_STMT_TAG) != 0u) return 0;
+    uint32_t raw_idx = low & ICHOR_SQ_HANDLE_IDX_MASK;
+    uint32_t gen = (uint32_t)(handle >> 32);
+    if (raw_idx == 0u || gen == 0u) return 0;
+    uint32_t idx = raw_idx - 1u;
+
+    ichor_sq_lock();
+    if (idx < ichor_sq_conn_cap &&
+        ichor_sq_conns[idx].in_use &&
+        !ichor_sq_conns[idx].closing &&
+        ichor_sq_conns[idx].gen == gen &&
+        ichor_sq_conns[idx].db != NULL) {
+        ichor_sq_conns[idx].active_ops++;
+        *out_idx = idx;
+        *out_db = ichor_sq_conns[idx].db;
+        ichor_sq_unlock();
+        return 1;
+    }
+    ichor_sq_unlock();
+    return 0;
+}
+
+static void ichor_sq_conn_release(uint32_t conn_idx) {
+    ichor_sqlite3* db_to_close = NULL;
+    ichor_sq_lock();
+    if (conn_idx < ichor_sq_conn_cap) {
+        ichor_sq_conn_slot_t* slot = &ichor_sq_conns[conn_idx];
+        if (slot->active_ops > 0u) slot->active_ops--;
+        if (slot->closing && slot->active_ops == 0u && slot->in_use) {
+            db_to_close = slot->db;
+            slot->db = NULL;
+            slot->in_use = 0;
+            slot->closing = 0;
+            slot->gen = ichor_sq_next_gen(slot->gen);
+        }
+    }
+    ichor_sq_unlock();
+    if (db_to_close) {
+        (void)ichor_sq_api.close_v2(db_to_close);
+    }
+}
+
+static uint64_t ichor_sq_stmt_register_for_conn(
+    uint32_t conn_idx,
+    uint64_t conn_handle,
+    ichor_sqlite3_stmt* stmt
+) {
+    if (!stmt) return 0;
+    ichor_sq_lock();
+    if (conn_idx >= ichor_sq_conn_cap ||
+        !ichor_sq_conns[conn_idx].in_use ||
+        ichor_sq_conns[conn_idx].closing ||
+        ichor_sq_make_conn_handle(conn_idx, ichor_sq_conns[conn_idx].gen) != conn_handle) {
+        ichor_sq_unlock();
+        return 0;
+    }
+    for (uint32_t i = 0; i < ichor_sq_stmt_cap; i++) {
+        if (!ichor_sq_stmts[i].in_use && ichor_sq_stmts[i].active_ops == 0u) {
+            if (ichor_sq_stmts[i].gen == 0u) ichor_sq_stmts[i].gen = 1u;
+            ichor_sq_stmts[i].stmt = stmt;
+            ichor_sq_stmts[i].conn_handle = conn_handle;
+            ichor_sq_stmts[i].conn_idx = conn_idx;
+            ichor_sq_stmts[i].in_use = 1;
+            ichor_sq_stmts[i].closing = 0;
+            uint64_t h = ichor_sq_make_stmt_handle(i, ichor_sq_stmts[i].gen);
+            ichor_sq_unlock();
+            return h;
+        }
+    }
+    uint32_t new_cap = (ichor_sq_stmt_cap == 0u) ? 32u : (ichor_sq_stmt_cap * 2u);
+    if (new_cap <= ichor_sq_stmt_cap || new_cap >= ICHOR_SQ_HANDLE_IDX_MASK) {
+        ichor_sq_unlock();
+        return 0;
+    }
+    ichor_sq_stmt_slot_t* grown = (ichor_sq_stmt_slot_t*)realloc(
+        ichor_sq_stmts, (size_t)new_cap * sizeof(ichor_sq_stmt_slot_t)
+    );
+    if (!grown) {
+        ichor_sq_unlock();
+        return 0;
+    }
+    memset(grown + ichor_sq_stmt_cap, 0, (size_t)(new_cap - ichor_sq_stmt_cap) * sizeof(ichor_sq_stmt_slot_t));
+    uint32_t idx = ichor_sq_stmt_cap;
+    ichor_sq_stmts = grown;
+    ichor_sq_stmt_cap = new_cap;
+    ichor_sq_stmts[idx].gen = 1u;
+    ichor_sq_stmts[idx].stmt = stmt;
+    ichor_sq_stmts[idx].conn_handle = conn_handle;
+    ichor_sq_stmts[idx].conn_idx = conn_idx;
+    ichor_sq_stmts[idx].active_ops = 0u;
+    ichor_sq_stmts[idx].in_use = 1;
+    ichor_sq_stmts[idx].closing = 0;
+    uint64_t h = ichor_sq_make_stmt_handle(idx, ichor_sq_stmts[idx].gen);
+    ichor_sq_unlock();
+    return h;
+}
+
+static int ichor_sq_stmt_acquire(
+    uint64_t handle,
+    uint32_t* out_stmt_idx,
+    uint32_t* out_conn_idx,
+    ichor_sqlite3_stmt** out_stmt
+) {
+    if (handle == 0u) return 0;
+    uint32_t low = (uint32_t)(handle & 0xFFFFFFFFu);
+    if ((low & ICHOR_SQ_HANDLE_STMT_TAG) == 0u) return 0;
+    uint32_t raw_idx = low & ICHOR_SQ_HANDLE_IDX_MASK;
+    uint32_t gen = (uint32_t)(handle >> 32);
+    if (raw_idx == 0u || gen == 0u) return 0;
+    uint32_t idx = raw_idx - 1u;
+
+    ichor_sq_lock();
+    if (idx < ichor_sq_stmt_cap &&
+        ichor_sq_stmts[idx].in_use &&
+        !ichor_sq_stmts[idx].closing &&
+        ichor_sq_stmts[idx].gen == gen &&
+        ichor_sq_stmts[idx].stmt != NULL) {
+        uint32_t cidx = ichor_sq_stmts[idx].conn_idx;
+        if (cidx < ichor_sq_conn_cap &&
+            ichor_sq_conns[cidx].in_use &&
+            !ichor_sq_conns[cidx].closing &&
+            ichor_sq_make_conn_handle(cidx, ichor_sq_conns[cidx].gen) == ichor_sq_stmts[idx].conn_handle) {
+            ichor_sq_stmts[idx].active_ops++;
+            ichor_sq_conns[cidx].active_ops++;
+            *out_stmt_idx = idx;
+            *out_conn_idx = cidx;
+            *out_stmt = ichor_sq_stmts[idx].stmt;
+            ichor_sq_unlock();
+            return 1;
+        }
+    }
+    ichor_sq_unlock();
+    return 0;
+}
+
+static void ichor_sq_stmt_release(uint32_t stmt_idx, uint32_t conn_idx) {
+    ichor_sqlite3_stmt* stmt_to_finalize = NULL;
+    ichor_sqlite3* db_to_close = NULL;
+    ichor_sq_lock();
+    if (stmt_idx < ichor_sq_stmt_cap) {
+        ichor_sq_stmt_slot_t* s = &ichor_sq_stmts[stmt_idx];
+        if (s->active_ops > 0u) s->active_ops--;
+        if (s->closing && s->active_ops == 0u && s->in_use) {
+            stmt_to_finalize = s->stmt;
+            s->stmt = NULL;
+            s->conn_handle = 0u;
+            s->conn_idx = 0u;
+            s->in_use = 0;
+            s->closing = 0;
+            s->gen = ichor_sq_next_gen(s->gen);
+        }
+    }
+    if (conn_idx < ichor_sq_conn_cap) {
+        ichor_sq_conn_slot_t* c = &ichor_sq_conns[conn_idx];
+        if (c->active_ops > 0u) c->active_ops--;
+        if (c->closing && c->active_ops == 0u && c->in_use) {
+            db_to_close = c->db;
+            c->db = NULL;
+            c->in_use = 0;
+            c->closing = 0;
+            c->gen = ichor_sq_next_gen(c->gen);
+        }
+    }
+    ichor_sq_unlock();
+    if (stmt_to_finalize) {
+        (void)ichor_sq_api.finalize(stmt_to_finalize);
+    }
+    if (db_to_close) {
+        (void)ichor_sq_api.close_v2(db_to_close);
+    }
+}
+
+static char* ichor_sq_dup_path(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0u || path_len <= 0 || path_len > INT_MAX || (uint64_t)path_len >= SIZE_MAX) {
+        return NULL;
+    }
+    const void* src = (const void*)(uintptr_t)path_ptr;
+    if (memchr(src, '\0', (size_t)path_len) != NULL) {
+        return NULL;
+    }
+    char* path = (char*)malloc((size_t)path_len + 1u);
+    if (!path) return NULL;
+    memcpy(path, src, (size_t)path_len);
+    path[path_len] = '\0';
+    return path;
+}
+
 bool ichor_eco_sqlite_is_available(void) {
     return ichor_sqlite_ensure_loaded() != 0;
 }
 
 uint64_t ichor_eco_sqlite_open(uint64_t path_ptr, int64_t path_len) {
     if (!ichor_sqlite_ensure_loaded()) return 0;
-    char path_buf[4096];
-    const char* path = ":memory:";
-    if (path_ptr != 0 && path_len > 0 && path_len < 4096) {
-        memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
-        path_buf[path_len] = '\0';
-        path = path_buf;
-    }
+    char* path = ichor_sq_dup_path(path_ptr, path_len);
+    if (!path) return 0;
     ichor_sqlite3* db = NULL;
     int rc = ichor_sq_api.open(path, &db);
-    if (rc != 0) {
-        if (db) ichor_sq_api.close_v2(db);
+    free(path);
+    if (rc != 0 || db == NULL) {
+        if (db) (void)ichor_sq_api.close_v2(db);
         return 0;
     }
-    return (uint64_t)(uintptr_t)db;
+    uint64_t h = ichor_sq_conn_register(db);
+    if (h == 0u) {
+        (void)ichor_sq_api.close_v2(db);
+        return 0;
+    }
+    return h;
+}
+
+uint64_t ichor_eco_sqlite_open_v2(uint64_t path_ptr, int64_t path_len, int64_t flags) {
+    if (!ichor_sqlite_ensure_loaded()) return 0;
+    if (flags <= 0 || flags > INT_MAX) return 0;
+    char* path = ichor_sq_dup_path(path_ptr, path_len);
+    if (!path) return 0;
+    ichor_sqlite3* db = NULL;
+    int rc = ichor_sq_api.open_v2(path, &db, (int)flags, NULL);
+    free(path);
+    if (rc != 0 || db == NULL) {
+        if (db) (void)ichor_sq_api.close_v2(db);
+        return 0;
+    }
+    uint64_t h = ichor_sq_conn_register(db);
+    if (h == 0u) {
+        (void)ichor_sq_api.close_v2(db);
+        return 0;
+    }
+    return h;
 }
 
 int64_t ichor_eco_sqlite_close(uint64_t db_handle) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return -1;
-    return (int64_t)ichor_sq_api.close_v2((ichor_sqlite3*)(uintptr_t)db_handle);
+    if (!ichor_sqlite_ensure_loaded() || db_handle == 0u) return -1;
+    uint32_t low = (uint32_t)(db_handle & 0xFFFFFFFFu);
+    if ((low & ICHOR_SQ_HANDLE_STMT_TAG) != 0u) return -1;
+    uint32_t raw_idx = low & ICHOR_SQ_HANDLE_IDX_MASK;
+    uint32_t gen = (uint32_t)(db_handle >> 32);
+    if (raw_idx == 0u || gen == 0u) return -1;
+    uint32_t idx = raw_idx - 1u;
+
+    ichor_sqlite3_stmt* stack_stmts[64];
+    ichor_sqlite3_stmt** to_finalize = stack_stmts;
+    size_t fin_count = 0;
+    size_t fin_cap = 64;
+    ichor_sqlite3* db_to_close = NULL;
+
+    ichor_sq_lock();
+    if (idx >= ichor_sq_conn_cap ||
+        !ichor_sq_conns[idx].in_use ||
+        ichor_sq_conns[idx].closing ||
+        ichor_sq_conns[idx].gen != gen) {
+        ichor_sq_unlock();
+        return -1;
+    }
+    ichor_sq_conns[idx].closing = 1;
+
+    for (uint32_t i = 0; i < ichor_sq_stmt_cap; i++) {
+        ichor_sq_stmt_slot_t* s = &ichor_sq_stmts[i];
+        if (s->in_use && s->conn_handle == db_handle) {
+            s->closing = 1;
+            if (s->active_ops == 0u && s->stmt != NULL) {
+                if (fin_count == fin_cap) {
+                    size_t next_cap = fin_cap * 2u;
+                    ichor_sqlite3_stmt** grown = NULL;
+                    if (to_finalize == stack_stmts) {
+                        grown = (ichor_sqlite3_stmt**)malloc(next_cap * sizeof(ichor_sqlite3_stmt*));
+                        if (grown) memcpy(grown, stack_stmts, fin_count * sizeof(ichor_sqlite3_stmt*));
+                    } else {
+                        grown = (ichor_sqlite3_stmt**)realloc(to_finalize, next_cap * sizeof(ichor_sqlite3_stmt*));
+                    }
+                    if (grown) {
+                        to_finalize = grown;
+                        fin_cap = next_cap;
+                    }
+                }
+                if (fin_count < fin_cap) {
+                    to_finalize[fin_count++] = s->stmt;
+                    s->stmt = NULL;
+                    s->conn_handle = 0u;
+                    s->conn_idx = 0u;
+                    s->in_use = 0;
+                    s->closing = 0;
+                    s->gen = ichor_sq_next_gen(s->gen);
+                }
+            }
+        }
+    }
+
+    if (ichor_sq_conns[idx].active_ops == 0u) {
+        db_to_close = ichor_sq_conns[idx].db;
+        ichor_sq_conns[idx].db = NULL;
+        ichor_sq_conns[idx].in_use = 0;
+        ichor_sq_conns[idx].closing = 0;
+        ichor_sq_conns[idx].gen = ichor_sq_next_gen(ichor_sq_conns[idx].gen);
+    }
+    ichor_sq_unlock();
+
+    for (size_t i = 0; i < fin_count; i++) {
+        (void)ichor_sq_api.finalize(to_finalize[i]);
+    }
+    if (to_finalize != stack_stmts) {
+        free(to_finalize);
+    }
+    if (db_to_close) {
+        return (int64_t)ichor_sq_api.close_v2(db_to_close);
+    }
+    return 0;
 }
 
 int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 ||
+    if (!ichor_sqlite_ensure_loaded() || sql_ptr == 0u ||
         sql_len <= 0 || sql_len > INT_MAX || (uint64_t)sql_len >= SIZE_MAX) {
         return -1;
     }
-    char* sql = (char*)malloc((size_t)sql_len + 1);
-    if (!sql) return -12;
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+
+    char* sql = (char*)malloc((size_t)sql_len + 1u);
+    if (!sql) {
+        ichor_sq_conn_release(conn_idx);
+        return -12;
+    }
     memcpy(sql, (const void*)(uintptr_t)sql_ptr, (size_t)sql_len);
     sql[sql_len] = '\0';
     char* errmsg = NULL;
-    int rc = ichor_sq_api.exec((ichor_sqlite3*)(uintptr_t)db_handle, sql, NULL, NULL, &errmsg);
-    if (errmsg && ichor_sq_api.sq_free) ichor_sq_api.sq_free(errmsg);
+    int rc = ichor_sq_api.exec(db, sql, NULL, NULL, &errmsg);
+    if (errmsg) ichor_sq_api.sq_free(errmsg);
     free(sql);
+    ichor_sq_conn_release(conn_idx);
     return (int64_t)rc;
 }
 
 uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0 || sql_ptr == 0 ||
+    if (!ichor_sqlite_ensure_loaded() || sql_ptr == 0u ||
         sql_len <= 0 || sql_len > INT_MAX) {
         return 0;
     }
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return 0;
+
     ichor_sqlite3_stmt* stmt = NULL;
     int rc = ichor_sq_api.prepare_v2(
-        (ichor_sqlite3*)(uintptr_t)db_handle,
+        db,
         (const char*)(uintptr_t)sql_ptr,
         (int)sql_len,
         &stmt,
         NULL
     );
-    if (rc != 0 || stmt == NULL) return 0;
-    return (uint64_t)(uintptr_t)stmt;
+    uint64_t stmt_handle = 0;
+    if (rc == 0 && stmt != NULL) {
+        stmt_handle = ichor_sq_stmt_register_for_conn(conn_idx, db_handle, stmt);
+        if (stmt_handle == 0u) {
+            (void)ichor_sq_api.finalize(stmt);
+        }
+    }
+    ichor_sq_conn_release(conn_idx);
+    return stmt_handle;
 }
 
-int64_t ichor_eco_sqlite_bind_i64(uint64_t stmt, int64_t idx, int64_t val) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
-    return (int64_t)ichor_sq_api.bind_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
+int64_t ichor_eco_sqlite_bind_i64(uint64_t stmt_handle, int64_t idx, int64_t val) {
+    if (!ichor_sqlite_ensure_loaded() || idx <= 0 || idx > INT_MAX) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.bind_int64(stmt, (int)idx, val);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_bind_f64(uint64_t stmt, int64_t idx, double val) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
-    return (int64_t)ichor_sq_api.bind_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, val);
+int64_t ichor_eco_sqlite_bind_f64(uint64_t stmt_handle, int64_t idx, double val) {
+    if (!ichor_sqlite_ensure_loaded() || idx <= 0 || idx > INT_MAX) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.bind_double(stmt, (int)idx, val);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_bind_text(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX ||
-        len < 0 || len > INT_MAX || (ptr == 0 && len > 0)) {
+int64_t ichor_eco_sqlite_bind_text(uint64_t stmt_handle, int64_t idx, uint64_t ptr, int64_t len) {
+    if (!ichor_sqlite_ensure_loaded() || idx <= 0 || idx > INT_MAX ||
+        len < 0 || len > INT_MAX || (ptr == 0u && len > 0)) {
         return -1;
     }
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
     /* SQLITE_TRANSIENT == ((void(*)(void*))-1) so SQLite makes a safe internal copy */
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
-    const char* s = (ptr != 0 && len > 0) ? (const char*)(uintptr_t)ptr : "";
-    return (int64_t)ichor_sq_api.bind_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, s, (int)len, transient_dtor);
+    const char* s = (ptr != 0u && len > 0) ? (const char*)(uintptr_t)ptr : "";
+    int rc = ichor_sq_api.bind_text(stmt, (int)idx, s, (int)len, transient_dtor);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_bind_blob(uint64_t stmt, int64_t idx, uint64_t ptr, int64_t len) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX ||
-        len < 0 || len > INT_MAX || (ptr == 0 && len > 0)) {
+int64_t ichor_eco_sqlite_bind_blob(uint64_t stmt_handle, int64_t idx, uint64_t ptr, int64_t len) {
+    if (!ichor_sqlite_ensure_loaded() || idx <= 0 || idx > INT_MAX ||
+        len < 0 || len > INT_MAX || (ptr == 0u && len > 0)) {
         return -1;
     }
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
     void (*transient_dtor)(void*) = (void(*)(void*))(intptr_t)-1;
-    const void* b = (ptr != 0 && len > 0) ? (const void*)(uintptr_t)ptr : "";
-    return (int64_t)ichor_sq_api.bind_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx, b, (int)len, transient_dtor);
+    const void* b = (ptr != 0u && len > 0) ? (const void*)(uintptr_t)ptr : "";
+    int rc = ichor_sq_api.bind_blob(stmt, (int)idx, b, (int)len, transient_dtor);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_bind_null(uint64_t stmt, int64_t idx) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || idx <= 0 || idx > INT_MAX) return -1;
-    return (int64_t)ichor_sq_api.bind_null((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)idx);
+int64_t ichor_eco_sqlite_bind_null(uint64_t stmt_handle, int64_t idx) {
+    if (!ichor_sqlite_ensure_loaded() || idx <= 0 || idx > INT_MAX) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.bind_null(stmt, (int)idx);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_step(uint64_t stmt) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
-    return (int64_t)ichor_sq_api.step((ichor_sqlite3_stmt*)(uintptr_t)stmt);
+int64_t ichor_eco_sqlite_step(uint64_t stmt_handle) {
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.step(stmt);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_reset(uint64_t stmt) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
-    return (int64_t)ichor_sq_api.reset((ichor_sqlite3_stmt*)(uintptr_t)stmt);
+int64_t ichor_eco_sqlite_reset(uint64_t stmt_handle) {
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.reset(stmt);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_clear_bindings(uint64_t stmt) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
-    return (int64_t)ichor_sq_api.clear_bindings((ichor_sqlite3_stmt*)(uintptr_t)stmt);
+int64_t ichor_eco_sqlite_clear_bindings(uint64_t stmt_handle) {
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.clear_bindings(stmt);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_finalize(uint64_t stmt) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return -1;
-    return (int64_t)ichor_sq_api.finalize((ichor_sqlite3_stmt*)(uintptr_t)stmt);
+int64_t ichor_eco_sqlite_finalize(uint64_t stmt_handle) {
+    if (!ichor_sqlite_ensure_loaded() || stmt_handle == 0u) return -1;
+    uint32_t low = (uint32_t)(stmt_handle & 0xFFFFFFFFu);
+    if ((low & ICHOR_SQ_HANDLE_STMT_TAG) == 0u) return -1;
+    uint32_t raw_idx = low & ICHOR_SQ_HANDLE_IDX_MASK;
+    uint32_t gen = (uint32_t)(stmt_handle >> 32);
+    if (raw_idx == 0u || gen == 0u) return -1;
+    uint32_t idx = raw_idx - 1u;
+
+    ichor_sqlite3_stmt* stmt_to_finalize = NULL;
+    ichor_sq_lock();
+    if (idx >= ichor_sq_stmt_cap ||
+        !ichor_sq_stmts[idx].in_use ||
+        ichor_sq_stmts[idx].closing ||
+        ichor_sq_stmts[idx].gen != gen) {
+        ichor_sq_unlock();
+        return -1;
+    }
+    ichor_sq_stmts[idx].closing = 1;
+    if (ichor_sq_stmts[idx].active_ops == 0u) {
+        stmt_to_finalize = ichor_sq_stmts[idx].stmt;
+        ichor_sq_stmts[idx].stmt = NULL;
+        ichor_sq_stmts[idx].conn_handle = 0u;
+        ichor_sq_stmts[idx].conn_idx = 0u;
+        ichor_sq_stmts[idx].in_use = 0;
+        ichor_sq_stmts[idx].closing = 0;
+        ichor_sq_stmts[idx].gen = ichor_sq_next_gen(ichor_sq_stmts[idx].gen);
+    }
+    ichor_sq_unlock();
+    if (stmt_to_finalize) {
+        return (int64_t)ichor_sq_api.finalize(stmt_to_finalize);
+    }
+    return 0;
 }
 
-int64_t ichor_eco_sqlite_col_count(uint64_t stmt) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0) return 0;
-    return (int64_t)ichor_sq_api.col_count((ichor_sqlite3_stmt*)(uintptr_t)stmt);
+int64_t ichor_eco_sqlite_col_count(uint64_t stmt_handle) {
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.col_count(stmt);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_col_type(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 5;
-    return (int64_t)ichor_sq_api.col_type((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
+int64_t ichor_eco_sqlite_col_type(uint64_t stmt_handle, int64_t col) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.col_type(stmt, (int)col);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_col_i64(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0;
-    return ichor_sq_api.col_int64((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
+int64_t ichor_eco_sqlite_col_i64(uint64_t stmt_handle, int64_t col) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX) return 0;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return 0;
+    int64_t val = ichor_sq_api.col_int64(stmt, (int)col);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return val;
 }
 
-double ichor_eco_sqlite_col_f64(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0.0;
-    return ichor_sq_api.col_double((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
+double ichor_eco_sqlite_col_f64(uint64_t stmt_handle, int64_t col) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX) return 0.0;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return 0.0;
+    double val = ichor_sq_api.col_double(stmt, (int)col);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return val;
 }
 
-int64_t ichor_eco_sqlite_col_bytes(uint64_t stmt, int64_t col) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX) return 0;
-    return (int64_t)ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
+int64_t ichor_eco_sqlite_col_bytes(uint64_t stmt_handle, int64_t col) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX) return -1;
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int rc = ichor_sq_api.col_bytes(stmt, (int)col);
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
+    return (int64_t)rc;
 }
 
-int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX || dst_ptr == 0 || dst_cap <= 0) return 0;
-    const unsigned char* txt = ichor_sq_api.col_text((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
-    int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
-    if (!txt || n <= 0) return 0;
-    int64_t copy_n = (int64_t)n < dst_cap ? (int64_t)n : dst_cap;
-    memcpy((void*)(uintptr_t)dst_ptr, txt, (size_t)copy_n);
+int64_t ichor_eco_sqlite_col_copy_text(uint64_t stmt_handle, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX ||
+        dst_cap < 0 || dst_cap > INT_MAX || (dst_ptr == 0u && dst_cap > 0)) {
+        return -1;
+    }
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int64_t copy_n = 0;
+    if (dst_cap > 0) {
+        const unsigned char* txt = ichor_sq_api.col_text(stmt, (int)col);
+        int n = ichor_sq_api.col_bytes(stmt, (int)col);
+        if (txt && n > 0) {
+            copy_n = (int64_t)n < dst_cap ? (int64_t)n : dst_cap;
+            memcpy((void*)(uintptr_t)dst_ptr, txt, (size_t)copy_n);
+        }
+    }
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
     return copy_n;
 }
 
-int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
-    if (!ichor_sqlite_ensure_loaded() || stmt == 0 || col < 0 || col > INT_MAX || dst_ptr == 0 || dst_cap <= 0) return 0;
-    const void* blob = ichor_sq_api.col_blob((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
-    int n = ichor_sq_api.col_bytes((ichor_sqlite3_stmt*)(uintptr_t)stmt, (int)col);
-    if (!blob || n <= 0) return 0;
-    int64_t copy_n = (int64_t)n < dst_cap ? (int64_t)n : dst_cap;
-    memcpy((void*)(uintptr_t)dst_ptr, blob, (size_t)copy_n);
+int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt_handle, int64_t col, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_sqlite_ensure_loaded() || col < 0 || col > INT_MAX ||
+        dst_cap < 0 || dst_cap > INT_MAX || (dst_ptr == 0u && dst_cap > 0)) {
+        return -1;
+    }
+    uint32_t stmt_idx = 0, conn_idx = 0;
+    ichor_sqlite3_stmt* stmt = NULL;
+    if (!ichor_sq_stmt_acquire(stmt_handle, &stmt_idx, &conn_idx, &stmt)) return -1;
+    int64_t copy_n = 0;
+    if (dst_cap > 0) {
+        const void* blob = ichor_sq_api.col_blob(stmt, (int)col);
+        int n = ichor_sq_api.col_bytes(stmt, (int)col);
+        if (blob && n > 0) {
+            copy_n = (int64_t)n < dst_cap ? (int64_t)n : dst_cap;
+            memcpy((void*)(uintptr_t)dst_ptr, blob, (size_t)copy_n);
+        }
+    }
+    ichor_sq_stmt_release(stmt_idx, conn_idx);
     return copy_n;
 }
 
 int64_t ichor_eco_sqlite_changes(uint64_t db_handle) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return 0;
-    return (int64_t)ichor_sq_api.changes((ichor_sqlite3*)(uintptr_t)db_handle);
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+    int rc = ichor_sq_api.changes(db);
+    ichor_sq_conn_release(conn_idx);
+    return (int64_t)rc;
 }
 
 int64_t ichor_eco_sqlite_last_insert_rowid(uint64_t db_handle) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return 0;
-    return ichor_sq_api.last_insert_rowid((ichor_sqlite3*)(uintptr_t)db_handle);
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+    int64_t rowid = ichor_sq_api.last_insert_rowid(db);
+    ichor_sq_conn_release(conn_idx);
+    return rowid;
 }
 
 int64_t ichor_eco_sqlite_errcode(uint64_t db_handle) {
-    if (!ichor_sqlite_ensure_loaded() || db_handle == 0) return -1;
-    return (int64_t)ichor_sq_api.errcode((ichor_sqlite3*)(uintptr_t)db_handle);
+    if (!ichor_sqlite_ensure_loaded()) return -1;
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+    int rc = ichor_sq_api.errcode(db);
+    ichor_sq_conn_release(conn_idx);
+    return (int64_t)rc;
+}
+
+int64_t ichor_eco_sqlite_errmsg(uint64_t db_handle, uint64_t dst_ptr, int64_t dst_cap) {
+    if (!ichor_sqlite_ensure_loaded() || dst_cap < 0 || dst_cap > INT_MAX ||
+        (dst_ptr == 0u && dst_cap > 0)) {
+        return -1;
+    }
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+    const char* msg = ichor_sq_api.errmsg(db);
+    int64_t res = 0;
+    if (msg) {
+        size_t len = strlen(msg);
+        if (len > (size_t)INT_MAX) len = (size_t)INT_MAX;
+        if (dst_ptr == 0u && dst_cap == 0) {
+            res = (int64_t)len;
+        } else if (dst_cap > 0 && len > 0) {
+            int64_t copy_n = ((int64_t)len < dst_cap) ? (int64_t)len : dst_cap;
+            memcpy((void*)(uintptr_t)dst_ptr, msg, (size_t)copy_n);
+            res = copy_n;
+        }
+    }
+    ichor_sq_conn_release(conn_idx);
+    return res;
+}
+
+int64_t ichor_eco_sqlite_busy_timeout(uint64_t db_handle, int64_t ms) {
+    if (!ichor_sqlite_ensure_loaded() || ms < 0 || ms > INT_MAX) return -1;
+    uint32_t conn_idx = 0;
+    ichor_sqlite3* db = NULL;
+    if (!ichor_sq_conn_acquire(db_handle, &conn_idx, &db)) return -1;
+    int rc = ichor_sq_api.busy_timeout(db, (int)ms);
+    ichor_sq_conn_release(conn_idx);
+    return (int64_t)rc;
 }
 
 /* ============================================================================

@@ -1156,6 +1156,7 @@ mod tests {
         let sqlite_builtins = [
             "eco_sqlite_is_available",
             "eco_sqlite_open",
+            "eco_sqlite_open_v2",
             "eco_sqlite_close",
             "eco_sqlite_exec",
             "eco_sqlite_prepare",
@@ -1178,6 +1179,8 @@ mod tests {
             "eco_sqlite_changes",
             "eco_sqlite_last_insert_rowid",
             "eco_sqlite_errcode",
+            "eco_sqlite_errmsg",
+            "eco_sqlite_busy_timeout",
         ];
         for name in sqlite_builtins {
             assert_eq!(

@@ -1,87 +1,28 @@
 // std/db/sqlite_test.ichor
-// End-to-end tests for std/db/sql.ichor and std/db/sqlite.ichor using an :memory: SQLite3 database.
+// End-to-end tests for std/db/sql.ichor and std/db/sqlite.ichor covering:
+// - :memory: and file-backed SQLite3 databases
+// - >4096-byte URI paths and invalid/empty path rejection (no silent :memory: fallback)
+// - sqlite_open_v2 (read-write/create and read-only enforcement)
+// - sqlite_errmsg_into, sqlite_set_busy_timeout, sqlite_enable_wal
+// - sqlite_tx_begin_immediate and nested SAVEPOINT begin/rollback/release
+// - BLOB (with embedded NUL bytes) and NULL round-trips
+// - Closed/invalid generational handle protection and 64-to-32-bit bounds checks
+// - Leak-free cleanup on all return paths
 
 import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::bytes;
 import std::encoding::json;
+import std::fs;
 import std::db::sql;
 import std::db::sqlite;
 
-fn put_str_create_items(b: &mut BytesMut) {
-    // "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score REAL)"
-    buf_put_ascii4(&mut *b, 67, 82, 69, 65); // CREA
-    buf_put_ascii4(&mut *b, 84, 69, 32, 84); // TE T
-    buf_put_ascii4(&mut *b, 65, 66, 76, 69); // ABLE
-    buf_put_ascii4(&mut *b, 32, 105, 116, 101); //  ite
-    buf_put_ascii4(&mut *b, 109, 115, 40, 105); // ms(i
-    buf_put_ascii4(&mut *b, 100, 32, 73, 78); // d IN
-    buf_put_ascii4(&mut *b, 84, 69, 71, 69); // TEGE
-    buf_put_ascii4(&mut *b, 82, 32, 80, 82); // R PR
-    buf_put_ascii4(&mut *b, 73, 77, 65, 82); // IMAR
-    buf_put_ascii4(&mut *b, 89, 32, 75, 69); // Y KE
-    buf_put_ascii4(&mut *b, 89, 44, 32, 110); // Y, n
-    buf_put_ascii4(&mut *b, 97, 109, 101, 32); // ame 
-    buf_put_ascii4(&mut *b, 84, 69, 88, 84); // TEXT
-    buf_put_ascii4(&mut *b, 44, 32, 115, 99); // , sc
-    buf_put_ascii4(&mut *b, 111, 114, 101, 32); // ore 
-    buf_put_ascii4(&mut *b, 82, 69, 65, 76); // REAL
-    bytes_mut_put_u8(&mut *b, 41); // )
+fn slice_of_str(s: str) -> Slice {
+    return slice_from_raw(str_ptr(s), str_len(s));
 }
 
-fn put_str_insert_item(b: &mut BytesMut) {
-    // "INSERT INTO items(id, name, score) VALUES(?, ?, ?)"
-    buf_put_ascii4(&mut *b, 73, 78, 83, 69); // INSE
-    buf_put_ascii4(&mut *b, 82, 84, 32, 73); // RT I
-    buf_put_ascii4(&mut *b, 78, 84, 79, 32); // NTO 
-    buf_put_ascii4(&mut *b, 105, 116, 101, 109); // item
-    buf_put_ascii4(&mut *b, 115, 40, 105, 100); // s(id
-    buf_put_ascii4(&mut *b, 44, 32, 110, 97); // , na
-    buf_put_ascii4(&mut *b, 109, 101, 44, 32); // me, 
-    buf_put_ascii4(&mut *b, 115, 99, 111, 114); // scor
-    buf_put_ascii4(&mut *b, 101, 41, 32, 86); // e) V
-    buf_put_ascii4(&mut *b, 65, 76, 85, 69); // ALUE
-    buf_put_ascii4(&mut *b, 83, 40, 63, 44); // S(?,
-    buf_put_ascii4(&mut *b, 32, 63, 44, 32); //  ?, 
-    buf_put_ascii2(&mut *b, 63, 41); // ?)
-}
-
-fn put_str_select_items(b: &mut BytesMut) {
-    // "SELECT id, name, score FROM items WHERE score >= ? ORDER BY id ASC"
-    buf_put_ascii4(&mut *b, 83, 69, 76, 69); // SELE
-    buf_put_ascii4(&mut *b, 67, 84, 32, 105); // CT i
-    buf_put_ascii4(&mut *b, 100, 44, 32, 110); // d, n
-    buf_put_ascii4(&mut *b, 97, 109, 101, 44); // ame,
-    buf_put_ascii4(&mut *b, 32, 115, 99, 111); //  sco
-    buf_put_ascii4(&mut *b, 114, 101, 32, 70); // re F
-    buf_put_ascii4(&mut *b, 82, 79, 77, 32); // ROM 
-    buf_put_ascii4(&mut *b, 105, 116, 101, 109); // item
-    buf_put_ascii4(&mut *b, 115, 32, 87, 72); // s WH
-    buf_put_ascii4(&mut *b, 69, 82, 69, 32); // ERE 
-    buf_put_ascii4(&mut *b, 115, 99, 111, 114); // scor
-    buf_put_ascii4(&mut *b, 101, 32, 62, 61); // e >=
-    buf_put_ascii4(&mut *b, 32, 63, 32, 79); //  ? O
-    buf_put_ascii4(&mut *b, 82, 68, 69, 82); // RDER
-    buf_put_ascii4(&mut *b, 32, 66, 89, 32); //  BY 
-    buf_put_ascii4(&mut *b, 105, 100, 32, 65); // id A
-    buf_put_ascii2(&mut *b, 83, 67); // SC
-}
-
-fn put_str_count_items(b: &mut BytesMut) {
-    // "SELECT COUNT(*) FROM items"
-    buf_put_ascii4(&mut *b, 83, 69, 76, 69); // SELE
-    buf_put_ascii4(&mut *b, 67, 84, 32, 67); // CT C
-    buf_put_ascii4(&mut *b, 79, 85, 78, 84); // OUNT
-    buf_put_ascii4(&mut *b, 40, 42, 41, 32); // (*) 
-    buf_put_ascii4(&mut *b, 70, 82, 79, 77); // FROM
-    buf_put_ascii4(&mut *b, 32, 105, 116, 101); //  ite
-    buf_put_ascii2(&mut *b, 109, 115); // ms
-}
-
-fn count_rows(conn: &SqliteConn) -> i64 {
-    let mut sql_buf = bytes_mut_with_capacity(64);
-    put_str_count_items(&mut sql_buf.buf);
-    let sql_s = bytes_mut_as_slice(&sql_buf.buf);
+fn count_rows_table(conn: &SqliteConn, sql_str: str) -> i64 {
+    let sql_s = slice_of_str(sql_str);
     let mut stmt = sqlite_prepare(conn, &sql_s);
     let mut cnt = -1;
     if sqlite_stmt_is_ok(&stmt) {
@@ -90,11 +31,19 @@ fn count_rows(conn: &SqliteConn) -> i64 {
         }
         sqlite_finalize(&mut stmt);
     }
-    bytes_mut_free(sql_buf.buf);
     return cnt;
 }
 
-fn test_sqlite_end_to_end() -> i64 {
+fn cleanup_db_files(base: str, wal: str, shm: str) {
+    let _ = fs_remove_file(base);
+    let _ = fs_remove_file(wal);
+    let _ = fs_remove_file(shm);
+}
+
+// ============================================================================
+// 1. Core :memory: DDL / DML / Transactions / Parameterized SELECT (leak-free)
+// ============================================================================
+fn test_sqlite_memory_end_to_end() -> i64 {
     if !sqlite_is_available() {
         return 1;
     }
@@ -103,111 +52,550 @@ fn test_sqlite_end_to_end() -> i64 {
         return 2;
     }
 
-    // 1. DDL: CREATE TABLE
-    let mut ddl_buf = bytes_mut_with_capacity(128);
-    put_str_create_items(&mut ddl_buf.buf);
-    let ddl = bytes_mut_as_slice(&ddl_buf.buf);
+    let ddl = slice_of_str("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score REAL)");
     if sqlite_exec(&conn, &ddl) != sql_ok() {
-        bytes_mut_free(ddl_buf.buf);
         sqlite_close(&mut conn);
         return 3;
     }
-    bytes_mut_free(ddl_buf.buf);
 
-    // 2. Parameterized INSERT inside a committed transaction
-    let mut ins_buf = bytes_mut_with_capacity(128);
-    put_str_insert_item(&mut ins_buf.buf);
-    let ins_sql = bytes_mut_as_slice(&ins_buf.buf);
+    let ins_sql = slice_of_str("INSERT INTO items(id, name, score) VALUES(?, ?, ?)");
     let mut ins_stmt = sqlite_prepare(&conn, &ins_sql);
     if !sqlite_stmt_is_ok(&ins_stmt) {
-        bytes_mut_free(ins_buf.buf);
         sqlite_close(&mut conn);
         return 4;
     }
 
-    let mut name1_buf = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut name1_buf.buf, 97, 108, 112, 104); // alph
-    bytes_mut_put_u8(&mut name1_buf.buf, 97); // a
-    let name1 = bytes_mut_as_slice(&name1_buf.buf);
-
-    let mut name2_buf = bytes_mut_with_capacity(16);
-    buf_put_ascii4(&mut name2_buf.buf, 98, 101, 116, 97); // beta
-    let name2 = bytes_mut_as_slice(&name2_buf.buf);
+    let name1 = slice_of_str("alpha");
+    let name2 = slice_of_str("beta");
 
     let mut tx1 = sqlite_tx_begin(&conn);
-    if tx1.err != sql_ok() { return 5; }
+    if tx1.err != sql_ok() {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 5;
+    }
 
     // Row 1: (1, "alpha", 92.5)
-    let name1_bind = bytes_mut_as_slice(&name1_buf.buf);
+    let name1_bind = slice_of_str("alpha");
     sqlite_bind_value(&ins_stmt, 1, &sql_val_i64(1));
     sqlite_bind_value(&ins_stmt, 2, &sql_val_text(name1_bind));
     sqlite_bind_value(&ins_stmt, 3, &sql_val_f64(92.5));
-    if sqlite_step(&ins_stmt) != sql_done() { return 6; }
+    if sqlite_step(&ins_stmt) != sql_done() {
+        sqlite_tx_finish(&mut tx1);
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 6;
+    }
     sqlite_reset(&ins_stmt);
 
     // Row 2: (2, "beta", 65.0)
     sqlite_bind_i64(&ins_stmt, 1, 2);
     sqlite_bind_text(&ins_stmt, 2, &name2);
     sqlite_bind_f64(&ins_stmt, 3, 65.0);
-    if sqlite_step(&ins_stmt) != sql_done() { return 7; }
+    if sqlite_step(&ins_stmt) != sql_done() {
+        sqlite_tx_finish(&mut tx1);
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 7;
+    }
     sqlite_reset(&ins_stmt);
 
-    if sqlite_tx_commit(&mut tx1) != sql_ok() { return 8; }
+    if sqlite_tx_commit(&mut tx1) != sql_ok() {
+        sqlite_tx_finish(&mut tx1);
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 8;
+    }
     sqlite_tx_finish(&mut tx1);
 
-    if count_rows(&conn) != 2 { return 9; }
+    if count_rows_table(&conn, "SELECT COUNT(*) FROM items") != 2 {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 9;
+    }
 
-    // 3. Uncommitted scoped transaction automatically rolls back on finish
+    // Uncommitted scoped transaction automatically rolls back on finish
     let mut tx2 = sqlite_tx_begin(&conn);
-    if tx2.err != sql_ok() { return 10; }
+    if tx2.err != sql_ok() {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 10;
+    }
     sqlite_bind_i64(&ins_stmt, 1, 3);
     sqlite_bind_text(&ins_stmt, 2, &name2);
     sqlite_bind_f64(&ins_stmt, 3, 100.0);
-    if sqlite_step(&ins_stmt) != sql_done() { return 11; }
+    if sqlite_step(&ins_stmt) != sql_done() {
+        sqlite_tx_finish(&mut tx2);
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 11;
+    }
     sqlite_reset(&ins_stmt);
-    // Finish without commit -> auto rollback!
-    if sqlite_tx_finish(&mut tx2) != sql_ok() { return 12; }
+    if sqlite_tx_finish(&mut tx2) != sql_ok() {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 12;
+    }
 
-    if count_rows(&conn) != 2 { return 13; }
+    if count_rows_table(&conn, "SELECT COUNT(*) FROM items") != 2 {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 13;
+    }
 
-    // 4. Parameterized SELECT query
-    let mut sel_buf = bytes_mut_with_capacity(128);
-    put_str_select_items(&mut sel_buf.buf);
-    let sel_sql = bytes_mut_as_slice(&sel_buf.buf);
+    // Parameterized SELECT query
+    let sel_sql = slice_of_str("SELECT id, name, score FROM items WHERE score >= ? ORDER BY id ASC");
     let mut sel_stmt = sqlite_prepare(&conn, &sel_sql);
-    if !sqlite_stmt_is_ok(&sel_stmt) { return 14; }
+    if !sqlite_stmt_is_ok(&sel_stmt) {
+        sqlite_finalize(&mut ins_stmt);
+        sqlite_close(&mut conn);
+        return 14;
+    }
     sqlite_bind_f64(&sel_stmt, 1, 80.0);
 
-    if sqlite_step(&sel_stmt) != sql_row() { return 15; }
-    if sqlite_col_count(&sel_stmt) != 3 { return 16; }
-    if sqlite_col_type(&sel_stmt, 0) != sql_type_integer() { return 17; }
-    if sqlite_col_i64(&sel_stmt, 0) != 1 { return 18; }
-    if sqlite_col_type(&sel_stmt, 1) != sql_type_text() { return 19; }
-
+    let mut rc = 0;
     let mut out_name = bytes_mut_with_capacity(32);
-    let copied = sqlite_col_text_into(&sel_stmt, 1, &mut out_name.buf);
-    if copied != 5 { return 20; }
-    let out_name_s = bytes_mut_as_slice(&out_name.buf);
-    if !slice_eq(&out_name_s, &name1) { return 21; }
 
-    let score = sqlite_col_f64(&sel_stmt, 2);
-    if score < 92.0 || score > 93.0 { return 22; }
+    if sqlite_step(&sel_stmt) != sql_row() { rc = 15; }
+    if rc == 0 && sqlite_col_count(&sel_stmt) != 3 { rc = 16; }
+    if rc == 0 && sqlite_col_type(&sel_stmt, 0) != sql_type_integer() { rc = 17; }
+    if rc == 0 && sqlite_col_i64(&sel_stmt, 0) != 1 { rc = 18; }
+    if rc == 0 && sqlite_col_type(&sel_stmt, 1) != sql_type_text() { rc = 19; }
+    if rc == 0 {
+        let copied = sqlite_col_text_into(&sel_stmt, 1, &mut out_name.buf);
+        if copied != 5 { rc = 20; }
+    }
+    if rc == 0 {
+        let out_name_s = bytes_mut_as_slice(&out_name.buf);
+        if !slice_eq(&out_name_s, &name1) { rc = 21; }
+    }
+    if rc == 0 {
+        let score = sqlite_col_f64(&sel_stmt, 2);
+        if score < 92.0 || score > 93.0 { rc = 22; }
+    }
+    if rc == 0 && sqlite_step(&sel_stmt) != sql_done() { rc = 23; }
 
-    // Expect no second row matching score >= 80.0
-    if sqlite_step(&sel_stmt) != sql_done() { return 23; }
-
+    bytes_mut_free(out_name.buf);
     sqlite_finalize(&mut sel_stmt);
     sqlite_finalize(&mut ins_stmt);
-    bytes_mut_free(out_name.buf);
-    bytes_mut_free(sel_buf.buf);
-    bytes_mut_free(ins_buf.buf);
-    bytes_mut_free(name1_buf.buf);
-    bytes_mut_free(name2_buf.buf);
+    if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 24; }
+    return rc;
+}
 
-    if sqlite_close(&mut conn) != sql_ok() { return 24; }
+// ============================================================================
+// 2. Invalid / empty / oversized non-URI paths must fail (no :memory: fallback)
+// ============================================================================
+fn test_sqlite_invalid_paths() -> i64 {
+    // Empty slice
+    let empty = slice_empty();
+    let mut c1 = sqlite_open(&empty);
+    if sqlite_conn_is_open(&c1) {
+        sqlite_close(&mut c1);
+        return 101;
+    }
+
+    // Raw null pointer + 0 len
+    if eco_sqlite_open(0 as u64, 0) != (0 as u64) {
+        return 102;
+    }
+
+    // Non-existent parent directory
+    let bad_path = slice_of_str("/nonexistent_ichor_sqlite_dir_xyz/test.db");
+    let mut c2 = sqlite_open(&bad_path);
+    if sqlite_conn_is_open(&c2) {
+        sqlite_close(&mut c2);
+        return 103;
+    }
+
+    // >4096-byte non-URI filesystem path must fail rather than silently opening :memory:
+    let mut long_bad = bytes_mut_with_capacity(4300);
+    let prefix = slice_of_str("/tmp/ichor_nonexistent_");
+    bytes_mut_put_slice(&mut long_bad.buf, &prefix);
+    let mut i = 0;
+    while i < 4200 {
+        bytes_mut_put_u8(&mut long_bad.buf, 97); // 'a'
+        i += 1;
+    }
+    let suffix = slice_of_str(".db");
+    bytes_mut_put_slice(&mut long_bad.buf, &suffix);
+    let long_bad_s = bytes_mut_as_slice(&long_bad.buf);
+    let mut c3 = sqlite_open(&long_bad_s);
+    bytes_mut_free(long_bad.buf);
+    if sqlite_conn_is_open(&c3) {
+        sqlite_close(&mut c3);
+        return 104;
+    }
+
+    // Invalid open_v2 flags (0 and negative)
+    let mem = slice_of_str(":memory:");
+    let mut c4 = sqlite_open_v2(&mem, 0);
+    if sqlite_conn_is_open(&c4) {
+        sqlite_close(&mut c4);
+        return 105;
+    }
+    let mut c5 = sqlite_open_v2(&mem, -1);
+    if sqlite_conn_is_open(&c5) {
+        sqlite_close(&mut c5);
+        return 106;
+    }
+    return 0;
+}
+
+// ============================================================================
+// 3. File-backed DB, open_v2, WAL, busy_timeout, BEGIN IMMEDIATE, SAVEPOINT
+// ============================================================================
+fn test_sqlite_file_wal_tx_savepoint() -> i64 {
+    let db_str = "/tmp/ichor_sqlite_test_prod.db";
+    let wal_str = "/tmp/ichor_sqlite_test_prod.db-wal";
+    let shm_str = "/tmp/ichor_sqlite_test_prod.db-shm";
+    cleanup_db_files(db_str, wal_str, shm_str);
+
+    let db_path = slice_of_str(db_str);
+    let rw_create = sqlite_open_readwrite() + sqlite_open_create();
+    let mut conn = sqlite_open_v2(&db_path, rw_create);
+    if !sqlite_conn_is_open(&conn) {
+        cleanup_db_files(db_str, wal_str, shm_str);
+        return 201;
+    }
+
+    let mut rc = 0;
+
+    if sqlite_set_busy_timeout(&conn, 5000) != sql_ok() { rc = 202; }
+    if rc == 0 && sqlite_enable_wal(&conn) != sql_ok() { rc = 203; }
+
+    // Verify PRAGMA journal_mode reports "wal"
+    if rc == 0 {
+        let pj = slice_of_str("PRAGMA journal_mode;");
+        let mut st = sqlite_prepare(&conn, &pj);
+        if !sqlite_stmt_is_ok(&st) {
+            rc = 204;
+        } else {
+            let mut mode_buf = bytes_mut_with_capacity(16);
+            if sqlite_step(&st) != sql_row() {
+                rc = 205;
+            } else {
+                let n = sqlite_col_text_into(&st, 0, &mut mode_buf.buf);
+                let mode_s = bytes_mut_as_slice(&mode_buf.buf);
+                let wal_expected = slice_of_str("wal");
+                if n != 3 || !slice_eq(&mode_s, &wal_expected) {
+                    rc = 206;
+                }
+            }
+            bytes_mut_free(mode_buf.buf);
+            sqlite_finalize(&mut st);
+        }
+    }
+
+    // Create table
+    let ddl = slice_of_str("CREATE TABLE log(id INTEGER PRIMARY KEY, msg TEXT)");
+    if rc == 0 && sqlite_exec(&conn, &ddl) != sql_ok() { rc = 207; }
+
+    // BEGIN IMMEDIATE transaction
+    if rc == 0 {
+        let mut tx = sqlite_tx_begin_immediate(&conn);
+        if tx.err != sql_ok() {
+            rc = 208;
+        } else {
+            let ins1 = slice_of_str("INSERT INTO log(id, msg) VALUES(1, 'committed')");
+            if sqlite_exec(&conn, &ins1) != sql_ok() { rc = 209; }
+            if rc == 0 && sqlite_tx_commit(&mut tx) != sql_ok() { rc = 210; }
+            sqlite_tx_finish(&mut tx);
+        }
+    }
+
+    // Nested SAVEPOINTs: outer kept, inner rolled back
+    if rc == 0 {
+        let sp1 = slice_of_str("sp_outer");
+        let sp2 = slice_of_str("sp_inner");
+        let bad_sp = slice_of_str("sp;DROP");
+        if sqlite_savepoint_begin(&conn, &bad_sp) >= 0 { rc = 211; }
+        if rc == 0 && sqlite_savepoint_begin(&conn, &sp1) != sql_ok() { rc = 212; }
+        let ins2 = slice_of_str("INSERT INTO log(id, msg) VALUES(2, 'outer_ok')");
+        if rc == 0 && sqlite_exec(&conn, &ins2) != sql_ok() { rc = 213; }
+        if rc == 0 && sqlite_savepoint_begin(&conn, &sp2) != sql_ok() { rc = 214; }
+        let ins3 = slice_of_str("INSERT INTO log(id, msg) VALUES(3, 'inner_rolled_back')");
+        if rc == 0 && sqlite_exec(&conn, &ins3) != sql_ok() { rc = 215; }
+        if rc == 0 && sqlite_savepoint_rollback(&conn, &sp2) != sql_ok() { rc = 216; }
+        if rc == 0 && sqlite_savepoint_release(&conn, &sp2) != sql_ok() { rc = 217; }
+        if rc == 0 && sqlite_savepoint_release(&conn, &sp1) != sql_ok() { rc = 218; }
+        if rc == 0 && count_rows_table(&conn, "SELECT COUNT(*) FROM log") != 2 { rc = 219; }
+    }
+
+    if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 220; }
+    if rc != 0 {
+        cleanup_db_files(db_str, wal_str, shm_str);
+        return rc;
+    }
+
+    // Reopen read-only via sqlite_open_v2 and verify persistence + write rejection
+    let mut ro = sqlite_open_v2(&db_path, sqlite_open_readonly());
+    if !sqlite_conn_is_open(&ro) {
+        cleanup_db_files(db_str, wal_str, shm_str);
+        return 221;
+    }
+    if count_rows_table(&ro, "SELECT COUNT(*) FROM log") != 2 { rc = 222; }
+    if rc == 0 {
+        let ro_write = slice_of_str("INSERT INTO log(id, msg) VALUES(99, 'denied')");
+        if sqlite_exec(&ro, &ro_write) == sql_ok() { rc = 223; }
+    }
+    if rc == 0 {
+        let mut emsg = bytes_mut_with_capacity(64);
+        let n = sqlite_errmsg_into(&ro, &mut emsg.buf);
+        bytes_mut_free(emsg.buf);
+        if n <= 0 { rc = 224; }
+    }
+    if sqlite_close(&mut ro) != sql_ok() && rc == 0 { rc = 225; }
+
+    cleanup_db_files(db_str, wal_str, shm_str);
+    return rc;
+}
+
+// ============================================================================
+// 4. >4096-byte valid URI path writes to disk and persists across reopen
+// ============================================================================
+fn test_sqlite_long_path_persistence() -> i64 {
+    let raw_file = "/tmp/ichor_sqlite_long_uri_test.db";
+    let raw_wal = "/tmp/ichor_sqlite_long_uri_test.db-wal";
+    let raw_shm = "/tmp/ichor_sqlite_long_uri_test.db-shm";
+    cleanup_db_files(raw_file, raw_wal, raw_shm);
+
+    // Build a >4096-byte valid SQLite URI: file:/tmp/ichor_sqlite_long_uri_test.db?pad=aaaa...
+    let mut uri_buf = bytes_mut_with_capacity(4300);
+    let uri_prefix = slice_of_str("file:/tmp/ichor_sqlite_long_uri_test.db?pad=");
+    bytes_mut_put_slice(&mut uri_buf.buf, &uri_prefix);
+    let mut i = 0;
+    while i < 4150 {
+        bytes_mut_put_u8(&mut uri_buf.buf, 120); // 'x'
+        i += 1;
+    }
+    let uri_s = bytes_mut_as_slice(&uri_buf.buf);
+    if uri_s.len <= 4096 {
+        bytes_mut_free(uri_buf.buf);
+        return 301;
+    }
+
+    let flags = sqlite_open_readwrite() + sqlite_open_create() + sqlite_open_uri();
+    let mut conn = sqlite_open_v2(&uri_s, flags);
+    if !sqlite_conn_is_open(&conn) {
+        bytes_mut_free(uri_buf.buf);
+        cleanup_db_files(raw_file, raw_wal, raw_shm);
+        return 302;
+    }
+
+    let mut rc = 0;
+    let ddl = slice_of_str("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)");
+    if sqlite_exec(&conn, &ddl) != sql_ok() { rc = 303; }
+    let ins = slice_of_str("INSERT INTO kv(k, v) VALUES(42, 'long_path_ok')");
+    if rc == 0 && sqlite_exec(&conn, &ins) != sql_ok() { rc = 304; }
+    if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 305; }
+
+    // Reopen using the SAME >4096-byte URI and verify data persisted
+    if rc == 0 {
+        let mut conn2 = sqlite_open_v2(&uri_s, sqlite_open_readonly() + sqlite_open_uri());
+        if !sqlite_conn_is_open(&conn2) {
+            rc = 306;
+        } else {
+            if count_rows_table(&conn2, "SELECT COUNT(*) FROM kv WHERE k = 42") != 1 {
+                rc = 307;
+            }
+            if sqlite_close(&mut conn2) != sql_ok() && rc == 0 { rc = 308; }
+        }
+    }
+
+    // Also reopen using plain file path to prove it wrote to disk, not :memory:
+    if rc == 0 {
+        let plain_s = slice_of_str(raw_file);
+        let mut conn3 = sqlite_open(&plain_s);
+        if !sqlite_conn_is_open(&conn3) {
+            rc = 309;
+        } else {
+            if count_rows_table(&conn3, "SELECT COUNT(*) FROM kv WHERE k = 42") != 1 {
+                rc = 310;
+            }
+            if sqlite_close(&mut conn3) != sql_ok() && rc == 0 { rc = 311; }
+        }
+    }
+
+    bytes_mut_free(uri_buf.buf);
+    cleanup_db_files(raw_file, raw_wal, raw_shm);
+    return rc;
+}
+
+// ============================================================================
+// 5. BLOB (with embedded NUL bytes), NULL, and errmsg_into
+// ============================================================================
+fn test_sqlite_blob_null_errmsg() -> i64 {
+    let mut conn = sqlite_open_memory();
+    if !sqlite_conn_is_open(&conn) {
+        return 401;
+    }
+
+    let mut rc = 0;
+    let ddl = slice_of_str("CREATE TABLE bin(id INTEGER PRIMARY KEY, raw BLOB, note TEXT)");
+    if sqlite_exec(&conn, &ddl) != sql_ok() { rc = 402; }
+
+    // Prepare BLOB with embedded NUL bytes: [0x00, 0x01, 0xFF, 0x00, 0x42]
+    let mut blob_in = bytes_mut_with_capacity(16);
+    bytes_mut_put_u8(&mut blob_in.buf, 0);
+    bytes_mut_put_u8(&mut blob_in.buf, 1);
+    bytes_mut_put_u8(&mut blob_in.buf, 255);
+    bytes_mut_put_u8(&mut blob_in.buf, 0);
+    bytes_mut_put_u8(&mut blob_in.buf, 66);
+    let blob_in_s = bytes_mut_as_slice(&blob_in.buf);
+
+    if rc == 0 {
+        let ins = slice_of_str("INSERT INTO bin(id, raw, note) VALUES(?, ?, ?)");
+        let mut st = sqlite_prepare(&conn, &ins);
+        if !sqlite_stmt_is_ok(&st) {
+            rc = 403;
+        } else {
+            if sqlite_bind_i64(&st, 1, 7) != sql_ok() { rc = 404; }
+            if rc == 0 && sqlite_bind_blob(&st, 2, &blob_in_s) != sql_ok() { rc = 405; }
+            if rc == 0 && sqlite_bind_null(&st, 3) != sql_ok() { rc = 406; }
+            if rc == 0 && sqlite_step(&st) != sql_done() { rc = 407; }
+            sqlite_finalize(&mut st);
+        }
+    }
+
+    if rc == 0 {
+        let sel = slice_of_str("SELECT id, raw, note FROM bin WHERE id = 7");
+        let mut st = sqlite_prepare(&conn, &sel);
+        if !sqlite_stmt_is_ok(&st) {
+            rc = 408;
+        } else {
+            let mut blob_out = bytes_mut_with_capacity(16);
+            if sqlite_step(&st) != sql_row() { rc = 409; }
+            if rc == 0 && sqlite_col_type(&st, 1) != sql_type_blob() { rc = 410; }
+            if rc == 0 && sqlite_col_bytes(&st, 1) != 5 { rc = 411; }
+            if rc == 0 {
+                let n = sqlite_col_blob_into(&st, 1, &mut blob_out.buf);
+                let blob_out_s = bytes_mut_as_slice(&blob_out.buf);
+                if n != 5 || !slice_eq(&blob_out_s, &blob_in_s) { rc = 412; }
+            }
+            if rc == 0 && sqlite_col_type(&st, 2) != sql_type_null() { rc = 413; }
+            bytes_mut_free(blob_out.buf);
+            sqlite_finalize(&mut st);
+        }
+    }
+
+    // Trigger SQLite error and inspect errcode + errmsg_into
+    if rc == 0 {
+        let bad_sql = slice_of_str("SELECT * FROM table_that_does_not_exist_ichor");
+        if sqlite_exec(&conn, &bad_sql) == sql_ok() { rc = 414; }
+        if rc == 0 && sqlite_errcode(&conn) == sql_ok() { rc = 415; }
+        if rc == 0 {
+            let mut emsg = bytes_mut_with_capacity(64);
+            let n = sqlite_errmsg_into(&conn, &mut emsg.buf);
+            bytes_mut_free(emsg.buf);
+            if n <= 0 { rc = 416; }
+        }
+    }
+
+    bytes_mut_free(blob_in.buf);
+    if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 417; }
+    return rc;
+}
+
+// ============================================================================
+// 6. Closed/invalid generational handle protection & 64->32-bit bounds checks
+// ============================================================================
+fn test_sqlite_handles_and_bounds() -> i64 {
+    let mut conn = sqlite_open_memory();
+    if !sqlite_conn_is_open(&conn) {
+        return 501;
+    }
+
+    let mut rc = 0;
+    let ddl = slice_of_str("CREATE TABLE t(a INTEGER)");
+    if sqlite_exec(&conn, &ddl) != sql_ok() { rc = 502; }
+
+    let ins = slice_of_str("INSERT INTO t(a) VALUES(?)");
+    let mut stmt = sqlite_prepare(&conn, &ins);
+    if rc == 0 && !sqlite_stmt_is_ok(&stmt) { rc = 503; }
+
+    // 64-bit to 32-bit truncation & negative bounds checks
+    if rc == 0 {
+        if sqlite_bind_i64(&stmt, 0, 1) >= 0 { rc = 504; }
+        if rc == 0 && sqlite_bind_i64(&stmt, -1, 1) >= 0 { rc = 505; }
+        if rc == 0 && sqlite_bind_i64(&stmt, 2147483648, 1) >= 0 { rc = 506; }
+        // (1 << 32) + 1 would truncate to 1 if cast unsafely to int
+        if rc == 0 && sqlite_bind_i64(&stmt, 4294967297, 1) >= 0 { rc = 507; }
+        if rc == 0 && sqlite_col_type(&stmt, -1) >= 0 { rc = 508; }
+        // (1 << 32) would truncate to 0 if cast unsafely to int
+        if rc == 0 && sqlite_col_type(&stmt, 4294967296) >= 0 { rc = 509; }
+        if rc == 0 && sqlite_col_bytes(&stmt, 4294967296) >= 0 { rc = 510; }
+        if rc == 0 && sqlite_set_busy_timeout(&conn, -1) >= 0 { rc = 511; }
+        if rc == 0 && sqlite_set_busy_timeout(&conn, 2147483648) >= 0 { rc = 512; }
+        let hi = slice_of_str("hi");
+        if rc == 0 && eco_sqlite_bind_text(stmt.handle, 1, hi.ptr, 4294967296) >= 0 { rc = 513; }
+    }
+
+    // Handle kind mismatch protection (conn handle as stmt, stmt handle as conn)
+    if rc == 0 {
+        if eco_sqlite_step(conn.handle) >= 0 { rc = 514; }
+        if rc == 0 && eco_sqlite_errcode(stmt.handle) >= 0 { rc = 515; }
+    }
+
+    // Save raw handles and close conn while stmt is STILL open -> must auto-finalize & invalidate stmt
+    let saved_conn_h = conn.handle;
+    let saved_stmt_h = stmt.handle;
+    if sqlite_close(&mut conn) != sql_ok() && rc == 0 { rc = 516; }
+
+    // All operations on stale stmt handle must fail deterministically without UAF
+    if rc == 0 {
+        if eco_sqlite_step(saved_stmt_h) >= 0 { rc = 517; }
+        if rc == 0 && eco_sqlite_reset(saved_stmt_h) >= 0 { rc = 518; }
+        if rc == 0 && eco_sqlite_bind_i64(saved_stmt_h, 1, 99) >= 0 { rc = 519; }
+        if rc == 0 && eco_sqlite_col_count(saved_stmt_h) >= 0 { rc = 520; }
+        if rc == 0 && eco_sqlite_col_type(saved_stmt_h, 0) >= 0 { rc = 521; }
+        if rc == 0 && eco_sqlite_col_bytes(saved_stmt_h, 0) >= 0 { rc = 522; }
+        if rc == 0 && eco_sqlite_finalize(saved_stmt_h) >= 0 { rc = 523; }
+    }
+
+    // All operations on stale conn handle must fail deterministically without UAF
+    if rc == 0 {
+        let q = slice_of_str("SELECT 1");
+        if eco_sqlite_close(saved_conn_h) >= 0 { rc = 524; }
+        if rc == 0 && eco_sqlite_exec(saved_conn_h, q.ptr, q.len) >= 0 { rc = 525; }
+        if rc == 0 && eco_sqlite_prepare(saved_conn_h, q.ptr, q.len) != (0 as u64) { rc = 526; }
+        if rc == 0 && eco_sqlite_changes(saved_conn_h) >= 0 { rc = 527; }
+        if rc == 0 && eco_sqlite_last_insert_rowid(saved_conn_h) >= 0 { rc = 528; }
+        if rc == 0 && eco_sqlite_errcode(saved_conn_h) >= 0 { rc = 529; }
+        if rc == 0 && eco_sqlite_errmsg(saved_conn_h, 0 as u64, 0) >= 0 { rc = 530; }
+        if rc == 0 && eco_sqlite_busy_timeout(saved_conn_h, 100) >= 0 { rc = 531; }
+    }
+
+    // Prevent stale handle reuse if a new connection is opened in the same slot (generation check)
+    if rc == 0 {
+        let mut conn2 = sqlite_open_memory();
+        if !sqlite_conn_is_open(&conn2) {
+            rc = 532;
+        } else {
+            if conn2.handle == saved_conn_h { rc = 533; }
+            if rc == 0 && eco_sqlite_errcode(saved_conn_h) >= 0 { rc = 534; }
+            if sqlite_close(&mut conn2) != sql_ok() && rc == 0 { rc = 535; }
+        }
+    }
+
+    return rc;
+}
+
+fn run_all_sqlite_tests() -> i64 {
+    let r1 = test_sqlite_memory_end_to_end();
+    if r1 != 0 { return r1; }
+    let r2 = test_sqlite_invalid_paths();
+    if r2 != 0 { return r2; }
+    let r3 = test_sqlite_file_wal_tx_savepoint();
+    if r3 != 0 { return r3; }
+    let r4 = test_sqlite_long_path_persistence();
+    if r4 != 0 { return r4; }
+    let r5 = test_sqlite_blob_null_errmsg();
+    if r5 != 0 { return r5; }
+    let r6 = test_sqlite_handles_and_bounds();
+    if r6 != 0 { return r6; }
     return 0;
 }
 
 fn main() {
-    println_i64(test_sqlite_end_to_end());
+    println_i64(run_all_sqlite_tests());
 }
