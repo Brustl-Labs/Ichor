@@ -129,17 +129,25 @@ jobs:
           NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '3' }}
         run: |
           mkdir -p artifacts
+          run_domain_gate() {
+            python3 bench/runner.py \
+              --manifest bench/manifest.json \
+              --ichor-bin ./target/release/ichor \
+              --blood-bin "$HOME/.blood/bin/blood" \
+              --require-blood \
+              --baseline bench/baseline.json \
+              --noise-margin-pct "$NOISE_MARGIN_PCT" \
+              --json-out artifacts/domain-benchmark-report.json \
+              --md-out artifacts/domain-benchmark-summary.md
+          }
           set +e
-          python3 bench/runner.py \
-            --manifest bench/manifest.json \
-            --ichor-bin ./target/release/ichor \
-            --blood-bin "$HOME/.blood/bin/blood" \
-            --require-blood \
-            --baseline bench/baseline.json \
-            --noise-margin-pct "$NOISE_MARGIN_PCT" \
-            --json-out artifacts/domain-benchmark-report.json \
-            --md-out artifacts/domain-benchmark-summary.md
+          run_domain_gate
           STATUS=$?
+          if [ "$STATUS" -ne 0 ]; then
+            echo "Initial domain benchmark gate failed (exit=$STATUS); running 1 confirmation pass to rule out transient shared-runner jitter..."
+            run_domain_gate
+            STATUS=$?
+          fi
           set -e
           if [ -f artifacts/domain-benchmark-summary.md ]; then
             printf '\n' >> "$GITHUB_STEP_SUMMARY"

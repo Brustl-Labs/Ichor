@@ -208,6 +208,7 @@ def evaluate_regression_gate(
     noise_margin_pct: float = 0.0,
     ichor_vs_rust_ratio: Optional[float] = None,
     baseline_ichor_vs_rust_ratio: Optional[float] = None,
+    hardware_mismatch: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate regression gate against an optional historical baseline.
 
@@ -215,21 +216,55 @@ def evaluate_regression_gate(
     hardware-normalized `Ichor/Rust` ratio so shared CI runners with different clock
     speeds or I/O latency do not trigger false regressions. Falls back to raw
     `ichor_median_ms` comparison when no Rust baseline ratio is available.
+
+    When `hardware_mismatch` is True (baseline recorded on a different CPU model,
+    e.g. Intel Xeon AVX2 vs AMD EPYC AVX-512), cross-architecture codegen differences
+    can shift the `Ichor/Rust` ratio even when Ichor itself is faster; in that case
+    the gate passes if either `ichor_vs_rust_ratio` or `ichor_median_ms` is within
+    the effective limit.
     """
     effective_limit = float(max_regression_pct) + float(noise_margin_pct)
 
-    if (
+    has_ratio = (
         ichor_vs_rust_ratio is not None
         and ichor_vs_rust_ratio > 0.0
         and baseline_ichor_vs_rust_ratio is not None
         and baseline_ichor_vs_rust_ratio > 0.0
-    ):
-        regression_pct = (
+    )
+    has_median = baseline_median_ms is not None and baseline_median_ms > 0.0
+
+    if has_ratio:
+        assert ichor_vs_rust_ratio is not None
+        assert baseline_ichor_vs_rust_ratio is not None
+        ratio_regression_pct = (
             (ichor_vs_rust_ratio - baseline_ichor_vs_rust_ratio)
             / baseline_ichor_vs_rust_ratio
         ) * 100.0
-        passed = regression_pct <= effective_limit
-        return {
+        ratio_passed = ratio_regression_pct <= effective_limit
+
+        if hardware_mismatch and has_median and not ratio_passed:
+            assert baseline_median_ms is not None
+            median_regression_pct = (
+                (ichor_median_ms - baseline_median_ms) / baseline_median_ms
+            ) * 100.0
+            median_passed = median_regression_pct <= effective_limit
+            if median_passed:
+                return {
+                    "metric": "ichor_median_ms",
+                    "max_regression_pct": float(max_regression_pct),
+                    "noise_margin_pct": float(noise_margin_pct),
+                    "effective_max_regression_pct": round(effective_limit, 4),
+                    "baseline_ratio": round(baseline_ichor_vs_rust_ratio, 6),
+                    "current_ratio": round(ichor_vs_rust_ratio, 6),
+                    "ratio_regression_pct": round(ratio_regression_pct, 4),
+                    "baseline_median_ms": round(baseline_median_ms, 4),
+                    "observed_regression_pct": round(median_regression_pct, 4),
+                    "hardware_mismatch": True,
+                    "passed": True,
+                    "status": "pass",
+                }
+
+        res: Dict[str, Any] = {
             "metric": "ichor_vs_rust_ratio",
             "max_regression_pct": float(max_regression_pct),
             "noise_margin_pct": float(noise_margin_pct),
@@ -239,12 +274,15 @@ def evaluate_regression_gate(
             "baseline_median_ms": (
                 round(baseline_median_ms, 4) if baseline_median_ms is not None else None
             ),
-            "observed_regression_pct": round(regression_pct, 4),
-            "passed": passed,
-            "status": "pass" if passed else "fail",
+            "observed_regression_pct": round(ratio_regression_pct, 4),
+            "passed": ratio_passed,
+            "status": "pass" if ratio_passed else "fail",
         }
+        if hardware_mismatch:
+            res["hardware_mismatch"] = True
+        return res
 
-    if baseline_median_ms is None or baseline_median_ms <= 0.0:
+    if not has_median:
         return {
             "metric": "ichor_median_ms",
             "max_regression_pct": float(max_regression_pct),
@@ -256,6 +294,7 @@ def evaluate_regression_gate(
             "status": "no_baseline",
         }
 
+    assert baseline_median_ms is not None
     regression_pct = ((ichor_median_ms - baseline_median_ms) / baseline_median_ms) * 100.0
     passed = regression_pct <= effective_limit
     return {

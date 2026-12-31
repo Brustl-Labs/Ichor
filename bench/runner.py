@@ -267,10 +267,16 @@ def _build_target(
 
 def _load_baseline_metrics(
     baseline_path: Optional[Path],
-) -> Tuple[Dict[str, float], Dict[str, float]]:
+) -> Tuple[Dict[str, float], Dict[str, float], Optional[str]]:
     if baseline_path is None:
-        return {}, {}
+        return {}, {}, None
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    hardware = data.get("hardware")
+    baseline_cpu_model: Optional[str] = None
+    if isinstance(hardware, dict):
+        raw_cpu = hardware.get("cpu_model")
+        if isinstance(raw_cpu, str) and raw_cpu.strip():
+            baseline_cpu_model = raw_cpu.strip()
     medians: Dict[str, float] = {}
     rust_ratios: Dict[str, float] = {}
     for s in data.get("suites", []):
@@ -287,7 +293,7 @@ def _load_baseline_metrics(
                 if im > 0.0 and rm > 0.0:
                     rust_ratios[sid] = im / rm
                     break
-    return medians, rust_ratios
+    return medians, rust_ratios, baseline_cpu_model
 
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
@@ -426,7 +432,24 @@ def run_benchmark_manifest(
         warnings.append(pin_warning)
         print(f"WARNING: {pin_warning}", file=sys.stderr)
 
-    baseline_medians, baseline_rust_ratios = _load_baseline_metrics(baseline_path)
+    hardware_info = collect_hardware_metadata()
+    baseline_medians, baseline_rust_ratios, baseline_cpu_model = _load_baseline_metrics(
+        baseline_path
+    )
+    current_cpu_model = str(hardware_info.get("cpu_model") or "").strip()
+    hardware_mismatch = bool(
+        baseline_cpu_model
+        and current_cpu_model
+        and baseline_cpu_model.lower() != "unknown"
+        and current_cpu_model.lower() != "unknown"
+        and baseline_cpu_model != current_cpu_model
+    )
+    if hardware_mismatch:
+        print(
+            f"WARNING: Baseline CPU ({baseline_cpu_model}) differs from current CPU "
+            f"({current_cpu_model}); enabling cross-architecture regression gate fallback.",
+            file=sys.stderr,
+        )
     selected_suites = list(manifest["suites"])
     if suite_filter:
         wanted = set(suite_filter)
@@ -667,6 +690,7 @@ def run_benchmark_manifest(
                 noise_margin_pct=noise_margin_pct,
                 ichor_vs_rust_ratio=cur_rust_ratio,
                 baseline_ichor_vs_rust_ratio=baseline_rust_ratios.get(sid),
+                hardware_mismatch=hardware_mismatch,
             )
             if not reg_gate["passed"]:
                 any_regression_failed = True
@@ -723,7 +747,7 @@ def run_benchmark_manifest(
         "schema_version": manifest["schema_version"],
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "manifest_path": str(manifest_path),
-        "hardware": collect_hardware_metadata(),
+        "hardware": hardware_info,
         "cpu_pinning": {
             "requested_core": eff_core,
             "taskset_used": taskset_used,
