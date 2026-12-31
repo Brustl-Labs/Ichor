@@ -1,0 +1,12 @@
+// category: mutable-aliasing
+// description: Simultaneous mutable borrows of the same tuple element &mut t.0 must emit E0305 (probe 2A)
+// expect-error: E0305
+
+fn main() {
+    let mut t = (10, 20);
+    let r1 = &mut t.0;
+    let r2 = &mut t.0;
+    *r1 = 1;
+    *r2 = 2;
+    println_i64(t.0);
+}

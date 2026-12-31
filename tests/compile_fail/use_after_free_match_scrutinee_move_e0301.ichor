@@ -1,0 +1,24 @@
+// category: use-after-free
+// description: Using a match scrutinee after destructuring an owned non-Copy payload must emit E0301 (probe 3D)
+// expect-error: E0301
+
+enum Wrap {
+    Has(Box<i64>),
+    Empty,
+}
+
+fn main() {
+    let w = Wrap::Has(box_new(42));
+    match w {
+        Wrap::Has(b) => {
+            println_i64(*b);
+        },
+        Wrap::Empty => {},
+    }
+    match w {
+        Wrap::Has(b2) => {
+            println_i64(*b2);
+        },
+        Wrap::Empty => {},
+    }
+}
