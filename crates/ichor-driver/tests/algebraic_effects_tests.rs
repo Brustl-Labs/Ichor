@@ -659,3 +659,404 @@ fn main() -> i64 {
     }
 }
 
+#[test]
+fn a3_immutable_ref_handler_mutated_in_safe_code_rejected() {
+    let immutable_ref_mut_handler = r#"
+effect Counter {
+    fn inc()
+    fn get() -> i64
+}
+struct BoxCounter {
+    val: i64,
+}
+impl Counter for BoxCounter {
+    fn inc(&mut self) {
+        self.val = self.val + 1;
+    }
+    fn get(&self) -> i64 {
+        self.val
+    }
+}
+fn main() {
+    let counter = BoxCounter { val: 10 };
+    provide Counter = &counter {
+        Counter::inc();
+        Counter::inc();
+    }
+}
+"#;
+    assert_check_fails_with(
+        immutable_ref_mut_handler,
+        "E0501",
+        "A3 immutable &counter provided for &mut self Counter handler",
+    );
+
+    // Valid: &mut counter and owned counter both pass and execute cleanly
+    let valid_mut_and_owned = r#"
+effect Counter {
+    fn inc()
+    fn get() -> i64
+}
+struct BoxCounter {
+    val: i64,
+}
+impl Counter for BoxCounter {
+    fn inc(&mut self) {
+        self.val = self.val + 1;
+    }
+    fn get(&self) -> i64 {
+        self.val
+    }
+}
+fn bump_twice() -> i64 needs Counter {
+    Counter::inc();
+    Counter::inc();
+    Counter::get()
+}
+fn main() -> i64 {
+    let mut c1 = BoxCounter { val: 10 };
+    let r1 = provide Counter = &mut c1 {
+        bump_twice()
+    };
+    let c2 = BoxCounter { val: 20 };
+    let r2 = provide Counter = c2 {
+        bump_twice()
+    };
+    println_i64(r1 + r2 + c1.val);
+    0
+}
+"#;
+    assert_check_ok(valid_mut_and_owned, "valid &mut and owned Counter handlers");
+    let (code, stdout) = compile_and_run(valid_mut_and_owned, Backend::C);
+    assert_eq!(code, 0, "valid &mut/owned handler execution failed: {}", stdout);
+    assert_eq!(stdout.trim(), "46");
+}
+
+#[test]
+fn a2_generic_effect_type_confusion_rejected() {
+    let assign_to_str = r#"
+effect State<T> {
+    fn get() -> T
+    fn set(val: T)
+}
+struct IntState {
+    val: i64,
+}
+impl State<i64> for IntState {
+    fn get(&self) -> i64 {
+        self.val
+    }
+    fn set(&mut self, val: i64) {
+        self.val = val;
+    }
+}
+fn main() {
+    let mut st = IntState { val: 42 };
+    provide State = &mut st {
+        let _s: str = State::get();
+    }
+}
+"#;
+    assert_check_fails_with(assign_to_str, "E0205", "A2 State<i64>::get() assigned to str");
+
+    let assign_to_mut_ptr = r#"
+effect State<T> {
+    fn get() -> T
+    fn set(val: T)
+}
+struct IntState {
+    val: i64,
+}
+impl State<i64> for IntState {
+    fn get(&self) -> i64 {
+        self.val
+    }
+    fn set(&mut self, val: i64) {
+        self.val = val;
+    }
+}
+fn main() {
+    let mut st = IntState { val: 42 };
+    provide State = &mut st {
+        let _p: *mut i64 = State::get();
+    }
+}
+"#;
+    assert_check_fails_with(
+        assign_to_mut_ptr,
+        "E0205",
+        "A2 State<i64>::get() assigned to *mut i64",
+    );
+
+    let indirect_needs_confusion = r#"
+effect State<T> {
+    fn get() -> T
+    fn set(val: T)
+}
+struct IntState {
+    val: i64,
+}
+impl State<i64> for IntState {
+    fn get(&self) -> i64 {
+        self.val
+    }
+    fn set(&mut self, val: i64) {
+        self.val = val;
+    }
+}
+fn read_as_str() -> str needs State {
+    let s: str = State::get();
+    s
+}
+fn main() {
+    let mut st = IntState { val: 42 };
+    provide State = &mut st {
+        let _ = read_as_str();
+    }
+}
+"#;
+    assert_check_fails_with(
+        indirect_needs_confusion,
+        "E0226",
+        "A2 indirect needs State used as str under State<i64> handler",
+    );
+}
+
+#[test]
+fn a1_handler_method_needs_enforced_and_valid_outer_provide_runs() {
+    let missing_handler_needs = r#"
+effect Clock {
+    fn now() -> i64
+}
+effect Logger {
+    fn log(code: i64)
+}
+struct BadLogger {}
+impl Logger for BadLogger {
+    fn log(&self, _code: i64) needs Clock {
+        let _ = Clock::now();
+    }
+}
+fn main() {
+    let lg = BadLogger {};
+    provide Logger = lg {
+        Logger::log(42);
+    }
+}
+"#;
+    assert_check_fails_with(
+        missing_handler_needs,
+        "E0500",
+        "A1 handler method needs Clock missing from enclosing scope",
+    );
+
+    // Valid: Clock provided by outer provide, and Logger called through a helper `fn do_log() needs Logger`
+    let valid_outer_provide = r#"
+effect Clock {
+    fn now() -> i64
+}
+effect Logger {
+    fn log(code: i64) -> i64
+}
+struct FixedClock {
+    base: i64,
+}
+impl Clock for FixedClock {
+    fn now(&self) -> i64 {
+        self.base
+    }
+}
+struct StampLogger {
+    offset: i64,
+}
+impl Logger for StampLogger {
+    fn log(&self, code: i64) -> i64 needs Clock {
+        Clock::now() + self.offset + code
+    }
+}
+fn do_log(x: i64) -> i64 needs Logger {
+    Logger::log(x)
+}
+fn main() -> i64 {
+    let clk = FixedClock { base: 100 };
+    let lg = StampLogger { offset: 5 };
+    provide Clock = &clk {
+        provide Logger = &lg {
+            let v1 = Logger::log(10);
+            let v2 = do_log(20);
+            println_i64(v1 + v2);
+        }
+    }
+    0
+}
+"#;
+    assert_check_ok(
+        valid_outer_provide,
+        "valid effectful handler with outer provide",
+    );
+    for backend in [Backend::C, Backend::Cranelift] {
+        let (code, stdout) = compile_and_run(valid_outer_provide, backend);
+        assert_eq!(
+            code, 0,
+            "valid outer provide effectful handler failed on {:?}: {}",
+            backend, stdout
+        );
+        assert_eq!(
+            stdout.trim(),
+            "240",
+            "unexpected output from valid outer provide on {:?}",
+            backend
+        );
+    }
+
+    // Valid: Clock provided as an earlier binding in the same `provide` block
+    let valid_same_provide = r#"
+effect Clock {
+    fn now() -> i64
+}
+effect Logger {
+    fn log(code: i64) -> i64
+}
+struct FixedClock {
+    base: i64,
+}
+impl Clock for FixedClock {
+    fn now(&self) -> i64 {
+        self.base
+    }
+}
+struct StampLogger {}
+impl Logger for StampLogger {
+    fn log(&self, code: i64) -> i64 needs Clock {
+        Clock::now() + code
+    }
+}
+fn main() -> i64 {
+    let clk = FixedClock { base: 30 };
+    let lg = StampLogger {};
+    provide Clock = &clk, Logger = lg {
+        println_i64(Logger::log(12));
+    }
+    0
+}
+"#;
+    assert_check_ok(
+        valid_same_provide,
+        "valid effectful handler satisfied by earlier binding in same provide",
+    );
+    let (code, stdout) = compile_and_run(valid_same_provide, Backend::C);
+    assert_eq!(code, 0, "same-provide handler failed: {}", stdout);
+    assert_eq!(stdout.trim(), "42");
+}
+
+#[test]
+fn a6_async_fn_needs_escape_provide_rejected() {
+    let escape_and_await = r#"
+effect Logger {
+    fn log(code: i64)
+}
+struct ConsoleLogger {}
+impl Logger for ConsoleLogger {
+    fn log(&self, _code: i64) {}
+}
+async fn log_later() -> i64 needs Logger {
+    Logger::log(42);
+    1
+}
+async fn caller() -> i64 {
+    let lg = ConsoleLogger {};
+    let fut = provide Logger = lg {
+        log_later()
+    };
+    fut.await
+}
+fn main() {
+    let _ = block_on(caller());
+}
+"#;
+    assert_check_fails_with(
+        escape_and_await,
+        "E0500",
+        "A6 async fn needing Logger escapes provide and is awaited outside",
+    );
+
+    let escape_and_block_on = r#"
+effect Logger {
+    fn log(code: i64)
+}
+struct ConsoleLogger {}
+impl Logger for ConsoleLogger {
+    fn log(&self, _code: i64) {}
+}
+async fn log_later() -> i64 needs Logger {
+    Logger::log(42);
+    1
+}
+fn main() {
+    let lg = ConsoleLogger {};
+    let fut = provide Logger = lg {
+        log_later()
+    };
+    let _ = block_on(fut);
+}
+"#;
+    assert_check_fails_with(
+        escape_and_block_on,
+        "E0500",
+        "A6 async fn needing Logger escapes provide into block_on",
+    );
+
+    let escape_without_await = r#"
+effect Logger {
+    fn log(code: i64)
+}
+struct ConsoleLogger {}
+impl Logger for ConsoleLogger {
+    fn log(&self, _code: i64) {}
+}
+async fn log_later() -> i64 needs Logger {
+    Logger::log(42);
+    1
+}
+fn main() {
+    let lg = ConsoleLogger {};
+    let _fut = provide Logger = lg {
+        log_later()
+    };
+}
+"#;
+    assert_check_fails_with(
+        escape_without_await,
+        "E0500",
+        "A6 async fn needing Logger escapes provide even without awaiting",
+    );
+
+    let awaited_inside_provide = r#"
+effect Logger {
+    fn log(code: i64)
+}
+struct ConsoleLogger {}
+impl Logger for ConsoleLogger {
+    fn log(&self, _code: i64) {}
+}
+async fn log_later() -> i64 needs Logger {
+    Logger::log(42);
+    1
+}
+async fn caller() -> i64 {
+    let lg = ConsoleLogger {};
+    provide Logger = lg {
+        log_later().await
+    }
+}
+fn main() {
+    let _ = block_on(caller());
+}
+"#;
+    assert_check_ok(
+        awaited_inside_provide,
+        "async fn needing Logger awaited inside provide is valid",
+    );
+}
+
+

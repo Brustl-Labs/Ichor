@@ -1,0 +1,28 @@
+// expect-error: E0501
+// category: effect-safety
+// description: Providing an immutable &Handler reference for an effect whose impl requires &mut self must fail with E0501
+
+effect Counter {
+    fn inc()
+    fn get() -> i64
+}
+
+struct BoxCounter {
+    val: i64,
+}
+
+impl Counter for BoxCounter {
+    fn inc(&mut self) {
+        self.val = self.val + 1;
+    }
+    fn get(&self) -> i64 {
+        self.val
+    }
+}
+
+fn main() {
+    let counter = BoxCounter { val: 10 };
+    provide Counter = &counter {
+        Counter::inc();
+    }
+}
