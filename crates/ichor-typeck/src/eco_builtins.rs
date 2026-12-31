@@ -322,6 +322,109 @@ impl<'a> FnChecker<'a> {
                 Some(Type::I64)
             }
 
+            // ================================================================
+            // Dynamic OpenSSL Memory-BIO TLS Bridge (eco_tls_*)
+            // ================================================================
+            "eco_tls_is_available" => {
+                self.check_builtin_args(callee, args, &[], span);
+                Some(Type::Bool)
+            }
+            "eco_tls_ctx_new" => {
+                self.check_builtin_args(callee, args, &[Type::I64], span);
+                Some(Type::U64)
+            }
+            "eco_tls_ctx_free" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_set_verify" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_load_ca_file" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_load_ca_pem" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_load_cert_key_file" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::I64, Type::U64, Type::I64],
+                    span,
+                );
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_load_cert_key_pem" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::U64, Type::I64, Type::U64, Type::I64],
+                    span,
+                );
+                Some(Type::I64)
+            }
+            "eco_tls_ctx_set_alpn" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_session_new" => {
+                self.check_builtin_args(
+                    callee,
+                    args,
+                    &[Type::U64, Type::I64, Type::U64, Type::I64],
+                    span,
+                );
+                Some(Type::U64)
+            }
+            "eco_tls_session_free" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_handshake" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_read" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_write" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_shutdown" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_feed_cipher" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_drain_cipher" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_pending_cipher" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_alpn_selected" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_protocol_version" => {
+                self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_tls_peer_sni" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+
             _ => None,
         }
     }

@@ -1236,7 +1236,8 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_coop_tick"
         | "task_rt_is_cancelled"
         | "task_rt_scope_is_cancelled"
-        | "eco_sqlite_is_available" => Type::Bool,
+        | "eco_sqlite_is_available"
+        | "eco_tls_is_available" => Type::Bool,
         "sync_cpu_relax"
         | "sync_thread_yield"
         | "sync_sleep_ns"

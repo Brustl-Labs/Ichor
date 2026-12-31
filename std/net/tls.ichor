@@ -1,0 +1,966 @@
+// std/net/tls.ichor
+// Safe TLS 1.2/1.3 client & server abstractions over the dynamic OpenSSL memory-BIO bridge
+// (eco_tls_*) and unified NetStream transport (plaintext TCP or TLS, sync and non-blocking async).
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::bytes::bytes;
+import std::net::tcp;
+
+fn tls_version_1_2() -> i64 {
+    return 771;
+}
+
+fn tls_version_1_3() -> i64 {
+    return 772;
+}
+
+fn tls_is_available() -> bool {
+    return eco_tls_is_available();
+}
+
+struct TlsConfig {
+    handle: u64,
+    is_server: bool,
+    err: i64,
+}
+
+fn tls_config_client() -> TlsConfig {
+    if !eco_tls_is_available() {
+        return TlsConfig { handle: 0 as u64, is_server: false, err: -38 };
+    }
+    let h = eco_tls_ctx_new(0);
+    if h == (0 as u64) {
+        return TlsConfig { handle: 0 as u64, is_server: false, err: -1 };
+    }
+    return TlsConfig { handle: h, is_server: false, err: 0 };
+}
+
+fn tls_config_server() -> TlsConfig {
+    if !eco_tls_is_available() {
+        return TlsConfig { handle: 0 as u64, is_server: true, err: -38 };
+    }
+    let h = eco_tls_ctx_new(1);
+    if h == (0 as u64) {
+        return TlsConfig { handle: 0 as u64, is_server: true, err: -1 };
+    }
+    return TlsConfig { handle: h, is_server: true, err: 0 };
+}
+
+fn tls_config_is_ok(cfg: &TlsConfig) -> bool {
+    return cfg.err == 0 && cfg.handle != (0 as u64);
+}
+
+fn tls_config_set_verify_peer(cfg: &mut TlsConfig, verify: bool) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    let mut flag = 0;
+    if verify {
+        flag = 1;
+    }
+    return eco_tls_ctx_set_verify(cfg.handle, flag);
+}
+
+fn tls_config_load_ca_file(cfg: &mut TlsConfig, path: &Slice) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_ctx_load_ca_file(cfg.handle, path.ptr, path.len);
+}
+
+fn tls_config_load_ca_pem(cfg: &mut TlsConfig, pem: &Slice) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_ctx_load_ca_pem(cfg.handle, pem.ptr, pem.len);
+}
+
+fn tls_config_load_cert_key_file(cfg: &mut TlsConfig, cert_path: &Slice, key_path: &Slice) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_ctx_load_cert_key_file(
+        cfg.handle,
+        cert_path.ptr,
+        cert_path.len,
+        key_path.ptr,
+        key_path.len
+    );
+}
+
+fn tls_config_load_cert_key_pem(cfg: &mut TlsConfig, cert_pem: &Slice, key_pem: &Slice) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_ctx_load_cert_key_pem(
+        cfg.handle,
+        cert_pem.ptr,
+        cert_pem.len,
+        key_pem.ptr,
+        key_pem.len
+    );
+}
+
+fn tls_config_set_alpn(cfg: &mut TlsConfig, protos: &Slice) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_ctx_set_alpn(cfg.handle, protos.ptr, protos.len);
+}
+
+fn tls_config_free(cfg: &mut TlsConfig) -> i64 {
+    if cfg.handle == (0 as u64) {
+        return 0;
+    }
+    let rc = eco_tls_ctx_free(cfg.handle);
+    cfg.handle = 0 as u64;
+    return rc;
+}
+
+struct TlsStream {
+    tcp: TcpStream,
+    sess: u64,
+    is_server: bool,
+    err: i64,
+}
+
+fn tls_stream_is_ok(s: &TlsStream) -> bool {
+    return s.err == 0 && s.sess != (0 as u64) && tcp_stream_is_ok(&s.tcp);
+}
+
+fn tls_stream_set_timeout_ms(s: &TlsStream, ms: i64) -> i64 {
+    return tcp_set_timeout_ms(&s.tcp, ms);
+}
+
+fn tls_stream_protocol_version(s: &TlsStream) -> i64 {
+    if s.sess == (0 as u64) {
+        return -22;
+    }
+    return eco_tls_protocol_version(s.sess);
+}
+
+fn tls_stream_alpn_selected(s: &TlsStream, dst: &mut BytesMut) -> i64 {
+    bytes_mut_clear(&mut *dst);
+    if s.sess == (0 as u64) {
+        return -22;
+    }
+    if bytes_mut_try_reserve(&mut *dst, 64) != 0 {
+        return -12;
+    }
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let n = eco_tls_alpn_selected(s.sess, wptr, 64);
+    if n > 0 {
+        bytes_mut_set_len(&mut *dst, n);
+    }
+    return n;
+}
+
+fn tls_stream_peer_sni(s: &TlsStream, dst: &mut BytesMut) -> i64 {
+    bytes_mut_clear(&mut *dst);
+    if s.sess == (0 as u64) {
+        return -22;
+    }
+    if bytes_mut_try_reserve(&mut *dst, 256) != 0 {
+        return -12;
+    }
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let n = eco_tls_peer_sni(s.sess, wptr, 256);
+    if n > 0 {
+        bytes_mut_set_len(&mut *dst, n);
+    }
+    return n;
+}
+
+// ============================================================================
+// Internal Memory-BIO <-> TCP Pump Helpers (Sync & Non-Blocking Async)
+// ============================================================================
+
+fn tls_drain_to_tcp_sync(tcp: &TcpStream, sess: u64) -> i64 {
+    let mut total = 0;
+    let buf = mem_alloc(4096, 8);
+    if buf == (0 as u64) {
+        return -12;
+    }
+    while eco_tls_pending_cipher(sess) > 0 {
+        let n = eco_tls_drain_cipher(sess, buf, 4096);
+        if n <= 0 {
+            break;
+        }
+        let s = slice_from_raw(buf, n);
+        let sent = tcp_write_all(tcp, &s);
+        if sent != n {
+            mem_dealloc(buf, 4096, 8);
+            return -5;
+        }
+        total += sent;
+    }
+    mem_dealloc(buf, 4096, 8);
+    return total;
+}
+
+fn tls_feed_from_tcp_sync(tcp: &TcpStream, sess: u64) -> i64 {
+    let buf = mem_alloc(4096, 8);
+    if buf == (0 as u64) {
+        return -12;
+    }
+    let n = eco_tcp_recv(tcp.fd, buf, 4096);
+    if n <= 0 {
+        mem_dealloc(buf, 4096, 8);
+        return n;
+    }
+    let fed = eco_tls_feed_cipher(sess, buf, n);
+    mem_dealloc(buf, 4096, 8);
+    return fed;
+}
+
+fn tls_handshake_sync_loop(tcp: &TcpStream, sess: u64) -> i64 {
+    let mut guard = 0;
+    while guard < 128 {
+        let rc = eco_tls_handshake(sess);
+        if eco_tls_pending_cipher(sess) > 0 {
+            if tls_drain_to_tcp_sync(tcp, sess) < 0 {
+                return -5;
+            }
+        }
+        if rc == 0 {
+            return 0;
+        }
+        if rc == 1 {
+            let fed = tls_feed_from_tcp_sync(tcp, sess);
+            if fed <= 0 {
+                return -5;
+            }
+        } else if rc == 2 {
+            // Already drained pending ciphertext above; retry handshake step.
+        } else {
+            return rc;
+        }
+        guard += 1;
+    }
+    return -3;
+}
+
+async fn tls_tcp_write_all_async(tcp: &TcpStream, buf_ptr: u64, len: i64) -> i64 {
+    let mut sent = 0;
+    while sent < len {
+        let n = await tcp_write_async(tcp, buf_ptr + (sent as u64), len - sent);
+        if n <= 0 {
+            return -5;
+        }
+        sent += n;
+    }
+    return sent;
+}
+
+async fn tls_drain_to_tcp_async(tcp: &TcpStream, sess: u64) -> i64 {
+    let mut total = 0;
+    let buf = mem_alloc(4096, 8);
+    if buf == (0 as u64) {
+        return -12;
+    }
+    while eco_tls_pending_cipher(sess) > 0 {
+        let n = eco_tls_drain_cipher(sess, buf, 4096);
+        if n <= 0 {
+            break;
+        }
+        let mut sent = 0;
+        while sent < n {
+            let w = await tcp_write_async(tcp, buf + (sent as u64), n - sent);
+            if w <= 0 {
+                mem_dealloc(buf, 4096, 8);
+                return -5;
+            }
+            sent += w;
+        }
+        total += sent;
+    }
+    mem_dealloc(buf, 4096, 8);
+    return total;
+}
+
+async fn tls_feed_from_tcp_async(tcp: &TcpStream, sess: u64) -> i64 {
+    let buf = mem_alloc(4096, 8);
+    if buf == (0 as u64) {
+        return -12;
+    }
+    let n = await tcp_read_async(tcp, buf, 4096);
+    if n <= 0 {
+        mem_dealloc(buf, 4096, 8);
+        return n;
+    }
+    let fed = eco_tls_feed_cipher(sess, buf, n);
+    mem_dealloc(buf, 4096, 8);
+    return fed;
+}
+
+async fn tls_handshake_async_loop(tcp: &TcpStream, sess: u64) -> i64 {
+    let mut guard = 0;
+    while guard < 128 {
+        let rc = eco_tls_handshake(sess);
+        if eco_tls_pending_cipher(sess) > 0 {
+            let dr = await tls_drain_to_tcp_async(tcp, sess);
+            if dr < 0 {
+                return -5;
+            }
+        }
+        if rc == 0 {
+            return 0;
+        }
+        if rc == 1 {
+            let fed = await tls_feed_from_tcp_async(tcp, sess);
+            if fed <= 0 {
+                return -5;
+            }
+        } else if rc == 2 {
+            // Already drained pending ciphertext above; retry handshake step.
+        } else {
+            return rc;
+        }
+        guard += 1;
+    }
+    return -3;
+}
+
+// ============================================================================
+// Sync TLS Connect / Accept / Read / Write / Close
+// ============================================================================
+
+fn tls_connect(tcp: TcpStream, cfg: &TlsConfig, server_name: &Slice) -> TlsStream {
+    if !tcp_stream_is_ok(&tcp) || !tls_config_is_ok(cfg) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: -22 };
+    }
+    let sess = eco_tls_session_new(cfg.handle, 0, server_name.ptr, server_name.len);
+    if sess == (0 as u64) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: -1 };
+    }
+    let rc = tls_handshake_sync_loop(&tcp, sess);
+    if rc != 0 {
+        eco_tls_session_free(sess);
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: rc };
+    }
+    return TlsStream { tcp: tcp, sess: sess, is_server: false, err: 0 };
+}
+
+fn tls_accept(tcp: TcpStream, cfg: &TlsConfig) -> TlsStream {
+    if !tcp_stream_is_ok(&tcp) || !tls_config_is_ok(cfg) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: -22 };
+    }
+    let sess = eco_tls_session_new(cfg.handle, 1, 0 as u64, 0);
+    if sess == (0 as u64) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: -1 };
+    }
+    let rc = tls_handshake_sync_loop(&tcp, sess);
+    if rc != 0 {
+        eco_tls_session_free(sess);
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: rc };
+    }
+    return TlsStream { tcp: tcp, sess: sess, is_server: true, err: 0 };
+}
+
+fn tls_read_chunk_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    if sess == (0 as u64) || max_bytes <= 0 {
+        return -22;
+    }
+    if bytes_mut_try_reserve(&mut *dst, max_bytes) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let mut guard = 0;
+    while guard < 128 {
+        let n = eco_tls_read(sess, wptr, max_bytes);
+        if eco_tls_pending_cipher(sess) > 0 {
+            if tls_drain_to_tcp_sync(tcp, sess) < 0 {
+                return -5;
+            }
+        }
+        if n > 0 {
+            bytes_mut_set_len(&mut *dst, cur_len + n);
+            return n;
+        }
+        if n == 0 {
+            return 0;
+        }
+        if n == -11 {
+            let fed = tls_feed_from_tcp_sync(tcp, sess);
+            if fed == 0 {
+                return 0;
+            }
+            if fed < 0 {
+                return fed;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            return n;
+        }
+        guard += 1;
+    }
+    return -5;
+}
+
+fn tls_read_chunk(s: &TlsStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    return tls_read_chunk_raw(&s.tcp, s.sess, &mut *dst, max_bytes);
+}
+
+fn tls_read_exact_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    if sess == (0 as u64) || exact_bytes < 0 {
+        return -22;
+    }
+    let mut remaining = exact_bytes;
+    while remaining > 0 {
+        let n = tls_read_chunk_raw(tcp, sess, &mut *dst, remaining);
+        if n <= 0 {
+            if n == 0 {
+                return -1;
+            }
+            return n;
+        }
+        remaining -= n;
+    }
+    return exact_bytes;
+}
+
+fn tls_read_exact(s: &TlsStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    return tls_read_exact_raw(&s.tcp, s.sess, &mut *dst, exact_bytes);
+}
+
+fn tls_write_all_raw(tcp: &TcpStream, sess: u64, data: &Slice) -> i64 {
+    if sess == (0 as u64) {
+        return -22;
+    }
+    let mut sent = 0;
+    let mut guard = 0;
+    while sent < data.len && guard < 1024 {
+        let n = eco_tls_write(sess, data.ptr + (sent as u64), data.len - sent);
+        if eco_tls_pending_cipher(sess) > 0 {
+            if tls_drain_to_tcp_sync(tcp, sess) < 0 {
+                return -5;
+            }
+        }
+        if n > 0 {
+            sent += n;
+        } else if n == -11 {
+            let fed = tls_feed_from_tcp_sync(tcp, sess);
+            if fed <= 0 {
+                return -5;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            return n;
+        }
+        guard += 1;
+    }
+    if sent < data.len {
+        return -5;
+    }
+    return sent;
+}
+
+fn tls_write_all(s: &TlsStream, data: &Slice) -> i64 {
+    return tls_write_all_raw(&s.tcp, s.sess, data);
+}
+
+fn tls_stream_close(s: &mut TlsStream) -> i64 {
+    if s.sess != (0 as u64) {
+        let _ = eco_tls_shutdown(s.sess);
+        if eco_tls_pending_cipher(s.sess) > 0 && tcp_stream_is_ok(&s.tcp) {
+            let _ = tls_drain_to_tcp_sync(&s.tcp, s.sess);
+        }
+        eco_tls_session_free(s.sess);
+        s.sess = 0 as u64;
+    }
+    return tcp_stream_close(&mut s.tcp);
+}
+
+// ============================================================================
+// Non-Blocking Async TLS Connect / Accept / Read / Write / Shutdown
+// ============================================================================
+
+async fn tls_connect_async(tcp: TcpStream, cfg: &TlsConfig, server_name: &Slice) -> TlsStream {
+    if !tcp_stream_is_ok(&tcp) || !tls_config_is_ok(cfg) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: -22 };
+    }
+    let sess = eco_tls_session_new(cfg.handle, 0, server_name.ptr, server_name.len);
+    if sess == (0 as u64) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: -1 };
+    }
+    let rc = await tls_handshake_async_loop(&tcp, sess);
+    if rc != 0 {
+        eco_tls_session_free(sess);
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: false, err: rc };
+    }
+    return TlsStream { tcp: tcp, sess: sess, is_server: false, err: 0 };
+}
+
+async fn tls_accept_async(tcp: TcpStream, cfg: &TlsConfig) -> TlsStream {
+    if !tcp_stream_is_ok(&tcp) || !tls_config_is_ok(cfg) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: -22 };
+    }
+    let sess = eco_tls_session_new(cfg.handle, 1, 0 as u64, 0);
+    if sess == (0 as u64) {
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: -1 };
+    }
+    let rc = await tls_handshake_async_loop(&tcp, sess);
+    if rc != 0 {
+        eco_tls_session_free(sess);
+        return TlsStream { tcp: tcp, sess: 0 as u64, is_server: true, err: rc };
+    }
+    return TlsStream { tcp: tcp, sess: sess, is_server: true, err: 0 };
+}
+
+async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    if sess == (0 as u64) || max_bytes <= 0 {
+        return -22;
+    }
+    if bytes_mut_try_reserve(&mut *dst, max_bytes) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let io_buf = mem_alloc(4096, 8);
+    if io_buf == (0 as u64) {
+        return -12;
+    }
+    let mut guard = 0;
+    while guard < 128 {
+        let n = eco_tls_read(sess, wptr, max_bytes);
+        while eco_tls_pending_cipher(sess) > 0 {
+            let dn = eco_tls_drain_cipher(sess, io_buf, 4096);
+            if dn <= 0 {
+                break;
+            }
+            let mut sent = 0;
+            while sent < dn {
+                let w = await tcp_write_async(tcp, io_buf + (sent as u64), dn - sent);
+                if w <= 0 {
+                    mem_dealloc(io_buf, 4096, 8);
+                    return -5;
+                }
+                sent += w;
+            }
+        }
+        if n > 0 {
+            mem_dealloc(io_buf, 4096, 8);
+            bytes_mut_set_len(&mut *dst, cur_len + n);
+            return n;
+        }
+        if n == 0 {
+            mem_dealloc(io_buf, 4096, 8);
+            return 0;
+        }
+        if n == -11 {
+            let rn = await tcp_read_async(tcp, io_buf, 4096);
+            if rn <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return rn;
+            }
+            let fed = eco_tls_feed_cipher(sess, io_buf, rn);
+            if fed <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return fed;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            mem_dealloc(io_buf, 4096, 8);
+            return n;
+        }
+        guard += 1;
+    }
+    mem_dealloc(io_buf, 4096, 8);
+    return -5;
+}
+
+async fn tls_read_async(s: &TlsStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    return await tls_read_async_raw(&s.tcp, s.sess, &mut *dst, max_bytes);
+}
+
+async fn tls_read_exact_async_raw(
+    tcp: &TcpStream,
+    sess: u64,
+    dst: &mut BytesMut,
+    exact_bytes: i64,
+) -> i64 {
+    if sess == (0 as u64) || exact_bytes < 0 {
+        return -22;
+    }
+    let mut remaining = exact_bytes;
+    while remaining > 0 {
+        let n = await tls_read_async_raw(tcp, sess, &mut *dst, remaining);
+        if n <= 0 {
+            if n == 0 {
+                return -1;
+            }
+            return n;
+        }
+        remaining -= n;
+    }
+    return exact_bytes;
+}
+
+async fn tls_read_exact_async(s: &TlsStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    return await tls_read_exact_async_raw(&s.tcp, s.sess, &mut *dst, exact_bytes);
+}
+
+async fn tls_write_async_raw(tcp: &TcpStream, sess: u64, data: &Slice) -> i64 {
+    if sess == (0 as u64) {
+        return -22;
+    }
+    let io_buf = mem_alloc(4096, 8);
+    if io_buf == (0 as u64) {
+        return -12;
+    }
+    let mut sent = 0;
+    let mut guard = 0;
+    while sent < data.len && guard < 1024 {
+        let n = eco_tls_write(sess, data.ptr + (sent as u64), data.len - sent);
+        while eco_tls_pending_cipher(sess) > 0 {
+            let dn = eco_tls_drain_cipher(sess, io_buf, 4096);
+            if dn <= 0 {
+                break;
+            }
+            let mut wsent = 0;
+            while wsent < dn {
+                let w = await tcp_write_async(tcp, io_buf + (wsent as u64), dn - wsent);
+                if w <= 0 {
+                    mem_dealloc(io_buf, 4096, 8);
+                    return -5;
+                }
+                wsent += w;
+            }
+        }
+        if n > 0 {
+            sent += n;
+        } else if n == -11 {
+            let rn = await tcp_read_async(tcp, io_buf, 4096);
+            if rn <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return -5;
+            }
+            if eco_tls_feed_cipher(sess, io_buf, rn) <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return -5;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            mem_dealloc(io_buf, 4096, 8);
+            return n;
+        }
+        guard += 1;
+    }
+    mem_dealloc(io_buf, 4096, 8);
+    if sent < data.len {
+        return -5;
+    }
+    return sent;
+}
+
+async fn tls_write_async(s: &TlsStream, data: &Slice) -> i64 {
+    return await tls_write_async_raw(&s.tcp, s.sess, data);
+}
+
+async fn tls_shutdown_async(s: &mut TlsStream) -> i64 {
+    if s.sess != (0 as u64) {
+        let _ = eco_tls_shutdown(s.sess);
+        if eco_tls_pending_cipher(s.sess) > 0 && tcp_stream_is_ok(&s.tcp) {
+            let _ = await tls_drain_to_tcp_async(&s.tcp, s.sess);
+        }
+        eco_tls_session_free(s.sess);
+        s.sess = 0 as u64;
+    }
+    return tcp_stream_close(&mut s.tcp);
+}
+
+// ============================================================================
+// Unified Transport Abstraction: NetStream (Plaintext TCP or TLS, Sync & Async)
+// ============================================================================
+
+struct NetStream {
+    tcp: TcpStream,
+    tls_sess: u64,
+    is_tls: bool,
+    is_server: bool,
+    err: i64,
+}
+
+fn net_stream_from_tcp(tcp: TcpStream) -> NetStream {
+    let e = tcp.err;
+    return NetStream {
+        tcp: tcp,
+        tls_sess: 0 as u64,
+        is_tls: false,
+        is_server: false,
+        err: e,
+    };
+}
+
+fn net_stream_from_tls(tls: TlsStream) -> NetStream {
+    let e = tls.err;
+    let srv = tls.is_server;
+    let sess = tls.sess;
+    return NetStream {
+        tcp: tls.tcp,
+        tls_sess: sess,
+        is_tls: true,
+        is_server: srv,
+        err: e,
+    };
+}
+
+fn net_stream_is_ok(s: &NetStream) -> bool {
+    if s.err != 0 || !tcp_stream_is_ok(&s.tcp) {
+        return false;
+    }
+    if s.is_tls {
+        return s.tls_sess != (0 as u64);
+    }
+    return true;
+}
+
+fn net_stream_is_tls(s: &NetStream) -> bool {
+    return s.is_tls;
+}
+
+fn net_stream_alpn_selected(s: &NetStream, dst: &mut BytesMut) -> i64 {
+    bytes_mut_clear(&mut *dst);
+    if !s.is_tls || s.tls_sess == (0 as u64) {
+        return 0;
+    }
+    if bytes_mut_try_reserve(&mut *dst, 64) != 0 {
+        return -12;
+    }
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let n = eco_tls_alpn_selected(s.tls_sess, wptr, 64);
+    if n > 0 {
+        bytes_mut_set_len(&mut *dst, n);
+    }
+    return n;
+}
+
+fn net_stream_read_chunk(s: &NetStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    if s.is_tls {
+        return tls_read_chunk_raw(&s.tcp, s.tls_sess, &mut *dst, max_bytes);
+    }
+    return tcp_read_chunk(&s.tcp, &mut *dst, max_bytes);
+}
+
+fn net_stream_read_exact(s: &NetStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    if s.is_tls {
+        return tls_read_exact_raw(&s.tcp, s.tls_sess, &mut *dst, exact_bytes);
+    }
+    return tcp_read_exact(&s.tcp, &mut *dst, exact_bytes);
+}
+
+fn net_stream_write_all(s: &NetStream, data: &Slice) -> i64 {
+    if s.is_tls {
+        return tls_write_all_raw(&s.tcp, s.tls_sess, data);
+    }
+    return tcp_write_all(&s.tcp, data);
+}
+
+fn net_stream_close(s: &mut NetStream) -> i64 {
+    if s.is_tls && s.tls_sess != (0 as u64) {
+        let _ = eco_tls_shutdown(s.tls_sess);
+        if eco_tls_pending_cipher(s.tls_sess) > 0 && tcp_stream_is_ok(&s.tcp) {
+            let _ = tls_drain_to_tcp_sync(&s.tcp, s.tls_sess);
+        }
+        eco_tls_session_free(s.tls_sess);
+        s.tls_sess = 0 as u64;
+    }
+    return tcp_stream_close(&mut s.tcp);
+}
+
+async fn net_stream_read_async(s: &NetStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    if s.is_tls {
+        return await tls_read_async_raw(&s.tcp, s.tls_sess, &mut *dst, max_bytes);
+    }
+    if max_bytes <= 0 || !tcp_stream_is_ok(&s.tcp) {
+        return -9;
+    }
+    if bytes_mut_try_reserve(&mut *dst, max_bytes) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let n = await tcp_read_async(&s.tcp, wptr, max_bytes);
+    if n > 0 {
+        bytes_mut_set_len(&mut *dst, cur_len + n);
+    }
+    return n;
+}
+
+async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    if exact_bytes < 0 {
+        return -22;
+    }
+    if exact_bytes == 0 {
+        return 0;
+    }
+    if bytes_mut_try_reserve(&mut *dst, exact_bytes) != 0 {
+        return -12;
+    }
+    if !s.is_tls {
+        if !tcp_stream_is_ok(&s.tcp) {
+            return -9;
+        }
+        let mut remaining = exact_bytes;
+        while remaining > 0 {
+            let cur_len = bytes_mut_len(&*dst);
+            let wptr = bytes_mut_write_ptr(&*dst);
+            let n = await tcp_read_async(&s.tcp, wptr, remaining);
+            if n <= 0 {
+                if n == 0 {
+                    return -1;
+                }
+                return n;
+            }
+            bytes_mut_set_len(&mut *dst, cur_len + n);
+            remaining -= n;
+        }
+        return exact_bytes;
+    }
+    if s.tls_sess == (0 as u64) {
+        return -22;
+    }
+    let io_buf = mem_alloc(4096, 8);
+    if io_buf == (0 as u64) {
+        return -12;
+    }
+    let mut remaining = exact_bytes;
+    let mut guard = 0;
+    while remaining > 0 && guard < 1024 {
+        let cur_len = bytes_mut_len(&*dst);
+        let wptr = bytes_mut_write_ptr(&*dst);
+        let n = eco_tls_read(s.tls_sess, wptr, remaining);
+        while eco_tls_pending_cipher(s.tls_sess) > 0 {
+            let dn = eco_tls_drain_cipher(s.tls_sess, io_buf, 4096);
+            if dn <= 0 {
+                break;
+            }
+            let mut wsent = 0;
+            while wsent < dn {
+                let w = await tcp_write_async(&s.tcp, io_buf + (wsent as u64), dn - wsent);
+                if w <= 0 {
+                    mem_dealloc(io_buf, 4096, 8);
+                    return -5;
+                }
+                wsent += w;
+            }
+        }
+        if n > 0 {
+            bytes_mut_set_len(&mut *dst, cur_len + n);
+            remaining -= n;
+        } else if n == 0 {
+            mem_dealloc(io_buf, 4096, 8);
+            return -1;
+        } else if n == -11 {
+            let rn = await tcp_read_async(&s.tcp, io_buf, 4096);
+            if rn <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                if rn == 0 {
+                    return -1;
+                }
+                return rn;
+            }
+            if eco_tls_feed_cipher(s.tls_sess, io_buf, rn) <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return -5;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            mem_dealloc(io_buf, 4096, 8);
+            return n;
+        }
+        guard += 1;
+    }
+    mem_dealloc(io_buf, 4096, 8);
+    if remaining > 0 {
+        return -5;
+    }
+    return exact_bytes;
+}
+
+async fn net_stream_write_all_async(s: &NetStream, data: &Slice) -> i64 {
+    if !s.is_tls {
+        if !tcp_stream_is_ok(&s.tcp) {
+            return -9;
+        }
+        let mut sent = 0;
+        while sent < data.len {
+            let n = await tcp_write_async(&s.tcp, data.ptr + (sent as u64), data.len - sent);
+            if n <= 0 {
+                return -5;
+            }
+            sent += n;
+        }
+        return sent;
+    }
+    if s.tls_sess == (0 as u64) {
+        return -22;
+    }
+    let io_buf = mem_alloc(4096, 8);
+    if io_buf == (0 as u64) {
+        return -12;
+    }
+    let mut sent = 0;
+    let mut guard = 0;
+    while sent < data.len && guard < 1024 {
+        let n = eco_tls_write(s.tls_sess, data.ptr + (sent as u64), data.len - sent);
+        while eco_tls_pending_cipher(s.tls_sess) > 0 {
+            let dn = eco_tls_drain_cipher(s.tls_sess, io_buf, 4096);
+            if dn <= 0 {
+                break;
+            }
+            let mut wsent = 0;
+            while wsent < dn {
+                let w = await tcp_write_async(&s.tcp, io_buf + (wsent as u64), dn - wsent);
+                if w <= 0 {
+                    mem_dealloc(io_buf, 4096, 8);
+                    return -5;
+                }
+                wsent += w;
+            }
+        }
+        if n > 0 {
+            sent += n;
+        } else if n == -11 {
+            let rn = await tcp_read_async(&s.tcp, io_buf, 4096);
+            if rn <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return -5;
+            }
+            if eco_tls_feed_cipher(s.tls_sess, io_buf, rn) <= 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                return -5;
+            }
+        } else if n == -12 {
+            // Drained above; retry.
+        } else {
+            mem_dealloc(io_buf, 4096, 8);
+            return n;
+        }
+        guard += 1;
+    }
+    mem_dealloc(io_buf, 4096, 8);
+    if sent < data.len {
+        return -5;
+    }
+    return sent;
+}
+
+async fn net_stream_close_async(s: &mut NetStream) -> i64 {
+    if s.is_tls && s.tls_sess != (0 as u64) {
+        let _ = eco_tls_shutdown(s.tls_sess);
+        if eco_tls_pending_cipher(s.tls_sess) > 0 && tcp_stream_is_ok(&s.tcp) {
+            let _ = await tls_drain_to_tcp_async(&s.tcp, s.tls_sess);
+        }
+        eco_tls_session_free(s.tls_sess);
+        s.tls_sess = 0 as u64;
+    }
+    return tcp_stream_close(&mut s.tcp);
+}
