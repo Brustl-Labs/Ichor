@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use ichor_span::{Diagnostic, Span};
 
-use crate::registry::{fetch_git_dependency, fetch_registry_dependency, publish_to_registry};
+use crate::registry::{
+    fetch_git_dependency, fetch_registry_dependency, publish_to_registry, save_registry_token,
+};
 use crate::semver::parse_pkg_spec;
 use crate::sha256::sha256_directory;
 use crate::toolchain::active_toolchain_version;
@@ -335,6 +337,7 @@ pub fn pkg_add(manifest_path: &Path, opts: &AddOptions) -> Result<String, Diagno
             offline: opts.offline,
             locked: false,
             include_dev: true,
+            ..Default::default()
         },
     )?;
     let lock = Lockfile::from_graph(&graph);
@@ -466,7 +469,8 @@ pub fn pkg_remove(manifest_path: &Path, dep_name: &str, dev: bool) -> Result<Str
     ))
 }
 
-/// Re-resolves dependencies (ignoring previous pins) and writes an updated `ichor.lock`.
+/// Re-resolves dependencies (ignoring previous pins for all packages or only `target_pkg`
+/// and its exclusively-owned transitive dependencies) and writes an updated `ichor.lock`.
 pub fn pkg_update(
     manifest_path: &Path,
     target_pkg: Option<&str>,
@@ -477,11 +481,72 @@ pub fn pkg_update(
     let lock_path = manifest.root_dir.join(LOCKFILE_FILENAME);
 
     // Temporarily move aside existing lockfile if updating all, so latest compatible versions are selected.
+    // When `target_pkg` is specified, keep `ichor.lock` and unlock ONLY `target_pkg` and its
+    // transitive dependencies that are not pinned via another branch of the graph.
+    let mut unlocked_packages: BTreeSet<String> = BTreeSet::new();
     let backup = if target_pkg.is_none() && lock_path.is_file() {
         let content = std::fs::read_to_string(&lock_path).ok();
         let _ = std::fs::remove_file(&lock_path);
         content
     } else {
+        if let Some(target) = target_pkg {
+            unlocked_packages.insert(target.to_string());
+            if lock_path.is_file() {
+                if let Ok(lock_src) = std::fs::read_to_string(&lock_path) {
+                    if let Ok(existing_lock) = Lockfile::parse(&lock_src, &lock_path) {
+                        // Compute packages reachable from root/local packages WITHOUT traversing `target`.
+                        let mut keep_pinned: BTreeSet<String> = BTreeSet::new();
+                        let mut queue: Vec<String> = existing_lock
+                            .packages
+                            .iter()
+                            .filter(|p| {
+                                (p.is_root || p.source == "." || p.source.starts_with("path+"))
+                                    && p.name != target
+                            })
+                            .map(|p| p.name.clone())
+                            .collect();
+                        while let Some(cur) = queue.pop() {
+                            if !keep_pinned.insert(cur.clone()) {
+                                continue;
+                            }
+                            for lp in &existing_lock.packages {
+                                if lp.name == cur {
+                                    for dep in &lp.dependencies {
+                                        if dep != target && !keep_pinned.contains(dep) {
+                                            queue.push(dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Compute packages reachable FROM `target`.
+                        let mut under_target: BTreeSet<String> = BTreeSet::new();
+                        let mut tqueue: Vec<String> = vec![target.to_string()];
+                        while let Some(cur) = tqueue.pop() {
+                            if !under_target.insert(cur.clone()) {
+                                continue;
+                            }
+                            for lp in &existing_lock.packages {
+                                if lp.name == cur {
+                                    for dep in &lp.dependencies {
+                                        if !under_target.contains(dep) {
+                                            tqueue.push(dep.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for pkg_name in under_target {
+                            if !keep_pinned.contains(&pkg_name) {
+                                unlocked_packages.insert(pkg_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         None
     };
 
@@ -491,6 +556,7 @@ pub fn pkg_update(
             offline,
             locked: false,
             include_dev: true,
+            unlocked_packages,
         },
     );
 
@@ -543,6 +609,7 @@ pub fn pkg_lock(
             offline,
             locked,
             include_dev: true,
+            ..Default::default()
         },
     )
     .map_err(|d| vec![d])?;
@@ -604,6 +671,7 @@ pub fn pkg_fetch(
             offline,
             locked,
             include_dev: true,
+            ..Default::default()
         },
     )
     .map_err(|d| vec![d])?;
@@ -657,6 +725,7 @@ pub fn pkg_why(manifest_path: &Path, target_pkg: &str) -> Result<String, Diagnos
             offline: false,
             locked: false,
             include_dev: true,
+            ..Default::default()
         },
     )?;
 
@@ -771,6 +840,7 @@ pub fn pkg_info(manifest_path: &Path, target_pkg: Option<&str>) -> Result<String
             offline: false,
             locked: false,
             include_dev: true,
+            ..Default::default()
         },
     )?;
 
@@ -856,6 +926,7 @@ pub fn pkg_audit(
             offline: false,
             locked: false,
             include_dev: true,
+            ..Default::default()
         },
     )?;
     let report = format_audit_report(&graph);
@@ -886,6 +957,28 @@ pub fn pkg_publish(manifest_path: &Path, opts: &PublishOptions) -> Result<String
         opts.dry_run,
         opts.out_dir.as_deref(),
     )
+}
+
+/// Saves a registry Bearer token into `~/.ichor/credentials.toml` (mode `0600` on Unix)
+/// without printing the secret token.
+pub fn pkg_login(token: &str, registry: Option<&str>) -> Result<String, Diagnostic> {
+    let path = save_registry_token(token, registry).map_err(|e| {
+        manifest_err(
+            "credentials.toml",
+            format!("failed to save registry credentials: {}", e),
+            Span::dummy(),
+        )
+        .with_note(
+            "pass a valid non-empty Bearer token without whitespace or control characters",
+            None,
+        )
+    })?;
+    let target = registry.unwrap_or("default registry");
+    Ok(format!(
+        "Saved registry credentials for `{}` to `{}`\n",
+        target,
+        path.display()
+    ))
 }
 
 // =========================================================================

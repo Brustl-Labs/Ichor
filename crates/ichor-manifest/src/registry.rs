@@ -12,7 +12,8 @@ use tar::{Archive, EntryType};
 
 use crate::semver::{Version, VersionReq};
 use crate::sha256::sha256_hex;
-use crate::{MANIFEST_FILENAME, Manifest};
+use crate::toml_parser::parse_toml;
+use crate::{DependencySource, MANIFEST_FILENAME, Manifest};
 
 /// Maximum total uncompressed bytes allowed when unpacking a package archive (100 MiB).
 pub const MAX_UNPACK_BYTES: u64 = 100 * 1024 * 1024;
@@ -47,6 +48,185 @@ pub fn cache_dir() -> PathBuf {
     ichor_home().join("cache")
 }
 
+/// Returns the path to the user's registry credentials file (`~/.ichor/credentials.toml`).
+pub fn credentials_path() -> PathBuf {
+    ichor_home().join("credentials.toml")
+}
+
+/// Validates a registry Bearer token (non-empty, no whitespace or control/CRLF characters).
+pub fn validate_auth_token(token: &str) -> Result<&str, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("registry token cannot be empty".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c.is_control() || c.is_whitespace())
+    {
+        return Err(
+            "registry token contains forbidden whitespace, control, or CRLF characters".to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
+fn redact_token(msg: &str, token: Option<&str>) -> String {
+    match token {
+        Some(tok) if !tok.is_empty() => msg.replace(tok, "[REDACTED]"),
+        _ => msg.to_string(),
+    }
+}
+
+/// Saves a registry Bearer token to `~/.ichor/credentials.toml` with `0600` permissions on Unix.
+pub fn save_registry_token(token: &str, registry_url: Option<&str>) -> Result<PathBuf, String> {
+    let clean_token = validate_auth_token(token)?;
+    let path = credentials_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create credentials directory `{}`: {}",
+                parent.display(),
+                e
+            )
+        })?;
+    }
+
+    let mut default_token: Option<String> = None;
+    let mut per_registry: BTreeMap<String, String> = BTreeMap::new();
+
+    if path.is_file() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if let Ok(doc) = parse_toml(&existing, &path.display().to_string()) {
+                if let Some(reg_tbl) = doc.tables.get("registry") {
+                    if let Some(tok) = reg_tbl.get("token").and_then(|v| v.as_str()) {
+                        default_token = Some(tok.to_string());
+                    }
+                }
+                if let Some(regs_tbl) = doc.tables.get("registries") {
+                    for (k, v) in regs_tbl {
+                        if let Some(tok) = v.as_str() {
+                            per_registry.insert(k.trim_end_matches('/').to_string(), tok.to_string());
+                        }
+                    }
+                }
+                if let Some(entries) = doc.array_tables.get("registries") {
+                    for tbl in entries {
+                        if let (Some(u), Some(t)) = (
+                            tbl.get("url").and_then(|v| v.as_str()),
+                            tbl.get("token").and_then(|v| v.as_str()),
+                        ) {
+                            per_registry.insert(u.trim_end_matches('/').to_string(), t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(url) = registry_url {
+        let norm = url.trim().trim_end_matches('/');
+        if norm.is_empty() || norm.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("invalid registry URL for credentials".to_string());
+        }
+        per_registry.insert(norm.to_string(), clean_token.to_string());
+    } else {
+        default_token = Some(clean_token.to_string());
+    }
+
+    let mut out = String::from("# Ichor registry credentials — keep private (mode 0600).\n");
+    if let Some(tok) = &default_token {
+        out.push_str("\n[registry]\n");
+        out.push_str(&format!("token = \"{}\"\n", escape_json(tok)));
+    }
+    for (url, tok) in &per_registry {
+        out.push_str("\n[[registries]]\n");
+        out.push_str(&format!("url = \"{}\"\n", escape_json(url)));
+        out.push_str(&format!("token = \"{}\"\n", escape_json(tok)));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("failed to open `{}`: {}", path.display(), e))?;
+        f.write_all(out.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {}", path.display(), e))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to set 0600 permissions on `{}`: {}", path.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, out.as_bytes())
+            .map_err(|e| format!("failed to write `{}`: {}", path.display(), e))?;
+    }
+
+    Ok(path)
+}
+
+/// Resolves a Bearer token for `url` from `ICHOR_REGISTRY_TOKEN` or `~/.ichor/credentials.toml`.
+pub fn load_registry_token(url: &str) -> Option<String> {
+    if let Ok(env_tok) = std::env::var("ICHOR_REGISTRY_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() && validate_auth_token(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let path = credentials_path();
+    let content = std::fs::read_to_string(&path).ok()?;
+    let doc = parse_toml(&content, &path.display().to_string()).ok()?;
+    let norm_url = url.trim().trim_end_matches('/');
+
+    // 1. Check `[[registries]]` entries for exact or prefix match
+    if let Some(entries) = doc.array_tables.get("registries") {
+        for tbl in entries {
+            if let (Some(u), Some(t)) = (
+                tbl.get("url").and_then(|v| v.as_str()),
+                tbl.get("token").and_then(|v| v.as_str()),
+            ) {
+                let u_norm = u.trim().trim_end_matches('/');
+                if !u_norm.is_empty()
+                    && (norm_url == u_norm || norm_url.starts_with(&format!("{}/", u_norm)))
+                    && validate_auth_token(t).is_ok()
+                {
+                    return Some(t.trim().to_string());
+                }
+            }
+        }
+    }
+
+    // 2. Check `[registries]` map entries
+    if let Some(regs_tbl) = doc.tables.get("registries") {
+        for (u, v) in regs_tbl {
+            if let Some(t) = v.as_str() {
+                let u_norm = u.trim().trim_end_matches('/');
+                if !u_norm.is_empty()
+                    && (norm_url == u_norm || norm_url.starts_with(&format!("{}/", u_norm)))
+                    && validate_auth_token(t).is_ok()
+                {
+                    return Some(t.trim().to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to `[registry].token`
+    if let Some(reg_tbl) = doc.tables.get("registry") {
+        if let Some(t) = reg_tbl.get("token").and_then(|v| v.as_str()) {
+            if validate_auth_token(t).is_ok() {
+                return Some(t.trim().to_string());
+            }
+        }
+    }
+
+    None
+}
+
 fn reg_err(file: &str, msg: impl Into<String>, note: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::error("E0504", msg, span)
         .with_file(file)
@@ -72,12 +252,21 @@ pub struct FetchedRegistry {
     pub requested_caps: Vec<String>,
 }
 
+/// A dependency requirement declared inside a sparse index version record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDep {
+    pub name: String,
+    pub req: String,
+    pub registry: Option<String>,
+}
+
 /// Sparse index record for a single package version.
 #[derive(Debug, Clone)]
 pub struct IndexVersionRecord {
     pub name: String,
     pub vers: String,
     pub cksum: String,
+    pub deps: Vec<IndexDep>,
     pub caps: Vec<String>,
     pub test_caps: Vec<String>,
     pub dl: Option<String>,
@@ -249,6 +438,33 @@ pub fn fetch_git_dependency(
     manifest_file: &str,
     span: Span,
 ) -> Result<FetchedGit, Diagnostic> {
+    fetch_git_dependency_with_pinned_rev(
+        dep_name,
+        url,
+        rev,
+        tag,
+        branch,
+        None,
+        offline,
+        manifest_file,
+        span,
+    )
+}
+
+/// Fetches a Git dependency into the local cache, honoring an optional `pinned_rev`
+/// from `ichor.lock` when the manifest does not pin an explicit `rev`.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_git_dependency_with_pinned_rev(
+    dep_name: &str,
+    url: &str,
+    rev: Option<&str>,
+    tag: Option<&str>,
+    branch: Option<&str>,
+    pinned_rev: Option<&str>,
+    offline: bool,
+    manifest_file: &str,
+    span: Span,
+) -> Result<FetchedGit, Diagnostic> {
     validate_git_url(url).map_err(|e| {
         reg_err(
             manifest_file,
@@ -257,7 +473,7 @@ pub fn fetch_git_dependency(
             span,
         )
     })?;
-    for r in [rev, tag, branch].into_iter().flatten() {
+    for r in [rev, tag, branch, pinned_rev].into_iter().flatten() {
         validate_git_ref(r).map_err(|e| {
             reg_err(
                 manifest_file,
@@ -344,18 +560,31 @@ pub fn fetch_git_dependency(
             ));
         }
     } else if !offline {
-        let _ = hardened_git_command()
-            .arg("-C")
-            .arg(&repo_dir)
-            .arg("fetch")
-            .arg("--all")
-            .arg("--tags")
-            .arg("--quiet")
-            .output();
+        let already_has_pinned = pinned_rev.is_some_and(|pr| {
+            hardened_git_command()
+                .arg("-C")
+                .arg(&repo_dir)
+                .arg("cat-file")
+                .arg("-e")
+                .arg(format!("{}^{{commit}}", pr))
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+        if !already_has_pinned {
+            let _ = hardened_git_command()
+                .arg("-C")
+                .arg(&repo_dir)
+                .arg("fetch")
+                .arg("--all")
+                .arg("--tags")
+                .arg("--quiet")
+                .output();
+        }
     }
 
-    // Checkout requested rev, tag, or branch.
-    let target_ref = rev.or(tag).or(branch);
+    // Checkout explicit manifest rev, or locked pinned_rev, or manifest tag/branch.
+    let target_ref = rev.or(pinned_rev).or(tag).or(branch);
     if let Some(git_ref) = target_ref {
         let co = hardened_git_command()
             .arg("-C")
@@ -435,6 +664,311 @@ pub fn fetch_git_dependency(
         resolved_rev,
         canonical_source,
     })
+}
+
+/// A version constraint input to the backtracking SemVer solver.
+#[derive(Debug, Clone)]
+pub struct RegistryConstraint {
+    pub name: String,
+    pub registry_url: String,
+    pub req: VersionReq,
+    pub req_str: String,
+    pub requested_by: String,
+}
+
+/// Fetches and parses sparse index records for `dep_name` from `index_url` (or cache if `offline`).
+pub fn fetch_registry_index_records(
+    dep_name: &str,
+    index_url: &str,
+    offline: bool,
+    manifest_file: &str,
+    span: Span,
+) -> Result<(IndexConfig, Vec<IndexVersionRecord>), Diagnostic> {
+    validate_package_name(dep_name).map_err(|e| {
+        reg_err(
+            manifest_file,
+            e,
+            "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+            span,
+        )
+    })?;
+    let reg_cache = cache_dir().join("registry");
+    std::fs::create_dir_all(&reg_cache).map_err(|e| {
+        reg_err(
+            manifest_file,
+            format!("failed to create registry cache directory: {}", e),
+            "check filesystem permissions or set `ICHOR_HOME`",
+            span,
+        )
+    })?;
+
+    let base_url = index_url.trim_end_matches('/');
+    let idx_hash = &sha256_hex(base_url.as_bytes())[..12];
+    let index_cache_file = reg_cache
+        .join("index")
+        .join(idx_hash)
+        .join(format!("{}.json", dep_name));
+    let config_cache_file = reg_cache.join("index").join(idx_hash).join("config.json");
+
+    let (config_text, index_text) = if offline {
+        let idx = std::fs::read_to_string(&index_cache_file).map_err(|_| {
+            reg_err(
+                manifest_file,
+                format!(
+                    "offline mode: sparse registry index metadata for `{}` is not cached",
+                    dep_name
+                ),
+                format!(
+                    "run `ichor pkg fetch` while online to cache `{}` from `{}`",
+                    dep_name, base_url
+                ),
+                span,
+            )
+        })?;
+        let cfg = std::fs::read_to_string(&config_cache_file).unwrap_or_default();
+        (cfg, idx)
+    } else {
+        let cfg_url = format!("{}/config.json", base_url);
+        let cfg = fetch_url_bytes(&cfg_url)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        if !cfg.is_empty() {
+            if let Some(p) = config_cache_file.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            let _ = std::fs::write(&config_cache_file, &cfg);
+        }
+
+        let sparse_rel = try_sparse_index_rel_path(dep_name).map_err(|e| {
+            reg_err(
+                manifest_file,
+                e,
+                "package names must match `[A-Za-z0-9_-]+` and start with an ASCII alphanumeric",
+                span,
+            )
+        })?;
+        let primary_url = format!("{}/{}", base_url, sparse_rel);
+        let fallback_url = format!("{}/index/{}.json", base_url, dep_name);
+        let raw_bytes = fetch_url_bytes(&primary_url)
+            .or_else(|_| fetch_url_bytes(&fallback_url))
+            .map_err(|e| {
+                reg_err(
+                    manifest_file,
+                    format!(
+                        "failed to fetch package `{}` from sparse registry `{}`: {}",
+                        dep_name, base_url, e
+                    ),
+                    format!(
+                        "verify package name `{}` and registry URL `{}` in `[registries]` of `ichor.toml`",
+                        dep_name, base_url
+                    ),
+                    span,
+                )
+            })?;
+        let idx = String::from_utf8(raw_bytes).map_err(|_| {
+            reg_err(
+                manifest_file,
+                format!("registry index for `{}` is not valid UTF-8", dep_name),
+                "verify the registry server returns UTF-8 NDJSON or JSON records",
+                span,
+            )
+        })?;
+        if let Some(p) = index_cache_file.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&index_cache_file, &idx);
+        (cfg, idx)
+    };
+
+    let index_cfg = parse_index_config(&config_text);
+    let records = parse_index_records(&index_text, dep_name, manifest_file, span)?;
+    Ok((index_cfg, records))
+}
+
+/// Backtracking SemVer solver that unifies overlapping version constraints across direct
+/// and transitive sparse-registry dependencies.
+///
+/// Prefers locked `pinned` versions when compatible, otherwise highest compatible SemVer,
+/// and backtracks if a transitive dependency introduces a conflict.
+pub fn resolve_registry_versions<F>(
+    roots: &[RegistryConstraint],
+    pinned: &BTreeMap<(String, String), String>,
+    fetch_index: &mut F,
+) -> Result<BTreeMap<(String, String), IndexVersionRecord>, String>
+where
+    F: FnMut(&str, &str) -> Result<Vec<IndexVersionRecord>, String>,
+{
+    let mut index_cache: BTreeMap<(String, String), Vec<IndexVersionRecord>> = BTreeMap::new();
+    let mut constraints: BTreeMap<(String, String), Vec<RegistryConstraint>> = BTreeMap::new();
+    for c in roots {
+        let key = (c.name.clone(), c.registry_url.trim_end_matches('/').to_string());
+        constraints.entry(key).or_default().push(c.clone());
+    }
+
+    let mut selected: BTreeMap<(String, String), (Version, IndexVersionRecord)> = BTreeMap::new();
+    let mut last_error: Option<String> = None;
+
+    fn solve<F>(
+        constraints: &mut BTreeMap<(String, String), Vec<RegistryConstraint>>,
+        selected: &mut BTreeMap<(String, String), (Version, IndexVersionRecord)>,
+        pinned: &BTreeMap<(String, String), String>,
+        index_cache: &mut BTreeMap<(String, String), Vec<IndexVersionRecord>>,
+        fetch_index: &mut F,
+        last_error: &mut Option<String>,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(&str, &str) -> Result<Vec<IndexVersionRecord>, String>,
+    {
+        // Pick the next unresolved package in deterministic order.
+        let next_key = constraints
+            .keys()
+            .find(|k| !selected.contains_key(*k))
+            .cloned();
+        let Some(key) = next_key else {
+            return Ok(true);
+        };
+
+        if !index_cache.contains_key(&key) {
+            let recs = fetch_index(&key.0, &key.1)?;
+            index_cache.insert(key.clone(), recs);
+        }
+        let records = index_cache.get(&key).cloned().unwrap_or_default();
+        let active_constraints = constraints.get(&key).cloned().unwrap_or_default();
+
+        // Collect all non-yanked versions that satisfy every active constraint on `key`.
+        let mut candidates: Vec<(Version, IndexVersionRecord)> = Vec::new();
+        for rec in records {
+            if rec.yanked {
+                continue;
+            }
+            if let Ok(ver) = Version::parse(&rec.vers) {
+                if active_constraints.iter().all(|c| c.req.matches(&ver)) {
+                    candidates.push((ver, rec));
+                }
+            }
+        }
+        // Sort descending (highest SemVer first).
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        // If a locked pinned version is in candidates, prefer it first.
+        if let Some(pin_ver) = pinned.get(&key) {
+            if let Some(pos) = candidates.iter().position(|(_, r)| r.vers == *pin_ver) {
+                let pinned_item = candidates.remove(pos);
+                candidates.insert(0, pinned_item);
+            }
+        }
+
+        if candidates.is_empty() {
+            let req_desc: Vec<String> = active_constraints
+                .iter()
+                .map(|c| format!("`{}` (from `{}`)", c.req_str, c.requested_by))
+                .collect();
+            *last_error = Some(format!(
+                "no version of `{}` in registry `{}` satisfies constraints: {}",
+                key.0,
+                key.1,
+                req_desc.join(", ")
+            ));
+            return Ok(false);
+        }
+
+        for (ver, rec) in candidates {
+            // Check compatibility of `rec.deps` with already-selected packages.
+            let mut dep_constraints: Vec<((String, String), RegistryConstraint)> = Vec::new();
+            let mut compatible = true;
+            for dep in &rec.deps {
+                let dep_req = match VersionReq::parse(&dep.req) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        *last_error = Some(format!(
+                            "invalid SemVer constraint `{}` for transitive dependency `{}` of `{}` v{}: {}",
+                            dep.req, dep.name, key.0, rec.vers, e
+                        ));
+                        compatible = false;
+                        break;
+                    }
+                };
+                let dep_reg = dep
+                    .registry
+                    .as_deref()
+                    .unwrap_or(&key.1)
+                    .trim_end_matches('/')
+                    .to_string();
+                let dep_key = (dep.name.clone(), dep_reg.clone());
+                if let Some((already_ver, _)) = selected.get(&dep_key) {
+                    if !dep_req.matches(already_ver) {
+                        *last_error = Some(format!(
+                            "version conflict for `{}`: `{}` v{} requires `{}`, but `{}` is already selected",
+                            dep.name, key.0, rec.vers, dep.req, already_ver
+                        ));
+                        compatible = false;
+                        break;
+                    }
+                }
+                dep_constraints.push((
+                    dep_key,
+                    RegistryConstraint {
+                        name: dep.name.clone(),
+                        registry_url: dep_reg,
+                        req: dep_req,
+                        req_str: dep.req.clone(),
+                        requested_by: format!("{}@{}", key.0, rec.vers),
+                    },
+                ));
+            }
+            if !compatible {
+                continue;
+            }
+
+            // Tentatively select `(ver, rec)` and push its dependency constraints.
+            selected.insert(key.clone(), (ver, rec));
+            for (dk, dc) in &dep_constraints {
+                constraints.entry(dk.clone()).or_default().push(dc.clone());
+            }
+
+            if solve(
+                constraints,
+                selected,
+                pinned,
+                index_cache,
+                fetch_index,
+                last_error,
+            )? {
+                return Ok(true);
+            }
+
+            // Backtrack: remove tentative constraints and selection.
+            for (dk, _) in &dep_constraints {
+                if let Some(list) = constraints.get_mut(dk) {
+                    list.pop();
+                    if list.is_empty() {
+                        constraints.remove(dk);
+                    }
+                }
+            }
+            selected.remove(&key);
+        }
+
+        Ok(false)
+    }
+
+    let solved = solve(
+        &mut constraints,
+        &mut selected,
+        pinned,
+        &mut index_cache,
+        fetch_index,
+        &mut last_error,
+    )?;
+    if solved {
+        Ok(selected
+            .into_iter()
+            .map(|(k, (_, rec))| (k, rec))
+            .collect())
+    } else {
+        Err(last_error.unwrap_or_else(|| "failed to resolve compatible registry versions".into()))
+    }
 }
 
 /// Fetches and resolves a package from a sparse HTTP or `file://` registry index.
@@ -1325,11 +1859,36 @@ pub fn publish_to_registry_with_http_policy(
         .map(|c| format!("\"{}\"", c.display_name()))
         .collect();
 
+    let mut deps_json: Vec<String> = Vec::new();
+    for (dep_name, dep_spec) in &manifest.dependencies {
+        if let DependencySource::Registry {
+            version_req,
+            registry,
+        } = &dep_spec.source
+        {
+            if let Some(reg) = registry {
+                deps_json.push(format!(
+                    "{{\"name\":\"{}\",\"req\":\"{}\",\"registry\":\"{}\"}}",
+                    escape_json(dep_name),
+                    escape_json(version_req),
+                    escape_json(reg),
+                ));
+            } else {
+                deps_json.push(format!(
+                    "{{\"name\":\"{}\",\"req\":\"{}\"}}",
+                    escape_json(dep_name),
+                    escape_json(version_req),
+                ));
+            }
+        }
+    }
+
     let index_line = format!(
-        "{{\"name\":\"{}\",\"vers\":\"{}\",\"cksum\":\"{}\",\"caps\":[{}],\"test_caps\":[{}],\"yanked\":false}}",
+        "{{\"name\":\"{}\",\"vers\":\"{}\",\"cksum\":\"{}\",\"deps\":[{}],\"caps\":[{}],\"test_caps\":[{}],\"yanked\":false}}",
         escape_json(&pkg.name),
         escape_json(&pkg.version),
         sha,
+        deps_json.join(","),
         caps_json.join(","),
         test_caps_json.join(","),
     );
@@ -1421,6 +1980,8 @@ pub fn publish_to_registry_with_http_policy(
         ));
     }
 
+    let bearer_token = load_registry_token(reg_url);
+
     if reg_url.starts_with("https://") {
         let publish_url = format!(
             "{}/api/v1/packages/{}/{}/publish",
@@ -1428,7 +1989,7 @@ pub fn publish_to_registry_with_http_policy(
             pkg.name,
             pkg.version
         );
-        https_put_bytes(&publish_url, &bytes, &index_line).map_err(|e| {
+        https_put_bytes(&publish_url, &bytes, &index_line, bearer_token.as_deref()).map_err(|e| {
             reg_err(
                 &file_str,
                 format!(
@@ -1463,7 +2024,12 @@ pub fn publish_to_registry_with_http_policy(
             pkg.name,
             pkg.version
         );
-        http_put_bytes(&publish_url, &bytes, &index_line).map_err(|e| {
+        let http_token = if allow_insecure_http {
+            bearer_token.as_deref()
+        } else {
+            None
+        };
+        http_put_bytes(&publish_url, &bytes, &index_line, http_token).map_err(|e| {
             reg_err(
                 &file_str,
                 format!(
@@ -1489,20 +2055,40 @@ pub fn publish_to_registry_with_http_policy(
 }
 
 /// Fetches raw bytes from `file://`, `http://`, or `https://` (via hardened `curl`).
+/// Automatically attaches `Authorization: Bearer <token>` over HTTPS when credentials are configured.
 pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let token = load_registry_token(url);
+    fetch_url_bytes_with_auth(url, token.as_deref(), env_allow_insecure_http())
+}
+
+/// Fetches raw bytes from `file://`, `http://`, or `https://` with explicit Bearer token and HTTP auth policy.
+/// By default (`allow_insecure_http = false`), Bearer tokens are ONLY sent over `https://`.
+pub fn fetch_url_bytes_with_auth(
+    url: &str,
+    bearer_token: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<Vec<u8>, String> {
     if url.chars().any(|c| c.is_control()) {
         return Err(format!("URL `{}` contains forbidden control characters", url));
+    }
+    if let Some(tok) = bearer_token {
+        validate_auth_token(tok)?;
     }
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read(path)
             .map_err(|e| format!("failed to read `{}`: {}", path, e));
     }
     if let Some(rest) = url.strip_prefix("http://") {
-        return http_get_bytes(rest);
+        let http_token = if allow_insecure_http {
+            bearer_token
+        } else {
+            None
+        };
+        return http_get_bytes(rest, http_token);
     }
     if url.starts_with("https://") {
-        let out = Command::new("curl")
-            .arg("-fsSL")
+        let mut cmd = Command::new("curl");
+        cmd.arg("-fsSL")
             .arg("--proto")
             .arg("=https")
             .arg("--proto-redir")
@@ -1512,16 +2098,20 @@ pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
             .arg("--connect-timeout")
             .arg(CURL_CONNECT_TIMEOUT_SECS)
             .arg("--max-time")
-            .arg(CURL_MAX_TIME_SECS)
+            .arg(CURL_MAX_TIME_SECS);
+        if let Some(tok) = bearer_token {
+            cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+        }
+        let out = cmd
             .arg("--")
             .arg(url)
             .output()
-            .map_err(|e| format!("failed to invoke `curl` for `{}`: {}", url, e))?;
+            .map_err(|e| redact_token(&format!("failed to invoke `curl` for `{}`: {}", url, e), bearer_token))?;
         if !out.status.success() {
-            return Err(format!(
-                "curl failed for `{}`: {}",
-                url,
-                String::from_utf8_lossy(&out.stderr).trim()
+            let err_text = String::from_utf8_lossy(&out.stderr);
+            return Err(redact_token(
+                &format!("curl failed for `{}`: {}", url, err_text.trim()),
+                bearer_token,
             ));
         }
         if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
@@ -1535,7 +2125,12 @@ pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     Err(format!("unsupported URL scheme `{}`", url))
 }
 
-fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<u8>, String> {
+fn https_put_bytes(
+    url: &str,
+    body: &[u8],
+    metadata_header: &str,
+    bearer_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("expected https:// URL, got `{}`", url));
     }
@@ -1548,8 +2143,11 @@ fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<
     if metadata_header.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
         return Err("HTTP metadata header contains forbidden control/CRLF characters".to_string());
     }
-    let mut child = Command::new("curl")
-        .arg("-fsS")
+    if let Some(tok) = bearer_token {
+        validate_auth_token(tok)?;
+    }
+    let mut cmd = Command::new("curl");
+    cmd.arg("-fsS")
         .arg("-X")
         .arg("PUT")
         .arg("--proto")
@@ -1565,7 +2163,11 @@ fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<
         .arg("-H")
         .arg("Content-Type: application/gzip")
         .arg("-H")
-        .arg(format!("X-Ichor-Metadata: {}", metadata_header))
+        .arg(format!("X-Ichor-Metadata: {}", metadata_header));
+    if let Some(tok) = bearer_token {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+    }
+    let mut child = cmd
         .arg("--data-binary")
         .arg("@-")
         .arg("--")
@@ -1574,7 +2176,12 @@ fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to invoke `curl` for HTTPS PUT `{}`: {}", url, e))?;
+        .map_err(|e| {
+            redact_token(
+                &format!("failed to invoke `curl` for HTTPS PUT `{}`: {}", url, e),
+                bearer_token,
+            )
+        })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -1583,12 +2190,17 @@ fn https_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("failed waiting for `curl` HTTPS PUT `{}`: {}", url, e))?;
+        .map_err(|e| {
+            redact_token(
+                &format!("failed waiting for `curl` HTTPS PUT `{}`: {}", url, e),
+                bearer_token,
+            )
+        })?;
     if !out.status.success() {
-        return Err(format!(
-            "curl HTTPS PUT failed for `{}`: {}",
-            url,
-            String::from_utf8_lossy(&out.stderr).trim()
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        return Err(redact_token(
+            &format!("curl HTTPS PUT failed for `{}`: {}", url, err_text.trim()),
+            bearer_token,
         ));
     }
     if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
@@ -1658,25 +2270,41 @@ fn read_http_response_capped(stream: &mut TcpStream, max_bytes: usize) -> Result
     parse_http_response(&raw)
 }
 
-fn http_get_bytes(rest: &str) -> Result<Vec<u8>, String> {
-    http_get_bytes_capped(rest, MAX_HTTP_RESPONSE_BYTES)
+fn http_get_bytes(rest: &str, bearer_token: Option<&str>) -> Result<Vec<u8>, String> {
+    http_get_bytes_capped(rest, MAX_HTTP_RESPONSE_BYTES, bearer_token)
 }
 
-fn http_get_bytes_capped(rest: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn http_get_bytes_capped(
+    rest: &str,
+    max_bytes: usize,
+    bearer_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let (host_header, addr, path) = parse_http_host_path(rest)?;
+    if let Some(tok) = bearer_token {
+        validate_auth_token(tok)?;
+    }
     let mut stream = connect_http_stream(&addr)?;
+    let auth_line = match bearer_token {
+        Some(tok) => format!("Authorization: Bearer {}\r\n", tok),
+        None => String::new(),
+    };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\nConnection: close\r\n\r\n",
-        path, host_header
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\n{}Connection: close\r\n\r\n",
+        path, host_header, auth_line
     );
     stream
         .write_all(req.as_bytes())
-        .map_err(|e| format!("failed to write HTTP request: {}", e))?;
-    read_http_response_capped(&mut stream, max_bytes)
+        .map_err(|e| redact_token(&format!("failed to write HTTP request: {}", e), bearer_token))?;
+    read_http_response_capped(&mut stream, max_bytes).map_err(|e| redact_token(&e, bearer_token))
 }
 
-fn http_put_bytes(url: &str, body: &[u8], metadata_header: &str) -> Result<Vec<u8>, String> {
-    http_put_bytes_capped(url, body, metadata_header, MAX_HTTP_RESPONSE_BYTES)
+fn http_put_bytes(
+    url: &str,
+    body: &[u8],
+    metadata_header: &str,
+    bearer_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    http_put_bytes_capped(url, body, metadata_header, MAX_HTTP_RESPONSE_BYTES, bearer_token)
 }
 
 fn http_put_bytes_capped(
@@ -1684,6 +2312,7 @@ fn http_put_bytes_capped(
     body: &[u8],
     metadata_header: &str,
     max_bytes: usize,
+    bearer_token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     if metadata_header
         .chars()
@@ -1691,23 +2320,31 @@ fn http_put_bytes_capped(
     {
         return Err("HTTP metadata header contains forbidden control or CRLF characters".to_string());
     }
+    if let Some(tok) = bearer_token {
+        validate_auth_token(tok)?;
+    }
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("expected http:// URL, got `{}`", url))?;
     let (host_header, addr, path) = parse_http_host_path(rest)?;
     let mut stream = connect_http_stream(&addr)?;
+    let auth_line = match bearer_token {
+        Some(tok) => format!("Authorization: Bearer {}\r\n", tok),
+        None => String::new(),
+    };
     let header = format!(
-        "PUT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\nContent-Type: application/gzip\r\nX-Ichor-Metadata: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "PUT {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: ichor-pkg/0.1.0\r\nContent-Type: application/gzip\r\nX-Ichor-Metadata: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
         path,
         host_header,
         metadata_header,
+        auth_line,
         body.len()
     );
     stream
         .write_all(header.as_bytes())
         .and_then(|_| stream.write_all(body))
-        .map_err(|e| format!("failed to send HTTP PUT request: {}", e))?;
-    read_http_response_capped(&mut stream, max_bytes)
+        .map_err(|e| redact_token(&format!("failed to send HTTP PUT request: {}", e), bearer_token))?;
+    read_http_response_capped(&mut stream, max_bytes).map_err(|e| redact_token(&e, bearer_token))
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -1994,6 +2631,30 @@ fn json_obj_to_record(
         .and_then(|v| v.as_str())
         .ok_or_else(|| format!("missing `cksum` field in registry index record for `{}` v{}", name, vers))?
         .to_string();
+    let mut deps = Vec::new();
+    if let Some(JsonVal::Array(dep_items)) = map.get("deps") {
+        for item in dep_items {
+            if let JsonVal::Object(dmap) = item {
+                let Some(dname) = dmap.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let dreq = dmap
+                    .get("req")
+                    .or_else(|| dmap.get("version_req"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*");
+                let dreg = dmap
+                    .get("registry")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                deps.push(IndexDep {
+                    name: dname.to_string(),
+                    req: dreq.to_string(),
+                    registry: dreg,
+                });
+            }
+        }
+    }
     let caps = map
         .get("caps")
         .map(|v| v.as_str_array())
@@ -2011,6 +2672,7 @@ fn json_obj_to_record(
         name,
         vers,
         cksum,
+        deps,
         caps,
         test_caps,
         dl,
@@ -2391,6 +3053,7 @@ mod tests {
             name: "demo".to_string(),
             vers: "1.0.0".to_string(),
             cksum: "0".repeat(64),
+            deps: vec![],
             caps: vec![],
             test_caps: vec![],
             dl: dl.map(str::to_string),
@@ -2669,12 +3332,13 @@ srv.handle_request()
     #[test]
     fn http_helpers_reject_crlf_and_enforce_response_size_cap() {
         // 1. CRLF injection rejected in host, path, and metadata header
-        assert!(http_get_bytes("127.0.0.1:80/a\r\nX-Injected: 1").is_err());
-        assert!(http_get_bytes("127.0.0.1:80/a\nX-Injected: 1").is_err());
-        assert!(http_get_bytes("127.0.0.1\r\n:80/").is_err());
-        assert!(http_put_bytes("http://127.0.0.1:80/a\r\n", b"body", "{}").is_err());
-        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\r\nX-Evil: 1").is_err());
-        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\nX-Evil: 1").is_err());
+        assert!(http_get_bytes("127.0.0.1:80/a\r\nX-Injected: 1", None).is_err());
+        assert!(http_get_bytes("127.0.0.1:80/a\nX-Injected: 1", None).is_err());
+        assert!(http_get_bytes("127.0.0.1\r\n:80/", None).is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a\r\n", b"body", "{}", None).is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\r\nX-Evil: 1", None).is_err());
+        assert!(http_put_bytes("http://127.0.0.1:80/a", b"body", "{}\nX-Evil: 1", None).is_err());
+        assert!(http_get_bytes("127.0.0.1:80/a", Some("tok\r\nX-Evil: 1")).is_err());
 
         // 2. Oversized HTTP response aborted by byte cap
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2695,7 +3359,7 @@ srv.handle_request()
             }
         });
 
-        let get_err = http_get_bytes_capped(&format!("127.0.0.1:{}/big", port), 512)
+        let get_err = http_get_bytes_capped(&format!("127.0.0.1:{}/big", port), 512, None)
             .expect_err("http_get_bytes must abort oversized response");
         assert!(get_err.contains("maximum size limit"));
 
@@ -2704,10 +3368,120 @@ srv.handle_request()
             b"payload",
             "{\"name\":\"x\"}",
             512,
+            None,
         )
         .expect_err("http_put_bytes must abort oversized response");
         assert!(put_err.contains("maximum size limit"));
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn bearer_token_not_sent_over_plaintext_http_by_default_and_redacted_in_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_full_http_request(&mut stream);
+                reqs.push(req);
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp);
+                let _ = stream.flush();
+            }
+            reqs
+        });
+
+        let url = format!("http://127.0.0.1:{}/index", port);
+        // 1. Default policy (allow_insecure_http = false) must NOT send Authorization header over http://
+        fetch_url_bytes_with_auth(&url, Some("secret_tok_123"), false).unwrap();
+        // 2. Explicit allow_insecure_http = true sends Bearer header
+        fetch_url_bytes_with_auth(&url, Some("secret_tok_123"), true).unwrap();
+
+        let reqs = server.join().unwrap();
+        assert!(!reqs[0].contains("Authorization:"), "must not leak token over plaintext HTTP by default: {}", reqs[0]);
+        assert!(reqs[1].contains("Authorization: Bearer secret_tok_123"), "expected Bearer header when insecure HTTP explicitly allowed: {}", reqs[1]);
+
+        // 3. Token redaction
+        assert_eq!(
+            redact_token("curl failed with secret_tok_123 in output", Some("secret_tok_123")),
+            "curl failed with [REDACTED] in output"
+        );
+    }
+
+    #[test]
+    fn backtracking_semver_solver_unifies_overlapping_and_transitive_constraints() {
+        let mk = |name: &str, vers: &str, deps: Vec<(&str, &str)>| IndexVersionRecord {
+            name: name.to_string(),
+            vers: vers.to_string(),
+            cksum: "0".repeat(64),
+            deps: deps
+                .into_iter()
+                .map(|(n, r)| IndexDep {
+                    name: n.to_string(),
+                    req: r.to_string(),
+                    registry: None,
+                })
+                .collect(),
+            caps: vec![],
+            test_caps: vec![],
+            dl: None,
+            yanked: false,
+        };
+
+        // Scenario:
+        // root depends on `a ^1.0` and `b ^1.0`
+        // `a 1.1.0` depends on `c ^2.0` (incompatible with `b`!)
+        // `a 1.0.0` depends on `c ^1.0`
+        // `b 1.0.0` depends on `c >=1.2, <1.4`
+        // `c` has `1.1.0`, `1.3.0`, `1.5.0`, `2.0.0`
+        // Solver must backtrack `a` from 1.1.0 -> 1.0.0 and unify `c` to 1.3.0!
+        let mut reg: BTreeMap<&str, Vec<IndexVersionRecord>> = BTreeMap::new();
+        reg.insert(
+            "a",
+            vec![
+                mk("a", "1.0.0", vec![("c", "^1.0")]),
+                mk("a", "1.1.0", vec![("c", "^2.0")]),
+            ],
+        );
+        reg.insert("b", vec![mk("b", "1.0.0", vec![("c", ">=1.2, <1.4")])]);
+        reg.insert(
+            "c",
+            vec![
+                mk("c", "1.1.0", vec![]),
+                mk("c", "1.3.0", vec![]),
+                mk("c", "1.5.0", vec![]),
+                mk("c", "2.0.0", vec![]),
+            ],
+        );
+
+        let roots = vec![
+            RegistryConstraint {
+                name: "a".into(),
+                registry_url: "https://reg.test".into(),
+                req: VersionReq::parse("^1.0").unwrap(),
+                req_str: "^1.0".into(),
+                requested_by: "root".into(),
+            },
+            RegistryConstraint {
+                name: "b".into(),
+                registry_url: "https://reg.test".into(),
+                req: VersionReq::parse("^1.0").unwrap(),
+                req_str: "^1.0".into(),
+                requested_by: "root".into(),
+            },
+        ];
+
+        let solved = resolve_registry_versions(&roots, &BTreeMap::new(), &mut |name, _url| {
+            reg.get(name)
+                .cloned()
+                .ok_or_else(|| format!("unknown pkg {}", name))
+        })
+        .expect("backtracking solver must find unified solution");
+
+        assert_eq!(solved[&("a".into(), "https://reg.test".into())].vers, "1.0.0");
+        assert_eq!(solved[&("b".into(), "https://reg.test".into())].vers, "1.0.0");
+        assert_eq!(solved[&("c".into(), "https://reg.test".into())].vers, "1.3.0");
     }
 }

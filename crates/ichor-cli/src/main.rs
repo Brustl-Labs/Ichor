@@ -2,19 +2,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ichor_driver::{
-    audit_package, build_workspace, check_file_with_cache, check_package,
-    check_package_with_options, collect_and_sort, compile_file, compile_package_for_run,
-    default_output_path, discover_manifest, find_guide, format_new_project_summary,
-    load_source_file, map_target, parse_target_feature, pkg_add, pkg_audit, pkg_fetch, pkg_info,
-    pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why, render_diagnostics,
-    render_diagnostics_formatted, render_guide_json, render_guide_list_json,
-    render_guide_list_text, render_guide_text, render_map_json, render_map_text, render_show_json,
-    render_show_text, render_test_report_json, render_test_report_pretty, run_tests,
-    scaffold_new_project, show_symbol, test_single_file, toolchain_install, toolchain_pin,
-    toolchain_show, toolchain_verify, unknown_guide_error, AddOptions, Backend, CheckOptions,
-    ColorMode, CompileOptions, EmitKind, ExecCommandExt, LtoMode, NewProjectOptions, OutputFormat,
-    PgoMode, PublishOptions, RenderOptions, ResolveOptions, ScaffoldMode, TestOutputFormat,
-    TestRunError, TestRunOptions, TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
+    audit_package, build_workspace_with_selection, check_file_with_cache, check_package,
+    check_package_with_selection, collect_and_sort, compile_file, compile_package_for_run,
+    compile_package_for_run_with_selection, default_output_path, discover_manifest, find_guide,
+    format_new_project_summary, load_source_file, map_target, parse_target_feature, pkg_add,
+    pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_login, pkg_publish, pkg_remove,
+    pkg_update, pkg_why, render_diagnostics, render_diagnostics_formatted, render_guide_json,
+    render_guide_list_json, render_guide_list_text, render_guide_text, render_map_json,
+    render_map_text, render_show_json, render_show_text, render_test_report_json,
+    render_test_report_pretty, run_tests, scaffold_new_project, show_symbol, test_single_file,
+    toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, unknown_guide_error,
+    AddOptions, Backend, CheckOptions, ColorMode, CompileOptions, EmitKind, ExecCommandExt,
+    LtoMode, NewProjectOptions, OutputFormat, PgoMode, PublishOptions, RenderOptions,
+    ResolveOptions, ScaffoldMode, TargetSelection, TestOutputFormat, TestRunError, TestRunOptions,
+    TestTarget, DEFAULT_MAX_ERRORS_PER_FILE, MANIFEST_FILENAME,
 };
 
 fn run_test_command(args: &[String]) -> ExitCode {
@@ -41,6 +42,7 @@ fn run_test_command(args: &[String]) -> ExitCode {
             println!("  --format pretty|json     Output format (default: pretty)");
             println!("  --list                   List discovered tests without executing");
             println!("  --workspace              Test all workspace members");
+            println!("  -p, --package <name>     Test only the specified workspace package");
             println!("  --manifest-path <path>   Path to ichor.toml");
             println!("  --backend=<name>         Compiler backend (auto|native|cranelift|llvm|c)");
             println!("  --opt=<0..3>             Optimization level");
@@ -117,6 +119,16 @@ fn run_test_command(args: &[String]) -> ExitCode {
             }
         } else if arg == "--workspace" {
             workspace_mode = true;
+        } else if arg == "-p" || arg == "--package" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `{}` requires a package name argument", arg);
+                return ExitCode::from(2);
+            }
+            test_opts.package = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--package=") {
+            test_opts.package = Some(val.to_string());
         } else if arg == "--locked" {
             test_opts.resolve_options.locked = true;
         } else if arg == "--offline" {
@@ -454,13 +466,16 @@ fn print_usage() {
          \tichor doc   [path|std] [--out <dir>] [--format markdown|json]\n\
          \tichor fmt   [path...] [--check] [--diff] [--stdin] [--config <path>] [--format text|json]\n\
          \tichor lint  [path...] [--fix [--dry-run]] [--format text|json] [--config <path>]\n\
-         \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish> [ARGS]\n\
+         \tichor pkg   <init|add|remove|update|lock|fetch|why|info|audit|publish|login> [ARGS]\n\
          \tichor toolchain <pin|install|verify|show> [ARGS]\n\
          \tichor audit [path/to/ichor.toml] [--write-lock]\n\
          \tichor lsp   (starts LSP 3.17 language server over stdio)\n\n\
          OPTIONS:\n\
          \t-o <path>                                 Output executable path\n\
          \t--workspace                               Operate on all workspace members\n\
+         \t-p, --package <name>                      Select a specific package in a workspace\n\
+         \t--bin <name>                              Select a specific binary target\n\
+         \t--example <name>                          Select a specific example target\n\
          \t--manifest-path <path>                    Path to ichor.toml manifest\n\
          \t--locked                                  Assert ichor.lock is up-to-date and checksums match\n\
          \t--offline                                 Run without network access (cache only)\n\
@@ -1012,7 +1027,8 @@ fn run_pkg_command(args: &[String]) -> ExitCode {
              \twhy <pkg>\n\
              \tinfo [pkg]\n\
              \taudit [path/to/ichor.toml] [--write-lock]\n\
-             \tpublish [--registry <url>] [--dry-run] [--out <dir>]"
+             \tpublish [--registry <url>] [--dry-run] [--out <dir>]\n\
+             \tlogin [<token>] [--token <token>] [--registry <url>]"
         );
         return ExitCode::SUCCESS;
     }
@@ -1510,9 +1526,81 @@ fn run_pkg_command(args: &[String]) -> ExitCode {
                 }
             }
         }
+        "login" => {
+            let mut token: Option<String> = None;
+            let mut registry: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--token" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--token` requires a Bearer token argument");
+                            return ExitCode::FAILURE;
+                        }
+                        token = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--token=") => {
+                        token = Some(a.trim_start_matches("--token=").to_string());
+                    }
+                    "--registry" => {
+                        if i + 1 >= rest.len() {
+                            eprintln!("error: `--registry` requires a registry URL or name");
+                            return ExitCode::FAILURE;
+                        }
+                        registry = Some(rest[i + 1].clone());
+                        i += 1;
+                    }
+                    a if a.starts_with("--registry=") => {
+                        registry = Some(a.trim_start_matches("--registry=").to_string());
+                    }
+                    a if a.starts_with('-') => {
+                        eprintln!("error: unknown option `{}` for `ichor pkg login`", a);
+                        return ExitCode::FAILURE;
+                    }
+                    pos => {
+                        if token.is_none() {
+                            token = Some(pos.to_string());
+                        } else {
+                            eprintln!("error: unexpected positional argument for `ichor pkg login`");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let resolved_token = match token {
+                Some(t) => t,
+                None => match std::env::var("ICHOR_REGISTRY_TOKEN") {
+                    Ok(t) if !t.trim().is_empty() => t,
+                    _ => {
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_err()
+                            || line.trim().is_empty()
+                        {
+                            eprintln!(
+                                "error: missing registry token for `ichor pkg login`\n  hint: pass `<token>`, `--token <token>`, pipe via stdin, or set `ICHOR_REGISTRY_TOKEN`"
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                        line.trim().to_string()
+                    }
+                },
+            };
+            match pkg_login(&resolved_token, registry.as_deref()) {
+                Ok(msg) => {
+                    print!("{}", msg);
+                    ExitCode::SUCCESS
+                }
+                Err(d) => {
+                    print_manifest_diags(Path::new("credentials.toml"), &[d]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
         other => {
             eprintln!(
-                "error: unknown `ichor pkg` subcommand `{}`\n  hint: supported subcommands are init, add, remove, update, lock, fetch, why, info, audit, publish",
+                "error: unknown `ichor pkg` subcommand `{}`\n  hint: supported subcommands are init, add, remove, update, lock, fetch, why, info, audit, publish, login",
                 other
             );
             ExitCode::FAILURE
@@ -2533,6 +2621,7 @@ fn main() -> ExitCode {
     let mut input_path: Option<PathBuf> = None;
     let mut manifest_path_opt: Option<PathBuf> = None;
     let mut workspace_mode = false;
+    let mut target_selection = TargetSelection::default();
     let mut resolve_opts = ResolveOptions::default();
     let mut options = CompileOptions::default();
     let mut render_options = RenderOptions::default();
@@ -2553,6 +2642,36 @@ fn main() -> ExitCode {
             continue;
         } else if arg == "--workspace" {
             workspace_mode = true;
+        } else if arg == "-p" || arg == "--package" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `{}` requires a package name argument", arg);
+                return ExitCode::FAILURE;
+            }
+            target_selection.package = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--package=") {
+            target_selection.package = Some(val.to_string());
+        } else if arg == "--bin" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--bin` requires a binary target name argument");
+                return ExitCode::FAILURE;
+            }
+            target_selection.bin = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--bin=") {
+            target_selection.bin = Some(val.to_string());
+        } else if arg == "--example" {
+            if i + 1 >= args.len() {
+                eprintln!("error: `--example` requires an example target name argument");
+                return ExitCode::FAILURE;
+            }
+            target_selection.example = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--example=") {
+            target_selection.example = Some(val.to_string());
         } else if arg == "--locked" {
             resolve_opts.locked = true;
         } else if arg == "--offline" {
@@ -2814,9 +2933,15 @@ fn main() -> ExitCode {
         .map(|p| p.extension().and_then(|e| e.to_str()) == Some("ichor"))
         .unwrap_or(false);
 
+    if target_selection.bin.is_some() && target_selection.example.is_some() {
+        eprintln!("error: cannot specify both `--bin` and `--example`");
+        return ExitCode::FAILURE;
+    }
+
     if (subcmd == "test" && !is_ichor_file_input)
         || workspace_mode
         || manifest_path_opt.is_some()
+        || !target_selection.is_empty()
         || is_manifest_input
         || (input_path.is_none() && matches!(subcmd, "build" | "check" | "run"))
     {
@@ -2830,7 +2955,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return match subcmd {
-            "check" => match check_package_with_options(&mp, &resolve_opts) {
+            "check" => match check_package_with_selection(&mp, &resolve_opts, &target_selection) {
                 Ok(timings) => {
                     if matches!(render_options.format, OutputFormat::Json | OutputFormat::Sarif) {
                         let manifest_src = std::fs::read_to_string(&mp).unwrap_or_default();
@@ -2855,7 +2980,12 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
-            "build" => match build_workspace(&mp, &options, &resolve_opts) {
+            "build" => match build_workspace_with_selection(
+                &mp,
+                &options,
+                &resolve_opts,
+                &target_selection,
+            ) {
                 Ok(report) => {
                     println!(
                         "Built {} package(s): [{}] (lockfile: {})",
@@ -2876,7 +3006,12 @@ fn main() -> ExitCode {
                     options.output_path =
                         Some(std::env::temp_dir().join(format!("ichor_run_{}", pid)));
                 }
-                match compile_package_for_run(&mp, &options, &resolve_opts) {
+                match compile_package_for_run_with_selection(
+                    &mp,
+                    &options,
+                    &resolve_opts,
+                    &target_selection,
+                ) {
                     Ok((_entry, res)) => {
                         if show_timings {
                             eprintln!("{}", res.timings.format_summary());

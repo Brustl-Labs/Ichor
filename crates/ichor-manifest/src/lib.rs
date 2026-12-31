@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 
 use ichor_span::{Diagnostic, Span};
 
-use crate::registry::{fetch_git_dependency, fetch_registry_dependency};
+use crate::registry::{
+    fetch_git_dependency_with_pinned_rev, fetch_registry_dependency, fetch_registry_index_records,
+    resolve_registry_versions, IndexVersionRecord, RegistryConstraint,
+};
 use crate::semver::looks_like_version_req;
 use crate::sha256::sha256_directory;
 use crate::toml_parser::{parse_toml, TomlValue};
@@ -21,8 +24,8 @@ pub use checker::{
     check_manifest_capability_grants, intrinsic_required_capability,
 };
 pub use pkg_ops::{
-    pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove,
-    pkg_update, pkg_why, AddOptions, PublishOptions,
+    pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_login, pkg_publish,
+    pkg_remove, pkg_update, pkg_why, AddOptions, PublishOptions,
 };
 pub use semver::{parse_pkg_spec, Version, VersionReq};
 pub use sha256::{sha256_hex, Sha256};
@@ -196,6 +199,13 @@ impl CapabilitySet {
     }
 }
 
+/// A declared or auto-discovered build/run target (`[[bin]]`, `[[example]]`, `src/bin/*.ichor`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSpec {
+    pub name: String,
+    pub path: PathBuf,
+}
+
 /// Parsed `[package]` section of `ichor.toml`.
 #[derive(Debug, Clone)]
 pub struct PackageSection {
@@ -206,6 +216,10 @@ pub struct PackageSection {
     pub description: Option<String>,
     pub license: Option<String>,
     pub authors: Vec<String>,
+    /// Explicit `[[bin]]` targets declared in `ichor.toml`.
+    pub bins: Vec<TargetSpec>,
+    /// Explicit `[[example]]` targets declared in `ichor.toml`.
+    pub examples: Vec<TargetSpec>,
     /// Explicit `[package]` / `[capabilities]` `unsafe` / `allow_unsafe` setting, if present.
     pub explicit_unsafe: Option<(bool, Span)>,
     /// Explicit `[package]` / `[capabilities]` `allow_ffi` setting, if present.
@@ -859,6 +873,8 @@ impl Manifest {
                 description,
                 license,
                 authors,
+                bins: Vec::new(),
+                examples: Vec::new(),
                 explicit_unsafe,
                 explicit_ffi,
                 explicit_caps,
@@ -867,6 +883,103 @@ impl Manifest {
         } else {
             None
         };
+
+        // Validate and parse `[[bin]]` and `[[example]]` array tables
+        for arr_name in doc.array_tables.keys() {
+            if !matches!(arr_name.as_str(), "bin" | "example") {
+                return Err(manifest_err(
+                    &file_str,
+                    format!(
+                        "unknown manifest array-of-tables `[[{}]]` in `ichor.toml`",
+                        arr_name
+                    ),
+                    Span::dummy(),
+                )
+                .with_note("valid array-of-tables sections are `[[bin]]` and `[[example]]`", None));
+            }
+        }
+        if let Some(bin_entries) = doc.array_tables.get("bin") {
+            let Some(pkg) = package.as_mut() else {
+                return Err(manifest_err(
+                    &file_str,
+                    "`[[bin]]` requires a `[package]` section in `ichor.toml`",
+                    Span::dummy(),
+                ));
+            };
+            for tbl in bin_entries {
+                for (k, v) in tbl {
+                    if !matches!(k.as_str(), "name" | "path") {
+                        return Err(manifest_err(
+                            &file_str,
+                            format!("unknown field `{}` in `[[bin]]`", k),
+                            v.span(),
+                        )
+                        .with_note("valid fields for `[[bin]]` are `name` and `path`", None));
+                    }
+                }
+                let bin_name = tbl
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        manifest_err(
+                            &file_str,
+                            "missing required string field `name` in `[[bin]]`",
+                            Span::dummy(),
+                        )
+                    })?
+                    .to_string();
+                let bin_path = tbl
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("src/bin/{}.ichor", bin_name)));
+                pkg.bins.push(TargetSpec {
+                    name: bin_name,
+                    path: bin_path,
+                });
+            }
+        }
+        if let Some(ex_entries) = doc.array_tables.get("example") {
+            let Some(pkg) = package.as_mut() else {
+                return Err(manifest_err(
+                    &file_str,
+                    "`[[example]]` requires a `[package]` section in `ichor.toml`",
+                    Span::dummy(),
+                ));
+            };
+            for tbl in ex_entries {
+                for (k, v) in tbl {
+                    if !matches!(k.as_str(), "name" | "path") {
+                        return Err(manifest_err(
+                            &file_str,
+                            format!("unknown field `{}` in `[[example]]`", k),
+                            v.span(),
+                        )
+                        .with_note("valid fields for `[[example]]` are `name` and `path`", None));
+                    }
+                }
+                let ex_name = tbl
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        manifest_err(
+                            &file_str,
+                            "missing required string field `name` in `[[example]]`",
+                            Span::dummy(),
+                        )
+                    })?
+                    .to_string();
+                let ex_path = tbl
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("examples/{}.ichor", ex_name)));
+                pkg.examples.push(TargetSpec {
+                    name: ex_name,
+                    path: ex_path,
+                });
+            }
+        }
 
         // Parse `[capabilities]` section (package's own runtime/test capability declarations)
         if let Some(caps_tbl) = doc.tables.get("capabilities") {
@@ -1551,6 +1664,14 @@ pub struct ResolveOptions {
     pub offline: bool,
     pub locked: bool,
     pub include_dev: bool,
+    /// Package names whose existing lockfile pins should be ignored during resolution (e.g. `ichor pkg update <pkg>`).
+    pub unlocked_packages: BTreeSet<String>,
+}
+
+/// Returns `true` when `source` refers to a local root, workspace, or path package
+/// whose working-tree source files are not content-hashed in `ichor.lock`.
+pub fn is_local_package_source(source: &str) -> bool {
+    source == "." || source.starts_with("path+")
 }
 
 /// A resolved package node in the workspace/dependency graph.
@@ -1563,11 +1684,17 @@ pub struct ResolvedPackage {
     pub root_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub entry_file: PathBuf,
+    /// Library entry point (`src/lib.ichor` or `lib.ichor`), if present.
+    pub lib_target: Option<PathBuf>,
+    /// Binary targets (`[[bin]]`, `src/bin/*.ichor`, and default `src/main.ichor` / legacy `entry`).
+    pub bin_targets: Vec<TargetSpec>,
+    /// Example targets (`[[example]]` and `examples/*.ichor`).
+    pub example_targets: Vec<TargetSpec>,
     pub is_root: bool,
     pub is_workspace_member: bool,
     /// Canonical source string (`path+...`, `git+<url>#<rev>`, `registry+<index_url>`).
     pub source_id: String,
-    /// Resolved SHA-256 content hash (`sha256:<64 hex>`).
+    /// Resolved SHA-256 content hash (`sha256:<64 hex>`) for registry/Git packages; empty for local packages.
     pub checksum: String,
     /// `None` for root or direct dependencies; chain of parent package names for transitive deps.
     pub parent_chain: Vec<String>,
@@ -1594,6 +1721,9 @@ impl ResolvedPackage {
             root_dir,
             manifest_path: PathBuf::new(),
             entry_file: file_path.to_path_buf(),
+            lib_target: None,
+            bin_targets: Vec::new(),
+            example_targets: Vec::new(),
             is_root: false,
             is_workspace_member: false,
             source_id: "<unowned>".to_string(),
@@ -1603,6 +1733,22 @@ impl ResolvedPackage {
             requested: CapabilitySet::deny_all(),
             granted: CapabilitySet::deny_all(),
         }
+    }
+
+    pub fn find_bin(&self, name: &str) -> Option<&TargetSpec> {
+        self.bin_targets.iter().find(|t| t.name == name)
+    }
+
+    pub fn find_example(&self, name: &str) -> Option<&TargetSpec> {
+        self.example_targets.iter().find(|t| t.name == name)
+    }
+
+    pub fn has_bins(&self) -> bool {
+        !self.bin_targets.is_empty()
+    }
+
+    pub fn has_lib(&self) -> bool {
+        self.lib_target.is_some()
     }
 
     pub fn is_transitive(&self) -> bool {
@@ -1636,6 +1782,8 @@ pub struct PackageGraph {
     pub workspace_members: Vec<String>,
     pub toolchain_version: Option<String>,
     pub build_linker: Option<String>,
+    pub include_dev: bool,
+    pub dev_dependency_names: BTreeSet<String>,
     pub packages: BTreeMap<String, ResolvedPackage>,
 }
 
@@ -1726,7 +1874,171 @@ impl PackageGraph {
             root_granted: &'a CapabilitySet,
             existing_lock: Option<&'a Lockfile>,
             options: &'a ResolveOptions,
+            solved_registry: BTreeMap<(String, String), IndexVersionRecord>,
         }
+
+        // Pre-pass: collect dev-dependency names and registry constraints across root, workspace members,
+        // and local path dependencies so the backtracking SemVer solver can unify overlapping versions.
+        let mut dev_dependency_names: BTreeSet<String> = BTreeSet::new();
+        let mut root_reg_constraints: Vec<RegistryConstraint> = Vec::new();
+        let mut prepass_visited: BTreeSet<PathBuf> = BTreeSet::new();
+
+        fn collect_prepass(
+            manifest: &Manifest,
+            root_manifest: &Manifest,
+            is_root_or_member: bool,
+            include_dev: bool,
+            dev_names: &mut BTreeSet<String>,
+            reg_constraints: &mut Vec<RegistryConstraint>,
+            visited: &mut BTreeSet<PathBuf>,
+        ) -> Result<(), Diagnostic> {
+            let canon = std::fs::canonicalize(&manifest.root_dir)
+                .unwrap_or_else(|_| manifest.root_dir.clone());
+            if !visited.insert(canon) {
+                return Ok(());
+            }
+            if is_root_or_member {
+                for dep_name in manifest.dev_dependencies.keys() {
+                    dev_names.insert(dep_name.clone());
+                }
+            }
+            let mut deps: Vec<(&String, &DependencySpec)> = manifest.dependencies.iter().collect();
+            if include_dev && is_root_or_member {
+                deps.extend(manifest.dev_dependencies.iter());
+            }
+            let pkg_name = manifest.package_name();
+            let file_str = manifest.manifest_path.display().to_string();
+            for (dep_alias, dep_spec) in deps {
+                match &dep_spec.source {
+                    DependencySource::Path(rel) => {
+                        let dep_mp = manifest.root_dir.join(rel).join(MANIFEST_FILENAME);
+                        if dep_mp.is_file() {
+                            if let Ok(dm) = Manifest::from_path(&dep_mp) {
+                                collect_prepass(
+                                    &dm,
+                                    root_manifest,
+                                    false,
+                                    false,
+                                    dev_names,
+                                    reg_constraints,
+                                    visited,
+                                )?;
+                            }
+                        }
+                    }
+                    DependencySource::Registry {
+                        version_req,
+                        registry,
+                    } => {
+                        if let Some(index_url) = manifest
+                            .resolve_registry_url(registry.as_deref())
+                            .or_else(|| root_manifest.resolve_registry_url(registry.as_deref()))
+                        {
+                            let req = VersionReq::parse(version_req).map_err(|e| {
+                                manifest_err(
+                                    &file_str,
+                                    format!(
+                                        "invalid SemVer constraint `{}` for dependency `{}`: {}",
+                                        version_req, dep_alias, e
+                                    ),
+                                    dep_spec.source_span,
+                                )
+                            })?;
+                            reg_constraints.push(RegistryConstraint {
+                                name: dep_alias.clone(),
+                                registry_url: index_url.trim_end_matches('/').to_string(),
+                                req,
+                                req_str: version_req.clone(),
+                                requested_by: pkg_name.clone(),
+                            });
+                        }
+                    }
+                    DependencySource::Git { .. } => {}
+                }
+            }
+            Ok(())
+        }
+
+        collect_prepass(
+            &root_manifest,
+            &root_manifest,
+            true,
+            options.include_dev,
+            &mut dev_dependency_names,
+            &mut root_reg_constraints,
+            &mut prepass_visited,
+        )?;
+        let ws_member_manifests = if is_workspace {
+            root_manifest.expand_workspace_members()?
+        } else {
+            Vec::new()
+        };
+        for member_mp in &ws_member_manifests {
+            if let Ok(mm) = Manifest::from_path(member_mp) {
+                collect_prepass(
+                    &mm,
+                    &root_manifest,
+                    true,
+                    options.include_dev,
+                    &mut dev_dependency_names,
+                    &mut root_reg_constraints,
+                    &mut prepass_visited,
+                )?;
+            }
+        }
+
+        let solved_registry = if !root_reg_constraints.is_empty() {
+            let mut pinned_map: BTreeMap<(String, String), String> = BTreeMap::new();
+            if let Some(lock) = existing_lock.as_ref() {
+                for lp in &lock.packages {
+                    if options.unlocked_packages.contains(&lp.name) {
+                        continue;
+                    }
+                    if let Some(reg_url) = lp.source.strip_prefix("registry+") {
+                        let key = (lp.name.clone(), reg_url.trim_end_matches('/').to_string());
+                        pinned_map.entry(key).or_insert_with(|| lp.version.clone());
+                    }
+                }
+            }
+            let root_file_str = canonical_root_manifest.display().to_string();
+            let offline = options.offline;
+            match resolve_registry_versions(
+                &root_reg_constraints,
+                &pinned_map,
+                &mut |dep_name, reg_url| {
+                    fetch_registry_index_records(
+                        dep_name,
+                        reg_url,
+                        offline,
+                        &root_file_str,
+                        Span::dummy(),
+                    )
+                    .map(|(_, recs)| recs)
+                    .map_err(|d| d.message.clone())
+                },
+            ) {
+                Ok(sol) => sol,
+                Err(err_msg) => {
+                    // Only hard-fail if it's a genuine version conflict; offline cache-miss fallback
+                    // for already-cached pinned archives is handled per-edge in fetch_registry_dependency.
+                    if offline && err_msg.contains("offline mode:") {
+                        BTreeMap::new()
+                    } else {
+                        return Err(manifest_err(
+                            &root_file_str,
+                            format!("dependency version resolution failed: {}", err_msg),
+                            Span::dummy(),
+                        )
+                        .with_note(
+                            "adjust overlapping SemVer constraints in `ichor.toml` or run `ichor pkg update`",
+                            None,
+                        ));
+                    }
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
 
         let ctx = ResolveCtx {
             root_manifest: &root_manifest,
@@ -1734,6 +2046,7 @@ impl PackageGraph {
             root_granted: &root_granted,
             existing_lock: existing_lock.as_ref(),
             options,
+            solved_registry,
         };
 
         fn canonical_package_id(pkg_name: &str, canonical_dir: &Path) -> String {
@@ -1902,12 +2215,13 @@ impl PackageGraph {
 
             let mut all_deps: Vec<(&String, &DependencySpec)> =
                 manifest.dependencies.iter().collect();
-            if ctx.options.include_dev || is_root || is_workspace_member {
+            if ctx.options.include_dev && (is_root || is_workspace_member) {
                 all_deps.extend(manifest.dev_dependencies.iter());
             }
 
             for (dep_alias, dep_spec) in all_deps {
                 let manifest_file_str = manifest.manifest_path.display().to_string();
+                let is_unlocked = ctx.options.unlocked_packages.contains(dep_alias);
                 let (dep_dir, dep_source_id, dep_override_sha) = match &dep_spec.source {
                     DependencySource::Path(rel_path) => {
                         let d = manifest.root_dir.join(rel_path);
@@ -1927,12 +2241,30 @@ impl PackageGraph {
                         tag,
                         branch,
                     } => {
-                        let fetched = fetch_git_dependency(
+                        let git_prefix = format!("git+{}#", url);
+                        let locked_rev = if is_unlocked {
+                            None
+                        } else {
+                            ctx.existing_lock.and_then(|l| {
+                                l.packages
+                                    .iter()
+                                    .find(|p| p.name == *dep_alias && p.source.starts_with(&git_prefix))
+                                    .or_else(|| {
+                                        l.packages
+                                            .iter()
+                                            .find(|p| p.source.starts_with(&git_prefix))
+                                    })
+                                    .and_then(|p| p.source.strip_prefix(&git_prefix))
+                                    .filter(|r| !r.is_empty())
+                            })
+                        };
+                        let fetched = fetch_git_dependency_with_pinned_rev(
                             dep_alias,
                             url,
                             rev.as_deref(),
                             tag.as_deref(),
                             branch.as_deref(),
+                            locked_rev,
                             ctx.options.offline,
                             &manifest_file_str,
                             dep_spec.source_span,
@@ -1960,12 +2292,31 @@ impl PackageGraph {
                                     None,
                                 )
                             })?;
-                        let locked_pkg = ctx
-                            .existing_lock
-                            .and_then(|l| l.packages.iter().find(|p| p.name == *dep_alias));
-                        let pinned_ver = locked_pkg.map(|p| p.version.as_str());
+                        let norm_reg = index_url.trim_end_matches('/').to_string();
+                        let solved_rec = ctx
+                            .solved_registry
+                            .get(&(dep_alias.clone(), norm_reg.clone()));
+                        let reg_source = format!("registry+{}", norm_reg);
+                        let locked_pkg = if is_unlocked {
+                            None
+                        } else {
+                            ctx.existing_lock.and_then(|l| {
+                                l.packages
+                                    .iter()
+                                    .find(|p| p.name == *dep_alias && p.source == reg_source)
+                                    .or_else(|| l.packages.iter().find(|p| p.name == *dep_alias))
+                            })
+                        };
+                        let pinned_ver = solved_rec
+                            .map(|r| r.vers.as_str())
+                            .or_else(|| locked_pkg.map(|p| p.version.as_str()));
                         let expected_sha = if ctx.options.locked {
-                            locked_pkg.map(|p| p.checksum.as_str())
+                            locked_pkg
+                                .filter(|p| {
+                                    pinned_ver.is_none_or(|pv| p.version == pv)
+                                })
+                                .map(|p| p.checksum.as_str())
+                                .filter(|s| !s.is_empty())
                         } else {
                             None
                         };
@@ -2068,6 +2419,141 @@ impl PackageGraph {
 
             let raw_entry = default_entry_file(&manifest, is_root || is_workspace_member)?;
             let entry_file = std::fs::canonicalize(&raw_entry).unwrap_or(raw_entry);
+
+            // Discover lib, bin, and example targets deterministically.
+            let mut lib_target: Option<PathBuf> = None;
+            for cand in ["src/lib.ichor", "lib.ichor"] {
+                let p = manifest.root_dir.join(cand);
+                if p.is_file() {
+                    lib_target = Some(std::fs::canonicalize(&p).unwrap_or(p));
+                    break;
+                }
+            }
+
+            let mut bin_targets: Vec<TargetSpec> = Vec::new();
+            let mut seen_bin_names: BTreeSet<String> = BTreeSet::new();
+            let mut seen_bin_paths: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut example_targets: Vec<TargetSpec> = Vec::new();
+            let mut seen_example_names: BTreeSet<String> = BTreeSet::new();
+
+            if let Some(pkg) = &manifest.package {
+                // 1. Explicit `[[bin]]` targets
+                for b in &pkg.bins {
+                    let validated = validate_entry_within_root(&manifest, &b.path)?;
+                    let canon = std::fs::canonicalize(&validated).unwrap_or(validated);
+                    if seen_bin_names.insert(b.name.clone()) {
+                        seen_bin_paths.insert(canon.clone());
+                        bin_targets.push(TargetSpec {
+                            name: b.name.clone(),
+                            path: canon,
+                        });
+                    }
+                }
+                // 2. Explicit `[[example]]` targets
+                for ex in &pkg.examples {
+                    let validated = validate_entry_within_root(&manifest, &ex.path)?;
+                    let canon = std::fs::canonicalize(&validated).unwrap_or(validated);
+                    if seen_example_names.insert(ex.name.clone()) {
+                        example_targets.push(TargetSpec {
+                            name: ex.name.clone(),
+                            path: canon,
+                        });
+                    }
+                }
+                // 3. Explicit legacy `entry` field (backward compatibility)
+                if let Some(entry_rel) = &pkg.entry {
+                    let validated = validate_entry_within_root(&manifest, entry_rel)?;
+                    let canon = std::fs::canonicalize(&validated).unwrap_or(validated);
+                    let fname = canon.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if fname == "lib.ichor" {
+                        if lib_target.is_none() && canon.is_file() {
+                            lib_target = Some(canon);
+                        }
+                    } else if canon.is_file()
+                        && !seen_bin_paths.contains(&canon)
+                        && !seen_bin_names.contains(&pkg_name)
+                    {
+                        seen_bin_names.insert(pkg_name.clone());
+                        seen_bin_paths.insert(canon.clone());
+                        bin_targets.push(TargetSpec {
+                            name: pkg_name.clone(),
+                            path: canon,
+                        });
+                    }
+                }
+            }
+
+            // 4. Conventional `src/main.ichor` / `main.ichor`
+            for cand in ["src/main.ichor", "main.ichor"] {
+                let p = manifest.root_dir.join(cand);
+                if p.is_file() {
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    if !seen_bin_paths.contains(&canon) && !seen_bin_names.contains(&pkg_name) {
+                        seen_bin_names.insert(pkg_name.clone());
+                        seen_bin_paths.insert(canon.clone());
+                        bin_targets.push(TargetSpec {
+                            name: pkg_name.clone(),
+                            path: canon,
+                        });
+                    }
+                    break;
+                }
+            }
+
+            // 5. Auto-discover `src/bin/*.ichor`
+            let src_bin_dir = manifest.root_dir.join("src").join("bin");
+            if src_bin_dir.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&src_bin_dir) {
+                    let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ichor") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
+                                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                                discovered.push((stem, canon));
+                            }
+                        }
+                    }
+                    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (bname, bpath) in discovered {
+                        if !seen_bin_names.contains(&bname) && !seen_bin_paths.contains(&bpath) {
+                            seen_bin_names.insert(bname.clone());
+                            seen_bin_paths.insert(bpath.clone());
+                            bin_targets.push(TargetSpec {
+                                name: bname,
+                                path: bpath,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 6. Auto-discover `examples/*.ichor`
+            let examples_dir = manifest.root_dir.join("examples");
+            if examples_dir.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&examples_dir) {
+                    let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ichor") {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) {
+                                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                                discovered.push((stem, canon));
+                            }
+                        }
+                    }
+                    discovered.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (ename, epath) in discovered {
+                        if seen_example_names.insert(ename.clone()) {
+                            example_targets.push(TargetSpec {
+                                name: ename,
+                                path: epath,
+                            });
+                        }
+                    }
+                }
+            }
+
             let requested = manifest.requested_capabilities();
 
             let source_id = override_source_id.unwrap_or_else(|| {
@@ -2084,10 +2570,14 @@ impl PackageGraph {
                     .unwrap_or_else(|_| canonical_dir.display().to_string())
             });
 
-            let checksum = override_checksum.unwrap_or_else(|| {
+            let checksum = if let Some(cs) = override_checksum {
+                cs
+            } else if is_local_package_source(&source_id) {
+                String::new()
+            } else {
                 sha256_directory(&canonical_dir)
                     .unwrap_or_else(|_| "sha256:0000000000000000000000000000000000000000000000000000000000000000".to_string())
-            });
+            };
 
             if let Some(existing) = packages.get_mut(&pkg_id) {
                 if is_root {
@@ -2110,6 +2600,9 @@ impl PackageGraph {
                         root_dir: canonical_dir.clone(),
                         manifest_path: manifest.manifest_path.clone(),
                         entry_file,
+                        lib_target,
+                        bin_targets,
+                        example_targets,
                         is_root,
                         is_workspace_member,
                         source_id,
@@ -2148,8 +2641,7 @@ impl PackageGraph {
 
         // If root has `[workspace]`, expand and visit every workspace member.
         if is_workspace {
-            let member_manifests = root_manifest.expand_workspace_members()?;
-            for member_mp in member_manifests {
+            for member_mp in ws_member_manifests {
                 let member_manifest = Manifest::from_path(&member_mp)?;
                 let member_id = visit_pkg(
                     member_manifest,
@@ -2219,12 +2711,33 @@ impl PackageGraph {
             workspace_members,
             toolchain_version,
             build_linker,
+            include_dev: options.include_dev,
+            dev_dependency_names,
             packages,
         })
     }
 
     pub fn root_package(&self) -> Option<&ResolvedPackage> {
         self.packages.values().find(|p| p.is_root)
+    }
+
+    /// Finds a workspace member or root package by declared name.
+    pub fn find_package_by_name(&self, name: &str) -> Option<&ResolvedPackage> {
+        if self.is_workspace {
+            for id in &self.workspace_members {
+                if let Some(pkg) = self.packages.get(id) {
+                    if pkg.name == name {
+                        return Some(pkg);
+                    }
+                }
+            }
+        }
+        if let Some(root) = self.root_package() {
+            if root.name == name {
+                return Some(root);
+            }
+        }
+        self.packages.values().find(|p| p.name == name)
     }
 
     /// Looks up a package by canonical package ID first, falling back to an unambiguous
@@ -2408,7 +2921,7 @@ impl Lockfile {
             });
         }
         Lockfile {
-            version: 1,
+            version: 2,
             toolchain: graph.toolchain_version.clone(),
             packages,
         }
@@ -2428,7 +2941,9 @@ impl Lockfile {
             out.push_str(&format!("version = \"{}\"\n", pkg.version));
             out.push_str(&format!("is_root = {}\n", pkg.is_root));
             out.push_str(&format!("source = \"{}\"\n", pkg.source));
-            out.push_str(&format!("checksum = \"{}\"\n", pkg.checksum));
+            if !pkg.checksum.is_empty() {
+                out.push_str(&format!("checksum = \"{}\"\n", pkg.checksum));
+            }
             if !pkg.dependencies.is_empty() {
                 let dep_list: Vec<String> = pkg
                     .dependencies
@@ -2470,6 +2985,20 @@ impl Lockfile {
             .and_then(|v| v.as_int())
             .map(|n| n as u32)
             .unwrap_or(1);
+        if version == 0 || version > 2 {
+            return Err(manifest_err(
+                &file_str,
+                format!(
+                    "unsupported `ichor.lock` version `{}` (this toolchain supports lockfile versions 1 and 2)",
+                    version
+                ),
+                Span::dummy(),
+            )
+            .with_note(
+                "upgrade Ichor to a newer toolchain or regenerate `ichor.lock` with `ichor pkg lock`",
+                None,
+            ));
+        }
         let toolchain = doc
             .tables
             .get("")
@@ -2548,44 +3077,48 @@ impl Lockfile {
         })
     }
 
-    /// Verifies that this lockfile exactly matches `graph` (no missing/extra packages,
-    /// matching versions, sources, capability grants, and SHA-256 content hashes).
+    /// Verifies that this lockfile matches `graph` (no missing/extra packages, matching
+    /// `(name, version, source)` tuples, capability grants, and SHA-256 hashes for
+    /// registry and Git dependencies; local root/workspace/path sources do not require
+    /// directory content hashes).
     pub fn verify(&self, graph: &PackageGraph, lock_path: &Path) -> Result<(), Vec<Diagnostic>> {
         let file_str = lock_path.display().to_string();
         let current = Lockfile::from_graph(graph);
         let mut diags = Vec::new();
 
-        let locked_map: BTreeMap<(&str, &str), &LockPackage> = self
+        let locked_map: BTreeMap<(&str, &str, &str), &LockPackage> = self
             .packages
             .iter()
-            .map(|p| ((p.name.as_str(), p.source.as_str()), p))
+            .map(|p| ((p.name.as_str(), p.version.as_str(), p.source.as_str()), p))
             .collect();
-        let current_map: BTreeMap<(&str, &str), &LockPackage> = current
+        let current_map: BTreeMap<(&str, &str, &str), &LockPackage> = current
             .packages
             .iter()
-            .map(|p| ((p.name.as_str(), p.source.as_str()), p))
+            .map(|p| ((p.name.as_str(), p.version.as_str(), p.source.as_str()), p))
             .collect();
+
+        let mut matched_or_reported_locked: BTreeSet<(&str, &str, &str)> = BTreeSet::new();
 
         for (key, cur) in &current_map {
             match locked_map.get(key) {
                 None => {
-                    diags.push(
-                        manifest_err(
-                            &file_str,
-                            format!(
-                                "lockfile drift: package `{}` v{} is in `ichor.toml` but missing from `ichor.lock`",
-                                cur.name, cur.version
-                            ),
-                            Span::dummy(),
-                        )
-                        .with_note(
-                            "run `ichor pkg lock` to update `ichor.lock` and commit the updated lockfile",
-                            None,
-                        ),
-                    );
-                }
-                Some(locked) => {
-                    if locked.version != cur.version {
+                    // Check if an unmatched locked entry exists with the same `(name, source)` (version drift)
+                    // or same `(name, version)` (source/revision drift) to produce targeted diagnostics.
+                    let same_name_source = locked_map.iter().find(|(lk, lp)| {
+                        !current_map.contains_key(*lk)
+                            && !matched_or_reported_locked.contains(*lk)
+                            && lp.name == cur.name
+                            && lp.source == cur.source
+                    });
+                    let same_name_version = locked_map.iter().find(|(lk, lp)| {
+                        !current_map.contains_key(*lk)
+                            && !matched_or_reported_locked.contains(*lk)
+                            && lp.name == cur.name
+                            && lp.version == cur.version
+                    });
+
+                    if let Some((lk, locked)) = same_name_source {
+                        matched_or_reported_locked.insert(*lk);
                         diags.push(
                             manifest_err(
                                 &file_str,
@@ -2600,8 +3133,8 @@ impl Lockfile {
                                 None,
                             ),
                         );
-                    }
-                    if locked.source != cur.source {
+                    } else if let Some((lk, locked)) = same_name_version {
+                        matched_or_reported_locked.insert(*lk);
                         diags.push(
                             manifest_err(
                                 &file_str,
@@ -2612,12 +3145,30 @@ impl Lockfile {
                                 Span::dummy(),
                             )
                             .with_note(
-                                "run `ichor pkg lock` to regenerate `ichor.lock` after changing dependency sources",
+                                "run `ichor pkg lock` to regenerate `ichor.lock` after changing dependency sources or Git revisions",
+                                None,
+                            ),
+                        );
+                    } else {
+                        diags.push(
+                            manifest_err(
+                                &file_str,
+                                format!(
+                                    "lockfile drift: package `{}` v{} is in `ichor.toml` but missing from `ichor.lock`",
+                                    cur.name, cur.version
+                                ),
+                                Span::dummy(),
+                            )
+                            .with_note(
+                                "run `ichor pkg lock` to update `ichor.lock` and commit the updated lockfile",
                                 None,
                             ),
                         );
                     }
-                    if locked.checksum != cur.checksum {
+                }
+                Some(locked) => {
+                    matched_or_reported_locked.insert(*key);
+                    if !is_local_package_source(&cur.source) && locked.checksum != cur.checksum {
                         diags.push(
                             manifest_err(
                                 &file_str,
@@ -2660,8 +3211,36 @@ impl Lockfile {
             }
         }
 
-        for (name, _source) in locked_map.keys() {
-            if !current_map.contains_key(&(*name, *_source)) {
+        // When `graph.include_dev` is false (normal build/check/run), dev-dependencies and their
+        // transitive closure recorded by `ichor pkg lock` are intentionally excluded from `graph`.
+        let mut dev_closure: BTreeSet<&str> = BTreeSet::new();
+        if !graph.include_dev && !graph.dev_dependency_names.is_empty() {
+            let mut queue: Vec<&str> = graph
+                .dev_dependency_names
+                .iter()
+                .map(String::as_str)
+                .collect();
+            while let Some(dname) = queue.pop() {
+                if !dev_closure.insert(dname) {
+                    continue;
+                }
+                for lp in &self.packages {
+                    if lp.name == dname {
+                        for child in &lp.dependencies {
+                            if !dev_closure.contains(child.as_str()) {
+                                queue.push(child.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for key @ (name, _version, _source) in locked_map.keys() {
+            if !current_map.contains_key(key) && !matched_or_reported_locked.contains(key) {
+                if !graph.include_dev && dev_closure.contains(*name) {
+                    continue;
+                }
                 diags.push(
                     manifest_err(
                         &file_str,
@@ -2942,5 +3521,207 @@ caps = ["telepathy"]
             Some(HostCapability::Net)
         );
         assert_eq!(intrinsic_required_capability("mem_alloc"), None);
+    }
+
+    #[test]
+    fn parses_bin_and_example_array_tables_and_rejects_unknown_keys() {
+        let toml = r#"
+[package]
+name = "multi"
+version = "0.1.0"
+
+[[bin]]
+name = "cli"
+path = "src/cli.ichor"
+
+[[bin]]
+name = "worker"
+path = "src/worker.ichor"
+
+[[example]]
+name = "hello"
+path = "examples/hello.ichor"
+"#;
+        let m = Manifest::parse(toml, Path::new("/tmp/multi/ichor.toml")).expect("parse manifest");
+        let pkg = m.package.as_ref().expect("package");
+        assert_eq!(pkg.bins.len(), 2);
+        assert_eq!(pkg.bins[0].name, "cli");
+        assert_eq!(pkg.bins[0].path, PathBuf::from("src/cli.ichor"));
+        assert_eq!(pkg.bins[1].name, "worker");
+        assert_eq!(pkg.examples.len(), 1);
+        assert_eq!(pkg.examples[0].name, "hello");
+        assert_eq!(pkg.examples[0].path, PathBuf::from("examples/hello.ichor"));
+
+        let bad_toml = r#"
+[package]
+name = "multi"
+version = "0.1.0"
+
+[[bin]]
+name = "cli"
+path = "src/cli.ichor"
+bogus = "nope"
+"#;
+        let err = Manifest::parse(bad_toml, Path::new("/tmp/multi/ichor.toml")).unwrap_err();
+        assert_eq!(err.code, "E0504");
+        assert!(err.message.contains("unknown field `bogus`"));
+    }
+
+    #[test]
+    fn lockfile_v1_backward_compat_and_unsupported_version_diagnostics() {
+        let v1_toml = r#"
+version = 1
+toolchain = "0.1.0"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+is_root = true
+source = "."
+checksum = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+dependencies = []
+granted_unsafe = false
+granted_ffi = false
+granted_caps = []
+granted_test_caps = []
+"#;
+        let parsed = Lockfile::parse(v1_toml, Path::new("ichor.lock")).expect("parse v1 lockfile");
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.packages.len(), 1);
+
+        let v0_err = Lockfile::parse("version = 0\n", Path::new("ichor.lock")).unwrap_err();
+        assert!(v0_err.message.contains("unsupported `ichor.lock` version `0`"));
+
+        let v99_err = Lockfile::parse("version = 99\n", Path::new("ichor.lock")).unwrap_err();
+        assert!(v99_err.message.contains("unsupported `ichor.lock` version `99`"));
+    }
+
+    #[test]
+    fn lockfile_verify_keys_by_name_version_source_without_multi_version_collision() {
+        let reg_src = "registry+https://registry.example.test".to_string();
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "foo@1.0.0".to_string(),
+            ResolvedPackage {
+                id: "foo@1.0.0".into(),
+                name: "foo".into(),
+                version: "1.0.0".into(),
+                root_dir: PathBuf::from("/tmp/foo-1"),
+                manifest_path: PathBuf::from("/tmp/foo-1/ichor.toml"),
+                entry_file: PathBuf::from("/tmp/foo-1/src/lib.ichor"),
+                lib_target: Some(PathBuf::from("/tmp/foo-1/src/lib.ichor")),
+                bin_targets: Vec::new(),
+                example_targets: Vec::new(),
+                is_root: false,
+                is_workspace_member: false,
+                source_id: reg_src.clone(),
+                checksum: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                parent_chain: Vec::new(),
+                direct_deps: BTreeMap::new(),
+                requested: CapabilitySet::deny_all(),
+                granted: CapabilitySet::deny_all(),
+            },
+        );
+        packages.insert(
+            "foo@2.0.0".to_string(),
+            ResolvedPackage {
+                id: "foo@2.0.0".into(),
+                name: "foo".into(),
+                version: "2.0.0".into(),
+                root_dir: PathBuf::from("/tmp/foo-2"),
+                manifest_path: PathBuf::from("/tmp/foo-2/ichor.toml"),
+                entry_file: PathBuf::from("/tmp/foo-2/src/lib.ichor"),
+                lib_target: Some(PathBuf::from("/tmp/foo-2/src/lib.ichor")),
+                bin_targets: Vec::new(),
+                example_targets: Vec::new(),
+                is_root: false,
+                is_workspace_member: false,
+                source_id: reg_src.clone(),
+                checksum: "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                    .into(),
+                parent_chain: Vec::new(),
+                direct_deps: BTreeMap::new(),
+                requested: CapabilitySet::deny_all(),
+                granted: CapabilitySet::deny_all(),
+            },
+        );
+        let graph = PackageGraph {
+            root_name: "foo@1.0.0".into(),
+            root_dir: PathBuf::from("/tmp"),
+            root_manifest_path: PathBuf::from("/tmp/ichor.toml"),
+            is_workspace: false,
+            workspace_members: Vec::new(),
+            toolchain_version: Some("0.1.0".into()),
+            build_linker: None,
+            include_dev: false,
+            dev_dependency_names: BTreeSet::new(),
+            packages,
+        };
+        let lock = Lockfile::from_graph(&graph);
+        assert_eq!(lock.version, 2);
+        assert_eq!(lock.packages.len(), 2);
+        lock.verify(&graph, Path::new("ichor.lock"))
+            .expect("multi-version registry lockfile must verify cleanly");
+
+        // Tamper only foo@2.0.0's checksum and verify foo@2.0.0 is flagged without colliding with foo@1.0.0
+        let mut tampered = lock.clone();
+        tampered
+            .packages
+            .iter_mut()
+            .find(|p| p.version == "2.0.0")
+            .unwrap()
+            .checksum = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
+        let errs = tampered
+            .verify(&graph, Path::new("ichor.lock"))
+            .expect_err("tampered foo@2.0.0 must fail verification");
+        assert!(errs
+            .iter()
+            .any(|d| d.message.contains("SHA-256 checksum mismatch") && d.message.contains("foo")));
+    }
+
+    #[test]
+    fn credentials_file_saved_with_strict_permissions_and_loaded() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ichor_creds_unit_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prev_home = std::env::var_os("ICHOR_HOME");
+        let prev_tok = std::env::var_os("ICHOR_REGISTRY_TOKEN");
+        std::env::set_var("ICHOR_HOME", &tmp);
+        std::env::remove_var("ICHOR_REGISTRY_TOKEN");
+
+        let path = registry::save_registry_token("secret-token-xyz", Some("https://reg.example"))
+            .expect("save token");
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "credentials.toml must have 0600 permissions");
+        }
+        assert_eq!(
+            registry::load_registry_token("https://reg.example").as_deref(),
+            Some("secret-token-xyz")
+        );
+
+        // Env var takes precedence over file
+        std::env::set_var("ICHOR_REGISTRY_TOKEN", "env-token-override");
+        assert_eq!(
+            registry::load_registry_token("https://reg.example").as_deref(),
+            Some("env-token-override")
+        );
+
+        match prev_home {
+            Some(v) => std::env::set_var("ICHOR_HOME", v),
+            None => std::env::remove_var("ICHOR_HOME"),
+        }
+        match prev_tok {
+            Some(v) => std::env::set_var("ICHOR_REGISTRY_TOKEN", v),
+            None => std::env::remove_var("ICHOR_REGISTRY_TOKEN"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

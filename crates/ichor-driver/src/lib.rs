@@ -49,10 +49,10 @@ pub use ichor_codegen::{
 };
 pub use ichor_manifest::{
     active_toolchain_version, discover_manifest, format_audit_report, pkg_add, pkg_audit,
-    pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_publish, pkg_remove, pkg_update, pkg_why,
-    toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions, BuildSection,
-    CapabilitySet, HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions,
-    ResolveOptions, ResolvedPackage, LOCKFILE_FILENAME, MANIFEST_FILENAME,
+    pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_login, pkg_publish, pkg_remove, pkg_update,
+    pkg_why, toolchain_install, toolchain_pin, toolchain_show, toolchain_verify, AddOptions,
+    BuildSection, CapabilitySet, HostCapability, Lockfile, Manifest, PackageGraph, PublishOptions,
+    ResolveOptions, ResolvedPackage, TargetSpec, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
 pub use ichor_query::{
     check_project_incremental, Fingerprint, FrontendCheckOptions, FrontendCheckOutput, Hasher128,
@@ -1260,20 +1260,30 @@ fn load_program_with_imports_lossy(
     (program, merged_origins, combined_source, diagnostics)
 }
 
-/// Runs static checking on a package or workspace rooted at `manifest_path` (`ichor.toml`).
-pub fn check_package(manifest_path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
-    check_package_with_options(manifest_path, &ResolveOptions::default())
+/// Explicit target selection flags for package/workspace `build`, `check`, and `run`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetSelection {
+    /// Select a specific package in a workspace (or validate against the single root package).
+    pub package: Option<String>,
+    /// Select a specific binary target by name (`--bin <name>`).
+    pub bin: Option<String>,
+    /// Select a specific example target by name (`--example <name>`).
+    pub example: Option<String>,
 }
 
-/// Runs static checking on a package or workspace with explicit `ResolveOptions` (`--offline`, `--locked`).
-pub fn check_package_with_options(
-    manifest_path: &Path,
+impl TargetSelection {
+    pub fn is_empty(&self) -> bool {
+        self.package.is_none() && self.bin.is_none() && self.example.is_none()
+    }
+}
+
+/// Verifies `ichor.lock` against `graph` whenever `resolve_opts.locked` is enabled.
+fn verify_lockfile_if_locked(
+    graph: &PackageGraph,
     resolve_opts: &ResolveOptions,
-) -> Result<PhaseTimings, Vec<Diagnostic>> {
-    let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
-        .map_err(|d| vec![d])?;
+) -> Result<PathBuf, Vec<Diagnostic>> {
+    let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
     if resolve_opts.locked {
-        let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
         let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
             vec![Diagnostic::error(
                 "E0504",
@@ -1284,46 +1294,265 @@ pub fn check_package_with_options(
             .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
         })?;
         let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
-        lock.verify(&graph, &lock_path)?;
+        lock.verify(graph, &lock_path)?;
+    }
+    Ok(lock_path)
+}
+
+/// Resolves the set of packages targeted by `selection` in `graph`.
+fn select_target_packages<'a>(
+    graph: &'a PackageGraph,
+    selection: &TargetSelection,
+    file_str: &str,
+) -> Result<Vec<&'a ResolvedPackage>, Vec<Diagnostic>> {
+    if selection.bin.is_some() && selection.example.is_some() {
+        return Err(vec![Diagnostic::error(
+            "E0504",
+            "cannot specify both `--bin` and `--example`",
+            Span::dummy(),
+        )
+        .with_file(file_str)]);
     }
 
-    if graph.is_workspace {
-        let mut total = PhaseTimings::default();
-        let mut all_diags = Vec::new();
-        for member_name in &graph.workspace_members {
-            if let Some(pkg) = graph.packages.get(member_name) {
-                if pkg.entry_file.is_file() {
-                    match check_file_with_graph_and_options(
-                        &pkg.entry_file,
-                        Some(&graph),
-                        &CheckOptions::default(),
-                    ) {
-                        Ok(t) => total.total_us += t.total_us,
-                        Err(d) => all_diags.extend(d),
+    if let Some(ref pkg_name) = selection.package {
+        if graph.is_workspace {
+            let mut matched = Vec::new();
+            let mut available = Vec::new();
+            for member_id in &graph.workspace_members {
+                if let Some(pkg) = graph.packages.get(member_id) {
+                    available.push(pkg.name.clone());
+                    if pkg.name == *pkg_name || pkg.id == *pkg_name {
+                        matched.push(pkg);
                     }
                 }
             }
+            if matched.is_empty() {
+                return Err(vec![Diagnostic::error(
+                    "E0504",
+                    format!(
+                        "package `{}` not found in workspace (available members: {})",
+                        pkg_name,
+                        available.join(", ")
+                    ),
+                    Span::dummy(),
+                )
+                .with_file(file_str)]);
+            }
+            return Ok(matched);
         }
-        if all_diags.is_empty() {
-            return Ok(total);
-        } else {
-            return Err(all_diags);
-        }
-    }
 
-    let entry = graph
-        .root_package()
-        .ok_or_else(|| {
+        let root = graph.root_package().ok_or_else(|| {
             vec![Diagnostic::error(
                 "E0504",
                 "manifest has neither `[package]` nor `[workspace]` members",
                 Span::dummy(),
             )
-            .with_file(manifest_path.display().to_string())]
-        })?
-        .entry_file
-        .clone();
-    check_file_with_graph_and_options(&entry, Some(&graph), &CheckOptions::default())
+            .with_file(file_str)]
+        })?;
+        if root.name != *pkg_name && root.id != *pkg_name {
+            return Err(vec![Diagnostic::error(
+                "E0504",
+                format!(
+                    "package `{}` not found; root package is `{}`",
+                    pkg_name, root.name
+                ),
+                Span::dummy(),
+            )
+            .with_file(file_str)]);
+        }
+        return Ok(vec![root]);
+    }
+
+    if graph.is_workspace {
+        let pkgs: Vec<&ResolvedPackage> = graph
+            .workspace_members
+            .iter()
+            .filter_map(|id| graph.packages.get(id))
+            .collect();
+        if pkgs.is_empty() {
+            return Err(vec![Diagnostic::error(
+                "E0504",
+                "workspace has no member packages",
+                Span::dummy(),
+            )
+            .with_file(file_str)]);
+        }
+        Ok(pkgs)
+    } else {
+        let root = graph.root_package().ok_or_else(|| {
+            vec![Diagnostic::error(
+                "E0504",
+                "manifest has neither `[package]` nor `[workspace]` members",
+                Span::dummy(),
+            )
+            .with_file(file_str)]
+        })?;
+        Ok(vec![root])
+    }
+}
+
+/// Finds a single named binary target across `packages`, returning a clear diagnostic if missing or ambiguous.
+fn find_selected_bin<'a>(
+    packages: &[&'a ResolvedPackage],
+    bin_name: &str,
+    file_str: &str,
+) -> Result<(&'a ResolvedPackage, &'a TargetSpec), Vec<Diagnostic>> {
+    let mut matches: Vec<(&ResolvedPackage, &TargetSpec)> = Vec::new();
+    let mut available: Vec<String> = Vec::new();
+    for pkg in packages {
+        for bin in &pkg.bin_targets {
+            available.push(format!("{} ({})", bin.name, pkg.name));
+            if bin.name == bin_name {
+                matches.push((*pkg, bin));
+            }
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(vec![Diagnostic::error(
+            "E0504",
+            if available.is_empty() {
+                format!("binary target `{}` not found (no binary targets declared or discovered)", bin_name)
+            } else {
+                format!(
+                    "binary target `{}` not found (available: {})",
+                    bin_name,
+                    available.join(", ")
+                )
+            },
+            Span::dummy(),
+        )
+        .with_file(file_str)]),
+        _ => {
+            let pkgs: Vec<String> = matches.iter().map(|(p, _)| p.name.clone()).collect();
+            Err(vec![Diagnostic::error(
+                "E0504",
+                format!(
+                    "binary target `{}` is ambiguous across packages ({}); disambiguate with `-p <package>`",
+                    bin_name,
+                    pkgs.join(", ")
+                ),
+                Span::dummy(),
+            )
+            .with_file(file_str)])
+        }
+    }
+}
+
+/// Finds a single named example target across `packages`, returning a clear diagnostic if missing or ambiguous.
+fn find_selected_example<'a>(
+    packages: &[&'a ResolvedPackage],
+    example_name: &str,
+    file_str: &str,
+) -> Result<(&'a ResolvedPackage, &'a TargetSpec), Vec<Diagnostic>> {
+    let mut matches: Vec<(&ResolvedPackage, &TargetSpec)> = Vec::new();
+    let mut available: Vec<String> = Vec::new();
+    for pkg in packages {
+        for ex in &pkg.example_targets {
+            available.push(format!("{} ({})", ex.name, pkg.name));
+            if ex.name == example_name {
+                matches.push((*pkg, ex));
+            }
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(vec![Diagnostic::error(
+            "E0504",
+            if available.is_empty() {
+                format!(
+                    "example target `{}` not found (no example targets declared or discovered)",
+                    example_name
+                )
+            } else {
+                format!(
+                    "example target `{}` not found (available: {})",
+                    example_name,
+                    available.join(", ")
+                )
+            },
+            Span::dummy(),
+        )
+        .with_file(file_str)]),
+        _ => {
+            let pkgs: Vec<String> = matches.iter().map(|(p, _)| p.name.clone()).collect();
+            Err(vec![Diagnostic::error(
+                "E0504",
+                format!(
+                    "example target `{}` is ambiguous across packages ({}); disambiguate with `-p <package>`",
+                    example_name,
+                    pkgs.join(", ")
+                ),
+                Span::dummy(),
+            )
+            .with_file(file_str)])
+        }
+    }
+}
+
+/// Runs static checking on a package or workspace rooted at `manifest_path` (`ichor.toml`).
+pub fn check_package(manifest_path: &Path) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_package_with_options(manifest_path, &ResolveOptions::default())
+}
+
+/// Runs static checking on a package or workspace with explicit `ResolveOptions` (`--offline`, `--locked`).
+pub fn check_package_with_options(
+    manifest_path: &Path,
+    resolve_opts: &ResolveOptions,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    check_package_with_selection(manifest_path, resolve_opts, &TargetSelection::default())
+}
+
+/// Runs static checking on selected package(s)/target(s) with explicit `ResolveOptions` and `TargetSelection`.
+pub fn check_package_with_selection(
+    manifest_path: &Path,
+    resolve_opts: &ResolveOptions,
+    selection: &TargetSelection,
+) -> Result<PhaseTimings, Vec<Diagnostic>> {
+    let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
+        .map_err(|d| vec![d])?;
+    verify_lockfile_if_locked(&graph, resolve_opts)?;
+    let file_str = manifest_path.display().to_string();
+    let packages = select_target_packages(&graph, selection, &file_str)?;
+
+    if let Some(ref bin_name) = selection.bin {
+        let (_pkg, target) = find_selected_bin(&packages, bin_name, &file_str)?;
+        return check_file_with_graph_and_options(&target.path, Some(&graph), &CheckOptions::default());
+    }
+    if let Some(ref ex_name) = selection.example {
+        let (_pkg, target) = find_selected_example(&packages, ex_name, &file_str)?;
+        return check_file_with_graph_and_options(&target.path, Some(&graph), &CheckOptions::default());
+    }
+
+    let mut total = PhaseTimings::default();
+    let mut all_diags = Vec::new();
+    for pkg in &packages {
+        let mut files_to_check: Vec<PathBuf> = Vec::new();
+        if let Some(ref lib) = pkg.lib_target {
+            if lib.is_file() {
+                files_to_check.push(lib.clone());
+            }
+        }
+        for bin in &pkg.bin_targets {
+            if bin.path.is_file() && !files_to_check.contains(&bin.path) {
+                files_to_check.push(bin.path.clone());
+            }
+        }
+        if files_to_check.is_empty() && pkg.entry_file.is_file() {
+            files_to_check.push(pkg.entry_file.clone());
+        }
+        for file in files_to_check {
+            match check_file_with_graph_and_options(&file, Some(&graph), &CheckOptions::default()) {
+                Ok(t) => total.total_us += t.total_us,
+                Err(d) => all_diags.extend(d),
+            }
+        }
+    }
+    if all_diags.is_empty() {
+        Ok(total)
+    } else {
+        Err(all_diags)
+    }
 }
 
 /// Summary of building or testing a workspace or package.
@@ -1340,35 +1569,26 @@ pub fn build_workspace(
     options: &CompileOptions,
     resolve_opts: &ResolveOptions,
 ) -> Result<WorkspaceActionReport, Vec<Diagnostic>> {
+    build_workspace_with_selection(manifest_path, options, resolve_opts, &TargetSelection::default())
+}
+
+/// Builds selected package(s)/target(s) in a single package or workspace, sharing one root `ichor.lock`.
+pub fn build_workspace_with_selection(
+    manifest_path: &Path,
+    options: &CompileOptions,
+    resolve_opts: &ResolveOptions,
+    selection: &TargetSelection,
+) -> Result<WorkspaceActionReport, Vec<Diagnostic>> {
     let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
         .map_err(|d| vec![d])?;
-    let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
-
-    if resolve_opts.locked {
-        let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
-            vec![Diagnostic::error(
-                "E0504",
-                format!("`--locked` requires `{}` to exist", lock_path.display()),
-                Span::dummy(),
-            )
-            .with_file(lock_path.display().to_string())
-            .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
-        })?;
-        let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
-        lock.verify(&graph, &lock_path)?;
-    } else {
+    let lock_path = verify_lockfile_if_locked(&graph, resolve_opts)?;
+    if !resolve_opts.locked {
         let lock = Lockfile::from_graph(&graph);
         let _ = std::fs::write(&lock_path, lock.to_toml_string());
     }
 
-    let targets: Vec<String> = if graph.is_workspace {
-        graph.workspace_members.clone()
-    } else {
-        graph
-            .root_package()
-            .map(|p| vec![p.id.clone()])
-            .unwrap_or_default()
-    };
+    let file_str = manifest_path.display().to_string();
+    let packages = select_target_packages(&graph, selection, &file_str)?;
 
     let target_dir = graph.root_dir.join("target");
     let _ = std::fs::create_dir_all(&target_dir);
@@ -1377,29 +1597,91 @@ pub fn build_workspace(
     let mut outputs = Vec::new();
     let mut all_diags = Vec::new();
 
-    for name in &targets {
-        let Some(pkg) = graph.packages.get(name) else {
-            continue;
-        };
-        if !pkg.entry_file.is_file() {
-            continue;
+    if let Some(ref bin_name) = selection.bin {
+        let (pkg, target) = find_selected_bin(&packages, bin_name, &file_str)?;
+        let mut pkg_opts = options.clone();
+        if pkg_opts.output_path.is_none() {
+            pkg_opts.output_path = Some(target_dir.join(&target.name));
         }
-        let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
-        let has_main = src.contains("fn main(") || src.contains("fn main (");
-        if has_main {
-            let mut pkg_opts = options.clone();
-            if pkg_opts.output_path.is_none() || graph.is_workspace {
-                pkg_opts.output_path = Some(target_dir.join(&pkg.name));
-            }
-            match compile_file_with_graph(&pkg.entry_file, &pkg_opts, Some(&graph)) {
-                Ok(res) => {
-                    members_processed.push(pkg.name.clone());
-                    outputs.push((pkg.name.clone(), res.output_binary));
+        let res = compile_file_with_graph(&target.path, &pkg_opts, Some(&graph))?;
+        members_processed.push(pkg.name.clone());
+        outputs.push((target.name.clone(), res.output_binary));
+        return Ok(WorkspaceActionReport {
+            members_processed,
+            lockfile_path: lock_path,
+            outputs,
+        });
+    }
+
+    if let Some(ref ex_name) = selection.example {
+        let (pkg, target) = find_selected_example(&packages, ex_name, &file_str)?;
+        let examples_dir = target_dir.join("examples");
+        let _ = std::fs::create_dir_all(&examples_dir);
+        let mut pkg_opts = options.clone();
+        if pkg_opts.output_path.is_none() {
+            pkg_opts.output_path = Some(examples_dir.join(&target.name));
+        }
+        let res = compile_file_with_graph(&target.path, &pkg_opts, Some(&graph))?;
+        members_processed.push(pkg.name.clone());
+        outputs.push((target.name.clone(), res.output_binary));
+        return Ok(WorkspaceActionReport {
+            members_processed,
+            lockfile_path: lock_path,
+            outputs,
+        });
+    }
+
+    for pkg in &packages {
+        let mut built_any = false;
+        if !pkg.bin_targets.is_empty() {
+            for bin in &pkg.bin_targets {
+                if !bin.path.is_file() {
+                    continue;
                 }
-                Err(d) => all_diags.extend(d),
+                let mut pkg_opts = options.clone();
+                if pkg_opts.output_path.is_none()
+                    || graph.is_workspace
+                    || pkg.bin_targets.len() > 1
+                {
+                    pkg_opts.output_path = Some(target_dir.join(&bin.name));
+                }
+                match compile_file_with_graph(&bin.path, &pkg_opts, Some(&graph)) {
+                    Ok(res) => {
+                        outputs.push((bin.name.clone(), res.output_binary));
+                        built_any = true;
+                    }
+                    Err(d) => all_diags.extend(d),
+                }
             }
-        } else {
-            // Library package: type/borrow/capability check
+            if let Some(ref lib) = pkg.lib_target {
+                if lib.is_file() && !pkg.bin_targets.iter().any(|b| &b.path == lib) {
+                    if let Err(d) = check_file_with_graph_and_options(
+                        lib,
+                        Some(&graph),
+                        &CheckOptions::default(),
+                    ) {
+                        all_diags.extend(d);
+                    }
+                }
+            }
+            if built_any {
+                members_processed.push(pkg.name.clone());
+            }
+        } else if let Some(ref lib) = pkg.lib_target {
+            if lib.is_file() {
+                match check_file_with_graph_and_options(
+                    lib,
+                    Some(&graph),
+                    &CheckOptions::default(),
+                ) {
+                    Ok(_) => {
+                        members_processed.push(pkg.name.clone());
+                        outputs.push((pkg.name.clone(), None));
+                    }
+                    Err(d) => all_diags.extend(d),
+                }
+            }
+        } else if pkg.entry_file.is_file() {
             match check_file_with_graph_and_options(
                 &pkg.entry_file,
                 Some(&graph),
@@ -1643,21 +1925,8 @@ pub fn test_workspace(
     dev_resolve.include_dev = true;
     let graph = PackageGraph::resolve_with_options(manifest_path, &dev_resolve)
         .map_err(|d| vec![d])?;
-    let lock_path = graph.root_dir.join(LOCKFILE_FILENAME);
-
-    if resolve_opts.locked {
-        let lock_src = std::fs::read_to_string(&lock_path).map_err(|_| {
-            vec![Diagnostic::error(
-                "E0504",
-                format!("`--locked` requires `{}` to exist", lock_path.display()),
-                Span::dummy(),
-            )
-            .with_file(lock_path.display().to_string())
-            .with_note("run `ichor pkg lock` to generate `ichor.lock`", None)]
-        })?;
-        let lock = Lockfile::parse(&lock_src, &lock_path).map_err(|d| vec![d])?;
-        lock.verify(&graph, &lock_path)?;
-    } else if !lock_path.is_file() {
+    let lock_path = verify_lockfile_if_locked(&graph, resolve_opts)?;
+    if !resolve_opts.locked && !lock_path.is_file() {
         let lock = Lockfile::from_graph(&graph);
         let _ = std::fs::write(&lock_path, lock.to_toml_string());
     }
@@ -1778,19 +2047,40 @@ pub fn compile_package_for_run(
     options: &CompileOptions,
     resolve_opts: &ResolveOptions,
 ) -> Result<(PathBuf, CompileResult), Vec<Diagnostic>> {
+    compile_package_for_run_with_selection(
+        manifest_path,
+        options,
+        resolve_opts,
+        &TargetSelection::default(),
+    )
+}
+
+/// Resolves and compiles a runnable binary or example target from `manifest_path` (`ichor.toml`),
+/// enforcing `--locked` lockfile verification and explicit `-p`/`--bin`/`--example` selection.
+pub fn compile_package_for_run_with_selection(
+    manifest_path: &Path,
+    options: &CompileOptions,
+    resolve_opts: &ResolveOptions,
+    selection: &TargetSelection,
+) -> Result<(PathBuf, CompileResult), Vec<Diagnostic>> {
     let graph = PackageGraph::resolve_with_options(manifest_path, resolve_opts)
         .map_err(|d| vec![d])?;
+    verify_lockfile_if_locked(&graph, resolve_opts)?;
     let file_str = manifest_path.display().to_string();
+    let packages = select_target_packages(&graph, selection, &file_str)?;
 
-    let entry = if graph.is_workspace {
-        let mut bins: Vec<(String, PathBuf)> = Vec::new();
-        for name in &graph.workspace_members {
-            if let Some(pkg) = graph.packages.get(name) {
-                if pkg.entry_file.is_file() {
-                    let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
-                    if src.contains("fn main(") || src.contains("fn main (") {
-                        bins.push((pkg.name.clone(), pkg.entry_file.clone()));
-                    }
+    let entry = if let Some(ref ex_name) = selection.example {
+        let (_pkg, target) = find_selected_example(&packages, ex_name, &file_str)?;
+        target.path.clone()
+    } else if let Some(ref bin_name) = selection.bin {
+        let (_pkg, target) = find_selected_bin(&packages, bin_name, &file_str)?;
+        target.path.clone()
+    } else {
+        let mut bins: Vec<(String, String, PathBuf)> = Vec::new();
+        for pkg in &packages {
+            for bin in &pkg.bin_targets {
+                if bin.path.is_file() {
+                    bins.push((pkg.name.clone(), bin.name.clone(), bin.path.clone()));
                 }
             }
         }
@@ -1798,62 +2088,64 @@ pub fn compile_package_for_run(
             0 => {
                 return Err(vec![Diagnostic::error(
                     "E0504",
-                    "workspace has no runnable binary member containing `fn main`",
+                    if graph.is_workspace {
+                        "workspace has no runnable binary target".to_string()
+                    } else if let Some(pkg) = packages.first() {
+                        format!(
+                            "package `{}` (`{}`) is a library with no binary target",
+                            pkg.name,
+                            pkg.entry_file.display()
+                        )
+                    } else {
+                        "manifest has no runnable binary target".to_string()
+                    },
                     Span::dummy(),
                 )
                 .with_file(&file_str)
-                .with_note("run `ichor test --workspace` or pass a `.ichor` file directly", None)]);
+                .with_note(
+                    "run `ichor test` or `ichor check` for library packages, or specify `--bin <name>` / `--example <name>`",
+                    None,
+                )]);
             }
-            1 => bins.remove(0).1,
+            1 => bins.remove(0).2,
             _ => {
-                let names: Vec<String> = bins.iter().map(|(n, _)| n.clone()).collect();
+                let names: Vec<String> = bins
+                    .iter()
+                    .map(|(pkg_name, bin_name, _)| {
+                        if graph.is_workspace {
+                            format!("{} ({})", bin_name, pkg_name)
+                        } else {
+                            bin_name.clone()
+                        }
+                    })
+                    .collect();
+                let hint = if graph.is_workspace {
+                    "specify `--bin <name>` or `-p <package>` to choose a target"
+                } else {
+                    "specify `--bin <name>` to choose a binary target"
+                };
                 return Err(vec![Diagnostic::error(
                     "E0504",
                     format!(
-                        "workspace has multiple binary members ({}); specify which `.ichor` entry file to run",
-                        names.join(", ")
+                        "multiple runnable binary targets found ({}); {}",
+                        names.join(", "),
+                        hint
                     ),
                     Span::dummy(),
                 )
                 .with_file(&file_str)]);
             }
         }
-    } else {
-        let pkg = graph.root_package().ok_or_else(|| {
-            vec![Diagnostic::error(
-                "E0504",
-                "manifest has no `[package]` table",
-                Span::dummy(),
-            )
-            .with_file(&file_str)]
-        })?;
-        if !pkg.entry_file.is_file() {
-            return Err(vec![Diagnostic::error(
-                "E0504",
-                format!(
-                    "package entry file `{}` does not exist",
-                    pkg.entry_file.display()
-                ),
-                Span::dummy(),
-            )
-            .with_file(&file_str)]);
-        }
-        let src = std::fs::read_to_string(&pkg.entry_file).unwrap_or_default();
-        if !src.contains("fn main(") && !src.contains("fn main (") {
-            return Err(vec![Diagnostic::error(
-                "E0504",
-                format!(
-                    "package `{}` (`{}`) is a library with no `fn main` entry point",
-                    pkg.name,
-                    pkg.entry_file.display()
-                ),
-                Span::dummy(),
-            )
-            .with_file(&file_str)
-            .with_note("run `ichor test` or `ichor check` for library packages", None)]);
-        }
-        pkg.entry_file.clone()
     };
+
+    if !entry.is_file() {
+        return Err(vec![Diagnostic::error(
+            "E0504",
+            format!("selected target file `{}` does not exist", entry.display()),
+            Span::dummy(),
+        )
+        .with_file(&file_str)]);
+    }
 
     let res = compile_file_with_graph(&entry, options, Some(&graph))?;
     Ok((entry, res))
