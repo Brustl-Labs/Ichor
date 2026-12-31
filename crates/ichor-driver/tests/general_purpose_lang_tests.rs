@@ -959,6 +959,7 @@ fn mir_rejects_unlowered_closure_instead_of_emitting_const_zero() {
         expr_types,
         pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),
+        method_receiver_modes: HashMap::new(),
         warnings: Vec::new(),
         lowered_program: None,
     };

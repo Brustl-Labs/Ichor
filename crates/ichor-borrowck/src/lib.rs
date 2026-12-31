@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ichor_ast::*;
 use ichor_span::{Diagnostic, Span};
-use ichor_typeck::{Type, TypedProgram};
+use ichor_typeck::{receiver_has_immutable_ref, ReceiverMode, Type, TypedProgram};
 
 /// Verifies lifetime-free ownership, move semantics, mutability, aliasing XOR mutability,
 /// deterministic local origin inference, and lexical/arena scope-escape safety for all
@@ -31,7 +31,33 @@ pub fn check_single_fn_borrows_with_expr_types(
     param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
-    let mut checker = BorrowChecker::with_modes(typed, expr_types, param_modes, uses_normative_modes);
+    check_single_fn_borrows_with_expr_types_and_receivers(
+        fn_def,
+        typed,
+        expr_types,
+        &typed.method_receiver_modes,
+        param_modes,
+        uses_normative_modes,
+    )
+}
+
+/// Zero-copy single-function borrow checker using external per-function `expr_types`
+/// and `method_receiver_modes` maps alongside resolved cross-module parameter ownership modes.
+pub fn check_single_fn_borrows_with_expr_types_and_receivers(
+    fn_def: &FnDef,
+    typed: &TypedProgram,
+    expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
+    method_receiver_modes: &HashMap<(ModuleId, LocalExprId), ReceiverMode>,
+    param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
+    uses_normative_modes: bool,
+) -> Vec<Diagnostic> {
+    let mut checker = BorrowChecker::with_modes_and_receivers(
+        typed,
+        expr_types,
+        method_receiver_modes,
+        param_modes,
+        uses_normative_modes,
+    );
     checker.check_fn(fn_def);
     checker.errors
 }
@@ -325,6 +351,7 @@ struct VarInfo {
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
     expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
+    method_receiver_modes: &'a HashMap<(ModuleId, LocalExprId), ReceiverMode>,
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
     uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -344,9 +371,26 @@ impl<'a> BorrowChecker<'a> {
         param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
         uses_normative_modes: bool,
     ) -> Self {
+        Self::with_modes_and_receivers(
+            typed,
+            expr_types,
+            &typed.method_receiver_modes,
+            param_modes,
+            uses_normative_modes,
+        )
+    }
+
+    fn with_modes_and_receivers(
+        typed: &'a TypedProgram,
+        expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
+        method_receiver_modes: &'a HashMap<(ModuleId, LocalExprId), ReceiverMode>,
+        param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
+        uses_normative_modes: bool,
+    ) -> Self {
         Self {
             typed,
             expr_types,
+            method_receiver_modes,
             param_modes,
             uses_normative_modes,
             scopes: vec![HashMap::new()],
@@ -2218,16 +2262,17 @@ impl<'a> BorrowChecker<'a> {
             let mut returned_origins = BTreeSet::new();
             let recv_h = format!("__method_recv_{}", expr.id);
 
+            let recorded_mode = self.method_receiver_modes.get(&expr.key()).copied();
             if let Some(is_mut) = autoref {
                 if let Some(name) = root_place_name(receiver) {
                     if self_contributes {
                         returned_origins.extend(self.origins_for_place_borrow(&name));
                     }
                     let path = self.owned_place_path(receiver);
-                    self.record_borrow(
+                    self.record_method_receiver_borrow(
                         &name,
                         &path,
-                        Some(receiver),
+                        receiver,
                         if is_mut {
                             BorrowKind::Mut
                         } else {
@@ -2238,6 +2283,11 @@ impl<'a> BorrowChecker<'a> {
                     );
                     temp_holders.push((recv_h, self_contributes));
                 } else {
+                    if is_mut {
+                        if let Err((code, msg)) = self.check_mut_receiver_access(receiver) {
+                            self.errors.push(Diagnostic::error(code, msg, expr.span));
+                        }
+                    }
                     let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
                     if self_contributes {
                         if !recv_origins.is_empty() {
@@ -2257,10 +2307,10 @@ impl<'a> BorrowChecker<'a> {
                         returned_origins.extend(self.origins_for_place_borrow(&name));
                     }
                     let path = self.owned_place_path(receiver);
-                    self.record_borrow(
+                    self.record_method_receiver_borrow(
                         &name,
                         &path,
-                        None,
+                        receiver,
                         if self_mut {
                             BorrowKind::Mut
                         } else {
@@ -2271,6 +2321,11 @@ impl<'a> BorrowChecker<'a> {
                     );
                     temp_holders.push((recv_h, self_contributes));
                 } else {
+                    if self_mut {
+                        if let Err((code, msg)) = self.check_mut_receiver_access(receiver) {
+                            self.errors.push(Diagnostic::error(code, msg, expr.span));
+                        }
+                    }
                     let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
                     if self_contributes {
                         returned_origins.extend(recv_origins);
@@ -2283,22 +2338,27 @@ impl<'a> BorrowChecker<'a> {
                     returned_origins.extend(recv_origins);
                 }
                 temp_holders.push((recv_h, self_contributes));
-            } else if self_param_mode == ParamMode::Mut {
+            } else if self_param_mode == ParamMode::Mut
+                || recorded_mode == Some(ReceiverMode::MutRef)
+            {
                 if let Some(name) = root_place_name(receiver) {
                     if self_contributes {
                         returned_origins.extend(self.origins_for_place_borrow(&name));
                     }
                     let path = self.owned_place_path(receiver);
-                    self.record_borrow(
+                    self.record_method_receiver_borrow(
                         &name,
                         &path,
-                        Some(receiver),
+                        receiver,
                         BorrowKind::Mut,
                         Some(recv_h.clone()),
                         expr.span,
                     );
                     temp_holders.push((recv_h, self_contributes));
                 } else {
+                    if let Err((code, msg)) = self.check_mut_receiver_access(receiver) {
+                        self.errors.push(Diagnostic::error(code, msg, expr.span));
+                    }
                     let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
                     if self_contributes {
                         returned_origins.extend(recv_origins);
@@ -2357,35 +2417,68 @@ impl<'a> BorrowChecker<'a> {
         }
 
         // Fallback for built-in / unresolved methods without a `method_resolutions` entry.
-        let consumes = method == "into_iter";
+        let recorded_mode = self.method_receiver_modes.get(&expr.key()).copied();
+        let consumes = method == "into_iter" || recorded_mode == Some(ReceiverMode::Move);
+        let needs_mut = recorded_mode == Some(ReceiverMode::MutRef);
         let returns_ref = self
             .expr_types
             .get(&expr.key())
             .is_some_and(|t| self.type_contains_ref(t));
         let mut temp_holders: Vec<(String, bool)> = Vec::new();
         let mut returned_origins = BTreeSet::new();
+        let recv_h = format!("__method_recv_{}", expr.id);
 
-        if returns_ref && !consumes {
-            let recv_h = format!("__method_recv_{}", expr.id);
+        if consumes {
+            let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
+            if returns_ref {
+                returned_origins.extend(recv_origins);
+            }
+            temp_holders.push((recv_h, returns_ref));
+        } else if needs_mut {
             if let Some(name) = root_place_name(receiver) {
-                returned_origins.extend(self.origins_for_place_borrow(&name));
+                if returns_ref {
+                    returned_origins.extend(self.origins_for_place_borrow(&name));
+                }
                 let path = self.owned_place_path(receiver);
-                self.record_borrow(
+                self.record_method_receiver_borrow(
                     &name,
                     &path,
-                    None,
-                    BorrowKind::Shared,
+                    receiver,
+                    BorrowKind::Mut,
                     Some(recv_h.clone()),
                     expr.span,
                 );
-                temp_holders.push((recv_h, true));
+                temp_holders.push((recv_h, returns_ref));
             } else {
-                let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
-                returned_origins.extend(recv_origins);
-                temp_holders.push((recv_h, true));
+                if let Err((code, msg)) = self.check_mut_receiver_access(receiver) {
+                    self.errors.push(Diagnostic::error(code, msg, expr.span));
+                }
+                let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
+                if returns_ref {
+                    returned_origins.extend(recv_origins);
+                }
+                temp_holders.push((recv_h, returns_ref));
             }
+        } else if let Some(name) = root_place_name(receiver) {
+            if returns_ref {
+                returned_origins.extend(self.origins_for_place_borrow(&name));
+            }
+            let path = self.owned_place_path(receiver);
+            self.record_borrow(
+                &name,
+                &path,
+                None,
+                BorrowKind::Shared,
+                Some(recv_h.clone()),
+                expr.span,
+            );
+            temp_holders.push((recv_h, returns_ref));
         } else {
-            self.check_expr(receiver, !consumes);
+            let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
+            if returns_ref {
+                returned_origins.extend(recv_origins);
+            }
+            temp_holders.push((recv_h, returns_ref));
         }
 
         for a in args {
@@ -2770,6 +2863,73 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn check_no_immutable_ref_in_chain(&self, expr: &Expr) -> Result<(), (&'static str, String)> {
+        if let Some(ty) = self.expr_types.get(&expr.key()) {
+            if receiver_has_immutable_ref(ty) {
+                return Err((
+                    "E0304",
+                    format!(
+                        "cannot borrow as mutable through immutable reference `{}`",
+                        ty
+                    ),
+                ));
+            }
+            if matches!(ty, Type::RawPtr { mutable: false, .. }) {
+                return Err((
+                    "E0304",
+                    "cannot borrow as mutable through immutable raw pointer `*const T`".to_string(),
+                ));
+            }
+        }
+        match &expr.kind {
+            ExprKind::Deref(base)
+            | ExprKind::FieldAccess { base, .. }
+            | ExprKind::TupleIndex { base, .. }
+            | ExprKind::Index { base, .. } => self.check_no_immutable_ref_in_chain(base),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_mut_receiver_access(&self, receiver: &Expr) -> Result<(), (&'static str, String)> {
+        if let Some(recv_ty) = self.expr_types.get(&receiver.key()) {
+            if receiver_has_immutable_ref(recv_ty) {
+                return Err((
+                    "E0304",
+                    format!("cannot mutate through immutable reference `{}`", recv_ty),
+                ));
+            }
+            if matches!(recv_ty, Type::RawPtr { mutable: false, .. }) {
+                return Err((
+                    "E0304",
+                    "cannot mutate through immutable raw pointer `*const T`".to_string(),
+                ));
+            }
+            if matches!(recv_ty, Type::Ref { mutable: true, .. }) {
+                return match &receiver.kind {
+                    ExprKind::Ident(_) => Ok(()),
+                    ExprKind::FieldAccess { base, .. }
+                    | ExprKind::TupleIndex { base, .. }
+                    | ExprKind::Index { base, .. }
+                    | ExprKind::Deref(base) => self.check_no_immutable_ref_in_chain(base),
+                    _ => Ok(()),
+                };
+            }
+        }
+        self.check_mut_borrow_pointee(receiver)
+    }
+
+    fn record_method_receiver_borrow(
+        &mut self,
+        target: &str,
+        path: &[PlaceProj],
+        receiver: &Expr,
+        kind: BorrowKind,
+        holder: Option<String>,
+        span: Span,
+    ) {
+        self.record_borrow_inner(target, path, Some(receiver), true, kind, holder, span);
+    }
+
     fn record_borrow(
         &mut self,
         target: &str,
@@ -2779,8 +2939,26 @@ impl<'a> BorrowChecker<'a> {
         holder: Option<String>,
         span: Span,
     ) {
+        self.record_borrow_inner(target, path, place, false, kind, holder, span);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_borrow_inner(
+        &mut self,
+        target: &str,
+        path: &[PlaceProj],
+        place: Option<&Expr>,
+        is_method_receiver: bool,
+        kind: BorrowKind,
+        holder: Option<String>,
+        span: Span,
+    ) {
         let mut_pointee_err = if kind == BorrowKind::Mut {
-            place.and_then(|p| self.check_mut_borrow_pointee(p).err())
+            if is_method_receiver {
+                place.and_then(|p| self.check_mut_receiver_access(p).err())
+            } else {
+                place.and_then(|p| self.check_mut_borrow_pointee(p).err())
+            }
         } else {
             None
         };
@@ -4012,13 +4190,18 @@ impl<'a> BorrowChecker<'a> {
                 }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                if self
-                    .typed
-                    .method_resolutions
+                let needs_mut = self
+                    .method_receiver_modes
                     .get(&expr.key())
-                    .and_then(|(_, autoref)| *autoref)
-                    == Some(true)
-                {
+                    .copied()
+                    == Some(ReceiverMode::MutRef)
+                    || self
+                        .typed
+                        .method_resolutions
+                        .get(&expr.key())
+                        .and_then(|(_, autoref)| *autoref)
+                        == Some(true);
+                if needs_mut {
                     if let Some(root) = root_place_name(receiver) {
                         if !bound.contains(&root) {
                             modes.insert(root, BorrowKind::Mut);
@@ -4670,6 +4853,7 @@ mod tests {
             expr_types,
             pattern_binding_types,
             method_resolutions: HashMap::new(),
+            method_receiver_modes: HashMap::new(),
             warnings: Vec::new(),
             lowered_program: None,
         };
@@ -4809,6 +4993,7 @@ mod tests {
             expr_types: HashMap::new(),
             pattern_binding_types: HashMap::new(),
             method_resolutions: HashMap::new(),
+            method_receiver_modes: HashMap::new(),
             warnings: Vec::new(),
             lowered_program: None,
         }
@@ -6476,6 +6661,168 @@ mod tests {
             nll_errs.is_empty(),
             "expected mutating `x` after closure `f`'s last use to pass, got: {:?}",
             nll_errs
+        );
+    }
+
+    #[test]
+    fn method_receiver_imm_ref_rejected_even_when_binding_is_mut_e0304() {
+        let counter_ty = Type::Struct("Counter".into());
+        let imm_counter_ref = Type::Ref {
+            mutable: false,
+            inner: Box::new(counter_ty.clone()),
+        };
+        let mut_counter_ref = Type::Ref {
+            mutable: true,
+            inner: Box::new(counter_ty.clone()),
+        };
+
+        let mut typed = empty_typed();
+        typed.structs.insert(
+            "Counter".into(),
+            ichor_typeck::StructInfo {
+                name: "Counter".into(),
+                attrs: StructAttrs::default(),
+                fields: vec![("val".into(), Type::I64)],
+                field_spans: HashMap::new(),
+                span: Span::dummy(),
+            },
+        );
+        typed.functions.insert(
+            "Counter__inc".into(),
+            ichor_typeck::FnSig {
+                name: "Counter__inc".into(),
+                is_unsafe: false,
+                is_extern: false,
+                extern_abi: None,
+                is_async: false,
+                params: vec![("self".into(), false, mut_counter_ref)],
+                return_type: Type::Unit,
+                multiversion: None,
+                fast_math: false,
+                span: Span::dummy(),
+            },
+        );
+        typed
+            .method_resolutions
+            .insert((ModuleId::ROOT, LocalExprId(2)), ("Counter__inc".into(), None));
+        typed
+            .method_receiver_modes
+            .insert((ModuleId::ROOT, LocalExprId(2)), ReceiverMode::MutRef);
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(1)), imm_counter_ref);
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(2)), Type::Unit);
+
+        // `fn bump(mut r: &Counter) { r.inc(); }`
+        let f = mk_fn(
+            "bump",
+            vec![Param {
+                name: "r".into(),
+                mutable: true,
+                mode: ParamMode::Mut,
+                ty: TypeExpr {
+                    kind: TypeExprKind::Ref {
+                        mutable: false,
+                        inner: Box::new(TypeExpr {
+                            kind: TypeExprKind::Named("Counter".into()),
+                            span: Span::new(10, 17),
+                        }),
+                    },
+                    span: Span::new(9, 17),
+                },
+                span: Span::new(5, 17),
+            }],
+            vec![Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    2,
+                    ExprKind::MethodCall {
+                        receiver: Box::new(mk_expr(
+                            1,
+                            ExprKind::Ident("r".into()),
+                            Span::new(20, 21),
+                        )),
+                        method: "inc".into(),
+                        args: vec![],
+                    },
+                    Span::new(20, 27),
+                )),
+                span: Span::new(20, 28),
+            }],
+            None,
+        );
+
+        let errs = check_single_fn_borrows(&f, &typed);
+        assert!(
+            errs.iter().any(|d| d.code == "E0304"),
+            "expected E0304 when calling &mut self method on `mut r: &Counter`, got: {:?}",
+            errs
+        );
+    }
+
+    #[test]
+    fn builtin_vec_push_enforces_e0303_and_e0305_via_receiver_mode() {
+        let vec_ty = Type::Generic {
+            name: "Vec".into(),
+            args: vec![Type::I64],
+        };
+        let mut typed = empty_typed();
+        typed
+            .method_receiver_modes
+            .insert((ModuleId::ROOT, LocalExprId(3)), ReceiverMode::MutRef);
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(1)), vec_ty.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(2)), Type::I64);
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(3)), Type::Unit);
+
+        // Immutable owned `v: Vec<i64>` calling `v.push(1)` -> E0303
+        let f_imm = mk_fn(
+            "push_imm",
+            vec![Param {
+                name: "v".into(),
+                mutable: false,
+                mode: ParamMode::Borrow,
+                ty: TypeExpr {
+                    kind: TypeExprKind::Generic {
+                        name: "Vec".into(),
+                        args: vec![TypeArg::Type(TypeExpr {
+                            kind: TypeExprKind::Named("i64".into()),
+                            span: Span::new(5, 8),
+                        })],
+                    },
+                    span: Span::new(1, 9),
+                },
+                span: Span::new(0, 9),
+            }],
+            vec![Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    3,
+                    ExprKind::MethodCall {
+                        receiver: Box::new(mk_expr(
+                            1,
+                            ExprKind::Ident("v".into()),
+                            Span::new(12, 13),
+                        )),
+                        method: "push".into(),
+                        args: vec![mk_expr(2, ExprKind::IntLit(1), Span::new(19, 20))],
+                    },
+                    Span::new(12, 21),
+                )),
+                span: Span::new(12, 22),
+            }],
+            None,
+        );
+        let imm_errs = check_single_fn_borrows(&f_imm, &typed);
+        assert!(
+            imm_errs.iter().any(|d| d.code == "E0303"),
+            "expected E0303 for Vec::push on immutable Vec binding, got: {:?}",
+            imm_errs
         );
     }
 }

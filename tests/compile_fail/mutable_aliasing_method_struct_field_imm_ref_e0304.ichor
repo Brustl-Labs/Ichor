@@ -1,0 +1,24 @@
+// category: mutable-aliasing
+// description: Calling a &mut self method on an immutable &T struct field must fail with E0304
+// expect-error: E0304
+// expect-substring: immutable reference
+
+struct Counter {
+    val: i64,
+}
+
+impl Counter {
+    fn inc(&mut self) {
+        self.val = self.val + 1;
+    }
+}
+
+struct Holder {
+    c: &Counter,
+}
+
+fn main() {
+    let c = Counter { val: 0 };
+    let mut h = Holder { c: &c };
+    h.c.inc();
+}
