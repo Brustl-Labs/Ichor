@@ -505,11 +505,12 @@ fn test_eco_tcp_sqlite_gpu() -> i64 {
     if eco_tcp_close(cfd) != 0 { return 7; }
     if eco_tcp_close(lfd) != 0 { return 8; }
 
-    // 2. SQLite dynamic bridge (availability + in-memory open/close)
+    // 2. SQLite dynamic bridge (availability + empty-path rejection + invalid-handle protection)
     if eco_sqlite_is_available() {
-        let db = eco_sqlite_open(0 as u64, 0);
-        if db == (0 as u64) { return 9; }
-        if eco_sqlite_close(db) != 0 { return 10; }
+        if eco_sqlite_open(0 as u64, 0) != (0 as u64) { return 9; }
+        if eco_sqlite_open_v2(0 as u64, 0, 0) != (0 as u64) { return 10; }
+        if eco_sqlite_busy_timeout(0 as u64, 1000) >= 0 { return 91; }
+        if eco_sqlite_close(0 as u64) >= 0 { return 92; }
     }
 
     // 3. GPU headless rasterizer (including 7-arg eco_gpu_stroke_rect for stack arg ABI)

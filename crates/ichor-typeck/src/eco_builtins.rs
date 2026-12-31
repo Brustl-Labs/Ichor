@@ -77,6 +77,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 Some(Type::U64)
             }
+            "eco_sqlite_open_v2" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64, Type::I64], span);
+                Some(Type::U64)
+            }
             "eco_sqlite_close" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
                 Some(Type::I64)
@@ -183,6 +187,14 @@ impl<'a> FnChecker<'a> {
             }
             "eco_sqlite_errcode" => {
                 self.check_builtin_args(callee, args, &[Type::U64], span);
+                Some(Type::I64)
+            }
+            "eco_sqlite_errmsg" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::I64], span);
+                Some(Type::I64)
+            }
+            "eco_sqlite_busy_timeout" => {
+                self.check_builtin_args(callee, args, &[Type::U64, Type::I64], span);
                 Some(Type::I64)
             }
 

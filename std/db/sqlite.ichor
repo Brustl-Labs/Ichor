@@ -29,11 +29,26 @@ fn sqlite_is_available() -> bool {
     return eco_sqlite_is_available();
 }
 
+// SQLite3 open_v2 flag constants
+fn sqlite_open_readonly() -> i64 { return 1; }
+fn sqlite_open_readwrite() -> i64 { return 2; }
+fn sqlite_open_create() -> i64 { return 4; }
+fn sqlite_open_uri() -> i64 { return 64; }
+fn sqlite_open_memory_flag() -> i64 { return 128; }
+fn sqlite_open_nomutex() -> i64 { return 32768; }
+fn sqlite_open_fullmutex() -> i64 { return 65536; }
+
 fn sqlite_open_memory() -> SqliteConn {
     if !eco_sqlite_is_available() {
         return SqliteConn { handle: 0 as u64, err: sql_err_unavailable() };
     }
-    let h = eco_sqlite_open(0 as u64, 0);
+    let mut b = bytes_mut_with_capacity(16);
+    // ":memory:"
+    buf_put_ascii4(&mut b.buf, 58, 109, 101, 109);
+    buf_put_ascii4(&mut b.buf, 111, 114, 121, 58);
+    let s = bytes_mut_as_slice(&b.buf);
+    let h = eco_sqlite_open(s.ptr, s.len);
+    bytes_mut_free(b.buf);
     if h == (0 as u64) {
         return SqliteConn { handle: 0 as u64, err: -1 };
     }
@@ -45,6 +60,17 @@ fn sqlite_open(path: &Slice) -> SqliteConn {
         return SqliteConn { handle: 0 as u64, err: sql_err_unavailable() };
     }
     let h = eco_sqlite_open(path.ptr, path.len);
+    if h == (0 as u64) {
+        return SqliteConn { handle: 0 as u64, err: -1 };
+    }
+    return SqliteConn { handle: h, err: sql_ok() };
+}
+
+fn sqlite_open_v2(path: &Slice, flags: i64) -> SqliteConn {
+    if !eco_sqlite_is_available() {
+        return SqliteConn { handle: 0 as u64, err: sql_err_unavailable() };
+    }
+    let h = eco_sqlite_open_v2(path.ptr, path.len, flags);
     if h == (0 as u64) {
         return SqliteConn { handle: 0 as u64, err: -1 };
     }
@@ -166,7 +192,10 @@ fn sqlite_col_bytes(stmt: &SqliteStmt, col: i64) -> i64 {
 
 fn sqlite_col_text_into(stmt: &SqliteStmt, col: i64, dst: &mut BytesMut) -> i64 {
     let n = eco_sqlite_col_bytes(stmt.handle, col);
-    if n <= 0 {
+    if n < 0 {
+        return n;
+    }
+    if n == 0 {
         return 0;
     }
     if bytes_mut_try_reserve(&mut *dst, n) != 0 {
@@ -183,7 +212,10 @@ fn sqlite_col_text_into(stmt: &SqliteStmt, col: i64, dst: &mut BytesMut) -> i64 
 
 fn sqlite_col_blob_into(stmt: &SqliteStmt, col: i64, dst: &mut BytesMut) -> i64 {
     let n = eco_sqlite_col_bytes(stmt.handle, col);
-    if n <= 0 {
+    if n < 0 {
+        return n;
+    }
+    if n == 0 {
         return 0;
     }
     if bytes_mut_try_reserve(&mut *dst, n) != 0 {
@@ -210,8 +242,56 @@ fn sqlite_errcode(conn: &SqliteConn) -> i64 {
     return eco_sqlite_errcode(conn.handle);
 }
 
+fn sqlite_errmsg_into(conn: &SqliteConn, dst: &mut BytesMut) -> i64 {
+    if conn.handle == (0 as u64) {
+        return -1;
+    }
+    let needed = eco_sqlite_errmsg(conn.handle, 0 as u64, 0);
+    if needed < 0 {
+        return needed;
+    }
+    if needed == 0 {
+        return 0;
+    }
+    if bytes_mut_try_reserve(&mut *dst, needed) != 0 {
+        return -12;
+    }
+    let cur_len = bytes_mut_len(&*dst);
+    let wptr = bytes_mut_write_ptr(&*dst);
+    let copied = eco_sqlite_errmsg(conn.handle, wptr, needed);
+    if copied > 0 {
+        bytes_mut_set_len(&mut *dst, cur_len + copied);
+    }
+    return copied;
+}
+
+fn sqlite_set_busy_timeout(conn: &SqliteConn, ms: i64) -> i64 {
+    if conn.handle == (0 as u64) {
+        return -1;
+    }
+    return eco_sqlite_busy_timeout(conn.handle, ms);
+}
+
+fn sqlite_enable_wal(conn: &SqliteConn) -> i64 {
+    if conn.handle == (0 as u64) {
+        return -1;
+    }
+    let mut b = bytes_mut_with_capacity(32);
+    // "PRAGMA journal_mode=WAL;"
+    buf_put_ascii4(&mut b.buf, 80, 82, 65, 71); // PRAG
+    buf_put_ascii4(&mut b.buf, 77, 65, 32, 106); // MA j
+    buf_put_ascii4(&mut b.buf, 111, 117, 114, 110); // ourn
+    buf_put_ascii4(&mut b.buf, 97, 108, 95, 109); // al_m
+    buf_put_ascii4(&mut b.buf, 111, 100, 101, 61); // ode=
+    buf_put_ascii4(&mut b.buf, 87, 65, 76, 59); // WAL;
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(conn.handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
 // ============================================================================
-// Scoped / RAII-style Transaction Guard
+// Scoped / RAII-style Transaction Guard & Savepoints
 // ============================================================================
 
 fn sqlite_exec_begin_raw(db_handle: u64) -> i64 {
@@ -219,6 +299,19 @@ fn sqlite_exec_begin_raw(db_handle: u64) -> i64 {
     // "BEGIN"
     buf_put_ascii4(&mut b.buf, 66, 69, 71, 73);
     bytes_mut_put_u8(&mut b.buf, 78);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(db_handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_exec_begin_immediate_raw(db_handle: u64) -> i64 {
+    let mut b = bytes_mut_with_capacity(32);
+    // "BEGIN IMMEDIATE"
+    buf_put_ascii4(&mut b.buf, 66, 69, 71, 73); // BEGI
+    buf_put_ascii4(&mut b.buf, 78, 32, 73, 77); // N IM
+    buf_put_ascii4(&mut b.buf, 77, 69, 68, 73); // MEDI
+    buf_put_ascii3(&mut b.buf, 65, 84, 69); // ATE
     let s = bytes_mut_as_slice(&b.buf);
     let rc = eco_sqlite_exec(db_handle, s.ptr, s.len);
     bytes_mut_free(b.buf);
@@ -258,6 +351,17 @@ fn sqlite_tx_begin(conn: &SqliteConn) -> SqliteTx {
     return SqliteTx { db_handle: conn.handle, state: sql_tx_active(), err: sql_ok() };
 }
 
+fn sqlite_tx_begin_immediate(conn: &SqliteConn) -> SqliteTx {
+    if conn.handle == (0 as u64) {
+        return SqliteTx { db_handle: 0 as u64, state: sql_tx_inactive(), err: -1 };
+    }
+    let rc = sqlite_exec_begin_immediate_raw(conn.handle);
+    if rc != sql_ok() {
+        return SqliteTx { db_handle: conn.handle, state: sql_tx_inactive(), err: rc };
+    }
+    return SqliteTx { db_handle: conn.handle, state: sql_tx_active(), err: sql_ok() };
+}
+
 fn sqlite_tx_commit(tx: &mut SqliteTx) -> i64 {
     if tx.state != sql_tx_active() {
         return -1;
@@ -284,4 +388,76 @@ fn sqlite_tx_finish(tx: &mut SqliteTx) -> i64 {
         return sqlite_tx_rollback(&mut *tx);
     }
     return sql_ok();
+}
+
+fn sqlite_is_valid_ident(name: &Slice) -> bool {
+    if name.ptr == (0 as u64) || name.len <= 0 || name.len > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len {
+        let ch = buf_read_u8(name.ptr, i);
+        let is_upper = ch >= 65 && ch <= 90;
+        let is_lower = ch >= 97 && ch <= 122;
+        let is_digit = ch >= 48 && ch <= 57;
+        let is_under = ch == 95;
+        if !(is_upper || is_lower || is_digit || is_under) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn sqlite_savepoint_begin(conn: &SqliteConn, name: &Slice) -> i64 {
+    if conn.handle == (0 as u64) || !sqlite_is_valid_ident(name) {
+        return -1;
+    }
+    let mut b = bytes_mut_with_capacity(16 + name.len);
+    // "SAVEPOINT "
+    buf_put_ascii4(&mut b.buf, 83, 65, 86, 69); // SAVE
+    buf_put_ascii4(&mut b.buf, 80, 79, 73, 78); // POIN
+    buf_put_ascii2(&mut b.buf, 84, 32); // T 
+    bytes_mut_put_slice(&mut b.buf, name);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(conn.handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_savepoint_release(conn: &SqliteConn, name: &Slice) -> i64 {
+    if conn.handle == (0 as u64) || !sqlite_is_valid_ident(name) {
+        return -1;
+    }
+    let mut b = bytes_mut_with_capacity(24 + name.len);
+    // "RELEASE SAVEPOINT "
+    buf_put_ascii4(&mut b.buf, 82, 69, 76, 69); // RELE
+    buf_put_ascii4(&mut b.buf, 65, 83, 69, 32); // ASE 
+    buf_put_ascii4(&mut b.buf, 83, 65, 86, 69); // SAVE
+    buf_put_ascii4(&mut b.buf, 80, 79, 73, 78); // POIN
+    buf_put_ascii2(&mut b.buf, 84, 32); // T 
+    bytes_mut_put_slice(&mut b.buf, name);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(conn.handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
+}
+
+fn sqlite_savepoint_rollback(conn: &SqliteConn, name: &Slice) -> i64 {
+    if conn.handle == (0 as u64) || !sqlite_is_valid_ident(name) {
+        return -1;
+    }
+    let mut b = bytes_mut_with_capacity(28 + name.len);
+    // "ROLLBACK TO SAVEPOINT "
+    buf_put_ascii4(&mut b.buf, 82, 79, 76, 76); // ROLL
+    buf_put_ascii4(&mut b.buf, 66, 65, 67, 75); // BACK
+    buf_put_ascii4(&mut b.buf, 32, 84, 79, 32); //  TO 
+    buf_put_ascii4(&mut b.buf, 83, 65, 86, 69); // SAVE
+    buf_put_ascii4(&mut b.buf, 80, 79, 73, 78); // POIN
+    buf_put_ascii2(&mut b.buf, 84, 32); // T 
+    bytes_mut_put_slice(&mut b.buf, name);
+    let s = bytes_mut_as_slice(&b.buf);
+    let rc = eco_sqlite_exec(conn.handle, s.ptr, s.len);
+    bytes_mut_free(b.buf);
+    return rc;
 }

@@ -64,6 +64,7 @@ pub fn eco_intrinsic_signature(callee: &str) -> Option<(&'static [Type], Type)> 
         // SQLite3 C ABI Bridge Intrinsics (eco_sqlite_*)
         "eco_sqlite_is_available" => Some((&[], Bool)),
         "eco_sqlite_open" => Some((&[U64, I64], U64)),
+        "eco_sqlite_open_v2" => Some((&[U64, I64, I64], U64)),
         "eco_sqlite_close" => Some((&[U64], I64)),
         "eco_sqlite_exec" => Some((&[U64, U64, I64], I64)),
         "eco_sqlite_prepare" => Some((&[U64, U64, I64], U64)),
@@ -86,6 +87,8 @@ pub fn eco_intrinsic_signature(callee: &str) -> Option<(&'static [Type], Type)> 
         "eco_sqlite_changes" => Some((&[U64], I64)),
         "eco_sqlite_last_insert_rowid" => Some((&[U64], I64)),
         "eco_sqlite_errcode" => Some((&[U64], I64)),
+        "eco_sqlite_errmsg" => Some((&[U64, U64, I64], I64)),
+        "eco_sqlite_busy_timeout" => Some((&[U64, I64], I64)),
 
         // GPU / Windowing C ABI Bridge Intrinsics (eco_gpu_*)
         "eco_gpu_backend_kind" => Some((&[], I64)),
@@ -446,7 +449,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(header_count, 72, "expected 72 ichor_eco_* declarations");
+        assert_eq!(header_count, 75, "expected 75 ichor_eco_* declarations");
     }
 
     #[test]

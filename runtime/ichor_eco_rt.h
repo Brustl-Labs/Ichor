@@ -36,6 +36,7 @@ int64_t ichor_eco_tcp_close(int64_t fd);
 
 bool ichor_eco_sqlite_is_available(void);
 uint64_t ichor_eco_sqlite_open(uint64_t path_ptr, int64_t path_len);
+uint64_t ichor_eco_sqlite_open_v2(uint64_t path_ptr, int64_t path_len, int64_t flags);
 int64_t ichor_eco_sqlite_close(uint64_t db_handle);
 int64_t ichor_eco_sqlite_exec(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len);
 uint64_t ichor_eco_sqlite_prepare(uint64_t db_handle, uint64_t sql_ptr, int64_t sql_len);
@@ -58,6 +59,8 @@ int64_t ichor_eco_sqlite_col_copy_blob(uint64_t stmt, int64_t col, uint64_t dst_
 int64_t ichor_eco_sqlite_changes(uint64_t db_handle);
 int64_t ichor_eco_sqlite_last_insert_rowid(uint64_t db_handle);
 int64_t ichor_eco_sqlite_errcode(uint64_t db_handle);
+int64_t ichor_eco_sqlite_errmsg(uint64_t db_handle, uint64_t dst_ptr, int64_t dst_cap);
+int64_t ichor_eco_sqlite_busy_timeout(uint64_t db_handle, int64_t ms);
 
 /* ============================================================================
  * 4. Headless / Native GPU Surface & 2D Rasterizer Bridge (eco_gpu_*)
