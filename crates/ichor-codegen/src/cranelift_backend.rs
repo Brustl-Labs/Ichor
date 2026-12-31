@@ -110,6 +110,8 @@ struct ExternDecls {
     assert_fn: FuncId,
     assert_eq_fn: FuncId,
     panic_fn: FuncId,
+    fmod: FuncId,
+    fmodf: FuncId,
 }
 
 fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic> {
@@ -144,6 +146,8 @@ fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic>
         assert_fn: decl("ichor_assert", &[types::I8], None)?,
         assert_eq_fn: decl("ichor_assert_eq", &[types::I64, types::I64], None)?,
         panic_fn: decl("ichor_panic", &[], None)?,
+        fmod: decl("fmod", &[types::F64, types::F64], Some(types::F64))?,
+        fmodf: decl("fmodf", &[types::F32, types::F32], Some(types::F32))?,
     })
 }
 
@@ -1001,13 +1005,23 @@ impl<'a, 'b> ClifFnLowerer<'a, 'b> {
                 BinaryOp::Sub => self.builder.ins().fsub(lv, rv),
                 BinaryOp::Mul => self.builder.ins().fmul(lv, rv),
                 BinaryOp::Div => self.builder.ins().fdiv(lv, rv),
+                BinaryOp::Rem => {
+                    let fid = match ty {
+                        Type::F32 => self.externs.fmodf,
+                        Type::F64 => self.externs.fmod,
+                        _ => unreachable!("unexpected float type for Rem: {:?}", ty),
+                    };
+                    let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                    let call = self.builder.ins().call(fref, &[lv, rv]);
+                    self.builder.inst_results(call)[0]
+                }
                 BinaryOp::Eq => self.builder.ins().fcmp(FloatCC::Equal, lv, rv),
                 BinaryOp::Ne => self.builder.ins().fcmp(FloatCC::NotEqual, lv, rv),
                 BinaryOp::Lt => self.builder.ins().fcmp(FloatCC::LessThan, lv, rv),
                 BinaryOp::Le => self.builder.ins().fcmp(FloatCC::LessThanOrEqual, lv, rv),
                 BinaryOp::Gt => self.builder.ins().fcmp(FloatCC::GreaterThan, lv, rv),
                 BinaryOp::Ge => self.builder.ins().fcmp(FloatCC::GreaterThanOrEqual, lv, rv),
-                _ => lv,
+                other => unreachable!("unsupported float binary op in Cranelift backend: {:?}", other),
             };
         }
 
@@ -1528,19 +1542,25 @@ pub fn link_objects_via_cranelift_with_runtimes(
     if let Some(crt) = c_rt_obj {
         cmd.arg(crt);
     }
+    let mut has_lm = false;
     if let Some(eco_lib) = eco_static_lib {
         cmd.arg(eco_lib);
         if resolved_linker.platform != crate::linker::TargetPlatform::Windows {
             cmd.arg("-pthread");
         }
         for flag in resolved_linker.build_eco_link_args() {
+            if flag == "-lm" {
+                has_lm = true;
+            }
             cmd.arg(flag);
         }
     }
     if needs_pthread {
         cmd.arg("-pthread");
     }
-    cmd.arg("-lm");
+    if !has_lm && resolved_linker.platform != crate::linker::TargetPlatform::Windows {
+        cmd.arg("-lm");
+    }
     for flag in sanitizer.link_flags() {
         cmd.arg(flag);
     }
