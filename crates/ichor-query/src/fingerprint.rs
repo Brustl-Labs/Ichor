@@ -185,8 +185,13 @@ pub fn hash_type_expr(h: &mut Hasher128, ty: &TypeExpr) {
             h.write_u8(12);
             hash_type_expr(h, inner);
         }
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr {
+            params,
+            ret,
+            is_unsafe,
+        } => {
             h.write_u8(13);
+            h.write_u8(u8::from(*is_unsafe));
             h.write_usize(params.len());
             for p in params {
                 hash_type_expr(h, p);

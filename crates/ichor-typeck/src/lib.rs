@@ -76,6 +76,8 @@ pub enum Type {
         params: Vec<Type>,
         ret: Box<Type>,
         effects: Vec<String>,
+        is_unsafe: bool,
+        is_extern: bool,
     },
     TypeParam(String),
     Ref { mutable: bool, inner: Box<Type> },
@@ -237,12 +239,28 @@ impl fmt::Display for Type {
                 params,
                 ret,
                 effects,
+                is_unsafe,
+                is_extern,
             } => {
                 let s: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                let prefix = match (*is_unsafe, *is_extern) {
+                    // SAFETY-REVIEW: Display formatting for extern/unsafe function pointer types.
+                    (_, true) => "extern \"C\" fn",
+                    // SAFETY-REVIEW: Display formatting for unsafe function pointer types.
+                    (true, false) => "unsafe fn",
+                    (false, false) => "fn",
+                };
                 if effects.is_empty() {
-                    write!(f, "fn({}) -> {}", s.join(", "), ret)
+                    write!(f, "{}({}) -> {}", prefix, s.join(", "), ret)
                 } else {
-                    write!(f, "fn({}) -> {} needs {}", s.join(", "), ret, effects.join(", "))
+                    write!(
+                        f,
+                        "{}({}) -> {} needs {}",
+                        prefix,
+                        s.join(", "),
+                        ret,
+                        effects.join(", ")
+                    )
                 }
             }
             Type::Ref { mutable: false, inner } => write!(f, "&{}", inner),
@@ -752,8 +770,16 @@ fn mangle_resolved_type(ty: &Type) -> String {
             params,
             ret,
             effects,
+            is_unsafe,
+            is_extern,
         } => {
-            let mut s = "fn".to_string();
+            let mut s = if *is_extern {
+                "extern_fn".to_string()
+            } else if *is_unsafe {
+                "unsafe_fn".to_string()
+            } else {
+                "fn".to_string()
+            };
             for p in params {
                 s.push('_');
                 s.push_str(&mangle_resolved_type(p));
@@ -851,14 +877,21 @@ fn types_compatible(actual: &Type, expected: &Type) -> bool {
                 params: p1,
                 ret: r1,
                 effects: e1,
+                is_unsafe: u1,
+                is_extern: ext1,
             },
             Type::FnPtr {
                 params: p2,
                 ret: r2,
                 effects: e2,
+                is_unsafe: u2,
+                is_extern: ext2,
             },
         ) => {
-            p1.len() == p2.len()
+            let actual_requires_unsafe = *u1 || *ext1;
+            let expected_allows_unsafe = *u2 || *ext2;
+            (!actual_requires_unsafe || expected_allows_unsafe)
+                && p1.len() == p2.len()
                 && p1.iter().zip(p2.iter()).all(|(x, y)| types_compatible(x, y))
                 && types_compatible(r1, r2)
                 && e1.iter().all(|eff| e2.contains(eff))
@@ -906,10 +939,14 @@ fn subst_type_params(ty: &Type, subst: &HashMap<String, Type>) -> Type {
             params,
             ret,
             effects,
+            is_unsafe,
+            is_extern,
         } => Type::FnPtr {
             params: params.iter().map(|p| subst_type_params(p, subst)).collect(),
             ret: Box::new(subst_type_params(ret, subst)),
             effects: effects.clone(),
+            is_unsafe: *is_unsafe,
+            is_extern: *is_extern,
         },
         other => other.clone(),
     }
@@ -2949,7 +2986,11 @@ fn resolve_type_opt_env(
             self_type,
             assoc_types,
         )?))),
-        TypeExprKind::FnPtr { params, ret } => {
+        TypeExprKind::FnPtr {
+            params,
+            ret,
+            is_unsafe,
+        } => {
             let mut rp = Vec::new();
             for p in params {
                 rp.push(resolve_type_opt_env(
@@ -2969,6 +3010,8 @@ fn resolve_type_opt_env(
                 params: rp,
                 ret: Box::new(rr),
                 effects: Vec::new(),
+                is_unsafe: *is_unsafe,
+                is_extern: false,
             })
         }
         TypeExprKind::Ref { mutable, inner } => Ok(Type::Ref {
@@ -3872,6 +3915,8 @@ impl<'a> FnChecker<'a> {
                             params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
                             ret: Box::new(sig.return_type.clone()),
                             effects,
+                            is_unsafe: sig.is_unsafe,
+                            is_extern: sig.is_extern,
                         }
                     } else if name == "None" {
                         expected.cloned().unwrap_or_else(|| Type::Generic {
@@ -4131,7 +4176,36 @@ impl<'a> FnChecker<'a> {
                         params,
                         ret,
                         effects,
+                        is_unsafe,
+                        is_extern,
                     } => {
+                        if is_extern && self.unsafe_depth == 0 {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0403",
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                                    "call through extern FFI function pointer requires an `unsafe` block or `unsafe fn`",
+                                    expr.span,
+                                )
+                                .with_note(
+                                    "foreign functions cannot be verified by the Ichor compiler",
+                                    None,
+                                ),
+                            );
+                        } else if is_unsafe && self.unsafe_depth == 0 {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0402",
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                    "call through unsafe function pointer requires an `unsafe` block or `unsafe fn`",
+                                    expr.span,
+                                )
+                                .with_note(
+                                    "caller must uphold the function's safety invariants inside `unsafe`",
+                                    None,
+                                ),
+                            );
+                        }
                         if args.len() != params.len() {
                             self.errors.push(Diagnostic::error(
                                 "E0225",
@@ -4676,6 +4750,8 @@ impl<'a> FnChecker<'a> {
                             params: sig.params.iter().map(|(_, _, t)| t.clone()).collect(),
                             ret: Box::new(sig.return_type.clone()),
                             effects,
+                            is_unsafe: sig.is_unsafe,
+                            is_extern: sig.is_extern,
                         };
                     }
                     Type::Enum(prefix.clone())
@@ -4783,7 +4859,10 @@ impl<'a> FnChecker<'a> {
                 // infer required effects from the closure body and attach them to `Type::FnPtr`.
                 let prev_effects = std::mem::take(&mut self.available_effects);
                 let prev_collector = self.closure_effect_collector.replace(Vec::new());
+                let prev_unsafe_depth = self.unsafe_depth;
+                self.unsafe_depth = 0;
                 let body_ty = self.check_expr(body, exp_ret.as_ref());
+                self.unsafe_depth = prev_unsafe_depth;
                 let collected = self
                     .closure_effect_collector
                     .take()
@@ -4796,6 +4875,8 @@ impl<'a> FnChecker<'a> {
                     params: param_tys,
                     ret: Box::new(exp_ret.unwrap_or(body_ty)),
                     effects: collected,
+                    is_unsafe: false,
+                    is_extern: false,
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -7455,8 +7536,43 @@ impl<'a> FnChecker<'a> {
             params,
             ret,
             effects,
+            is_unsafe,
+            is_extern,
         }) = self.lookup(callee)
         {
+            if is_extern && self.unsafe_depth == 0 {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0403",
+                        format!(
+                            // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                            "call to extern FFI function pointer `{}` requires an `unsafe` block or `unsafe fn`",
+                            callee
+                        ),
+                        span,
+                    )
+                    .with_note(
+                        "foreign functions cannot be verified by the Ichor compiler",
+                        None,
+                    ),
+                );
+            } else if is_unsafe && self.unsafe_depth == 0 {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0402",
+                        format!(
+                            // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                            "call to unsafe function pointer `{}` requires an `unsafe` block or `unsafe fn`",
+                            callee
+                        ),
+                        span,
+                    )
+                    .with_note(
+                        "caller must uphold the function's safety invariants inside `unsafe`",
+                        None,
+                    ),
+                );
+            }
             if args.len() != params.len() {
                 self.errors.push(Diagnostic::error(
                     "E0225",
@@ -7671,6 +7787,23 @@ impl<'a> FnChecker<'a> {
                     span,
                 );
                 if let Some(op_sig) = eff.operations.get(method) {
+                    if op_sig.is_unsafe && self.unsafe_depth == 0 {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0402",
+                                format!(
+                                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                    "call to unsafe effect operation `{}::{}` requires an `unsafe` block or `unsafe fn`",
+                                    prefix, method
+                                ),
+                                span,
+                            )
+                            .with_note(
+                                "caller must uphold the effect operation's safety invariants inside `unsafe`",
+                                Some(op_sig.span),
+                            ),
+                        );
+                    }
                     if args.len() != op_sig.params.len() {
                         self.errors.push(Diagnostic::error(
                             "E0225",
@@ -7784,6 +7917,23 @@ impl<'a> FnChecker<'a> {
                 .and_then(|e| e.impl_methods.get(&(prefix.clone(), method.clone())))
                 .cloned()
             {
+                if sig.is_unsafe && self.unsafe_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0402",
+                            format!(
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                "call to unsafe associated function `{}::{}` requires an `unsafe` block or `unsafe fn`",
+                                prefix, method
+                            ),
+                            span,
+                        )
+                        .with_note(
+                            "caller must uphold the function's safety invariants inside `unsafe`",
+                            Some(sig.span),
+                        ),
+                    );
+                }
                 for (arg, (_, _, pty)) in args.iter().zip(sig.params.iter()) {
                     let actual = self.check_expr(arg, Some(pty));
                     if !types_compatible(&actual, pty) {
@@ -7864,6 +8014,23 @@ impl<'a> FnChecker<'a> {
         if let Some(tname) = type_name {
             let mangled = format!("{}__{}", tname, method);
             if let Some(sig) = self.functions.get(&mangled).cloned() {
+                if sig.is_unsafe && self.unsafe_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0402",
+                            format!(
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                "call to unsafe method `{}::{}` requires an `unsafe` block or `unsafe fn`",
+                                tname, method
+                            ),
+                            span,
+                        )
+                        .with_note(
+                            "caller must uphold the method's safety invariants inside `unsafe`",
+                            Some(sig.span),
+                        ),
+                    );
+                }
                 let autoref = sig.params.first().and_then(|(_, _, pty)| match pty {
                     Type::Ref { mutable, .. } if !matches!(recv_ty, Type::Ref { .. }) => Some(*mutable),
                     _ => None,
@@ -7906,6 +8073,23 @@ impl<'a> FnChecker<'a> {
                 .and_then(|e| e.impl_methods.get(&(tname.to_string(), method.to_string())))
                 .cloned()
             {
+                if sig.is_unsafe && self.unsafe_depth == 0 {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0402",
+                            format!(
+                                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                                "call to unsafe method `{}::{}` requires an `unsafe` block or `unsafe fn`",
+                                tname, method
+                            ),
+                            span,
+                        )
+                        .with_note(
+                            "caller must uphold the method's safety invariants inside `unsafe`",
+                            Some(sig.span),
+                        ),
+                    );
+                }
                 let non_self_params: Vec<&(String, bool, Type)> = sig
                     .params
                     .iter()
@@ -8006,6 +8190,8 @@ impl<'a> FnChecker<'a> {
                             }],
                             ret: Box::new(Type::Bool),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -8020,6 +8206,8 @@ impl<'a> FnChecker<'a> {
                             }],
                             ret: Box::new(Type::Bool),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -8118,6 +8306,8 @@ impl<'a> FnChecker<'a> {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -8129,6 +8319,8 @@ impl<'a> FnChecker<'a> {
                             params: vec![yielded],
                             ret: Box::new(elem.clone()),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         let mapped_elem = args
                             .first()
@@ -8152,6 +8344,8 @@ impl<'a> FnChecker<'a> {
                                 params: vec![acc_ty.clone(), yielded],
                                 ret: Box::new(acc_ty.clone()),
                                 effects: Vec::new(),
+                                is_unsafe: false,
+                                is_extern: false,
                             };
                             self.check_expr(farg, Some(&f_hint));
                         }
@@ -8162,6 +8356,8 @@ impl<'a> FnChecker<'a> {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));
@@ -8173,6 +8369,8 @@ impl<'a> FnChecker<'a> {
                             params: vec![yielded.clone()],
                             ret: Box::new(Type::Bool),
                             effects: Vec::new(),
+                            is_unsafe: false,
+                            is_extern: false,
                         };
                         for a in args {
                             self.check_expr(a, Some(&pred_ty));

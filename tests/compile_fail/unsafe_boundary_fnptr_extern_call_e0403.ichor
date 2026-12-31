@@ -1,0 +1,11 @@
+// category: unsafe-boundary
+// description: Calling an extern C FFI function indirectly through a function pointer outside an unsafe block
+// expect-error: E0403
+// expect-substring: extern
+
+extern "C" fn labs(x: i64) -> i64;
+
+fn main() -> i64 {
+    let f = labs;
+    return f(-42);
+}

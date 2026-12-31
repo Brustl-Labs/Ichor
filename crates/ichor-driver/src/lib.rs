@@ -469,7 +469,7 @@ fn check_module_visibility(
                     visit_type_vis(e, caller_file, private_items, errors);
                 }
             }
-            ichor_ast::TypeExprKind::FnPtr { params, ret } => {
+            ichor_ast::TypeExprKind::FnPtr { params, ret, .. } => {
                 for p in params {
                     visit_type_vis(p, caller_file, private_items, errors);
                 }

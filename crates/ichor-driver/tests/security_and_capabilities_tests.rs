@@ -1670,4 +1670,411 @@ fn pure_work() -> i64 {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn rejects_indirect_unsafe_and_extern_fnptr_calls_outside_unsafe() {
+    // 1. Local variable holding `unsafe fn` called outside `unsafe` -> E0402
+    let local_unsafe = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying E0402 on indirect unsafe fn call
+        "unsafe fn danger(x: i64) -> i64 { return x + 1; }\n",
+        "fn main() -> i64 {\n",
+        "    let f = danger;\n",
+        "    return f(41);\n",
+        "}\n",
+    );
+    let diags = check_source(local_unsafe).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for local unsafe function pointer call, got: {:?}",
+        diags
+    );
+
+    // 2. CallExpr returning `unsafe fn` called outside `unsafe` -> E0402
+    let callexpr_unsafe = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying E0402 on CallExpr unsafe fn ptr
+        "unsafe fn danger(x: i64) -> i64 { return x + 1; }\n",
+        // SAFETY-REVIEW: negative test fixture returning unsafe fn pointer
+        "fn get_fn() -> unsafe fn(i64) -> i64 { return danger; }\n",
+        "fn main() -> i64 {\n",
+        "    return get_fn()(41);\n",
+        "}\n",
+    );
+    let diags = check_source(callexpr_unsafe).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for CallExpr unsafe function pointer call, got: {:?}",
+        diags
+    );
+
+    // 3. Local variable holding `extern "C" fn` called outside `unsafe` -> E0403
+    let local_extern = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying E0403 on indirect extern fn call
+        "extern \"C\" fn labs(x: i64) -> i64;\n",
+        "fn main() -> i64 {\n",
+        "    let f = labs;\n",
+        "    return f(-42);\n",
+        "}\n",
+    );
+    let diags = check_source(local_extern).expect_err("expected E0403");
+    assert!(
+        diags.iter().any(|d| d.code == "E0403"),
+        "expected E0403 for local extern fn ptr call, got: {:?}",
+        diags
+    );
+
+    // 4. CallExpr invoking `extern "C" fn` outside `unsafe` -> E0403
+    let callexpr_extern = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying E0403 on CallExpr extern fn ptr
+        "extern \"C\" fn labs(x: i64) -> i64;\n",
+        "fn main() -> i64 {\n",
+        "    return (labs)(-42);\n",
+        "}\n",
+    );
+    let diags = check_source(callexpr_extern).expect_err("expected E0403");
+    assert!(
+        diags.iter().any(|d| d.code == "E0403"),
+        "expected E0403 for CallExpr extern fn ptr call, got: {:?}",
+        diags
+    );
+}
+
+#[test]
+fn enforces_directional_fnptr_safety_subtyping() {
+    // 1. Safe fn -> unsafe fn coercion is ALLOWED (both check and run)
+    let safe_to_unsafe = concat!(
+        "fn safe_inc(x: i64) -> i64 { return x + 1; }\n",
+        // SAFETY-REVIEW: positive test fixture verifying safe-to-unsafe fn ptr coercion
+        "fn apply_unsafe(f: unsafe fn(i64) -> i64, x: i64) -> i64 {\n",
+        // SAFETY-REVIEW: test fixture calls unsafe fn ptr inside unsafe block
+        "    return unsafe { f(x) };\n",
+        "}\n",
+        "fn main() -> i64 {\n",
+        // SAFETY-REVIEW: test fixture assigns safe fn to unsafe fn ptr variable
+        "    let fp: unsafe fn(i64) -> i64 = safe_inc;\n",
+        // SAFETY-REVIEW: test fixture invokes unsafe fn ptr inside unsafe block
+        "    let a = unsafe { fp(20) };\n",
+        "    let b = apply_unsafe(safe_inc, 20);\n",
+        "    if a == 21 && b == 21 { return 0; }\n",
+        "    return 1;\n",
+        "}\n",
+    );
+    check_source(safe_to_unsafe)
+        .expect("safe-to-unsafe function pointer coercion should type-check");
+
+    let dir = fresh_temp_dir("fnptr_safe_to_unsafe");
+    let src_path = dir.join("main.ichor");
+    let bin_path = dir.join("main_bin");
+    write_file(&src_path, safe_to_unsafe);
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin_path.clone()),
+        ..Default::default()
+    };
+    compile_file(&src_path, &opts)
+        .expect("safe-to-unsafe function pointer program should compile");
+    let status = Command::new(&bin_path).status().expect("run binary");
+    assert!(status.success(), "expected exit 0, got {:?}", status);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Unsafe fn -> safe fn coercion is REJECTED (let binding -> E0205, argument -> E0226)
+    let unsafe_to_safe_let = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying unsafe-to-safe fn ptr rejection
+        "unsafe fn danger(x: i64) -> i64 { return x + 1; }\n",
+        "fn main() -> i64 {\n",
+        "    let f: fn(i64) -> i64 = danger;\n",
+        "    return f(1);\n",
+        "}\n",
+    );
+    let diags = check_source(unsafe_to_safe_let).expect_err("expected E0205");
+    assert!(
+        diags.iter().any(|d| d.code == "E0205"),
+        "expected E0205 for unsafe -> safe let coercion, got: {:?}",
+        diags
+    );
+
+    let unsafe_to_safe_arg = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying unsafe-to-safe fn arg rejection
+        "unsafe fn danger(x: i64) -> i64 { return x + 1; }\n",
+        "fn apply_safe(f: fn(i64) -> i64, x: i64) -> i64 { return f(x); }\n",
+        "fn main() -> i64 { return apply_safe(danger, 1); }\n",
+    );
+    let diags = check_source(unsafe_to_safe_arg).expect_err("expected E0226");
+    assert!(
+        diags.iter().any(|d| d.code == "E0226"),
+        "expected E0226 for unsafe -> safe arg coercion, got: {:?}",
+        diags
+    );
+
+    // 3. Extern fn -> safe fn coercion is REJECTED
+    let extern_to_safe = concat!(
+        // SAFETY-REVIEW: negative test fixture verifying extern-to-safe fn ptr rejection
+        "extern \"C\" fn labs(x: i64) -> i64;\n",
+        "fn main() -> i64 {\n",
+        "    let f: fn(i64) -> i64 = labs;\n",
+        "    return f(-1);\n",
+        "}\n",
+    );
+    let diags = check_source(extern_to_safe).expect_err("expected E0205");
+    assert!(
+        diags.iter().any(|d| d.code == "E0205"),
+        "expected E0205 for extern -> safe coercion, got: {:?}",
+        diags
+    );
+}
+
+#[test]
+fn enforces_unsafe_boundary_on_methods_assoc_fns_and_effects() {
+    // 1. Unsafe method call outside unsafe -> E0402
+    let unsafe_method = concat!(
+        "struct S { v: i64 }\n",
+        "impl S {\n",
+        // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe method call
+        "    unsafe fn peek(&self) -> i64 { return self.v; }\n",
+        "}\n",
+        "fn main() -> i64 { let s = S { v: 1 }; return s.peek(); }\n",
+    );
+    let diags = check_source(unsafe_method).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe method call, got: {:?}",
+        diags
+    );
+
+    // 2. Unsafe associated function call outside unsafe -> E0402
+    let unsafe_assoc = concat!(
+        "struct S { v: i64 }\n",
+        "impl S {\n",
+        // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe associated fn call
+        "    unsafe fn raw(x: i64) -> i64 { return x; }\n",
+        "}\n",
+        "fn main() -> i64 { return S::raw(1); }\n",
+    );
+    let diags = check_source(unsafe_assoc).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe associated fn call, got: {:?}",
+        diags
+    );
+
+    // 3. Unsafe effect operation call outside unsafe -> E0402
+    let unsafe_effect = concat!(
+        "effect LowLevel {\n",
+        // SAFETY-REVIEW: negative test fixture verifying E0402 on unsafe effect op
+        "    unsafe fn poke(x: i64) -> i64;\n",
+        "}\n",
+        "struct H {}\n",
+        "impl LowLevel for H {\n",
+        // SAFETY-REVIEW: negative test fixture handler for unsafe effect op
+        "    unsafe fn poke(x: i64) -> i64 { return x + 1; }\n",
+        "}\n",
+        "fn caller() -> i64 needs LowLevel { return LowLevel::poke(1); }\n",
+        "fn main() -> i64 { provide LowLevel = H {} { return caller(); } }\n",
+    );
+    let diags = check_source(unsafe_effect).expect_err("expected E0402");
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for unsafe effect operation call, got: {:?}",
+        diags
+    );
+
+    // 4. Valid callers wrapping all of the above in `unsafe` pass check and run
+    let valid_wrapped = concat!(
+        // SAFETY-REVIEW: positive test fixture for unsafe fn called indirectly inside unsafe
+        "unsafe fn danger(x: i64) -> i64 { return x + 1; }\n",
+        "struct S { v: i64 }\n",
+        "impl S {\n",
+        // SAFETY-REVIEW: positive test fixture for unsafe method called inside unsafe
+        "    unsafe fn peek(&self) -> i64 { return self.v; }\n",
+        // SAFETY-REVIEW: positive test fixture for unsafe associated fn called inside unsafe
+        "    unsafe fn raw(x: i64) -> i64 { return x * 2; }\n",
+        "}\n",
+        "effect LowLevel {\n",
+        // SAFETY-REVIEW: positive test fixture for unsafe effect op called inside unsafe
+        "    unsafe fn poke(x: i64) -> i64;\n",
+        "}\n",
+        "struct H {}\n",
+        "impl LowLevel for H {\n",
+        // SAFETY-REVIEW: positive test fixture handler for unsafe effect op
+        "    unsafe fn poke(x: i64) -> i64 { return x + 5; }\n",
+        "}\n",
+        "fn call_effect() -> i64 needs LowLevel {\n",
+        // SAFETY-REVIEW: positive test fixture calling unsafe effect op inside unsafe block
+        "    return unsafe { LowLevel::poke(10) };\n",
+        "}\n",
+        "fn main() -> i64 {\n",
+        "    let f = danger;\n",
+        "    let s = S { v: 7 };\n",
+        "    let h = H {};\n",
+        // SAFETY-REVIEW: positive test fixture calling unsafe ops inside unsafe block
+        "    let a = unsafe { f(9) + s.peek() + S::raw(5) };\n",
+        "    let b = provide LowLevel = h { call_effect() };\n",
+        "    if a == 27 && b == 15 { return 0; }\n",
+        "    return 1;\n",
+        "}\n",
+    );
+    check_source(valid_wrapped).expect("wrapped unsafe calls should type-check");
+
+    let dir = fresh_temp_dir("valid_wrapped_unsafe");
+    let src_path = dir.join("main.ichor");
+    let bin_path = dir.join("main_bin");
+    write_file(&src_path, valid_wrapped);
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(bin_path.clone()),
+        ..Default::default()
+    };
+    compile_file(&src_path, &opts).expect("wrapped unsafe calls should compile");
+    let status = Command::new(&bin_path).status().expect("run binary");
+    assert!(status.success(), "expected exit 0, got {:?}", status);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closure_inside_unsafe_block_resets_unsafe_depth_for_check_and_compile() {
+    // 1. Closure inside unsafe block dereferencing raw pointer without inner unsafe -> E0401 in both check and compile
+    let bad_closure = concat!(
+        "fn main() -> i64 {\n",
+        "    let x: i64 = 42;\n",
+        // SAFETY-REVIEW: negative test fixture verifying closure does not inherit unsafe_depth
+        "    let res = unsafe {\n",
+        "        let p: *const i64 = &x as *const i64;\n",
+        "        let g = |q: *const i64| *q;\n",
+        "        g(p)\n",
+        "    };\n",
+        "    return res;\n",
+        "}\n",
+    );
+    let check_diags = check_source(bad_closure).expect_err("expected check_source E0401");
+    assert!(
+        check_diags.iter().any(|d| d.code == "E0401"),
+        "expected E0401 from check_source, got: {:?}",
+        check_diags
+    );
+
+    let dir = fresh_temp_dir("closure_in_unsafe");
+    let bad_path = dir.join("bad.ichor");
+    write_file(&bad_path, bad_closure);
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(dir.join("bad_bin")),
+        ..Default::default()
+    };
+    let compile_diags = compile_file(&bad_path, &opts).expect_err("expected compile_file E0401");
+    assert!(
+        compile_diags.iter().any(|d| d.code == "E0401"),
+        "expected E0401 from compile_file, got: {:?}",
+        compile_diags
+    );
+
+    // 2. Closure with explicit inner unsafe block passes check and run, and outer unsafe_depth is restored afterward
+    let good_closure = concat!(
+        "fn main() -> i64 {\n",
+        "    let x: i64 = 42;\n",
+        // SAFETY-REVIEW: positive test fixture verifying inner unsafe in closure and restored outer unsafe_depth
+        "    let res = unsafe {\n",
+        "        let p: *const i64 = &x as *const i64;\n",
+        // SAFETY-REVIEW: positive test fixture with explicit inner unsafe block in closure
+        "        let g = |q: *const i64| unsafe { *q };\n",
+        "        let v1 = g(p);\n",
+        "        let v2 = *p;\n",
+        "        v1 - v2\n",
+        "    };\n",
+        "    return res;\n",
+        "}\n",
+    );
+    check_source(good_closure).expect("closure with inner unsafe should type-check");
+    let good_path = dir.join("good.ichor");
+    let good_bin = dir.join("good_bin");
+    write_file(&good_path, good_closure);
+    let good_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(good_bin.clone()),
+        ..Default::default()
+    };
+    compile_file(&good_path, &good_opts).expect("closure with inner unsafe should compile");
+    let status = Command::new(&good_bin).status().expect("run binary");
+    assert!(status.success(), "expected exit 0, got {:?}", status);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsafe_boundary_diagnostics_render_safety_slugs_in_compact_and_json() {
+    let cases = [
+        (
+            "tests/conformance/security/raw_ptr_deref_denied.ichor",
+            "E0401",
+            "unsafe_raw_ptr_deref",
+        ),
+        (
+            "tests/conformance/security/unsafe_fn_call_denied.ichor",
+            "E0402",
+            "unsafe_fn_call",
+        ),
+        (
+            "tests/conformance/security/extern_ffi_call_denied.ichor",
+            "E0403",
+            "unsafe_extern_ffi_call",
+        ),
+        (
+            "tests/conformance/security/static_mut_access_denied.ichor",
+            "E0404",
+            "unsafe_static_mut_access",
+        ),
+    ];
+
+    for (rel_path, code, expected_slug) in cases {
+        let fixture = workspace_root().join(rel_path);
+        let src = fs::read_to_string(&fixture).expect("read fixture");
+        let diags = check_file(&fixture).expect_err("expected unsafe boundary error");
+        let target: Vec<_> = diags.into_iter().filter(|d| d.code == code).collect();
+        assert!(!target.is_empty(), "expected {} for {}", code, rel_path);
+
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(fixture.display().to_string(), src);
+
+        let compact = ichor_span::render_diagnostics_with_format(
+            &sources,
+            &fixture.display().to_string(),
+            &target,
+            &ichor_span::RenderOptions {
+                format: ichor_span::OutputFormat::Compact,
+                ..Default::default()
+            },
+        );
+        assert!(
+            compact.contains(&format!("error[{}/{}]", code, expected_slug)),
+            "expected compact slug `{}/{}` in:\n{}",
+            code,
+            expected_slug,
+            compact
+        );
+        assert!(
+            !compact.contains("c_backend_") && !compact.contains("c_compiler_"),
+            "unexpected C-backend slug in compact output:\n{}",
+            compact
+        );
+
+        let json_str = ichor_span::render_diagnostics_with_format(
+            &sources,
+            &fixture.display().to_string(),
+            &target,
+            &ichor_span::RenderOptions {
+                format: ichor_span::OutputFormat::Json,
+                ..Default::default()
+            },
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["diagnostics"][0]["code"], code);
+        assert_eq!(parsed["diagnostics"][0]["code_name"], expected_slug);
+        assert_eq!(parsed["diagnostics"][0]["category"], "type");
+    }
+}
+
 

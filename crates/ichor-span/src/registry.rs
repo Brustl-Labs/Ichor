@@ -196,13 +196,19 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0311", 311, "escaping_arena_view", "Arena-derived view escapes its owning arena scope or function", DiagnosticCategory::Ownership),
     err("E0313", 313, "move_out_of_borrowed_view", "Cannot move a non-Copy value or field out of a borrowed view", DiagnosticCategory::Ownership),
 
-    // --- Codegen & Linking (E0400..E0439) ---
-    err("E0400", 400, "codegen_unsupported_backend", "Selected codegen backend is unavailable or unsupported", DiagnosticCategory::Codegen),
-    err("E0401", 401, "c_backend_write_error", "Failed to write generated C source file", DiagnosticCategory::Codegen),
-    err("E0402", 402, "c_compiler_failed", "External C compiler failed to compile generated C code", DiagnosticCategory::Codegen),
-    err("E0403", 403, "c_compiler_invoke_error", "Failed to invoke external C compiler", DiagnosticCategory::Codegen),
-    err("E0404", 404, "c_backend_missing_compiler", "No suitable C compiler found for C backend", DiagnosticCategory::Codegen),
+    // --- Unsafe Boundary & Safety (E0401..E0405) ---
+    // SAFETY-REVIEW: diagnostic registry descriptions referencing unsafe language constructs.
+    err("E0401", 401, "unsafe_raw_ptr_deref", "Dereferencing a raw pointer requires an `unsafe` block or `unsafe fn`", DiagnosticCategory::Type),
+    // SAFETY-REVIEW: diagnostic registry descriptions referencing unsafe language constructs.
+    err("E0402", 402, "unsafe_fn_call", "Calling an `unsafe` function, method, or operation requires an `unsafe` block or `unsafe fn`", DiagnosticCategory::Type),
+    // SAFETY-REVIEW: diagnostic registry descriptions referencing unsafe language constructs.
+    err("E0403", 403, "unsafe_extern_ffi_call", "Calling an `extern` FFI function requires an `unsafe` block or `unsafe fn`", DiagnosticCategory::Type),
+    // SAFETY-REVIEW: diagnostic registry descriptions referencing unsafe language constructs.
+    err("E0404", 404, "unsafe_static_mut_access", "Accessing a `static mut` item requires an `unsafe` block or `unsafe fn`", DiagnosticCategory::Type),
     err("E0405", 405, "unchecked_pointer_cast", "Unchecked raw pointer or reference cast requires an `unsafe` block", DiagnosticCategory::Type),
+
+    // --- Codegen & Linking (E0400, E0410..E0443) ---
+    err("E0400", 400, "codegen_unsupported_backend", "Selected codegen backend is unavailable or unsupported", DiagnosticCategory::Codegen),
     err("E0410", 410, "native_codegen_error", "Native/LLVM backend code generation error", DiagnosticCategory::Codegen),
     err("E0411", 411, "native_object_write_error", "Failed to write native/LLVM object or IR file", DiagnosticCategory::Codegen),
     err("E0412", 412, "native_linker_failed", "Native/LLVM linker or toolchain invocation failed", DiagnosticCategory::Codegen),
@@ -224,6 +230,10 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0434", 434, "cranelift_link_failed", "Failed to link Cranelift object file", DiagnosticCategory::Codegen),
     err("E0435", 435, "cranelift_link_invoke_error", "Failed to invoke linker for Cranelift object file", DiagnosticCategory::Codegen),
     err("E0436", 436, "invalid_linker_override", "Specified linker override was not found or is not executable", DiagnosticCategory::Codegen),
+    err("E0440", 440, "c_backend_write_error", "Failed to write generated C source file", DiagnosticCategory::Codegen),
+    err("E0441", 441, "c_compiler_failed", "External C compiler failed to compile generated C code", DiagnosticCategory::Codegen),
+    err("E0442", 442, "c_compiler_invoke_error", "Failed to invoke external C compiler", DiagnosticCategory::Codegen),
+    err("E0443", 443, "c_backend_missing_compiler", "No suitable C compiler found for C backend", DiagnosticCategory::Codegen),
 
     // --- Effect System (E0500..E0509) ---
     err("E0500", 500, "unhandled_effect", "Effect performed without a matching handler in scope", DiagnosticCategory::Effect),
