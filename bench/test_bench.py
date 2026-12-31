@@ -252,6 +252,50 @@ class TestStatisticsAndRegressionGate(unittest.TestCase):
         self.assertEqual(ratio_bad["metric"], "ichor_vs_rust_ratio")
         self.assertEqual(ratio_bad["status"], "fail")
 
+        # Cross-architecture mismatch (e.g. Intel Xeon baseline vs faster AMD EPYC runner):
+        # passes on ichor_median_ms when Ichor is faster than baseline despite ratio shift.
+        cross_arch_faster = evaluate_regression_gate(
+            60.0,
+            max_regression_pct=5.0,
+            baseline_median_ms=100.0,
+            noise_margin_pct=3.0,
+            ichor_vs_rust_ratio=1.15,
+            baseline_ichor_vs_rust_ratio=1.00,
+            hardware_mismatch=True,
+        )
+        self.assertTrue(cross_arch_faster["passed"])
+        self.assertEqual(cross_arch_faster["metric"], "ichor_median_ms")
+        self.assertTrue(cross_arch_faster["hardware_mismatch"])
+        self.assertEqual(cross_arch_faster["status"], "pass")
+
+        # Cross-architecture mismatch on a slower runner still passes if ratio is within limit.
+        cross_arch_slower_ratio_ok = evaluate_regression_gate(
+            135.0,
+            max_regression_pct=5.0,
+            baseline_median_ms=100.0,
+            noise_margin_pct=3.0,
+            ichor_vs_rust_ratio=1.05,
+            baseline_ichor_vs_rust_ratio=1.00,
+            hardware_mismatch=True,
+        )
+        self.assertTrue(cross_arch_slower_ratio_ok["passed"])
+        self.assertEqual(cross_arch_slower_ratio_ok["metric"], "ichor_vs_rust_ratio")
+        self.assertTrue(cross_arch_slower_ratio_ok["hardware_mismatch"])
+
+        # Cross-architecture mismatch still fails if BOTH ratio and wall-clock median regress.
+        cross_arch_both_bad = evaluate_regression_gate(
+            125.0,
+            max_regression_pct=5.0,
+            baseline_median_ms=100.0,
+            noise_margin_pct=3.0,
+            ichor_vs_rust_ratio=1.15,
+            baseline_ichor_vs_rust_ratio=1.00,
+            hardware_mismatch=True,
+        )
+        self.assertFalse(cross_arch_both_bad["passed"])
+        self.assertTrue(cross_arch_both_bad["hardware_mismatch"])
+        self.assertEqual(cross_arch_both_bad["status"], "fail")
+
 
 class TestAbbaAndTaskset(unittest.TestCase):
     def test_abba_schedule_order(self) -> None:
