@@ -11,7 +11,7 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 4;
+pub const CACHE_FORMAT_VERSION: u32 = 5;
 pub const CACHE_FILENAME: &str = "query-cache.bin";
 
 /// Exported function signature (without body) cached per module.
@@ -78,6 +78,24 @@ pub struct CachedImplSig {
     pub span: Span,
 }
 
+/// Cached capability-relevant events and C-runtime slice hints extracted from a module's AST
+/// so capability checks (`E0501`–`E0503`) and hybrid link planning run without re-parsing green modules.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CachedCapabilitySummary {
+    /// Unsafe operations found in this module: `(action_description, span)`.
+    pub unsafe_uses: Vec<(String, Span)>,
+    /// Direct `ExprKind::Call` sites in this module: `(callee_name, span)`.
+    pub call_sites: Vec<(String, Span)>,
+    /// Per-function direct callees `(fn_name, callees)` used to compute transitive `std` capability summaries.
+    pub fn_call_edges: Vec<(String, Vec<String>)>,
+    /// Runtime slice hints for hybrid C+Cranelift object linking on warm builds.
+    pub uses_sys_intrinsics: bool,
+    pub uses_sync_intrinsics: bool,
+    pub uses_mem_intrinsics: bool,
+    pub uses_rt_bridge: bool,
+    pub uses_eco_intrinsics: bool,
+}
+
 /// Semantic signature interface of a single `.ichor` module (excludes function bodies and static/const inits).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CachedModuleSignature {
@@ -94,6 +112,7 @@ pub struct CachedModuleSignature {
     pub extern_fns: Vec<ExternFnDecl>,
     pub statics: Vec<CachedStaticSig>,
     pub trait_impls: Vec<TraitImplDef>,
+    pub cap_summary: CachedCapabilitySummary,
 }
 
 /// Complete serialized snapshot of the incremental query database on disk.
@@ -692,6 +711,31 @@ impl BinWriter {
             self.write_str(&ti.target_type);
             self.write_span(ti.span);
         }
+
+        let cs = &sig.cap_summary;
+        self.write_u32(cs.unsafe_uses.len() as u32);
+        for (action, span) in &cs.unsafe_uses {
+            self.write_str(action);
+            self.write_span(*span);
+        }
+        self.write_u32(cs.call_sites.len() as u32);
+        for (callee, span) in &cs.call_sites {
+            self.write_str(callee);
+            self.write_span(*span);
+        }
+        self.write_u32(cs.fn_call_edges.len() as u32);
+        for (fn_name, callees) in &cs.fn_call_edges {
+            self.write_str(fn_name);
+            self.write_u32(callees.len() as u32);
+            for callee in callees {
+                self.write_str(callee);
+            }
+        }
+        self.write_bool(cs.uses_sys_intrinsics);
+        self.write_bool(cs.uses_sync_intrinsics);
+        self.write_bool(cs.uses_mem_intrinsics);
+        self.write_bool(cs.uses_rt_bridge);
+        self.write_bool(cs.uses_eco_intrinsics);
     }
 }
 
@@ -1527,6 +1571,51 @@ impl<'a> BinReader<'a> {
             });
         }
 
+        let unsafe_count = self.read_u32()? as usize;
+        let mut unsafe_uses = Vec::with_capacity(unsafe_count.min(4096));
+        for _ in 0..unsafe_count {
+            let action = self.read_str()?;
+            let span = self.read_span()?;
+            unsafe_uses.push((action, span));
+        }
+
+        let call_site_count = self.read_u32()? as usize;
+        let mut call_sites = Vec::with_capacity(call_site_count.min(8192));
+        for _ in 0..call_site_count {
+            let callee = self.read_str()?;
+            let span = self.read_span()?;
+            call_sites.push((callee, span));
+        }
+
+        let edge_count = self.read_u32()? as usize;
+        let mut fn_call_edges = Vec::with_capacity(edge_count.min(4096));
+        for _ in 0..edge_count {
+            let fn_name = self.read_str()?;
+            let ccount = self.read_u32()? as usize;
+            let mut callees = Vec::with_capacity(ccount.min(4096));
+            for _ in 0..ccount {
+                callees.push(self.read_str()?);
+            }
+            fn_call_edges.push((fn_name, callees));
+        }
+
+        let uses_sys_intrinsics = self.read_bool()?;
+        let uses_sync_intrinsics = self.read_bool()?;
+        let uses_mem_intrinsics = self.read_bool()?;
+        let uses_rt_bridge = self.read_bool()?;
+        let uses_eco_intrinsics = self.read_bool()?;
+
+        let cap_summary = CachedCapabilitySummary {
+            unsafe_uses,
+            call_sites,
+            fn_call_edges,
+            uses_sys_intrinsics,
+            uses_sync_intrinsics,
+            uses_mem_intrinsics,
+            uses_rt_bridge,
+            uses_eco_intrinsics,
+        };
+
         Ok(CachedModuleSignature {
             uses_normative,
             needs_lowering,
@@ -1541,6 +1630,7 @@ impl<'a> BinReader<'a> {
             extern_fns,
             statics,
             trait_impls,
+            cap_summary,
         })
     }
 }

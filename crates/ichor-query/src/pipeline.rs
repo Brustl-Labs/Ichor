@@ -13,9 +13,9 @@ use ichor_typeck::{
 };
 
 use crate::cache::{
-    load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig, CachedFnSig, CachedImplSig,
-    CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, DiskCacheData,
-    CACHE_FILENAME,
+    load_disk_cache, save_disk_cache, CacheLoadError, CachedCapabilitySummary, CachedConstSig,
+    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
+    CachedTraitSig, DiskCacheData, CACHE_FILENAME,
 };
 use crate::engine::{ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 use crate::fingerprint::{
@@ -353,16 +353,41 @@ fn expr_uses_normative(expr: &Expr) -> bool {
 }
 
 /// Returns `true` if `prog` contains constructs that require whole-program AST lowering
-/// (`lower_high_level_program`) for semantic checking parity: inline `mod`, `trait`/`impl`
-/// blocks, generic definitions, or generic call/struct instantiations.
+/// (`lower_high_level_program`) for semantic checking parity: inline `mod`, generic definitions,
+/// or generic call/struct/trait/impl instantiations.
 ///
-/// Non-generic `enum`, `match`, `const`, `type`, `effect`, `fails`, `needs`, `for`, `loop`,
-/// and string/char literals are handled directly by the red-green `TypeEnv` pipeline.
+/// Non-generic `trait`, `impl`, `enum`, `match`, `const`, `type`, `effect`, `fails`, `needs`,
+/// `for`, `loop`, and string/char literals are handled directly by the red-green `TypeEnv` pipeline.
 fn program_needs_whole_program_lowering(prog: &Program) -> bool {
     for item in &prog.items {
         match item {
             Item::Mod(m) if m.items.is_some() => return true,
-            Item::Trait(_) | Item::Impl(_) => return true,
+            Item::Trait(t) => {
+                if !t.generics.is_empty()
+                    || t.methods.iter().any(|m| {
+                        !m.sig.generics.is_empty()
+                            || m.default_body
+                                .as_ref()
+                                .is_some_and(block_needs_whole_program_lowering)
+                    })
+                {
+                    return true;
+                }
+            }
+            Item::Impl(imp) => {
+                if !imp.generics.is_empty()
+                    || matches!(imp.target_type.kind, TypeExprKind::Generic { .. })
+                    || imp
+                        .trait_ref
+                        .as_ref()
+                        .is_some_and(|tr| matches!(tr.kind, TypeExprKind::Generic { .. }))
+                    || imp.methods.iter().any(|m| {
+                        !m.generics.is_empty() || block_needs_whole_program_lowering(&m.body)
+                    })
+                {
+                    return true;
+                }
+            }
             Item::Struct(s) if !s.generics.is_empty() => return true,
             Item::Enum(e) if !e.generics.is_empty() => return true,
             Item::Function(f) => {
@@ -583,14 +608,332 @@ fn cached_fn_sig_from_def(f: &FnDef) -> CachedFnSig {
     }
 }
 
+fn record_callee_runtime_hints(callee: &str, summary: &mut CachedCapabilitySummary) {
+    if callee.starts_with("sys_") {
+        summary.uses_sys_intrinsics = true;
+        summary.uses_rt_bridge = true;
+    } else if callee.starts_with("sync_") || callee.starts_with("task_rt_") {
+        summary.uses_sync_intrinsics = true;
+    } else if callee.starts_with("mem_") {
+        summary.uses_mem_intrinsics = true;
+        summary.uses_rt_bridge = true;
+    } else if callee.starts_with("eco_") {
+        summary.uses_eco_intrinsics = true;
+    } else if callee.starts_with("ichor_rt_") {
+        summary.uses_rt_bridge = true;
+    }
+}
+
+fn collect_cap_summary_in_expr(
+    expr: &Expr,
+    summary: &mut CachedCapabilitySummary,
+    fn_callees: &mut Option<&mut Vec<String>>,
+) {
+    match &expr.kind {
+        ExprKind::UnsafeBlock(block) => {
+            summary
+                .unsafe_uses
+                .push(("use an `unsafe` block".to_string(), expr.span));
+            collect_cap_summary_in_block(block, summary, fn_callees);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            summary.call_sites.push((callee.clone(), expr.span));
+            record_callee_runtime_hints(callee, summary);
+            if let Some(callees) = fn_callees.as_deref_mut() {
+                callees.push(callee.clone());
+            }
+            for a in args {
+                collect_cap_summary_in_expr(a, summary, fn_callees);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_cap_summary_in_expr(callee, summary, fn_callees);
+            for a in args {
+                collect_cap_summary_in_expr(a, summary, fn_callees);
+            }
+        }
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => {}
+            EnumVariantInit::Tuple(es) => {
+                for e in es {
+                    collect_cap_summary_in_expr(e, summary, fn_callees);
+                }
+            }
+            EnumVariantInit::Struct(fs) => {
+                for (_, v) in fs {
+                    collect_cap_summary_in_expr(v, summary, fn_callees);
+                }
+            }
+        },
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            collect_cap_summary_in_expr(lhs, summary, fn_callees);
+            collect_cap_summary_in_expr(rhs, summary, fn_callees);
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            if matches!(ty.kind, TypeExprKind::RawPtr { .. }) {
+                summary
+                    .unsafe_uses
+                    .push(("cast to a raw pointer type".to_string(), expr.span));
+            }
+            collect_cap_summary_in_expr(inner, summary, fn_callees);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Borrow { expr: inner, .. }
+        | ExprKind::Deref(inner)
+        | ExprKind::FieldAccess { base: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::Move(inner)
+        | ExprKind::MutArg(inner)
+        | ExprKind::TryOp(inner)
+        | ExprKind::TupleIndex { base: inner, .. }
+        | ExprKind::Closure { body: inner, .. } => {
+            collect_cap_summary_in_expr(inner, summary, fn_callees);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_cap_summary_in_expr(v, summary, fn_callees);
+            }
+        }
+        ExprKind::ArrayLit(elems)
+        | ExprKind::SimdAssociatedCall { args: elems, .. }
+        | ExprKind::StringInterp { exprs: elems, .. }
+        | ExprKind::Tuple(elems)
+        | ExprKind::PathCall { args: elems, .. } => {
+            for e in elems {
+                collect_cap_summary_in_expr(e, summary, fn_callees);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_cap_summary_in_expr(receiver, summary, fn_callees);
+            for a in args {
+                collect_cap_summary_in_expr(a, summary, fn_callees);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_cap_summary_in_expr(scrutinee, summary, fn_callees);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_cap_summary_in_expr(g, summary, fn_callees);
+                }
+                collect_cap_summary_in_expr(&arm.body, summary, fn_callees);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_cap_summary_in_expr(cond, summary, fn_callees);
+            collect_cap_summary_in_block(then_block, summary, fn_callees);
+            if let Some(eb) = else_branch {
+                collect_cap_summary_in_expr(eb, summary, fn_callees);
+            }
+        }
+        ExprKind::LoopExpr(block) | ExprKind::BlockExpr(block) => {
+            collect_cap_summary_in_block(block, summary, fn_callees);
+        }
+        ExprKind::TryCatch {
+            try_block,
+            catch_block,
+            ..
+        } => {
+            collect_cap_summary_in_block(try_block, summary, fn_callees);
+            collect_cap_summary_in_block(catch_block, summary, fn_callees);
+        }
+        ExprKind::Provide { bindings, body } => {
+            for (_, e) in bindings {
+                collect_cap_summary_in_expr(e, summary, fn_callees);
+            }
+            collect_cap_summary_in_block(body, summary, fn_callees);
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::PathExpr(_)
+        | ExprKind::Error => {}
+    }
+}
+
+fn collect_cap_summary_in_stmt(
+    stmt: &Stmt,
+    summary: &mut CachedCapabilitySummary,
+    fn_callees: &mut Option<&mut Vec<String>>,
+) {
+    match &stmt.kind {
+        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+            collect_cap_summary_in_expr(init, summary, fn_callees);
+        }
+        StmtKind::Assign { target, value } => {
+            collect_cap_summary_in_expr(target, summary, fn_callees);
+            collect_cap_summary_in_expr(value, summary, fn_callees);
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Expr(e) | StmtKind::BreakVal(Some(e)) => {
+            collect_cap_summary_in_expr(e, summary, fn_callees);
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::BreakVal(None)
+        | StmtKind::Continue
+        | StmtKind::Error => {}
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_cap_summary_in_expr(cond, summary, fn_callees);
+            collect_cap_summary_in_block(then_block, summary, fn_callees);
+            if let Some(eb) = else_block {
+                collect_cap_summary_in_block(eb, summary, fn_callees);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_cap_summary_in_expr(cond, summary, fn_callees);
+            collect_cap_summary_in_block(body, summary, fn_callees);
+        }
+        StmtKind::For { iter, body, .. } => {
+            collect_cap_summary_in_expr(iter, summary, fn_callees);
+            collect_cap_summary_in_block(body, summary, fn_callees);
+        }
+        StmtKind::Loop { body } | StmtKind::Scope { body } => {
+            collect_cap_summary_in_block(body, summary, fn_callees);
+        }
+    }
+}
+
+fn collect_cap_summary_in_block(
+    block: &Block,
+    summary: &mut CachedCapabilitySummary,
+    fn_callees: &mut Option<&mut Vec<String>>,
+) {
+    for stmt in &block.stmts {
+        collect_cap_summary_in_stmt(stmt, summary, fn_callees);
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_cap_summary_in_expr(tail, summary, fn_callees);
+    }
+}
+
+fn collect_cap_summary_in_item(item: &Item, summary: &mut CachedCapabilitySummary) {
+    match item {
+        Item::Function(f) => {
+            if f.is_unsafe {
+                // SAFETY-REVIEW: capability summary metadata string enforcing E0501 unsafe gate
+                summary
+                    .unsafe_uses
+                    .push((format!("declare `unsafe fn {}`", f.name), f.span));
+            }
+            let mut callees = Vec::new();
+            collect_cap_summary_in_block(&f.body, summary, &mut Some(&mut callees));
+            if !callees.is_empty() {
+                summary.fn_call_edges.push((f.name.clone(), callees));
+            }
+        }
+        Item::ExternFn(ef) => {
+            if ef.name.starts_with("ichor_rt_") {
+                summary.uses_rt_bridge = true;
+            }
+        }
+        Item::Static(st) => {
+            if st.mutable {
+                summary
+                    .unsafe_uses
+                    .push((format!("declare `static mut {}`", st.name), st.span));
+            }
+            collect_cap_summary_in_expr(&st.init, summary, &mut None);
+        }
+        Item::TraitImpl(ti) => {
+            if ti.is_unsafe {
+                summary.unsafe_uses.push((
+                    format!("declare `unsafe impl {} for {}`", ti.trait_kind, ti.target_type),
+                    ti.span,
+                ));
+            }
+        }
+        Item::Const(c) => {
+            collect_cap_summary_in_expr(&c.init, summary, &mut None);
+        }
+        Item::Mod(m) => {
+            if let Some(items) = &m.items {
+                for sub in items {
+                    collect_cap_summary_in_item(sub, summary);
+                }
+            }
+        }
+        Item::Impl(imp) => {
+            for m in &imp.methods {
+                if m.is_unsafe {
+                    // SAFETY-REVIEW: capability summary metadata string enforcing E0501 unsafe gate
+                    summary
+                        .unsafe_uses
+                        .push((format!("declare `unsafe fn {}`", m.name), m.span));
+                }
+                collect_cap_summary_in_block(&m.body, summary, &mut None);
+            }
+        }
+        Item::Struct(_)
+        | Item::Import(_)
+        | Item::Enum(_)
+        | Item::TypeAlias(_)
+        | Item::Trait(_)
+        | Item::Effect(_) => {}
+    }
+}
+
+fn extract_capability_summary(prog: &Program) -> CachedCapabilitySummary {
+    let mut summary = CachedCapabilitySummary::default();
+    for item in &prog.items {
+        collect_cap_summary_in_item(item, &mut summary);
+    }
+    summary
+}
+
+const IMPL_METHOD_KEY_PREFIX: &str = "__impl#";
+
+fn encode_impl_method_key(impl_idx: usize, method_name: &str) -> String {
+    format!("{}{}::{}", IMPL_METHOD_KEY_PREFIX, impl_idx, method_name)
+}
+
+fn find_impl_method_by_key<'a>(prog: &'a Program, key: &str) -> Option<(&'a ImplDef, &'a FnDef)> {
+    let rest = key.strip_prefix(IMPL_METHOD_KEY_PREFIX)?;
+    let (idx_str, method_name) = rest.split_once("::")?;
+    let target_idx: usize = idx_str.parse().ok()?;
+    let mut impl_idx = 0usize;
+    for item in &prog.items {
+        if let Item::Impl(imp) = item {
+            if impl_idx == target_idx {
+                let method = imp.methods.iter().find(|m| m.name == method_name)?;
+                return Some((imp, method));
+            }
+            impl_idx += 1;
+        }
+    }
+    None
+}
+
 fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<String>, bool) {
     let mut sig = CachedModuleSignature {
         uses_normative: program_uses_normative_features(prog),
         needs_lowering: program_needs_whole_program_lowering(prog),
+        cap_summary: extract_capability_summary(prog),
         ..CachedModuleSignature::default()
     };
     let mut fn_names = Vec::new();
     let mut has_statics = false;
+    let mut impl_idx = 0usize;
 
     for item in &prog.items {
         match item {
@@ -613,15 +956,21 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                     .collect(),
                 span: t.span,
             }),
-            Item::Impl(imp) => sig.impls.push(CachedImplSig {
-                is_unsafe: imp.is_unsafe,
-                generics: imp.generics.clone(),
-                trait_ref: imp.trait_ref.clone(),
-                target_type: imp.target_type.clone(),
-                assoc_types: imp.assoc_types.clone(),
-                methods: imp.methods.iter().map(cached_fn_sig_from_def).collect(),
-                span: imp.span,
-            }),
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    fn_names.push(encode_impl_method_key(impl_idx, &m.name));
+                }
+                impl_idx += 1;
+                sig.impls.push(CachedImplSig {
+                    is_unsafe: imp.is_unsafe,
+                    generics: imp.generics.clone(),
+                    trait_ref: imp.trait_ref.clone(),
+                    target_type: imp.target_type.clone(),
+                    assoc_types: imp.assoc_types.clone(),
+                    methods: imp.methods.iter().map(cached_fn_sig_from_def).collect(),
+                    span: imp.span,
+                });
+            }
             Item::Effect(ef) => sig.effects.push(ef.clone()),
             Item::Const(c) => {
                 has_statics = true;
@@ -1420,7 +1769,7 @@ fn resolve_symbols_from_signatures(
                     Err(e) => errors.push(e.with_file(file.clone())),
                 }
             }
-            let return_type = match &f.return_type {
+            let mut return_type = match &f.return_type {
                 Some(rt) => match ichor_typeck::resolve_type_expr_in_ctx(
                     rt, &structs, &env, &tparams, None, None,
                 ) {
@@ -1442,7 +1791,17 @@ fn resolve_symbols_from_signatures(
                         Err(e) => errors.push(e.with_file(file.clone())),
                     }
                 }
-                env.fn_fails.insert(f.name.clone(), fail_tys);
+                let canonical = ichor_typeck::canonicalize_fail_types(&fail_tys);
+                if !canonical.is_empty() {
+                    return_type = ichor_typeck::synthesize_fails_result_enum(
+                        &return_type,
+                        &canonical,
+                        &mut env.enums,
+                        &mut env.fails_result_enums,
+                        f.span,
+                    );
+                }
+                env.fn_fails.insert(f.name.clone(), canonical);
             }
             if !f.needs.is_empty() {
                 env.fn_needs.insert(
@@ -1741,7 +2100,7 @@ fn resolve_symbols_from_signatures(
                                     Diagnostic::error(
                                         "E0246",
                                         format!(
-                                            "missing required method `{}` in `impl {} for {}`",
+                                            "missing method `{}` in `impl {} for {}`",
                                             tm.sig.name, tname, target_name
                                         ),
                                         imp.span,
@@ -1753,6 +2112,7 @@ fn resolve_symbols_from_signatures(
                     }
                 }
             }
+            let mut collected_impl_methods: Vec<(String, String, FnSig, Span)> = Vec::new();
             for m in &imp.methods {
                 let mut m_tparams = impl_tparams.clone();
                 for g in &m.generics {
@@ -1775,7 +2135,7 @@ fn resolve_symbols_from_signatures(
                         Err(e) => errors.push(e.with_file(file.clone())),
                     }
                 }
-                let return_type = match &m.return_type {
+                let mut return_type = match &m.return_type {
                     Some(rt) => match ichor_typeck::resolve_type_expr_in_ctx(
                         rt,
                         &structs,
@@ -1792,21 +2152,94 @@ fn resolve_symbols_from_signatures(
                     },
                     None => Type::Unit,
                 };
-                env.impl_methods.insert(
-                    (target_name.clone(), m.name.clone()),
-                    FnSig {
-                        name: m.name.clone(),
-                        is_unsafe: m.is_unsafe,
-                        is_extern: false,
-                        extern_abi: None,
-                        is_async: m.is_async,
-                        params,
-                        return_type,
-                        multiversion: None,
-                        fast_math: false,
-                        span: m.span,
-                    },
-                );
+                if !m.fails.is_empty() {
+                    let mut fail_tys = Vec::new();
+                    for ft in &m.fails {
+                        match ichor_typeck::resolve_type_expr_in_ctx(
+                            ft,
+                            &structs,
+                            &env,
+                            &m_tparams,
+                            Some(&self_ty),
+                            Some(&assoc_map),
+                        ) {
+                            Ok(ty) => fail_tys.push(ty),
+                            Err(e) => errors.push(e.with_file(file.clone())),
+                        }
+                    }
+                    let canonical = ichor_typeck::canonicalize_fail_types(&fail_tys);
+                    if !canonical.is_empty() {
+                        return_type = ichor_typeck::synthesize_fails_result_enum(
+                            &return_type,
+                            &canonical,
+                            &mut env.enums,
+                            &mut env.fails_result_enums,
+                            m.span,
+                        );
+                    }
+                    env.impl_method_fails
+                        .insert((target_name.clone(), m.name.clone()), canonical);
+                }
+                let method_fn_sig = FnSig {
+                    name: m.name.clone(),
+                    is_unsafe: m.is_unsafe,
+                    is_extern: false,
+                    extern_abi: None,
+                    is_async: m.is_async,
+                    params,
+                    return_type,
+                    multiversion: None,
+                    fast_math: false,
+                    span: m.span,
+                };
+                let mangled = format!("__impl_{}_{}", target_name, m.name);
+                collected_impl_methods.push((
+                    m.name.clone(),
+                    mangled,
+                    method_fn_sig.clone(),
+                    m.span,
+                ));
+                env.impl_methods
+                    .insert((target_name.clone(), m.name.clone()), method_fn_sig);
+            }
+            if let Some(tref) = &imp.trait_ref {
+                if let Some(eff_name) = extract_type_expr_name(tref) {
+                    if env.effects.contains_key(&eff_name) {
+                        let mut eff_subst = HashMap::new();
+                        if let TypeExprKind::Generic { args, .. } = &tref.kind {
+                            if let Some(eff_info) = env.effects.get(&eff_name) {
+                                for (gp, arg) in eff_info.generics.iter().zip(args.iter()) {
+                                    if let TypeArg::Type(te) = arg {
+                                        if let Ok(resolved) = ichor_typeck::resolve_type_expr_in_ctx(
+                                            te,
+                                            &structs,
+                                            &env,
+                                            &impl_tparams,
+                                            None,
+                                            None,
+                                        ) {
+                                            eff_subst.insert(gp.clone(), resolved);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut eff_errs = Vec::new();
+                        ichor_typeck::validate_and_record_effect_impl(
+                            &target_name,
+                            &eff_name,
+                            &eff_subst,
+                            &collected_impl_methods,
+                            imp.span,
+                            &mut env,
+                            &mut eff_errs,
+                            true,
+                        );
+                        for e in eff_errs {
+                            errors.push(e.with_file(file.clone()));
+                        }
+                    }
+                }
             }
         }
 
@@ -2371,11 +2804,33 @@ impl IncrementalFrontend {
         ids
     }
 
+    /// Returns `true` if `mod_id` uses normative language features.
+    pub fn module_uses_normative(&self, mod_id: ModuleId) -> bool {
+        self.module_signatures
+            .with_val(mod_id, |s| s.uses_normative)
+            .or_else(|| self.module_uses_normative.get_cloned(mod_id))
+            .unwrap_or(false)
+    }
+
     /// Returns `true` if any module in `topo_order` uses normative language features.
     pub fn any_module_uses_normative(&self, topo_order: &[ModuleId]) -> bool {
-        topo_order
-            .iter()
-            .any(|&mid| self.module_uses_normative.get_cloned(mid).unwrap_or(false))
+        topo_order.iter().any(|&mid| self.module_uses_normative(mid))
+    }
+
+    /// Returns `true` if any module in `topo_order` requires whole-program AST lowering
+    /// (generic definitions/instantiations or inline `mod` blocks).
+    pub fn any_module_needs_lowering(&self, topo_order: &[ModuleId]) -> bool {
+        topo_order.iter().any(|&mid| {
+            self.module_signatures
+                .with_val(mid, |s| s.needs_lowering)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Returns the cached `CachedModuleSignature` (including `CachedCapabilitySummary`) for `mod_id`,
+    /// without parsing the module from disk.
+    pub fn module_signature(&self, mod_id: ModuleId) -> Option<CachedModuleSignature> {
+        self.module_signatures.get_cloned(mod_id)
     }
 
     fn snapshot_paths_and_sigs(
@@ -2427,14 +2882,38 @@ impl IncrementalFrontend {
                 }
             }
         }
+        let env_opt: Option<TypeEnv> = if !missing.is_empty() {
+            Some(TypeEnv {
+                enums: typed.enums.clone(),
+                effects: typed.effects.clone(),
+                effect_impls: typed.effect_impls.clone(),
+                fn_needs: typed.fn_needs.clone(),
+                fn_fails: typed.fn_fails.clone(),
+                fails_result_enums: typed.fails_result_enums.clone(),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
         for f in missing {
-            let (et, _) = ichor_typeck::check_single_fn(
-                f,
-                &typed.structs,
-                &typed.functions,
-                &typed.statics,
-                &typed.trait_impls,
-            );
+            let (et, _) = if let Some(ref env) = env_opt {
+                ichor_typeck::check_single_fn_with_env(
+                    f,
+                    &typed.structs,
+                    &typed.functions,
+                    &typed.statics,
+                    &typed.trait_impls,
+                    env,
+                )
+            } else {
+                ichor_typeck::check_single_fn(
+                    f,
+                    &typed.structs,
+                    &typed.functions,
+                    &typed.statics,
+                    &typed.trait_impls,
+                )
+            };
             combined.extend(et);
         }
         combined
@@ -2866,10 +3345,10 @@ impl IncrementalFrontend {
         lex_us: Option<&AtomicU64>,
         parse_us: Option<&AtomicU64>,
     ) -> Option<Arc<Program>> {
-        self.ensure_parsed_ast_calls.fetch_add(1, Ordering::Relaxed);
         if let Some(ast) = self.parsed_asts.get_cloned(mod_id) {
             return Some(ast);
         }
+        self.ensure_parsed_ast_calls.fetch_add(1, Ordering::Relaxed);
         let file_str = self.module_path(mod_id);
         let src = self.read_source(Path::new(&file_str)).ok()?;
         let t_lex = Instant::now();
@@ -2917,6 +3396,9 @@ impl IncrementalFrontend {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
             let ast = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us));
             if let Some(prog) = ast {
+                if let Some((_, method)) = find_impl_method_by_key(&prog, fn_name) {
+                    return Ok((fingerprint_fn_body(method), method.span.start));
+                }
                 for item in &prog.items {
                     if let Item::Function(f) = item {
                         if f.name == fn_name {
@@ -2996,23 +3478,39 @@ impl IncrementalFrontend {
             let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
                 return Ok(Vec::new());
             };
-            let Some(fn_def) = prog.items.iter().find_map(|it| match it {
-                Item::Function(f) if f.name == fn_name => Some(f),
-                _ => None,
-            }) else {
-                return Ok(Vec::new());
-            };
-
-            let t_tc = Instant::now();
-            let (expr_types, tc_errs) = ichor_typeck::check_single_fn_with_env(
-                fn_def,
-                &symbols_arc.typed.structs,
-                &symbols_arc.typed.functions,
-                &symbols_arc.typed.statics,
-                &symbols_arc.typed.trait_impls,
-                &symbols_arc.env,
-            );
-            typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let (fn_def, expr_types, tc_errs) =
+                if let Some((imp, method)) = find_impl_method_by_key(&prog, fn_name) {
+                    let t_tc = Instant::now();
+                    let (et, errs) = ichor_typeck::check_single_impl_method_with_env(
+                        imp,
+                        method,
+                        &symbols_arc.typed.structs,
+                        &symbols_arc.typed.functions,
+                        &symbols_arc.typed.statics,
+                        &symbols_arc.typed.trait_impls,
+                        &symbols_arc.env,
+                    );
+                    typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    (method, et, errs)
+                } else {
+                    let Some(fn_def) = prog.items.iter().find_map(|it| match it {
+                        Item::Function(f) if f.name == fn_name => Some(f),
+                        _ => None,
+                    }) else {
+                        return Ok(Vec::new());
+                    };
+                    let t_tc = Instant::now();
+                    let (et, errs) = ichor_typeck::check_single_fn_with_env(
+                        fn_def,
+                        &symbols_arc.typed.structs,
+                        &symbols_arc.typed.functions,
+                        &symbols_arc.typed.statics,
+                        &symbols_arc.typed.trait_impls,
+                        &symbols_arc.env,
+                    );
+                    typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    (fn_def, et, errs)
+                };
 
             let t_bc = Instant::now();
             let bc_errs = ichor_borrowck::check_single_fn_borrows_with_expr_types(

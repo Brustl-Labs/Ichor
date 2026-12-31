@@ -284,6 +284,58 @@ pub fn build_std_capability_summary<'a>(
     summary
 }
 
+/// Computes the transitive `HostCapability` requirements for every loaded `std` function
+/// directly from cached per-function call edges `(fn_name, direct_callees)` without requiring
+/// parsed ASTs of green `std` modules.
+pub fn build_std_capability_summary_from_edges<'a>(
+    std_fn_edges: impl IntoIterator<Item = (&'a str, &'a [String])>,
+) -> BTreeMap<String, BTreeSet<HostCapability>> {
+    let entries: Vec<(&'a str, &'a [String])> = std_fn_edges.into_iter().collect();
+    let std_fn_names: HashSet<&str> = entries.iter().map(|(name, _)| *name).collect();
+
+    let mut summary: BTreeMap<String, BTreeSet<HostCapability>> = BTreeMap::new();
+    let mut call_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (fn_name, raw_callees) in entries {
+        let caps_entry = summary.entry(fn_name.to_string()).or_default();
+        let edges_entry = call_edges.entry(fn_name.to_string()).or_default();
+
+        for callee in raw_callees {
+            if let Some(cap) = intrinsic_required_capability(callee) {
+                caps_entry.insert(cap);
+            }
+            if std_fn_names.contains(callee.as_str()) && callee.as_str() != fn_name {
+                edges_entry.insert(callee.clone());
+            }
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (fn_name, callees) in &call_edges {
+            let mut to_add: Vec<HostCapability> = Vec::new();
+            for callee in callees {
+                if let Some(callee_caps) = summary.get(callee) {
+                    let current = summary.get(fn_name);
+                    for &cap in callee_caps {
+                        if !current.is_some_and(|s| s.contains(&cap)) {
+                            to_add.push(cap);
+                        }
+                    }
+                }
+            }
+            if !to_add.is_empty() {
+                summary.entry(fn_name.clone()).or_default().extend(to_add);
+                changed = true;
+            }
+        }
+    }
+
+    summary.retain(|_, caps| !caps.is_empty());
+    summary
+}
+
 fn collect_callees_in_block<'a>(block: &'a Block, out: &mut Vec<&'a str>) {
     for stmt in &block.stmts {
         collect_callees_in_stmt(stmt, out);
@@ -628,6 +680,46 @@ pub fn check_item_capabilities_with_summary(
         diags,
     };
     checker.check_item(item);
+}
+
+/// Checks a module's cached capability summary (`extern` declarations, `unsafe` uses, and direct
+/// call sites) against `pkg.granted` capabilities without parsing the module's AST.
+#[allow(clippy::too_many_arguments)]
+pub fn check_module_capability_summary(
+    extern_fns: &[(String, Span)],
+    unsafe_uses: &[(String, Span)],
+    call_sites: &[(String, Span)],
+    pkg: &ResolvedPackage,
+    file_path: &str,
+    extern_fn_names: &HashSet<String>,
+    std_fn_caps: &BTreeMap<String, BTreeSet<HostCapability>>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut checker = ItemCapChecker {
+        pkg,
+        file_path,
+        extern_fn_names,
+        std_fn_caps,
+        diags,
+    };
+    for (name, span) in extern_fns {
+        checker.emit_ffi_denied(&format!("declare `extern fn {}`", name), *span);
+    }
+    for (action, span) in unsafe_uses {
+        checker.emit_unsafe_denied(action, *span);
+    }
+    for (callee, span) in call_sites {
+        if checker.extern_fn_names.contains(callee) {
+            checker.emit_ffi_denied(&format!("call extern FFI function `{}`", callee), *span);
+        }
+        if let Some(cap) = intrinsic_required_capability(callee) {
+            checker.emit_host_cap_denied(cap, callee, *span, false);
+        } else if let Some(caps) = checker.std_fn_caps.get(callee) {
+            for &cap in caps {
+                checker.emit_host_cap_denied(cap, callee, *span, true);
+            }
+        }
+    }
 }
 
 struct ItemCapChecker<'a> {

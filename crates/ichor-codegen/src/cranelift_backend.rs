@@ -1488,6 +1488,29 @@ pub fn link_objects_via_cranelift_with_eco_options_and_sanitizer(
     link_options: &crate::LinkOptions,
     sanitizer: crate::SanitizerMode,
 ) -> Result<u128, Diagnostic> {
+    link_objects_via_cranelift_with_runtimes(
+        obj_paths,
+        output_path,
+        resolved_linker,
+        None,
+        eco_static_lib,
+        false,
+        link_options,
+        sanitizer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn link_objects_via_cranelift_with_runtimes(
+    obj_paths: &[PathBuf],
+    output_path: &Path,
+    resolved_linker: &crate::linker::ResolvedLinker,
+    c_rt_obj: Option<&Path>,
+    eco_static_lib: Option<&Path>,
+    needs_pthread: bool,
+    link_options: &crate::LinkOptions,
+    sanitizer: crate::SanitizerMode,
+) -> Result<u128, Diagnostic> {
     let rt_obj = ensure_runtime_shim_object()?;
 
     let link_start = std::time::Instant::now();
@@ -1502,12 +1525,19 @@ pub fn link_objects_via_cranelift_with_eco_options_and_sanitizer(
         cmd.arg(obj);
     }
     cmd.arg(&rt_obj);
+    if let Some(crt) = c_rt_obj {
+        cmd.arg(crt);
+    }
     if let Some(eco_lib) = eco_static_lib {
         cmd.arg(eco_lib);
         for flag in resolved_linker.build_eco_link_args() {
             cmd.arg(flag);
         }
     }
+    if needs_pthread {
+        cmd.arg("-pthread");
+    }
+    cmd.arg("-lm");
     for flag in sanitizer.link_flags() {
         cmd.arg(flag);
     }

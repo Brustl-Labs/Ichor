@@ -1713,34 +1713,124 @@ impl<'a> MirBuilder<'a> {
                     self.register_droppable_local(lid, &ty, scope_idx);
                 }
             }
-            StmtKind::For { iter, body, .. } => {
-                self.lower_expr(iter);
-                let cond_bb = self.new_block();
-                let body_bb = self.new_block();
-                let exit_bb = self.new_block();
-                self.blocks[cond_bb].is_loop_header = true;
-                self.terminate(Terminator::Goto(cond_bb));
+            StmtKind::For { pat, iter, body } => {
+                if let ExprKind::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = &iter.kind
+                {
+                    let start_op = self.lower_expr(start);
+                    let end_op = self.lower_expr(end);
+                    let idx_ty = self
+                        .typed
+                        .expr_types
+                        .get(&start.key())
+                        .cloned()
+                        .unwrap_or(Type::I64);
+                    let idx_lid = self.alloc_temp(idx_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(idx_lid),
+                        Rvalue::Use(start_op),
+                    ));
+                    let end_lid = self.alloc_temp(idx_ty.clone());
+                    self.push_stmt(MirStmt::Assign(Place::Local(end_lid), Rvalue::Use(end_op)));
 
-                self.current_bb = cond_bb;
-                self.terminate(Terminator::Branch {
-                    cond: Operand::ConstBool(false),
-                    then_bb: body_bb,
-                    else_bb: exit_bb,
-                });
+                    self.scopes.push(HashMap::new());
+                    if let ichor_ast::PatternKind::Binding { name, .. } = &pat.kind {
+                        if let Some(scope) = self.scopes.last_mut() {
+                            scope.insert(name.clone(), idx_lid);
+                        }
+                    }
 
-                self.loop_stack.push(LoopTargets {
-                    continue_bb: cond_bb,
-                    break_bb: exit_bb,
-                    scope_depth: self.scope_drops.len(),
-                });
-                self.current_bb = body_bb;
-                self.lower_block(body);
-                if !self.is_current_terminated() {
-                    self.blocks[self.current_bb].loop_latch_target = Some(cond_bb);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let step_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.blocks[cond_bb].is_loop_header = true;
                     self.terminate(Terminator::Goto(cond_bb));
+
+                    self.current_bb = cond_bb;
+                    let cmp_op = if *inclusive {
+                        BinaryOp::Le
+                    } else {
+                        BinaryOp::Lt
+                    };
+                    let cond_lid = self.alloc_temp(Type::Bool);
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(cond_lid),
+                        Rvalue::Binary(
+                            cmp_op,
+                            Operand::Copy(Place::Local(idx_lid)),
+                            Operand::Copy(Place::Local(end_lid)),
+                        ),
+                    ));
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(cond_lid)),
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+
+                    self.loop_stack.push(LoopTargets {
+                        continue_bb: step_bb,
+                        break_bb: exit_bb,
+                        scope_depth: self.scope_drops.len(),
+                    });
+                    self.current_bb = body_bb;
+                    self.lower_block(body);
+                    if !self.is_current_terminated() {
+                        self.terminate(Terminator::Goto(step_bb));
+                    }
+                    self.loop_stack.pop();
+
+                    self.current_bb = step_bb;
+                    let next_lid = self.alloc_temp(idx_ty.clone());
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(next_lid),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Copy(Place::Local(idx_lid)),
+                            Operand::ConstInt(1, idx_ty),
+                        ),
+                    ));
+                    self.push_stmt(MirStmt::Assign(
+                        Place::Local(idx_lid),
+                        Rvalue::Use(Operand::Copy(Place::Local(next_lid))),
+                    ));
+                    self.blocks[step_bb].loop_latch_target = Some(cond_bb);
+                    self.terminate(Terminator::Goto(cond_bb));
+
+                    self.scopes.pop();
+                    self.current_bb = exit_bb;
+                } else {
+                    self.lower_expr(iter);
+                    let cond_bb = self.new_block();
+                    let body_bb = self.new_block();
+                    let exit_bb = self.new_block();
+                    self.blocks[cond_bb].is_loop_header = true;
+                    self.terminate(Terminator::Goto(cond_bb));
+
+                    self.current_bb = cond_bb;
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::ConstBool(false),
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+
+                    self.loop_stack.push(LoopTargets {
+                        continue_bb: cond_bb,
+                        break_bb: exit_bb,
+                        scope_depth: self.scope_drops.len(),
+                    });
+                    self.current_bb = body_bb;
+                    self.lower_block(body);
+                    if !self.is_current_terminated() {
+                        self.blocks[self.current_bb].loop_latch_target = Some(cond_bb);
+                        self.terminate(Terminator::Goto(cond_bb));
+                    }
+                    self.loop_stack.pop();
+                    self.current_bb = exit_bb;
                 }
-                self.loop_stack.pop();
-                self.current_bb = exit_bb;
             }
             StmtKind::Loop { body, .. } => {
                 let body_bb = self.new_block();
@@ -2890,6 +2980,17 @@ impl<'a> MirBuilder<'a> {
                             }
                             Operand::Move(lid)
                         };
+                    }
+                } else if segs.len() >= 2 {
+                    let enum_name = &segs[segs.len() - 2];
+                    let var_name = &segs[segs.len() - 1];
+                    if self
+                        .typed
+                        .enums
+                        .get(enum_name)
+                        .is_some_and(|ei| ei.variants.iter().any(|v| v.name == *var_name))
+                    {
+                        return self.build_enum_value(enum_name, var_name, Vec::new());
                     }
                 }
                 Operand::ConstInt(0, ty)

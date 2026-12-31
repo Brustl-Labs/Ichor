@@ -1267,7 +1267,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
             found: 1,
         }
     );
-    assert_eq!(CACHE_FORMAT_VERSION, 4);
+    assert_eq!(CACHE_FORMAT_VERSION, 5);
 
     // Incremental check must fall back cleanly without panicking or stale hits
     let out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
@@ -1599,6 +1599,513 @@ fn incremental_cranelift_builds_stay_bounded_with_prune_cache_dir() {
     assert!(
         cache_dir.join(CACHE_FILENAME).exists(),
         "query-cache.bin must survive pruning"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forty_module_string_literal_hybrid_dev_build_caches_39_modules_and_saves_query_cache() {
+    let dir = make_temp_dir("40m_hybrid_str_dev");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_40m_str");
+
+    // Generate 40 modules (m0..m39) with 15 functions each (600 functions total).
+    // m0..m38 are Cranelift-compatible; m39 contains a string literal (compiled via C).
+    let mut imports = Vec::new();
+    let mut calls = Vec::new();
+    for m in 0..40usize {
+        let mut src = String::new();
+        if m == 39 {
+            for f in 0..14usize {
+                src.push_str(&format!(
+                    "fn m{m}_f{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+                    m + f
+                ));
+            }
+            src.push_str(
+                "fn m39_f14(x: i64) -> i64 {\n\
+                 \tprintln(\"hello_v1\");\n\
+                 \treturn x + 53;\n\
+                 }\n",
+            );
+        } else {
+            for f in 0..15usize {
+                src.push_str(&format!(
+                    "fn m{m}_f{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+                    m + f
+                ));
+            }
+        }
+        std::fs::write(dir.join(format!("m{m}.ichor")), src).unwrap();
+        imports.push(format!("import m{m};"));
+        calls.push(format!("    acc = acc + m{m}_f14(1);"));
+    }
+
+    let main_f = dir.join("main.ichor");
+    std::fs::write(
+        &main_f,
+        format!(
+            "{}\nfn main() {{\n    let mut acc = 0;\n{}\n    println_i64(acc);\n}}\n",
+            imports.join("\n"),
+            calls.join("\n")
+        ),
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Cold build
+    let res1 = compile_file(&main_f, &opts).expect("cold 40m hybrid dev build should succeed");
+    assert!(
+        cache_dir.join(CACHE_FILENAME).exists(),
+        "query-cache.bin must be written on cold hybrid dev build"
+    );
+    let expected_sum: i64 = (0..40i64).map(|m| 1 + m + 14).sum();
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        format!("hello_v1\n{}", expected_sum)
+    );
+    assert_eq!(res1.timings.modules_cached, 0);
+    assert_eq!(res1.timings.modules_recompiled, 41);
+
+    // Edit one line inside m39.ichor's string-literal function
+    let mut m39_src = String::new();
+    for f in 0..14usize {
+        m39_src.push_str(&format!(
+            "fn m39_f{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+            39 + f
+        ));
+    }
+    m39_src.push_str(
+        "fn m39_f14(x: i64) -> i64 {\n\
+         \tprintln(\"hello_v2\");\n\
+         \treturn x + 153;\n\
+         }\n",
+    );
+    std::fs::write(dir.join("m39.ichor"), m39_src).unwrap();
+
+    // Warm build must reuse at least 39 cached modules (m0..m38 + main.ichor)
+    let res2 = compile_file(&main_f, &opts).expect("warm 40m hybrid dev build should succeed");
+    assert!(
+        cache_dir.join(CACHE_FILENAME).exists(),
+        "query-cache.bin must be persisted on warm hybrid dev build"
+    );
+    assert!(
+        res2.timings.modules_cached >= 39,
+        "expected at least 39 cached modules on single-line m39 edit, got cached={} recompiled={}",
+        res2.timings.modules_cached,
+        res2.timings.modules_recompiled
+    );
+    assert_eq!(
+        res2.timings.modules_recompiled, 1,
+        "expected only m39.ichor to be recompiled, got {}",
+        res2.timings.modules_recompiled
+    );
+    assert_eq!(
+        run_binary_stdout(&out_bin),
+        format!("hello_v2\n{}", expected_sum + 100)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hybrid_cranelift_and_c_objects_link_and_execute_across_normative_constructs() {
+    let dir = make_temp_dir("hybrid_clif_c_link");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_hybrid");
+
+    let math_f = dir.join("math_mod.ichor");
+    let str_f = dir.join("str_mod.ichor");
+    let enum_f = dir.join("enum_mod.ichor");
+    let main_f = dir.join("main.ichor");
+
+    // Pure Cranelift module
+    std::fs::write(
+        &math_f,
+        "fn add_mul(a: i64, b: i64) -> i64 { return (a + b) * 3; }\n",
+    )
+    .unwrap();
+
+    // Normative C-compiled module with string literal + for loop
+    std::fs::write(
+        &str_f,
+        "fn greet_and_sum(n: i64) -> i64 {\n\
+         \tprintln(\"hybrid_v1\");\n\
+         \tlet mut s = 0;\n\
+         \tfor i in 0..n {\n\
+         \t\ts = s + i;\n\
+         \t}\n\
+         \treturn s;\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Normative C-compiled module with enum + match
+    std::fs::write(
+        &enum_f,
+        "enum Mode { Fast, Safe }\n\
+         fn mode_bonus(flag: i64) -> i64 {\n\
+         \tlet m = if flag == 0 { Mode::Fast } else { Mode::Safe };\n\
+         \tmatch m {\n\
+         \t\tMode::Fast => { return 10; }\n\
+         \t\tMode::Safe => { return 20; }\n\
+         \t}\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Entry module calling both Cranelift and C modules
+    std::fs::write(
+        &main_f,
+        "import math_mod;\n\
+         import str_mod;\n\
+         import enum_mod;\n\
+         fn main() {\n\
+         \tlet a = add_mul(2, 5);\n\
+         \tlet b = greet_and_sum(5);\n\
+         \tlet c = mode_bonus(1);\n\
+         \tprintln_i64(a + b + c);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let res1 = compile_file(&main_f, &opts).expect("cold hybrid link build should succeed");
+    assert_eq!(res1.timings.modules_recompiled, 4);
+    // add_mul(2, 5) = 21, greet_and_sum(5) = 0+1+2+3+4 = 10, mode_bonus(1) = 20 => 51
+    assert_eq!(run_binary_stdout(&out_bin), "hybrid_v1\n51");
+
+    // Edit only str_mod.ichor; math_mod, enum_mod, and main must stay cached
+    std::fs::write(
+        &str_f,
+        "fn greet_and_sum(n: i64) -> i64 {\n\
+         \tprintln(\"hybrid_v2\");\n\
+         \tlet mut s = 100;\n\
+         \tfor i in 0..n {\n\
+         \t\ts = s + i;\n\
+         \t}\n\
+         \treturn s;\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res2 = compile_file(&main_f, &opts).expect("warm hybrid link build should succeed");
+    assert_eq!(res2.timings.modules_cached, 3);
+    assert_eq!(res2.timings.modules_recompiled, 1);
+    assert_eq!(run_binary_stdout(&out_bin), "hybrid_v2\n151");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forty_module_struct_and_impl_warm_check_reparses_only_edited_module() {
+    let dir = make_temp_dir("40m_struct_impl_check");
+    let cache_dir = dir.join(".ichor-cache");
+
+    let mut imports = Vec::new();
+    let mut calls = Vec::new();
+    for m in 0..39usize {
+        let mut src = String::new();
+        for f in 0..15usize {
+            src.push_str(&format!(
+                "fn m{m}_f{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+                m + f
+            ));
+        }
+        std::fs::write(dir.join(format!("m{m}.ichor")), src).unwrap();
+        imports.push(format!("import m{m};"));
+        calls.push(format!("    acc = acc + m{m}_f0(1);"));
+    }
+
+    // m39 defines a struct, a non-generic trait, and impl blocks
+    let m39_f = dir.join("m39.ichor");
+    std::fs::write(
+        &m39_f,
+        "trait Scorable {\n\
+         \tfn score(self) -> i64;\n\
+         }\n\
+         struct Metric {\n\
+         \tbase: i64,\n\
+         \tweight: i64,\n\
+         }\n\
+         impl Metric {\n\
+         \tfn doubled(self) -> i64 {\n\
+         \t\treturn self.base * 2;\n\
+         \t}\n\
+         }\n\
+         impl Scorable for Metric {\n\
+         \tfn score(self) -> i64 {\n\
+         \t\treturn self.base * self.weight;\n\
+         \t}\n\
+         }\n",
+    )
+    .unwrap();
+    imports.push("import m39;".to_string());
+
+    let main_f = dir.join("main.ichor");
+    std::fs::write(
+        &main_f,
+        format!(
+            "{}\nfn main() {{\n    let mut acc = 0;\n{}\n    let m = Metric {{ base: 3, weight: 7 }};\n    acc = acc + m.doubled() + m.score();\n    println_i64(acc);\n}}\n",
+            imports.join("\n"),
+            calls.join("\n")
+        ),
+    )
+    .unwrap();
+
+    // Cold check primes query-cache.bin
+    let out1 = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
+    assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+
+    // Edit only the method body in m39.ichor
+    std::fs::write(
+        &m39_f,
+        "trait Scorable {\n\
+         \tfn score(self) -> i64;\n\
+         }\n\
+         struct Metric {\n\
+         \tbase: i64,\n\
+         \tweight: i64,\n\
+         }\n\
+         impl Metric {\n\
+         \tfn doubled(self) -> i64 {\n\
+         \t\treturn self.base * 3;\n\
+         \t}\n\
+         }\n\
+         impl Scorable for Metric {\n\
+         \tfn score(self) -> i64 {\n\
+         \t\treturn self.base * self.weight + 1;\n\
+         \t}\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Warm check must load from disk cache and re-parse ONLY m39.ichor
+    let out2 = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
+    assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+    assert!(
+        out2.stats.disk_cache_loaded,
+        "warm check must load query-cache.bin"
+    );
+    assert_eq!(
+        out2.stats.reexecuted_parses().len(),
+        1,
+        "expected only 1 re-parsed module (m39.ichor), got {:?}",
+        out2.stats.reexecuted_parses()
+    );
+
+    // Also verify an error inside an impl method body is caught incrementally
+    std::fs::write(
+        &m39_f,
+        "trait Scorable {\n\
+         \tfn score(self) -> i64;\n\
+         }\n\
+         struct Metric {\n\
+         \tbase: i64,\n\
+         \tweight: i64,\n\
+         }\n\
+         impl Metric {\n\
+         \tfn doubled(self) -> i64 {\n\
+         \t\treturn true;\n\
+         \t}\n\
+         }\n\
+         impl Scorable for Metric {\n\
+         \tfn score(self) -> i64 {\n\
+         \t\treturn self.base * self.weight;\n\
+         \t}\n\
+         }\n",
+    )
+    .unwrap();
+
+    let out_err = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
+    assert!(
+        out_err.diagnostics.iter().any(|d| d.code == "E0203"),
+        "expected E0203 return type mismatch inside impl method body, got {:?}",
+        out_err.diagnostics
+    );
+    assert_eq!(
+        out_err.stats.reexecuted_parses().len(),
+        1,
+        "only m39.ichor should be re-parsed on impl method error edit"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_capability_check_uses_cached_summaries_without_parsing_green_modules() {
+    let dir = make_temp_dir("manifest_summary_caps");
+    let cache_dir = dir.join(".ichor-cache");
+    let src_dir = dir.join("src");
+    let dep_src_dir = dir.join("deps/ffi_dep/src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dep_src_dir).unwrap();
+
+    // Manifest with a third-party dependency granted NO ffi/unsafe capabilities
+    std::fs::write(
+        dir.join("ichor.toml"),
+        "[package]\nname = \"cap_demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nffi_dep = { path = \"deps/ffi_dep\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deps/ffi_dep/ichor.toml"),
+        "[package]\nname = \"ffi_dep\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // 4 clean helper modules + 1 dependency module with capability violations (unsafe + extern)
+    for i in 0..4usize {
+        std::fs::write(
+            src_dir.join(format!("h{i}.ichor")),
+            format!("fn h{i}_val(x: i64) -> i64 {{ return x + {i}; }}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dep_src_dir.join("lib.ichor"),
+        // SAFETY-REVIEW: negative Ichor test fixture verifying E0501/E0502 rejects ungranted dependency FFI/unsafe
+        "extern \"C\" fn c_exit(code: i32);\n\
+         pub fn run_bad() {\n\
+         \tunsafe { c_exit(0); }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let main_f = src_dir.join("main.ichor");
+    std::fs::write(
+        &main_f,
+        "import h0;\nimport h1;\nimport h2;\nimport h3;\nimport ffi_dep;\n\
+         fn main() {\n\
+         \tlet s = h0_val(1) + h1_val(2) + h2_val(3) + h3_val(4);\n\
+         \tprintln_i64(s);\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Step 1: With ffi_dep granted unsafe + ffi, verify warm check does NOT re-parse green modules.
+    std::fs::write(
+        dir.join("ichor.toml"),
+        "[package]\nname = \"cap_demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nffi_dep = { path = \"deps/ffi_dep\", unsafe = true, allow_ffi = true }\n",
+    )
+    .unwrap();
+    let (_t1, stats1) = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect("manifest check with granted capabilities should pass");
+    assert!(stats1.executed > 0);
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+
+    // Warm zero-change check must NOT re-parse any green module (parse_us == 0)
+    let (t2, stats2) = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect("warm manifest check with granted capabilities should pass");
+    assert!(stats2.disk_cache_loaded);
+    assert_eq!(
+        t2.parse_us, 0,
+        "green modules must not be parsed during warm manifest capability check"
+    );
+    assert!(
+        stats2.reexecuted_parses().is_empty(),
+        "expected zero re-executed parses on warm manifest check, got {:?}",
+        stats2.reexecuted_parses()
+    );
+
+    // Edit only h0.ichor: only h0.ichor is re-parsed; ffi_dep and h1..h3 stay green
+    std::fs::write(
+        src_dir.join("h0.ichor"),
+        "fn h0_val(x: i64) -> i64 { return x + 42; }\n",
+    )
+    .unwrap();
+    let (_t3, stats3) = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect("warm manifest check after clean helper edit should pass");
+    assert_eq!(
+        stats3.reexecuted_parses().len(),
+        1,
+        "expected only h0.ichor to be re-parsed, got {:?}",
+        stats3.reexecuted_parses()
+    );
+
+    // Step 2: Revoke ffi + unsafe in ichor.toml without touching any .ichor files.
+    // Warm cached check must report the exact same E0501/E0502 diagnostics from cached summaries!
+    std::fs::write(
+        dir.join("ichor.toml"),
+        "[package]\nname = \"cap_demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nffi_dep = { path = \"deps/ffi_dep\" }\n",
+    )
+    .unwrap();
+
+    let clean_errs = check_file_with_cache(&main_f, None, &CheckOptions::default())
+        .expect_err("uncached check without ffi/unsafe grants must fail");
+    let mut clean_codes: Vec<String> = clean_errs.iter().map(|d| d.code.to_string()).collect();
+    clean_codes.sort();
+    assert!(
+        clean_codes.iter().any(|c| c == "E0501" || c == "E0502"),
+        "expected capability diagnostics E0501/E0502, got {:?}",
+        clean_errs
+    );
+
+    let cached_errs = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
+        .expect_err("warm cached check without ffi/unsafe grants must fail");
+    let mut cached_codes: Vec<String> = cached_errs.iter().map(|d| d.code.to_string()).collect();
+    cached_codes.sort();
+    assert_eq!(
+        cached_codes, clean_codes,
+        "cached summary capability diagnostics must match clean check"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_dev_build_saves_query_cache_on_whole_program_fallback() {
+    let dir = make_temp_dir("dev_fallback_saves_cache");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_fallback");
+    let main_f = dir.join("main.ichor");
+
+    // Generic function forces whole-program lowering fallback in try_compile_incremental_dev
+    std::fs::write(
+        &main_f,
+        "fn id<T>(x: T) -> T { return x; }\n\
+         fn main() {\n\
+         \tlet v = id::<i64>(77);\n\
+         \tprintln_i64(v);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let res = compile_file(&main_f, &opts).expect("dev build with generic fallback should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), "77");
+    assert_eq!(
+        res.timings.modules_cached, 0,
+        "generic project should fall back to whole-program compilation"
+    );
+    assert!(
+        cache_dir.join(CACHE_FILENAME).exists(),
+        "query-cache.bin must still be saved when try_compile_incremental_dev falls back"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
