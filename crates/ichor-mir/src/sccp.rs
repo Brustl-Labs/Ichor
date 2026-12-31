@@ -105,17 +105,25 @@ fn eval_rvalue(rval: &SsaRvalue, val_state: &[LatticeVal], overflow_checks: bool
     }
 }
 
+/// Result of running SCCP over an `SsaFunction`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SccpResult {
+    pub(crate) changed: bool,
+    pub(crate) cfg_changed: bool,
+}
+
 /// Runs Wegman-Zadeck Sparse Conditional Constant Propagation (SCCP) and SSA copy/trivial-phi
-/// simplification over `ssa`. Returns `true` if `ssa` was modified.
+/// simplification over `ssa`. Returns whether `ssa` had a meaningful simplification and whether
+/// the CFG (reachable blocks or branch targets) was modified.
 pub(crate) fn run_sccp(
     ssa: &mut SsaFunction,
     _locals: &[LocalDecl],
     overflow_checks: bool,
-) -> bool {
+) -> SccpResult {
     let num_blocks = ssa.blocks.len();
     let num_vals = ssa.vals.len();
     if num_blocks == 0 {
-        return false;
+        return SccpResult::default();
     }
 
     // 1. Build def-use lists for sparse propagation.
@@ -323,6 +331,7 @@ pub(crate) fn run_sccp(
 
     // 4. Apply SCCP findings: prune dead edges/blocks, replace constants, simplify copies & trivial phis.
     let mut changed = false;
+    let mut cfg_changed = false;
 
     for b in 0..num_blocks {
         if !exec_block[b] {
@@ -337,6 +346,7 @@ pub(crate) fn run_sccp(
                 bb.is_loop_header = false;
                 bb.loop_latch_target = None;
                 changed = true;
+                cfg_changed = true;
             }
             continue;
         }
@@ -351,9 +361,11 @@ pub(crate) fn run_sccp(
             if then_exec && !else_exec {
                 ssa.blocks[b].terminator = SsaTerminator::Goto(then_bb);
                 changed = true;
+                cfg_changed = true;
             } else if !then_exec && else_exec {
                 ssa.blocks[b].terminator = SsaTerminator::Goto(else_bb);
                 changed = true;
+                cfg_changed = true;
             }
         }
 
@@ -440,7 +452,6 @@ pub(crate) fn run_sccp(
                         replacements[phi.dest] = Some(u);
                         phi.removed = true;
                         discovered = true;
-                        changed = true;
                     }
                 }
             }
@@ -472,11 +483,22 @@ pub(crate) fn run_sccp(
     }
 
     // Substitute replacements into all reachable blocks' phis, statements, and terminators.
-    let mut subst = |op: &mut SsaOperand| -> bool {
+    // Only report a meaningful MIR change when substituting a constant or an SSA value from
+    // a different original local (not trivial same-local SSA renaming).
+    let vals = &ssa.vals;
+    let subst_meaningful = |op: &mut SsaOperand, meaningful: &mut bool| -> bool {
         if let SsaOperand::Val(v) = *op {
             if replacements[v].is_some() {
                 let rep = resolve_op(op, &replacements);
                 if !same_simple_op(op, &rep) {
+                    let same_local = matches!(
+                        rep,
+                        SsaOperand::Val(new_v)
+                            if vals[v].orig_local == vals[new_v].orig_local
+                    );
+                    if !same_local {
+                        *meaningful = true;
+                    }
                     *op = rep;
                     return true;
                 }
@@ -493,21 +515,8 @@ pub(crate) fn run_sccp(
             if phi.removed {
                 continue;
             }
-            let phi_orig = phi.orig_local;
             for (_, arg) in &mut phi.args {
-                let prev_val = match *arg {
-                    SsaOperand::Val(v) => Some(v),
-                    _ => None,
-                };
-                if rewrite_operand(arg, &mut subst) {
-                    let is_same_local_val_copy = matches!(
-                        (prev_val, &*arg),
-                        (Some(v), SsaOperand::Val(_)) if ssa.vals[v].orig_local == phi_orig
-                    );
-                    if !is_same_local_val_copy {
-                        changed = true;
-                    }
-                }
+                rewrite_operand(arg, &mut |inner| subst_meaningful(inner, &mut changed));
             }
         }
         for stmt in &mut ssa.blocks[b].stmts {
@@ -531,17 +540,16 @@ pub(crate) fn run_sccp(
                 }
             }
             for_each_stmt_operand_mut(stmt, &mut |op| {
-                if rewrite_operand(op, &mut subst) {
-                    changed = true;
-                }
+                rewrite_operand(op, &mut |inner| subst_meaningful(inner, &mut changed));
             });
         }
         for_each_term_operand_mut(&mut ssa.blocks[b].terminator, &mut |op| {
-            if rewrite_operand(op, &mut subst) {
-                changed = true;
-            }
+            rewrite_operand(op, &mut |inner| subst_meaningful(inner, &mut changed));
         });
     }
 
-    changed
+    SccpResult {
+        changed,
+        cfg_changed,
+    }
 }

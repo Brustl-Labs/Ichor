@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use ichor_ast::{BinaryOp, UnaryOp};
 use ichor_typeck::Type;
@@ -821,18 +821,200 @@ pub(crate) fn compute_promotable(func: &MirFunction, addr_taken: &[bool]) -> Vec
     promotable
 }
 
-/// Converts a `MirFunction` into internal virtual SSA form using dominator frontiers.
+fn visit_place_promotable_reads(place: &Place, f: &mut impl FnMut(LocalId)) {
+    match place {
+        Place::Local(_) | Place::Static(_) | Place::Deref(_) => {}
+        Place::Field { base, .. } => visit_place_promotable_reads(base, f),
+        Place::Index { base, index, .. } => {
+            visit_place_promotable_reads(base, f);
+            visit_operand_promotable_reads(index, f);
+        }
+    }
+}
+
+fn visit_operand_promotable_reads(op: &Operand, f: &mut impl FnMut(LocalId)) {
+    match op {
+        Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => f(*lid),
+        Operand::Copy(place) => visit_place_promotable_reads(place, f),
+        Operand::ConstInt(_, _)
+        | Operand::ConstFloat(_, _)
+        | Operand::ConstBool(_)
+        | Operand::ConstStr(_)
+        | Operand::ConstCStr(_)
+        | Operand::FnAddr(_)
+        | Operand::Unit => {}
+    }
+}
+
+fn visit_simd_promotable_reads(sop: &SimdOp, f: &mut impl FnMut(LocalId)) {
+    match sop {
+        SimdOp::Splat { value, .. } => visit_operand_promotable_reads(value, f),
+        SimdOp::FromArray { array, .. } => visit_operand_promotable_reads(array, f),
+        SimdOp::ToArray { vector, .. } => visit_operand_promotable_reads(vector, f),
+        SimdOp::Extract { vector, lane, .. } => {
+            visit_operand_promotable_reads(vector, f);
+            visit_operand_promotable_reads(lane, f);
+        }
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            ..
+        } => {
+            visit_operand_promotable_reads(vector, f);
+            visit_operand_promotable_reads(lane, f);
+            visit_operand_promotable_reads(value, f);
+        }
+        SimdOp::Fma { a, b, c, .. } => {
+            visit_operand_promotable_reads(a, f);
+            visit_operand_promotable_reads(b, f);
+            visit_operand_promotable_reads(c, f);
+        }
+        SimdOp::Cmp { lhs, rhs, .. } => {
+            visit_operand_promotable_reads(lhs, f);
+            visit_operand_promotable_reads(rhs, f);
+        }
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            ..
+        } => {
+            visit_operand_promotable_reads(mask, f);
+            visit_operand_promotable_reads(on_true, f);
+            visit_operand_promotable_reads(on_false, f);
+        }
+        SimdOp::MaskAny { mask, .. }
+        | SimdOp::MaskAll { mask, .. }
+        | SimdOp::MaskBitmask { mask, .. } => visit_operand_promotable_reads(mask, f),
+        SimdOp::Reduce { vector, .. } => visit_operand_promotable_reads(vector, f),
+        SimdOp::Shuffle { a, b, .. } => {
+            visit_operand_promotable_reads(a, f);
+            visit_operand_promotable_reads(b, f);
+        }
+        SimdOp::Load {
+            base_ptr, offset, ..
+        } => {
+            visit_operand_promotable_reads(base_ptr, f);
+            visit_operand_promotable_reads(offset, f);
+        }
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            ..
+        } => {
+            visit_operand_promotable_reads(base_ptr, f);
+            visit_operand_promotable_reads(offset, f);
+            visit_operand_promotable_reads(mask, f);
+            visit_operand_promotable_reads(default, f);
+        }
+        SimdOp::CpuFeature(_) => {}
+    }
+}
+
+fn visit_rvalue_promotable_reads(rval: &Rvalue, f: &mut impl FnMut(LocalId)) {
+    match rval {
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::BoxNew { value: op, .. }
+        | Rvalue::ArrayRepeat { value: op, .. } => visit_operand_promotable_reads(op, f),
+        Rvalue::Binary(_, l, r) => {
+            visit_operand_promotable_reads(l, f);
+            visit_operand_promotable_reads(r, f);
+        }
+        Rvalue::Ref { place, .. } => visit_place_promotable_reads(place, f),
+        Rvalue::StructInit { fields, .. } => {
+            for (_, op) in fields {
+                visit_operand_promotable_reads(op, f);
+            }
+        }
+        Rvalue::ArrayInit { elems, .. } => {
+            for op in elems {
+                visit_operand_promotable_reads(op, f);
+            }
+        }
+        Rvalue::SimdOp(sop) => visit_simd_promotable_reads(sop, f),
+    }
+}
+
+/// Converts a `MirFunction` into internal virtual SSA form using pruned dominator frontiers.
 pub(crate) fn construct_ssa(func: &MirFunction, addr_taken: &[bool]) -> (SsaFunction, DomTree) {
     let dom = DomTree::from_mir(func);
     let promotable = compute_promotable(func, addr_taken);
     let num_locals = func.locals.len();
     let num_blocks = func.blocks.len();
 
-    // 1. Collect definition blocks for each promotable local (only in reachable blocks).
+    // 1. Collect definition blocks and upward-exposed uses per reachable block using epoch stamps.
     let mut def_blocks: Vec<Vec<BlockId>> = vec![Vec::new(); num_locals];
+    let mut ue_locals_in_block: Vec<Vec<LocalId>> = vec![Vec::new(); num_blocks];
+    let mut non_local = vec![false; num_locals];
+    let mut def_stamp = vec![0u32; num_locals];
+    let mut ue_stamp = vec![0u32; num_locals];
+    let mut block_epoch: u32 = 0;
+
     for &b in &dom.rpo {
-        let mut seen = HashSet::new();
+        block_epoch = block_epoch.wrapping_add(1);
+        if block_epoch == 0 {
+            def_stamp.fill(0);
+            ue_stamp.fill(0);
+            block_epoch = 1;
+        }
+
         for stmt in &func.blocks[b].stmts {
+            {
+                let mut record_read = |lid: LocalId| {
+                    if lid < num_locals
+                        && promotable[lid]
+                        && def_stamp[lid] != block_epoch
+                        && ue_stamp[lid] != block_epoch
+                    {
+                        ue_stamp[lid] = block_epoch;
+                        non_local[lid] = true;
+                        ue_locals_in_block[b].push(lid);
+                    }
+                };
+                match stmt {
+                    MirStmt::Assign(place, rval) => {
+                        visit_rvalue_promotable_reads(rval, &mut record_read);
+                        visit_place_promotable_reads(place, &mut record_read);
+                    }
+                    MirStmt::Call { args, .. } => {
+                        for arg in args {
+                            visit_operand_promotable_reads(arg, &mut record_read);
+                        }
+                    }
+                    MirStmt::CallIndirect { callee, args, .. } => {
+                        visit_operand_promotable_reads(callee, &mut record_read);
+                        for arg in args {
+                            visit_operand_promotable_reads(arg, &mut record_read);
+                        }
+                    }
+                    MirStmt::SimdStore {
+                        base_ptr,
+                        offset,
+                        mask,
+                        value,
+                        ..
+                    } => {
+                        visit_operand_promotable_reads(base_ptr, &mut record_read);
+                        visit_operand_promotable_reads(offset, &mut record_read);
+                        if let Some(m) = mask {
+                            visit_operand_promotable_reads(m, &mut record_read);
+                        }
+                        visit_operand_promotable_reads(value, &mut record_read);
+                    }
+                    MirStmt::BoundsCheck { index, .. } => {
+                        visit_operand_promotable_reads(index, &mut record_read);
+                    }
+                    MirStmt::Drop { place, .. } => {
+                        visit_place_promotable_reads(place, &mut record_read);
+                    }
+                }
+            }
+
             let def_lid = match stmt {
                 MirStmt::Assign(Place::Local(lid), _) => Some(*lid),
                 MirStmt::Call { dest: Some(lid), .. }
@@ -842,34 +1024,122 @@ pub(crate) fn construct_ssa(func: &MirFunction, addr_taken: &[bool]) -> (SsaFunc
                 _ => None,
             };
             if let Some(lid) = def_lid {
-                if lid < num_locals && promotable[lid] && seen.insert(lid) {
+                if lid < num_locals && promotable[lid] && def_stamp[lid] != block_epoch {
+                    def_stamp[lid] = block_epoch;
                     def_blocks[lid].push(b);
                 }
             }
         }
+
+        let mut record_term_read = |lid: LocalId| {
+            if lid < num_locals
+                && promotable[lid]
+                && def_stamp[lid] != block_epoch
+                && ue_stamp[lid] != block_epoch
+            {
+                ue_stamp[lid] = block_epoch;
+                non_local[lid] = true;
+                ue_locals_in_block[b].push(lid);
+            }
+        };
+        match &func.blocks[b].terminator {
+            Terminator::Branch { cond, .. } => {
+                visit_operand_promotable_reads(cond, &mut record_term_read);
+            }
+            Terminator::Return(Some(op)) => {
+                visit_operand_promotable_reads(op, &mut record_term_read);
+            }
+            Terminator::Goto(_)
+            | Terminator::Return(None)
+            | Terminator::Unreachable
+            | Terminator::Trap => {}
+        }
     }
 
-    // 2. Place phi nodes using Iterated Dominance Frontier (IDF).
-    let mut phi_locals_in_block: Vec<Vec<LocalId>> = vec![Vec::new(); num_blocks];
+    // 2. Place pruned phi nodes using Iterated Dominance Frontier (IDF) with reusable epoch buffers.
+    // Only locals that are promotable, defined in at least one reachable block, and upward-exposed
+    // in at least one reachable block can ever need a live phi node.
+    let mut candidates: Vec<LocalId> = Vec::new();
+    let mut local_to_cand: Vec<Option<usize>> = vec![None; num_locals];
     for lid in 0..num_locals {
-        if !promotable[lid] || def_blocks[lid].is_empty() {
-            continue;
+        if promotable[lid] && non_local[lid] && !def_blocks[lid].is_empty() {
+            local_to_cand[lid] = Some(candidates.len());
+            candidates.push(lid);
         }
-        let mut has_phi = vec![false; num_blocks];
-        let mut in_worklist = vec![false; num_blocks];
+    }
+
+    let mut phi_locals_in_block: Vec<Vec<LocalId>> = vec![Vec::new(); num_blocks];
+    if !candidates.is_empty() {
+        let words = candidates.len().div_ceil(64);
+        let mut ue_bits = vec![0u64; num_blocks * words];
+        let mut kill_bits = vec![0u64; num_blocks * words];
+
+        for &b in &dom.rpo {
+            let base = b * words;
+            for &lid in &ue_locals_in_block[b] {
+                if let Some(cidx) = local_to_cand[lid] {
+                    ue_bits[base + (cidx / 64)] |= 1u64 << (cidx % 64);
+                }
+            }
+        }
+        for (cidx, &lid) in candidates.iter().enumerate() {
+            let word = cidx / 64;
+            let mask = 1u64 << (cidx % 64);
+            for &b in &def_blocks[lid] {
+                kill_bits[b * words + word] |= mask;
+            }
+        }
+
+        // Backward dataflow for block-entry liveness (`live_in`).
+        let mut live_in = ue_bits.clone();
+        let mut liveness_changed = true;
+        while liveness_changed {
+            liveness_changed = false;
+            for &b in dom.rpo.iter().rev() {
+                let b_base = b * words;
+                for w in 0..words {
+                    let mut out_w = 0u64;
+                    for &s in &dom.succs[b] {
+                        out_w |= live_in[s * words + w];
+                    }
+                    let new_in = ue_bits[b_base + w] | (out_w & !kill_bits[b_base + w]);
+                    if new_in != live_in[b_base + w] {
+                        live_in[b_base + w] = new_in;
+                        liveness_changed = true;
+                    }
+                }
+            }
+        }
+
+        let mut has_phi_stamp = vec![0u32; num_blocks];
+        let mut in_worklist_stamp = vec![0u32; num_blocks];
         let mut worklist = VecDeque::new();
-        for &b in &def_blocks[lid] {
-            in_worklist[b] = true;
-            worklist.push_back(b);
-        }
-        while let Some(b) = worklist.pop_front() {
-            for &df in &dom.frontiers[b] {
-                if !has_phi[df] {
-                    has_phi[df] = true;
-                    phi_locals_in_block[df].push(lid);
-                    if !in_worklist[df] {
-                        in_worklist[df] = true;
-                        worklist.push_back(df);
+        let mut epoch: u32 = 0;
+
+        for (cidx, &lid) in candidates.iter().enumerate() {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                has_phi_stamp.fill(0);
+                in_worklist_stamp.fill(0);
+                epoch = 1;
+            }
+            let word = cidx / 64;
+            let mask = 1u64 << (cidx % 64);
+
+            worklist.clear();
+            for &b in &def_blocks[lid] {
+                in_worklist_stamp[b] = epoch;
+                worklist.push_back(b);
+            }
+            while let Some(b) = worklist.pop_front() {
+                for &df in &dom.frontiers[b] {
+                    if has_phi_stamp[df] != epoch && (live_in[df * words + word] & mask) != 0 {
+                        has_phi_stamp[df] = epoch;
+                        phi_locals_in_block[df].push(lid);
+                        if in_worklist_stamp[df] != epoch {
+                            in_worklist_stamp[df] = epoch;
+                            worklist.push_back(df);
+                        }
                     }
                 }
             }
@@ -1451,9 +1721,7 @@ pub(crate) fn construct_ssa(func: &MirFunction, addr_taken: &[bool]) -> (SsaFunc
 /// - Critical edges carrying phi copies are split into trampoline blocks.
 /// - Parallel phi copies on each incoming edge are sequentialized with cycle-breaking temporaries
 ///   (handling swap cycles safely).
-pub(crate) fn destroy_ssa(ssa: &SsaFunction, func: &mut MirFunction) {
-    let dom = ssa.compute_dom_tree();
-
+pub(crate) fn destroy_ssa(ssa: &SsaFunction, dom: &DomTree, func: &mut MirFunction) {
     // 1. Determine which SSA values are actually used (live) in reachable blocks.
     //    First compute live phis iteratively so dead phis don't generate useless copies.
     let num_vals = ssa.vals.len();
@@ -2062,5 +2330,111 @@ mod tests {
             stmts[1],
             MirStmt::Assign(Place::Local(1), Rvalue::Use(Operand::Copy(Place::Local(2))))
         ));
+    }
+
+    #[test]
+    fn pruned_ssa_skips_phis_for_block_local_and_dead_locals() {
+        // Diamond CFG:
+        // bb0: branch cond -> bb1, bb2
+        // bb1: live_var = 1; local_tmp = 10; _ = local_tmp + 1; dead_var = 99; goto bb3
+        // bb2: live_var = 2; local_tmp = 20; _ = local_tmp + 2; goto bb3
+        // bb3: return live_var
+        // Only `live_var` (local 1) is live-in at bb3; `local_tmp` (local 2) and `dead_var` (local 3)
+        // must NOT receive phi nodes at bb3.
+        let func = MirFunction {
+            name: "pruned_diamond".to_string(),
+            params: vec![0],
+            return_type: Type::I64,
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                mk_local(0, "cond", Type::Bool),
+                mk_local(1, "live_var", Type::I64),
+                mk_local(2, "local_tmp", Type::I64),
+                mk_local(3, "dead_var", Type::I64),
+                mk_local(4, "sink", Type::I64),
+            ],
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(0)),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Use(Operand::ConstInt(1, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Use(Operand::ConstInt(10, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::ConstInt(1, Type::I64),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Use(Operand::ConstInt(99, Type::I64)),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(3),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Use(Operand::ConstInt(2, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Use(Operand::ConstInt(20, Type::I64)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::ConstInt(2, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Goto(3),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        };
+
+        let addr_taken = vec![false; func.locals.len()];
+        let (ssa, _dom) = construct_ssa(&func, &addr_taken);
+        let phi_locals: Vec<LocalId> = ssa.blocks[3].phis.iter().map(|p| p.orig_local).collect();
+        assert_eq!(
+            phi_locals,
+            vec![1],
+            "pruned SSA must place a phi only for live_var (local 1), not block-local or dead locals"
+        );
     }
 }

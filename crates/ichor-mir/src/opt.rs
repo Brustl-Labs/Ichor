@@ -65,12 +65,12 @@ pub fn optimize_mir_with_config(mir: &mut MirProgram, config: MirOptConfig) {
 
     // Run bounded inlining rounds (level 1: single-block tiny helpers; level 2+: helper chains like a -> b -> c)
     for _ in 0..inline_rounds {
-        if inline_small_functions(mir, max_inline_blocks, max_inline_stmts) {
-            for func in &mut mir.functions {
-                optimize_function(func, config.overflow_checks);
-            }
-        } else {
+        let dirty_funcs = inline_small_functions(mir, max_inline_blocks, max_inline_stmts);
+        if dirty_funcs.is_empty() {
             break;
+        }
+        for func_idx in dirty_funcs {
+            optimize_function(&mut mir.functions[func_idx], config.overflow_checks);
         }
     }
 }
@@ -139,21 +139,258 @@ fn optimize_function(func: &mut MirFunction, overflow_checks: bool) {
             break;
         }
     }
+
+    compact_dead_locals(func);
 }
 
 fn run_ssa_sccp_gvn(func: &mut MirFunction, addr_taken: &[bool], overflow_checks: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
-    let (mut ssa, _dom) = crate::ssa::construct_ssa(func, addr_taken);
-    let sccp_changed = crate::sccp::run_sccp(&mut ssa, &func.locals, overflow_checks);
-    let gvn_changed = crate::gvn::run_gvn(&mut ssa, &func.locals, overflow_checks);
-    if sccp_changed || gvn_changed {
-        crate::ssa::destroy_ssa(&ssa, func);
+    let (mut ssa, mut dom) = crate::ssa::construct_ssa(func, addr_taken);
+    let sccp = crate::sccp::run_sccp(&mut ssa, &func.locals, overflow_checks);
+    if sccp.cfg_changed {
+        dom = ssa.compute_dom_tree();
+    }
+    let gvn_changed = crate::gvn::run_gvn(&mut ssa, &dom, &func.locals, overflow_checks);
+    if sccp.changed || gvn_changed {
+        crate::ssa::destroy_ssa(&ssa, &dom, func);
         true
     } else {
         false
     }
+}
+
+fn visit_place_locals_mut(place: &mut Place, f: &mut impl FnMut(&mut LocalId)) {
+    match place {
+        Place::Local(lid) | Place::Deref(lid) => f(lid),
+        Place::Static(_) => {}
+        Place::Field { base, .. } => visit_place_locals_mut(base, f),
+        Place::Index { base, index, .. } => {
+            visit_place_locals_mut(base, f);
+            visit_operand_locals_mut(index, f);
+        }
+    }
+}
+
+fn visit_operand_locals_mut(op: &mut Operand, f: &mut impl FnMut(&mut LocalId)) {
+    match op {
+        Operand::Copy(place) => visit_place_locals_mut(place, f),
+        Operand::Move(lid) => f(lid),
+        Operand::ConstInt(_, _)
+        | Operand::ConstFloat(_, _)
+        | Operand::ConstBool(_)
+        | Operand::ConstStr(_)
+        | Operand::ConstCStr(_)
+        | Operand::FnAddr(_)
+        | Operand::Unit => {}
+    }
+}
+
+fn visit_simd_locals_mut(sop: &mut SimdOp, f: &mut impl FnMut(&mut LocalId)) {
+    match sop {
+        SimdOp::Splat { value, .. } => visit_operand_locals_mut(value, f),
+        SimdOp::FromArray { array, .. } => visit_operand_locals_mut(array, f),
+        SimdOp::ToArray { vector, .. } => visit_operand_locals_mut(vector, f),
+        SimdOp::Extract { vector, lane, .. } => {
+            visit_operand_locals_mut(vector, f);
+            visit_operand_locals_mut(lane, f);
+        }
+        SimdOp::Insert {
+            vector,
+            lane,
+            value,
+            ..
+        } => {
+            visit_operand_locals_mut(vector, f);
+            visit_operand_locals_mut(lane, f);
+            visit_operand_locals_mut(value, f);
+        }
+        SimdOp::Fma { a, b, c, .. } => {
+            visit_operand_locals_mut(a, f);
+            visit_operand_locals_mut(b, f);
+            visit_operand_locals_mut(c, f);
+        }
+        SimdOp::Cmp { lhs, rhs, .. } => {
+            visit_operand_locals_mut(lhs, f);
+            visit_operand_locals_mut(rhs, f);
+        }
+        SimdOp::Select {
+            mask,
+            on_true,
+            on_false,
+            ..
+        } => {
+            visit_operand_locals_mut(mask, f);
+            visit_operand_locals_mut(on_true, f);
+            visit_operand_locals_mut(on_false, f);
+        }
+        SimdOp::MaskAny { mask, .. }
+        | SimdOp::MaskAll { mask, .. }
+        | SimdOp::MaskBitmask { mask, .. } => visit_operand_locals_mut(mask, f),
+        SimdOp::Reduce { vector, .. } => visit_operand_locals_mut(vector, f),
+        SimdOp::Shuffle { a, b, .. } => {
+            visit_operand_locals_mut(a, f);
+            visit_operand_locals_mut(b, f);
+        }
+        SimdOp::Load {
+            base_ptr, offset, ..
+        } => {
+            visit_operand_locals_mut(base_ptr, f);
+            visit_operand_locals_mut(offset, f);
+        }
+        SimdOp::MaskedLoad {
+            base_ptr,
+            offset,
+            mask,
+            default,
+            ..
+        } => {
+            visit_operand_locals_mut(base_ptr, f);
+            visit_operand_locals_mut(offset, f);
+            visit_operand_locals_mut(mask, f);
+            visit_operand_locals_mut(default, f);
+        }
+        SimdOp::CpuFeature(_) => {}
+    }
+}
+
+fn visit_rvalue_locals_mut(rval: &mut Rvalue, f: &mut impl FnMut(&mut LocalId)) {
+    match rval {
+        Rvalue::Use(op)
+        | Rvalue::Unary(_, op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::BoxNew { value: op, .. }
+        | Rvalue::ArrayRepeat { value: op, .. } => visit_operand_locals_mut(op, f),
+        Rvalue::Binary(_, l, r) => {
+            visit_operand_locals_mut(l, f);
+            visit_operand_locals_mut(r, f);
+        }
+        Rvalue::Ref { place, .. } => visit_place_locals_mut(place, f),
+        Rvalue::StructInit { fields, .. } => {
+            for (_, op) in fields {
+                visit_operand_locals_mut(op, f);
+            }
+        }
+        Rvalue::ArrayInit { elems, .. } => {
+            for op in elems {
+                visit_operand_locals_mut(op, f);
+            }
+        }
+        Rvalue::SimdOp(sop) => visit_simd_locals_mut(sop, f),
+    }
+}
+
+fn visit_function_body_locals_mut(func: &mut MirFunction, f: &mut impl FnMut(&mut LocalId)) {
+    for bb in &mut func.blocks {
+        for stmt in &mut bb.stmts {
+            match stmt {
+                MirStmt::Assign(place, rval) => {
+                    visit_place_locals_mut(place, f);
+                    visit_rvalue_locals_mut(rval, f);
+                }
+                MirStmt::Call { dest, args, .. } => {
+                    if let Some(lid) = dest {
+                        f(lid);
+                    }
+                    for arg in args {
+                        visit_operand_locals_mut(arg, f);
+                    }
+                }
+                MirStmt::CallIndirect { dest, callee, args } => {
+                    if let Some(lid) = dest {
+                        f(lid);
+                    }
+                    visit_operand_locals_mut(callee, f);
+                    for arg in args {
+                        visit_operand_locals_mut(arg, f);
+                    }
+                }
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    ..
+                } => {
+                    visit_operand_locals_mut(base_ptr, f);
+                    visit_operand_locals_mut(offset, f);
+                    if let Some(m) = mask {
+                        visit_operand_locals_mut(m, f);
+                    }
+                    visit_operand_locals_mut(value, f);
+                }
+                MirStmt::BoundsCheck { index, .. } => visit_operand_locals_mut(index, f),
+                MirStmt::Drop { place, .. } => visit_place_locals_mut(place, f),
+            }
+        }
+        match &mut bb.terminator {
+            Terminator::Branch { cond, .. } => visit_operand_locals_mut(cond, f),
+            Terminator::Return(Some(op)) => visit_operand_locals_mut(op, f),
+            Terminator::Goto(_)
+            | Terminator::Return(None)
+            | Terminator::Unreachable
+            | Terminator::Trap => {}
+        }
+    }
+}
+
+/// Removes unreferenced synthesized locals (`_ssa_*` and `_inl_*`) from `func.locals`, preserving
+/// `func.params` and original local indices, and remaps all remaining `LocalId` references.
+pub(crate) fn compact_dead_locals(func: &mut MirFunction) {
+    let num_locals = func.locals.len();
+    if num_locals == 0 {
+        return;
+    }
+
+    let mut keep = vec![false; num_locals];
+    for (lid, decl) in func.locals.iter().enumerate() {
+        if !decl.name.starts_with("_ssa_") && !decl.name.starts_with("_inl_") {
+            keep[lid] = true;
+        }
+    }
+    for &pid in &func.params {
+        if pid < num_locals {
+            keep[pid] = true;
+        }
+    }
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+
+    visit_function_body_locals_mut(func, &mut |lid| {
+        if *lid < num_locals {
+            keep[*lid] = true;
+        }
+    });
+
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+
+    let mut remap = vec![0usize; num_locals];
+    let mut new_locals = Vec::with_capacity(keep.iter().filter(|&&k| k).count());
+    let old_locals = std::mem::take(&mut func.locals);
+    for (old_id, mut decl) in old_locals.into_iter().enumerate() {
+        if keep[old_id] {
+            let new_id = new_locals.len();
+            remap[old_id] = new_id;
+            decl.id = new_id;
+            new_locals.push(decl);
+        }
+    }
+    func.locals = new_locals;
+
+    for pid in &mut func.params {
+        if *pid < num_locals {
+            *pid = remap[*pid];
+        }
+    }
+    visit_function_body_locals_mut(func, &mut |lid| {
+        if *lid < num_locals {
+            *lid = remap[*lid];
+        }
+    });
 }
 
 fn place_root_local(place: &Place) -> LocalId {
@@ -2346,7 +2583,7 @@ fn remap_inlineable_stmt(stmt: &MirStmt, local_base: usize) -> MirStmt {
     }
 }
 
-fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: usize) -> bool {
+fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: usize) -> Vec<usize> {
     let callees: HashMap<String, MirFunction> = mir
         .functions
         .iter()
@@ -2355,18 +2592,19 @@ fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: us
         .collect();
 
     if callees.is_empty() {
-        return false;
+        return Vec::new();
     }
 
-    let mut any_inlined = false;
+    let mut dirty_funcs = Vec::new();
 
-    for func in &mut mir.functions {
+    for (func_idx, func) in mir.functions.iter_mut().enumerate() {
         // Avoid blowing up huge generated throughput files
         let mut total_stmts: usize = func.blocks.iter().map(|b| b.stmts.len()).sum();
         if total_stmts > 256 {
             continue;
         }
         let fn_name = func.name.clone();
+        let mut func_inlined = false;
 
         let mut bb_idx = 0;
         while bb_idx < func.blocks.len() && total_stmts <= 256 {
@@ -2481,11 +2719,15 @@ fn inline_small_functions(mir: &mut MirProgram, max_blocks: usize, max_stmts: us
                 });
             }
 
-            any_inlined = true;
+            func_inlined = true;
+        }
+
+        if func_inlined {
+            dirty_funcs.push(func_idx);
         }
     }
 
-    any_inlined
+    dirty_funcs
 }
 
 #[cfg(test)]
@@ -3797,6 +4039,292 @@ mod tests {
                 Terminator::Return(Some(Operand::ConstInt(65, Type::Char)))
             ),
             "char helper should inline and propagate ConstInt('A', Char)"
+        );
+    }
+
+    #[test]
+    fn sccp_trivial_phi_does_not_trigger_spurious_change_or_ssa_bloat() {
+        // Loop where `x` (param 0) is unchanged across the loop and `i` (local 1) is updated
+        // via an opaque call. Even if a phi were created for a self-referencing value, SCCP
+        // must not report a meaningful change when no constant/branch/cross-local folding occurs.
+        let mut func = mk_simple_fn(
+            "stable_loop",
+            vec![0],
+            Type::I64,
+            vec![
+                mk_local(0, "x", Type::I64),
+                mk_local(1, "i", Type::I64),
+                mk_local(2, "cond", Type::Bool),
+            ],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![MirStmt::Call {
+                        dest: Some(1),
+                        callee: "ext_init".to_string(),
+                        args: vec![Operand::Copy(Place::Local(0))],
+                    }],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Call {
+                        dest: Some(2),
+                        callee: "ext_cond".to_string(),
+                        args: vec![
+                            Operand::Copy(Place::Local(0)),
+                            Operand::Copy(Place::Local(1)),
+                        ],
+                    }],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(2)),
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                    is_loop_header: true,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![MirStmt::Call {
+                        dest: Some(1),
+                        callee: "ext_step".to_string(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    }],
+                    terminator: Terminator::Goto(1),
+                    is_loop_header: false,
+                    loop_latch_target: Some(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        );
+
+        let addr_taken = compute_addr_taken(&func);
+        let (mut ssa, dom) = crate::ssa::construct_ssa(&func, &addr_taken);
+        // Inject a trivial phi `x_phi = phi(bb0: x_0, bb2: x_phi)` to verify trivial-phi removal
+        // does not spuriously mark SCCP as changed.
+        let param_val = ssa
+            .vals
+            .iter()
+            .position(|v| matches!(v.def, crate::ssa::SsaDef::Param(0)))
+            .unwrap();
+        let triv_val = ssa.vals.len();
+        ssa.vals.push(crate::ssa::SsaValInfo {
+            orig_local: 0,
+            ty: Type::I64,
+            def: crate::ssa::SsaDef::Phi {
+                block: 1,
+                phi_idx: ssa.blocks[1].phis.len(),
+            },
+        });
+        ssa.blocks[1].phis.push(crate::ssa::SsaPhi {
+            dest: triv_val,
+            orig_local: 0,
+            args: vec![
+                (0, crate::ssa::SsaOperand::Val(param_val)),
+                (2, crate::ssa::SsaOperand::Val(triv_val)),
+            ],
+            removed: false,
+        });
+        // Use the trivial phi in bb1's call so operand substitution also runs on it.
+        if let crate::ssa::SsaStmt::Call { args, .. } = &mut ssa.blocks[1].stmts[0] {
+            args[0] = crate::ssa::SsaOperand::Val(triv_val);
+        }
+
+        let sccp = crate::sccp::run_sccp(&mut ssa, &func.locals, false);
+        assert!(
+            !sccp.changed,
+            "trivial phi removal and same-local substitution must not report changed = true"
+        );
+        assert!(!sccp.cfg_changed, "CFG was not modified by SCCP");
+        assert!(
+            !crate::gvn::run_gvn(&mut ssa, &dom, &func.locals, false),
+            "GVN should find no redundant expressions in stable_loop"
+        );
+
+        let before_locals = func.locals.len();
+        optimize_function(&mut func, false);
+        assert_eq!(
+            func.locals.len(),
+            before_locals,
+            "unchanged function must not accumulate _ssa_* locals"
+        );
+        assert!(
+            !func.locals.iter().any(|l| l.name.contains("_ssa__ssa_")),
+            "nested _ssa__ssa_* locals must not be generated"
+        );
+    }
+
+    #[test]
+    fn compact_dead_locals_removes_unused_ssa_locals_and_remaps_refs() {
+        let mut func = mk_simple_fn(
+            "compact_test",
+            vec![0, 1],
+            Type::I64,
+            vec![
+                mk_local(0, "p0", Type::I64),
+                mk_local(
+                    1,
+                    "ptr",
+                    Type::RawPtr {
+                        mutable: false,
+                        inner: Box::new(Type::I64),
+                    },
+                ),
+                mk_local(2, "_ssa_dead_a_1", Type::I64),
+                mk_local(3, "_ssa_live_b_2", Type::I64),
+                mk_local(4, "_inl_helper_dead", Type::I64),
+                mk_local(5, "_ssa_live_c_3", Type::I64),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(3),
+                        callee: "produce".to_string(),
+                        args: vec![Operand::Copy(Place::Local(0))],
+                    },
+                    MirStmt::Assign(
+                        Place::Local(5),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Move(3),
+                            Operand::Copy(Place::Deref(1)),
+                        ),
+                    ),
+                ],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(5)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        compact_dead_locals(&mut func);
+
+        assert_eq!(func.params, vec![0, 1], "func.params indices must be preserved");
+        assert_eq!(func.locals.len(), 4, "unused _ssa_* and _inl_* locals must be removed");
+        for (idx, decl) in func.locals.iter().enumerate() {
+            assert_eq!(decl.id, idx, "LocalDecl.id must match compacted index");
+        }
+        assert_eq!(func.locals[2].name, "_ssa_live_b_2");
+        assert_eq!(func.locals[3].name, "_ssa_live_c_3");
+
+        // Verify Call.dest, Place::Local, Operand::Move, Place::Deref, and Return were remapped.
+        assert!(matches!(
+            func.blocks[0].stmts[0],
+            MirStmt::Call { dest: Some(2), .. }
+        ));
+        assert!(matches!(
+            func.blocks[0].stmts[1],
+            MirStmt::Assign(
+                Place::Local(3),
+                Rvalue::Binary(
+                    BinaryOp::Add,
+                    Operand::Move(2),
+                    Operand::Copy(Place::Deref(1))
+                )
+            )
+        ));
+        assert!(matches!(
+            func.blocks[0].terminator,
+            Terminator::Return(Some(Operand::Copy(Place::Local(3))))
+        ));
+    }
+
+    #[test]
+    fn inline_small_functions_returns_only_dirty_callers_and_skips_large_fns() {
+        let tiny = mk_simple_fn(
+            "tiny",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(1),
+                    Rvalue::Binary(
+                        BinaryOp::Add,
+                        Operand::Copy(Place::Local(0)),
+                        Operand::ConstInt(1, Type::I64),
+                    ),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let small_caller = mk_simple_fn(
+            "small_caller",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "a", Type::I64), mk_local(1, "r", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "tiny".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(1)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let untouched = mk_simple_fn(
+            "untouched",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "a", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        // Large function (>256 stmts) that calls `tiny` should be skipped by inlining.
+        let mut large_stmts = Vec::with_capacity(260);
+        for _ in 0..260 {
+            large_stmts.push(MirStmt::Call {
+                dest: Some(0),
+                callee: "tiny".to_string(),
+                args: vec![Operand::Copy(Place::Local(0))],
+            });
+        }
+        let large_fn = mk_simple_fn(
+            "large_fn",
+            vec![0],
+            Type::I64,
+            vec![mk_local(0, "x", Type::I64)],
+            vec![BasicBlock {
+                id: 0,
+                stmts: large_stmts,
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        let mut mir = mk_program(vec![tiny, small_caller, untouched, large_fn]);
+        let dirty = inline_small_functions(&mut mir, 8, 20);
+        assert_eq!(
+            dirty,
+            vec![1],
+            "only small_caller (index 1) should be reported dirty by inline_small_functions"
+        );
+        assert_eq!(
+            mir.functions[3].locals.len(),
+            1,
+            "large_fn (>256 stmts) must not be inlined into or gain locals"
         );
     }
 }
