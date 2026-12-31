@@ -3318,6 +3318,22 @@ impl<'a> FnEmitter<'a> {
                     cbox,
                     l.size.max(1)
                 );
+                let is_null = self.fresh();
+                let uid = self.next_reg;
+                self.next_reg += 1;
+                let oom_bb = format!("cbox_oom_{}", uid);
+                let send_bb = format!("cbox_send_{}", uid);
+                let free_bb = format!("cbox_free_{}", uid);
+                let done_bb = format!("cbox_done_{}", uid);
+                let _ = writeln!(self.out, "  {} = icmp eq ptr {}, null", is_null, cbox);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    is_null, oom_bb, send_bb
+                );
+                let _ = writeln!(self.out, "{}:", oom_bb);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", send_bb);
                 if is_aggregate(&vty) && !matches!(vty, Type::Simd { .. }) {
                     let (aptr, _) = self.emit_aggregate_ptr(&args[1]);
                     let _ = writeln!(
@@ -3339,12 +3355,29 @@ impl<'a> FnEmitter<'a> {
                 let cbox_i64 = self.fresh();
                 let _ = writeln!(self.out, "  {} = ptrtoint ptr {} to i64", cbox_i64, cbox);
                 self.intrinsics
-                    .insert("declare i64 @ichor_sync_chan_send(i64, i64)".to_string());
+                    .insert("declare i64 @ichor_sync_chan_send_boxed(i64, i64)".to_string());
+                let send_rc = self.fresh();
+                let _ = writeln!(
+                    self.out,
+                    "  {} = call i64 @ichor_sync_chan_send_boxed(i64 {}, i64 {})",
+                    send_rc, chan_h, cbox_i64
+                );
+                let send_failed = self.fresh();
+                let _ = writeln!(self.out, "  {} = icmp ne i64 {}, 0", send_failed, send_rc);
+                let _ = writeln!(
+                    self.out,
+                    "  br i1 {}, label %{}, label %{}",
+                    send_failed, free_bb, done_bb
+                );
+                let _ = writeln!(self.out, "{}:", free_bb);
+                let _ = writeln!(self.out, "  call void @free(ptr noundef {})", cbox);
+                let _ = writeln!(self.out, "  br label %{}", done_bb);
+                let _ = writeln!(self.out, "{}:", done_bb);
                 let res = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  {} = call i64 @ichor_sync_chan_send(i64 {}, i64 {})",
-                    res, chan_h, cbox_i64
+                    "  {} = phi i64 [ -12, %{} ], [ {}, %{} ], [ {}, %{} ]",
+                    res, oom_bb, send_rc, send_bb, send_rc, free_bb
                 );
                 if let Some(d) = dest {
                     let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
