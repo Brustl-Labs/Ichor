@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 import stat
@@ -23,6 +25,7 @@ if str(REPO_ROOT) not in sys.path:
 from bench.datasets import ensure_dataset, file_sha256
 from bench.parity import ParityGateError, compute_digest, verify_parity
 from bench.runner import (
+    build_arg_parser,
     build_pinned_command,
     generate_abba_schedule,
     main as runner_main,
@@ -537,6 +540,22 @@ class TestEndToEndRunner(unittest.TestCase):
                             parity["expected"].lower(),
                             f"{sid}/{target_name} produced unchanged digest on modified dataset",
                         )
+
+
+class TestRunnerCliHelp(unittest.TestCase):
+    def test_format_help_renders_all_options(self) -> None:
+        help_text = build_arg_parser().format_help()
+        self.assertIn("--noise-margin-pct", help_text)
+        self.assertIn("Extra noise margin (%)", help_text)
+
+    def test_cli_help_flag_exits_zero(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                runner_main(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("--noise-margin-pct", buf.getvalue())
+        self.assertIn("Extra noise margin (%)", buf.getvalue())
 
 
 if __name__ == "__main__":
