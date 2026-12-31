@@ -50,6 +50,7 @@ pub enum TestTarget {
 #[derive(Debug, Clone)]
 pub struct TestRunOptions {
     pub filter: Option<String>,
+    pub package: Option<String>,
     pub ignored_only: bool,
     pub include_ignored: bool,
     pub nocapture: bool,
@@ -67,6 +68,7 @@ impl Default for TestRunOptions {
             .unwrap_or(4);
         Self {
             filter: None,
+            package: None,
             ignored_only: false,
             include_ignored: false,
             nocapture: false,
@@ -700,7 +702,40 @@ pub fn run_tests(
             }
             lockfile_path = Some(lock_path);
 
-            let targets: Vec<String> = if graph.is_workspace {
+            let targets: Vec<String> = if let Some(ref pkg_name) = options.package {
+                if graph.is_workspace {
+                    let mut matched = Vec::new();
+                    let mut available = Vec::new();
+                    for member_id in &graph.workspace_members {
+                        if let Some(pkg) = graph.get_package(member_id) {
+                            available.push(pkg.name.clone());
+                            if pkg.name == *pkg_name || pkg.id == *pkg_name {
+                                matched.push(member_id.clone());
+                            }
+                        }
+                    }
+                    if matched.is_empty() {
+                        return Err(TestRunError::Harness(format!(
+                            "package `{}` not found in workspace (available members: {})",
+                            pkg_name,
+                            available.join(", ")
+                        )));
+                    }
+                    matched
+                } else if let Some(root) = graph.root_package() {
+                    if root.name != *pkg_name && root.id != *pkg_name {
+                        return Err(TestRunError::Harness(format!(
+                            "package `{}` not found; root package is `{}`",
+                            pkg_name, root.name
+                        )));
+                    }
+                    vec![root.id.clone()]
+                } else {
+                    return Err(TestRunError::Harness(
+                        "manifest has neither `[package]` nor `[workspace]` members".to_string(),
+                    ));
+                }
+            } else if graph.is_workspace {
                 graph.workspace_members.clone()
             } else {
                 graph
