@@ -18,8 +18,10 @@ use std::time::Instant;
 use ichor_mir::MirProgram;
 use ichor_span::{Diagnostic, Span};
 
+pub use c_backend::compile_module_to_object_via_c;
 pub use cranelift_backend::{
-    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift, ExternalFnSig,
+    compile_module_to_object, cranelift_supports_mir, link_objects_via_cranelift,
+    link_objects_via_cranelift_with_runtimes, ExternalFnSig,
 };
 pub use exec::{
     command_output, command_spawn, command_status, is_etxtbsy, retry_on_etxtbsy, ExecCommandExt,

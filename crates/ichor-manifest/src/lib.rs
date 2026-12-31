@@ -20,8 +20,9 @@ use crate::sha256::sha256_directory;
 use crate::toml_parser::{parse_toml, TomlValue};
 
 pub use checker::{
-    build_std_capability_summary, check_item_capabilities, check_item_capabilities_with_summary,
-    check_manifest_capability_grants, intrinsic_required_capability,
+    build_std_capability_summary, build_std_capability_summary_from_edges, check_item_capabilities,
+    check_item_capabilities_with_summary, check_manifest_capability_grants,
+    check_module_capability_summary, intrinsic_required_capability,
 };
 pub use pkg_ops::{
     pkg_add, pkg_audit, pkg_fetch, pkg_info, pkg_init, pkg_lock, pkg_login, pkg_publish,

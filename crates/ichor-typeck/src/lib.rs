@@ -501,6 +501,76 @@ pub fn check_single_fn_with_env(
     (checker.expr_types, checker.errors)
 }
 
+/// Checks a single method inside an `impl` block against a pre-resolved symbol table and `TypeEnv`,
+/// returning per-expression types and any diagnostics emitted for that method.
+#[allow(clippy::too_many_arguments)]
+pub fn check_single_impl_method_with_env(
+    imp: &ImplDef,
+    method: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
+    let impl_tparams: Vec<String> = imp.generics.iter().map(generic_param_name).collect();
+    let self_ty = resolve_type_in_ctx(&imp.target_type, structs, env, &impl_tparams, None, None)
+        .unwrap_or(Type::Error);
+    let target_name =
+        extract_type_name(&imp.target_type).unwrap_or_else(|| self_ty.to_string());
+    let mut assoc_map: HashMap<String, Type> = HashMap::new();
+    for ta in &imp.assoc_types {
+        if let Ok(resolved) =
+            resolve_type_in_ctx(&ta.ty, structs, env, &impl_tparams, Some(&self_ty), None)
+        {
+            assoc_map.insert(ta.name.clone(), resolved);
+        }
+    }
+    let mut checker = FnChecker::new_with_env(
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        Some(env),
+        &method.name,
+        method.is_unsafe,
+    );
+    checker.available_effects = method
+        .needs
+        .iter()
+        .filter_map(|p| p.last().cloned())
+        .collect();
+    checker.current_fails = env
+        .impl_method_fails
+        .get(&(target_name.clone(), method.name.clone()))
+        .cloned()
+        .unwrap_or_default();
+    checker.self_type = Some(self_ty);
+    checker.assoc_types = assoc_map;
+    for g in &impl_tparams {
+        checker.type_params.push(g.clone());
+    }
+    for g in &method.generics {
+        let gname = generic_param_name(g);
+        if !checker.type_params.contains(&gname) {
+            checker.type_params.push(gname);
+        }
+    }
+    if let Some(sig) = env.impl_methods.get(&(target_name, method.name.clone())) {
+        checker.expected_return = match &sig.return_type {
+            Type::Enum(en) => env
+                .fails_result_enums
+                .get(en)
+                .map(|(ok_ty, _)| ok_ty.clone())
+                .unwrap_or_else(|| sig.return_type.clone()),
+            other => other.clone(),
+        };
+        checker.in_async_fn = sig.is_async;
+        checker.check_method(method, sig);
+    }
+    (checker.expr_types, checker.errors)
+}
+
 /// Checks a single `static` initializer expression against a pre-resolved symbol table.
 pub fn check_single_static(
     st: &StaticDef,
@@ -733,7 +803,7 @@ pub struct TypeEnv {
     pub fn_needs: HashMap<String, Vec<String>>,
 }
 
-fn canonicalize_fail_types(tys: &[Type]) -> Vec<Type> {
+pub fn canonicalize_fail_types(tys: &[Type]) -> Vec<Type> {
     let mut keyed: Vec<(String, Type)> = Vec::new();
     for ty in tys {
         if ty.is_error() {
@@ -802,7 +872,7 @@ fn synthesize_fails_union_enum(
     }
 }
 
-fn synthesize_fails_result_enum(
+pub fn synthesize_fails_result_enum(
     ok_ty: &Type,
     fail_tys: &[Type],
     enums: &mut HashMap<String, EnumInfo>,
@@ -1300,7 +1370,7 @@ fn extract_handler_type_name(ty: &Type) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_and_record_effect_impl(
+pub fn validate_and_record_effect_impl(
     handler_type: &str,
     effect_name: &str,
     effect_subst: &HashMap<String, Type>,

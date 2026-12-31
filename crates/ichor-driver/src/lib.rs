@@ -37,9 +37,10 @@ pub use test_runner::{
 use ichor_ast::{Item, Program};
 pub use ichor_codegen::{
     command_output, command_spawn, command_status, compile_module_artifact,
-    compile_module_to_object, cranelift_supports_mir, default_link_threads,
-    discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
-    link_module_artifacts_to_file, link_objects_via_cranelift, mir_uses_c_runtime_intrinsics,
+    compile_module_to_object, compile_module_to_object_via_c, cranelift_supports_mir,
+    default_link_threads, discover_linker_with_lookup, emit_fallback_warning_once, is_etxtbsy,
+    link_module_artifacts_to_file, link_objects_via_cranelift,
+    link_objects_via_cranelift_with_runtimes, mir_uses_c_runtime_intrinsics,
     native_host_supported, native_supports_mir, native_supports_target_arch_os,
     parse_target_feature, resolve_linker, retry_on_etxtbsy, select_backend_for_target,
     validate_native_target, validate_native_target_for_arch_os, Backend,
@@ -2256,9 +2257,17 @@ pub(crate) fn check_file_incremental_with_graph(
     let mut out = frontend.check_project(path, &resolver, &query_opts);
     frontend.ensure_mod_loaded_populated(&out.topo_order);
 
-    let need_caps = graph.is_some();
-    let need_vis = frontend.has_mod_loaded();
-    if need_caps || need_vis {
+    let mut extra_diags = Vec::new();
+    if let Some(g) = graph {
+        let empty_std_paths = HashSet::new();
+        if let Err(cap_diags) =
+            check_incremental_capabilities(&frontend, &out.topo_order, &empty_std_paths, g)
+        {
+            extra_diags.extend(cap_diags);
+        }
+    }
+
+    if frontend.has_mod_loaded() {
         let trusted_std_root = locate_trusted_std_dir();
         let mut merged_items: Vec<Item> = Vec::new();
         let mut merged_origins: Vec<ItemOrigin> = Vec::new();
@@ -2301,24 +2310,17 @@ pub(crate) fn check_file_incremental_with_graph(
         let ast = Program {
             items: merged_items,
         };
-        let mut extra_diags = Vec::new();
-        if let Some(g) = graph {
-            if let Err(cap_diags) = check_program_capabilities(&ast, &merged_origins, g) {
-                extra_diags.extend(cap_diags);
-            }
+        if let Err(vis_diags) = check_module_visibility(&ast, &merged_origins) {
+            extra_diags.extend(vis_diags);
         }
-        if need_vis {
-            if let Err(vis_diags) = check_module_visibility(&ast, &merged_origins) {
-                extra_diags.extend(vis_diags);
-            }
-        }
-        if !extra_diags.is_empty() {
-            let mut collector =
-                DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
-            collector.extend(out.diagnostics);
-            collector.extend(extra_diags);
-            out.diagnostics = collector.finalize();
-        }
+    }
+
+    if !extra_diags.is_empty() {
+        let mut collector =
+            DiagnosticCollector::with_max_errors_per_file(options.max_errors_per_file);
+        collector.extend(out.diagnostics);
+        collector.extend(extra_diags);
+        out.diagnostics = collector.finalize();
     }
 
     if let Some(dir) = &query_opts.cache_dir {
@@ -2963,7 +2965,7 @@ fn compute_module_object_key(
     target: &TargetConfig,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-clif-obj-v2");
+    h.write_str("ichor-hybrid-obj-v3");
     h.write_str(compiler_version);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
@@ -2998,62 +3000,144 @@ fn check_incremental_capabilities(
     let mut diags = ichor_manifest::check_manifest_capability_grants(graph);
     let mut extern_fn_names: HashSet<String> = HashSet::new();
     let trusted_std_root = locate_trusted_std_dir();
-    let mut module_entries = Vec::with_capacity(topo_order.len());
+
+    enum CapModuleSource {
+        Summary(Box<ichor_query::CachedModuleSignature>),
+        MissingFallback(Option<std::sync::Arc<Program>>),
+    }
+
+    let mut module_entries: Vec<(String, bool, CapModuleSource)> =
+        Vec::with_capacity(topo_order.len());
 
     for &mid in topo_order {
-        if let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) {
-            for item in &ast.items {
-                if let Item::ExternFn(ef) = item {
-                    extern_fn_names.insert(ef.name.clone());
+        let mod_path_str = frontend
+            .module_path_str(mid)
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let mod_path = Path::new(&mod_path_str);
+        let is_std = std_paths.contains(mod_path)
+            || std::fs::canonicalize(mod_path)
+                .map(|canon| std_paths.contains(&canon))
+                .unwrap_or(false)
+            || is_trusted_std_file(mod_path, trusted_std_root.as_deref());
+
+        if let Some(sig) = frontend.module_signature(mid) {
+            for ef in &sig.extern_fns {
+                extern_fn_names.insert(ef.name.clone());
+            }
+            module_entries.push((
+                mod_path_str,
+                is_std,
+                CapModuleSource::Summary(Box::new(sig)),
+            ));
+        } else {
+            // Fail closed: if a module's cached capability summary is missing, fall back
+            // to AST inspection under default-deny (`CapabilitySet::deny_all()`).
+            let ast = frontend.ensure_parsed_ast_for_codegen(mid);
+            if let Some(ref prog) = ast {
+                for item in &prog.items {
+                    if let Item::ExternFn(ef) = item {
+                        extern_fn_names.insert(ef.name.clone());
+                    }
                 }
             }
-            let mod_path_str = frontend
-                .module_path_str(mid)
-                .unwrap_or_else(|| "<unknown>".to_string());
-            let mod_path = Path::new(&mod_path_str);
-            let is_std = std_paths.contains(mod_path)
-                || std::fs::canonicalize(mod_path)
-                    .map(|canon| std_paths.contains(&canon))
-                    .unwrap_or(false)
-                || is_trusted_std_file(mod_path, trusted_std_root.as_deref());
-            module_entries.push((mod_path_str, ast, is_std));
+            module_entries.push((mod_path_str, is_std, CapModuleSource::MissingFallback(ast)));
         }
     }
 
-    let std_fn_caps = ichor_manifest::build_std_capability_summary(
-        module_entries
-            .iter()
-            .flat_map(|(_, ast, is_std)| ast.items.iter().map(move |item| (item, *is_std))),
-    );
+    let mut std_fn_edges: Vec<(&str, &[String])> = Vec::new();
+    let mut fallback_std_asts: Vec<&Program> = Vec::new();
+    for (_, is_std, src) in &module_entries {
+        if !*is_std {
+            continue;
+        }
+        match src {
+            CapModuleSource::Summary(sig) => {
+                for (fn_name, callees) in &sig.cap_summary.fn_call_edges {
+                    std_fn_edges.push((fn_name.as_str(), callees.as_slice()));
+                }
+            }
+            CapModuleSource::MissingFallback(Some(ast)) => {
+                fallback_std_asts.push(ast.as_ref());
+            }
+            CapModuleSource::MissingFallback(None) => {}
+        }
+    }
 
-    for (mod_path_str, ast, is_std) in &module_entries {
+    let mut std_fn_caps = ichor_manifest::build_std_capability_summary_from_edges(std_fn_edges);
+    if !fallback_std_asts.is_empty() {
+        let extra = ichor_manifest::build_std_capability_summary(
+            fallback_std_asts
+                .iter()
+                .flat_map(|ast| ast.items.iter().map(|item| (item, true))),
+        );
+        for (k, v) in extra {
+            std_fn_caps.entry(k).or_default().extend(v);
+        }
+    }
+
+    for (mod_path_str, is_std, src) in &module_entries {
         if *is_std {
             continue;
         }
         let mod_path = Path::new(mod_path_str);
-        if let Some(pkg) = graph.owner_of_file(mod_path) {
-            for item in &ast.items {
-                ichor_manifest::check_item_capabilities_with_summary(
-                    item,
-                    pkg,
-                    mod_path_str,
-                    &extern_fn_names,
-                    &std_fn_caps,
-                    &mut diags,
-                );
+        match src {
+            CapModuleSource::Summary(sig) => {
+                let extern_decls: Vec<(String, Span)> = sig
+                    .extern_fns
+                    .iter()
+                    .map(|ef| (ef.name.clone(), ef.span))
+                    .collect();
+                if let Some(pkg) = graph.owner_of_file(mod_path) {
+                    ichor_manifest::check_module_capability_summary(
+                        &extern_decls,
+                        &sig.cap_summary.unsafe_uses,
+                        &sig.cap_summary.call_sites,
+                        pkg,
+                        mod_path_str,
+                        &extern_fn_names,
+                        &std_fn_caps,
+                        &mut diags,
+                    );
+                } else {
+                    // Fail closed: any non-std file with no registered owner in PackageGraph
+                    // is checked under default-deny restrictions (`CapabilitySet::deny_all()`).
+                    let unowned = ResolvedPackage::unowned_default_deny(mod_path);
+                    ichor_manifest::check_module_capability_summary(
+                        &extern_decls,
+                        &sig.cap_summary.unsafe_uses,
+                        &sig.cap_summary.call_sites,
+                        &unowned,
+                        mod_path_str,
+                        &extern_fn_names,
+                        &std_fn_caps,
+                        &mut diags,
+                    );
+                }
             }
-        } else {
-            // Fail closed: any non-std file with no registered owner in PackageGraph
-            // is checked under default-deny restrictions (`CapabilitySet::deny_all()`).
-            let unowned = ResolvedPackage::unowned_default_deny(mod_path);
-            for item in &ast.items {
-                ichor_manifest::check_item_capabilities_with_summary(
-                    item,
-                    &unowned,
-                    mod_path_str,
-                    &extern_fn_names,
-                    &std_fn_caps,
-                    &mut diags,
+            CapModuleSource::MissingFallback(Some(ast)) => {
+                let unowned = ResolvedPackage::unowned_default_deny(mod_path);
+                for item in &ast.items {
+                    ichor_manifest::check_item_capabilities_with_summary(
+                        item,
+                        &unowned,
+                        mod_path_str,
+                        &extern_fn_names,
+                        &std_fn_caps,
+                        &mut diags,
+                    );
+                }
+            }
+            CapModuleSource::MissingFallback(None) => {
+                diags.push(
+                    Diagnostic::error(
+                        "E0501",
+                        format!(
+                            "missing capability summary for module `{}` (failing closed under default-deny)",
+                            mod_path_str
+                        ),
+                        Span::dummy(),
+                    )
+                    .with_file(mod_path_str),
                 );
             }
         }
@@ -3066,6 +3150,212 @@ fn check_incremental_capabilities(
     }
 }
 
+fn expr_needs_whole_program_mir_lowering(expr: &ichor_ast::Expr) -> bool {
+    use ichor_ast::{EnumVariantInit, ExprKind};
+    match &expr.kind {
+        ExprKind::Closure { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::PathCall { .. }
+        | ExprKind::TryCatch { .. }
+        | ExprKind::Provide { .. }
+        | ExprKind::TryOp(_) => true,
+        ExprKind::Call { args, .. }
+        | ExprKind::SimdAssociatedCall { args, .. }
+        | ExprKind::ArrayLit(args)
+        | ExprKind::Tuple(args) => args.iter().any(expr_needs_whole_program_mir_lowering),
+        ExprKind::CallExpr { callee, args } => {
+            expr_needs_whole_program_mir_lowering(callee)
+                || args.iter().any(expr_needs_whole_program_mir_lowering)
+        }
+        ExprKind::StringInterp { exprs, .. } => {
+            exprs.iter().any(expr_needs_whole_program_mir_lowering)
+        }
+        ExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, e)| expr_needs_whole_program_mir_lowering(e)),
+        ExprKind::EnumVariant { fields, .. } => match fields {
+            EnumVariantInit::Unit => false,
+            EnumVariantInit::Tuple(es) => es.iter().any(expr_needs_whole_program_mir_lowering),
+            EnumVariantInit::Struct(fs) => fs
+                .iter()
+                .any(|(_, e)| expr_needs_whole_program_mir_lowering(e)),
+        },
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Borrow { expr: e, .. }
+        | ExprKind::Move(e)
+        | ExprKind::MutArg(e)
+        | ExprKind::Deref(e)
+        | ExprKind::FieldAccess { base: e, .. }
+        | ExprKind::TupleIndex { base: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Await(e) => expr_needs_whole_program_mir_lowering(e),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        }
+        | ExprKind::Range {
+            start: lhs,
+            end: rhs,
+            ..
+        } => {
+            expr_needs_whole_program_mir_lowering(lhs)
+                || expr_needs_whole_program_mir_lowering(rhs)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_needs_whole_program_mir_lowering(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(expr_needs_whole_program_mir_lowering)
+                        || expr_needs_whole_program_mir_lowering(&a.body)
+                })
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_needs_whole_program_mir_lowering(cond)
+                || block_needs_whole_program_mir_lowering(then_block)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_needs_whole_program_mir_lowering)
+        }
+        ExprKind::LoopExpr(b) | ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) => {
+            block_needs_whole_program_mir_lowering(b)
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::Ident(_)
+        | ExprKind::PathExpr(_)
+        | ExprKind::Error => false,
+    }
+}
+
+fn stmt_needs_whole_program_mir_lowering(stmt: &ichor_ast::Stmt) -> bool {
+    use ichor_ast::StmtKind;
+    match &stmt.kind {
+        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
+            expr_needs_whole_program_mir_lowering(init)
+        }
+        StmtKind::Assign { target, value } => {
+            expr_needs_whole_program_mir_lowering(target)
+                || expr_needs_whole_program_mir_lowering(value)
+        }
+        StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::BreakVal(Some(e)) => {
+            expr_needs_whole_program_mir_lowering(e)
+        }
+        StmtKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_needs_whole_program_mir_lowering(cond)
+                || block_needs_whole_program_mir_lowering(then_block)
+                || else_block
+                    .as_ref()
+                    .is_some_and(block_needs_whole_program_mir_lowering)
+        }
+        StmtKind::While { cond, body } => {
+            expr_needs_whole_program_mir_lowering(cond)
+                || block_needs_whole_program_mir_lowering(body)
+        }
+        StmtKind::For { iter, body, .. } => {
+            expr_needs_whole_program_mir_lowering(iter)
+                || block_needs_whole_program_mir_lowering(body)
+        }
+        StmtKind::Loop { body } | StmtKind::Scope { body } => {
+            block_needs_whole_program_mir_lowering(body)
+        }
+        StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::BreakVal(None)
+        | StmtKind::Continue
+        | StmtKind::Error => false,
+    }
+}
+
+fn block_needs_whole_program_mir_lowering(block: &ichor_ast::Block) -> bool {
+    block
+        .stmts
+        .iter()
+        .any(stmt_needs_whole_program_mir_lowering)
+        || block
+            .tail_expr
+            .as_deref()
+            .is_some_and(expr_needs_whole_program_mir_lowering)
+}
+
+fn module_needs_whole_program_mir_lowering(ast: &Program) -> bool {
+    for item in &ast.items {
+        match item {
+            Item::Impl(_) | Item::Trait(_) | Item::Effect(_) | Item::Const(_) => return true,
+            Item::Mod(m) if m.items.is_some() => return true,
+            Item::Function(f)
+                if !f.fails.is_empty()
+                    || !f.needs.is_empty()
+                    || !f.generics.is_empty()
+                    || block_needs_whole_program_mir_lowering(&f.body) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_aggregate_abi_type(ty: &ichor_typeck::Type) -> bool {
+    matches!(
+        ty,
+        ichor_typeck::Type::Struct(_)
+            | ichor_typeck::Type::Enum(_)
+            | ichor_typeck::Type::Array { .. }
+            | ichor_typeck::Type::Simd { .. }
+            | ichor_typeck::Type::Tuple(_)
+            | ichor_typeck::Type::Str
+    )
+}
+
+fn module_has_aggregate_abi_boundary(
+    mir: &ichor_mir::MirProgram,
+    external_fns: &[ExternalFnSig],
+) -> bool {
+    let mut called_names: HashSet<&str> = HashSet::new();
+    for func in &mir.functions {
+        if is_aggregate_abi_type(&func.return_type) {
+            return true;
+        }
+        for &pid in &func.params {
+            if is_aggregate_abi_type(&func.locals[pid].ty) {
+                return true;
+            }
+        }
+        for bb in &func.blocks {
+            for stmt in &bb.stmts {
+                if let ichor_mir::MirStmt::Call { callee, .. } = stmt {
+                    called_names.insert(callee.as_str());
+                }
+            }
+        }
+    }
+    for ext in external_fns {
+        if called_names.contains(ext.name.as_str())
+            && (is_aggregate_abi_type(&ext.return_type)
+                || ext.params.iter().any(is_aggregate_abi_type))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_single_module_object(
     frontend: &IncrementalFrontend,
@@ -3075,12 +3365,17 @@ fn compile_single_module_object(
     external_fns: &[ExternalFnSig],
     opt_level: u8,
     overflow_checks: bool,
+    target: &TargetConfig,
+    hybrid_c_active: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
 ) -> Result<bool, Diagnostic> {
     let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) else {
         return Ok(false);
     };
+    if module_needs_whole_program_mir_lowering(&ast) {
+        return Ok(false);
+    }
     let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
     let mod_typed = ichor_typeck::TypedProgram {
         structs: typed_skeleton.structs.clone(),
@@ -3112,16 +3407,21 @@ fn compile_single_module_object(
     );
     mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-    if mir_uses_c_runtime_intrinsics(&mir) || !cranelift_supports_mir(&mir) {
-        return Ok(false);
-    }
+    let use_c_object = frontend.module_uses_normative(mid)
+        || mir_uses_c_runtime_intrinsics(&mir)
+        || !cranelift_supports_mir(&mir)
+        || (hybrid_c_active && module_has_aggregate_abi_boundary(&mir, external_fns));
 
     let t_cg = Instant::now();
-    let obj_bytes = compile_module_to_object(&mir, external_fns, opt_level, overflow_checks)?;
+    let obj_bytes = if use_c_object {
+        compile_module_to_object_via_c(&mir, external_fns, opt_level, overflow_checks, target)?
+    } else {
+        compile_module_to_object(&mir, external_fns, opt_level, overflow_checks)?
+    };
     write_file_atomic(obj_path, &obj_bytes).map_err(|e| {
         Diagnostic::error(
             "E0433",
-            format!("failed to write cached Cranelift object file: {}", e),
+            format!("failed to write cached object file: {}", e),
             Span::dummy(),
         )
     })?;
@@ -3138,6 +3438,8 @@ fn compile_dirty_module_objects(
     external_fns: &[ExternalFnSig],
     opt_level: u8,
     overflow_checks: bool,
+    target: &TargetConfig,
+    hybrid_c_active: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
 ) -> Result<bool, Vec<Diagnostic>> {
@@ -3154,6 +3456,8 @@ fn compile_dirty_module_objects(
             external_fns,
             opt_level,
             overflow_checks,
+            target,
+            hybrid_c_active,
             mir_us,
             codegen_us,
         )
@@ -3180,6 +3484,8 @@ fn compile_dirty_module_objects(
                         external_fns,
                         opt_level,
                         overflow_checks,
+                        target,
+                        hybrid_c_active,
                         mir_us,
                         codegen_us,
                     ));
@@ -3635,14 +3941,18 @@ fn try_compile_incremental_dev(
     }
 
     // Fall back cleanly to whole-program pipeline if any module declares externs, statics,
-    // async functions, or normative language features.
+    // async functions, or requires whole-program AST lowering (generics / inline `mod`),
+    // while ALWAYS persisting `query-cache.bin` so subsequent checks/builds stay warm.
     if frontend.has_non_cranelift_signatures(&check_out.topo_order)
-        || frontend.any_module_uses_normative(&check_out.topo_order)
+        || frontend.any_module_needs_lowering(&check_out.topo_order)
     {
+        let _ = frontend.save_to_dir(cache_dir);
         return Ok(None);
     }
 
-    if can_try_native {
+    let any_normative = frontend.any_module_uses_normative(&check_out.topo_order);
+
+    if can_try_native && !any_normative {
         match try_compile_incremental_native_with_frontend(
             &frontend,
             &check_out,
@@ -3654,9 +3964,13 @@ fn try_compile_incremental_dev(
             total_start,
         )? {
             IncrementalNativeAttempt::Compiled(res) => return Ok(Some(*res)),
-            IncrementalNativeAttempt::FallbackToWholeProgram => return Ok(None),
+            IncrementalNativeAttempt::FallbackToWholeProgram => {
+                let _ = frontend.save_to_dir(cache_dir);
+                return Ok(None);
+            }
             IncrementalNativeAttempt::FallbackToCranelift => {
                 if !can_try_cranelift {
+                    let _ = frontend.save_to_dir(cache_dir);
                     return Ok(None);
                 }
             }
@@ -3664,7 +3978,7 @@ fn try_compile_incremental_dev(
     }
 
     if can_try_cranelift {
-        return try_compile_incremental_cranelift(
+        let res = try_compile_incremental_cranelift(
             &frontend,
             &check_out,
             options,
@@ -3675,9 +3989,14 @@ fn try_compile_incremental_dev(
             &compiler_version,
             overflow_checks,
             total_start,
-        );
+        )?;
+        if res.is_none() {
+            let _ = frontend.save_to_dir(cache_dir);
+        }
+        return Ok(res);
     }
 
+    let _ = frontend.save_to_dir(cache_dir);
     Ok(None)
 }
 
@@ -3740,6 +4059,25 @@ fn try_compile_incremental_cranelift(
     let mir_us = AtomicU64::new(0);
     let codegen_us = AtomicU64::new(0);
 
+    let hybrid_c_active = frontend.any_module_uses_normative(&check_out.topo_order);
+
+    // Aggregate C runtime slice requirements from cached module summaries without parsing green modules.
+    let mut rt_slices = ichor_codegen::c_runtime_cache::RuntimeSlices {
+        needs_sys: false,
+        needs_sync: false,
+        needs_eco: false,
+        needs_rt: false,
+    };
+    for &mid in &check_out.topo_order {
+        if let Some(sig) = frontend.module_signature(mid) {
+            let cs = &sig.cap_summary;
+            rt_slices.needs_sys |= cs.uses_sys_intrinsics;
+            rt_slices.needs_sync |= cs.uses_sync_intrinsics;
+            rt_slices.needs_eco |= cs.uses_eco_intrinsics;
+            rt_slices.needs_rt |= cs.uses_rt_bridge || cs.uses_mem_intrinsics || cs.uses_sys_intrinsics;
+        }
+    }
+
     let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
     let mut external_fns_opt: Option<Vec<ExternalFnSig>> = None;
 
@@ -3762,6 +4100,8 @@ fn try_compile_incremental_cranelift(
             &external_fns,
             options.opt_level,
             overflow_checks,
+            &options.target,
+            hybrid_c_active,
             &mir_us,
             &codegen_us,
         )?;
@@ -3773,12 +4113,55 @@ fn try_compile_incremental_cranelift(
         external_fns_opt = Some(external_fns);
     }
 
+    // Prepare optional cached C runtime object / ecosystem static library for hybrid linking
+    let c_rt_obj = if rt_slices.any() {
+        let c_driver = ichor_codegen::find_c_driver();
+        let rt_cache_dir = ichor_codegen::c_runtime_cache::default_c_runtime_cache_dir();
+        Some(
+            ichor_codegen::c_runtime_cache::ensure_cached_c_runtime_in_dir(
+                rt_slices,
+                c_driver,
+                options.opt_level,
+                LtoMode::None,
+                &options.target,
+                SanitizerMode::None,
+                &rt_cache_dir,
+            )
+            .map_err(|d| vec![d])?,
+        )
+    } else {
+        None
+    };
+    let eco_static_lib = if rt_slices.needs_eco {
+        Some(
+            ichor_codegen::ecosystem_runtime_c::ensure_eco_runtime_static_lib(
+                None,
+                options.opt_level,
+                &options.target,
+                SanitizerMode::None,
+                resolved_linker.platform,
+            )
+            .map_err(|d| vec![d])?,
+        )
+    } else {
+        None
+    };
+
     // Unlink any existing output binary before external linking so we never overwrite a
     // previously hard-linked `cached_bin` inode in place.
     let _ = std::fs::remove_file(out_path);
 
     let all_obj_paths: Vec<PathBuf> = all_modules.iter().map(|(_, p)| p.clone()).collect();
-    let link_us = match link_objects_via_cranelift(&all_obj_paths, out_path, &resolved_linker) {
+    let link_us = match link_objects_via_cranelift_with_runtimes(
+        &all_obj_paths,
+        out_path,
+        &resolved_linker,
+        c_rt_obj.as_deref(),
+        eco_static_lib.as_deref(),
+        rt_slices.needs_sync,
+        &options.link_options,
+        SanitizerMode::None,
+    ) {
         Ok(us) => us,
         Err(first_err) if modules_cached > 0 => {
             // Safe recovery if a cached `.o` was corrupted on disk despite header validation:
@@ -3806,6 +4189,8 @@ fn try_compile_incremental_cranelift(
                 &external_fns,
                 options.opt_level,
                 overflow_checks,
+                &options.target,
+                hybrid_c_active,
                 &mir_us,
                 &codegen_us,
             )?;
@@ -3815,8 +4200,17 @@ fn try_compile_incremental_cranelift(
             modules_cached = 0;
             modules_recompiled = all_modules.len();
             let _ = std::fs::remove_file(out_path);
-            link_objects_via_cranelift(&all_obj_paths, out_path, &resolved_linker)
-                .map_err(|_| vec![first_err])?
+            link_objects_via_cranelift_with_runtimes(
+                &all_obj_paths,
+                out_path,
+                &resolved_linker,
+                c_rt_obj.as_deref(),
+                eco_static_lib.as_deref(),
+                rt_slices.needs_sync,
+                &options.link_options,
+                SanitizerMode::None,
+            )
+            .map_err(|_| vec![first_err])?
         }
         Err(e) => return Err(vec![e]),
     };

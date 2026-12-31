@@ -4,9 +4,10 @@ pub mod fingerprint;
 pub mod pipeline;
 
 pub use cache::{
-    decode_disk_cache, load_disk_cache, save_disk_cache, CacheLoadError, CachedConstSig,
-    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
-    CachedTraitSig, DiskCacheData, CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_MAGIC,
+    decode_disk_cache, load_disk_cache, save_disk_cache, CacheLoadError, CachedCapabilitySummary,
+    CachedConstSig, CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig,
+    CachedTraitMethodSig, CachedTraitSig, DiskCacheData, CACHE_FILENAME, CACHE_FORMAT_VERSION,
+    CACHE_MAGIC,
 };
 pub use engine::{MemoMeta, ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 pub use fingerprint::{
@@ -348,7 +349,7 @@ mod tests {
         let loaded = load_disk_cache(&cache_file, "0.1.0").unwrap();
         let loaded_sig = loaded.module_signatures.get(&out1.entry_id).unwrap();
         assert!(loaded_sig.uses_normative);
-        assert!(loaded_sig.needs_lowering);
+        assert!(!loaded_sig.needs_lowering);
         assert_eq!(loaded_sig.enums.len(), 1);
         assert_eq!(loaded_sig.enums[0].name, "Color");
         assert_eq!(loaded_sig.type_aliases.len(), 1);

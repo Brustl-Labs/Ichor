@@ -249,6 +249,275 @@ fn emit_common_type_and_helper_defs(out: &mut String, mir: &MirProgram, struct_m
     out.push_str("static inline void ichor_panic(void) { fprintf(stderr, \"explicit panic\\n\"); exit(101); }\n\n");
 }
 
+/// Generates a self-contained single-module C11 translation unit for hybrid per-module
+/// incremental compilation. Shares the exact `ichor_fn_` symbol naming and SystemV ABI
+/// with Cranelift-compiled `.o` modules, declaring cross-module functions from `external_fns`
+/// as `extern` prototypes and emitting `int main(...)` only in the module defining `main`.
+pub fn generate_module_c(
+    mir: &MirProgram,
+    external_fns: &[crate::cranelift_backend::ExternalFnSig],
+    overflow_checks: bool,
+) -> String {
+    let slices = RuntimeSlices::from_mir_for_c(mir);
+    let struct_map: HashMap<String, StructInfo> = mir
+        .structs
+        .iter()
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+    let extern_names: HashSet<String> = mir.extern_fns.iter().map(|e| e.name.clone()).collect();
+    let defined_names: HashSet<&str> = mir.functions.iter().map(|f| f.name.as_str()).collect();
+
+    let mut fn_param_tys: HashMap<String, Vec<Type>> = HashMap::new();
+    for ext in external_fns {
+        if !ext.params.is_empty() {
+            fn_param_tys.insert(ext.name.clone(), ext.params.clone());
+        }
+    }
+    for func in &mir.functions {
+        let ptys: Vec<Type> = func
+            .params
+            .iter()
+            .map(|&pid| func.locals[pid].ty.clone())
+            .collect();
+        if !ptys.is_empty() {
+            fn_param_tys.insert(func.name.clone(), ptys);
+        }
+    }
+
+    let mut out = String::with_capacity(8192);
+    out.push_str("#include <stdint.h>\n");
+    out.push_str("#include <stdbool.h>\n");
+    out.push_str("#include <stddef.h>\n");
+    out.push_str("#include <stdio.h>\n");
+    out.push_str("#include <stdlib.h>\n");
+    out.push_str("#include <string.h>\n");
+    out.push_str("#include <math.h>\n\n");
+    out.push_str("typedef struct { void* ptr; int64_t len; } ichor_slice_t;\n");
+    out.push_str("#define ICHOR_RT_API static inline\n");
+    out.push_str(crate::std_runtime_c::STD_STR_TYPEDEF_AND_HELPERS);
+    out.push('\n');
+
+    // Collect any extra array typedefs referenced only in external function signatures
+    let mut extra_array_typedefs: BTreeMap<String, (Type, usize)> = BTreeMap::new();
+    let mut local_array_typedefs: BTreeMap<String, (Type, usize)> = BTreeMap::new();
+    for s in &mir.structs {
+        for (_, fty) in &s.fields {
+            collect_array_types(fty, &mut local_array_typedefs);
+        }
+    }
+    for func in &mir.functions {
+        collect_array_types(&func.return_type, &mut local_array_typedefs);
+        for l in &func.locals {
+            collect_array_types(&l.ty, &mut local_array_typedefs);
+        }
+    }
+    for ext in external_fns {
+        collect_array_types(&ext.return_type, &mut extra_array_typedefs);
+        for p in &ext.params {
+            collect_array_types(p, &mut extra_array_typedefs);
+        }
+    }
+
+    emit_common_type_and_helper_defs(&mut out, mir, &struct_map);
+
+    let mut extra_arr_list: Vec<(String, Type, usize)> = extra_array_typedefs
+        .into_iter()
+        .filter(|(k, _)| !local_array_typedefs.contains_key(k))
+        .map(|(k, (t, n))| (k, t, n))
+        .collect();
+    extra_arr_list.sort_by_key(|(_, t, _)| type_depth(t));
+    for (cname, elem_ty, len) in &extra_arr_list {
+        let elem_c = c_type(elem_ty);
+        let safe_len = (*len).max(1);
+        let _ = writeln!(
+            out,
+            "typedef struct {{ {} data[{}]; }} {};",
+            elem_c, safe_len, cname
+        );
+    }
+    if !extra_arr_list.is_empty() {
+        out.push('\n');
+    }
+
+    emit_runtime_extern_decls(slices, &mut out, &extern_names);
+
+    for ef in &mir.extern_fns {
+        let ret = if ef.return_type == Type::Unit {
+            "void".to_string()
+        } else {
+            c_type(&ef.return_type)
+        };
+        let params = if ef.params.is_empty() {
+            "void".to_string()
+        } else {
+            ef.params.iter().map(c_type).collect::<Vec<_>>().join(", ")
+        };
+        let _ = writeln!(out, "extern {} {}({});", ret, ef.name, params);
+    }
+    if !mir.extern_fns.is_empty() {
+        out.push('\n');
+    }
+
+    // Extern declarations for cross-module Ichor functions defined in other `.o` files
+    let mut emitted_ext_fns: HashSet<&str> = HashSet::new();
+    for ext in external_fns {
+        if defined_names.contains(ext.name.as_str()) || !emitted_ext_fns.insert(ext.name.as_str()) {
+            continue;
+        }
+        let ret = if ext.return_type == Type::Unit {
+            "void".to_string()
+        } else {
+            c_type(&ext.return_type)
+        };
+        let params = if ext.params.is_empty() {
+            "void".to_string()
+        } else {
+            ext.params
+                .iter()
+                .map(c_param_type)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(out, "extern {} ichor_fn_{}({});", ret, ext.name, params);
+    }
+    if !emitted_ext_fns.is_empty() {
+        out.push('\n');
+    }
+
+    // Forward declarations for local functions
+    for func in &mir.functions {
+        emit_fn_sig(&mut out, func);
+        out.push_str(";\n");
+    }
+    if !mir.functions.is_empty() {
+        out.push('\n');
+    }
+
+    // Local function bodies
+    for func in &mir.functions {
+        emit_fn_body(
+            &mut out,
+            func,
+            &struct_map,
+            &extern_names,
+            &fn_param_tys,
+            overflow_checks,
+        );
+    }
+
+    // Emit C `main` entry point only in the module that defines `main`
+    if let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") {
+        if slices.needs_rt {
+            out.push_str("int main(int argc, char** argv) {\n");
+            out.push_str("    ichor_rt_init_args(argc, argv);\n");
+        } else {
+            out.push_str("int main(void) {\n");
+        }
+        match main_fn.return_type {
+            Type::Unit => {
+                out.push_str("    ichor_fn_main();\n    return 0;\n");
+            }
+            _ => {
+                out.push_str("    return (int)ichor_fn_main();\n");
+            }
+        }
+        out.push_str("}\n");
+    }
+
+    out
+}
+
+/// Compiles a single module's MIR to an ELF `.o` object file via C11 generation and `cc -c`,
+/// compatible with Cranelift-compiled `.o` files under the SystemV ABI and `ichor_fn_` naming.
+pub fn compile_module_to_object_via_c(
+    mir: &MirProgram,
+    external_fns: &[crate::cranelift_backend::ExternalFnSig],
+    opt_level: u8,
+    overflow_checks: bool,
+    target: &TargetConfig,
+) -> Result<Vec<u8>, Diagnostic> {
+    let slices = RuntimeSlices::from_mir_for_c(mir);
+    let c_src = generate_module_c(mir, external_fns, overflow_checks);
+    let compiler = crate::linker::find_c_driver();
+    let opt_flag = match opt_level {
+        0 => "-O0",
+        1 => "-O1",
+        2 => "-O2",
+        _ => "-O3",
+    };
+
+    let mut temp_guard = crate::cgu::TempFileGuard::new();
+    let base = std::env::temp_dir().join("ichor_hybrid_mod");
+    let c_path = temp_guard.track(crate::cgu::unique_temp_path(&base, "mod.c"));
+    let o_path = temp_guard.track(crate::cgu::unique_temp_path(&base, "mod.o"));
+
+    std::fs::write(&c_path, &c_src).map_err(|e| {
+        Diagnostic::error(
+            "E0440",
+            format!("failed to write temporary module C file: {}", e),
+            Span::dummy(),
+        )
+    })?;
+
+    let mut compile_cmd = Command::new(compiler);
+    compile_cmd
+        .arg("-std=c11")
+        .arg("-fwrapv")
+        .arg("-fPIC")
+        .arg(opt_flag);
+    if let Some(cpu) = &target.target_cpu {
+        compile_cmd.arg(format!("-march={}", cpu));
+    }
+    for feat in &target.target_features {
+        if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
+            if enabled {
+                compile_cmd.arg(format!("-m{}", clang_name));
+            } else {
+                compile_cmd.arg(format!("-mno-{}", clang_name));
+            }
+        }
+    }
+    if target.fast_math {
+        compile_cmd.arg("-ffast-math");
+    } else {
+        compile_cmd.arg("-ffp-contract=off");
+    }
+    if slices.needs_sync {
+        compile_cmd.arg("-pthread");
+    }
+
+    let compile_status = compile_cmd
+        .arg("-c")
+        .arg("-o")
+        .arg(&o_path)
+        .arg(&c_path)
+        .output();
+
+    match compile_status {
+        Ok(out) if out.status.success() => std::fs::read(&o_path).map_err(|e| {
+            Diagnostic::error(
+                "E0440",
+                format!("failed to read compiled module object file: {}", e),
+                Span::dummy(),
+            )
+        }),
+        Ok(out) => Err(Diagnostic::error(
+            "E0441",
+            format!(
+                "module C object compilation failed ({}): {}",
+                compiler,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Span::dummy(),
+        )),
+        Err(e) => Err(Diagnostic::error(
+            "E0442",
+            format!("failed to invoke C compiler `{}`: {}", compiler, e),
+            Span::dummy(),
+        )),
+    }
+}
+
 /// Generates a shared C11 header and `M` parallel CGU `.c` translation units (splitting out the
 /// 5 C runtime sources to be linked from the precompiled cached C runtime object).
 pub fn generate_c_cgus(
@@ -1464,6 +1733,20 @@ fn emit_stmt(
                 _ => {}
             }
             let cname = match callee.as_str() {
+                "print" if args.len() == 1 => match operand_type(&args[0], func, structs) {
+                    Some(Type::Str) => "ichor_print_str".to_string(),
+                    Some(Type::Bool) => "ichor_print_bool".to_string(),
+                    Some(Type::F64) => "ichor_print_f64".to_string(),
+                    Some(Type::F32) => "ichor_print_f32".to_string(),
+                    _ => "ichor_print_i64".to_string(),
+                },
+                "println" if args.len() == 1 => match operand_type(&args[0], func, structs) {
+                    Some(Type::Str) => "ichor_println_str".to_string(),
+                    Some(Type::Bool) => "ichor_println_bool".to_string(),
+                    Some(Type::F64) => "ichor_println_f64".to_string(),
+                    Some(Type::F32) => "ichor_println_f32".to_string(),
+                    _ => "ichor_println_i64".to_string(),
+                },
                 "print_i64" => "ichor_print_i64".to_string(),
                 "println_i64" => "ichor_println_i64".to_string(),
                 "print_f64" => "ichor_print_f64".to_string(),
