@@ -70,6 +70,14 @@ fn executor_spawn_future(exec: &Executor, fut: Future, cancel: &CancelToken) -> 
     };
 }
 
+// Opt-in variant for stackless poll futures whose state buffer guarantees an `i64`
+// result slot at offset 8 (`((int64_t*)state_ptr)[1]`, matching `__AsyncFrame` layout).
+fn executor_spawn_future_result(exec: &Executor, fut: Future, cancel: &CancelToken) -> TaskHandle {
+    return TaskHandle {
+        handle: task_rt_spawn_poll_result(exec.handle, fut.poll_fn, fut.state_ptr, cancel.handle),
+    };
+}
+
 // Spawns a blocking syscall or long-running CPU-bound task onto the dedicated
 // blocking thread pool so work-stealing worker threads never starve (prevents w5 starvation).
 fn executor_spawn_blocking(

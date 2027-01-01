@@ -41,6 +41,10 @@ fn scope_spawn_future(s: &mut Scope, fut: Future) {
     task_rt_scope_spawn_poll(s.handle, fut.poll_fn, fut.state_ptr);
 }
 
+fn scope_spawn_future_result(s: &mut Scope, fut: Future) {
+    task_rt_scope_spawn_poll_result(s.handle, fut.poll_fn, fut.state_ptr);
+}
+
 fn scope_spawn_blocking(s: &mut Scope, task_fn: u64, arg: u64) {
     task_rt_scope_spawn_blocking(s.handle, task_fn, arg);
 }
