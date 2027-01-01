@@ -10,6 +10,11 @@ use ichor_mir::MirFunction;
 /// Programs below this threshold compile in a single CGU to avoid process-spawn overhead.
 pub const DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU: usize = 16;
 
+/// Minimum compilation weight per CGU required to justify spawning an additional automatic CGU.
+/// Prevents small workloads from paying redundant external compiler startup overhead while
+/// still parallelizing medium and large multi-module builds.
+pub const DEFAULT_MIN_WEIGHT_PER_CGU: usize = 1_200;
+
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns a collision-free temporary file path derived from `base_path` with a process-unique
@@ -47,22 +52,29 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Computes the effective number of CGUs to use for `num_functions` given an optional
-/// user/caller override `requested_cgus`.
-pub fn effective_cgu_count(num_functions: usize, requested_cgus: Option<usize>) -> usize {
+/// Computes the effective number of CGUs to use for `num_functions` and `total_weight`
+/// given an optional user/caller override `requested_cgus`.
+pub fn effective_cgu_count(
+    num_functions: usize,
+    total_weight: usize,
+    requested_cgus: Option<usize>,
+) -> usize {
     if num_functions <= 1 {
         return 1;
     }
     match requested_cgus {
         Some(n) => n.max(1).min(num_functions),
         None => {
-            if num_functions < DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU {
+            if num_functions < DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU
+                || total_weight < DEFAULT_MIN_WEIGHT_PER_CGU * 2
+            {
                 1
             } else {
                 let threads = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1);
-                threads.max(1).min(num_functions)
+                let weight_cgus = (total_weight / DEFAULT_MIN_WEIGHT_PER_CGU).max(1);
+                weight_cgus.min(threads).min(num_functions).max(1)
             }
         }
     }
@@ -83,17 +95,23 @@ pub fn partition_functions(
     functions: &[MirFunction],
     requested_cgus: Option<usize>,
 ) -> Vec<Vec<usize>> {
-    let n_cgus = effective_cgu_count(functions.len(), requested_cgus);
-    if n_cgus <= 1 || functions.is_empty() {
-        return vec![(0..functions.len()).collect()];
+    if functions.is_empty() {
+        return vec![Vec::new()];
     }
 
-    // Sort function indices by descending weight, tie-breaking deterministically by original index.
     let mut weighted: Vec<(usize, usize)> = functions
         .iter()
         .enumerate()
         .map(|(idx, f)| (idx, function_weight(f)))
         .collect();
+    let total_weight: usize = weighted.iter().map(|(_, w)| *w).sum();
+
+    let n_cgus = effective_cgu_count(functions.len(), total_weight, requested_cgus);
+    if n_cgus <= 1 {
+        return vec![(0..functions.len()).collect()];
+    }
+
+    // Sort function indices by descending weight, tie-breaking deterministically by original index.
     weighted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let mut bins: Vec<Vec<usize>> = vec![Vec::new(); n_cgus];
@@ -158,10 +176,42 @@ mod tests {
         let fns: Vec<MirFunction> = (0..10)
             .map(|i| make_dummy_fn(&format!("f{}", i), 2, 3))
             .collect();
-        assert_eq!(effective_cgu_count(fns.len(), None), 1);
+        let total_weight: usize = fns.iter().map(function_weight).sum();
+        assert_eq!(effective_cgu_count(fns.len(), total_weight, None), 1);
         let parts = partition_functions(&fns, None);
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0], (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn weight_based_auto_cgu_avoids_over_splitting_and_scales_for_large_builds() {
+        // 32 light functions: >= DEFAULT_MIN_FUNCTIONS_FOR_MULTI_CGU, but low total weight -> 1 CGU.
+        let light_fns: Vec<MirFunction> = (0..32)
+            .map(|i| make_dummy_fn(&format!("light_{}", i), 2, 4))
+            .collect();
+        let light_weight: usize = light_fns.iter().map(function_weight).sum();
+        assert!(light_weight < DEFAULT_MIN_WEIGHT_PER_CGU * 2);
+        assert_eq!(effective_cgu_count(light_fns.len(), light_weight, None), 1);
+        assert_eq!(partition_functions(&light_fns, None).len(), 1);
+
+        // Explicit override must still be honored even for light workloads.
+        assert_eq!(effective_cgu_count(light_fns.len(), light_weight, Some(4)), 4);
+        assert_eq!(partition_functions(&light_fns, Some(4)).len(), 4);
+
+        // Heavy workload scales up to available parallelism (at least 2 on multi-core hosts).
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let heavy_weight = DEFAULT_MIN_WEIGHT_PER_CGU * 2;
+        assert_eq!(
+            effective_cgu_count(64, heavy_weight, None),
+            2usize.min(threads)
+        );
+        let very_heavy_weight = DEFAULT_MIN_WEIGHT_PER_CGU * 16;
+        assert_eq!(
+            effective_cgu_count(64, very_heavy_weight, None),
+            threads.min(16).min(64)
+        );
     }
 
     #[test]

@@ -335,8 +335,8 @@ fn visit_function_body_locals_mut(func: &mut MirFunction, f: &mut impl FnMut(&mu
     }
 }
 
-/// Removes unreferenced synthesized locals (`_ssa_*` and `_inl_*`) from `func.locals`, preserving
-/// `func.params` and original local indices, and remaps all remaining `LocalId` references.
+/// Removes all unreferenced non-parameter locals from `func.locals`, preserving
+/// `func.params` and remapping all remaining `LocalId` references densely.
 pub(crate) fn compact_dead_locals(func: &mut MirFunction) {
     let num_locals = func.locals.len();
     if num_locals == 0 {
@@ -344,11 +344,6 @@ pub(crate) fn compact_dead_locals(func: &mut MirFunction) {
     }
 
     let mut keep = vec![false; num_locals];
-    for (lid, decl) in func.locals.iter().enumerate() {
-        if !decl.name.starts_with("_ssa_") && !decl.name.starts_with("_inl_") {
-            keep[lid] = true;
-        }
-    }
     for &pid in &func.params {
         if pid < num_locals {
             keep[pid] = true;
@@ -3351,7 +3346,7 @@ mod tests {
         assert!(
             f_ck.blocks[0].stmts.iter().any(|s| matches!(
                 s,
-                MirStmt::Assign(Place::Local(2), Rvalue::Binary(BinaryOp::Add, ..))
+                MirStmt::Assign(Place::Local(_), Rvalue::Binary(BinaryOp::Add, ..))
             )),
             "DSE must retain potentially trapping arithmetic when overflow_checks is true"
         );
@@ -4279,6 +4274,65 @@ mod tests {
         assert!(matches!(
             func.blocks[0].terminator,
             Terminator::Return(Some(Operand::Copy(Place::Local(3))))
+        ));
+    }
+
+    #[test]
+    fn compact_dead_locals_removes_unused_user_and_temp_locals_and_remaps_params() {
+        let mut func = mk_simple_fn(
+            "compact_user_dead",
+            vec![0, 3],
+            Type::I64,
+            vec![
+                mk_local(0, "p0_unused", Type::I64),
+                mk_local(1, "dead_user_var", Type::I64),
+                mk_local(2, "_t0", Type::I64),
+                mk_local(3, "p1_live", Type::I64),
+                mk_local(4, "dead_temp", Type::I64),
+                mk_local(5, "result", Type::I64),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Assign(
+                    Place::Local(5),
+                    Rvalue::Binary(
+                        BinaryOp::Add,
+                        Operand::Copy(Place::Local(3)),
+                        Operand::ConstInt(1, Type::I64),
+                    ),
+                )],
+                terminator: Terminator::Return(Some(Operand::Copy(Place::Local(5)))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+
+        compact_dead_locals(&mut func);
+
+        // Both parameters must be preserved (with p1_live remapped from 3 -> 1) and
+        // all unreferenced non-parameter locals removed.
+        assert_eq!(func.params, vec![0, 1]);
+        assert_eq!(func.locals.len(), 3);
+        assert_eq!(func.locals[0].name, "p0_unused");
+        assert_eq!(func.locals[1].name, "p1_live");
+        assert_eq!(func.locals[2].name, "result");
+        for (idx, decl) in func.locals.iter().enumerate() {
+            assert_eq!(decl.id, idx, "LocalDecl.id must match compacted index");
+        }
+        assert!(matches!(
+            func.blocks[0].stmts[0],
+            MirStmt::Assign(
+                Place::Local(2),
+                Rvalue::Binary(
+                    BinaryOp::Add,
+                    Operand::Copy(Place::Local(1)),
+                    Operand::ConstInt(1, Type::I64),
+                ),
+            )
+        ));
+        assert!(matches!(
+            func.blocks[0].terminator,
+            Terminator::Return(Some(Operand::Copy(Place::Local(2))))
         ));
     }
 
