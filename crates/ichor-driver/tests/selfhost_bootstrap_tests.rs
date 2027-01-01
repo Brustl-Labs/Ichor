@@ -1723,4 +1723,66 @@ if(!WebAssembly.validate(b))process.exit(2);
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_stage2_c_codegen_omits_included_stdlib_extern_prototypes() {
+    let dir = fresh_temp_dir("stage2_stdlib_extern_omit");
+    let stage2 = build_stage2_in(&dir);
+
+    let src_path = dir.join("stdlib_extern.ichor");
+    let out_c = dir.join("stdlib_extern.c");
+    // SAFETY: Test fixture exercising extern FFI C prototype emission in Stage 2 codegen.
+    let src = "\
+// SAFETY: Standard C library `labs` declared in `<stdlib.h>`.
+extern \"C\" fn labs(x: i64) -> i64;
+// SAFETY: Standard C library `llabs` declared in `<stdlib.h>`.
+extern \"C\" fn llabs(x: i64) -> i64;
+// SAFETY: Custom non-stdlib extern function used only for emitted-C inspection.
+extern \"C\" fn custom_ffi_add(a: i64, b: i64) -> i64;
+
+fn main() -> i64 {
+    // SAFETY: Calls are only emitted to C, never executed.
+    let a = unsafe { labs(-42) };
+    // SAFETY: Calls are only emitted to C, never executed.
+    let b = unsafe { llabs(-7) };
+    // SAFETY: Calls are only emitted to C, never executed.
+    return unsafe { custom_ffi_add(a, b) };
+}
+";
+    fs::write(&src_path, src).expect("write stdlib_extern.ichor");
+
+    let emit = Command::new(&stage2)
+        .args(["build"])
+        .arg(&src_path)
+        .args(["--emit=c", "-o"])
+        .arg(&out_c)
+        .output_retry()
+        .expect("stage2 emit-c stdlib_extern.ichor");
+    assert!(
+        emit.status.success(),
+        "Stage 2 failed to emit C for stdlib_extern.ichor:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&emit.stdout),
+        String::from_utf8_lossy(&emit.stderr)
+    );
+
+    let emitted_c = fs::read_to_string(&out_c).expect("read stdlib_extern.c");
+    assert!(
+        !emitted_c.contains("extern int64_t labs(int64_t);"),
+        "Stage 2 C codegen must not redeclare <stdlib.h> labs"
+    );
+    assert!(
+        !emitted_c.contains("extern int64_t llabs(int64_t);"),
+        "Stage 2 C codegen must not redeclare <stdlib.h> llabs"
+    );
+    assert!(
+        emitted_c.contains("extern int64_t custom_ffi_add(int64_t, int64_t);"),
+        "Stage 2 C codegen must emit prototype for non-stdlib extern FFI"
+    );
+    assert!(
+        emitted_c.contains("labs("),
+        "Stage 2 C codegen must still emit direct call to labs"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
