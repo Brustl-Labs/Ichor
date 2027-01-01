@@ -699,6 +699,235 @@ fn ast_borrow_origin_type_hardening_rejects_bypasses_and_accepts_valid_code() {
 }
 
 #[test]
+fn method_receiver_mutability_unified_across_typeck_and_borrowck() {
+    let reject_cases: &[(&str, &str, &str)] = &[
+        (
+            "probe_e2_imm_local_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn main() {
+                let c = Counter { val: 0 };
+                let r: &Counter = &c;
+                r.inc();
+            }
+            "#,
+        ),
+        (
+            "probe_e2b_mut_local_imm_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn main() {
+                let c = Counter { val: 0 };
+                let mut r: &Counter = &c;
+                r.inc();
+            }
+            "#,
+        ),
+        (
+            "probe_e2c_mut_param_imm_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn bump(mut r: &Counter) {
+                r.inc();
+            }
+            fn main() {
+                let c = Counter { val: 0 };
+                bump(&c);
+            }
+            "#,
+        ),
+        (
+            "probe_e2d_struct_field_imm_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            struct Holder { c: &Counter }
+            fn main() {
+                let c = Counter { val: 0 };
+                let mut h = Holder { c: &c };
+                h.c.inc();
+            }
+            "#,
+        ),
+        (
+            "non_place_imm_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn get_ref(c: &Counter) -> &Counter { return c; }
+            fn main() {
+                let c = Counter { val: 0 };
+                get_ref(&c).inc();
+            }
+            "#,
+        ),
+        (
+            "nested_imm_ref_mut_method",
+            "E0304",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn main() {
+                let c = Counter { val: 0 };
+                let mut r: &Counter = &c;
+                let mr: &mut &Counter = &mut r;
+                mr.inc();
+            }
+            "#,
+        ),
+        (
+            "probe_e3_vec_push_on_imm_ref",
+            "E0304",
+            r#"
+            fn bump(mut v: &Vec<i64>) {
+                v.push(42);
+            }
+            fn main() {
+                let v: Vec<i64> = Vec::new();
+                bump(&v);
+            }
+            "#,
+        ),
+        (
+            "map_insert_on_imm_ref",
+            "E0304",
+            r#"
+            fn put(mut m: &Map<i64, i64>) {
+                m.insert(1, 2);
+            }
+            fn main() {
+                let m: Map<i64, i64> = Map::new();
+                put(&m);
+            }
+            "#,
+        ),
+        (
+            "vec_push_on_immutable_owned_binding",
+            "E0303",
+            r#"
+            fn main() {
+                let v: Vec<i64> = Vec::new();
+                v.push(42);
+            }
+            "#,
+        ),
+        (
+            "vec_push_while_borrowed",
+            "E0305",
+            r#"
+            fn main() {
+                let mut v: Vec<i64> = Vec::new();
+                let r = &v;
+                v.push(42);
+                let _ = r.len();
+            }
+            "#,
+        ),
+        (
+            "map_insert_while_borrowed",
+            "E0305",
+            r#"
+            fn main() {
+                let mut m: Map<i64, i64> = Map::new();
+                let r = &m;
+                m.insert(1, 2);
+                let _ = r.len();
+            }
+            "#,
+        ),
+        (
+            "vec_len_while_get_mut_active",
+            "E0306",
+            r#"
+            fn main() {
+                let mut v: Vec<i64> = Vec::new();
+                v.push(1);
+                let r = v.get_mut(0);
+                let _n = v.len();
+                let _ = r.is_some();
+            }
+            "#,
+        ),
+    ];
+
+    for (name, expected_code, src) in reject_cases {
+        let errs = check_source(src).expect_err(&format!(
+            "expected `{name}` to fail with {expected_code}, but it passed"
+        ));
+        assert!(
+            errs.iter().any(|d| d.code == *expected_code),
+            "expected `{name}` to emit {expected_code}, got: {errs:?}"
+        );
+    }
+
+    let accept_cases: &[(&str, &str)] = &[
+        (
+            "valid_shared_and_mut_method_on_mut_ref_and_mut_owned",
+            r#"
+            struct Counter { val: i64 }
+            impl Counter {
+                fn get(&self) -> i64 { return self.val; }
+                fn inc(&mut self) { self.val = self.val + 1; }
+            }
+            fn use_mut_ref(r: &mut Counter) -> i64 {
+                r.inc();
+                return r.get();
+            }
+            fn main() {
+                let mut c = Counter { val: 10 };
+                let _ = use_mut_ref(&mut c);
+                c.inc();
+                let _ = c.get();
+            }
+            "#,
+        ),
+        (
+            "valid_vec_and_map_mut_methods_on_mut_ref",
+            r#"
+            fn mutate_collections(v: &mut Vec<i64>, m: &mut Map<i64, i64>) -> u64 {
+                v.push(10);
+                let _ = v.pop();
+                m.insert(1, 2);
+                let _ = m.remove(1);
+                return v.len() + m.len();
+            }
+            fn main() {
+                let mut v: Vec<i64> = Vec::new();
+                let mut m: Map<i64, i64> = Map::new();
+                let _ = mutate_collections(&mut v, &mut m);
+            }
+            "#,
+        ),
+    ];
+
+    for (name, src) in accept_cases {
+        if let Err(errs) = check_source(src) {
+            panic!("expected valid program `{name}` to pass check_source, got: {errs:?}");
+        }
+    }
+}
+
+#[test]
 fn enforce_move_semantics_probes_fail_in_check_and_build() {
     use ichor_driver::{check_file_with_options, CheckOptions};
 

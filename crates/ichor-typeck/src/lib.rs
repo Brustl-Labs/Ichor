@@ -386,6 +386,43 @@ pub struct FnSig {
     pub span: Span,
 }
 
+/// Structured receiver access requirement for a resolved method call.
+/// Shared between `ichor-typeck` and `ichor-borrowck` so user-defined methods
+/// and built-in collection/iterator methods enforce one unified mutability contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverMode {
+    /// Method borrows `self` immutably (`&self` / `view self`).
+    SharedRef,
+    /// Method requires exclusive mutable access to `self` (`&mut self` / `mut self`).
+    MutRef,
+    /// Method consumes `self` by value (`move self` / `into_iter`).
+    Move,
+}
+
+/// Returns `true` if `ty` is an immutable reference `&T` or passes through an
+/// immutable reference via nested references or `Box` wrappers (e.g. `&&T`,
+/// `& &mut T`, `&mut &T`, `Box<&T>`, `&Box<T>`).
+pub fn receiver_has_immutable_ref(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { mutable: false, .. } => true,
+        Type::Ref {
+            mutable: true,
+            inner,
+        }
+        | Type::Box(inner) => receiver_has_immutable_ref(inner),
+        _ => false,
+    }
+}
+
+fn receiver_mode_from_param(is_mut: bool, ty: &Type) -> ReceiverMode {
+    match ty {
+        Type::Ref { mutable: true, .. } => ReceiverMode::MutRef,
+        Type::Ref { mutable: false, .. } => ReceiverMode::SharedRef,
+        _ if is_mut => ReceiverMode::MutRef,
+        _ => ReceiverMode::SharedRef,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TypedProgram {
     pub structs: HashMap<String, StructInfo>,
@@ -396,6 +433,7 @@ pub struct TypedProgram {
     pub expr_types: HashMap<(ModuleId, LocalExprId), Type>,
     pub pattern_binding_types: HashMap<(Span, String), Type>,
     pub method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+    pub method_receiver_modes: HashMap<(ModuleId, LocalExprId), ReceiverMode>,
     pub warnings: Vec<Diagnostic>,
     pub lowered_program: Option<Program>,
     pub effects: HashMap<String, EffectInfo>,
@@ -494,6 +532,32 @@ pub fn check_single_fn_with_env(
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
 ) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
+    let (expr_types, _, errors) = check_single_fn_with_env_and_receivers(
+        fn_def,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        env,
+    );
+    (expr_types, errors)
+}
+
+/// Checks a single function body against a pre-resolved symbol table and normative `TypeEnv`,
+/// returning per-expression types, recorded method receiver modes, and any diagnostics.
+#[allow(clippy::type_complexity)]
+pub fn check_single_fn_with_env_and_receivers(
+    fn_def: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (
+    HashMap<(ModuleId, LocalExprId), Type>,
+    HashMap<(ModuleId, LocalExprId), ReceiverMode>,
+    Vec<Diagnostic>,
+) {
     let mut checker = FnChecker::new_with_env(
         structs,
         functions,
@@ -504,7 +568,11 @@ pub fn check_single_fn_with_env(
         fn_def.is_unsafe,
     );
     checker.check_fn(fn_def);
-    (checker.expr_types, checker.errors)
+    (
+        checker.expr_types,
+        checker.method_receiver_modes,
+        checker.errors,
+    )
 }
 
 /// Checks a single method inside an `impl` block against a pre-resolved symbol table and `TypeEnv`,
@@ -519,6 +587,34 @@ pub fn check_single_impl_method_with_env(
     trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
     env: &TypeEnv,
 ) -> (HashMap<(ModuleId, LocalExprId), Type>, Vec<Diagnostic>) {
+    let (expr_types, _, errors) = check_single_impl_method_with_env_and_receivers(
+        imp,
+        method,
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        env,
+    );
+    (expr_types, errors)
+}
+
+/// Checks a single method inside an `impl` block against a pre-resolved symbol table and `TypeEnv`,
+/// returning per-expression types, recorded method receiver modes, and any diagnostics.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn check_single_impl_method_with_env_and_receivers(
+    imp: &ImplDef,
+    method: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> (
+    HashMap<(ModuleId, LocalExprId), Type>,
+    HashMap<(ModuleId, LocalExprId), ReceiverMode>,
+    Vec<Diagnostic>,
+) {
     let impl_tparams: Vec<String> = imp.generics.iter().map(generic_param_name).collect();
     let self_ty = resolve_type_in_ctx(&imp.target_type, structs, env, &impl_tparams, None, None)
         .unwrap_or(Type::Error);
@@ -575,7 +671,11 @@ pub fn check_single_impl_method_with_env(
         checker.in_async_fn = sig.is_async;
         checker.check_method(method, sig);
     }
-    (checker.expr_types, checker.errors)
+    (
+        checker.expr_types,
+        checker.method_receiver_modes,
+        checker.errors,
+    )
 }
 
 /// Checks a single `static` initializer expression against a pre-resolved symbol table.
@@ -2505,6 +2605,7 @@ fn check_program_impl(
                 expr_types: HashMap::new(),
                 pattern_binding_types: HashMap::new(),
                 method_resolutions: HashMap::new(),
+                method_receiver_modes: HashMap::new(),
                 warnings: Vec::new(),
                 lowered_program,
                 effects: env.effects,
@@ -2616,6 +2717,7 @@ fn check_program_impl(
     let mut pattern_binding_types = HashMap::new();
     let mut method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)> =
         HashMap::new();
+    let mut method_receiver_modes: HashMap<(ModuleId, LocalExprId), ReceiverMode> = HashMap::new();
     let mut warnings = Vec::new();
 
     struct ImplMethodCtx {
@@ -2679,6 +2781,7 @@ fn check_program_impl(
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
                     method_resolutions.extend(checker.method_resolutions);
+                    method_receiver_modes.extend(checker.method_receiver_modes);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
@@ -2709,6 +2812,7 @@ fn check_program_impl(
                     expr_types.extend(checker.expr_types);
                     pattern_binding_types.extend(checker.pattern_binding_types);
                     method_resolutions.extend(checker.method_resolutions);
+                    method_receiver_modes.extend(checker.method_receiver_modes);
                     warnings.extend(checker.warnings);
                     errors.extend(checker.errors);
                 }
@@ -2758,6 +2862,7 @@ fn check_program_impl(
                            local_types: &mut HashMap<(ModuleId, LocalExprId), Type>,
                            local_pat_types: &mut HashMap<(Span, String), Type>,
                            local_methods: &mut HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+                           local_recv_modes: &mut HashMap<(ModuleId, LocalExprId), ReceiverMode>,
                            local_try_errs: &mut HashMap<(ModuleId, LocalExprId), Type>,
                            local_synth_enums: &mut HashMap<String, EnumInfo>,
                            local_inferred_eff_args: &mut HashMap<
@@ -2781,6 +2886,7 @@ fn check_program_impl(
                 local_types.extend(checker.expr_types);
                 local_pat_types.extend(checker.pattern_binding_types);
                 local_methods.extend(checker.method_resolutions);
+                local_recv_modes.extend(checker.method_receiver_modes);
                 local_try_errs.extend(checker.try_catch_err_types);
                 local_synth_enums.extend(checker.synthesized_enums);
                 if !checker.inferred_needs_effect_args.is_empty() {
@@ -2839,6 +2945,7 @@ fn check_program_impl(
                 local_types.extend(checker.expr_types);
                 local_pat_types.extend(checker.pattern_binding_types);
                 local_methods.extend(checker.method_resolutions);
+                local_recv_modes.extend(checker.method_receiver_modes);
                 local_try_errs.extend(checker.try_catch_err_types);
                 local_synth_enums.extend(checker.synthesized_enums);
                 local_warnings.extend(checker.warnings);
@@ -2857,6 +2964,7 @@ fn check_program_impl(
             HashMap<(ModuleId, LocalExprId), Type>,
             HashMap<(Span, String), Type>,
             HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+            HashMap<(ModuleId, LocalExprId), ReceiverMode>,
             HashMap<(ModuleId, LocalExprId), Type>,
             HashMap<String, EnumInfo>,
             HashMap<String, HashMap<String, HashMap<String, Type>>>,
@@ -2877,6 +2985,7 @@ fn check_program_impl(
                     let mut local_types = HashMap::new();
                     let mut local_pat_types = HashMap::new();
                     let mut local_methods = HashMap::new();
+                    let mut local_recv_modes = HashMap::new();
                     let mut local_try_errs = HashMap::new();
                     let mut local_synth_enums = HashMap::new();
                     let mut local_inferred_eff_args = HashMap::new();
@@ -2894,6 +3003,7 @@ fn check_program_impl(
                             &mut local_types,
                             &mut local_pat_types,
                             &mut local_methods,
+                            &mut local_recv_modes,
                             &mut local_try_errs,
                             &mut local_synth_enums,
                             &mut local_inferred_eff_args,
@@ -2905,6 +3015,7 @@ fn check_program_impl(
                         local_types,
                         local_pat_types,
                         local_methods,
+                        local_recv_modes,
                         local_try_errs,
                         local_synth_enums,
                         local_inferred_eff_args,
@@ -2915,10 +3026,11 @@ fn check_program_impl(
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (lt, lp, lm, lte, lse, lie, lw, le) in results {
+        for (lt, lp, lm, lrm, lte, lse, lie, lw, le) in results {
             expr_types.extend(lt);
             pattern_binding_types.extend(lp);
             method_resolutions.extend(lm);
+            method_receiver_modes.extend(lrm);
             try_catch_err_types.extend(lte);
             extra_synthesized_enums.extend(lse);
             fn_inferred_effect_args.extend(lie);
@@ -2938,6 +3050,7 @@ fn check_program_impl(
                 &mut expr_types,
                 &mut pattern_binding_types,
                 &mut method_resolutions,
+                &mut method_receiver_modes,
                 &mut try_catch_err_types,
                 &mut extra_synthesized_enums,
                 &mut fn_inferred_effect_args,
@@ -3051,6 +3164,7 @@ fn check_program_impl(
             expr_types,
             pattern_binding_types,
             method_resolutions,
+            method_receiver_modes,
             warnings,
             lowered_program,
             effects: env.effects,
@@ -3701,6 +3815,7 @@ struct FnChecker<'a> {
     expr_types: HashMap<(ModuleId, LocalExprId), Type>,
     pattern_binding_types: HashMap<(Span, String), Type>,
     method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+    method_receiver_modes: HashMap<(ModuleId, LocalExprId), ReceiverMode>,
     warnings: Vec<Diagnostic>,
     errors: Vec<Diagnostic>,
     loop_depth: usize,
@@ -3785,6 +3900,7 @@ impl<'a> FnChecker<'a> {
             expr_types: HashMap::new(),
             pattern_binding_types: HashMap::new(),
             method_resolutions: HashMap::new(),
+            method_receiver_modes: HashMap::new(),
             warnings: Vec::new(),
             errors: Vec::new(),
             loop_depth: 0,
@@ -9236,6 +9352,27 @@ impl<'a> FnChecker<'a> {
         Type::Error
     }
 
+    fn record_and_validate_method_receiver(
+        &mut self,
+        expr_id: (ModuleId, LocalExprId),
+        recv_ty: &Type,
+        mode: ReceiverMode,
+        method_desc: &str,
+        span: Span,
+    ) {
+        self.method_receiver_modes.insert(expr_id, mode);
+        if mode == ReceiverMode::MutRef && receiver_has_immutable_ref(recv_ty) {
+            self.errors.push(Diagnostic::error(
+                "E0304",
+                format!(
+                    "cannot mutate through immutable reference `{}` when calling `{}`",
+                    recv_ty, method_desc
+                ),
+                span,
+            ));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_method_call(
         &mut self,
@@ -9254,10 +9391,10 @@ impl<'a> FnChecker<'a> {
             }
             return Type::Error;
         }
-        let base_ty = match &recv_ty {
-            Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref().clone(),
-            other => other.clone(),
-        };
+        let mut base_ty = recv_ty.clone();
+        while let Type::Ref { inner, .. } | Type::Box(inner) = base_ty {
+            base_ty = *inner;
+        }
         let type_name = match &base_ty {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
             _ => None,
@@ -9284,6 +9421,18 @@ impl<'a> FnChecker<'a> {
                         ),
                     );
                 }
+                let recv_mode = sig
+                    .params
+                    .first()
+                    .map(|(_, is_mut, pty)| receiver_mode_from_param(*is_mut, pty))
+                    .unwrap_or(ReceiverMode::SharedRef);
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    recv_mode,
+                    &format!("{}::{}", tname, method),
+                    span,
+                );
                 let autoref = sig.params.first().and_then(|(_, _, pty)| match pty {
                     Type::Ref { mutable, .. } if !matches!(recv_ty, Type::Ref { .. }) => Some(*mutable),
                     _ => None,
@@ -9351,6 +9500,19 @@ impl<'a> FnChecker<'a> {
                         ),
                     );
                 }
+                let recv_mode = sig
+                    .params
+                    .iter()
+                    .find(|(n, _, _)| n == "self")
+                    .map(|(_, is_mut, pty)| receiver_mode_from_param(*is_mut, pty))
+                    .unwrap_or(ReceiverMode::SharedRef);
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    recv_mode,
+                    &format!("{}::{}", tname, method),
+                    span,
+                );
                 let non_self_params: Vec<&(String, bool, Type)> = sig
                     .params
                     .iter()
@@ -9413,15 +9575,56 @@ impl<'a> FnChecker<'a> {
                 let elem = gargs.first().cloned().unwrap_or(Type::I64);
                 match method {
                     "push" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Vec::push",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, Some(&elem));
                         }
                         return Type::Unit;
                     }
-                    "pop" => return Type::Generic { name: "Option".to_string(), args: vec![elem] },
-                    "len" => return Type::U64,
-                    "is_empty" => return Type::Bool,
+                    "pop" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Vec::pop",
+                            span,
+                        );
+                        return Type::Generic { name: "Option".to_string(), args: vec![elem] };
+                    }
+                    "len" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::len",
+                            span,
+                        );
+                        return Type::U64;
+                    }
+                    "is_empty" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::is_empty",
+                            span,
+                        );
+                        return Type::Bool;
+                    }
                     "get" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::get",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, Some(&Type::U64));
                         }
@@ -9434,6 +9637,13 @@ impl<'a> FnChecker<'a> {
                         };
                     }
                     "get_mut" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Vec::get_mut",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, Some(&Type::U64));
                         }
@@ -9446,19 +9656,56 @@ impl<'a> FnChecker<'a> {
                         };
                     }
                     "get_cloned" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::get_cloned",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, Some(&Type::U64));
                         }
                         return Type::Generic { name: "Option".to_string(), args: vec![elem] };
                     }
-                    "iter" => return Type::Generic { name: "Iter".to_string(), args: vec![elem] },
+                    "iter" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::iter",
+                            span,
+                        );
+                        return Type::Generic { name: "Iter".to_string(), args: vec![elem] };
+                    }
                     "iter_mut" => {
-                        return Type::Generic { name: "IterMut".to_string(), args: vec![elem] }
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Vec::iter_mut",
+                            span,
+                        );
+                        return Type::Generic { name: "IterMut".to_string(), args: vec![elem] };
                     }
                     "into_iter" => {
-                        return Type::Generic { name: "IntoIter".to_string(), args: vec![elem] }
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            "Vec::into_iter",
+                            span,
+                        );
+                        return Type::Generic { name: "IntoIter".to_string(), args: vec![elem] };
                     }
                     "retain" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Vec::retain",
+                            span,
+                        );
                         let pred_ty = Type::FnPtr {
                             params: vec![Type::Ref {
                                 mutable: false,
@@ -9475,6 +9722,13 @@ impl<'a> FnChecker<'a> {
                         return Type::Unit;
                     }
                     "filter_cloned" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Vec::filter_cloned",
+                            span,
+                        );
                         let pred_ty = Type::FnPtr {
                             params: vec![Type::Ref {
                                 mutable: false,
@@ -9498,6 +9752,13 @@ impl<'a> FnChecker<'a> {
                 let v = gargs.get(1).cloned().unwrap_or(Type::I64);
                 match method {
                     "insert" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Map::insert",
+                            span,
+                        );
                         if let Some(a0) = args.first() {
                             self.check_expr(a0, Some(&k));
                         }
@@ -9507,6 +9768,13 @@ impl<'a> FnChecker<'a> {
                         return Type::Generic { name: "Option".to_string(), args: vec![v] };
                     }
                     "get" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::get",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, None);
                         }
@@ -9519,6 +9787,13 @@ impl<'a> FnChecker<'a> {
                         };
                     }
                     "get_mut" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Map::get_mut",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, None);
                         }
@@ -9530,33 +9805,110 @@ impl<'a> FnChecker<'a> {
                             }],
                         };
                     }
-                    "get_cloned" | "remove" => {
+                    "get_cloned" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::get_cloned",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, None);
                         }
                         return Type::Generic { name: "Option".to_string(), args: vec![v] };
                     }
-                    "len" => return Type::U64,
-                    "is_empty" => return Type::Bool,
-                    "keys" => return Type::Generic { name: "Iter".to_string(), args: vec![k] },
-                    "values" => return Type::Generic { name: "Iter".to_string(), args: vec![v] },
+                    "remove" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Map::remove",
+                            span,
+                        );
+                        for a in args {
+                            self.check_expr(a, None);
+                        }
+                        return Type::Generic { name: "Option".to_string(), args: vec![v] };
+                    }
+                    "len" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::len",
+                            span,
+                        );
+                        return Type::U64;
+                    }
+                    "is_empty" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::is_empty",
+                            span,
+                        );
+                        return Type::Bool;
+                    }
+                    "keys" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::keys",
+                            span,
+                        );
+                        return Type::Generic { name: "Iter".to_string(), args: vec![k] };
+                    }
+                    "values" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::values",
+                            span,
+                        );
+                        return Type::Generic { name: "Iter".to_string(), args: vec![v] };
+                    }
                     "iter" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Map::iter",
+                            span,
+                        );
                         return Type::Generic {
                             name: "Iter".to_string(),
                             args: vec![Type::Tuple(vec![k, v])],
-                        }
+                        };
                     }
                     "iter_mut" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            "Map::iter_mut",
+                            span,
+                        );
                         return Type::Generic {
                             name: "IterMut".to_string(),
                             args: vec![Type::Tuple(vec![k, v])],
-                        }
+                        };
                     }
                     "into_iter" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            "Map::into_iter",
+                            span,
+                        );
                         return Type::Generic {
                             name: "IntoIter".to_string(),
                             args: vec![Type::Tuple(vec![k, v])],
-                        }
+                        };
                     }
                     _ => {}
                 }
@@ -9578,6 +9930,13 @@ impl<'a> FnChecker<'a> {
                 };
                 match method {
                     "filter" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::filter", name),
+                            span,
+                        );
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
@@ -9591,6 +9950,13 @@ impl<'a> FnChecker<'a> {
                         return base_ty;
                     }
                     "map" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::map", name),
+                            span,
+                        );
                         let fn_hint = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(elem.clone()),
@@ -9611,6 +9977,13 @@ impl<'a> FnChecker<'a> {
                         };
                     }
                     "fold" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::fold", name),
+                            span,
+                        );
                         let acc_ty = args
                             .first()
                             .map(|a| self.check_expr(a, expected))
@@ -9628,6 +10001,13 @@ impl<'a> FnChecker<'a> {
                         return acc_ty;
                     }
                     "any" | "all" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::{}", name, method),
+                            span,
+                        );
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded],
                             ret: Box::new(Type::Bool),
@@ -9641,6 +10021,13 @@ impl<'a> FnChecker<'a> {
                         return Type::Bool;
                     }
                     "find" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::find", name),
+                            span,
+                        );
                         let pred_ty = Type::FnPtr {
                             params: vec![yielded.clone()],
                             ret: Box::new(Type::Bool),
@@ -9656,19 +10043,51 @@ impl<'a> FnChecker<'a> {
                             args: vec![yielded],
                         };
                     }
-                    "sum" => return expected.cloned().unwrap_or(elem),
-                    "count" => return Type::I64,
+                    "sum" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::sum", name),
+                            span,
+                        );
+                        return expected.cloned().unwrap_or(elem);
+                    }
+                    "count" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::count", name),
+                            span,
+                        );
+                        return Type::I64;
+                    }
                     "collect" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            &format!("{}::collect", name),
+                            span,
+                        );
                         return Type::Generic {
                             name: "Vec".to_string(),
                             args: vec![elem],
-                        }
+                        };
                     }
                     "next" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::MutRef,
+                            &format!("{}::next", name),
+                            span,
+                        );
                         return Type::Generic {
                             name: "Option".to_string(),
                             args: vec![yielded],
-                        }
+                        };
                     }
                     _ => {}
                 }
@@ -9676,15 +10095,47 @@ impl<'a> FnChecker<'a> {
             Type::Generic { name, args: gargs } if name == "Option" => {
                 let inner = gargs.first().cloned().unwrap_or(Type::I64);
                 match method {
-                    "is_some" | "is_none" => return Type::Bool,
-                    "unwrap" => return inner,
+                    "is_some" | "is_none" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            &format!("Option::{}", method),
+                            span,
+                        );
+                        return Type::Bool;
+                    }
+                    "unwrap" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            "Option::unwrap",
+                            span,
+                        );
+                        return inner;
+                    }
                     "unwrap_or" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::Move,
+                            "Option::unwrap_or",
+                            span,
+                        );
                         for a in args {
                             self.check_expr(a, Some(&inner));
                         }
                         return inner;
                     }
                     "cloned" => {
+                        self.record_and_validate_method_receiver(
+                            expr_id,
+                            &recv_ty,
+                            ReceiverMode::SharedRef,
+                            "Option::cloned",
+                            span,
+                        );
                         let unref = match inner {
                             Type::Ref { inner: i, .. } => *i,
                             other => other,
@@ -9702,10 +10153,46 @@ impl<'a> FnChecker<'a> {
 
         // Common methods on any type (clone, len, is_empty, to_string)
         match method {
-            "clone" => return base_ty,
-            "len" => return Type::U64,
-            "is_empty" => return Type::Bool,
-            "to_string" => return Type::Str,
+            "clone" => {
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    ReceiverMode::SharedRef,
+                    "clone",
+                    span,
+                );
+                return base_ty;
+            }
+            "len" => {
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    ReceiverMode::SharedRef,
+                    "len",
+                    span,
+                );
+                return Type::U64;
+            }
+            "is_empty" => {
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    ReceiverMode::SharedRef,
+                    "is_empty",
+                    span,
+                );
+                return Type::Bool;
+            }
+            "to_string" => {
+                self.record_and_validate_method_receiver(
+                    expr_id,
+                    &recv_ty,
+                    ReceiverMode::SharedRef,
+                    "to_string",
+                    span,
+                );
+                return Type::Str;
+            }
             _ => {}
         }
 
@@ -10074,3 +10561,135 @@ fn block_always_returns(block: &Block) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod receiver_mutability_tests {
+    use super::*;
+
+    #[test]
+    fn receiver_has_immutable_ref_handles_direct_and_nested_refs() {
+        let counter = Type::Struct("Counter".into());
+        assert!(!receiver_has_immutable_ref(&counter));
+        assert!(!receiver_has_immutable_ref(&Type::Ref {
+            mutable: true,
+            inner: Box::new(counter.clone()),
+        }));
+        assert!(!receiver_has_immutable_ref(&Type::Box(Box::new(
+            counter.clone()
+        ))));
+        assert!(receiver_has_immutable_ref(&Type::Ref {
+            mutable: false,
+            inner: Box::new(counter.clone()),
+        }));
+        // &&Counter
+        assert!(receiver_has_immutable_ref(&Type::Ref {
+            mutable: false,
+            inner: Box::new(Type::Ref {
+                mutable: false,
+                inner: Box::new(counter.clone()),
+            }),
+        }));
+        // &mut &Counter
+        assert!(receiver_has_immutable_ref(&Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::Ref {
+                mutable: false,
+                inner: Box::new(counter.clone()),
+            }),
+        }));
+        // & &mut Counter
+        assert!(receiver_has_immutable_ref(&Type::Ref {
+            mutable: false,
+            inner: Box::new(Type::Ref {
+                mutable: true,
+                inner: Box::new(counter.clone()),
+            }),
+        }));
+        // Box<&Counter>
+        assert!(receiver_has_immutable_ref(&Type::Box(Box::new(
+            Type::Ref {
+                mutable: false,
+                inner: Box::new(counter),
+            }
+        ))));
+    }
+
+    #[test]
+    fn builtin_vec_and_map_methods_record_receiver_modes_and_reject_imm_ref() {
+        let vec_i64 = Type::Generic {
+            name: "Vec".into(),
+            args: vec![Type::I64],
+        };
+        let imm_vec = Type::Ref {
+            mutable: false,
+            inner: Box::new(vec_i64.clone()),
+        };
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        checker.insert("v".into(), imm_vec);
+        checker.insert("mv".into(), vec_i64);
+
+        let recv_imm = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(1),
+            kind: ExprKind::Ident("v".into()),
+            span: Span::new(0, 1),
+        };
+        let arg = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(2),
+            kind: ExprKind::IntLit(42),
+            span: Span::new(2, 4),
+        };
+        checker.check_method_call(
+            (ModuleId::ROOT, LocalExprId(3)),
+            &recv_imm,
+            "push",
+            &[arg],
+            None,
+            false,
+            Span::new(0, 10),
+        );
+        assert_eq!(
+            checker
+                .method_receiver_modes
+                .get(&(ModuleId::ROOT, LocalExprId(3))),
+            Some(&ReceiverMode::MutRef)
+        );
+        assert!(
+            checker.errors.iter().any(|d| d.code == "E0304"),
+            "expected E0304 for Vec::push on &Vec<i64>, got {:?}",
+            checker.errors
+        );
+
+        let recv_mut = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(4),
+            kind: ExprKind::Ident("mv".into()),
+            span: Span::new(11, 13),
+        };
+        checker.errors.clear();
+        checker.check_method_call(
+            (ModuleId::ROOT, LocalExprId(5)),
+            &recv_mut,
+            "len",
+            &[],
+            None,
+            false,
+            Span::new(11, 19),
+        );
+        assert_eq!(
+            checker
+                .method_receiver_modes
+                .get(&(ModuleId::ROOT, LocalExprId(5))),
+            Some(&ReceiverMode::SharedRef)
+        );
+        assert!(checker.errors.is_empty());
+    }
+}
+

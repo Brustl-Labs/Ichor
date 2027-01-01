@@ -2302,6 +2302,7 @@ fn resolve_symbols_from_signatures(
         expr_types: HashMap::new(),
         pattern_binding_types: HashMap::new(),
         method_resolutions: HashMap::new(),
+        method_receiver_modes: HashMap::new(),
         warnings: Vec::new(),
         lowered_program: None,
         effects: env.effects.clone(),
@@ -3470,10 +3471,10 @@ impl IncrementalFrontend {
             let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
                 return Ok(Vec::new());
             };
-            let (fn_def, expr_types, tc_errs) =
+            let (fn_def, expr_types, method_receiver_modes, tc_errs) =
                 if let Some((imp, method)) = find_impl_method_by_key(&prog, fn_name) {
                     let t_tc = Instant::now();
-                    let (et, errs) = ichor_typeck::check_single_impl_method_with_env(
+                    let (et, rm, errs) = ichor_typeck::check_single_impl_method_with_env_and_receivers(
                         imp,
                         method,
                         &symbols_arc.typed.structs,
@@ -3483,7 +3484,7 @@ impl IncrementalFrontend {
                         &symbols_arc.env,
                     );
                     typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    (method, et, errs)
+                    (method, et, rm, errs)
                 } else {
                     let Some(fn_def) = prog.items.iter().find_map(|it| match it {
                         Item::Function(f) if f.name == fn_name => Some(f),
@@ -3492,7 +3493,7 @@ impl IncrementalFrontend {
                         return Ok(Vec::new());
                     };
                     let t_tc = Instant::now();
-                    let (et, errs) = ichor_typeck::check_single_fn_with_env(
+                    let (et, rm, errs) = ichor_typeck::check_single_fn_with_env_and_receivers(
                         fn_def,
                         &symbols_arc.typed.structs,
                         &symbols_arc.typed.functions,
@@ -3501,14 +3502,15 @@ impl IncrementalFrontend {
                         &symbols_arc.env,
                     );
                     typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    (fn_def, et, errs)
+                    (fn_def, et, rm, errs)
                 };
 
             let t_bc = Instant::now();
-            let bc_errs = ichor_borrowck::check_single_fn_borrows_with_expr_types(
+            let bc_errs = ichor_borrowck::check_single_fn_borrows_with_expr_types_and_receivers(
                 fn_def,
                 &symbols_arc.typed,
                 &expr_types,
+                &method_receiver_modes,
                 Some(&symbols_arc.param_modes),
             );
             borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);

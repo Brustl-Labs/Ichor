@@ -1,0 +1,13 @@
+// category: mutable-aliasing
+// description: Calling built-in Vec::push through an immutable &Vec<i64> reference must fail in type checking with E0304
+// expect-error: E0304
+// expect-substring: immutable reference
+
+fn bump(mut v: &Vec<i64>) {
+    v.push(42);
+}
+
+fn main() {
+    let v: Vec<i64> = Vec::new();
+    bump(&v);
+}

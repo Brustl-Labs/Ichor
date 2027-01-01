@@ -1,0 +1,11 @@
+// category: mutable-aliasing
+// description: Calling Vec::push while an immutable borrow of the Vec is active must fail borrow checking with E0305
+// expect-error: E0305
+// expect-substring: already borrowed
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    let r = &v;
+    v.push(42);
+    let _ = r.len();
+}

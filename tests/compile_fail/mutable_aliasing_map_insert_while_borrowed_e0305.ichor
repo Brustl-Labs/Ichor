@@ -1,0 +1,11 @@
+// category: mutable-aliasing
+// description: Calling Map::insert while an immutable borrow of the Map is active must fail borrow checking with E0305
+// expect-error: E0305
+// expect-substring: already borrowed
+
+fn main() {
+    let mut m: Map<i64, i64> = Map::new();
+    let r = &m;
+    m.insert(1, 2);
+    let _ = r.len();
+}
