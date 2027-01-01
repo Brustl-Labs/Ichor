@@ -419,6 +419,10 @@ impl<T> Vec<T> {
         if additional <= 0 {
             return additional == 0;
         }
+        let max_i64 = 9_223_372_036_854_775_807;
+        if additional > max_i64 - self.len {
+            return false;
+        }
         let needed = self.len + additional;
         if needed <= self.cap {
             return true;
@@ -428,6 +432,10 @@ impl<T> Vec<T> {
             new_cap = 4;
         }
         while new_cap < needed {
+            if new_cap > max_i64 / 2 {
+                new_cap = needed;
+                break;
+            }
             new_cap = new_cap * 2;
         }
         let old_ptr = self.ptr;

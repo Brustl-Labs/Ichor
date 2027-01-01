@@ -177,6 +177,10 @@ impl<K, V> Map<K, V> {
         if additional <= 0 {
             return additional == 0;
         }
+        let max_i64 = 9_223_372_036_854_775_807;
+        if additional > max_i64 - self.len {
+            return false;
+        }
         let needed = self.len + additional;
         if needed <= self.cap {
             return true;
@@ -186,26 +190,48 @@ impl<K, V> Map<K, V> {
             new_cap = 4;
         }
         while new_cap < needed {
+            if new_cap > max_i64 / 2 {
+                new_cap = needed;
+                break;
+            }
             new_cap = new_cap * 2;
         }
         let old_k_ptr = self.keys_ptr;
         let old_v_ptr = self.vals_ptr;
-        let old_k_lay = layout_array::<K>(self.cap);
+        let old_cap = self.cap;
         let new_k_lay = layout_array::<K>(new_cap);
-        let old_v_lay = layout_array::<V>(self.cap);
         let new_v_lay = layout_array::<V>(new_cap);
         if !new_k_lay.valid || !new_v_lay.valid {
             return false;
         }
-        let k_res = alloc_reallocate(&mut self.alloc, old_k_ptr, old_k_lay, new_k_lay);
+        let k_res = alloc_allocate(&mut self.alloc, new_k_lay);
         if k_res.err != 0 {
             return false;
         }
-        self.keys_ptr = k_res.ptr;
-        let v_res = alloc_reallocate(&mut self.alloc, old_v_ptr, old_v_lay, new_v_lay);
+        let v_res = alloc_allocate(&mut self.alloc, new_v_lay);
         if v_res.err != 0 {
+            alloc_deallocate(&mut self.alloc, k_res.ptr, layout_array::<K>(new_cap));
             return false;
         }
+        let mut i = 0;
+        while i < self.len {
+            if old_k_ptr != (0 as u64) && k_res.ptr != (0 as u64) {
+                buf_write::<K>(k_res.ptr, i, buf_read::<K>(old_k_ptr, i));
+            }
+            if old_v_ptr != (0 as u64) && v_res.ptr != (0 as u64) {
+                buf_write::<V>(v_res.ptr, i, buf_read::<V>(old_v_ptr, i));
+            }
+            i = i + 1;
+        }
+        if old_cap > 0 {
+            if old_k_ptr != (0 as u64) {
+                alloc_deallocate(&mut self.alloc, old_k_ptr, layout_array::<K>(old_cap));
+            }
+            if old_v_ptr != (0 as u64) {
+                alloc_deallocate(&mut self.alloc, old_v_ptr, layout_array::<V>(old_cap));
+            }
+        }
+        self.keys_ptr = k_res.ptr;
         self.vals_ptr = v_res.ptr;
         self.cap = new_cap;
         return true;
