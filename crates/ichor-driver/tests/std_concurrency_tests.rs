@@ -2179,5 +2179,448 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
 
+#[test]
+fn test_tsan_reactor_owner_worker_cancel_teardown_and_epoll_close_race() {
+    let c_main = r#"
+#include <assert.h>
+#include <signal.h>
+
+static void test_tcp_connect_cancel_race(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(lfd, (struct sockaddr*)&sa, sizeof(sa)) == 0);
+    socklen_t slen = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr*)&sa, &slen) == 0);
+    int port = ntohs(sa.sin_port);
+    assert(listen(lfd, 128) == 0);
+
+    const char* host = "localhost";
+    for (int i = 0; i < 48; ++i) {
+        uint64_t op_h = ichor_task_rt_io_tcp_connect_start(
+            (uint64_t)(uintptr_t)host, (int64_t)strlen(host), port, 0);
+        assert(op_h != 0);
+        if ((i % 3) == 0) {
+            usleep(100);
+        }
+        ichor_task_rt_io_op_destroy_owned(op_h, -1, 0);
+    }
+    close(lfd);
+}
+
+static void test_epoll_complete_close_race(void) {
+    for (int i = 0; i < 80; ++i) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+        char buf[16];
+        uint64_t op_h = ichor_task_rt_io_tcp_read_start(
+            sv[0], (uint64_t)(uintptr_t)buf, sizeof(buf), 0);
+        assert(op_h != 0);
+        const char msg[] = "hi";
+        assert(send(sv[1], msg, 2, 0) == 2);
+        int64_t out = 0;
+        while (ichor_task_rt_io_op_poll(op_h, (uint64_t)(uintptr_t)&out) == 0) {
+            sched_yield();
+        }
+        assert(out == 2);
+        close(sv[0]);
+        close(sv[1]);
+        ichor_task_rt_io_op_destroy_owned(op_h, -1, 0);
+    }
+}
+
+typedef struct {
+    uint64_t op_h;
+    _Atomic int go;
+} cancel_teardown_arg_t;
+
+static void* cancel_teardown_thread(void* arg) {
+    cancel_teardown_arg_t* ca = (cancel_teardown_arg_t*)arg;
+    while (atomic_load_explicit(&ca->go, memory_order_acquire) == 0) {
+        sched_yield();
+    }
+    ichor_task_rt_io_op_destroy_owned(ca->op_h, -1, 0);
+    return NULL;
+}
+
+static void test_cancel_vs_reactor_destroy(void) {
+    for (int i = 0; i < 16; ++i) {
+        uint64_t rt_h = ichor_task_rt_create(2);
+        assert(rt_h != 0);
+        ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0);
+        char buf[16];
+        ichor_io_op_t* op = ichor_io_op_alloc(ICHOR_IO_OP_TCP_READ, 0);
+        assert(op != NULL);
+        op->fd = sv[0];
+        op->buf_ptr = (uint64_t)(uintptr_t)buf;
+        op->len = sizeof(buf);
+        ichor_reactor_submit_op(&rt->workers[0], op);
+
+        cancel_teardown_arg_t ca;
+        ca.op_h = (uint64_t)(uintptr_t)op;
+        atomic_init(&ca.go, 0);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, cancel_teardown_thread, &ca) == 0);
+        atomic_store_explicit(&ca.go, 1, memory_order_release);
+        if ((i & 1) == 0) sched_yield();
+        ichor_task_rt_destroy(rt_h);
+        pthread_join(th, NULL);
+        close(sv[0]);
+        close(sv[1]);
+    }
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    test_tcp_connect_cancel_race();
+    test_epoll_complete_close_race();
+    test_cancel_vs_reactor_destroy();
+    ichor_task_rt_shutdown_default();
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("reactor_owner_worker_and_epoll_close", "", c_main);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_asan_epoll_fd_reuse_and_nonblock_reset() {
+    let c_main = r#"
+#include <assert.h>
+#include <signal.h>
+
+static void test_epoll_fd_reuse_after_cancel(void) {
+    assert(ichor_task_rt_reactor_backend(0) == ICHOR_REACTOR_EPOLL);
+    for (int iter = 0; iter < 40; ++iter) {
+        int sv1[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv1) == 0);
+        int target_fd = sv1[0];
+        char buf1[16];
+        uint64_t op1 = ichor_task_rt_io_tcp_read_start(
+            target_fd, (uint64_t)(uintptr_t)buf1, sizeof(buf1), 0);
+        assert(op1 != 0);
+        usleep(1000);
+
+        ichor_task_rt_io_op_destroy_owned(op1, -1, 0);
+        close(sv1[0]);
+        close(sv1[1]);
+
+        int sv2[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv2) == 0);
+        assert(sv2[0] == target_fd);
+
+        char buf2[16];
+        memset(buf2, 0, sizeof(buf2));
+        uint64_t op2 = ichor_task_rt_io_tcp_read_start(
+            sv2[0], (uint64_t)(uintptr_t)buf2, sizeof(buf2), 0);
+        assert(op2 != 0);
+        usleep(1000);
+
+        assert(send(sv2[1], "ok42", 4, 0) == 4);
+        int64_t res = 0;
+        int64_t start = ichor_task_rt_monotonic_ns();
+        while (ichor_task_rt_io_op_poll(op2, (uint64_t)(uintptr_t)&res) == 0) {
+            if (ichor_task_rt_monotonic_ns() - start > 2000000000LL) {
+                fprintf(stderr, "HANG on reused FD %d at iter %d\n", target_fd, iter);
+                abort();
+            }
+            usleep(100);
+        }
+        assert(res == 4);
+        assert(memcmp(buf2, "ok42", 4) == 0);
+        ichor_task_rt_io_op_destroy_owned(op2, -1, 0);
+        close(sv2[0]);
+        close(sv2[1]);
+    }
+}
+
+static void test_epoll_nonblock_reset_on_reuse(void) {
+    int lfd1 = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd1 >= 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(lfd1, (struct sockaddr*)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd1, 4) == 0);
+
+    uint64_t op1 = ichor_task_rt_io_tcp_accept_start(lfd1, 0);
+    assert(op1 != 0);
+    usleep(2000);
+    assert((fcntl(lfd1, F_GETFL, 0) & O_NONBLOCK) != 0);
+
+    ichor_task_rt_io_op_destroy_owned(op1, -1, 0);
+    close(lfd1);
+
+    int lfd2 = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd2 == lfd1);
+    assert((fcntl(lfd2, F_GETFL, 0) & O_NONBLOCK) == 0);
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(lfd2, (struct sockaddr*)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd2, 4) == 0);
+
+    uint64_t op2 = ichor_task_rt_io_tcp_accept_start(lfd2, 0);
+    assert(op2 != 0);
+    usleep(5000);
+    assert((fcntl(lfd2, F_GETFL, 0) & O_NONBLOCK) != 0);
+
+    ichor_task_rt_io_op_destroy_owned(op2, -1, 0);
+    close(lfd2);
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    setenv("ICHOR_DISABLE_IO_URING", "1", 1);
+    test_epoll_fd_reuse_after_cancel();
+    test_epoll_nonblock_reset_on_reuse();
+    ichor_task_rt_shutdown_default();
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_asan("epoll_fd_reuse_and_nonblock_reset", c_main);
+}
+
+#[test]
+fn test_ubsan_saturating_deadline_and_semaphore_math() {
+    let c_main = r#"
+#include <assert.h>
+#include <limits.h>
+
+static int64_t fast_task_fn(uint64_t arg) {
+    return (int64_t)arg + 42;
+}
+
+int main(void) {
+    uint64_t sem = ichor_sync_sem_create(INT64_MAX - 10);
+    assert(sem != 0);
+    ichor_sync_sem_release(sem, 100);
+    assert(ichor_sync_sem_available(sem) == INT64_MAX);
+    ichor_sync_sem_release(sem, INT64_MAX);
+    assert(ichor_sync_sem_available(sem) == INT64_MAX);
+    ichor_sync_sem_destroy(sem);
+
+    setenv("ICHOR_DISABLE_IO_URING", "1", 1);
+    uint64_t timer_op = ichor_task_rt_io_timer_start(INT64_MAX, 0);
+    assert(timer_op != 0);
+    ichor_io_op_t* op = (ichor_io_op_t*)(uintptr_t)timer_op;
+    assert(op->deadline_ns == INT64_MAX);
+    usleep(5000);
+    int64_t out = 0;
+    assert(ichor_task_rt_io_op_poll(timer_op, (uint64_t)(uintptr_t)&out) == 0);
+    ichor_task_rt_io_op_destroy_owned(timer_op, -1, 0);
+
+    int64_t res[2] = { -1, -1 };
+    ichor_task_rt_with_timeout(
+        0, (uint64_t)(uintptr_t)fast_task_fn, 7, INT64_MAX, (uint64_t)(uintptr_t)res);
+    assert(res[0] == 0);
+    assert(res[1] == 49);
+
+    ichor_task_rt_shutdown_default();
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_asan("ubsan_saturating_deadline_and_sem", c_main);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_io_uring_partial_submit_eintr_cq_overflow_and_timeout_remove() {
+    let c_main = r#"
+#include <assert.h>
+#include <signal.h>
+
+static _Atomic int g_sig_count = 0;
+static void sigusr1_handler(int sig) {
+    (void)sig;
+    atomic_fetch_add_explicit(&g_sig_count, 1, memory_order_relaxed);
+}
+
+static void* signal_bomber(void* arg) {
+    pthread_t target = *(pthread_t*)arg;
+    for (int i = 0; i < 40; ++i) {
+        pthread_kill(target, SIGUSR1);
+        usleep(500);
+    }
+    return NULL;
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    assert(sigaction(SIGUSR1, &sa, NULL) == 0);
+
+    ichor_reactor_t r;
+    ichor_reactor_init(&r);
+    if (r.backend != ICHOR_REACTOR_URING) {
+        ichor_reactor_destroy(&r);
+        return 0;
+    }
+
+    pthread_t self = pthread_self();
+    pthread_t bomber;
+    assert(pthread_create(&bomber, NULL, signal_bomber, &self) == 0);
+
+    const int N = 300;
+    int sv[300][2];
+    ichor_io_op_t* ops[300];
+    char bufs[300][8];
+    for (int i = 0; i < N; ++i) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv[i]) == 0);
+        ops[i] = ichor_io_op_alloc(ICHOR_IO_OP_TCP_READ, 0);
+        assert(ops[i] != NULL);
+        ops[i]->fd = sv[i][0];
+        ops[i]->buf_ptr = (uint64_t)(uintptr_t)bufs[i];
+        ops[i]->len = 4;
+        atomic_store_explicit(&ops[i]->state, ICHOR_IO_STATE_PENDING, memory_order_release);
+        ichor_io_op_retain(ops[i]);
+        atomic_fetch_add_explicit(&r.active_ops, 1, memory_order_acq_rel);
+        ops[i]->next = NULL;
+        if (r.local_submit_tail) {
+            r.local_submit_tail->next = ops[i];
+            r.local_submit_tail = ops[i];
+        } else {
+            r.local_submit_head = ops[i];
+            r.local_submit_tail = ops[i];
+        }
+        r.local_submit_count += 1;
+    }
+
+    ichor_reactor_poll(&r, 0);
+    assert(r.unsubmitted_sqes == 0);
+
+    for (int i = 0; i < N; ++i) {
+        assert(send(sv[i][1], "test", 4, 0) == 4);
+    }
+
+    int64_t start = ichor_task_rt_monotonic_ns();
+    int done = 0;
+    while (done < N) {
+        ichor_reactor_poll(&r, 1000000LL);
+        done = 0;
+        for (int i = 0; i < N; ++i) {
+            if (atomic_load_explicit(&ops[i]->state, memory_order_acquire) == ICHOR_IO_STATE_READY) {
+                done += 1;
+            }
+        }
+        if (ichor_task_rt_monotonic_ns() - start > 5000000000LL) {
+            fprintf(stderr, "IO_URING burst timed out: %d/%d\n", done, N);
+            abort();
+        }
+    }
+    pthread_join(bomber, NULL);
+    assert(r.unsubmitted_sqes == 0);
+    for (int i = 0; i < N; ++i) {
+        assert(ops[i]->result == 4);
+        assert(memcmp(bufs[i], "test", 4) == 0);
+        ichor_io_op_release(ops[i]);
+        close(sv[i][0]);
+        close(sv[i][1]);
+    }
+
+    /* IORING_OP_TIMEOUT_REMOVE non-collision with ICHOR_REACTOR_TIMER_TAG */
+    ichor_reactor_signal_wake(&r);
+    ichor_reactor_poll(&r, 200000000LL);
+    int64_t t0 = ichor_task_rt_monotonic_ns();
+    ichor_reactor_poll(&r, 15000000LL);
+    int64_t dt = ichor_task_rt_monotonic_ns() - t0;
+    assert(dt >= 10000000LL);
+    assert(r.unsubmitted_sqes == 0);
+
+    /* Real kernel IORING_SQ_CQ_OVERFLOW draining via non-blocking poll */
+    uint32_t cq_size = r.cq_mask + 1;
+    uint32_t overflow_total = cq_size + 64;
+    for (uint32_t i = 0; i < overflow_total; ++i) {
+        struct io_uring_sqe* sqe = ichor_reactor_uring_get_sqe(&r);
+        if (!sqe) {
+            long rc = ichor_reactor_uring_enter(&r, 0U, 0U);
+            assert(rc >= 0);
+            sqe = ichor_reactor_uring_get_sqe(&r);
+        }
+        assert(sqe != NULL);
+        sqe->opcode = IORING_OP_NOP;
+        sqe->user_data = 0;
+    }
+    while (r.unsubmitted_sqes > 0) {
+        long rc = ichor_reactor_uring_enter(&r, 0U, 0U);
+        assert(rc >= 0);
+    }
+    if (r.defer_taskrun) {
+        (void)ichor_reactor_uring_enter(&r, 0U, IORING_ENTER_GETEVENTS);
+    }
+    assert((atomic_load_explicit(r.sq_flags, memory_order_acquire) & IORING_SQ_CQ_OVERFLOW) != 0U);
+    ichor_reactor_poll(&r, 0);
+    ichor_reactor_poll(&r, 0);
+    assert((atomic_load_explicit(r.sq_flags, memory_order_acquire) & IORING_SQ_CQ_OVERFLOW) == 0U);
+
+    ichor_reactor_destroy(&r);
+    return 0;
+}
+"#;
+    let id = CONC_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let c_path = std::env::temp_dir().join(format!(
+        "ichor_rt_uring_stress_{}_{}.c",
+        std::process::id(),
+        id
+    ));
+    let bin_path = std::env::temp_dir().join(format!(
+        "ichor_rt_uring_stress_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let mut full_src = String::new();
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_HEADERS);
+    full_src.push_str(
+        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <errno.h>\n",
+    );
+    full_src.push_str(ichor_codegen::sync_runtime_c::SYNC_RUNTIME_BODY);
+    full_src.push_str(c_main);
+    std::fs::write(&c_path, &full_src).expect("write io_uring stress harness");
+
+    let compile_out = Command::new("gcc")
+        .args(["-std=c11", "-O1", "-g", "-pthread"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke gcc for io_uring stress harness");
+    let _ = std::fs::remove_file(&c_path);
+    assert!(
+        compile_out.status.success(),
+        "failed to compile io_uring stress harness:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let mut cmd = Command::new(&bin_path);
+    let run_out = run_command_with_timeout(
+        &mut cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+        "io_uring_stress_harness",
+    );
+    let _ = std::fs::remove_file(&bin_path);
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "io_uring stress harness failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
 
 
