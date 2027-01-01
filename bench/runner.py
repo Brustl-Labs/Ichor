@@ -34,6 +34,11 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from bench.binary_meta import (
+    evaluate_comparison_conditions,
+    inspect_binary,
+    normalize_binary_strip,
+)
 from bench.blood_release import ensure_blood_binary
 from bench.datasets import ensure_dataset
 from bench.parity import ParityGateError, ParityResult, verify_parity
@@ -231,7 +236,7 @@ def _build_target(
     target_cfg: Dict[str, Any],
     ctx: Dict[str, str],
     repo_root: Path,
-) -> Path:
+) -> Tuple[Path, List[str]]:
     if target_name == "blood":
         stage_dir = Path(ctx["build_dir"]) / "blood_stage"
         pkg_dir = stage_dir / "pkg"
@@ -275,7 +280,7 @@ def _build_target(
         raise RuntimeError(
             f"Build succeeded for {suite_id}/{target_name} but binary not found at {bin_path}"
         )
-    return bin_path
+    return bin_path, build_cmd
 
 
 def _load_baseline_metrics(
@@ -310,7 +315,10 @@ def _load_baseline_metrics(
 
 
 def render_markdown_report(report: Dict[str, Any]) -> str:
-    """Render a concise Markdown summary table from the JSON report."""
+    """Render a Markdown summary table with statistical rigor and binary metadata."""
+    cfg = report.get("config") or {}
+    sessions = cfg.get("sessions", 1)
+    samples_per_target = int(cfg.get("abba_blocks", 0)) * 2 * int(sessions)
     lines = [
         "# Ichor Manifest ABBA Benchmark Report",
         "",
@@ -318,9 +326,10 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         f"- **Platform / Kernel**: `{report['hardware']['platform']}` (kernel `{report['hardware']['kernel']}`)",
         f"- **CPU**: `{report['hardware']['cpu_model']}` ({report['hardware']['cpu_count']} cores)",
         f"- **CPU Pinning**: `taskset_used={report['cpu_pinning']['taskset_used']}`, `core={report['cpu_pinning']['requested_core']}`",
+        f"- **Sampling**: warmup `{cfg.get('warmup_iters')}`, ABBA blocks `{cfg.get('abba_blocks')}` × sessions `{sessions}` (`{samples_per_target}` samples/target, strip-normalized: `{cfg.get('normalize_strip', True)}`)",
         "",
-        "| Suite | Domain | Status | Parity | Ichor Median (ms) | Competitor | Comp Median (ms) | Speedup [95% CI] | Winner | Regression Gate |",
-        "|---|---|---|---|---:|---|---:|---|---|---|",
+        "| Suite | Domain | Status | Parity | Ichor ms (med / mean ± sd [IQR]) | Competitor | Comp ms (med / mean ± sd [IQR]) | Speedup [95% CI] | Winner | Flags | Regression Gate |",
+        "|---|---|---|---|---:|---|---:|---|---|---|---|",
     ]
     for s in report["suites"]:
         sid = s["id"]
@@ -328,25 +337,41 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         st = s["status"]
         if st != "ready":
             lines.append(
-                f"| `{sid}` | `{dom}` | `{st}` | - | - | - | - | - | - | - |"
+                f"| `{sid}` | `{dom}` | `{st}` | - | - | - | - | - | - | - | - |"
             )
             continue
         parity_str = f"{s['parity']['method']}: PASS"
-        ichor_med = s["targets"]["ichor"]["runtime"]["median_ms"]
+        ich_rt = s["targets"]["ichor"]["runtime"]
+        ich_cell = (
+            f"{ich_rt['median_ms']:.2f} / {ich_rt['mean_ms']:.2f} ± "
+            f"{ich_rt.get('stddev_ms', 0.0):.2f} [{ich_rt['iqr_ms']:.2f}]"
+        )
         reg_status = s["regression_gate"]["status"]
+        conds = s.get("comparison_conditions") or {}
+        bin_flag = [] if conds.get("apples_to_apples", True) else ["BIN-MISMATCH"]
         comps = s.get("comparisons", [])
         if not comps:
+            flags_str = ",".join(bin_flag) if bin_flag else "ok"
             lines.append(
-                f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ichor_med:.3f} | - | - | - | - | `{reg_status}` |"
+                f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ich_cell} | - | - | - | - | {flags_str} | `{reg_status}` |"
             )
         else:
             for c in comps:
                 ci = c["speedup_ci95"]
+                comp_t = s["targets"].get(c["competitor"], {})
+                comp_rt = comp_t.get("runtime") or {}
+                comp_cell = (
+                    f"{comp_rt.get('median_ms', c['competitor_median_ms']):.2f} / "
+                    f"{comp_rt.get('mean_ms', c['competitor_median_ms']):.2f} ± "
+                    f"{comp_rt.get('stddev_ms', 0.0):.2f} [{comp_rt.get('iqr_ms', 0.0):.2f}]"
+                )
+                row_flags = list(c.get("flags", [])) + bin_flag
+                flags_str = ",".join(row_flags) if row_flags else "ok"
                 lines.append(
-                    f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ichor_med:.3f} | "
-                    f"`{c['competitor']}` | {c['competitor_median_ms']:.3f} | "
+                    f"| `{sid}` | `{dom}` | `ready` | {parity_str} | {ich_cell} | "
+                    f"`{c['competitor']}` | {comp_cell} | "
                     f"**{c['speedup_ratio']:.2f}x** [{ci[0]:.2f}x, {ci[1]:.2f}x] | "
-                    f"`{c['winner']}` | `{reg_status}` |"
+                    f"`{c['winner']}` | {flags_str} | `{reg_status}` |"
                 )
     summary = report.get("summary") or {}
     gm_rust = summary.get("geomean_ichor_vs_rust")
@@ -359,6 +384,53 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
             f"**Domain Geometric Mean Ratios** (`< 1.000x` = Ichor faster): "
             f"Ichor/Rust = **{rust_str}** | Ichor/Blood = **{blood_str}**"
         )
+    lines.append(
+        f"**Statistical Rigor & Binary Fairness**: "
+        f"high-variance `{summary.get('suites_high_variance', 0)}/{summary.get('suites_ready', 0)}`, "
+        f"inconclusive vs Rust `{summary.get('suites_inconclusive_vs_rust', 0)}/{summary.get('suites_ready', 0)}`, "
+        f"apples-to-apples `{summary.get('suites_apples_to_apples', 0)}/{summary.get('suites_ready', 0)}`"
+    )
+
+    # Binary metadata & comparison conditions transparency table
+    bin_rows: List[str] = []
+    for s in report["suites"]:
+        if s.get("status") != "ready":
+            continue
+        conds = s.get("comparison_conditions") or {}
+        parity_label = (
+            "MATCH"
+            if conds.get("apples_to_apples", True)
+            else f"MISMATCH ({'; '.join(conds.get('mismatches', []))})"
+        )
+        for t_name, t_data in (s.get("targets") or {}).items():
+            bm = t_data.get("binary_metadata")
+            if not isinstance(bm, dict):
+                continue
+            libs = ", ".join(bm.get("shared_libraries") or []) or "none"
+            stripped = (
+                "yes" if bm.get("stripped") is True else ("no" if bm.get("stripped") is False else "n/a")
+            )
+            dbg = (
+                "yes"
+                if bm.get("has_debug_info") is True
+                else ("no" if bm.get("has_debug_info") is False else "n/a")
+            )
+            bin_rows.append(
+                f"| `{s['id']}` | `{t_name}` | `{bm.get('optimization_level', 'unknown')}` | "
+                f"`{bm.get('format', 'unknown')}` | `{bm.get('linking', 'unknown')}` | "
+                f"{stripped} | {dbg} | {bm.get('size_bytes', 0)} | `{libs}` | {parity_label} |"
+            )
+    if bin_rows:
+        lines.extend(
+            [
+                "",
+                "## Binary Metadata & Apples-to-Apples Comparison Conditions",
+                "",
+                "| Suite | Target | Opt | Format | Linking | Stripped | Debug Info | Size (B) | Shared Libs | Parity |",
+                "|---|---|---|---|---|---:|---:|---:|---|---|",
+                *bin_rows,
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -370,6 +442,7 @@ def run_benchmark_manifest(
     competitors: Sequence[str] = ("rust", "blood"),
     warmup_iters: Optional[int] = None,
     abba_blocks: Optional[int] = None,
+    sessions: Optional[int] = None,
     cpu_core: Optional[int] = None,
     disable_taskset: bool = False,
     ichor_bin: Optional[str] = None,
@@ -379,6 +452,8 @@ def run_benchmark_manifest(
     auto_fetch_blood: Optional[bool] = None,
     require_blood: bool = False,
     strict_toolchains: bool = False,
+    normalize_strip: bool = True,
+    strict_binary_parity: bool = False,
     baseline_path: Optional[Path] = None,
     noise_margin_pct: float = 0.0,
     bootstrap_resamples: Optional[int] = None,
@@ -395,6 +470,9 @@ def run_benchmark_manifest(
     defaults = manifest["runner_defaults"]
     eff_warmup = defaults["warmup_iters"] if warmup_iters is None else warmup_iters
     eff_blocks = defaults["abba_blocks"] if abba_blocks is None else abba_blocks
+    eff_sessions = int(defaults.get("sessions", 1)) if sessions is None else int(sessions)
+    if eff_sessions < 1:
+        raise ValueError("sessions must be >= 1")
     eff_core = None if disable_taskset else (defaults["cpu_core"] if cpu_core is None else cpu_core)
     eff_resamples = (
         defaults["bootstrap_resamples"]
@@ -567,6 +645,8 @@ def run_benchmark_manifest(
             built_run_cmds: Dict[str, List[str]] = {}
             built_out_files: Dict[str, Optional[Path]] = {}
             built_missing_ds_cmds: Dict[str, Optional[List[str]]] = {}
+            target_binary_meta: Dict[str, Dict[str, Any]] = {}
+            target_binary_meta_objs: Dict[str, Any] = {}
             for t_name in ["ichor", *active_competitors]:
                 t_cfg = targets_cfg[t_name]
                 t_dir = tmp_root / sid / t_name
@@ -582,7 +662,18 @@ def run_benchmark_manifest(
                     "dataset": str(ds_path),
                     "build_dir": str(t_dir),
                 }
-                _build_target(sid, t_name, t_cfg, ctx, root)
+                built_bin, used_build_cmd = _build_target(sid, t_name, t_cfg, ctx, root)
+                strip_ok = False
+                if normalize_strip:
+                    strip_ok = normalize_binary_strip(built_bin)
+                meta_obj = inspect_binary(
+                    built_bin,
+                    t_name,
+                    used_build_cmd,
+                    normalized_strip=strip_ok,
+                )
+                target_binary_meta_objs[t_name] = meta_obj
+                target_binary_meta[t_name] = meta_obj.to_dict()
                 raw_run_cmd = _format_cmd(t_cfg["run_cmd"], ctx)
                 pinned_cmd, _, _ = build_pinned_command(
                     raw_run_cmd,
@@ -602,6 +693,15 @@ def run_benchmark_manifest(
                     )
                 else:
                     built_missing_ds_cmds[t_name] = None
+
+            comparison_conditions = evaluate_comparison_conditions(
+                target_binary_meta_objs
+            ).to_dict()
+            if strict_binary_parity and not comparison_conditions["apples_to_apples"]:
+                raise RuntimeError(
+                    f"Binary comparison condition mismatch on suite '{sid}': "
+                    + "; ".join(comparison_conditions["mismatches"])
+                )
 
             def _verify_dataset_dependency(target_name: str) -> None:
                 probe_cmd = built_missing_ds_cmds.get(target_name)
@@ -648,39 +748,61 @@ def run_benchmark_manifest(
                 _, p_res = _exec_and_gate(t_name)
                 parity_results[t_name] = p_res.to_dict()
 
-            # Execute warmup + ABBA blocks for each competitor (or standalone if no competitors)
+            # Execute warmup + ABBA blocks across independent sessions
             target_samples: Dict[str, List[float]] = {"ichor": []}
+            target_session_medians: Dict[str, List[float]] = {"ichor": []}
             comparisons: List[Dict[str, Any]] = []
             abba_runs: Dict[str, List[str]] = {}
 
             if not active_competitors:
-                for _ in range(eff_warmup):
-                    _exec_and_gate("ichor")
-                for _ in range(eff_blocks * 2):
-                    ms, _ = _exec_and_gate("ichor")
-                    target_samples["ichor"].append(ms)
-            else:
-                for comp in active_competitors:
-                    # Warmup alternating A, B
+                for _sess in range(eff_sessions):
                     for _ in range(eff_warmup):
                         _exec_and_gate("ichor")
-                        _exec_and_gate(comp)
-
+                    sess_samples: List[float] = []
+                    for _ in range(eff_blocks * 2):
+                        ms, _ = _exec_and_gate("ichor")
+                        sess_samples.append(ms)
+                    target_samples["ichor"].extend(sess_samples)
+                    target_session_medians["ichor"].append(
+                        round(sorted(sess_samples)[len(sess_samples) // 2], 4)
+                    )
+            else:
+                for comp in active_competitors:
                     pair_a: List[float] = []
                     pair_b: List[float] = []
+                    comp_sess_meds_a: List[float] = []
+                    comp_sess_meds_b: List[float] = []
                     executed_seq: List[str] = []
-                    for slot in abba_schedule:
-                        if slot == "A":
-                            ms, _ = _exec_and_gate("ichor")
-                            pair_a.append(ms)
-                            executed_seq.append("ichor")
-                        else:
-                            ms, _ = _exec_and_gate(comp)
-                            pair_b.append(ms)
-                            executed_seq.append(comp)
+                    for _sess in range(eff_sessions):
+                        # Warmup alternating A, B per session
+                        for _ in range(eff_warmup):
+                            _exec_and_gate("ichor")
+                            _exec_and_gate(comp)
+
+                        sess_a: List[float] = []
+                        sess_b: List[float] = []
+                        for slot in abba_schedule:
+                            if slot == "A":
+                                ms, _ = _exec_and_gate("ichor")
+                                sess_a.append(ms)
+                                executed_seq.append("ichor")
+                            else:
+                                ms, _ = _exec_and_gate(comp)
+                                sess_b.append(ms)
+                                executed_seq.append(comp)
+                        pair_a.extend(sess_a)
+                        pair_b.extend(sess_b)
+                        comp_sess_meds_a.append(
+                            round(sorted(sess_a)[len(sess_a) // 2], 4)
+                        )
+                        comp_sess_meds_b.append(
+                            round(sorted(sess_b)[len(sess_b) // 2], 4)
+                        )
 
                     target_samples["ichor"].extend(pair_a)
+                    target_session_medians["ichor"].extend(comp_sess_meds_a)
                     target_samples[comp] = pair_b
+                    target_session_medians[comp] = comp_sess_meds_b
                     abba_runs[comp] = executed_seq
                     comp_res = compare_against_competitor(
                         ichor_samples=pair_a,
@@ -701,8 +823,10 @@ def run_benchmark_manifest(
                     "status": "ready",
                     "source": targets_cfg[t_name]["source"],
                     "runtime": summary.to_dict(),
+                    "session_medians_ms": target_session_medians.get(t_name, []),
                     "samples_ms": [round(x, 4) for x in samples],
                     "parity": parity_results[t_name],
+                    "binary_metadata": target_binary_meta.get(t_name),
                 }
             for t_name, reason in skipped_targets.items():
                 target_summaries[t_name] = {
@@ -752,6 +876,7 @@ def run_benchmark_manifest(
                     },
                     "abba_schedule": abba_schedule,
                     "abba_sequences": abba_runs,
+                    "comparison_conditions": comparison_conditions,
                     "targets": target_summaries,
                     "comparisons": comparisons,
                     "regression_gate": reg_gate,
@@ -766,10 +891,22 @@ def run_benchmark_manifest(
     rust_ratios: List[float] = []
     blood_ratios: List[float] = []
     ready_count = 0
+    high_var_count = 0
+    inconclusive_rust_count = 0
+    apples_to_apples_count = 0
     for sr in suite_reports:
         if sr.get("status") != "ready":
             continue
         ready_count += 1
+        if (sr.get("comparison_conditions") or {}).get("apples_to_apples", False):
+            apples_to_apples_count += 1
+        any_hv = any(
+            bool((td.get("runtime") or {}).get("high_variance", False))
+            for td in (sr.get("targets") or {}).values()
+            if isinstance(td, dict)
+        )
+        if any_hv:
+            high_var_count += 1
         for comp in sr.get("comparisons", []):
             ichor_m = float(comp.get("ichor_median_ms", 0.0))
             comp_m = float(comp.get("competitor_median_ms", 0.0))
@@ -777,6 +914,8 @@ def run_benchmark_manifest(
                 ratio = ichor_m / comp_m
                 if comp.get("competitor") == "rust":
                     rust_ratios.append(ratio)
+                    if comp.get("inconclusive"):
+                        inconclusive_rust_count += 1
                 elif comp.get("competitor") == "blood":
                     blood_ratios.append(ratio)
 
@@ -793,6 +932,9 @@ def run_benchmark_manifest(
         "config": {
             "warmup_iters": eff_warmup,
             "abba_blocks": eff_blocks,
+            "sessions": eff_sessions,
+            "normalize_strip": normalize_strip,
+            "strict_binary_parity": strict_binary_parity,
             "bootstrap_resamples": eff_resamples,
             "bootstrap_seed": eff_seed,
             "competitors": list(competitors),
@@ -801,6 +943,9 @@ def run_benchmark_manifest(
         "suites": suite_reports,
         "summary": {
             "suites_ready": ready_count,
+            "suites_high_variance": high_var_count,
+            "suites_inconclusive_vs_rust": inconclusive_rust_count,
+            "suites_apples_to_apples": apples_to_apples_count,
             "geomean_ichor_vs_rust": _geomean(rust_ratios),
             "geomean_ichor_vs_blood": _geomean(blood_ratios),
         },
@@ -828,8 +973,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="rust,blood",
         help="Comma-separated competitor targets (default: rust,blood)",
     )
-    parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations")
-    parser.add_argument("--blocks", type=int, default=None, help="Number of ABBA blocks")
+    parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations per session")
+    parser.add_argument("--blocks", type=int, default=None, help="Number of ABBA blocks per session")
+    parser.add_argument("--sessions", type=int, default=None, help="Number of independent benchmark sessions")
+    parser.add_argument(
+        "--no-normalize-strip",
+        action="store_true",
+        help="Disable strip normalization of compiled binaries before inspection/timing",
+    )
+    parser.add_argument(
+        "--strict-binary-parity",
+        action="store_true",
+        help="Fail if compared binaries violate apples-to-apples build conditions",
+    )
     parser.add_argument("--cpu-core", type=int, default=None, help="CPU core for taskset -c")
     parser.add_argument("--no-taskset", action="store_true", help="Disable taskset pinning")
     parser.add_argument("--ichor-bin", default=None, help="Path to ichor binary")
@@ -882,6 +1038,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             competitors=comps,
             warmup_iters=args.warmup,
             abba_blocks=args.blocks,
+            sessions=args.sessions,
             cpu_core=args.cpu_core,
             disable_taskset=args.no_taskset,
             ichor_bin=args.ichor_bin,
@@ -891,6 +1048,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             auto_fetch_blood=False if args.no_fetch_blood else None,
             require_blood=args.require_blood,
             strict_toolchains=args.strict_toolchains,
+            normalize_strip=not args.no_normalize_strip,
+            strict_binary_parity=args.strict_binary_parity,
             baseline_path=args.baseline,
             noise_margin_pct=args.noise_margin_pct,
         )

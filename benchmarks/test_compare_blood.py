@@ -61,6 +61,25 @@ class TestStatistics(unittest.TestCase):
         with self.assertRaises(ValueError):
             cb.compute_stats([])
 
+    def test_extended_stats_and_cli_defaults(self) -> None:
+        noisy = cb.compute_stats([10.0, 25.0, 11.0, 28.0, 9.0, 30.0])
+        self.assertTrue(noisy.high_variance)
+        self.assertGreater(noisy.mean, 0.0)
+        self.assertGreater(noisy.variance, 0.0)
+        self.assertGreater(noisy.stddev, 0.0)
+        self.assertGreater(noisy.cv_pct, 10.0)
+        self.assertLessEqual(noisy.ci95_low, noisy.ci95_high)
+        d = noisy.to_dict()
+        self.assertIn("mean", d)
+        self.assertIn("stddev", d)
+        self.assertIn("ci95", d)
+        self.assertIn("high_variance", d)
+
+        args = cb.parse_args([])
+        self.assertEqual(args.iterations, 30)
+        self.assertEqual(args.warmup, 3)
+        self.assertEqual(args.sessions, 1)
+
 
 class TestParityVerification(unittest.TestCase):
     def test_matching_outputs_pass(self) -> None:

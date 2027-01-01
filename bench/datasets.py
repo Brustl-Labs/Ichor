@@ -128,11 +128,35 @@ def generate_arena_graph(seed: int, params: Dict[str, Any], out_path: Path) -> s
     return file_sha256(out_path)
 
 
+def generate_json_events(seed: int, params: Dict[str, Any], out_path: Path) -> str:
+    """Generate deterministic NDJSON structured event records.
+
+    Format: `{"id":<id>,"v":<val>,"ok":<0|1>}\n`
+    """
+    num_records = int(params.get("num_records", 80000))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    state = seed & LCG_MASK
+    lines = []
+    for _ in range(num_records):
+        state = lcg_next(state)
+        rec_id = state % 10000
+        state = lcg_next(state)
+        val = state % 65536
+        state = lcg_next(state)
+        ok = state & 1
+        lines.append(f'{{"id":{rec_id},"v":{val},"ok":{ok}}}\n')
+
+    out_path.write_text("".join(lines), encoding="utf-8", newline="\n")
+    return file_sha256(out_path)
+
+
 GENERATORS: Dict[str, Callable[[int, Dict[str, Any], Path], str]] = {
     "1brc_stations": generate_1brc_stations,
     "cli_logs": generate_cli_logs,
     "task_graph": generate_task_graph,
     "arena_graph": generate_arena_graph,
+    "json_events": generate_json_events,
 }
 
 

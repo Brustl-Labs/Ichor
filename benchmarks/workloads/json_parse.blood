@@ -1,0 +1,142 @@
+// Parsing workload: deterministic JSON record stream tokenizer and parser.
+// Identical algorithm across Ichor, Rust, Blood, and C.
+
+namespace bench
+
+fn write_record(mut buf: Vec<i64>, off: i64, id: i64, val: i64, ok: i64) -> i64 {
+    let u = off.to_u64()
+    buf[u] = 123
+    buf[u + 1] = 34
+    buf[u + 2] = 105
+    buf[u + 3] = 100
+    buf[u + 4] = 34
+    buf[u + 5] = 58
+    buf[u + 6] = 48 + ((id / 100) % 10)
+    buf[u + 7] = 48 + ((id / 10) % 10)
+    buf[u + 8] = 48 + (id % 10)
+    buf[u + 9] = 44
+    buf[u + 10] = 34
+    buf[u + 11] = 118
+    buf[u + 12] = 34
+    buf[u + 13] = 58
+    buf[u + 14] = 48 + ((val / 100) % 10)
+    buf[u + 15] = 48 + ((val / 10) % 10)
+    buf[u + 16] = 48 + (val % 10)
+    buf[u + 17] = 44
+    buf[u + 18] = 34
+    buf[u + 19] = 111
+    buf[u + 20] = 107
+    buf[u + 21] = 34
+    buf[u + 22] = 58
+    buf[u + 23] = 48 + (ok & 1)
+    buf[u + 24] = 125
+    buf[u + 25] = 10
+    off + 26
+}
+
+fn parse_stream(buf: Vec<i64>, len: i64) -> i64 {
+    let pos: i64 = 0
+    let acc: i64 = 0
+    let records: i64 = 0
+
+    while pos < len {
+        while pos < len {
+            let c = buf[pos.to_u64()]
+            if c == 123 {
+                pos += 1
+                break
+            }
+            pos += 1
+        }
+        if pos >= len {
+            break
+        }
+
+        let rec_id: i64 = 0
+        let rec_val: i64 = 0
+        let rec_ok: i64 = 0
+
+        while pos < len {
+            let c = buf[pos.to_u64()]
+            if c == 125 {
+                pos += 1
+                break
+            }
+            if c == 44 || c == 32 || c == 10 {
+                pos += 1
+                continue
+            }
+            let key_hash: i64 = 0
+            if buf[pos.to_u64()] == 34 {
+                pos += 1
+                while pos < len {
+                    let kc = buf[pos.to_u64()]
+                    if kc == 34 {
+                        pos += 1
+                        break
+                    }
+                    key_hash = (key_hash * 31 + kc) & 2147483647
+                    pos += 1
+                }
+            }
+            while pos < len && buf[pos.to_u64()] != 58 {
+                pos += 1
+            }
+            if pos < len && buf[pos.to_u64()] == 58 {
+                pos += 1
+            }
+            let num: i64 = 0
+            while pos < len {
+                let dc = buf[pos.to_u64()]
+                if dc >= 48 && dc <= 57 {
+                    num = num * 10 + (dc - 48)
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if key_hash == 3355 {
+                rec_id = num
+            } else if key_hash == 118 {
+                rec_val = num
+            } else if key_hash == 3548 {
+                rec_ok = num
+            }
+        }
+
+        if rec_ok == 1 {
+            acc = (acc + rec_id * 13 + rec_val * 7) & 2147483647
+        } else {
+            acc = (acc + rec_val) & 2147483647
+        }
+        records += 1
+    }
+
+    (acc + records * 17) & 2147483647
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf: Vec<i64> = Vec.filled(4096, 0)
+    let off: i64 = 0
+    let r: i64 = 0
+    while r < 150 {
+        let id = (r * 7 + 11) % 1000
+        let val = (r * 29 + 5) % 1000
+        let ok = r & 1
+        off = write_record(mut buf, off, id, val, ok)
+        r += 1
+    }
+    let stream_len = off
+
+    let total: i64 = 0
+    let iter: i64 = 0
+    while iter < 1200 {
+        let rec_idx = iter % 150
+        buf[(rec_idx * 26 + 16).to_u64()] = 48 + (iter % 10)
+        let h = parse_stream(buf, stream_len)
+        total = (total + h) & 2147483647
+        iter += 1
+    }
+
+    std.sys.Stdio.write_out("${total}\n")?
+}

@@ -1,0 +1,90 @@
+// Domain 2: Zero-copy I/O & streaming (structured NDJSON record stream parser)
+// Blood reference implementation reading deterministic dataset json_events_v1 from disk.
+
+namespace bench
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        std.sys.Process.exit(1)
+    }
+    let data: Vec<u8> = std.sys.Fs.read(args[0])?
+
+    let total_len: u64 = data.len()
+    let pos: u64 = 0
+    let records: i64 = 0
+    let ok_count: i64 = 0
+    let acc: i64 = 0
+
+    while pos < total_len {
+        while pos < total_len && data[pos] != 123 {
+            pos += 1
+        }
+        if pos >= total_len {
+            break
+        }
+        pos += 1
+
+        let rec_id: i64 = 0
+        let rec_val: i64 = 0
+        let rec_ok: i64 = 0
+
+        while pos < total_len {
+            let c: u8 = data[pos]
+            if c == 125 {
+                pos += 1
+                break
+            }
+            if c == 44 || c == 32 || c == 10 || c == 13 {
+                pos += 1
+                continue
+            }
+            let key_hash: i64 = 0
+            if c == 34 {
+                pos += 1
+                while pos < total_len {
+                    let kc: u8 = data[pos]
+                    if kc == 34 {
+                        pos += 1
+                        break
+                    }
+                    key_hash = (key_hash * 31 + kc.to_i64()) & 2147483647
+                    pos += 1
+                }
+            }
+            while pos < total_len && data[pos] != 58 {
+                pos += 1
+            }
+            if pos < total_len && data[pos] == 58 {
+                pos += 1
+            }
+            let num: i64 = 0
+            while pos < total_len {
+                let dc: u8 = data[pos]
+                if dc >= 48 && dc <= 57 {
+                    num = num * 10 + (dc - 48).to_i64()
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if key_hash == 3355 {
+                rec_id = num
+            } else if key_hash == 118 {
+                rec_val = num
+            } else if key_hash == 3548 {
+                rec_ok = num
+            }
+        }
+
+        if rec_ok == 1 {
+            ok_count += 1
+            acc = (acc + rec_id * 13 + rec_val * 7) & 2147483647
+        } else {
+            acc = (acc + rec_val) & 2147483647
+        }
+        records += 1
+    }
+
+    std.sys.Stdio.write_out("${records}\n${ok_count}\n${acc}\n")?
+}

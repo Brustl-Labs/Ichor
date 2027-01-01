@@ -5,9 +5,13 @@ statistical winner decision, and wall-clock regression gate.
 
 from __future__ import annotations
 
+import math
 import random
-from dataclasses import dataclass
-from typing import Any, Dict, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+HIGH_VARIANCE_IQR_RATIO_PCT = 10.0
+HIGH_VARIANCE_CV_PCT = 15.0
 
 
 def percentile(sorted_vals: Sequence[float], p: float) -> float:
@@ -100,6 +104,11 @@ class SampleSummary:
     iqr_ms: float
     ci95_low_ms: float
     ci95_high_ms: float
+    variance_ms2: float = 0.0
+    stddev_ms: float = 0.0
+    cv_pct: float = 0.0
+    iqr_ratio_pct: float = 0.0
+    high_variance: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -110,7 +119,12 @@ class SampleSummary:
             "min_ms": round(self.min_ms, 4),
             "max_ms": round(self.max_ms, 4),
             "iqr_ms": round(self.iqr_ms, 4),
+            "iqr_ratio_pct": round(self.iqr_ratio_pct, 4),
+            "variance_ms2": round(self.variance_ms2, 6),
+            "stddev_ms": round(self.stddev_ms, 4),
+            "cv_pct": round(self.cv_pct, 4),
             "ci95_ms": [round(self.ci95_low_ms, 4), round(self.ci95_high_ms, 4)],
+            "high_variance": self.high_variance,
         }
 
 
@@ -119,25 +133,42 @@ def summarize_samples(
     resamples: int = 2000,
     seed: int = 20260101,
 ) -> SampleSummary:
-    """Compute summary statistics including median, p95, IQR, and 95% bootstrap CI."""
+    """Compute summary statistics including median, mean, p95, IQR, variance, stddev, CV%, 95% CI, and high-variance flag."""
     if not samples:
         raise ValueError("Cannot summarize empty sample list")
     ordered = sorted(float(x) for x in samples)
+    n = len(ordered)
     q1 = percentile(ordered, 0.25)
     med = percentile(ordered, 0.50)
     q3 = percentile(ordered, 0.75)
     p95 = percentile(ordered, 0.95)
+    mean = sum(ordered) / n
+    iqr = q3 - q1
+    variance = (
+        sum((x - mean) ** 2 for x in ordered) / (n - 1) if n > 1 else 0.0
+    )
+    stddev = math.sqrt(variance)
+    cv_pct = (stddev / mean) * 100.0 if mean > 0.0 else 0.0
+    iqr_ratio_pct = (iqr / med) * 100.0 if med > 0.0 else 0.0
+    high_variance = (
+        iqr_ratio_pct > HIGH_VARIANCE_IQR_RATIO_PCT or cv_pct > HIGH_VARIANCE_CV_PCT
+    )
     ci_lo, ci_hi = bootstrap_median_ci95(ordered, resamples=resamples, seed=seed)
     return SampleSummary(
-        n=len(ordered),
+        n=n,
         median_ms=med,
         p95_ms=p95,
-        mean_ms=sum(ordered) / len(ordered),
+        mean_ms=mean,
         min_ms=ordered[0],
         max_ms=ordered[-1],
-        iqr_ms=q3 - q1,
+        iqr_ms=iqr,
         ci95_low_ms=ci_lo,
         ci95_high_ms=ci_hi,
+        variance_ms2=variance,
+        stddev_ms=stddev,
+        cv_pct=cv_pct,
+        iqr_ratio_pct=iqr_ratio_pct,
+        high_variance=high_variance,
     )
 
 
@@ -150,6 +181,9 @@ class ComparisonResult:
     speedup_ci95_low: float
     speedup_ci95_high: float
     winner: str
+    inconclusive: bool = False
+    high_variance_warning: bool = False
+    flags: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -162,6 +196,9 @@ class ComparisonResult:
                 round(self.speedup_ci95_high, 4),
             ],
             "winner": self.winner,
+            "inconclusive": self.inconclusive,
+            "high_variance_warning": self.high_variance_warning,
+            "flags": list(self.flags),
         }
 
 
@@ -172,7 +209,9 @@ def compare_against_competitor(
     resamples: int = 2000,
     seed: int = 20260101,
 ) -> ComparisonResult:
-    """Compute speedup ratio (competitor / ichor), 95% bootstrap CI, and statistical winner."""
+    """Compute speedup ratio (competitor / ichor), 95% bootstrap CI, winner, and variance/inconclusive flags."""
+    ichor_summary = summarize_samples(ichor_samples, resamples=resamples, seed=seed)
+    comp_summary = summarize_samples(competitor_samples, resamples=resamples, seed=seed)
     ichor_ordered = sorted(float(x) for x in ichor_samples)
     comp_ordered = sorted(float(x) for x in competitor_samples)
     ichor_med = _median_sorted(ichor_ordered)
@@ -189,6 +228,14 @@ def compare_against_competitor(
     else:
         winner = "tie"
 
+    inconclusive = winner == "tie"
+    high_variance_warning = ichor_summary.high_variance or comp_summary.high_variance
+    flags: List[str] = []
+    if inconclusive:
+        flags.append("inconclusive")
+    if high_variance_warning:
+        flags.append("high_variance")
+
     return ComparisonResult(
         competitor=competitor_name,
         ichor_median_ms=ichor_med,
@@ -197,6 +244,9 @@ def compare_against_competitor(
         speedup_ci95_low=ci_lo,
         speedup_ci95_high=ci_hi,
         winner=winner,
+        inconclusive=inconclusive,
+        high_variance_warning=high_variance_warning,
+        flags=flags,
     )
 
 

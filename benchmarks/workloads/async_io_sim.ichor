@@ -1,0 +1,94 @@
+// Async/IO workload: cooperative event-loop task-ring scheduler with buffered I/O framing.
+// 256 cooperative tasks cycle through READ -> TRANSFORM -> FLUSH stages using a ready
+// ring queue and a shared 1024-slot I/O ring buffer.
+// Identical algorithm across Ichor, Rust, Blood, and C.
+
+fn poll_task(
+    tid: i64,
+    stages: &mut [i64; 256],
+    budgets: &mut [i64; 256],
+    accs: &mut [i64; 256],
+    io_ring: &mut [i64; 1024],
+    io_head: i64,
+) -> i64 {
+    let st = stages[tid];
+    if st == 0 {
+        // STAGE_READ: frame 4 words into I/O ring buffer
+        let mut k: i64 = 0;
+        let mut a = accs[tid];
+        while k < 4 {
+            let slot = (io_head + k) & 1023;
+            a = (a * 1664525 + 1013904223 + tid + k) & 2147483647;
+            io_ring[slot] = a;
+            k += 1;
+        }
+        accs[tid] = a;
+        stages[tid] = 1;
+        return 0;
+    }
+    if st == 1 {
+        // STAGE_TRANSFORM: read back and checksum framed words
+        let mut k: i64 = 0;
+        let mut h = accs[tid];
+        while k < 4 {
+            let slot = (io_head + k) & 1023;
+            h = ((h ^ io_ring[slot]) * 16777619) & 2147483647;
+            k += 1;
+        }
+        accs[tid] = h;
+        stages[tid] = 2;
+        return 0;
+    }
+    // STAGE_FLUSH: decrement remaining work cycles; complete when budget == 0
+    let rem = budgets[tid] - 1;
+    budgets[tid] = rem;
+    if rem <= 0 {
+        stages[tid] = 3;
+        return 1;
+    }
+    stages[tid] = 0;
+    return 0;
+}
+
+fn main() {
+    let mut stages: [i64; 256] = [0; 256];
+    let mut budgets: [i64; 256] = [0; 256];
+    let mut accs: [i64; 256] = [0; 256];
+    let mut ready_q: [i64; 512] = [0; 512];
+    let mut io_ring: [i64; 1024] = [0; 1024];
+
+    let mut total_checksum: i64 = 0;
+    let mut round: i64 = 0;
+
+    while round < 450 {
+        let mut q_head: i64 = 0;
+        let mut q_tail: i64 = 0;
+        let mut io_head: i64 = round & 1023;
+
+        let mut t: i64 = 0;
+        while t < 256 {
+            stages[t] = 0;
+            budgets[t] = 1 + ((t + round) & 3);
+            accs[t] = (t * 31 + round * 17 + 7) & 2147483647;
+            ready_q[q_tail & 511] = t;
+            q_tail += 1;
+            t += 1;
+        }
+
+        while q_head < q_tail {
+            let tid = ready_q[q_head & 511];
+            q_head += 1;
+            let done = poll_task(tid, &mut stages, &mut budgets, &mut accs, &mut io_ring, io_head);
+            io_head = (io_head + 4) & 1023;
+            if done == 0 {
+                ready_q[q_tail & 511] = tid;
+                q_tail += 1;
+            } else {
+                total_checksum = (total_checksum + accs[tid]) & 2147483647;
+            }
+        }
+        round += 1;
+    }
+
+    println_i64(total_checksum);
+}

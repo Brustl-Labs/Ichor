@@ -1,0 +1,93 @@
+// Async/IO workload: cooperative event-loop task-ring scheduler with buffered I/O framing.
+// Identical algorithm across Ichor, Rust, Blood, and C.
+
+namespace bench
+
+fn poll_task(
+    tid: i64,
+    mut stages: Vec<i64>,
+    mut budgets: Vec<i64>,
+    mut accs: Vec<i64>,
+    mut io_ring: Vec<i64>,
+    io_head: i64,
+) -> i64 {
+    let tu = tid.to_u64()
+    let st = stages[tu]
+    if st == 0 {
+        let k: i64 = 0
+        let a: i64 = accs[tu]
+        while k < 4 {
+            let slot = ((io_head + k) & 1023).to_u64()
+            a = (a * 1664525 + 1013904223 + tid + k) & 2147483647
+            io_ring[slot] = a
+            k += 1
+        }
+        accs[tu] = a
+        stages[tu] = 1
+        return 0
+    }
+    if st == 1 {
+        let k: i64 = 0
+        let h: i64 = accs[tu]
+        while k < 4 {
+            let slot = ((io_head + k) & 1023).to_u64()
+            h = ((h ^ io_ring[slot]) * 16777619) & 2147483647
+            k += 1
+        }
+        accs[tu] = h
+        stages[tu] = 2
+        return 0
+    }
+    let rem = budgets[tu] - 1
+    budgets[tu] = rem
+    if rem <= 0 {
+        stages[tu] = 3
+        return 1
+    }
+    stages[tu] = 0
+    0
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let stages: Vec<i64> = Vec.filled(256, 0)
+    let budgets: Vec<i64> = Vec.filled(256, 0)
+    let accs: Vec<i64> = Vec.filled(256, 0)
+    let ready_q: Vec<i64> = Vec.filled(512, 0)
+    let io_ring: Vec<i64> = Vec.filled(1024, 0)
+
+    let total_checksum: i64 = 0
+    let round: i64 = 0
+
+    while round < 450 {
+        let q_head: i64 = 0
+        let q_tail: i64 = 0
+        let io_head: i64 = round & 1023
+
+        let t: i64 = 0
+        while t < 256 {
+            let tu = t.to_u64()
+            stages[tu] = 0
+            budgets[tu] = 1 + ((t + round) & 3)
+            accs[tu] = (t * 31 + round * 17 + 7) & 2147483647
+            ready_q[(q_tail & 511).to_u64()] = t
+            q_tail += 1
+            t += 1
+        }
+
+        while q_head < q_tail {
+            let tid = ready_q[(q_head & 511).to_u64()]
+            q_head += 1
+            let done = poll_task(tid, mut stages, mut budgets, mut accs, mut io_ring, io_head)
+            io_head = (io_head + 4) & 1023
+            if done == 0 {
+                ready_q[(q_tail & 511).to_u64()] = tid
+                q_tail += 1
+            } else {
+                total_checksum = (total_checksum + accs[tid.to_u64()]) & 2147483647
+            }
+        }
+        round += 1
+    }
+
+    std.sys.Stdio.write_out("${total_checksum}\n")?
+}

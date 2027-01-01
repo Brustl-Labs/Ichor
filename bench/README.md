@@ -4,11 +4,12 @@ This directory provides a declarative, reproducible benchmark harness for compar
 
 - **Declarative manifest (`bench/manifest.json`)** with strict schema validation (`bench/schema.py`)
 - **Offline, fixed-seed deterministic dataset generators (`bench/datasets.py`)** verified by `SHA-256`
-- **Warmup rounds + ABBA alternating execution** (`A, B, B, A` blocks) to cancel thermal/background drift
+- **Warmup rounds + multi-session ABBA alternating execution** (`A, B, B, A` blocks, default `5` warmups and `15` ABBA blocks = `30` samples/target, configurable `--sessions`) to cancel thermal/background drift
 - **Linux CPU core pinning (`taskset -c <core>`)** with graceful warning fallback on non-Linux hosts
 - **Mandatory `SHA-256` / `CRC-32` output parity gate (`bench/parity.py`)** — any corrupted, mismatched, or missing output invalidates the run and exits non-zero without producing a passing report
+- **Apples-to-apples binary metadata & strip normalization (`bench/binary_meta.py`)** — inspects ELF/Mach-O headers, optimization level, strip status, debug info, static/dynamic linking, shared libraries (`ldd`/`otool -L`), and binary size; normalizes symbol stripping by default (`--no-normalize-strip` to disable) and enforces parity with `--strict-binary-parity`
 - **Toolchain version locking (`bench/toolchains.json`)** and hardware/kernel metadata embedded in every JSON report
-- **Statistical analysis (`bench/stats.py`)**: median, p95, deterministic 95% bootstrap confidence intervals, speedup ratio, statistical winner (`ichor` / competitor / `tie`), and wall-clock regression gate (`max_regression_pct`)
+- **Statistical analysis (`bench/stats.py`)**: median, mean, IQR, standard deviation/variance, CV%, p95, deterministic 95% bootstrap confidence intervals, speedup ratio, high-variance & inconclusive flags, statistical winner (`ichor` / competitor / `tie`), and wall-clock regression gate (`max_regression_pct`)
 
 ## Core Benchmark Domains
 
@@ -16,6 +17,7 @@ This directory provides a declarative, reproducible benchmark harness for compar
 |---|---|---|---|---|
 | `data_structures_aggregation` | `hash_agg_1brc` | `ready` | `sha256` (`stdout`) | `stations_1brc_v1` (seed `1001`) |
 | `zero_copy_io_streaming` | `stream_log_scan` | `ready` | `crc32` (`stdout`) | `cli_logs_v1` (seed `2002`) |
+| `zero_copy_io_streaming` | `json_parse_stream` | `ready` | `sha256` (`stdout`) | `json_events_v1` (seed `5005`) |
 | `lightweight_concurrency_async` | `async_work_scheduler` | `pending` *(Rust reference ready)* | `sha256` (`stdout`) | `task_graph_v1` (seed `3003`) |
 | `memory_alloc_traversal` | `arena_tree_walk` | `ready` | `sha256` (`stdout`) | `arena_graph_v1` (seed `4004`) |
 
@@ -30,10 +32,12 @@ cargo build --release -p ichor-cli
 # 2. Generate all deterministic offline datasets (optional; runner also auto-generates)
 python3 bench/datasets.py --all
 
-# 3. Run all ready suites in ABBA order with taskset pinning & parity gate
+# 3. Run all ready suites in ABBA order with taskset pinning, binary parity, & output parity gate
 python3 bench/runner.py \
-  --blocks 5 \
-  --warmup 2 \
+  --blocks 15 \
+  --warmup 5 \
+  --sessions 1 \
+  --strict-binary-parity \
   --cpu-core 0 \
   --json-out /tmp/ichor_bench.json \
   --md-out /tmp/ichor_bench.md

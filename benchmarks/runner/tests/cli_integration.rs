@@ -585,3 +585,239 @@ fn test_compare_single_workload_regression_fails_with_passing_geomean() {
     assert!(md.contains("| `sum_loop` |"));
     assert!(md.contains("| FAIL |"));
 }
+
+#[test]
+fn test_sessions_extended_stats_binary_metadata_and_markdown() {
+    let tmp = TempDir::new("sessions_meta");
+    let wl_dir = tmp.path.join("workloads");
+    fs::create_dir_all(&wl_dir).unwrap();
+    create_sample_workloads(&wl_dir);
+
+    let mock_ichor = tmp.path.join("mock_ichor");
+    let mock_blood = tmp.path.join("mock_blood");
+    create_mock_ichor(&mock_ichor);
+    create_mock_blood(&mock_blood, None);
+    let report_path = tmp.path.join("report_sessions.json");
+    let md_path = tmp.path.join("report_sessions.md");
+
+    let output = Command::new(runner_bin())
+        .args([
+            "run",
+            "--workloads-dir",
+            wl_dir.to_str().unwrap(),
+            "--ichor-bin",
+            mock_ichor.to_str().unwrap(),
+            "--blood-bin",
+            mock_blood.to_str().unwrap(),
+            "--warmup",
+            "1",
+            "--samples",
+            "3",
+            "--sessions",
+            "2",
+            "--output-json",
+            report_path.to_str().unwrap(),
+            "--markdown-summary",
+            md_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ichor-bench-runner");
+
+    assert!(
+        output.status.success(),
+        "expected success with --sessions 2, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let doc = parse_json(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let cfg = doc.get("config").unwrap();
+    assert_eq!(cfg.get("sessions").and_then(|v| v.as_f64()), Some(2.0));
+    assert_eq!(
+        cfg.get("normalize_strip").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let workloads = doc.get("workloads").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(workloads.len(), 2);
+    for wl in workloads {
+        let rust_target = wl.get("targets").and_then(|t| t.get("rust")).unwrap();
+        let rt = rust_target.get("runtime").unwrap();
+        assert_eq!(
+            rt.get("samples_ms").and_then(|v| v.as_array()).unwrap().len(),
+            6,
+            "3 samples * 2 sessions = 6 pooled samples"
+        );
+        assert!(rt.get("mean_ms").and_then(|v| v.as_f64()).is_some());
+        assert!(rt.get("variance_ms2").and_then(|v| v.as_f64()).is_some());
+        assert!(rt.get("stddev_ms").and_then(|v| v.as_f64()).is_some());
+        assert!(rt.get("cv_pct").and_then(|v| v.as_f64()).is_some());
+        assert_eq!(
+            rt.get("ci95_ms").and_then(|v| v.as_array()).unwrap().len(),
+            2
+        );
+        assert!(rt.get("high_variance").and_then(|v| v.as_bool()).is_some());
+        assert_eq!(
+            rt.get("session_medians_ms")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let meta = rust_target.get("binary_metadata").unwrap();
+        assert_eq!(
+            meta.get("optimization_level").and_then(|v| v.as_str()),
+            Some("O3")
+        );
+        assert_eq!(
+            meta.get("target_cpu").and_then(|v| v.as_str()),
+            Some("native")
+        );
+        assert!(meta.get("size_bytes").and_then(|v| v.as_f64()).unwrap() > 0.0);
+
+        let ratio_stats = wl
+            .get("ratios")
+            .and_then(|r| r.get("ichor_vs_rust_stats"))
+            .unwrap();
+        assert_eq!(
+            ratio_stats
+                .get("ci95")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(ratio_stats
+            .get("inconclusive")
+            .and_then(|v| v.as_bool())
+            .is_some());
+
+        let conds = wl.get("comparison_conditions").unwrap();
+        assert!(conds.get("apples_to_apples").and_then(|v| v.as_bool()).is_some());
+        assert!(conds.get("mismatches").and_then(|v| v.as_array()).is_some());
+        assert!(conds.get("notes").and_then(|v| v.as_array()).is_some());
+    }
+
+    let md = fs::read_to_string(&md_path).expect("read markdown report");
+    assert!(md.contains("Binary Metadata & Apples-to-Apples Comparison Conditions"));
+    assert!(md.contains("Statistical Rigor & Binary Fairness"));
+    assert!(md.contains("95% CI"));
+}
+
+#[test]
+fn test_strict_binary_parity_fails_on_opt_mismatch() {
+    let tmp = TempDir::new("strict_parity");
+    let wl_dir = tmp.path.join("workloads");
+    fs::create_dir_all(&wl_dir).unwrap();
+    create_sample_workloads(&wl_dir);
+
+    let mock_ichor = tmp.path.join("mock_ichor");
+    create_mock_ichor(&mock_ichor);
+
+    // Cranelift backend implies O0/unoptimized vs rustc -C opt-level=3 -> opt-level mismatch
+    let output = Command::new(runner_bin())
+        .args([
+            "run",
+            "--workloads-dir",
+            wl_dir.to_str().unwrap(),
+            "--ichor-bin",
+            mock_ichor.to_str().unwrap(),
+            "--ichor-backend",
+            "cranelift",
+            "--blood-bin",
+            "none",
+            "--strict-binary-parity",
+            "--warmup",
+            "0",
+            "--samples",
+            "2",
+        ])
+        .output()
+        .expect("run ichor-bench-runner with strict-binary-parity");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit when --strict-binary-parity sees optimization mismatch"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("binary comparison condition mismatch")
+            && stderr.contains("optimization_level mismatch"),
+        "expected binary comparison mismatch error message, got: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_directory_based_multi_module_workload_discovery() {
+    let tmp = TempDir::new("multi_mod");
+    let wl_dir = tmp.path.join("workloads");
+    let mod_dir = wl_dir.join("multi_mod");
+    fs::create_dir_all(&mod_dir).unwrap();
+
+    fs::write(
+        mod_dir.join("helper.rs"),
+        "pub fn val() -> i64 { 5050 }\n",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("main.rs"),
+        "mod helper;\nfn main() { println!(\"{}\", helper::val()); }\n",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("main.ichor"),
+        "fn main() { println_i64(5050); }\n",
+    )
+    .unwrap();
+    fs::write(
+        mod_dir.join("main.blood"),
+        "namespace bench\npub fn main() { /* 5050 */ }\n",
+    )
+    .unwrap();
+
+    let mock_ichor = tmp.path.join("mock_ichor");
+    let mock_blood = tmp.path.join("mock_blood");
+    create_mock_ichor(&mock_ichor);
+    create_mock_blood(&mock_blood, None);
+    let report_path = tmp.path.join("report_multi.json");
+
+    let output = Command::new(runner_bin())
+        .args([
+            "run",
+            "--workloads-dir",
+            wl_dir.to_str().unwrap(),
+            "--ichor-bin",
+            mock_ichor.to_str().unwrap(),
+            "--blood-bin",
+            mock_blood.to_str().unwrap(),
+            "--warmup",
+            "0",
+            "--samples",
+            "2",
+            "--output-json",
+            report_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ichor-bench-runner on directory workload");
+
+    assert!(
+        output.status.success(),
+        "expected success on directory-based multi-module workload, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc = parse_json(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    let workloads = doc.get("workloads").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(workloads.len(), 1);
+    assert_eq!(
+        workloads[0].get("name").and_then(|v| v.as_str()),
+        Some("multi_mod")
+    );
+    assert_eq!(
+        workloads[0]
+            .get("parity_verified")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+

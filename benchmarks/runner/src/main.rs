@@ -19,13 +19,16 @@ RUN OPTIONS:
     --workloads-dir <DIR>       Directory containing paired .ichor/.rs/.blood files
                                 (default: benchmarks/workloads)
     --workloads <A,B,...>       Comma-separated subset of workloads to execute
-    --warmup <N>                Warmup iterations per target (default: 2)
-    --samples <N>               Timed iterations per target (default: 7)
+    --warmup <N>                Warmup iterations per target per session (default: 5)
+    --samples <N>               Timed iterations per target per session (default: 30)
+    --sessions <N>              Independent benchmark sessions to reduce drift (default: 1)
     --ichor-bin <PATH|none>     Path to ichor binary (auto-detected if omitted)
     --ichor-backend <BACKEND>   Ichor backend: llvm|c|native|cranelift (default: llvm)
     --rustc-bin <PATH>          Path to rustc binary (default: rustc on PATH)
     --blood-bin <PATH|none>     Path to anomalyco/blood binary (auto-detected if omitted)
     --require-blood             Fail if Blood compiler or any .blood workload is missing
+    --no-normalize-strip        Do not strip-normalize compiled binaries before inspection/timing
+    --strict-binary-parity      Fail if compared binaries violate apples-to-apples build conditions
     --cpu-core <N>              CPU core for Linux taskset -c pinning (default: 0)
     --no-taskset                Disable Linux taskset CPU pinning
     --output-json <PATH>        Write versioned JSON report to PATH
@@ -150,13 +153,16 @@ fn cmd_compare(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
     let mut workloads_dir = resolve_default_workloads_dir();
     let mut workload_filter: Option<Vec<String>> = None;
-    let mut warmup: usize = 2;
-    let mut samples: usize = 7;
+    let mut warmup: usize = 5;
+    let mut samples: usize = 30;
+    let mut sessions: usize = 1;
     let mut ichor_bin: Option<String> = None;
     let mut ichor_backend = "llvm".to_string();
     let mut rustc_bin: Option<String> = None;
     let mut blood_bin: Option<String> = None;
     let mut require_blood = false;
+    let mut normalize_strip = true;
+    let mut strict_binary_parity = false;
     let mut cpu_core: Option<usize> = Some(0);
     let mut disable_taskset = false;
     let mut output_json: Option<PathBuf> = None;
@@ -194,6 +200,16 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
             "--samples" => {
                 let v = next_arg(args, &mut i, "--samples")?;
                 samples = parse_usize(&v, "--samples")?;
+            }
+            "--sessions" => {
+                let v = next_arg(args, &mut i, "--sessions")?;
+                sessions = parse_usize(&v, "--sessions")?;
+            }
+            "--no-normalize-strip" => {
+                normalize_strip = false;
+            }
+            "--strict-binary-parity" => {
+                strict_binary_parity = true;
             }
             "--ichor-bin" => {
                 ichor_bin = Some(next_arg(args, &mut i, "--ichor-bin")?);
@@ -262,6 +278,7 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         workload_filter,
         warmup,
         samples,
+        sessions,
         ichor_bin,
         ichor_backend,
         rustc_bin,
@@ -269,6 +286,8 @@ fn cmd_run(args: &[String]) -> Result<ExitCode, String> {
         require_blood,
         cpu_core,
         disable_taskset,
+        normalize_strip,
+        strict_binary_parity,
     };
 
     let report = run_benchmarks(&config)?;

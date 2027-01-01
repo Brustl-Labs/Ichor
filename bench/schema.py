@@ -129,6 +129,10 @@ def validate_manifest(
             errors.append(
                 "runner_defaults.default_max_regression_pct must be a number > 0"
             )
+        if "sessions" in defaults:
+            sess = defaults["sessions"]
+            if not isinstance(sess, int) or isinstance(sess, bool) or sess < 1:
+                errors.append("runner_defaults.sessions must be an integer >= 1")
 
     # domains
     domains = data.get("domains")

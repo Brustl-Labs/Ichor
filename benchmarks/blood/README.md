@@ -53,7 +53,8 @@ python3 -m unittest -v benchmarks/test_compare_blood.py
 ## Methodology
 
 - **Cold compilation isolation**: Ichor compiles without `--cache` to a fresh output path. Blood stages each workload in a fresh temporary package (`package.blood` + `main.blood`) with a brand-new `--db` store directory, fresh `BLOOD_CACHE_DIR`, and `BLOOD_TOOLCHAIN_AUTO=0` on every compile iteration so no prior verdicts or object caches are reused.
-- **Statistical rigor**: Each metric runs `1` warmup iteration followed by `15` measured iterations (configurable via `--iterations`), reporting **median** and **IQR (`Q3 - Q1`)** along with relative speedup ratios (`blood_median / ichor_median`, where `>1.00x` means Ichor is faster / smaller / lower RSS).
+- **Statistical rigor**: Each metric runs `3` warmup iterations followed by `30` measured iterations per session (configurable via `--iterations`, `--warmup`, and `--sessions`), executing runtime targets in interleaved alternating order to cancel thermal/scheduling drift. Reports **median**, **mean**, **IQR (`Q3 - Q1`)**, **variance/standard deviation**, **CV%**, **95% bootstrap CI**, high-variance flags, and relative speedup ratios (`blood_median / ichor_median`, where `>1.00x` means Ichor is faster / smaller / lower RSS).
+- **Binary metadata & strip normalization**: Compiled binaries are strip-normalized by default (`--no-normalize-strip` to disable) and inspected for binary format (ELF/Mach-O), optimization level, linking mode, shared libraries, symbol stripping, debug info, and binary size, with a Binary Metadata table included in Markdown and JSON reports.
 - **Peak RSS**: Uses GNU `/usr/bin/time -f %M` when available, falling back to POSIX `os.wait4` `ru_maxrss` (note: when falling back to `os.wait4` from Python on Linux, tiny binaries whose RSS is below the Python runner's own ~24 MB RSS inherit the parent's `hiwater_rss` floor).
 
 ## Baseline Measured Results (15 Iterations)
