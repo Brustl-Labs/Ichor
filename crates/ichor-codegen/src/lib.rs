@@ -963,10 +963,17 @@ mod tests {
             .expect_err("native backend must reject external link flags");
         assert_eq!(link_err.code, "E0415");
 
+        let missing_main_link_err = x86_64_backend::link_module_artifacts(&[])
+            .expect_err("linking without a main artifact must fail");
+        assert_eq!(missing_main_link_err.code, "E0416");
+
         let mut no_main = simple_i64_mir();
         no_main.functions.clear();
-        let missing_main_err = x86_64_backend::emit_elf64_bytes(&no_main)
-            .expect_err("missing main must fail");
-        assert_eq!(missing_main_err.code, "E0416");
+        let emit_err = x86_64_backend::emit_elf64_bytes(&no_main)
+            .expect_err("emitting without main must fail");
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        assert_eq!(emit_err.code, "E0416");
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        assert_eq!(emit_err.code, "E0400");
     }
 }
