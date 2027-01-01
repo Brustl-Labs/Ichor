@@ -171,7 +171,7 @@ fn guide_list_topic_and_json_work_offline() {
     assert!(list_json_out.status.success());
     let list_val: Value =
         serde_json::from_slice(&list_json_out.stdout).expect("valid guide list JSON");
-    assert_eq!(list_val["version"].as_str(), Some("0.1.0"));
+    assert_eq!(list_val["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     let topics = list_val["topics"].as_array().expect("topics array");
     assert!(topics.len() >= 8);
 

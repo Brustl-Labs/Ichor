@@ -16,6 +16,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+RELEASE_DRAFTER_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release-drafter.yml"
+RELEASE_DRAFTER_CONFIG = REPO_ROOT / ".github" / "release-drafter.yml"
+RELEASE_DRAFTER_HELPER = REPO_ROOT / "scripts" / "release_drafter_helper.py"
 PACKAGE_RELEASE_SH = REPO_ROOT / "scripts" / "package-release.sh"
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 
@@ -133,6 +136,191 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
         self.assertIn("install.sh", publish_runs)
         self.assertIn("--verify-tag", publish_runs)
         self.assertIn("gh release view", publish_runs)
+        self.assertIn("gh release upload", publish_runs)
+        self.assertIn("gh release edit", publish_runs)
+
+        # workflow_call support so release-drafter.yml can invoke release.yml without a PAT
+        self.assertIn("workflow_call", triggers)
+        wc_inputs = triggers["workflow_call"].get("inputs", {})
+        self.assertIn("tag", wc_inputs)
+        self.assertTrue(wc_inputs["tag"].get("required"))
+        self.assertIn("prerelease", wc_inputs)
+        self.assertIn("workflow_call", str(publish_job.get("if", "")))
+
+    def test_release_drafter_config_and_workflow_hardening(self) -> None:
+        self.assertTrue(RELEASE_DRAFTER_CONFIG.is_file(), ".github/release-drafter.yml must exist")
+        self.assertTrue(RELEASE_DRAFTER_WORKFLOW.is_file(), ".github/workflows/release-drafter.yml must exist")
+        self.assertTrue(RELEASE_DRAFTER_HELPER.is_file(), "scripts/release_drafter_helper.py must exist")
+        self.assertTrue(RELEASE_DRAFTER_HELPER.stat().st_mode & stat.S_IXUSR)
+
+        cfg = load_yaml_via_ruby(RELEASE_DRAFTER_CONFIG)
+        self.assertIn("pre-alpha", cfg.get("tag-template", ""))
+        self.assertIn("pre-alpha", cfg.get("name-template", ""))
+        self.assertIs(cfg.get("prerelease"), True)
+        self.assertIs(cfg.get("include-pre-releases"), True)
+        self.assertIn("release", cfg.get("exclude-labels", []))
+        self.assertTrue(cfg.get("categories"), "release-drafter.yml must define categories")
+        self.assertIn("$CHANGES", cfg.get("template", ""))
+
+        wf = load_yaml_via_ruby(RELEASE_DRAFTER_WORKFLOW)
+        self.assertEqual(wf.get("permissions"), {"contents": "read"})
+
+        concurrency = wf.get("concurrency", {})
+        self.assertIn("group", concurrency)
+        self.assertIs(concurrency.get("cancel-in-progress"), False)
+
+        triggers = wf.get("on") or wf.get("true")
+        self.assertIsInstance(triggers, dict)
+        self.assertIn("push", triggers)
+        self.assertIn("main", triggers["push"].get("branches", []))
+        self.assertIn("workflow_dispatch", triggers)
+
+        jobs = wf.get("jobs", {})
+        for job_name in ("detect-release", "prepare-release", "release-binaries", "sync-release-pr"):
+            self.assertIn(job_name, jobs)
+
+        self.assertEqual(jobs["release-binaries"].get("uses"), "./.github/workflows/release.yml")
+        self.assertEqual(jobs["release-binaries"].get("permissions"), {"contents": "write"})
+        self.assertIs(jobs["release-binaries"].get("with", {}).get("prerelease"), True)
+
+        self.assertEqual(
+            jobs["sync-release-pr"].get("permissions"),
+            {"contents": "write", "pull-requests": "write"},
+        )
+        self.assertIn("release-binaries", jobs["sync-release-pr"].get("needs", []))
+
+        for job_id, job in jobs.items():
+            if "uses" in job:
+                continue
+            self.assertIsInstance(
+                job.get("timeout-minutes"),
+                int,
+                f"release-drafter job '{job_id}' must set explicit timeout-minutes",
+            )
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    self.assertIn("@", uses, f"action '{uses}' must pin version")
+                    if uses.startswith("release-drafter/release-drafter@"):
+                        version_input = str(step.get("with", {}).get("version", ""))
+                        self.assertNotIn(
+                            "-pre-alpha",
+                            version_input,
+                            f"step '{step.get('name')}' must pass bare semver to version (templates already append -pre-alpha)",
+                        )
+                run_script = step.get("run", "")
+                self.assertNotIn(
+                    "${{ github.event.",
+                    run_script,
+                    f"step '{step.get('name')}' must not interpolate untrusted event context directly in run",
+                )
+
+    def test_release_drafter_helper_version_and_pr_body(self) -> None:
+        # 1. Verify current Cargo.toml version is valid semver and release-meta increments patch cleanly
+        cur = subprocess.run(
+            ["python3", str(RELEASE_DRAFTER_HELPER), "read-version", "--repo-root", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        parts = cur.split(".")
+        self.assertEqual(len(parts), 3, f"expected X.Y.Z semver in Cargo.toml, got {cur!r}")
+        major, minor, patch = (int(p) for p in parts)
+        expected_next = f"{major}.{minor}.{patch + 1}"
+
+        meta = json.loads(
+            subprocess.run(
+                ["python3", str(RELEASE_DRAFTER_HELPER), "release-meta", "--repo-root", str(REPO_ROOT)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(meta["current_version"], cur)
+        self.assertEqual(meta["current_tag"], f"v{cur}-pre-alpha")
+        self.assertEqual(meta["next_version"], expected_next)
+        self.assertEqual(meta["next_tag"], f"v{expected_next}-pre-alpha")
+        self.assertEqual(meta["next_branch"], f"release/v{expected_next}-pre-alpha")
+
+        # Verify explicit pre-alpha progression 0.0.1 -> 0.0.2 -> 0.0.3
+        step1 = json.loads(
+            subprocess.run(
+                ["python3", str(RELEASE_DRAFTER_HELPER), "next-version", "--version", "0.0.1"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(step1["next_tag"], "v0.0.2-pre-alpha")
+        step2 = json.loads(
+            subprocess.run(
+                ["python3", str(RELEASE_DRAFTER_HELPER), "next-version", "--version", "0.0.2"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(step2["next_tag"], "v0.0.3-pre-alpha")
+
+        # 2. Verify bump-version updates Cargo.toml and fuzz/Cargo.toml cleanly in a sandbox
+        with tempfile.TemporaryDirectory() as sandbox:
+            sb = Path(sandbox)
+            (sb / "fuzz").mkdir()
+            (sb / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/a"]\n\n[workspace.package]\nversion = "0.0.1"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (sb / "fuzz" / "Cargo.toml").write_text(
+                '[package]\nname = "ichor-fuzz"\nversion = "0.0.1"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            bump_out = json.loads(
+                subprocess.run(
+                    ["python3", str(RELEASE_DRAFTER_HELPER), "bump-version", "--repo-root", str(sb), "--version", "0.0.2"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertEqual(bump_out["version"], "0.0.2")
+            self.assertEqual(bump_out["changed"], ["Cargo.toml", "fuzz/Cargo.toml"])
+            self.assertIn('version = "0.0.2"', (sb / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertIn('version = "0.0.2"', (sb / "fuzz" / "Cargo.toml").read_text(encoding="utf-8"))
+
+            # 3. Verify render-pr-body embeds notes and next tag
+            notes_file = sb / "notes.md"
+            notes_file.write_text("## What's Changed\n\n- feat: example (#123) @dev\n", encoding="utf-8")
+            body = subprocess.run(
+                [
+                    "python3",
+                    str(RELEASE_DRAFTER_HELPER),
+                    "render-pr-body",
+                    "--version",
+                    "0.0.2",
+                    "--tag",
+                    "v0.0.2-pre-alpha",
+                    "--next-tag",
+                    "v0.0.3-pre-alpha",
+                    "--notes-file",
+                    str(notes_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("v0.0.2-pre-alpha", body)
+            self.assertIn("v0.0.3-pre-alpha", body)
+            self.assertIn("feat: example (#123) @dev", body)
+            self.assertIn("workflow_call", body)
+
+            # 4. Reject invalid semver
+            bad = subprocess.run(
+                ["python3", str(RELEASE_DRAFTER_HELPER), "next-version", "--version", "not-a-version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad.returncode, 0)
 
 
 class TestPackageReleaseScript(unittest.TestCase):

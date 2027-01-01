@@ -31,12 +31,12 @@ Ichor supports **Linux** and **macOS** on both **`x86_64`** and **`arm64` / `aar
 # Install the latest verified GitHub release (verifies SHA-256 checksum automatically)
 curl -fsSL https://raw.githubusercontent.com/Brustl-Labs/Ichor/main/scripts/install.sh | bash
 
-# Install a pinned release version into a custom directory
-ICHOR_VERSION=v0.1.0 ICHOR_INSTALL_DIR="$HOME/.local/bin" \
+# Install a pinned pre-alpha or stable release version into a custom directory
+ICHOR_VERSION=v0.0.1-pre-alpha ICHOR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/Brustl-Labs/Ichor/main/scripts/install.sh | bash
 
 # Or verify and install from a manually downloaded archive + SHA256SUMS.txt
-./scripts/install.sh --archive ichor-v0.1.0-x86_64-unknown-linux-gnu.tar.gz --checksums SHA256SUMS.txt
+./scripts/install.sh --archive ichor-v0.0.1-pre-alpha-x86_64-unknown-linux-gnu.tar.gz --checksums SHA256SUMS.txt
 ```
 See [docs/releasing.md](docs/releasing.md) for manual `SHA256SUMS.txt` verification instructions, archive layout, and the maintainer checklist for cutting and publishing GitHub releases.
 

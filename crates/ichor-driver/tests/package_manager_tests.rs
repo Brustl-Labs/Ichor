@@ -573,11 +573,12 @@ fn toolchain_pin_install_verify_and_file_registry_publish() {
     let mp = pkg_dir.join(MANIFEST_FILENAME);
 
     // Pin active version -> verify succeeds
-    let pin_msg = toolchain_pin(&mp, "0.1.0", Some("stable")).expect("pin 0.1.0");
-    assert!(pin_msg.contains("Pinned toolchain version `0.1.0`"));
-    let inst_msg = toolchain_install("0.1.0", false).expect("install 0.1.0");
-    assert!(inst_msg.contains("0.1.0"));
-    let ver_ok = toolchain_verify(&mp).expect("verify 0.1.0");
+    let active_ver = env!("CARGO_PKG_VERSION");
+    let pin_msg = toolchain_pin(&mp, active_ver, Some("stable")).expect("pin active version");
+    assert!(pin_msg.contains(&format!("Pinned toolchain version `{}`", active_ver)));
+    let inst_msg = toolchain_install(active_ver, false).expect("install active version");
+    assert!(inst_msg.contains(active_ver));
+    let ver_ok = toolchain_verify(&mp).expect("verify active version");
     assert!(ver_ok.contains("Toolchain OK"));
 
     // Pin mismatched version -> verify fails with concrete fix command

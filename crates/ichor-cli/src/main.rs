@@ -452,8 +452,11 @@ fn parse_codegen_flag(flag: &str, options: &mut CompileOptions) -> Result<(), St
 
 fn print_usage() {
     eprintln!(
-        "Ichor Compiler v0.1.0 — Fast, memory-safe systems programming language\n\n\
-         USAGE:\n\
+        "Ichor Compiler v{} — Fast, memory-safe systems programming language\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    eprintln!(
+        "USAGE:\n\
          \tichor new   <path> [--bin|--lib|--workspace] [--name <pkg>] [--force] [--no-agents]\n\
          \tichor guide [topic|list] [--json]\n\
          \tichor map   [path|std] [--sig] [--json]\n\

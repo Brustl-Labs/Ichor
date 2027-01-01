@@ -162,6 +162,36 @@ fn parse_type(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
         return ast_add_ty(&mut *ast, ty_ref(), inner, is_mut);
     }
 
+    // mut view T
+    if k == tk_mut() && p_kind_at(&*p, ts, 1) == tk_ident() {
+        let voff = p_tok_off(ts, p.pos + 1);
+        let vlen = p_tok_len(ts, p.pos + 1);
+        if bytes_eq_cstr(ts.str_pool.ptr + (voff as u64), vlen, "view") {
+            p.pos += 2;
+            let inner = parse_type(&mut *p, ts, &mut *ast);
+            return ast_add_ty(&mut *ast, ty_ref(), inner, 1);
+        }
+    }
+
+    // view T
+    if k == tk_ident() {
+        let voff = p_tok_off(ts, p.pos);
+        let vlen = p_tok_len(ts, p.pos);
+        let nk = p_kind_at(&*p, ts, 1);
+        if bytes_eq_cstr(ts.str_pool.ptr + (voff as u64), vlen, "view")
+            && (nk == tk_ident()
+                || nk == tk_amp()
+                || nk == tk_star()
+                || nk == tk_lbracket()
+                || nk == tk_lparen()
+                || nk == tk_mut())
+        {
+            p.pos += 1;
+            let inner = parse_type(&mut *p, ts, &mut *ast);
+            return ast_add_ty(&mut *ast, ty_ref(), inner, 0);
+        }
+    }
+
     // *const T or *mut T
     if k == tk_star() {
         p.pos += 1;
@@ -860,6 +890,15 @@ fn parse_param_list(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
     while p_kind(&*p, ts) != tk_rparen() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
         let mut is_mut = 0;
         let mut is_ref_self = 0;
+        if p_kind(&*p, ts) == tk_ident()
+            && (p_kind_at(&*p, ts, 1) == tk_ident() || p_kind_at(&*p, ts, 1) == tk_mut())
+        {
+            let moff = p_tok_off(ts, p.pos);
+            let mlen = p_tok_len(ts, p.pos);
+            if bytes_eq_cstr(ts.str_pool.ptr + (moff as u64), mlen, "move") {
+                p.pos += 1;
+            }
+        }
         if p_eat(&mut *p, ts, tk_amp()) {
             is_ref_self = 1;
             if p_eat(&mut *p, ts, tk_mut()) {
