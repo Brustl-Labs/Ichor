@@ -927,4 +927,143 @@ fn method_receiver_mutability_unified_across_typeck_and_borrowck() {
     }
 }
 
+#[test]
+fn enforce_move_semantics_probes_fail_in_check_and_build() {
+    use ichor_driver::{check_file_with_options, CheckOptions};
+
+    let probes: Vec<(&str, &[&str], &str)> = vec![
+        (
+            "1D-method-move-self-ref-arg-alias",
+            &["E0301", "E0306", "E0308"],
+            r#"
+struct S {
+    b: Box<i64>,
+}
+impl S {
+    fn consume(self, other: &S) -> i64 {
+        return *other.b;
+    }
+}
+fn main() {
+    let s = S { b: box_new(42) };
+    let v = s.consume(&s);
+    println_i64(v);
+}
+"#,
+        ),
+        (
+            "2A-const-disables-box-move-check",
+            &["E0301"],
+            r#"
+const FLAG: i64 = 1;
+fn take(b: Box<i64>) -> i64 {
+    return *b;
+}
+fn main() {
+    let b = box_new(42);
+    let x = take(b);
+    let y = take(b);
+    println_i64(x + y + FLAG);
+}
+"#,
+        ),
+        (
+            "2B-const-disables-noncopy-struct-move-check",
+            &["E0301"],
+            r#"
+const FLAG: i64 = 1;
+struct Holder {
+    b: Box<i64>,
+}
+fn take(h: Holder) -> i64 {
+    return *h.b;
+}
+fn main() {
+    let h = Holder { b: box_new(42) };
+    let x = take(h);
+    let y = take(h);
+    println_i64(x + y + FLAG);
+}
+"#,
+        ),
+        (
+            "4A-match-shared-ref-enum-move-noncopy",
+            &["E0313"],
+            r#"
+enum Wrap {
+    Has(Box<i64>),
+    Empty,
+}
+fn main() {
+    let w = Wrap::Has(box_new(42));
+    let r: &Wrap = &w;
+    match r {
+        Wrap::Has(b) => println_i64(*b),
+        Wrap::Empty => println_i64(0),
+    }
+}
+"#,
+        ),
+        (
+            "4B-match-mut-ref-enum-move-noncopy",
+            &["E0313"],
+            r#"
+enum Wrap {
+    Has(Box<i64>),
+    Empty,
+}
+fn main() {
+    let mut w = Wrap::Has(box_new(42));
+    let r: &mut Wrap = &mut w;
+    match r {
+        Wrap::Has(b) => println_i64(*b),
+        Wrap::Empty => println_i64(0),
+    }
+}
+"#,
+        ),
+    ];
+
+    let tmp_dir = std::env::temp_dir().join(format!("ichor_move_probes_{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    for (name, expected_codes, src) in probes {
+        let src_path = tmp_dir.join(format!("{name}.ichor"));
+        fs::write(&src_path, src).expect("write probe source");
+
+        // 1. Verify `ichor check` (incremental query pipeline) rejects the probe
+        let check_res = check_file_with_options(&src_path, &CheckOptions::default());
+        let check_diags = check_res.expect_err(&format!(
+            "SOUNDNESS FAILURE: probe `{name}` passed `ichor check`"
+        ));
+        assert!(
+            check_diags
+                .iter()
+                .any(|d| expected_codes.contains(&d.code)),
+            "probe `{name}` in `ichor check` expected one of {expected_codes:?}, got: {check_diags:?}"
+        );
+
+        // 2. Verify `ichor build` (full pipeline) rejects the probe
+        let out_bin = tmp_dir.join(format!("{name}.bin"));
+        let opts = CompileOptions {
+            backend: Backend::C,
+            opt_level: 0,
+            emit: EmitKind::Binary,
+            output_path: Some(out_bin.clone()),
+            ..Default::default()
+        };
+        let build_res = compile_file(&src_path, &opts);
+        let build_err = build_res.expect_err(&format!(
+            "SOUNDNESS FAILURE: probe `{name}` passed `ichor build`"
+        ));
+        let build_err_str = format!("{build_err:?}");
+        assert!(
+            expected_codes.iter().any(|c| build_err_str.contains(c)),
+            "probe `{name}` in `ichor build` expected one of {expected_codes:?}, got: {build_err_str}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
 

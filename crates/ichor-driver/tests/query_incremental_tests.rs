@@ -1839,19 +1839,19 @@ fn forty_module_struct_and_impl_warm_check_reparses_only_edited_module() {
     std::fs::write(
         &m39_f,
         "trait Scorable {\n\
-         \tfn score(self) -> i64;\n\
+         \tfn score(&self) -> i64;\n\
          }\n\
          struct Metric {\n\
          \tbase: i64,\n\
          \tweight: i64,\n\
          }\n\
          impl Metric {\n\
-         \tfn doubled(self) -> i64 {\n\
+         \tfn doubled(&self) -> i64 {\n\
          \t\treturn self.base * 2;\n\
          \t}\n\
          }\n\
          impl Scorable for Metric {\n\
-         \tfn score(self) -> i64 {\n\
+         \tfn score(&self) -> i64 {\n\
          \t\treturn self.base * self.weight;\n\
          \t}\n\
          }\n",
@@ -1879,19 +1879,19 @@ fn forty_module_struct_and_impl_warm_check_reparses_only_edited_module() {
     std::fs::write(
         &m39_f,
         "trait Scorable {\n\
-         \tfn score(self) -> i64;\n\
+         \tfn score(&self) -> i64;\n\
          }\n\
          struct Metric {\n\
          \tbase: i64,\n\
          \tweight: i64,\n\
          }\n\
          impl Metric {\n\
-         \tfn doubled(self) -> i64 {\n\
+         \tfn doubled(&self) -> i64 {\n\
          \t\treturn self.base * 3;\n\
          \t}\n\
          }\n\
          impl Scorable for Metric {\n\
-         \tfn score(self) -> i64 {\n\
+         \tfn score(&self) -> i64 {\n\
          \t\treturn self.base * self.weight + 1;\n\
          \t}\n\
          }\n",

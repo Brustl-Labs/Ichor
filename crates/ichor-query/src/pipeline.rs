@@ -1149,7 +1149,6 @@ struct ResolvedSymbols {
     typed: TypedProgram,
     env: TypeEnv,
     param_modes: HashMap<String, Vec<ParamMode>>,
-    uses_normative_modes: bool,
 }
 
 fn hash_fn_sig_resolved(h: &mut Hasher128, f: &FnSig) {
@@ -1342,7 +1341,6 @@ fn fingerprint_resolved_symbols(resolved: &ResolvedSymbols, diags: &[Diagnostic]
     }
 
     // Hash borrowck parameter modes
-    h.write_bool(resolved.uses_normative_modes);
     let mut pm_names: Vec<&String> = resolved.param_modes.keys().collect();
     pm_names.sort();
     h.write_usize(pm_names.len());
@@ -1386,7 +1384,6 @@ fn resolve_symbols_from_signatures(
     let mut trait_impls: HashMap<(String, MarkerTrait), TraitImplInfo> = HashMap::new();
     let mut env = TypeEnv::default();
     let mut param_modes: HashMap<String, Vec<ParamMode>> = HashMap::new();
-    let mut uses_normative_modes = false;
     let mut errors: Vec<Diagnostic> = Vec::new();
 
     // Pass 1a: register struct, enum, trait, and effect names
@@ -1395,14 +1392,6 @@ fn resolve_symbols_from_signatures(
         let Some(sig) = signatures.get(&mid) else {
             continue;
         };
-        if !sig.traits.is_empty()
-            || !sig.impls.is_empty()
-            || !sig.effects.is_empty()
-            || !sig.type_aliases.is_empty()
-            || !sig.consts.is_empty()
-        {
-            uses_normative_modes = true;
-        }
         for s in &sig.structs {
             if structs.contains_key(&s.name) {
                 errors.push(
@@ -1735,16 +1724,6 @@ fn resolve_symbols_from_signatures(
 
         for f in &sig.fn_sigs {
             let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
-            if modes.contains(&ParamMode::Move)
-                || !f.generics.is_empty()
-                || !f.fails.is_empty()
-                || !f.needs.is_empty()
-                || f.params
-                    .iter()
-                    .any(|p| matches!(p.ty.kind, TypeExprKind::Generic { .. }))
-            {
-                uses_normative_modes = true;
-            }
             param_modes.insert(f.name.clone(), modes);
 
             if functions.contains_key(&f.name) {
@@ -2211,7 +2190,10 @@ fn resolve_symbols_from_signatures(
                     m.span,
                 ));
                 env.impl_methods
-                    .insert((target_name.clone(), m.name.clone()), method_fn_sig);
+                    .insert((target_name.clone(), m.name.clone()), method_fn_sig.clone());
+                functions
+                    .entry(format!("{}__{}", target_name, m.name))
+                    .or_insert(method_fn_sig);
             }
             if let Some(tref) = &imp.trait_ref {
                 if let Some(eff_name) = extract_type_expr_name(tref) {
@@ -2335,7 +2317,6 @@ fn resolve_symbols_from_signatures(
             typed,
             env,
             param_modes,
-            uses_normative_modes,
         },
         errors,
     )
@@ -3531,7 +3512,6 @@ impl IncrementalFrontend {
                 &expr_types,
                 &method_receiver_modes,
                 Some(&symbols_arc.param_modes),
-                symbols_arc.uses_normative_modes,
             );
             borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
 

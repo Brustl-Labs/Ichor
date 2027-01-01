@@ -1,0 +1,17 @@
+// category: use-after-free
+// description: Matching a shared reference to an enum and binding a non-Copy payload must emit E0313
+// expect-error: E0313
+
+enum Wrap {
+    Has(Box<i64>),
+    Empty,
+}
+
+fn main() {
+    let w = Wrap::Has(box_new(42));
+    let r: &Wrap = &w;
+    match r {
+        Wrap::Has(b) => println_i64(*b),
+        Wrap::Empty => println_i64(0),
+    }
+}

@@ -29,7 +29,6 @@ pub fn check_single_fn_borrows_with_expr_types(
     typed: &TypedProgram,
     expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
-    uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
     check_single_fn_borrows_with_expr_types_and_receivers(
         fn_def,
@@ -37,7 +36,6 @@ pub fn check_single_fn_borrows_with_expr_types(
         expr_types,
         &typed.method_receiver_modes,
         param_modes,
-        uses_normative_modes,
     )
 }
 
@@ -49,14 +47,12 @@ pub fn check_single_fn_borrows_with_expr_types_and_receivers(
     expr_types: &HashMap<(ModuleId, LocalExprId), Type>,
     method_receiver_modes: &HashMap<(ModuleId, LocalExprId), ReceiverMode>,
     param_modes: Option<&HashMap<String, Vec<ParamMode>>>,
-    uses_normative_modes: bool,
 ) -> Vec<Diagnostic> {
     let mut checker = BorrowChecker::with_modes_and_receivers(
         typed,
         expr_types,
         method_receiver_modes,
         param_modes,
-        uses_normative_modes,
     );
     checker.check_fn(fn_def);
     checker.errors
@@ -80,7 +76,6 @@ fn collect_fns_and_modes<'a>(
     root_idx: Option<usize>,
     fns: &mut Vec<&'a FnDef>,
     param_modes: &mut HashMap<String, Vec<ParamMode>>,
-    uses_normative_modes: &mut bool,
 ) {
     for (idx, it) in items.iter().enumerate() {
         let report_idx = root_idx.unwrap_or(idx);
@@ -90,47 +85,21 @@ fn collect_fns_and_modes<'a>(
         match it {
             Item::Function(f) => {
                 let modes: Vec<ParamMode> = f.params.iter().map(|p| p.mode).collect();
-                if modes.contains(&ParamMode::Move)
-                    || !f.generics.is_empty()
-                    || !f.fails.is_empty()
-                    || !f.needs.is_empty()
-                    || f.params
-                        .iter()
-                        .any(|p| matches!(p.ty.kind, TypeExprKind::Generic { .. }))
-                {
-                    *uses_normative_modes = true;
-                }
                 param_modes.insert(f.name.clone(), modes);
                 if included {
                     fns.push(f);
                 }
             }
             Item::Impl(imp) => {
-                *uses_normative_modes = true;
                 for m in &imp.methods {
                     if included {
                         fns.push(m);
                     }
                 }
             }
-            Item::Trait(_)
-            | Item::Effect(_)
-            | Item::TypeAlias(_)
-            | Item::Const(_) => {
-                *uses_normative_modes = true;
-            }
-            Item::Enum(_) => {}
             Item::Mod(m) => {
-                *uses_normative_modes = true;
                 if let Some(sub) = &m.items {
-                    collect_fns_and_modes(
-                        sub,
-                        item_mask,
-                        Some(report_idx),
-                        fns,
-                        param_modes,
-                        uses_normative_modes,
-                    );
+                    collect_fns_and_modes(sub, item_mask, Some(report_idx), fns, param_modes);
                 }
             }
             _ => {}
@@ -146,15 +115,7 @@ fn check_borrows_impl(
     let program = typed.lowered_program.as_ref().unwrap_or(program);
     let mut fns: Vec<&FnDef> = Vec::new();
     let mut param_modes: HashMap<String, Vec<ParamMode>> = HashMap::new();
-    let mut uses_normative_modes = false;
-    collect_fns_and_modes(
-        &program.items,
-        item_mask,
-        None,
-        &mut fns,
-        &mut param_modes,
-        &mut uses_normative_modes,
-    );
+    collect_fns_and_modes(&program.items, item_mask, None, &mut fns, &mut param_modes);
 
     let mut errors = Vec::new();
     if fns.len() >= 32 {
@@ -171,7 +132,7 @@ fn check_borrows_impl(
                     let mut local_errs = Vec::new();
                     for f in chunk {
                         let mut checker =
-                            BorrowChecker::with_modes(typed, &typed.expr_types, Some(pm_ref), uses_normative_modes);
+                            BorrowChecker::with_modes(typed, &typed.expr_types, Some(pm_ref));
                         checker.check_fn(f);
                         local_errs.extend(checker.errors);
                     }
@@ -185,12 +146,8 @@ fn check_borrows_impl(
         }
     } else {
         for f in fns {
-            let mut checker = BorrowChecker::with_modes(
-                typed,
-                &typed.expr_types,
-                Some(&param_modes),
-                uses_normative_modes,
-            );
+            let mut checker =
+                BorrowChecker::with_modes(typed, &typed.expr_types, Some(&param_modes));
             checker.check_fn(f);
             errors.extend(checker.errors);
         }
@@ -361,7 +318,6 @@ struct BorrowChecker<'a> {
     expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
     method_receiver_modes: &'a HashMap<(ModuleId, LocalExprId), ReceiverMode>,
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
-    uses_normative_modes: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
     concurrency_scopes: Vec<(String, usize)>,
     loop_value_stack: Vec<Option<LoopValueFrame>>,
@@ -371,21 +327,19 @@ struct BorrowChecker<'a> {
 
 impl<'a> BorrowChecker<'a> {
     fn new(typed: &'a TypedProgram) -> Self {
-        Self::with_modes(typed, &typed.expr_types, None, false)
+        Self::with_modes(typed, &typed.expr_types, None)
     }
 
     fn with_modes(
         typed: &'a TypedProgram,
         expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
         param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
-        uses_normative_modes: bool,
     ) -> Self {
         Self::with_modes_and_receivers(
             typed,
             expr_types,
             &typed.method_receiver_modes,
             param_modes,
-            uses_normative_modes,
         )
     }
 
@@ -394,14 +348,12 @@ impl<'a> BorrowChecker<'a> {
         expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
         method_receiver_modes: &'a HashMap<(ModuleId, LocalExprId), ReceiverMode>,
         param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
-        uses_normative_modes: bool,
     ) -> Self {
         Self {
             typed,
             expr_types,
             method_receiver_modes,
             param_modes,
-            uses_normative_modes,
             scopes: vec![HashMap::new()],
             concurrency_scopes: Vec::new(),
             loop_value_stack: Vec::new(),
@@ -2170,7 +2122,7 @@ impl<'a> BorrowChecker<'a> {
         &mut self,
         args: &[Expr],
         param_tys: &[Type],
-        param_modes: Option<&[ParamMode]>,
+        _param_modes: Option<&[ParamMode]>,
         returns_ref: bool,
         reborrow_first: bool,
         temp_holders: &mut Vec<(String, bool)>,
@@ -2182,10 +2134,6 @@ impl<'a> BorrowChecker<'a> {
                 .map(|t| self.type_contains_ref(t))
                 .unwrap_or(false);
             let contributes_to_return = returns_ref && param_is_ref;
-
-            let param_mode = param_modes
-                .and_then(|modes| modes.get(idx).copied())
-                .unwrap_or(ParamMode::Borrow);
 
             if let ExprKind::Borrow {
                 mutable,
@@ -2243,24 +2191,6 @@ impl<'a> BorrowChecker<'a> {
                     returned_origins.extend(arg_origins);
                 }
                 temp_holders.push((h, contributes_to_return));
-            } else if self.uses_normative_modes
-                && param_mode == ParamMode::Borrow
-                && !param_is_ref
-                && root_place_name(arg).is_some()
-            {
-                if let Some(name) = root_place_name(arg) {
-                    let h = format!("__call_borrow_{}", arg.id);
-                    let path = self.owned_place_path(arg);
-                    self.record_borrow(
-                        &name,
-                        &path,
-                        None,
-                        BorrowKind::Shared,
-                        Some(h.clone()),
-                        arg.span,
-                    );
-                    temp_holders.push((h, contributes_to_return));
-                }
             } else if reborrow_first && idx == 0 {
                 self.check_expr(arg, true);
                 if let Some(name) = root_place_name(arg) {
@@ -2314,7 +2244,31 @@ impl<'a> BorrowChecker<'a> {
         args: &[Expr],
         holder: Option<&str>,
     ) -> BTreeSet<Origin> {
-        let resolution = self.typed.method_resolutions.get(&expr.key()).cloned();
+        let resolution = self
+            .typed
+            .method_resolutions
+            .get(&expr.key())
+            .cloned()
+            .or_else(|| {
+                let recv_ty = self.expr_types.get(&receiver.key())?;
+                let base_ty = match recv_ty {
+                    Type::Ref { inner, .. } | Type::Box(inner) => inner.as_ref(),
+                    other => other,
+                };
+                let tname = match base_ty {
+                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => n.as_str(),
+                    _ => return None,
+                };
+                let mangled = format!("{}__{}", tname, method);
+                let sig = self.typed.functions.get(&mangled)?;
+                let autoref = sig.params.first().and_then(|(_, _, pty)| match pty {
+                    Type::Ref { mutable, .. } if !matches!(recv_ty, Type::Ref { .. }) => {
+                        Some(*mutable)
+                    }
+                    _ => None,
+                });
+                Some((mangled, autoref))
+            });
         if let Some((mangled, autoref)) = resolution {
             let sig = self.typed.functions.get(&mangled).cloned();
             let returns_ref = sig
@@ -2334,17 +2288,11 @@ impl<'a> BorrowChecker<'a> {
                     .as_ref()
                     .is_some_and(|t| self.type_contains_ref(t));
             let self_contributes = returns_ref && self_is_ref;
-            let self_param_mode = self
-                .param_modes
-                .and_then(|pm| pm.get(&mangled))
-                .and_then(|modes| modes.first().copied())
-                .unwrap_or(ParamMode::Borrow);
 
             let mut temp_holders: Vec<(String, bool)> = Vec::new();
             let mut returned_origins = BTreeSet::new();
             let recv_h = format!("__method_recv_{}", expr.id);
 
-            let recorded_mode = self.method_receiver_modes.get(&expr.key()).copied();
             if let Some(is_mut) = autoref {
                 if let Some(name) = root_place_name(receiver) {
                     if self_contributes {
@@ -2414,55 +2362,10 @@ impl<'a> BorrowChecker<'a> {
                     }
                     temp_holders.push((recv_h, self_contributes));
                 }
-            } else if self_param_mode == ParamMode::Move || method == "into_iter" {
-                let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
-                if self_contributes {
-                    returned_origins.extend(recv_origins);
-                }
-                temp_holders.push((recv_h, self_contributes));
-            } else if self_param_mode == ParamMode::Mut
-                || recorded_mode == Some(ReceiverMode::MutRef)
-            {
-                if let Some(name) = root_place_name(receiver) {
-                    if self_contributes {
-                        returned_origins.extend(self.origins_for_place_borrow(&name));
-                    }
-                    let path = self.owned_place_path(receiver);
-                    self.record_method_receiver_borrow(
-                        &name,
-                        &path,
-                        receiver,
-                        BorrowKind::Mut,
-                        Some(recv_h.clone()),
-                        expr.span,
-                    );
-                    temp_holders.push((recv_h, self_contributes));
-                } else {
-                    if let Err((code, msg)) = self.check_mut_receiver_access(receiver) {
-                        self.errors.push(Diagnostic::error(code, msg, expr.span));
-                    }
-                    let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
-                    if self_contributes {
-                        returned_origins.extend(recv_origins);
-                    }
-                    temp_holders.push((recv_h, self_contributes));
-                }
-            } else if let Some(name) = root_place_name(receiver) {
-                if self_contributes {
-                    returned_origins.extend(self.origins_for_place_borrow(&name));
-                }
-                let path = self.owned_place_path(receiver);
-                self.record_borrow(
-                    &name,
-                    &path,
-                    None,
-                    BorrowKind::Shared,
-                    Some(recv_h.clone()),
-                    expr.span,
-                );
-                temp_holders.push((recv_h, self_contributes));
             } else {
-                let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
+                // By-value owned `self` receiver: MIR drops every non-reference parameter,
+                // so check and record the receiver as a move.
+                let recv_origins = self.check_expr_with_holder(receiver, false, Some(&recv_h));
                 if self_contributes {
                     returned_origins.extend(recv_origins);
                 }
@@ -3973,9 +3876,16 @@ impl<'a> BorrowChecker<'a> {
                         .scopes
                         .last()
                         .is_some_and(|s| s.values().any(|info| !info.ty.is_copy()));
-                    if binds_non_copy && !matches!(scrut_ty, Type::Ref { .. }) {
+                    if binds_non_copy {
                         let arm_scope = self.scopes.pop().unwrap();
-                        match self.classify_place(scrutinee) {
+                        let place_origin = if matches!(scrut_ty, Type::Ref { .. })
+                            && !matches!(arm.pat.kind, PatternKind::Binding { .. })
+                        {
+                            PlaceOrigin::ThroughRef
+                        } else {
+                            self.classify_place(scrutinee)
+                        };
+                        match place_origin {
                             PlaceOrigin::Owned { root, path } => {
                                 self.check_owned_place_access(&root, &path, true, arm.pat.span);
                             }
@@ -6193,18 +6103,80 @@ mod tests {
             bad_errs
         );
 
-        // Matching over `&Enum` must NOT mark the original binding as moved
+        // Matching over `&Enum` and binding a non-Copy payload must emit E0313
         let mut ref_typed = typed.clone();
         register_fn_sig(
             &mut ref_typed,
-            "good_ref_match",
+            "bad_ref_match_move",
+            vec![("r", false, ref_wrap_ty.clone())],
+        );
+        register_fn_sig(
+            &mut ref_typed,
+            "good_ref_match_wildcard",
             vec![("r", false, ref_wrap_ty.clone())],
         );
         ref_typed
             .expr_types
             .insert((ModuleId::ROOT, LocalExprId(10)), ref_wrap_ty.clone());
+        let bad_ref_fn = mk_fn(
+            "bad_ref_match_move",
+            vec![mk_param_ast("r", false)],
+            vec![Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    4,
+                    ExprKind::Match {
+                        scrutinee: Box::new(mk_expr(
+                            10,
+                            ExprKind::Ident("r".into()),
+                            Span::new(6, 7),
+                        )),
+                        arms: vec![
+                            MatchArm {
+                                pat: Pattern {
+                                    kind: PatternKind::TupleVariant {
+                                        path: vec!["Wrap".into(), "Has".into()],
+                                        fields: vec![Pattern {
+                                            kind: PatternKind::Binding {
+                                                name: "p".into(),
+                                                mutable: false,
+                                            },
+                                            span: p_span,
+                                        }],
+                                    },
+                                    span: Span::new(8, 15),
+                                },
+                                guard: None,
+                                body: mk_expr(2, ExprKind::IntLit(1), Span::new(18, 19)),
+                                span: Span::new(8, 19),
+                            },
+                            MatchArm {
+                                pat: Pattern {
+                                    kind: PatternKind::Path(vec!["Wrap".into(), "Empty".into()]),
+                                    span: Span::new(20, 30),
+                                },
+                                guard: None,
+                                body: mk_expr(3, ExprKind::IntLit(0), Span::new(34, 35)),
+                                span: Span::new(20, 35),
+                            },
+                        ],
+                    },
+                    Span::new(0, 36),
+                )),
+                span: Span::new(0, 36),
+            }],
+            None,
+        );
+        let bad_ref_errs = check_single_fn_borrows(&bad_ref_fn, &ref_typed);
+        assert!(
+            bad_ref_errs.iter().any(|d| d.code == "E0313"),
+            "expected E0313 for moving non-Copy payload out of &Enum, got: {:?}",
+            bad_ref_errs
+        );
+
+        // Matching over `&Enum` without moving a non-Copy payload (e.g. wildcard) must pass
+        // and must NOT mark `r` as moved.
         let good_fn = mk_fn(
-            "good_ref_match",
+            "good_ref_match_wildcard",
             vec![mk_param_ast("r", false)],
             vec![
                 Stmt {
@@ -6222,10 +6194,7 @@ mod tests {
                                         kind: PatternKind::TupleVariant {
                                             path: vec!["Wrap".into(), "Has".into()],
                                             fields: vec![Pattern {
-                                                kind: PatternKind::Binding {
-                                                    name: "p".into(),
-                                                    mutable: false,
-                                                },
+                                                kind: PatternKind::Wildcard,
                                                 span: p_span,
                                             }],
                                         },
@@ -6265,7 +6234,7 @@ mod tests {
         let good_errs = check_single_fn_borrows(&good_fn, &ref_typed);
         assert!(
             good_errs.is_empty(),
-            "expected valid match over &Enum to pass with 0 errors, got: {:?}",
+            "expected valid wildcard match over &Enum to pass with 0 errors, got: {:?}",
             good_errs
         );
     }
@@ -6888,6 +6857,420 @@ mod tests {
             errs.iter().any(|d| d.code == "E0304"),
             "expected E0304 when calling &mut self method on `mut r: &Counter`, got: {:?}",
             errs
+        );
+    }
+
+    #[test]
+    fn file_level_items_never_disable_move_checking() {
+        let box_i64 = Type::Box(Box::new(Type::I64));
+        let struct_ty = Type::Struct("Holder".into());
+
+        let mut typed = empty_typed();
+        typed.structs.insert(
+            "Holder".into(),
+            ichor_typeck::StructInfo {
+                name: "Holder".into(),
+                attrs: StructAttrs::default(),
+                fields: vec![("v".into(), Type::I64)],
+                field_spans: HashMap::new(),
+                span: Span::new(0, 10),
+            },
+        );
+        register_fn_sig(&mut typed, "take_box", vec![("b", false, box_i64.clone())]);
+        register_fn_sig(
+            &mut typed,
+            "take_struct",
+            vec![("h", false, struct_ty.clone())],
+        );
+        register_fn_sig(
+            &mut typed,
+            "caller_box",
+            vec![("b", false, box_i64.clone())],
+        );
+        register_fn_sig(
+            &mut typed,
+            "caller_struct",
+            vec![("h", false, struct_ty.clone())],
+        );
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(1)), box_i64.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(2)), box_i64.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(3)), struct_ty.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(4)), struct_ty.clone());
+
+        let take_box_fn = mk_fn("take_box", vec![mk_param_ast("b", false)], vec![], None);
+        let take_struct_fn = mk_fn("take_struct", vec![mk_param_ast("h", false)], vec![], None);
+        let caller_box_fn = mk_fn(
+            "caller_box",
+            vec![mk_param_ast("b", false)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        10,
+                        ExprKind::Call {
+                            callee: "take_box".into(),
+                            args: vec![mk_expr(1, ExprKind::Ident("b".into()), Span::new(10, 11))],
+                            type_args: vec![],
+                        },
+                        Span::new(1, 12),
+                    )),
+                    span: Span::new(1, 12),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        11,
+                        ExprKind::Call {
+                            callee: "take_box".into(),
+                            args: vec![mk_expr(2, ExprKind::Ident("b".into()), Span::new(20, 21))],
+                            type_args: vec![],
+                        },
+                        Span::new(13, 22),
+                    )),
+                    span: Span::new(13, 22),
+                },
+            ],
+            None,
+        );
+        let caller_struct_fn = mk_fn(
+            "caller_struct",
+            vec![mk_param_ast("h", false)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        12,
+                        ExprKind::Call {
+                            callee: "take_struct".into(),
+                            args: vec![mk_expr(3, ExprKind::Ident("h".into()), Span::new(30, 31))],
+                            type_args: vec![],
+                        },
+                        Span::new(23, 32),
+                    )),
+                    span: Span::new(23, 32),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        13,
+                        ExprKind::Call {
+                            callee: "take_struct".into(),
+                            args: vec![mk_expr(4, ExprKind::Ident("h".into()), Span::new(40, 41))],
+                            type_args: vec![],
+                        },
+                        Span::new(33, 42),
+                    )),
+                    span: Span::new(33, 42),
+                },
+            ],
+            None,
+        );
+
+        let extra_items: Vec<(&str, Item)> = vec![
+            (
+                "const",
+                Item::Const(ConstDef {
+                    name: "K".into(),
+                    visibility: Visibility::Private,
+                    ty: TypeExpr {
+                        kind: TypeExprKind::Named("i64".into()),
+                        span: Span::new(0, 3),
+                    },
+                    init: mk_expr(99, ExprKind::IntLit(1), Span::new(4, 5)),
+                    span: Span::new(0, 6),
+                }),
+            ),
+            (
+                "impl",
+                Item::Impl(ImplDef {
+                    is_unsafe: false,
+                    generics: vec![],
+                    trait_ref: None,
+                    target_type: TypeExpr {
+                        kind: TypeExprKind::Named("Holder".into()),
+                        span: Span::new(0, 6),
+                    },
+                    assoc_types: vec![],
+                    consts: vec![],
+                    methods: vec![],
+                    span: Span::new(0, 10),
+                }),
+            ),
+            (
+                "trait",
+                Item::Trait(TraitDef {
+                    name: "T".into(),
+                    visibility: Visibility::Private,
+                    generics: vec![],
+                    supertraits: vec![],
+                    assoc_types: vec![],
+                    methods: vec![],
+                    span: Span::new(0, 10),
+                }),
+            ),
+            (
+                "effect",
+                Item::Effect(EffectDef {
+                    name: "E".into(),
+                    visibility: Visibility::Private,
+                    generics: vec![],
+                    operations: vec![],
+                    span: Span::new(0, 10),
+                }),
+            ),
+            (
+                "type_alias",
+                Item::TypeAlias(TypeAliasDef {
+                    name: "Alias".into(),
+                    visibility: Visibility::Private,
+                    generics: vec![],
+                    ty: TypeExpr {
+                        kind: TypeExprKind::Named("i64".into()),
+                        span: Span::new(0, 3),
+                    },
+                    span: Span::new(0, 10),
+                }),
+            ),
+            (
+                "mod",
+                Item::Mod(ModDef {
+                    name: "sub".into(),
+                    visibility: Visibility::Private,
+                    items: Some(vec![]),
+                    span: Span::new(0, 10),
+                }),
+            ),
+        ];
+
+        let mut param_modes = HashMap::new();
+        param_modes.insert("take_box".into(), vec![ParamMode::Borrow]);
+        param_modes.insert("take_struct".into(), vec![ParamMode::Borrow]);
+
+        for (label, extra) in extra_items {
+            let prog = Program {
+                items: vec![
+                    extra,
+                    Item::Function(take_box_fn.clone()),
+                    Item::Function(take_struct_fn.clone()),
+                    Item::Function(caller_box_fn.clone()),
+                    Item::Function(caller_struct_fn.clone()),
+                ],
+            };
+            let errs = check_borrows(&prog, &typed)
+                .expect_err(&format!("expected E0301 with `{label}` item present"));
+            let e0301_count = errs.iter().filter(|d| d.code == "E0301").count();
+            assert!(
+                e0301_count >= 2,
+                "expected E0301 for both Box and struct double-move with `{label}` item, got: {errs:?}"
+            );
+        }
+
+        // Also verify single-function incremental entry point with ParamMode::Borrow
+        let single_box_errs = check_single_fn_borrows_with_expr_types(
+            &caller_box_fn,
+            &typed,
+            &typed.expr_types,
+            Some(&param_modes),
+        );
+        assert!(
+            single_box_errs.iter().any(|d| d.code == "E0301"),
+            "expected E0301 in check_single_fn_borrows_with_expr_types for Box, got: {single_box_errs:?}"
+        );
+        let single_struct_errs = check_single_fn_borrows_with_expr_types(
+            &caller_struct_fn,
+            &typed,
+            &typed.expr_types,
+            Some(&param_modes),
+        );
+        assert!(
+            single_struct_errs.iter().any(|d| d.code == "E0301"),
+            "expected E0301 in check_single_fn_borrows_with_expr_types for struct, got: {single_struct_errs:?}"
+        );
+    }
+
+    #[test]
+    fn owned_self_method_moves_receiver_and_rejects_ref_arg_alias() {
+        let holder_ty = Type::Struct("Holder".into());
+        let ref_holder_ty = Type::Ref {
+            mutable: false,
+            inner: Box::new(holder_ty.clone()),
+        };
+
+        let mut typed = empty_typed();
+        typed.structs.insert(
+            "Holder".into(),
+            ichor_typeck::StructInfo {
+                name: "Holder".into(),
+                attrs: StructAttrs::default(),
+                fields: vec![("v".into(), Type::I64)],
+                field_spans: HashMap::new(),
+                span: Span::new(0, 10),
+            },
+        );
+        register_fn_sig(
+            &mut typed,
+            "Holder__consume",
+            vec![
+                ("self", false, holder_ty.clone()),
+                ("other", false, ref_holder_ty.clone()),
+            ],
+        );
+        register_fn_sig(&mut typed, "bad_alias", vec![("s", false, holder_ty.clone())]);
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(1)), holder_ty.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(2)), holder_ty.clone());
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(3)), ref_holder_ty.clone());
+        typed
+            .method_resolutions
+            .insert((ModuleId::ROOT, LocalExprId(4)), ("Holder__consume".into(), None));
+
+        // s.consume(&s)
+        let bad_fn = mk_fn(
+            "bad_alias",
+            vec![mk_param_ast("s", false)],
+            vec![Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    4,
+                    ExprKind::MethodCall {
+                        receiver: Box::new(mk_expr(1, ExprKind::Ident("s".into()), Span::new(0, 1))),
+                        method: "consume".into(),
+                        args: vec![mk_expr(
+                            3,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    2,
+                                    ExprKind::Ident("s".into()),
+                                    Span::new(11, 12),
+                                )),
+                            },
+                            Span::new(10, 12),
+                        )],
+                    },
+                    Span::new(0, 13),
+                )),
+                span: Span::new(0, 13),
+            }],
+            None,
+        );
+
+        let errs = check_single_fn_borrows(&bad_fn, &typed);
+        assert!(
+            errs.iter()
+                .any(|d| matches!(d.code, "E0301" | "E0306" | "E0308")),
+            "expected ownership/borrow conflict for `s.consume(&s)`, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn match_mut_ref_enum_moving_non_copy_emits_e0313() {
+        let box_i64 = Type::Box(Box::new(Type::I64));
+        let wrap_ty = Type::Enum("Wrap".into());
+        let mut_ref_wrap_ty = Type::Ref {
+            mutable: true,
+            inner: Box::new(wrap_ty.clone()),
+        };
+
+        let mut typed = empty_typed();
+        typed.enums.insert(
+            "Wrap".into(),
+            ichor_typeck::EnumInfo {
+                name: "Wrap".into(),
+                generics: Vec::new(),
+                variants: vec![
+                    ichor_typeck::EnumVariantInfo {
+                        name: "Has".into(),
+                        tag: 0,
+                        fields: vec![("0".into(), box_i64.clone())],
+                        is_tuple: true,
+                        is_struct: false,
+                        tuple_fields: vec![box_i64.clone()],
+                        struct_fields: vec![],
+                    },
+                    ichor_typeck::EnumVariantInfo {
+                        name: "Empty".into(),
+                        tag: 1,
+                        fields: vec![],
+                        is_tuple: false,
+                        is_struct: false,
+                        tuple_fields: vec![],
+                        struct_fields: vec![],
+                    },
+                ],
+                span: Span::new(0, 10),
+            },
+        );
+        let b_span = Span::new(12, 13);
+        typed
+            .pattern_binding_types
+            .insert((b_span, "b".into()), box_i64.clone());
+        register_fn_sig(
+            &mut typed,
+            "bad_mut_ref_match",
+            vec![("r", false, mut_ref_wrap_ty.clone())],
+        );
+        typed
+            .expr_types
+            .insert((ModuleId::ROOT, LocalExprId(1)), mut_ref_wrap_ty.clone());
+
+        let bad_fn = mk_fn(
+            "bad_mut_ref_match",
+            vec![mk_param_ast("r", false)],
+            vec![Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    4,
+                    ExprKind::Match {
+                        scrutinee: Box::new(mk_expr(1, ExprKind::Ident("r".into()), Span::new(6, 7))),
+                        arms: vec![
+                            MatchArm {
+                                pat: Pattern {
+                                    kind: PatternKind::TupleVariant {
+                                        path: vec!["Wrap".into(), "Has".into()],
+                                        fields: vec![Pattern {
+                                            kind: PatternKind::Binding {
+                                                name: "b".into(),
+                                                mutable: false,
+                                            },
+                                            span: b_span,
+                                        }],
+                                    },
+                                    span: Span::new(8, 15),
+                                },
+                                guard: None,
+                                body: mk_expr(2, ExprKind::IntLit(1), Span::new(18, 19)),
+                                span: Span::new(8, 19),
+                            },
+                            MatchArm {
+                                pat: Pattern {
+                                    kind: PatternKind::Path(vec!["Wrap".into(), "Empty".into()]),
+                                    span: Span::new(20, 30),
+                                },
+                                guard: None,
+                                body: mk_expr(3, ExprKind::IntLit(0), Span::new(34, 35)),
+                                span: Span::new(20, 35),
+                            },
+                        ],
+                    },
+                    Span::new(0, 36),
+                )),
+                span: Span::new(0, 36),
+            }],
+            None,
+        );
+
+        let errs = check_single_fn_borrows(&bad_fn, &typed);
+        assert!(
+            errs.iter().any(|d| d.code == "E0313"),
+            "expected E0313 for moving non-Copy payload out of &mut Enum, got: {errs:?}"
         );
     }
 

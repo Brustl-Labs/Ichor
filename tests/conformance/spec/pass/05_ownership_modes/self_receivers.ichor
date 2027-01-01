@@ -27,11 +27,13 @@ impl Counter {
 }
 
 fn exercise_receivers() -> i64 {
-    let mut c = Counter { value: 10 }
-    let a = c.read_val()
-    let b = c.read_ref()
-    c.bump_mut(2)
-    c.bump_ref_mut(3)
-    let d = c.into_inner()
+    let c1 = Counter { value: 10 }
+    let a = c1.read_val()
+    let mut c2 = Counter { value: 10 }
+    let b = c2.read_ref()
+    c2.bump_ref_mut(3)
+    let d = c2.into_inner()
+    let c3 = Counter { value: 10 }
+    c3.bump_mut(2)
     a + b + d
 }
