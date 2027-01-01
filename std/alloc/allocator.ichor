@@ -402,3 +402,8 @@ fn buf_as_slice_u8(ptr: u64, len: i64) -> &[u8] {
 fn buf_as_slice_u8_mut(ptr: u64, len: i64) -> &mut [u8] {
     return mem_slice_mut::<u8>(ptr, len);
 }
+
+fn buf_ref_addr<T>(r: &T) -> u64 {
+    // SAFETY: Converting a valid shared reference to its byte address is read-only; callers only inspect bytes within `size_of::<T>()`.
+    return unsafe { (r as *const T) as u64 };
+}
