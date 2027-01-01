@@ -83,6 +83,10 @@ case "$MODE" in
         "$SCRIPT_DIR/build_fuzz.sh" --backend=afl --sanitizer="$SANITIZER" --target="$TARGET"
         AFL_OUT="$OUT_DIR/artifacts/afl/$TARGET"
         mkdir -p "$AFL_OUT"
+        if [[ "$SANITIZER" == "asan" || "$SANITIZER" == "asan+ubsan" ]]; then
+            ASAN_OPTIONS="$(ichor_afl_asan_options)"
+            export ASAN_OPTIONS
+        fi
         AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 \
             afl-fuzz \
             -V "$MAX_TIME" \
@@ -106,6 +110,10 @@ case "$MODE" in
                 "$CRASH_FILE"
         elif [[ "$BACKEND" == "afl" ]]; then
             "$SCRIPT_DIR/build_fuzz.sh" --backend=afl --sanitizer="$SANITIZER" --target="$TARGET"
+            if [[ "$SANITIZER" == "asan" || "$SANITIZER" == "asan+ubsan" ]]; then
+                ASAN_OPTIONS="$(ichor_afl_asan_options)"
+                export ASAN_OPTIONS
+            fi
             afl-tmin -i "$CRASH_FILE" -o "$MIN_OUT" -- "$OUT_DIR/afl/$SANITIZER/$TARGET" @@
         else
             echo "error: minimize supports --backend=libfuzzer or --backend=afl" >&2

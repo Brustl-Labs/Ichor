@@ -13,7 +13,7 @@ use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
 pub const MODULE_SHARD_MAGIC: &[u8; 8] = b"ICHORMOD";
-pub const CACHE_FORMAT_VERSION: u32 = 7;
+pub const CACHE_FORMAT_VERSION: u32 = 8;
 pub const CACHE_INDEX_FILENAME: &str = "query-index.bin";
 pub const CACHE_MODULES_DIR: &str = "query-modules";
 pub const LEGACY_CACHE_FILENAME: &str = "query-cache.bin";
@@ -123,6 +123,14 @@ pub struct CachedModuleSignature {
     pub statics: Vec<CachedStaticSig>,
     pub trait_impls: Vec<TraitImplDef>,
     pub cap_summary: CachedCapabilitySummary,
+    /// Exact source snippets of generic `fn`, generic `impl`, and `trait` definitions with
+    /// default method bodies, cached so dirty dependent modules can lower/monomorphize
+    /// cross-module templates without re-parsing green modules.
+    pub generic_template_sources: Vec<String>,
+    /// Semantic fingerprint over generic template bodies and trait default bodies,
+    /// invalidating dependent modules when template implementations change while keeping
+    /// early cutoff on whitespace/comment edits.
+    pub generic_template_fingerprint: Fingerprint,
 }
 
 /// Nanosecond-precision `(mtime, size)` metadata cached per source file for fast-path
@@ -193,6 +201,7 @@ pub struct QueryIndexData {
     pub module_uses_normative: HashMap<ModuleId, bool>,
     pub module_needs_lowering: HashMap<ModuleId, bool>,
     pub module_has_non_cranelift_sig: HashMap<ModuleId, bool>,
+    pub module_spec_deps: HashMap<ModuleId, Vec<String>>,
     pub module_shard_summaries: HashMap<ModuleId, ModuleShardSummary>,
     pub index_memos: HashMap<QueryKey, MemoMeta>,
 }
@@ -226,6 +235,9 @@ pub struct DiskCacheData {
     pub module_fn_names: HashMap<ModuleId, Vec<String>>,
     pub module_has_statics: HashMap<ModuleId, bool>,
     pub module_uses_normative: HashMap<ModuleId, bool>,
+    /// Per-module list of canonical mangled generic specialization function names required
+    /// at link time, persisted so green modules retain their specialization object links.
+    pub module_spec_deps: HashMap<ModuleId, Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +367,10 @@ impl BinWriter {
             }
             QueryKey::ModuleNameResolution(m) => {
                 self.write_u8(9);
+                self.write_u32(m.0);
+            }
+            QueryKey::TypecheckLoweredModule(m) => {
+                self.write_u8(10);
                 self.write_u32(m.0);
             }
         }
@@ -853,6 +869,13 @@ impl BinWriter {
         self.write_bool(cs.uses_mem_intrinsics);
         self.write_bool(cs.uses_rt_bridge);
         self.write_bool(cs.uses_eco_intrinsics);
+
+        self.write_u32(sig.generic_template_sources.len() as u32);
+        for src in &sig.generic_template_sources {
+            self.write_str(src);
+        }
+        self.buf
+            .extend_from_slice(&sig.generic_template_fingerprint.to_le_bytes());
     }
 }
 
@@ -963,6 +986,7 @@ impl<'a> BinReader<'a> {
             7 => Ok(QueryKey::TypecheckFnBody(m, self.read_str()?)),
             8 => Ok(QueryKey::TypecheckModuleStatics(m)),
             9 => Ok(QueryKey::ModuleNameResolution(m)),
+            10 => Ok(QueryKey::TypecheckLoweredModule(m)),
             other => Err(CacheLoadError::CorruptData(format!(
                 "invalid QueryKey tag {}",
                 other
@@ -1760,6 +1784,14 @@ impl<'a> BinReader<'a> {
             uses_eco_intrinsics,
         };
 
+        let tmpl_count = self.read_u32()? as usize;
+        let mut generic_template_sources = Vec::with_capacity(tmpl_count.min(4096));
+        for _ in 0..tmpl_count {
+            generic_template_sources.push(self.read_str()?);
+        }
+        let gfp_bytes: [u8; 16] = self.read_exact(16)?.try_into().unwrap();
+        let generic_template_fingerprint = Fingerprint::from_le_bytes(gfp_bytes);
+
         Ok(CachedModuleSignature {
             uses_normative,
             needs_lowering,
@@ -1775,6 +1807,8 @@ impl<'a> BinReader<'a> {
             statics,
             trait_impls,
             cap_summary,
+            generic_template_sources,
+            generic_template_fingerprint,
         })
     }
 }
@@ -1927,6 +1961,18 @@ pub fn save_query_index(path: &Path, data: &QueryIndexData) -> Result<(), String
         w.write_u32(s.query_count);
     }
 
+    // Module specialization dependencies
+    let mut spec_deps: Vec<(&ModuleId, &Vec<String>)> = data.module_spec_deps.iter().collect();
+    spec_deps.sort_by_key(|(id, _)| **id);
+    w.write_u32(spec_deps.len() as u32);
+    for (m, specs) in spec_deps {
+        w.write_u32(m.0);
+        w.write_u32(specs.len() as u32);
+        for s in specs {
+            w.write_str(s);
+        }
+    }
+
     // Index-level memos (non-shard memos)
     write_memos(&mut w, &data.index_memos);
 
@@ -2027,6 +2073,18 @@ fn decode_query_index_body(
         );
     }
 
+    let spec_mod_count = r.read_u32()? as usize;
+    let mut module_spec_deps = HashMap::with_capacity(spec_mod_count.min(4096));
+    for _ in 0..spec_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let scount = r.read_u32()? as usize;
+        let mut specs = Vec::with_capacity(scount.min(4096));
+        for _ in 0..scount {
+            specs.push(r.read_str()?);
+        }
+        module_spec_deps.insert(id, specs);
+    }
+
     let index_memos = read_memos(r)?;
 
     if r.pos != payload_len {
@@ -2045,6 +2103,7 @@ fn decode_query_index_body(
         module_uses_normative,
         module_needs_lowering,
         module_has_non_cranelift_sig,
+        module_spec_deps,
         module_shard_summaries,
         index_memos,
     })
@@ -2288,6 +2347,18 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
         w.write_bool(*flag);
     }
 
+    // Module specialization dependencies
+    let mut spec_deps: Vec<(&ModuleId, &Vec<String>)> = data.module_spec_deps.iter().collect();
+    spec_deps.sort_by_key(|(id, _)| **id);
+    w.write_u32(spec_deps.len() as u32);
+    for (m, specs) in spec_deps {
+        w.write_u32(m.0);
+        w.write_u32(specs.len() as u32);
+        for s in specs {
+            w.write_str(s);
+        }
+    }
+
     // Append integrity checksum over all preceding bytes
     let checksum = fnv1a_64(&w.buf);
     w.write_u64(checksum);
@@ -2380,6 +2451,7 @@ pub fn decode_disk_cache(
             module_fn_names: HashMap::new(),
             module_has_statics: idx.module_has_statics,
             module_uses_normative: idx.module_uses_normative,
+            module_spec_deps: idx.module_spec_deps,
         });
     }
     if kind != PAYLOAD_KIND_MONOLITHIC {
@@ -2449,6 +2521,18 @@ pub fn decode_disk_cache(
         module_uses_normative.insert(id, flag);
     }
 
+    let spec_mod_count = r.read_u32()? as usize;
+    let mut module_spec_deps = HashMap::with_capacity(spec_mod_count.min(4096));
+    for _ in 0..spec_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let scount = r.read_u32()? as usize;
+        let mut specs = Vec::with_capacity(scount.min(4096));
+        for _ in 0..scount {
+            specs.push(r.read_str()?);
+        }
+        module_spec_deps.insert(id, specs);
+    }
+
     if r.pos != payload_len {
         return Err(CacheLoadError::CorruptData(
             "trailing unconsumed bytes in cache payload".into(),
@@ -2465,6 +2549,7 @@ pub fn decode_disk_cache(
         module_fn_names,
         module_has_statics,
         module_uses_normative,
+        module_spec_deps,
     })
 }
 
@@ -2618,6 +2703,7 @@ mod tests {
             module_fn_names: HashMap::new(),
             module_has_statics: HashMap::new(),
             module_uses_normative: HashMap::new(),
+            module_spec_deps: HashMap::new(),
         };
 
         save_disk_cache(&cache_path, &data).expect("save_disk_cache should succeed");
@@ -2762,6 +2848,7 @@ mod tests {
             module_fn_names: HashMap::new(),
             module_has_statics: HashMap::new(),
             module_uses_normative: HashMap::new(),
+            module_spec_deps: HashMap::new(),
         };
 
         save_disk_cache(&cache_path, &data).expect("save_disk_cache should succeed");

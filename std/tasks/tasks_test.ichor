@@ -69,7 +69,7 @@ fn test_executor_stackless_futures() -> i64 {
         mem_write_i64(sptr, 1, 0); // acc (__result) = 0
         mem_write_i64(sptr, 2, 10); // target = 10 -> sum(1..=10) = 55
         let fut = future_from_raw(fn_addr(poll_counter_future), sptr, 24);
-        scope_spawn_future(&mut sc, fut);
+        scope_spawn_future_result(&mut sc, fut);
         i += 1;
     }
     let jr = scope_join_all(sc);

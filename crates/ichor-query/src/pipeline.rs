@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use ichor_ast::*;
 use ichor_span::{Diagnostic, DiagnosticCollector, Span, DEFAULT_MAX_ERRORS_PER_FILE};
 use ichor_typeck::{
-    EffectInfo, EnumInfo, EnumVariantInfo, FnSig, StaticInfo, StructInfo, TraitImplInfo, Type,
-    TypeEnv, TypedProgram,
+    EffectInfo, EnumInfo, EnumVariantInfo, FnSig, StaticInfo, StructInfo,
+    TraitImplInfo, Type, TypeEnv, TypedProgram,
 };
 
 use crate::cache::{
@@ -359,9 +359,43 @@ fn expr_uses_normative(expr: &Expr) -> bool {
     }
 }
 
-/// Returns `true` if `prog` contains constructs that require whole-program AST lowering
-/// (`lower_high_level_program`) for semantic checking parity: inline `mod`, generic definitions,
-/// or generic call/struct/trait/impl instantiations.
+fn is_builtin_generic_collection(name: &str) -> bool {
+    matches!(
+        name,
+        "Vec" | "Map" | "Set" | "Iter" | "IterMut" | "IntoIter"
+    )
+}
+
+fn type_expr_needs_module_lowering(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Generic { name, args } => {
+            if is_builtin_generic_collection(name) {
+                args.iter().any(|a| match a {
+                    TypeArg::Type(t) => type_expr_needs_module_lowering(t),
+                    TypeArg::ConstInt(_) => false,
+                })
+            } else {
+                true
+            }
+        }
+        TypeExprKind::Ref { inner, .. }
+        | TypeExprKind::RawPtr { inner, .. }
+        | TypeExprKind::Box(inner)
+        | TypeExprKind::Slice(inner)
+        | TypeExprKind::Array { elem: inner, .. }
+        | TypeExprKind::Simd { elem: inner, .. } => type_expr_needs_module_lowering(inner),
+        TypeExprKind::Tuple(elems) => elems.iter().any(type_expr_needs_module_lowering),
+        TypeExprKind::FnPtr { params, ret, .. } => {
+            params.iter().any(type_expr_needs_module_lowering)
+                || ret.as_deref().is_some_and(type_expr_needs_module_lowering)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `prog` contains constructs that require per-module AST lowering
+/// (`lower_module_with_env`) for semantic checking parity: inline `mod`, generic definitions,
+/// or generic type/call/struct/trait/impl instantiations.
 ///
 /// Non-generic `trait`, `impl`, `enum`, `match`, `const`, `type`, `effect`, `fails`, `needs`,
 /// `for`, `loop`, and string/char literals are handled directly by the red-green `TypeEnv` pipeline.
@@ -373,6 +407,14 @@ fn program_needs_whole_program_lowering(prog: &Program) -> bool {
                 if !t.generics.is_empty()
                     || t.methods.iter().any(|m| {
                         !m.sig.generics.is_empty()
+                            || m.sig
+                                .params
+                                .iter()
+                                .any(|p| type_expr_needs_module_lowering(&p.ty))
+                            || m.sig
+                                .return_type
+                                .as_ref()
+                                .is_some_and(type_expr_needs_module_lowering)
                             || m.default_body
                                 .as_ref()
                                 .is_some_and(block_needs_whole_program_lowering)
@@ -383,34 +425,79 @@ fn program_needs_whole_program_lowering(prog: &Program) -> bool {
             }
             Item::Impl(imp) => {
                 if !imp.generics.is_empty()
-                    || matches!(imp.target_type.kind, TypeExprKind::Generic { .. })
+                    || type_expr_needs_module_lowering(&imp.target_type)
                     || imp
                         .trait_ref
                         .as_ref()
-                        .is_some_and(|tr| matches!(tr.kind, TypeExprKind::Generic { .. }))
+                        .is_some_and(type_expr_needs_module_lowering)
                     || imp.methods.iter().any(|m| {
-                        !m.generics.is_empty() || block_needs_whole_program_lowering(&m.body)
+                        !m.generics.is_empty()
+                            || m.params
+                                .iter()
+                                .any(|p| type_expr_needs_module_lowering(&p.ty))
+                            || m.return_type
+                                .as_ref()
+                                .is_some_and(type_expr_needs_module_lowering)
+                            || block_needs_whole_program_lowering(&m.body)
                     })
                 {
                     return true;
                 }
             }
-            Item::Struct(s) if !s.generics.is_empty() => return true,
-            Item::Enum(e) if !e.generics.is_empty() => return true,
+            Item::Struct(s) => {
+                if !s.generics.is_empty()
+                    || s.fields
+                        .iter()
+                        .any(|f| type_expr_needs_module_lowering(&f.ty))
+                    || matches!(&s.kind, StructKind::Tuple(tys) if tys.iter().any(type_expr_needs_module_lowering))
+                {
+                    return true;
+                }
+            }
+            Item::Enum(e) => {
+                if !e.generics.is_empty()
+                    || e.variants.iter().any(|v| match &v.kind {
+                        VariantKind::Unit => false,
+                        VariantKind::Tuple(tys) => tys.iter().any(type_expr_needs_module_lowering),
+                        VariantKind::Struct(fs) => {
+                            fs.iter().any(|f| type_expr_needs_module_lowering(&f.ty))
+                        }
+                    })
+                {
+                    return true;
+                }
+            }
+            Item::TypeAlias(ta) => {
+                if !ta.generics.is_empty() || type_expr_needs_module_lowering(&ta.ty) {
+                    return true;
+                }
+            }
             Item::Function(f) => {
-                if !f.generics.is_empty() || block_needs_whole_program_lowering(&f.body) {
+                if !f.generics.is_empty()
+                    || f.params
+                        .iter()
+                        .any(|p| type_expr_needs_module_lowering(&p.ty))
+                    || f.return_type
+                        .as_ref()
+                        .is_some_and(type_expr_needs_module_lowering)
+                    || block_needs_whole_program_lowering(&f.body)
+                {
                     return true;
                 }
             }
             Item::Static(st) => {
-                if expr_needs_whole_program_lowering(&st.init) {
+                if type_expr_needs_module_lowering(&st.ty)
+                    || expr_needs_whole_program_lowering(&st.init)
+                {
                     return true;
                 }
             }
             Item::Const(c)
-                if expr_needs_whole_program_lowering(&c.init) => {
-                    return true;
-                }
+                if type_expr_needs_module_lowering(&c.ty)
+                    || expr_needs_whole_program_lowering(&c.init) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -431,8 +518,9 @@ fn block_needs_whole_program_lowering(block: &Block) -> bool {
 
 fn stmt_needs_whole_program_lowering(stmt: &Stmt) -> bool {
     match &stmt.kind {
-        StmtKind::Let { init, .. } | StmtKind::LetPat { init, .. } => {
-            expr_needs_whole_program_lowering(init)
+        StmtKind::Let { ty, init, .. } | StmtKind::LetPat { ty, init, .. } => {
+            ty.as_ref().is_some_and(type_expr_needs_module_lowering)
+                || expr_needs_whole_program_lowering(init)
         }
         StmtKind::Assign { target, value } => {
             expr_needs_whole_program_lowering(target) || expr_needs_whole_program_lowering(value)
@@ -481,9 +569,7 @@ fn expr_needs_whole_program_lowering(expr: &Expr) -> bool {
                     .iter()
                     .any(|(_, e)| expr_needs_whole_program_lowering(e))
         }
-        ExprKind::PathCall {
-            type_args, args, ..
-        } => !type_args.is_empty() || args.iter().any(expr_needs_whole_program_lowering),
+        ExprKind::PathCall { .. } | ExprKind::Closure { .. } => true,
         ExprKind::CallExpr { callee, args } => {
             expr_needs_whole_program_lowering(callee)
                 || args.iter().any(expr_needs_whole_program_lowering)
@@ -514,7 +600,6 @@ fn expr_needs_whole_program_lowering(expr: &Expr) -> bool {
         | ExprKind::TupleIndex { base: e, .. }
         | ExprKind::ArrayRepeat { value: e, .. }
         | ExprKind::Cast { expr: e, .. }
-        | ExprKind::Closure { body: e, .. }
         | ExprKind::TryOp(e)
         | ExprKind::Await(e) => expr_needs_whole_program_lowering(e),
         ExprKind::Binary { lhs, rhs, .. }
@@ -933,43 +1018,122 @@ fn find_impl_method_by_key<'a>(prog: &'a Program, key: &str) -> Option<(&'a Impl
     None
 }
 
-fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<String>, bool) {
-    let mut sig = CachedModuleSignature {
-        uses_normative: program_uses_normative_features(prog),
-        needs_lowering: program_needs_whole_program_lowering(prog),
-        cap_summary: extract_capability_summary(prog),
-        ..CachedModuleSignature::default()
-    };
-    let mut fn_names = Vec::new();
-    let mut has_statics = false;
-    let mut impl_idx = 0usize;
+fn slice_item_source(source: Option<&str>, span: Span) -> Option<String> {
+    let src = source?;
+    if span.start <= span.end
+        && span.end <= src.len()
+        && src.is_char_boundary(span.start)
+        && src.is_char_boundary(span.end)
+    {
+        Some(src[span.start..span.end].to_string())
+    } else {
+        None
+    }
+}
 
-    for item in &prog.items {
+fn program_has_template_bodies(prog: &Program) -> bool {
+    fn items_have_templates(items: &[Item]) -> bool {
+        for item in items {
+            match item {
+                Item::Function(f) if !f.generics.is_empty() => return true,
+                Item::Impl(imp) if !imp.generics.is_empty() => return true,
+                Item::Trait(t) if t.methods.iter().any(|m| m.default_body.is_some()) => return true,
+                Item::Mod(m) => {
+                    if let Some(sub) = &m.items {
+                        if items_have_templates(sub) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    items_have_templates(&prog.items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_items_into_signature(
+    items: &[Item],
+    source: Option<&str>,
+    sig: &mut CachedModuleSignature,
+    fn_names: &mut Vec<String>,
+    has_statics: &mut bool,
+    impl_idx: &mut usize,
+    tmpl_hasher: &mut Hasher128,
+    has_templates: &mut bool,
+) {
+    for item in items {
         match item {
             Item::Struct(s) => sig.structs.push(s.clone()),
             Item::Enum(e) => sig.enums.push(e.clone()),
             Item::TypeAlias(ta) => sig.type_aliases.push(ta.clone()),
-            Item::Trait(t) => sig.traits.push(CachedTraitSig {
-                name: t.name.clone(),
-                generics: t.generics.clone(),
-                supertraits: t.supertraits.clone(),
-                assoc_types: t.assoc_types.clone(),
-                methods: t
-                    .methods
-                    .iter()
-                    .map(|m| CachedTraitMethodSig {
-                        sig: m.sig.clone(),
-                        has_default_body: m.default_body.is_some(),
-                        span: m.span,
-                    })
-                    .collect(),
-                span: t.span,
-            }),
-            Item::Impl(imp) => {
-                for m in &imp.methods {
-                    fn_names.push(encode_impl_method_key(impl_idx, &m.name));
+            Item::Trait(t) => {
+                let mut any_default = false;
+                for m in &t.methods {
+                    if let Some(def_body) = &m.default_body {
+                        any_default = true;
+                        let dummy = FnDef {
+                            visibility: Visibility::Pub,
+                            attrs: m.sig.attrs.clone(),
+                            is_unsafe: m.sig.is_unsafe,
+                            is_async: m.sig.is_async,
+                            is_const: m.sig.is_const,
+                            name: m.sig.name.clone(),
+                            generics: m.sig.generics.clone(),
+                            params: m.sig.params.clone(),
+                            return_type: m.sig.return_type.clone(),
+                            fails: m.sig.fails.clone(),
+                            needs: m.sig.needs.clone(),
+                            where_bounds: m.sig.where_bounds.clone(),
+                            body: def_body.clone(),
+                            span: m.span,
+                        };
+                        tmpl_hasher.write_str(&t.name);
+                        tmpl_hasher.write_str(&m.sig.name);
+                        tmpl_hasher.write_fingerprint(fingerprint_fn_body(&dummy));
+                    }
                 }
-                impl_idx += 1;
+                if any_default {
+                    *has_templates = true;
+                    if let Some(snippet) = slice_item_source(source, t.span) {
+                        sig.generic_template_sources.push(snippet);
+                    }
+                }
+                sig.traits.push(CachedTraitSig {
+                    name: t.name.clone(),
+                    generics: t.generics.clone(),
+                    supertraits: t.supertraits.clone(),
+                    assoc_types: t.assoc_types.clone(),
+                    methods: t
+                        .methods
+                        .iter()
+                        .map(|m| CachedTraitMethodSig {
+                            sig: m.sig.clone(),
+                            has_default_body: m.default_body.is_some(),
+                            span: m.span,
+                        })
+                        .collect(),
+                    span: t.span,
+                });
+            }
+            Item::Impl(imp) => {
+                if !imp.generics.is_empty() {
+                    *has_templates = true;
+                    for m in &imp.methods {
+                        tmpl_hasher.write_str(&m.name);
+                        tmpl_hasher.write_fingerprint(fingerprint_fn_body(m));
+                    }
+                    if let Some(snippet) = slice_item_source(source, imp.span) {
+                        sig.generic_template_sources.push(snippet);
+                    }
+                } else {
+                    for m in &imp.methods {
+                        fn_names.push(encode_impl_method_key(*impl_idx, &m.name));
+                    }
+                }
+                *impl_idx += 1;
                 sig.impls.push(CachedImplSig {
                     is_unsafe: imp.is_unsafe,
                     generics: imp.generics.clone(),
@@ -982,7 +1146,7 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
             }
             Item::Effect(ef) => sig.effects.push(ef.clone()),
             Item::Const(c) => {
-                has_statics = true;
+                *has_statics = true;
                 sig.consts.push(CachedConstSig {
                     name: c.name.clone(),
                     ty: c.ty.clone(),
@@ -990,12 +1154,21 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                 });
             }
             Item::Function(f) => {
-                fn_names.push(f.name.clone());
+                if !f.generics.is_empty() {
+                    *has_templates = true;
+                    tmpl_hasher.write_str(&f.name);
+                    tmpl_hasher.write_fingerprint(fingerprint_fn_body(f));
+                    if let Some(snippet) = slice_item_source(source, f.span) {
+                        sig.generic_template_sources.push(snippet);
+                    }
+                } else {
+                    fn_names.push(f.name.clone());
+                }
                 sig.fn_sigs.push(cached_fn_sig_from_def(f));
             }
             Item::ExternFn(ef) => sig.extern_fns.push(ef.clone()),
             Item::Static(st) => {
-                has_statics = true;
+                *has_statics = true;
                 sig.statics.push(CachedStaticSig {
                     name: st.name.clone(),
                     mutable: st.mutable,
@@ -1004,8 +1177,54 @@ fn extract_module_signature(prog: &Program) -> (CachedModuleSignature, Vec<Strin
                 });
             }
             Item::TraitImpl(ti) => sig.trait_impls.push(ti.clone()),
-            Item::Import(_) | Item::Mod(_) => {}
+            Item::Mod(m) => {
+                if let Some(sub) = &m.items {
+                    extract_items_into_signature(
+                        sub,
+                        source,
+                        sig,
+                        fn_names,
+                        has_statics,
+                        impl_idx,
+                        tmpl_hasher,
+                        has_templates,
+                    );
+                }
+            }
+            Item::Import(_) => {}
         }
+    }
+}
+
+fn extract_module_signature(
+    prog: &Program,
+    source: Option<&str>,
+) -> (CachedModuleSignature, Vec<String>, bool) {
+    let mut sig = CachedModuleSignature {
+        uses_normative: program_uses_normative_features(prog),
+        needs_lowering: program_needs_whole_program_lowering(prog),
+        cap_summary: extract_capability_summary(prog),
+        ..CachedModuleSignature::default()
+    };
+    let mut fn_names = Vec::new();
+    let mut has_statics = false;
+    let mut impl_idx = 0usize;
+    let mut tmpl_hasher = Hasher128::new();
+    let mut has_templates = false;
+
+    extract_items_into_signature(
+        &prog.items,
+        source,
+        &mut sig,
+        &mut fn_names,
+        &mut has_statics,
+        &mut impl_idx,
+        &mut tmpl_hasher,
+        &mut has_templates,
+    );
+
+    if has_templates {
+        sig.generic_template_fingerprint = tmpl_hasher.finish();
     }
 
     (sig, fn_names, has_statics)
@@ -1148,6 +1367,7 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
     for ti in &sig.trait_impls {
         hash_trait_impl_semantic(&mut h, ti);
     }
+    h.write_fingerprint(sig.generic_template_fingerprint);
     h.finish()
 }
 
@@ -2080,22 +2300,67 @@ fn resolve_symbols_from_signatures(
             }
             if let Some(tref) = &imp.trait_ref {
                 if let Some(tname) = extract_type_expr_name(tref) {
-                    if let Some(tdef) = env.traits.get(&tname) {
+                    if let Some(tdef) = env.traits.get(&tname).cloned() {
                         for tm in &tdef.methods {
-                            if tm.default_body.is_none()
-                                && !imp.methods.iter().any(|m| m.name == tm.sig.name)
-                            {
-                                errors.push(
-                                    Diagnostic::error(
-                                        "E0246",
-                                        format!(
-                                            "missing method `{}` in `impl {} for {}`",
-                                            tm.sig.name, tname, target_name
-                                        ),
-                                        imp.span,
-                                    )
-                                    .with_file(file.clone()),
-                                );
+                            if !imp.methods.iter().any(|m| m.name == tm.sig.name) {
+                                if tm.default_body.is_none() {
+                                    errors.push(
+                                        Diagnostic::error(
+                                            "E0246",
+                                            format!(
+                                                "missing method `{}` in `impl {} for {}`",
+                                                tm.sig.name, tname, target_name
+                                            ),
+                                            imp.span,
+                                        )
+                                        .with_file(file.clone()),
+                                    );
+                                } else {
+                                    let mut params = Vec::new();
+                                    for p in &tm.sig.params {
+                                        if let Ok(ty) = ichor_typeck::resolve_type_expr_in_ctx(
+                                            &p.ty,
+                                            &structs,
+                                            &env,
+                                            &impl_tparams,
+                                            Some(&self_ty),
+                                            Some(&assoc_map),
+                                        ) {
+                                            params.push((p.name.clone(), p.mutable, ty));
+                                        }
+                                    }
+                                    let return_type = match &tm.sig.return_type {
+                                        Some(rt) => ichor_typeck::resolve_type_expr_in_ctx(
+                                            rt,
+                                            &structs,
+                                            &env,
+                                            &impl_tparams,
+                                            Some(&self_ty),
+                                            Some(&assoc_map),
+                                        )
+                                        .unwrap_or(Type::Unit),
+                                        None => Type::Unit,
+                                    };
+                                    let default_sig = FnSig {
+                                        name: tm.sig.name.clone(),
+                                        is_unsafe: tm.sig.is_unsafe,
+                                        is_extern: false,
+                                        extern_abi: None,
+                                        is_async: tm.sig.is_async,
+                                        params,
+                                        return_type,
+                                        multiversion: None,
+                                        fast_math: false,
+                                        span: tm.span,
+                                    };
+                                    env.impl_methods.insert(
+                                        (target_name.clone(), tm.sig.name.clone()),
+                                        default_sig.clone(),
+                                    );
+                                    functions
+                                        .entry(format!("{}__{}", target_name, tm.sig.name))
+                                        .or_insert(default_sig);
+                                }
                             }
                         }
                     }
@@ -2508,6 +2773,32 @@ fn inject_builtin_prelude_items(items: &mut Vec<Item>) {
     items.extend(old);
 }
 
+/// Per-expression method resolution map for a lowered module or specialization.
+pub type MethodResolutionsMap = HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>;
+
+/// Lowered per-module artifacts ready for MIR lowering and object codegen.
+#[derive(Debug, Clone)]
+pub struct LoweredModuleCodegen {
+    pub module_program: Program,
+    pub specializations: Vec<Item>,
+    pub typed: TypedProgram,
+    /// Per-specialization check maps keyed by mangled specialization function name,
+    /// kept separate from `typed` to prevent `LocalExprId` collisions across
+    /// multiple monomorphizations of the same generic template.
+    pub spec_expr_types: HashMap<String, HashMap<(ModuleId, LocalExprId), Type>>,
+    pub spec_pattern_binding_types: HashMap<String, HashMap<(Span, String), Type>>,
+    pub spec_method_resolutions: HashMap<String, MethodResolutionsMap>,
+}
+
+fn base_type_name_for_lowering(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeExprKind::Named(n) => n.clone(),
+        TypeExprKind::Generic { name, .. } => name.clone(),
+        TypeExprKind::Path(segs) => segs.last().cloned().unwrap_or_default(),
+        _ => ichor_typeck::mangle_type_expr(ty),
+    }
+}
+
 /// Stateful incremental frontend session backed by the red-green `QueryRuntime`.
 ///
 /// Can be reused in-memory across revisions OR hydrated from / persisted to a local sharded
@@ -2528,6 +2819,7 @@ pub struct IncrementalFrontend {
     module_uses_normative: ShardedModuleMap<bool>,
     module_needs_lowering: ShardedModuleMap<bool>,
     module_has_non_cranelift_sig: ShardedModuleMap<bool>,
+    module_spec_deps: ShardedModuleMap<Vec<String>>,
     module_shard_summaries: ShardedModuleMap<ModuleShardSummary>,
     // Sharded persistence tracking:
     loaded_shards: ShardedModuleMap<bool>,
@@ -2535,8 +2827,10 @@ pub struct IncrementalFrontend {
     index_dirty: AtomicBool,
     // External `mod name;` tracking (`target_mod_id -> mod_name`):
     mod_loaded: ShardedModuleMap<String>,
-    // Ephemeral per-session parsed ASTs and typechecked expression maps (only populated for dirty modules!):
+    // Ephemeral per-session parsed ASTs, lowered modules, and typechecked expression maps
+    // (only populated for dirty modules!):
     parsed_asts: ShardedModuleMap<Arc<Program>>,
+    lowered_modules: ShardedModuleMap<Arc<LoweredModuleCodegen>>,
     fn_expr_types: ShardedMap<(ModuleId, String), HashMap<(ModuleId, LocalExprId), Type>>,
     // In-memory source overlays (e.g., unsaved editor buffers in ichor-lsp) consulted before disk:
     source_overlays: RwLock<HashMap<String, String>>,
@@ -2562,12 +2856,14 @@ impl IncrementalFrontend {
             module_uses_normative: ShardedModuleMap::new(),
             module_needs_lowering: ShardedModuleMap::new(),
             module_has_non_cranelift_sig: ShardedModuleMap::new(),
+            module_spec_deps: ShardedModuleMap::new(),
             module_shard_summaries: ShardedModuleMap::new(),
             loaded_shards: ShardedModuleMap::new(),
             dirty_shards: ShardedModuleMap::new(),
             index_dirty: AtomicBool::new(true),
             mod_loaded: ShardedModuleMap::new(),
             parsed_asts: ShardedModuleMap::new(),
+            lowered_modules: ShardedModuleMap::new(),
             fn_expr_types: ShardedMap::new(),
             source_overlays: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
@@ -2609,12 +2905,14 @@ impl IncrementalFrontend {
                     module_has_non_cranelift_sig: ShardedModuleMap::from_map(
                         data.module_has_non_cranelift_sig,
                     ),
+                    module_spec_deps: ShardedModuleMap::from_map(data.module_spec_deps),
                     module_shard_summaries: ShardedModuleMap::from_map(data.module_shard_summaries),
                     loaded_shards: ShardedModuleMap::new(),
                     dirty_shards: ShardedModuleMap::new(),
                     index_dirty: AtomicBool::new(false),
                     mod_loaded: ShardedModuleMap::new(),
                     parsed_asts: ShardedModuleMap::new(),
+                    lowered_modules: ShardedModuleMap::new(),
                     fn_expr_types: ShardedMap::new(),
                     source_overlays: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
@@ -2741,7 +3039,12 @@ impl IncrementalFrontend {
                         self.module_shard_summaries
                             .insert(mod_id, ModuleShardSummary::default());
                         if let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) {
-                            let (sig, fn_names, has_statics) = extract_module_signature(&prog);
+                            let src = self
+                                .id_to_path
+                                .get_cloned(mod_id)
+                                .and_then(|p| self.read_source(Path::new(&p)).ok());
+                            let (sig, fn_names, has_statics) =
+                                extract_module_signature(&prog, src.as_deref());
                             let non_clif = !sig.extern_fns.is_empty()
                                 || !sig.statics.is_empty()
                                 || sig.fn_sigs.iter().any(|f| f.is_async);
@@ -2803,6 +3106,7 @@ impl IncrementalFrontend {
             module_uses_normative: self.module_uses_normative.to_map(),
             module_needs_lowering: self.module_needs_lowering.to_map(),
             module_has_non_cranelift_sig: self.module_has_non_cranelift_sig.to_map(),
+            module_spec_deps: self.module_spec_deps.to_map(),
             module_shard_summaries: self.module_shard_summaries.to_map(),
             index_memos: self.runtime.snapshot_index_memos(),
         };
@@ -2818,6 +3122,7 @@ impl IncrementalFrontend {
     pub fn next_revision(&self) {
         self.runtime.bump_revision();
         self.parsed_asts.clear();
+        self.lowered_modules.clear();
         self.fn_expr_types.clear();
         self.ensure_parsed_ast_calls.store(0, Ordering::Relaxed);
         self.resolve_symbols_calls.store(0, Ordering::Relaxed);
@@ -2971,15 +3276,887 @@ impl IncrementalFrontend {
         topo_order.iter().any(|&mid| self.module_uses_normative(mid))
     }
 
-    /// Returns `true` if any module in `topo_order` requires whole-program AST lowering
-    /// (generic definitions/instantiations or inline `mod` blocks).
+    /// Returns `true` if `mod_id` requires per-module AST lowering
+    /// (generic definitions/instantiations, inline `mod`, closures, or `PathCall`).
+    pub fn module_needs_lowering(&self, mod_id: ModuleId) -> bool {
+        self.module_needs_lowering
+            .get_cloned(mod_id)
+            .or_else(|| self.module_signatures.with_val(mod_id, |s| s.needs_lowering))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if any module in `topo_order` requires AST lowering.
     pub fn any_module_needs_lowering(&self, topo_order: &[ModuleId]) -> bool {
-        topo_order.iter().any(|&mid| {
-            self.module_needs_lowering
-                .get_cloned(mid)
-                .or_else(|| self.module_signatures.with_val(mid, |s| s.needs_lowering))
-                .unwrap_or(false)
-        })
+        topo_order.iter().any(|&mid| self.module_needs_lowering(mid))
+    }
+
+    /// Returns the cached list of mangled specialization function names used by `mod_id`.
+    pub fn module_spec_deps(&self, mod_id: ModuleId) -> Vec<String> {
+        self.module_spec_deps.get_cloned(mod_id).unwrap_or_default()
+    }
+
+    /// Records the mangled specialization function names used by `mod_id`.
+    pub fn set_module_spec_deps(&self, mod_id: ModuleId, specs: Vec<String>) {
+        self.module_spec_deps.insert(mod_id, specs);
+        self.index_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Computes a deterministic fingerprint over all generic template bodies and
+    /// struct/enum/type-alias definitions across `topo_order` (for specialization object cache keys).
+    pub fn project_generic_templates_fingerprint(&self, topo_order: &[ModuleId]) -> Fingerprint {
+        let mut h = Hasher128::new();
+        for &mid in topo_order {
+            self.ensure_module_shard_loaded(mid);
+            if let Some(sig) = self.module_signatures.get_cloned(mid) {
+                h.write_fingerprint(sig.generic_template_fingerprint);
+                for s in &sig.structs {
+                    if !s.generics.is_empty() {
+                        h.write_str(&s.name);
+                        h.write_usize(s.fields.len());
+                    }
+                }
+                for e in &sig.enums {
+                    if !e.generics.is_empty() {
+                        h.write_str(&e.name);
+                        h.write_usize(e.variants.len());
+                    }
+                }
+                for ta in &sig.type_aliases {
+                    h.write_str(&ta.name);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Builds a cross-module `ExternalLoweringEnv` purely from cached `CachedModuleSignature`s
+    /// (plus the builtin `Option`/`Result` prelude) without re-parsing green modules.
+    pub fn build_external_lowering_env(
+        &self,
+        topo_order: &[ModuleId],
+    ) -> ichor_typeck::ExternalLoweringEnv {
+        let mut ext = ichor_typeck::ExternalLoweringEnv::default();
+
+        // 0. Builtin prelude (Option<T>, Result<T, E>)
+        let mut prelude_items = Vec::new();
+        inject_builtin_prelude_items(&mut prelude_items);
+        for item in prelude_items {
+            if let Item::Enum(e) = item {
+                ext.user_defined_types.insert(e.name.clone());
+                let vnames: HashSet<String> = e.variants.iter().map(|v| v.name.clone()).collect();
+                ext.generic_enum_variants.insert(e.name.clone(), vnames);
+                ext.generic_enums.insert(e.name.clone(), e);
+            }
+        }
+
+        // 1. Populate from cached module signatures
+        for &mid in topo_order {
+            self.ensure_module_shard_loaded(mid);
+            let Some(sig) = self.module_signatures.get_cloned(mid) else {
+                continue;
+            };
+            for s in &sig.structs {
+                ext.user_defined_types.insert(s.name.clone());
+                if !s.generics.is_empty() {
+                    ext.generic_structs.insert(s.name.clone(), s.clone());
+                } else {
+                    ext.concrete_structs.insert(s.name.clone(), s.clone());
+                    ext.struct_field_defs.insert(
+                        s.name.clone(),
+                        s.fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.ty.clone()))
+                            .collect(),
+                    );
+                }
+            }
+            for e in &sig.enums {
+                ext.user_defined_types.insert(e.name.clone());
+                let vnames: HashSet<String> = e.variants.iter().map(|v| v.name.clone()).collect();
+                if !e.generics.is_empty() {
+                    ext.generic_enum_variants.insert(e.name.clone(), vnames);
+                    ext.generic_enums.insert(e.name.clone(), e.clone());
+                } else {
+                    for v in &e.variants {
+                        if let VariantKind::Tuple(ref ts) = v.kind {
+                            ext.enum_variant_payloads
+                                .insert((e.name.clone(), v.name.clone()), ts.clone());
+                        }
+                    }
+                    ext.enum_variants.insert(e.name.clone(), vnames);
+                }
+            }
+            for ta in &sig.type_aliases {
+                ext.type_aliases.insert(ta.name.clone(), ta.clone());
+            }
+            for t in &sig.traits {
+                let tdef = TraitDef {
+                    visibility: Visibility::Private,
+                    name: t.name.clone(),
+                    generics: t.generics.clone(),
+                    supertraits: t.supertraits.clone(),
+                    assoc_types: t.assoc_types.clone(),
+                    methods: t
+                        .methods
+                        .iter()
+                        .map(|m| TraitMethod {
+                            sig: m.sig.clone(),
+                            default_body: None,
+                            span: m.span,
+                        })
+                        .collect(),
+                    span: t.span,
+                };
+                ext.traits.entry(t.name.clone()).or_insert(tdef);
+            }
+            for ef in &sig.effects {
+                ext.effects.insert(ef.name.clone(), ef.clone());
+            }
+            for f in &sig.fn_sigs {
+                ext.fn_param_types.insert(
+                    f.name.clone(),
+                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                );
+                if let Some(ref rt) = f.return_type {
+                    ext.fn_ret_types.insert(f.name.clone(), rt.clone());
+                }
+            }
+            for f in &sig.extern_fns {
+                ext.fn_param_types.insert(
+                    f.name.clone(),
+                    f.params.iter().map(|p| p.ty.clone()).collect(),
+                );
+                if let Some(ref rt) = f.return_type {
+                    ext.fn_ret_types.insert(f.name.clone(), rt.clone());
+                }
+            }
+            for imp in &sig.impls {
+                if let Some(ref tr) = imp.trait_ref {
+                    let tn = base_type_name_for_lowering(tr);
+                    let base = base_type_name_for_lowering(&imp.target_type);
+                    ext.implemented_traits.insert((base, tn));
+                }
+                if imp.generics.is_empty() {
+                    let target_mangled = ichor_typeck::mangle_type_expr(&imp.target_type);
+                    for m in &imp.methods {
+                        let mangled = format!("{}__{}", target_mangled, m.name);
+                        ext.fn_param_types.insert(
+                            mangled.clone(),
+                            m.params.iter().map(|p| p.ty.clone()).collect(),
+                        );
+                        if let Some(ref rt) = m.return_type {
+                            ext.fn_ret_types.insert(mangled, rt.clone());
+                        }
+                    }
+                }
+            }
+            // Parse only the cached generic template / default-body trait snippets
+            for src_slice in &sig.generic_template_sources {
+                let (toks, _) = ichor_lexer::lex_lossy(src_slice);
+                let (tmpl_prog, _) = ichor_parser::parse_lossy_with_module_id(&toks, mid);
+                for item in tmpl_prog.items {
+                    match item {
+                        Item::Function(f) if !f.generics.is_empty() => {
+                            ext.generic_fns.insert(f.name.clone(), f);
+                        }
+                        Item::Impl(imp) if !imp.generics.is_empty() => {
+                            ext.generic_impls.push(imp);
+                        }
+                        Item::Trait(t) => {
+                            ext.traits.insert(t.name.clone(), t);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        ext
+    }
+
+    /// Lowers a single module against `symbols` and checks both its module-owned items
+    /// and any monomorphized specializations it instantiates.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_and_check_module(
+        &self,
+        mod_id: ModuleId,
+        topo_order: &[ModuleId],
+        symbols: &ResolvedSymbols,
+        file_str: &str,
+        lex_us: Option<&AtomicU64>,
+        parse_us: Option<&AtomicU64>,
+        typeck_us: Option<&AtomicU64>,
+        borrowck_us: Option<&AtomicU64>,
+    ) -> (Option<Arc<LoweredModuleCodegen>>, Vec<Diagnostic>) {
+        let Some(prog) = self.ensure_parsed_ast(mod_id, lex_us, parse_us) else {
+            return (None, Vec::new());
+        };
+
+        let t_tc = Instant::now();
+        let ext = self.build_external_lowering_env(topo_order);
+        let lowered = ichor_typeck::lower_module_with_env(&prog, mod_id, &ext);
+
+        let mut diags: Vec<Diagnostic> = lowered
+            .errors
+            .into_iter()
+            .map(|d| d.with_file(file_str.to_string()))
+            .collect();
+
+        let mut typed = symbols.typed.clone();
+        let mut env = symbols.env.clone();
+        let mut param_modes = symbols.param_modes.clone();
+
+        // Register newly synthesized items (monomorphized structs/enums/fns, lifted closures,
+        // flattened inline mod items, concrete impl methods) into local typed/env/param_modes.
+        let all_lowered_items: Vec<&Item> = lowered
+            .module_program
+            .items
+            .iter()
+            .chain(lowered.specializations.iter())
+            .collect();
+
+        // Pass 1: register new struct/enum/type-alias names
+        for item in &all_lowered_items {
+            match item {
+                Item::Struct(s) if s.generics.is_empty() => {
+                    typed
+                        .structs
+                        .entry(s.name.clone())
+                        .or_insert_with(|| StructInfo {
+                            name: s.name.clone(),
+                            attrs: s.attrs.clone(),
+                            fields: Vec::new(),
+                            field_spans: HashMap::new(),
+                            span: s.span,
+                        });
+                    if matches!(s.kind, StructKind::Tuple(_)) {
+                        env.struct_is_tuple.insert(s.name.clone(), true);
+                    }
+                }
+                Item::Enum(e) if e.generics.is_empty() => {
+                    env.enums.entry(e.name.clone()).or_insert_with(|| EnumInfo {
+                        name: e.name.clone(),
+                        generics: Vec::new(),
+                        variants: Vec::new(),
+                        span: e.span,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: resolve fields/variants for newly added structs/enums
+        for item in &all_lowered_items {
+            match item {
+                Item::Struct(s) if s.generics.is_empty() => {
+                    let needs_fields = typed
+                        .structs
+                        .get(&s.name)
+                        .is_some_and(|info| info.fields.is_empty() && (!s.fields.is_empty() || matches!(&s.kind, StructKind::Tuple(ts) if !ts.is_empty())));
+                    if needs_fields {
+                        let mut resolved_fields = Vec::new();
+                        let mut field_spans = HashMap::new();
+                        if let StructKind::Tuple(tys) = &s.kind {
+                            for (i, t) in tys.iter().enumerate() {
+                                let fname = i.to_string();
+                                field_spans.insert(fname.clone(), t.span);
+                                match ichor_typeck::resolve_type_expr_in_ctx(
+                                    t,
+                                    &typed.structs,
+                                    &env,
+                                    &[],
+                                    None,
+                                    None,
+                                ) {
+                                    Ok(ty) => resolved_fields.push((fname, ty)),
+                                    Err(e) => diags.push(e.with_file(file_str.to_string())),
+                                }
+                            }
+                        } else {
+                            for field in &s.fields {
+                                field_spans.insert(field.name.clone(), field.span);
+                                match ichor_typeck::resolve_type_expr_in_ctx(
+                                    &field.ty,
+                                    &typed.structs,
+                                    &env,
+                                    &[],
+                                    None,
+                                    None,
+                                ) {
+                                    Ok(ty) => resolved_fields.push((field.name.clone(), ty)),
+                                    Err(e) => diags.push(e.with_file(file_str.to_string())),
+                                }
+                            }
+                        }
+                        if let Some(info) = typed.structs.get_mut(&s.name) {
+                            info.fields = resolved_fields;
+                            info.field_spans = field_spans;
+                        }
+                    }
+                }
+                Item::Enum(e) if e.generics.is_empty() => {
+                    let needs_variants = env
+                        .enums
+                        .get(&e.name)
+                        .is_some_and(|info| info.variants.is_empty() && !e.variants.is_empty());
+                    if needs_variants {
+                        let mut variants = Vec::new();
+                        for (tag_idx, v) in e.variants.iter().enumerate() {
+                            match &v.kind {
+                                VariantKind::Unit => variants.push(EnumVariantInfo {
+                                    name: v.name.clone(),
+                                    tag: tag_idx as i64,
+                                    fields: Vec::new(),
+                                    tuple_fields: Vec::new(),
+                                    struct_fields: Vec::new(),
+                                    is_struct: false,
+                                    is_tuple: false,
+                                }),
+                                VariantKind::Tuple(tys) => {
+                                    let mut fields = Vec::new();
+                                    let mut named_fields = Vec::new();
+                                    for (fi, t) in tys.iter().enumerate() {
+                                        match ichor_typeck::resolve_type_expr_in_ctx(
+                                            t,
+                                            &typed.structs,
+                                            &env,
+                                            &[],
+                                            None,
+                                            None,
+                                        ) {
+                                            Ok(rt) => {
+                                                named_fields.push((format!("_{}", fi), rt.clone()));
+                                                fields.push(rt);
+                                            }
+                                            Err(err) => {
+                                                diags.push(err.with_file(file_str.to_string()));
+                                                named_fields.push((format!("_{}", fi), Type::Error));
+                                                fields.push(Type::Error);
+                                            }
+                                        }
+                                    }
+                                    variants.push(EnumVariantInfo {
+                                        name: v.name.clone(),
+                                        tag: tag_idx as i64,
+                                        fields: named_fields,
+                                        tuple_fields: fields,
+                                        struct_fields: Vec::new(),
+                                        is_struct: false,
+                                        is_tuple: true,
+                                    });
+                                }
+                                VariantKind::Struct(fs) => {
+                                    let mut fields = Vec::new();
+                                    for f in fs {
+                                        match ichor_typeck::resolve_type_expr_in_ctx(
+                                            &f.ty,
+                                            &typed.structs,
+                                            &env,
+                                            &[],
+                                            None,
+                                            None,
+                                        ) {
+                                            Ok(rt) => fields.push((f.name.clone(), rt)),
+                                            Err(err) => {
+                                                diags.push(err.with_file(file_str.to_string()));
+                                                fields.push((f.name.clone(), Type::Error));
+                                            }
+                                        }
+                                    }
+                                    variants.push(EnumVariantInfo {
+                                        name: v.name.clone(),
+                                        tag: tag_idx as i64,
+                                        fields: fields.clone(),
+                                        tuple_fields: Vec::new(),
+                                        struct_fields: fields,
+                                        is_struct: true,
+                                        is_tuple: false,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(info) = env.enums.get_mut(&e.name) {
+                            info.variants = variants;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        typed.enums = env.enums.clone();
+
+        // Pass 3: register newly synthesized function signatures
+        for item in &all_lowered_items {
+            if let Item::Function(f) = item {
+                if !f.generics.is_empty() {
+                    continue;
+                }
+                let mut params = Vec::with_capacity(f.params.len());
+                let mut modes = Vec::with_capacity(f.params.len());
+                for p in &f.params {
+                    let ty = ichor_typeck::resolve_type_expr_in_ctx(
+                        &p.ty,
+                        &typed.structs,
+                        &env,
+                        &[],
+                        None,
+                        None,
+                    )
+                    .unwrap_or(Type::Error);
+                    params.push((p.name.clone(), p.mutable, ty));
+                    modes.push(p.mode);
+                }
+                let mut return_type = match &f.return_type {
+                    Some(rt) => ichor_typeck::resolve_type_expr_in_ctx(
+                        rt,
+                        &typed.structs,
+                        &env,
+                        &[],
+                        None,
+                        None,
+                    )
+                    .unwrap_or(Type::Error),
+                    None => Type::Unit,
+                };
+                if !f.fails.is_empty() {
+                    let mut fail_tys = Vec::new();
+                    for ft in &f.fails {
+                        if let Ok(ty) = ichor_typeck::resolve_type_expr_in_ctx(
+                            ft,
+                            &typed.structs,
+                            &env,
+                            &[],
+                            None,
+                            None,
+                        ) {
+                            fail_tys.push(ty);
+                        }
+                    }
+                    let canonical = ichor_typeck::canonicalize_fail_types(&fail_tys);
+                    if !canonical.is_empty() {
+                        return_type = ichor_typeck::synthesize_fails_result_enum(
+                            &return_type,
+                            &canonical,
+                            &mut env.enums,
+                            &mut env.fails_result_enums,
+                            f.span,
+                        );
+                    }
+                    env.fn_fails.insert(f.name.clone(), canonical);
+                }
+                if !f.needs.is_empty() {
+                    env.fn_needs.insert(
+                        f.name.clone(),
+                        f.needs.iter().filter_map(|p| p.last().cloned()).collect(),
+                    );
+                }
+                let fn_sig = FnSig {
+                    name: f.name.clone(),
+                    params,
+                    return_type,
+                    span: f.span,
+                    is_unsafe: f.is_unsafe,
+                    is_async: f.is_async,
+                    is_extern: false,
+                    extern_abi: None,
+                    multiversion: None,
+                    fast_math: false,
+                };
+                if let Some((type_name, method_name)) = f.name.rsplit_once("__") {
+                    if typed.structs.contains_key(type_name) || env.enums.contains_key(type_name) {
+                        env.impl_methods
+                            .insert((type_name.to_string(), method_name.to_string()), fn_sig.clone());
+                    }
+                }
+                typed.functions.insert(f.name.clone(), fn_sig);
+                param_modes.insert(f.name.clone(), modes);
+            }
+        }
+        typed.enums = env.enums.clone();
+        typed.fn_fails = env.fn_fails.clone();
+        typed.fn_needs = env.fn_needs.clone();
+
+        // Pre-lowering closure borrow check: closure lifting replaces `ExprKind::Closure`
+        // with a capture environment struct, which would hide live-capture aliasing
+        // conflicts (e.g. E0305) from borrowck if only lowered bodies were checked.
+        fn block_contains_closure(block: &Block) -> bool {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    StmtKind::Let { init, .. }
+                    | StmtKind::LetPat { init, .. }
+                    | StmtKind::Expr(init)
+                    | StmtKind::Return(Some(init))
+                    | StmtKind::BreakVal(Some(init)) => {
+                        if expr_contains_closure(init) {
+                            return true;
+                        }
+                    }
+                    StmtKind::Assign { target, value } => {
+                        if expr_contains_closure(target) || expr_contains_closure(value) {
+                            return true;
+                        }
+                    }
+                    StmtKind::If {
+                        cond,
+                        then_block,
+                        else_block,
+                    } => {
+                        if expr_contains_closure(cond)
+                            || block_contains_closure(then_block)
+                            || else_block.as_ref().is_some_and(block_contains_closure)
+                        {
+                            return true;
+                        }
+                    }
+                    StmtKind::While { cond, body } => {
+                        if expr_contains_closure(cond) || block_contains_closure(body) {
+                            return true;
+                        }
+                    }
+                    StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                        if block_contains_closure(body) {
+                            return true;
+                        }
+                    }
+                    StmtKind::For { iter, body, .. } => {
+                        if expr_contains_closure(iter) || block_contains_closure(body) {
+                            return true;
+                        }
+                    }
+                    StmtKind::Return(None)
+                    | StmtKind::Break
+                    | StmtKind::BreakVal(None)
+                    | StmtKind::Continue
+                    | StmtKind::Error => {}
+                }
+            }
+            block
+                .tail_expr
+                .as_ref()
+                .is_some_and(|e| expr_contains_closure(e))
+        }
+        fn expr_contains_closure(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Closure { .. } => true,
+                ExprKind::Binary { lhs, rhs, .. } => {
+                    expr_contains_closure(lhs) || expr_contains_closure(rhs)
+                }
+                ExprKind::Unary { expr: operand, .. }
+                | ExprKind::Cast { expr: operand, .. }
+                | ExprKind::Borrow { expr: operand, .. }
+                | ExprKind::Move(operand)
+                | ExprKind::MutArg(operand)
+                | ExprKind::Deref(operand)
+                | ExprKind::FieldAccess { base: operand, .. }
+                | ExprKind::TupleIndex { base: operand, .. }
+                | ExprKind::TryOp(operand)
+                | ExprKind::Await(operand) => expr_contains_closure(operand),
+                ExprKind::Call { args, .. }
+                | ExprKind::PathCall { args, .. }
+                | ExprKind::SimdAssociatedCall { args, .. } => {
+                    args.iter().any(expr_contains_closure)
+                }
+                ExprKind::CallExpr { callee, args } => {
+                    expr_contains_closure(callee) || args.iter().any(expr_contains_closure)
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    expr_contains_closure(receiver) || args.iter().any(expr_contains_closure)
+                }
+                ExprKind::Index { base, index } => {
+                    expr_contains_closure(base) || expr_contains_closure(index)
+                }
+                ExprKind::StructLit { fields, .. } => {
+                    fields.iter().any(|(_, v)| expr_contains_closure(v))
+                }
+                ExprKind::EnumVariant { fields, .. } => match fields {
+                    EnumVariantInit::Unit => false,
+                    EnumVariantInit::Tuple(es) => es.iter().any(expr_contains_closure),
+                    EnumVariantInit::Struct(fs) => {
+                        fs.iter().any(|(_, e)| expr_contains_closure(e))
+                    }
+                },
+                ExprKind::ArrayLit(elems) | ExprKind::Tuple(elems) => {
+                    elems.iter().any(expr_contains_closure)
+                }
+                ExprKind::ArrayRepeat { value, .. } => expr_contains_closure(value),
+                ExprKind::Range { start, end, .. } => {
+                    expr_contains_closure(start) || expr_contains_closure(end)
+                }
+                ExprKind::IfExpr {
+                    cond,
+                    then_block,
+                    else_branch,
+                } => {
+                    expr_contains_closure(cond)
+                        || block_contains_closure(then_block)
+                        || else_branch
+                            .as_deref()
+                            .is_some_and(expr_contains_closure)
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    expr_contains_closure(scrutinee)
+                        || arms.iter().any(|a| {
+                            a.guard.as_ref().is_some_and(expr_contains_closure)
+                                || expr_contains_closure(&a.body)
+                        })
+                }
+                ExprKind::BlockExpr(b) | ExprKind::UnsafeBlock(b) | ExprKind::LoopExpr(b) => {
+                    block_contains_closure(b)
+                }
+                ExprKind::TryCatch {
+                    try_block,
+                    catch_block,
+                    ..
+                } => block_contains_closure(try_block) || block_contains_closure(catch_block),
+                ExprKind::Provide { bindings, body } => {
+                    bindings.iter().any(|(_, e)| expr_contains_closure(e))
+                        || block_contains_closure(body)
+                }
+                ExprKind::StringInterp { exprs, .. } => exprs.iter().any(expr_contains_closure),
+                ExprKind::IntLit(_)
+                | ExprKind::FloatLit(_)
+                | ExprKind::BoolLit(_)
+                | ExprKind::CharLit(_)
+                | ExprKind::StringLit(_)
+                | ExprKind::UnitLit
+                | ExprKind::Ident(_)
+                | ExprKind::PathExpr(_)
+                | ExprKind::Error => false,
+            }
+        }
+        fn collect_unlowered_closure_fns<'a>(items: &'a [Item], out: &mut Vec<&'a FnDef>) {
+            for item in items {
+                match item {
+                    Item::Function(f) if f.generics.is_empty() && block_contains_closure(&f.body) => {
+                        out.push(f);
+                    }
+                    Item::Impl(imp) if imp.generics.is_empty() => {
+                        for m in &imp.methods {
+                            if m.generics.is_empty() && block_contains_closure(&m.body) {
+                                out.push(m);
+                            }
+                        }
+                    }
+                    Item::Mod(m) => {
+                        if let Some(sub) = &m.items {
+                            collect_unlowered_closure_fns(sub, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut unlowered_closure_fns = Vec::new();
+        collect_unlowered_closure_fns(&prog.items, &mut unlowered_closure_fns);
+        for f in unlowered_closure_fns {
+            let res = ichor_typeck::check_single_fn_full(
+                f,
+                &typed.structs,
+                &typed.functions,
+                &typed.statics,
+                &typed.trait_impls,
+                &env,
+            );
+            let t_bc = Instant::now();
+            let bc_errs = ichor_borrowck::check_single_fn_borrows_with_expr_types_and_receivers(
+                f,
+                &typed,
+                &res.expr_types,
+                &res.method_receiver_modes,
+                Some(&param_modes),
+            );
+            if let Some(b) = borrowck_us {
+                b.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            for d in bc_errs {
+                let d = d.with_file(file_str.to_string());
+                if !diags
+                    .iter()
+                    .any(|e| e.code == d.code && e.span == d.span && e.message == d.message)
+                {
+                    diags.push(d);
+                }
+            }
+        }
+
+        // Pass 4: typecheck + borrowcheck module-owned items
+        for item in &lowered.module_program.items {
+            match item {
+                Item::Function(f) if f.generics.is_empty() => {
+                    let res = ichor_typeck::check_single_fn_full(
+                        f,
+                        &typed.structs,
+                        &typed.functions,
+                        &typed.statics,
+                        &typed.trait_impls,
+                        &env,
+                    );
+                    let t_bc = Instant::now();
+                    let bc_errs =
+                        ichor_borrowck::check_single_fn_borrows_with_expr_types_and_receivers(
+                            f,
+                            &typed,
+                            &res.expr_types,
+                            &res.method_receiver_modes,
+                            Some(&param_modes),
+                        );
+                    if let Some(b) = borrowck_us {
+                        b.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                    typed.expr_types.extend(res.expr_types);
+                    typed.pattern_binding_types.extend(res.pattern_binding_types);
+                    typed.method_resolutions.extend(res.method_resolutions);
+                    typed.method_receiver_modes.extend(res.method_receiver_modes);
+                    for d in res.errors.into_iter().chain(bc_errs) {
+                        diags.push(d.with_file(file_str.to_string()));
+                    }
+                }
+                Item::Static(st) => {
+                    let (et, errs) = ichor_typeck::check_single_static_with_env(
+                        st,
+                        &typed.structs,
+                        &typed.functions,
+                        &typed.statics,
+                        &typed.trait_impls,
+                        &env,
+                    );
+                    typed.expr_types.extend(et);
+                    for d in errs {
+                        diags.push(d.with_file(file_str.to_string()));
+                    }
+                }
+                Item::Const(c) => {
+                    let (et, errs) = ichor_typeck::check_single_const_with_env(
+                        c,
+                        &typed.structs,
+                        &typed.functions,
+                        &typed.statics,
+                        &typed.trait_impls,
+                        &env,
+                    );
+                    typed.expr_types.extend(et);
+                    for d in errs {
+                        diags.push(d.with_file(file_str.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 5: typecheck + borrowcheck monomorphized specializations (isolated maps per spec)
+        let mut spec_expr_types: HashMap<String, HashMap<(ModuleId, LocalExprId), Type>> =
+            HashMap::new();
+        let mut spec_pattern_binding_types: HashMap<String, HashMap<(Span, String), Type>> =
+            HashMap::new();
+        let mut spec_method_resolutions: HashMap<String, MethodResolutionsMap> = HashMap::new();
+        for item in &lowered.specializations {
+            if let Item::Function(f) = item {
+                if !f.generics.is_empty() {
+                    continue;
+                }
+                let res = ichor_typeck::check_single_fn_full(
+                    f,
+                    &typed.structs,
+                    &typed.functions,
+                    &typed.statics,
+                    &typed.trait_impls,
+                    &env,
+                );
+                let t_bc = Instant::now();
+                let bc_errs =
+                    ichor_borrowck::check_single_fn_borrows_with_expr_types_and_receivers(
+                        f,
+                        &typed,
+                        &res.expr_types,
+                        &res.method_receiver_modes,
+                        Some(&param_modes),
+                    );
+                if let Some(b) = borrowck_us {
+                    b.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+                spec_expr_types.insert(f.name.clone(), res.expr_types);
+                spec_pattern_binding_types.insert(f.name.clone(), res.pattern_binding_types);
+                spec_method_resolutions.insert(f.name.clone(), res.method_resolutions);
+                for d in res.errors.into_iter().chain(bc_errs) {
+                    diags.push(d.with_file(file_str.to_string()));
+                }
+            }
+        }
+
+        if let Some(t) = typeck_us {
+            t.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+
+        let codegen = Arc::new(LoweredModuleCodegen {
+            module_program: lowered.module_program,
+            specializations: lowered.specializations,
+            typed,
+            spec_expr_types,
+            spec_pattern_binding_types,
+            spec_method_resolutions,
+        });
+        (Some(codegen), diags)
+    }
+
+    /// Returns lowered codegen artifacts for `mod_id` (reusing the in-memory result from
+    /// `check_project` when available, or lazily lowering ONLY `mod_id` against cached signatures).
+    pub fn lower_module_for_codegen(
+        &self,
+        mod_id: ModuleId,
+        topo_order: &[ModuleId],
+    ) -> Option<Arc<LoweredModuleCodegen>> {
+        if let Some(cached) = self.lowered_modules.get_cloned(mod_id) {
+            return Some(cached);
+        }
+        let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+        let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+        let file_str = self.module_path(mod_id);
+        let (codegen, _) = self.lower_and_check_module(
+            mod_id,
+            topo_order,
+            &resolved,
+            &file_str,
+            None,
+            None,
+            None,
+            None,
+        );
+        if let Some(ref cg) = codegen {
+            let spec_names: Vec<String> = cg
+                .specializations
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Function(f) => Some(f.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            self.module_spec_deps.insert(mod_id, spec_names);
+            self.index_dirty.store(true, Ordering::Relaxed);
+            self.lowered_modules.insert(mod_id, Arc::clone(cg));
+        }
+        codegen
+    }
+
+    /// Builds a merged whole-program AST from `topo_order` (for rare whole-program codegen
+    /// fallbacks such as `extern`, `static`, `async fn`, or algebraic effects) without
+    /// re-running import discovery.
+    pub fn build_merged_program_for_fallback(&self, topo_order: &[ModuleId]) -> Program {
+        let mut merged_items = Vec::new();
+        for &mid in topo_order {
+            if let Some(prog) = self.ensure_parsed_ast(mid, None, None) {
+                for item in &prog.items {
+                    match item {
+                        Item::Import(_) => {}
+                        Item::Mod(m) if m.items.is_none() => {}
+                        other => merged_items.push(other.clone()),
+                    }
+                }
+            }
+        }
+        inject_builtin_prelude_items(&mut merged_items);
+        Program {
+            items: merged_items,
+        }
     }
 
     /// Returns the cached `CachedModuleSignature` (including `CachedCapabilitySummary`) for `mod_id`,
@@ -3515,7 +4692,13 @@ impl IncrementalFrontend {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
             let prog = self.parsed_asts.get_cloned(mod_id);
             if let Some(p) = prog {
-                Ok(extract_module_signature(&p))
+                let src = if program_has_template_bodies(&p) {
+                    let path = PathBuf::from(self.module_path(mod_id));
+                    self.read_source(&path).ok()
+                } else {
+                    None
+                };
+                Ok(extract_module_signature(&p, src.as_deref()))
             } else {
                 Ok((CachedModuleSignature::default(), Vec::new(), false))
             }
@@ -3977,6 +5160,85 @@ impl IncrementalFrontend {
         Ok(())
     }
 
+    /// Executes or verifies `TypecheckLoweredModule(mod_id)` (per-module normative lowering +
+    /// typecheck + borrowck without re-parsing green modules).
+    #[allow(clippy::too_many_arguments)]
+    fn query_typecheck_lowered_module(
+        &self,
+        mod_id: ModuleId,
+        topo_order: &[ModuleId],
+        shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
+        typeck_us: &AtomicU64,
+        borrowck_us: &AtomicU64,
+    ) -> Result<(), QueryCycleError> {
+        let key = QueryKey::TypecheckLoweredModule(mod_id);
+        let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
+            Ok(self
+                .runtime
+                .get_memo(dep)
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision()))
+        };
+        if self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
+            return Ok(());
+        }
+
+        let existing_symbols = shared_symbols.read().unwrap().clone();
+        let symbols_arc = if let Some(s) = existing_symbols {
+            s
+        } else {
+            let mut guard = shared_symbols.write().unwrap();
+            if let Some(s) = guard.clone() {
+                s
+            } else {
+                let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+                self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
+                let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
+                let arc = Arc::new(resolved);
+                *guard = Some(Arc::clone(&arc));
+                arc
+            }
+        };
+
+        let file_str = self.module_path(mod_id);
+        let (diags, deps) = QueryRuntime::with_query_frame(key.clone(), || {
+            QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
+            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
+
+            let (codegen_opt, diags) = self.lower_and_check_module(
+                mod_id,
+                topo_order,
+                &symbols_arc,
+                &file_str,
+                Some(lex_us),
+                Some(parse_us),
+                Some(typeck_us),
+                Some(borrowck_us),
+            );
+            if let Some(cg) = codegen_opt {
+                let spec_names: Vec<String> = cg
+                    .specializations
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Function(f) => Some(f.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.module_spec_deps.insert(mod_id, spec_names);
+                self.index_dirty.store(true, Ordering::Relaxed);
+                self.lowered_modules.insert(mod_id, cg);
+            }
+            Ok(diags)
+        })?;
+
+        let fp = fingerprint_diagnostics(&diags);
+        self.runtime.record_execution(key, fp, deps, diags, 0);
+        self.dirty_shards.insert(mod_id, true);
+        Ok(())
+    }
+
     /// Runs the full query-based red-green parallel frontend check starting from `entry_path`.
     pub fn check_project(
         &self,
@@ -4174,128 +5436,9 @@ impl IncrementalFrontend {
             }
         }
 
-        // Check cached per-module lowering flags (without loading shards or parsing green modules!)
-        let needs_lowering = self.any_module_needs_lowering(&topo_order);
-
-        if needs_lowering {
-            // If any green module lacks an in-memory AST, populate missing ASTs in parallel
-            // before merging so each file is read and parsed at most once.
-            let missing_mids: Vec<ModuleId> = topo_order
-                .iter()
-                .copied()
-                .filter(|&mid| !self.parsed_asts.contains_key(mid))
-                .collect();
-            if opts.parallel && missing_mids.len() > 1 {
-                let num_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(missing_mids.len());
-                let chunk_size = missing_mids.len().div_ceil(num_threads);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = missing_mids
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            let lex_ref = &lex_us;
-                            let parse_ref = &parse_us;
-                            scope.spawn(move || {
-                                for &mid in chunk {
-                                    let _ = self.ensure_parsed_ast(mid, Some(lex_ref), Some(parse_ref));
-                                }
-                            })
-                        })
-                        .collect();
-                    for h in handles {
-                        h.join().unwrap();
-                    }
-                });
-            }
-
-            let mut merged_items = Vec::new();
-            for &mid in &topo_order {
-                if let Some(prog) = self.ensure_parsed_ast(mid, Some(&lex_us), Some(&parse_us)) {
-                    for item in &prog.items {
-                        match item {
-                            Item::Import(_) => {}
-                            Item::Mod(m) if m.items.is_none() => {}
-                            other => merged_items.push(other.clone()),
-                        }
-                    }
-                }
-            }
-            inject_builtin_prelude_items(&mut merged_items);
-            let merged_prog = Program {
-                items: merged_items,
-            };
-            let entry_file = self.module_path(entry_id);
-            let t_tc = Instant::now();
-            let (typed, tc_errs) = ichor_typeck::check_program_lossy(&merged_prog);
-            typeck_us.fetch_add(t_tc.elapsed().as_micros() as u64, Ordering::Relaxed);
-
-            let t_bc = Instant::now();
-            let bc_errs = match ichor_borrowck::check_borrows(&merged_prog, &typed) {
-                Ok(()) => Vec::new(),
-                Err(errs) => errs,
-            };
-            borrowck_us.fetch_add(t_bc.elapsed().as_micros() as u64, Ordering::Relaxed);
-
-            let mut collector =
-                DiagnosticCollector::with_max_errors_per_file(opts.max_errors_per_file);
-            for &mid in &topo_order {
-                for key in [
-                    QueryKey::FileSource(mid),
-                    QueryKey::LexModule(mid),
-                    QueryKey::ParseModule(mid),
-                    QueryKey::ModuleImports(mid),
-                ] {
-                    if let Some(memo) = self.runtime.get_memo(&key) {
-                        collector.extend(memo.diagnostics);
-                    }
-                }
-            }
-            collector.extend(cycle_diags);
-            for d in tc_errs {
-                collector.push(d.with_file(entry_file.clone()));
-            }
-            for d in bc_errs {
-                collector.push(d.with_file(entry_file.clone()));
-            }
-
-            let diagnostics = collector.finalize();
-            let stats = self.runtime.snapshot_stats();
-
-            let mut module_files = Vec::with_capacity(topo_order.len());
-            let mut module_ids = HashMap::with_capacity(topo_order.len());
-            for &mid in &topo_order {
-                if let Some(p) = self.id_to_path.get_cloned(mid) {
-                    let pb = PathBuf::from(p);
-                    module_files.push(pb.clone());
-                    module_ids.insert(pb, mid);
-                }
-            }
-
-            let timings = FrontendTimings {
-                lex_us: lex_us.load(Ordering::Relaxed) as u128,
-                parse_us: parse_us.load(Ordering::Relaxed) as u128,
-                typeck_us: typeck_us.load(Ordering::Relaxed) as u128,
-                borrowck_us: borrowck_us.load(Ordering::Relaxed) as u128,
-                total_us: total_start.elapsed().as_micros(),
-            };
-
-            return FrontendCheckOutput {
-                diagnostics,
-                timings,
-                stats,
-                module_files,
-                module_ids,
-                entry_id,
-                topo_order,
-                resolved_symbols: None,
-                resolved_symbols_modules: Vec::new(),
-            };
-        }
-
         // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + adaptive per-module
-        // scoped ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics).
+        // scoped ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics /
+        // TypecheckLoweredModule deps).
         let (_nr_changed_at, initial_symbols) = self
             .query_name_resolution(entry_id, &topo_order)
             .unwrap_or((self.runtime.current_revision(), None));
@@ -4338,14 +5481,11 @@ impl IncrementalFrontend {
             }
         }
 
-        // Phase 4: Adaptive per-function TypecheckFnBody (+ borrowck) and static/const checks.
-        // Green modules whose shard summary proves all functions/statics are up-to-date with zero
-        // diagnostics are skipped without even loading their shard from disk.
-        let mut active_phase4_mods: Vec<ModuleId> = Vec::new();
-        let mut fn_work_all: Vec<(ModuleId, String)> = Vec::new();
-        let mut dirty_fn_work: Vec<(ModuleId, String, usize)> = Vec::new();
-        let mut static_work: Vec<ModuleId> = Vec::new();
-
+        // Phase 4: Adaptive per-function TypecheckFnBody (+ borrowck), static/const checks,
+        // and per-module TypecheckLoweredModule for modules requiring normative lowering.
+        // Green modules whose shard summary proves all functions/statics/lowered checks are
+        // up-to-date with zero diagnostics are skipped without loading their shard from disk.
+        let mut active_candidates: Vec<ModuleId> = Vec::new();
         for &mid in &topo_order {
             let parse_changed = self
                 .runtime
@@ -4376,30 +5516,140 @@ impl IncrementalFrontend {
                 }
                 continue;
             }
+            active_candidates.push(mid);
+        }
 
-            self.ensure_module_shard_loaded(mid);
-            active_phase4_mods.push(mid);
-            if let Some(names) = self.module_fn_names.get_cloned(mid) {
-                for name in names {
-                    if let Ok(Some(span_start)) =
-                        self.probe_typecheck_fn_body(mid, &name, &lex_us, &parse_us)
-                    {
-                        dirty_fn_work.push((mid, name.clone(), span_start));
+        let mut generic_fn_names: HashSet<String> = HashSet::new();
+        let mut traits_with_defaults: HashSet<String> = HashSet::new();
+        let any_normative = self.any_module_uses_normative(&topo_order)
+            || self.any_module_needs_lowering(&topo_order);
+        if any_normative && !active_candidates.is_empty() {
+            for &mid in &topo_order {
+                if !(self.module_uses_normative(mid) || self.module_needs_lowering(mid)) {
+                    continue;
+                }
+                self.ensure_module_shard_loaded(mid);
+                if let Some(sig) = self.module_signatures.get_cloned(mid) {
+                    for f in &sig.fn_sigs {
+                        if !f.generics.is_empty() {
+                            generic_fn_names.insert(f.name.clone());
+                        }
                     }
-                    fn_work_all.push((mid, name));
+                    for t in &sig.traits {
+                        if t.methods.iter().any(|m| m.has_default_body) {
+                            traits_with_defaults.insert(t.name.clone());
+                        }
+                    }
                 }
             }
-            if self.module_has_statics.get_cloned(mid).unwrap_or(false) {
-                static_work.push(mid);
+        }
+
+        let mut active_phase4_mods: Vec<ModuleId> = Vec::new();
+        let mut fn_work_all: Vec<(ModuleId, String)> = Vec::new();
+        let mut dirty_fn_work: Vec<(ModuleId, String, usize)> = Vec::new();
+        let mut static_work: Vec<ModuleId> = Vec::new();
+        let mut lowered_work: Vec<ModuleId> = Vec::new();
+        for &mid in &active_candidates {
+            self.ensure_module_shard_loaded(mid);
+            active_phase4_mods.push(mid);
+
+            let mod_needs_lowering = if any_normative {
+                self.module_signatures
+                    .with_val(mid, |s| {
+                        if s.needs_lowering {
+                            return true;
+                        }
+                        if !traits_with_defaults.is_empty()
+                            && s.impls.iter().any(|imp| {
+                                imp.trait_ref.as_ref().is_some_and(|tr| {
+                                    traits_with_defaults.contains(&base_type_name_for_lowering(tr))
+                                })
+                            })
+                        {
+                            return true;
+                        }
+                        if !generic_fn_names.is_empty()
+                            && s.cap_summary
+                                .call_sites
+                                .iter()
+                                .any(|(callee, _)| generic_fn_names.contains(callee))
+                        {
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if mod_needs_lowering {
+                lowered_work.push(mid);
+            } else {
+                if let Some(names) = self.module_fn_names.get_cloned(mid) {
+                    for name in names {
+                        if let Ok(Some(span_start)) =
+                            self.probe_typecheck_fn_body(mid, &name, &lex_us, &parse_us)
+                        {
+                            dirty_fn_work.push((mid, name.clone(), span_start));
+                        }
+                        fn_work_all.push((mid, name));
+                    }
+                }
+                if self.module_has_statics.get_cloned(mid).unwrap_or(false) {
+                    static_work.push(mid);
+                }
+            }
+        }
+
+        if opts.parallel && lowered_work.len() > 1 {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(lowered_work.len());
+            let chunk_size = lowered_work.len().div_ceil(num_threads);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in lowered_work.chunks(chunk_size) {
+                    let topo_ref = &topo_order;
+                    let sym_ref = &shared_symbols;
+                    let lex_ref = &lex_us;
+                    let parse_ref = &parse_us;
+                    let tc_ref = &typeck_us;
+                    let bc_ref = &borrowck_us;
+                    handles.push(scope.spawn(move || {
+                        for &mid in chunk {
+                            let _ = self.query_typecheck_lowered_module(
+                                mid, topo_ref, sym_ref, lex_ref, parse_ref, tc_ref, bc_ref,
+                            );
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+        } else {
+            for &mid in &lowered_work {
+                let _ = self.query_typecheck_lowered_module(
+                    mid,
+                    &topo_order,
+                    &shared_symbols,
+                    &lex_us,
+                    &parse_us,
+                    &typeck_us,
+                    &borrowck_us,
+                );
             }
         }
 
         // Compute the minimal module scope needed if Phase 4 has to build `ResolvedSymbols`
         // lazily (i.e. when whole-program `NameResolution` was green). Only dirty modules and
         // their transitive imports need their shards loaded.
-        let phase4_symbol_topo: Vec<ModuleId> = if initial_symbols_present {
-            topo_order.clone()
-        } else if dirty_fn_work.is_empty() && static_work.is_empty() {
+        let phase4_symbol_topo: Vec<ModuleId> =
+            if initial_symbols_present || !lowered_work.is_empty() {
+                topo_order.clone()
+            } else if dirty_fn_work.is_empty() && static_work.is_empty() {
             Vec::new()
         } else {
             let mut needed: HashSet<ModuleId> = HashSet::new();
@@ -4525,6 +5775,14 @@ impl IncrementalFrontend {
         collector.extend(cycle_diags);
         if let Some(memo) = self.runtime.get_memo(&QueryKey::NameResolution(entry_id)) {
             collector.extend(memo.diagnostics);
+        }
+        for &mid in &lowered_work {
+            if let Some(memo) = self
+                .runtime
+                .get_memo(&QueryKey::TypecheckLoweredModule(mid))
+            {
+                collector.extend(memo.diagnostics);
+            }
         }
         for (mid, fname) in &fn_work_all {
             if let Some(memo) = self

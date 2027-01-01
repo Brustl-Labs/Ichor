@@ -309,7 +309,12 @@ cmd_fuzz_nightly() {
             export AFL_SKIP_CPUFREQ=1
             export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
             export AFL_AUTORESUME=0
-            export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:abort_on_error=1:symbolize=1}"
+            if [[ "$sanitizer" == "asan" || "$sanitizer" == "asan+ubsan" ]]; then
+                # shellcheck source=../fuzz/profiles/sanitizers.env
+                source "$REPO_ROOT/fuzz/profiles/sanitizers.env"
+                ASAN_OPTIONS="$(ichor_afl_asan_options)"
+                export ASAN_OPTIONS
+            fi
 
             echo "==> [verify:fuzz-nightly] Building AFL++ target=${target} sanitizer=${sanitizer}"
             ./fuzz/scripts/build_fuzz.sh \
@@ -342,8 +347,14 @@ cmd_fuzz_nightly() {
                     cp "$crash" "$artifact_dir/$base"
                     afl-tmin -i "$crash" -o "$artifact_dir/min_${base}" \
                         -- "$REPO_ROOT/fuzz/out/afl/${sanitizer}/${target}" @@ || true
-                    "$REPO_ROOT/fuzz/out/afl/${sanitizer}/${target}" \
-                        "$artifact_dir/min_${base}" >"$artifact_dir/trace_${base}.log" 2>&1 || true
+                    if [[ "$sanitizer" == "asan" || "$sanitizer" == "asan+ubsan" ]]; then
+                        ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1" \
+                            "$REPO_ROOT/fuzz/out/afl/${sanitizer}/${target}" \
+                            "$artifact_dir/min_${base}" >"$artifact_dir/trace_${base}.log" 2>&1 || true
+                    else
+                        "$REPO_ROOT/fuzz/out/afl/${sanitizer}/${target}" \
+                            "$artifact_dir/min_${base}" >"$artifact_dir/trace_${base}.log" 2>&1 || true
+                    fi
                 done
             fi
 
