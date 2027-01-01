@@ -385,7 +385,8 @@ fn tls_read_chunk_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_bytes:
         if n == -11 {
             let fed = tls_feed_from_tcp_sync(tcp, sess);
             if fed == 0 {
-                return 0;
+                // Underlying TCP EOF while TLS still expects record bytes (missing close_notify).
+                return -104;
             }
             if fed < 0 {
                 return fed;
@@ -553,7 +554,12 @@ async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_
         }
         if n == -11 {
             let rn = await tcp_read_async(tcp, io_buf, 4096);
-            if rn <= 0 {
+            if rn == 0 {
+                mem_dealloc(io_buf, 4096, 8);
+                // Underlying TCP EOF while TLS still expects record bytes (missing close_notify).
+                return -104;
+            }
+            if rn < 0 {
                 mem_dealloc(io_buf, 4096, 8);
                 return rn;
             }
