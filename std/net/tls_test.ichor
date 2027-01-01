@@ -186,6 +186,173 @@ async fn tls_reject_client_task(arg: &TlsTestArg) -> i64 {
     return 1;
 }
 
+async fn tls_ip_server_task(arg: &TlsTestArg) -> i64 {
+    let l = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let srv_cfg = TlsConfig { handle: arg.cfg_handle, is_server: true, err: 0 };
+    let tcp = await tcp_accept_async(&l);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -40, ordering_release());
+        return -40;
+    }
+    let mut tls = await tls_accept_async(tcp, &srv_cfg);
+    if !tls_stream_is_ok(&tls) {
+        tls_stream_close(&mut tls);
+        sync_atomic_store(arg.out_atom, -41, ordering_release());
+        return -41;
+    }
+    // RFC 6066 §3: IP literal client MUST NOT send SNI.
+    let mut sni_b = bytes_mut_with_capacity(32);
+    let sni_len = tls_stream_peer_sni(&tls, &mut sni_b.buf);
+    bytes_mut_free(sni_b.buf);
+    await tls_shutdown_async(&mut tls);
+    if sni_len != 0 {
+        sync_atomic_store(arg.out_atom, -42, ordering_release());
+        return -42;
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+async fn tls_ip_client_task(arg: &TlsTestArg) -> i64 {
+    let cli_cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -43, ordering_release());
+        return -43;
+    }
+    let ip_sni = slice_from_raw(cstr_ptr_u64("127.0.0.1"), cstr_len("127.0.0.1"));
+    let mut tls = await tls_connect_async(tcp, &cli_cfg, &ip_sni);
+    if !tls_stream_is_ok(&tls) {
+        tls_stream_close(&mut tls);
+        sync_atomic_store(arg.out_atom, -44, ordering_release());
+        return -44;
+    }
+    await tls_shutdown_async(&mut tls);
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+// flag == 0: abrupt close (close raw TCP socket without close_notify)
+// flag == 1: clean close (send close_notify via tls_stream_close)
+async fn tls_eof_server_task(arg: &TlsTestArg) -> i64 {
+    let l = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let srv_cfg = TlsConfig { handle: arg.cfg_handle, is_server: true, err: 0 };
+    let tcp = await tcp_accept_async(&l);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -50, ordering_release());
+        return -50;
+    }
+    let mut tls = await tls_accept_async(tcp, &srv_cfg);
+    if !tls_stream_is_ok(&tls) {
+        tls_stream_close(&mut tls);
+        sync_atomic_store(arg.out_atom, -51, ordering_release());
+        return -51;
+    }
+    let msg = slice_from_raw(cstr_ptr_u64("ping"), cstr_len("ping"));
+    let nw = await tls_write_async(&tls, &msg);
+    if nw != 4 {
+        tls_stream_close(&mut tls);
+        sync_atomic_store(arg.out_atom, -52, ordering_release());
+        return -52;
+    }
+    if arg.flag == 0 {
+        // Abrupt truncation: free TLS session without sending close_notify and close TCP fd.
+        eco_tls_session_free(tls.sess);
+        tls.sess = 0 as u64;
+        tcp_stream_close(&mut tls.tcp);
+    } else {
+        // Clean TLS shutdown: sends close_notify before closing TCP.
+        tls_stream_close(&mut tls);
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+// Sync client helper (runs on main thread while async server runs in scope):
+// expect_clean == 0: abrupt EOF -> expect < 0
+// expect_clean == 1: clean EOF  -> expect == 0
+fn tls_eof_client_sync(port: i64, cli_cfg: &TlsConfig, expect_clean: i64) -> i64 {
+    let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let tcp = tcp_connect_loopback(port);
+    if !tcp_stream_is_ok(&tcp) {
+        return -60;
+    }
+    let _ = tcp_set_timeout_ms(&tcp, 5000);
+    let tls = tls_connect(tcp, cli_cfg, &sni);
+    if !tls_stream_is_ok(&tls) {
+        let mut t = tls;
+        tls_stream_close(&mut t);
+        return -61;
+    }
+    let mut ns = net_stream_from_tls(tls);
+    let mut rx = bytes_mut_with_capacity(64);
+    let n1 = net_stream_read_exact(&ns, &mut rx.buf, 4);
+    let mut n2 = 0;
+    if n1 == 4 {
+        n2 = net_stream_read_chunk(&ns, &mut rx.buf, 64);
+    }
+    bytes_mut_free(rx.buf);
+    net_stream_close(&mut ns);
+    if n1 != 4 {
+        return -62;
+    }
+    if expect_clean == 0 {
+        if n2 >= 0 {
+            return -63;
+        }
+    } else {
+        if n2 != 0 {
+            return -64;
+        }
+    }
+    return 1;
+}
+
+// flag == 1: async NetStream abrupt EOF -> expect < 0
+// flag == 3: async NetStream clean EOF -> expect == 0
+async fn tls_eof_client_task(arg: &TlsTestArg) -> i64 {
+    let cli_cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+    let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -60, ordering_release());
+        return -60;
+    }
+    let tls = await tls_connect_async(tcp, &cli_cfg, &sni);
+    if !tls_stream_is_ok(&tls) {
+        let mut t = tls;
+        tls_stream_close(&mut t);
+        sync_atomic_store(arg.out_atom, -61, ordering_release());
+        return -61;
+    }
+    let mut ns = net_stream_from_tls(tls);
+    let mut rx = bytes_mut_with_capacity(64);
+    let n1 = await net_stream_read_exact_async(&ns, &mut rx.buf, 4);
+    let mut n2 = 0;
+    if n1 == 4 {
+        n2 = await net_stream_read_async(&ns, &mut rx.buf, 64);
+    }
+    bytes_mut_free(rx.buf);
+    net_stream_close(&mut ns);
+    if n1 != 4 {
+        sync_atomic_store(arg.out_atom, -62, ordering_release());
+        return -62;
+    }
+    if arg.flag == 1 {
+        if n2 >= 0 {
+            sync_atomic_store(arg.out_atom, -63, ordering_release());
+            return -63;
+        }
+    } else {
+        if n2 != 0 {
+            sync_atomic_store(arg.out_atom, -64, ordering_release());
+            return -64;
+        }
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
 fn test_tls_suite() -> i64 {
     if !tls_is_available() {
         return 1;
@@ -301,9 +468,138 @@ fn test_tls_suite() -> i64 {
         return 302;
     }
 
+    // 4. Empty SNI and 256-byte SNI must fail verifying tls_connect immediately
+    let empty_sni = slice_from_raw(cstr_ptr_u64(""), 0);
+    let empty_sess = eco_tls_session_new(cli_cfg.handle, 0, empty_sni.ptr, empty_sni.len);
+    if empty_sess != (0 as u64) {
+        eco_tls_session_free(empty_sess);
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 303;
+    }
+    let mut long_buf = bytes_mut_with_capacity(260);
+    let mut i = 0;
+    while i < 256 {
+        let _ = bytes_mut_put_u8(&mut long_buf.buf, 97);
+        i += 1;
+    }
+    let long_sni = bytes_mut_as_slice(&long_buf.buf);
+    let long_sess = eco_tls_session_new(cli_cfg.handle, 0, long_sni.ptr, long_sni.len);
+    bytes_mut_free(long_buf.buf);
+    if long_sess != (0 as u64) {
+        eco_tls_session_free(long_sess);
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 304;
+    }
+
+    // 5. IPv4 literal ("127.0.0.1") verifies via IP SAN and sends NO SNI extension
+    let ip_srv_res = sync_atomic_create(0);
+    let ip_cli_res = sync_atomic_create(0);
+    let ip_srv_arg = TlsTestArg {
+        fd: listener.fd,
+        port: port,
+        cfg_handle: srv_cfg.handle,
+        flag: 0,
+        out_atom: ip_srv_res,
+    };
+    let ip_cli_arg = TlsTestArg {
+        fd: -1,
+        port: port,
+        cfg_handle: cli_cfg.handle,
+        flag: 0,
+        out_atom: ip_cli_res,
+    };
+    scope {
+        spawn_scoped(tls_ip_server_task, &ip_srv_arg);
+        spawn_scoped(tls_ip_client_task, &ip_cli_arg);
+    }
+    let ip_sr = sync_atomic_load(ip_srv_res, ordering_acquire());
+    let ip_cr = sync_atomic_load(ip_cli_res, ordering_acquire());
+    sync_atomic_destroy(ip_srv_res);
+    sync_atomic_destroy(ip_cli_res);
+    if ip_sr != 1 || ip_cr != 1 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 305;
+    }
+
+    // 6. Abrupt TCP close without close_notify returns < 0; clean close_notify returns 0 (sync & async NetStream)
+    let mut mode = 0;
+    while mode < 4 {
+        let eof_srv_res = sync_atomic_create(0);
+        let eof_cli_res = sync_atomic_create(0);
+        let mut srv_flag = 0;
+        if mode >= 2 {
+            srv_flag = 1;
+        }
+        let eof_srv_arg = TlsTestArg {
+            fd: listener.fd,
+            port: port,
+            cfg_handle: srv_cfg.handle,
+            flag: srv_flag,
+            out_atom: eof_srv_res,
+        };
+        let eof_cli_arg = TlsTestArg {
+            fd: -1,
+            port: port,
+            cfg_handle: cli_cfg.handle,
+            flag: mode,
+            out_atom: eof_cli_res,
+        };
+        let mut ecr = 0;
+        if mode == 0 || mode == 2 {
+            let mut expect_clean = 0;
+            if mode == 2 {
+                expect_clean = 1;
+            }
+            scope {
+                spawn_scoped(tls_eof_server_task, &eof_srv_arg);
+                ecr = tls_eof_client_sync(port, &cli_cfg, expect_clean);
+            }
+        } else {
+            scope {
+                spawn_scoped(tls_eof_server_task, &eof_srv_arg);
+                spawn_scoped(tls_eof_client_task, &eof_cli_arg);
+            }
+            ecr = sync_atomic_load(eof_cli_res, ordering_acquire());
+        }
+        let esr = sync_atomic_load(eof_srv_res, ordering_acquire());
+        sync_atomic_destroy(eof_srv_res);
+        sync_atomic_destroy(eof_cli_res);
+        if esr != 1 || ecr != 1 {
+            tcp_listener_close(&mut listener);
+            tls_config_free(&mut cli_cfg);
+            tls_config_free(&mut srv_cfg);
+            return 310 + mode;
+        }
+        mode += 1;
+    }
+
+    // 7. Stale TlsConfig handle reuse after tls_config_free must return error
+    let stale_handle = srv_cfg.handle;
+    if tls_config_free(&mut srv_cfg) != 0 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        return 320;
+    }
+    let mut stale_cfg = TlsConfig { handle: stale_handle, is_server: true, err: 0 };
+    if tls_config_set_alpn(&mut stale_cfg, &alpn_protos) >= 0 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        return 321;
+    }
+    if tls_config_free(&mut stale_cfg) >= 0 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        return 322;
+    }
+
     tcp_listener_close(&mut listener);
     tls_config_free(&mut cli_cfg);
-    tls_config_free(&mut srv_cfg);
     return 0;
 }
 

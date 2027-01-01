@@ -807,6 +807,25 @@ static const char LEAF_KEY_PEM[] =
 "A8sf44LEV9laM4S+12dD/8rQYc3z1mCoRA==\n"
 "-----END EC PRIVATE KEY-----\n";
 
+static const char IP_SAN_CERT_PEM[] =
+"-----BEGIN CERTIFICATE-----\n"
+"MIIBdTCCARygAwIBAgIBATAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2NhbGhv\n"
+"c3QwIBcNMjUwMTAxMDAwMDAwWhgPMjEyNTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMM\n"
+"CWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFDZiWvyad20pkd4\n"
+"W8WPjoYvIlx5HqqHotCeQbk21RcZDtmMXxf4B5NKQ2HRnrqA0FIKZpRB3qTaBzla\n"
+"mB+BcVqjXTBbMAwGA1UdEwQFMAMBAf8wLAYDVR0RBCUwI4IJbG9jYWxob3N0hwR/\n"
+"AAABhxAAAAAAAAAAAAAAAAAAAAABMB0GA1UdDgQWBBQFEaH24qySECjzUETFAdhi\n"
+"FSEKZDAKBggqhkjOPQQDAgNHADBEAiB5dBbwfHggdWDQ1Znn3LKQGD76FyO51TP/\n"
+"H3ygrB58mgIgRLTvCuUbBxUtxZhieeHHYEv8qvAiHOmiUTetDFNVHmQ=\n"
+"-----END CERTIFICATE-----\n";
+
+static const char IP_SAN_KEY_PEM[] =
+"-----BEGIN EC PRIVATE KEY-----\n"
+"MHcCAQEEIAc6+AmoF2HvFQei//hFvjo61ICbfgFgqiGmuHTLh83soAoGCCqGSM49\n"
+"AwEHoUQDQgAEUNmJa/Jp3bSmR3hbxY+Ohi8iXHkeqoei0J5BuTbVFxkO2YxfF/gH\n"
+"k0pDYdGeuoDQUgpmlEHepNoHOVqYH4FxWg==\n"
+"-----END EC PRIVATE KEY-----\n";
+
 static int pump_bio(uint64_t from, uint64_t to) {
     unsigned char buf[4096];
     int moved = 0;
@@ -1093,7 +1112,8 @@ static int test_session_free_preserves_thread_state(void) {
 
     uint64_t ctx = ichor_eco_tls_ctx_new(0);
     if (!ctx) return 51;
-    uint64_t sess = ichor_eco_tls_session_new(ctx, 0, 0, 0);
+    const char* sni = "localhost";
+    uint64_t sess = ichor_eco_tls_session_new(ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
     if (!sess) return 52;
 
     /* Push an OpenSSL thread-local error via an invalid PEM parse. */
@@ -1132,6 +1152,164 @@ static int test_session_free_preserves_thread_state(void) {
     return 0;
 }
 
+/* Test 5: Generational handle table rejects stale handles, double-free, and cross-type handles. */
+static int test_generational_handles(void) {
+    uint64_t ctx1 = ichor_eco_tls_ctx_new(1);
+    if (!ctx1) return 60;
+    uint64_t sess1 = ichor_eco_tls_session_new(ctx1, 1, 0, 0);
+    if (!sess1) return 61;
+
+    /* Cross-type handle checks */
+    if (ichor_eco_tls_ctx_free(sess1) >= 0) return 62;
+    if (ichor_eco_tls_ctx_set_verify(sess1, 0) >= 0) return 63;
+    if (ichor_eco_tls_session_free(ctx1) >= 0) return 64;
+    if (ichor_eco_tls_handshake(ctx1) >= 0) return 65;
+
+    /* Free ctx1; double-free and stale use must fail, even after slot reuse. */
+    if (ichor_eco_tls_ctx_free(ctx1) != 0) return 66;
+    if (ichor_eco_tls_ctx_free(ctx1) >= 0) return 67;
+    if (ichor_eco_tls_ctx_set_verify(ctx1, 0) >= 0) return 68;
+    if (ichor_eco_tls_session_new(ctx1, 1, 0, 0) != 0) return 69;
+
+    uint64_t ctx2 = ichor_eco_tls_ctx_new(1);
+    if (!ctx2 || ctx2 == ctx1) return 70;
+    if (ichor_eco_tls_ctx_free(ctx1) >= 0) return 71;
+
+    /* Free sess1; double-free and stale use must fail, even after slot reuse. */
+    if (ichor_eco_tls_session_free(sess1) != 0) return 72;
+    if (ichor_eco_tls_session_free(sess1) >= 0) return 73;
+    if (ichor_eco_tls_handshake(sess1) >= 0) return 74;
+    if (ichor_eco_tls_shutdown(sess1) >= 0) return 75;
+    if (ichor_eco_tls_pending_cipher(sess1) != 0) return 76;
+
+    uint64_t sess2 = ichor_eco_tls_session_new(ctx2, 1, 0, 0);
+    if (!sess2 || sess2 == sess1) return 77;
+    if (ichor_eco_tls_session_free(sess1) >= 0) return 78;
+
+    if (ichor_eco_tls_session_free(sess2) != 0) return 79;
+    if (ichor_eco_tls_ctx_free(ctx2) != 0) return 80;
+    return 0;
+}
+
+/* Test 6: Strict SNI validation (empty / >255 / NUL rejected) and IPv4/IPv6 IP SAN without SNI. */
+static int test_strict_sni_and_ip_san(void) {
+    uint64_t srv_ctx = ichor_eco_tls_ctx_new(1);
+    uint64_t cli_ctx = ichor_eco_tls_ctx_new(0);
+    if (!srv_ctx || !cli_ctx) return 81;
+
+    if (ichor_eco_tls_ctx_load_cert_key_pem(
+            srv_ctx,
+            (uint64_t)(uintptr_t)IP_SAN_CERT_PEM, (int64_t)strlen(IP_SAN_CERT_PEM),
+            (uint64_t)(uintptr_t)IP_SAN_KEY_PEM, (int64_t)strlen(IP_SAN_KEY_PEM)) != 0) return 82;
+    if (ichor_eco_tls_ctx_load_ca_pem(
+            cli_ctx, (uint64_t)(uintptr_t)IP_SAN_CERT_PEM, (int64_t)strlen(IP_SAN_CERT_PEM)) != 0) return 83;
+
+    /* Empty SNI must be rejected when verify_peer == 1 */
+    if (ichor_eco_tls_session_new(cli_ctx, 0, 0, 0) != 0) return 84;
+    const char* empty_s = "";
+    if (ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)empty_s, 0) != 0) return 85;
+
+    /* 256-byte SNI must be rejected */
+    char long_sni[257];
+    memset(long_sni, 'a', 256);
+    long_sni[256] = '\0';
+    if (ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)long_sni, 256) != 0) return 86;
+
+    /* Embedded NUL must be rejected */
+    const char nul_sni[10] = { 'l', 'o', 'c', 'a', '\0', 'h', 'o', 's', 't', '\0' };
+    if (ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)nul_sni, 9) != 0) return 87;
+
+    /* IPv4 ("127.0.0.1"), IPv6 ("::1"), and bracketed IPv6 ("[::1]") must verify via IP SAN with NO SNI */
+    const char* valid_ips[] = { "127.0.0.1", "::1", "[::1]" };
+    for (int i = 0; i < 3; i++) {
+        uint64_t srv_sess = ichor_eco_tls_session_new(srv_ctx, 1, 0, 0);
+        uint64_t cli_sess = ichor_eco_tls_session_new(
+            cli_ctx, 0, (uint64_t)(uintptr_t)valid_ips[i], (int64_t)strlen(valid_ips[i]));
+        if (!srv_sess || !cli_sess) return 88;
+        int64_t crc = 0, src = 0;
+        int hrc = drive_handshake(cli_sess, srv_sess, &crc, &src);
+        char peer_sni[64];
+        memset(peer_sni, 0, sizeof(peer_sni));
+        int64_t peer_sni_len = ichor_eco_tls_peer_sni(srv_sess, (uint64_t)(uintptr_t)peer_sni, (int64_t)sizeof(peer_sni));
+        ichor_eco_tls_session_free(cli_sess);
+        ichor_eco_tls_session_free(srv_sess);
+        if (hrc != 0) {
+            fprintf(stderr, "IP SAN handshake failed for %s: hrc=%d cli=%lld srv=%lld\n",
+                    valid_ips[i], hrc, (long long)crc, (long long)src);
+            return 89;
+        }
+        if (peer_sni_len != 0) {
+            fprintf(stderr, "expected no SNI for IP literal %s, got len=%lld\n",
+                    valid_ips[i], (long long)peer_sni_len);
+            return 90;
+        }
+    }
+
+    /* Mismatched IPv4 and IPv6 literals must fail verification (-2) */
+    const char* bad_ips[] = { "127.0.0.2", "::2" };
+    for (int i = 0; i < 2; i++) {
+        uint64_t srv_sess = ichor_eco_tls_session_new(srv_ctx, 1, 0, 0);
+        uint64_t cli_sess = ichor_eco_tls_session_new(
+            cli_ctx, 0, (uint64_t)(uintptr_t)bad_ips[i], (int64_t)strlen(bad_ips[i]));
+        if (!srv_sess || !cli_sess) return 91;
+        int64_t crc = 0, src = 0;
+        int hrc = drive_handshake(cli_sess, srv_sess, &crc, &src);
+        ichor_eco_tls_session_free(cli_sess);
+        ichor_eco_tls_session_free(srv_sess);
+        if (hrc == 0 || crc != -2) {
+            fprintf(stderr, "expected IP SAN mismatch for %s to fail (-2), got hrc=%d crc=%lld\n",
+                    bad_ips[i], hrc, (long long)crc);
+            return 92;
+        }
+    }
+
+    ichor_eco_tls_ctx_free(cli_ctx);
+    ichor_eco_tls_ctx_free(srv_ctx);
+    return 0;
+}
+
+/* Test 7: Closing one TLS session on a thread must not disrupt another active session on the same thread. */
+static int test_multi_session_same_thread(const char* fullchain_pem, size_t fullchain_len) {
+    uint64_t srv_ctx = ichor_eco_tls_ctx_new(1);
+    uint64_t cli_ctx = ichor_eco_tls_ctx_new(0);
+    if (!srv_ctx || !cli_ctx) return 93;
+    if (ichor_eco_tls_ctx_load_cert_key_pem(
+            srv_ctx,
+            (uint64_t)(uintptr_t)fullchain_pem, (int64_t)fullchain_len,
+            (uint64_t)(uintptr_t)LEAF_KEY_PEM, (int64_t)strlen(LEAF_KEY_PEM)) != 0) return 94;
+    if (ichor_eco_tls_ctx_load_ca_pem(
+            cli_ctx, (uint64_t)(uintptr_t)ROOT_CA_PEM, (int64_t)strlen(ROOT_CA_PEM)) != 0) return 95;
+
+    const char* sni = "localhost";
+    uint64_t s1_srv = ichor_eco_tls_session_new(srv_ctx, 1, 0, 0);
+    uint64_t s1_cli = ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+    uint64_t s2_srv = ichor_eco_tls_session_new(srv_ctx, 1, 0, 0);
+    uint64_t s2_cli = ichor_eco_tls_session_new(cli_ctx, 0, (uint64_t)(uintptr_t)sni, (int64_t)strlen(sni));
+    if (!s1_srv || !s1_cli || !s2_srv || !s2_cli) return 96;
+
+    int64_t crc = 0, src = 0;
+    if (drive_handshake(s1_cli, s1_srv, &crc, &src) != 0) return 97;
+
+    /* Close session 1 while session 2 has not yet completed handshake/IO. */
+    ichor_eco_tls_session_free(s1_cli);
+    ichor_eco_tls_session_free(s1_srv);
+
+    if (drive_handshake(s2_cli, s2_srv, &crc, &src) != 0) return 98;
+    const char* msg = "session-2-alive";
+    if (ichor_eco_tls_write(s2_cli, (uint64_t)(uintptr_t)msg, (int64_t)strlen(msg)) != (int64_t)strlen(msg)) return 99;
+    if (pump_bio(s2_cli, s2_srv) <= 0) return 100;
+    char rx[32];
+    memset(rx, 0, sizeof(rx));
+    if (ichor_eco_tls_read(s2_srv, (uint64_t)(uintptr_t)rx, (int64_t)sizeof(rx)) != (int64_t)strlen(msg)) return 101;
+    if (memcmp(rx, msg, strlen(msg)) != 0) return 102;
+
+    ichor_eco_tls_session_free(s2_cli);
+    ichor_eco_tls_session_free(s2_srv);
+    ichor_eco_tls_ctx_free(cli_ctx);
+    ichor_eco_tls_ctx_free(srv_ctx);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 1;
     if (!ichor_eco_tls_is_available()) return 2;
@@ -1152,6 +1330,15 @@ int main(int argc, char** argv) {
     if (rc != 0) { free(fullchain); return rc; }
 
     rc = test_session_free_preserves_thread_state();
+    if (rc != 0) { free(fullchain); return rc; }
+
+    rc = test_generational_handles();
+    if (rc != 0) { free(fullchain); return rc; }
+
+    rc = test_strict_sni_and_ip_san();
+    if (rc != 0) { free(fullchain); return rc; }
+
+    rc = test_multi_session_same_thread(fullchain, full_len);
     free(fullchain);
     if (rc != 0) return rc;
 
