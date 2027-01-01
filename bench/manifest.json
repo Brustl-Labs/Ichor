@@ -115,6 +115,40 @@
       }
     },
     {
+      "id": "collections_hash_agg",
+      "name": "std::collections HashMap & Vec Station Aggregation",
+      "domain": "data_structures_aggregation",
+      "status": "ready",
+      "dataset_id": "stations_1brc_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "f697baefe4a60d8918ffbfaabc5b28b57b4e4283afbe38df6f04e6b580092366"
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/collections_hash_agg/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/collections_hash_agg/main.rs",
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/collections_hash_agg/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        }
+      }
+    },
+    {
       "id": "stream_log_scan",
       "name": "Zero-Copy Structured CLI Log Stream Scanner",
       "domain": "zero_copy_io_streaming",
@@ -152,8 +186,7 @@
       "id": "async_work_scheduler",
       "name": "Lightweight Work-Stealing Task Scheduler",
       "domain": "lightweight_concurrency_async",
-      "status": "pending",
-      "status_reason": "Ichor lightweight async/task scheduler runtime is not yet implemented in the compiler; Rust multi-threaded reference baseline is ready.",
+      "status": "ready",
       "dataset_id": "task_graph_v1",
       "max_regression_pct": 5.0,
       "parity": {
@@ -164,10 +197,10 @@
       },
       "targets": {
         "ichor": {
-          "status": "pending",
+          "status": "ready",
           "source": "bench/workloads/async_work_scheduler/main.ichor",
           "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
-          "run_cmd": ["{bin}"]
+          "run_cmd": ["{bin}", "{dataset}"]
         },
         "rust": {
           "status": "ready",
@@ -177,6 +210,7 @@
         },
         "blood": {
           "status": "pending",
+          "status_reason": "Blood v0.0.23/v0.0.30 lacks a multi-threaded work-stealing task scheduler runtime equivalent to std::tasks.",
           "source": "bench/workloads/async_work_scheduler/main.blood",
           "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}"]

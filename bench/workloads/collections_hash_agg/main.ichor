@@ -1,0 +1,179 @@
+// Domain 1: Data structures & aggregation using `std::collections::hash_map` and `std::collections::vec`.
+// Reads deterministic dataset stations_1brc_v1 from disk via mmap + zero-copy Slice parsing,
+// aggregates per-station stats using HashMap<station_id -> slot> and Vec buffers, sorts keys,
+// and emits the deterministic 1BRC checksum.
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::sys::poll;
+import std::fs::mmap;
+import std::collections::hash_map;
+import std::collections::vec;
+
+fn parse_i64_range(ptr: u64, start: i64, end: i64) -> i64 {
+    let mut i = start;
+    let mut neg = false;
+    if i < end && buf_read_u8(ptr, i) == 45 {
+        neg = true;
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while i < end {
+        let b = buf_read_u8(ptr, i);
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48);
+        }
+        i += 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn main() -> i64 {
+    if os_args_count() < 2 {
+        return 1;
+    }
+    let path = os_arg_slice(1);
+    if slice_is_empty(&path) {
+        return 1;
+    }
+    let mr = mmap_open_path_ro(&path);
+    if mr.err != 0 {
+        return 1;
+    }
+    let view = mr.view;
+
+    let hm_res = hash_map_try_with_capacity_in(512, hasher_fast(), allocator_system());
+    if hm_res.err != 0 {
+        mmap_close(view);
+        return 2;
+    }
+    let mut station_map = hm_res.map;
+
+    let v_counts_r = vec_try_with_capacity_in(256, allocator_system());
+    let v_sums_r = vec_try_with_capacity_in(256, allocator_system());
+    let v_mins_r = vec_try_with_capacity_in(256, allocator_system());
+    let v_maxs_r = vec_try_with_capacity_in(256, allocator_system());
+    let mut counts = v_counts_r.vec;
+    let mut sums = v_sums_r.vec;
+    let mut mins = v_mins_r.vec;
+    let mut maxs = v_maxs_r.vec;
+
+    let data = mmap_as_slice(&view);
+    let ptr = slice_ptr(&data);
+    let total_len = slice_len(&data);
+    let mut pos: i64 = 0;
+    while pos < total_len {
+        let line_start = pos;
+        let mut semi: i64 = -1;
+        while pos < total_len {
+            let b = buf_read_u8(ptr, pos);
+            if b == 10 {
+                break;
+            }
+            if b == 59 && semi == -1 {
+                semi = pos;
+            }
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+            pos += 1;
+        }
+        if semi > line_start + 1 && semi < line_end {
+            let station = parse_i64_range(ptr, line_start + 1, semi);
+            let temp = parse_i64_range(ptr, semi + 1, line_end);
+            let existing = hash_map_get(&station_map, station);
+            if existing.found {
+                let idx = existing.value;
+                let c_opt = vec_get(&counts, idx);
+                let s_opt = vec_get(&sums, idx);
+                let mn_opt = vec_get(&mins, idx);
+                let mx_opt = vec_get(&maxs, idx);
+                vec_set(&mut counts, idx, c_opt.value + 1);
+                vec_set(&mut sums, idx, s_opt.value + temp);
+                if temp < mn_opt.value {
+                    vec_set(&mut mins, idx, temp);
+                }
+                if temp > mx_opt.value {
+                    vec_set(&mut maxs, idx, temp);
+                }
+            } else {
+                let idx = vec_len(&counts);
+                vec_try_push(&mut counts, 1);
+                vec_try_push(&mut sums, temp);
+                vec_try_push(&mut mins, temp);
+                vec_try_push(&mut maxs, temp);
+                hash_map_try_insert(&mut station_map, station, idx);
+            }
+        }
+    }
+    mmap_close(view);
+
+    // Collect occupied entries from HashMap into Vecs and insertion-sort by station id
+    let n = hash_map_len(&station_map);
+    let sk_r = vec_try_with_capacity_in(n, allocator_system());
+    let si_r = vec_try_with_capacity_in(n, allocator_system());
+    let mut s_keys = sk_r.vec;
+    let mut s_idx = si_r.vec;
+
+    let mut it = hash_map_iter();
+    while true {
+        let entry = hash_map_iter_next(&station_map, &mut it);
+        if !entry.found {
+            break;
+        }
+        vec_try_push(&mut s_keys, entry.key);
+        vec_try_push(&mut s_idx, entry.value);
+    }
+
+    let mut i: i64 = 1;
+    while i < n {
+        let k = vec_get(&s_keys, i).value;
+        let idx_v = vec_get(&s_idx, i).value;
+        let mut p = i;
+        while p > 0 && vec_get(&s_keys, p - 1).value > k {
+            let prev_k = vec_get(&s_keys, p - 1).value;
+            let prev_i = vec_get(&s_idx, p - 1).value;
+            vec_set(&mut s_keys, p, prev_k);
+            vec_set(&mut s_idx, p, prev_i);
+            p -= 1;
+        }
+        vec_set(&mut s_keys, p, k);
+        vec_set(&mut s_idx, p, idx_v);
+        i += 1;
+    }
+
+    let mut checksum: i64 = 0;
+    let mut j: i64 = 0;
+    while j < n {
+        let key_v = vec_get(&s_keys, j).value;
+        let idx = vec_get(&s_idx, j).value;
+        let c_v = vec_get(&counts, idx).value;
+        let mn_v = vec_get(&mins, idx).value;
+        let mx_v = vec_get(&maxs, idx).value;
+        let sm_v = vec_get(&sums, idx).value;
+        let entry_val = (key_v * 31
+            + c_v * 17
+            + (mn_v + 500) * 13
+            + (mx_v + 500) * 7
+            + (sm_v & 65535))
+            & 2147483647;
+        checksum = ((checksum * 33) + entry_val) & 2147483647;
+        j += 1;
+    }
+
+    vec_free(s_keys);
+    vec_free(s_idx);
+    vec_free(counts);
+    vec_free(sums);
+    vec_free(mins);
+    vec_free(maxs);
+    hash_map_free(station_map);
+
+    println_i64(n);
+    println_i64(checksum);
+    return 0;
+}

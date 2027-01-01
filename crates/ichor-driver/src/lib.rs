@@ -292,7 +292,7 @@ pub enum Result<T, E> {
 "#;
 
 /// Prepends built-in `Option<T>` and `Result<T, E>` enums unless already declared in the program.
-fn inject_builtin_prelude(program: &mut Program, origins: Option<&mut Vec<ItemOrigin>>) {
+pub(crate) fn inject_builtin_prelude(program: &mut Program, origins: Option<&mut Vec<ItemOrigin>>) {
     let has_option = program
         .items
         .iter()
@@ -342,7 +342,7 @@ fn inject_builtin_prelude(program: &mut Program, origins: Option<&mut Vec<ItemOr
     }
 }
 
-fn resolve_mod_path(
+pub(crate) fn resolve_mod_path(
     current_file: &Path,
     mod_name: &str,
     span: Span,
@@ -371,7 +371,7 @@ fn resolve_mod_path(
     .with_file(current_file.display().to_string()))
 }
 
-fn resolve_import_path_flexible(
+pub(crate) fn resolve_import_path_flexible(
     current_file: &Path,
     path: &[String],
     span: Span,
@@ -688,7 +688,7 @@ fn is_trusted_std_file(file_path: &Path, trusted_std_root: Option<&Path>) -> boo
 
 /// Resolves a module path like `["std", "alloc", "allocator"]` or `["dep_pkg", "sub"]`
 /// to a `.ichor` file path.
-fn resolve_import_path(
+pub(crate) fn resolve_import_path(
     current_file: &Path,
     module_path: &[String],
     span: Span,

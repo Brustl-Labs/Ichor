@@ -21,30 +21,17 @@ fn run_task(work_iters: i64, task_seed: i64) -> i64 {
     s
 }
 
-fn load_tasks(path: Option<&str>) -> Vec<Task> {
-    if let Some(p) = path {
-        let text = fs::read_to_string(p).expect("failed to read task_graph_v1 dataset");
-        let mut tasks = Vec::with_capacity(2048);
-        for line in text.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let mut it = line.split_whitespace();
-            let _id: i64 = it.next().unwrap().parse().unwrap();
-            let work_iters: i64 = it.next().unwrap().parse().unwrap();
-            let task_seed: i64 = it.next().unwrap().parse().unwrap();
-            tasks.push(Task { work_iters, task_seed });
-        }
-        return tasks;
-    }
-
+fn load_tasks(path: &str) -> Vec<Task> {
+    let text = fs::read_to_string(path).expect("failed to read task_graph_v1 dataset");
     let mut tasks = Vec::with_capacity(2048);
-    let mut state: i64 = 3003;
-    for _ in 0..2048 {
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let work_iters = 200 + (state % 1001);
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let task_seed = state;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let _id: i64 = it.next().unwrap().parse().unwrap();
+        let work_iters: i64 = it.next().unwrap().parse().unwrap();
+        let task_seed: i64 = it.next().unwrap().parse().unwrap();
         tasks.push(Task { work_iters, task_seed });
     }
     tasks
@@ -52,7 +39,8 @@ fn load_tasks(path: Option<&str>) -> Vec<Task> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let tasks = load_tasks(args.get(1).map(|s| s.as_str()));
+    let path = args.get(1).expect("usage: async_work_scheduler <dataset>");
+    let tasks = load_tasks(path.as_str());
     let n = tasks.len();
     let next_idx = AtomicUsize::new(0);
     let num_workers = 4_usize;

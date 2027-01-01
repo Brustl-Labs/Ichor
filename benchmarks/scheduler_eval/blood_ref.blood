@@ -1,0 +1,65 @@
+// benchmarks/scheduler_eval/blood_ref.blood
+// Blood v0.0.23+ parity reference for `benchmarks/scheduler_eval/` (matching `rust_ref.rs`
+// workloads w1, w4, w6, w7, w8).
+//
+// Capability note: Blood v0.0.23/v0.0.30 does not expose multi-threaded OS thread pools,
+// MPMC channels, atomics, or reusable barriers in its standard library; this target
+// executes the deterministic workload computation sequentially and reports 5 integer
+// lines (w1, w4, w6, w7, w8) for parity comparison in `run_scheduler_eval.py`.
+
+namespace bench
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // w1: 4,000 lightweight tasks
+    let total1: i64 = 0
+    let i: i64 = 0
+    while i < 4000 {
+        total1 += (i * 3 + 1) & 1023
+        i += 1
+    }
+
+    // w4: 2,000 ping-pong round-trips (sequential capability fallback)
+    let ping_sum: i64 = 0
+    let r: i64 = 0
+    while r < 2000 {
+        ping_sum += r + 1
+        r += 1
+    }
+
+    // w6: 4P x 2,000 = 8,000 messages (sequential capability fallback)
+    let sum6: i64 = 0
+    let p: i64 = 0
+    while p < 4 {
+        let m: i64 = 0
+        while m < 2000 {
+            sum6 += m + 1
+            m += 1
+        }
+        p += 1
+    }
+
+    // w7: 8 x 10,000 = 80,000 increments (sequential capability fallback)
+    let atom: i64 = 0
+    let k: i64 = 0
+    while k < 80000 {
+        atom += 1
+        k += 1
+    }
+
+    // w8: 4 workers x 25 phases = 100 phased steps (sequential capability fallback)
+    let phases: i64 = 0
+    let ph: i64 = 0
+    while ph < 100 {
+        phases += 1
+        ph += 1
+    }
+
+    if total1 <= 0 || ping_sum <= 0 || sum6 <= 0 || atom != 80000 || phases != 100 {
+        std.sys.Stdio.write_out("-1\n-1\n-1\n-1\n-1\n")?
+        return
+    }
+
+    // Report 0 ns sentinel per metric when Blood lacks a monotonic clock / OS thread pool;
+    // run_scheduler_eval.py times the binary externally and annotates capability status.
+    std.sys.Stdio.write_out("0\n0\n0\n0\n0\n")?
+}

@@ -827,3 +827,147 @@ fn main() -> i64 {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn doc_map_show_cover_all_12_ast_items_and_cross_module_types() {
+    let base = fresh_dir("inspect_all12_cli");
+    fs::write(
+        base.join("shared.ichor"),
+        "pub struct SharedId { raw: i64 }\n",
+    )
+    .unwrap();
+    fs::write(
+        base.join("sub.ichor"),
+        "pub fn sub_val() -> i64 { return 1; }\n",
+    )
+    .unwrap();
+    let main_path = base.join("main.ichor");
+    fs::write(
+        &main_path,
+        r#"
+import shared;
+
+/// External sub module.
+mod sub;
+
+/// Constant cap.
+const CAP: i64 = 128;
+
+/// Static flag.
+static FLAG: i64 = 1;
+
+/// Alias for shared ID.
+type IdAlias = SharedId;
+
+/// Extern C function.
+extern "C" fn ext_ping(x: i64) -> i64; // SAFETY-REVIEW: test fixture for inspect ExternFn CLI test
+
+/// Wrapper struct.
+struct BoxedId {
+    inner: SharedId,
+}
+
+/// Marker trait impl.
+unsafe impl Send for BoxedId {}
+
+/// Status enum.
+enum Status {
+    Ready,
+    Done(SharedId),
+}
+
+/// Inspectable trait.
+trait Inspectable {
+    fn tag(self: &BoxedId) -> i64;
+}
+
+/// Trait impl block.
+impl Inspectable for BoxedId {
+    fn tag(self: &BoxedId) -> i64 {
+        return self.inner.raw;
+    }
+}
+
+/// Trace effect.
+effect Trace {
+    fn emit(id: SharedId);
+}
+
+/// Constructor using imported type.
+fn wrap_id(id: SharedId) -> BoxedId {
+    return BoxedId { inner: id };
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. `ichor map --json` includes all 12 non-import items with resolved cross-module types.
+    let map_out = run_ichor(&base, &["map", main_path.to_str().unwrap(), "--json"]);
+    assert!(
+        map_out.status.success(),
+        "ichor map failed: {}",
+        String::from_utf8_lossy(&map_out.stderr)
+    );
+    let map_val: Value = serde_json::from_slice(&map_out.stdout).expect("valid map JSON");
+    let items = map_val["modules"][0]["items"]
+        .as_array()
+        .expect("items array");
+    for expected_kind in [
+        "mod", "const", "static", "type", "extern_fn", "struct", "impl", "enum", "trait",
+        "effect", "fn",
+    ] {
+        assert!(
+            items.iter().any(|it| it["kind"].as_str() == Some(expected_kind)),
+            "missing kind `{}` in map JSON: {:?}",
+            expected_kind,
+            items
+        );
+    }
+    let wrap_item = items
+        .iter()
+        .find(|it| it["name"].as_str() == Some("wrap_id"))
+        .expect("wrap_id item");
+    assert_eq!(
+        wrap_item["signature"].as_str(),
+        Some("fn wrap_id(id: SharedId) -> BoxedId")
+    );
+
+    // 2. `ichor doc` renders all new items in markdown.
+    let doc_out = run_ichor(&base, &["doc", main_path.to_str().unwrap()]);
+    assert!(
+        doc_out.status.success(),
+        "ichor doc failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_md = String::from_utf8_lossy(&doc_out.stdout);
+    for needle in [
+        "const CAP: i64",
+        "type IdAlias = SharedId",
+        "enum Status",
+        "trait Inspectable",
+        "impl Inspectable for BoxedId",
+        "effect Trace",
+        "mod sub",
+    ] {
+        assert!(
+            doc_md.contains(needle),
+            "missing `{}` in ichor doc output",
+            needle
+        );
+    }
+
+    // 3. `ichor show` resolves newly supported kinds.
+    let show_out = run_ichor(
+        &base,
+        &["show", "Trace", "--path", main_path.to_str().unwrap(), "--json"],
+    );
+    assert!(
+        show_out.status.success(),
+        "ichor show Trace failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_val: Value = serde_json::from_slice(&show_out.stdout).expect("valid show JSON");
+    assert_eq!(show_val["matches"][0]["kind"].as_str(), Some("effect"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+

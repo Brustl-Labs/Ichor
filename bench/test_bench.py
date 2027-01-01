@@ -135,7 +135,9 @@ class TestManifestSchema(unittest.TestCase):
     def test_pending_suite_asymmetric_when_target_ready_rejected(self) -> None:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         bad = copy.deepcopy(manifest)
-        pending_suite = next(s for s in bad["suites"] if s["id"] == "async_work_scheduler")
+        pending_suite = bad["suites"][0]
+        pending_suite["status"] = "pending"
+        pending_suite["status_reason"] = "synthetic pending suite for schema test"
         pending_suite["targets"]["ichor"]["status"] = "ready"
         pending_suite["targets"]["ichor"]["run_cmd"] = ["{bin}"]
         errs = validate_manifest(bad)
@@ -394,6 +396,8 @@ class TestEndToEndRunner(unittest.TestCase):
                     "--suite",
                     "hash_agg_1brc",
                     "--suite",
+                    "collections_hash_agg",
+                    "--suite",
                     "async_work_scheduler",
                     "--blocks",
                     "2",
@@ -421,8 +425,12 @@ class TestEndToEndRunner(unittest.TestCase):
 
             suites_by_id = {s["id"]: s for s in report["suites"]}
             self.assertIn("hash_agg_1brc", suites_by_id)
+            self.assertIn("collections_hash_agg", suites_by_id)
             self.assertIn("async_work_scheduler", suites_by_id)
-            self.assertEqual(suites_by_id["async_work_scheduler"]["status"], "pending")
+            self.assertEqual(suites_by_id["collections_hash_agg"]["status"], "ready")
+            self.assertTrue(suites_by_id["collections_hash_agg"]["parity"]["all_passed"])
+            self.assertEqual(suites_by_id["async_work_scheduler"]["status"], "ready")
+            self.assertTrue(suites_by_id["async_work_scheduler"]["parity"]["all_passed"])
 
             s = suites_by_id["hash_agg_1brc"]
             self.assertEqual(s["status"], "ready")
@@ -517,7 +525,9 @@ class TestEndToEndRunner(unittest.TestCase):
 
         modified_payloads = {
             "hash_agg_1brc": "S001;42\nS002;-17\n",
+            "collections_hash_agg": "S001;42\nS002;-17\n",
             "stream_log_scan": "INFO id=0 st=500 sz=128\nWARN id=1 st=200 sz=64\n",
+            "async_work_scheduler": "0 50 12345\n1 75 67890\n",
             "arena_tree_walk": "# nodes=4096 rounds=60 seed=9999\n0 -1 777\n1 0 333\n",
             "json_parse_stream": '{"id":42,"v":99,"ok":1}\n{"id":7,"v":13,"ok":0}\n',
         }
