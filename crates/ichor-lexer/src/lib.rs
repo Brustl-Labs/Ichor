@@ -125,18 +125,26 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     }
 }
 
+/// Hard recursion depth limit for nested string interpolations to prevent stack overflow.
+const MAX_INTERP_DEPTH: usize = 64;
+
 /// Error-recovering single-pass lexer that always returns all valid tokens alongside any diagnostics.
 pub fn lex_lossy(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
-    lex_lossy_with_offset(source, 0)
+    lex_lossy_with_offset(source, 0, 0)
 }
 
-fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<Diagnostic>) {
+fn lex_lossy_with_offset(
+    source: &str,
+    base_offset: usize,
+    depth: usize,
+) -> (Vec<Token>, Vec<Diagnostic>) {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
     let mut tokens = Vec::with_capacity(len / 4 + 8);
     let mut errors = Vec::new();
     let mut saw_newline = false;
+    let mut interp_limit_reported = false;
 
     macro_rules! push_tok {
         ($kind:expr, $start:expr, $end:expr) => {{
@@ -819,9 +827,32 @@ fn lex_lossy_with_offset(source: &str, base_offset: usize) -> (Vec<Token>, Vec<D
                                     "empty string interpolation `{}` is not allowed",
                                     Span::new(base_offset + brace_pos, base_offset + pos + 1),
                                 ));
+                            } else if depth >= MAX_INTERP_DEPTH {
+                                if !interp_limit_reported {
+                                    interp_limit_reported = true;
+                                    errors.push(
+                                        Diagnostic::error(
+                                            "E0108",
+                                            format!(
+                                                "maximum string interpolation nesting depth ({}) exceeded",
+                                                MAX_INTERP_DEPTH
+                                            ),
+                                            Span::new(
+                                                base_offset + brace_pos,
+                                                base_offset + pos + 1,
+                                            ),
+                                        )
+                                        .with_primary_label(
+                                            "interpolation nesting depth limit exceeded here",
+                                        ),
+                                    );
+                                }
                             } else {
-                                let (sub_toks, sub_errs) =
-                                    lex_lossy_with_offset(expr_slice, base_offset + expr_start);
+                                let (sub_toks, sub_errs) = lex_lossy_with_offset(
+                                    expr_slice,
+                                    base_offset + expr_start,
+                                    depth + 1,
+                                );
                                 errors.extend(sub_errs);
                                 for st in sub_toks {
                                     if st.kind != TokenKind::Eof {
@@ -1256,5 +1287,79 @@ let s = "hello {{world}} {a + 1} {b:.2}"
         let (_, bad_errs) = lex_lossy("fn main() { 🦀 }");
         assert_eq!(bad_errs.len(), 1);
         assert_eq!(&"fn main() { 🦀 }"[bad_errs[0].span.start..bad_errs[0].span.end], "🦀");
+    }
+
+    fn nested_interp_source(depth: usize, leaf: &str) -> String {
+        let mut s = String::with_capacity(depth * 4 + leaf.len() + 24);
+        s.push_str("fn main() { let s = ");
+        for _ in 0..depth {
+            s.push_str("\"{");
+        }
+        s.push_str(leaf);
+        for _ in 0..depth {
+            s.push_str("}\"");
+        }
+        s.push_str("; }");
+        s
+    }
+
+    #[test]
+    fn accepts_string_interpolation_at_max_depth() {
+        let src = nested_interp_source(MAX_INTERP_DEPTH, "1");
+        let toks = lex(&src).expect("depth 64 string interpolation should lex cleanly");
+        assert_eq!(toks.last().unwrap().kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn rejects_string_interpolation_beyond_max_depth() {
+        let src = nested_interp_source(MAX_INTERP_DEPTH + 1, "1");
+        let errs = lex(&src).expect_err("depth 65 string interpolation should fail with E0108");
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].code, "E0108");
+        assert_eq!(&src[errs[0].span.start..errs[0].span.end], "{1}");
+    }
+
+    #[test]
+    fn deep_interp_strings_2000_does_not_overflow_stack() {
+        let src = nested_interp_source(2000, "1");
+        let (toks, errs) = lex_lossy(&src);
+        assert_eq!(toks.last().unwrap().kind, TokenKind::Eof);
+        assert!(
+            errs.iter().any(|d| d.code == "E0108"),
+            "expected E0108 for 2000-deep interpolated string, got {:?}",
+            errs
+        );
+    }
+
+    #[test]
+    fn sibling_interpolations_at_max_depth_do_not_emit_duplicate_errors() {
+        // 64 levels of nesting wrapping a string containing multiple sibling interpolations
+        let src = nested_interp_source(MAX_INTERP_DEPTH, "\"{a}{b}{c}{d}\"");
+        let (toks, errs) = lex_lossy(&src);
+        assert_eq!(toks.last().unwrap().kind, TokenKind::Eof);
+        let e0108_count = errs.iter().filter(|d| d.code == "E0108").count();
+        assert_eq!(
+            e0108_count, 1,
+            "expected exactly one E0108 for sibling over-deep interpolations, got {:?}",
+            errs
+        );
+    }
+
+    #[test]
+    fn lex_lossy_with_trivia_roundtrips_over_deep_interpolation_losslessly() {
+        let src = nested_interp_source(MAX_INTERP_DEPTH + 5, "x + 1");
+        let (tokens, errs) = lex_lossy_with_trivia(&src);
+        assert!(
+            errs.iter().any(|d| d.code == "E0108"),
+            "expected E0108 diagnostic"
+        );
+        let mut reconstructed = String::new();
+        for tt in &tokens {
+            for tr in &tt.leading_trivia {
+                reconstructed.push_str(&tr.text);
+            }
+            reconstructed.push_str(&tt.text);
+        }
+        assert_eq!(reconstructed, src);
     }
 }

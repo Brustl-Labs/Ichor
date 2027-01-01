@@ -107,6 +107,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0105", 105, "unterminated_string_literal", "Unterminated string literal", DiagnosticCategory::Lexer),
     err("E0106", 106, "invalid_char_literal", "Invalid or unterminated character literal", DiagnosticCategory::Lexer),
     err("E0107", 107, "invalid_string_interpolation", "Invalid string interpolation syntax", DiagnosticCategory::Lexer),
+    err("E0108", 108, "lexer_recursion_limit_exceeded", "Maximum string interpolation nesting depth exceeded", DiagnosticCategory::Lexer),
 
     // --- Parser (E0110..E0119) ---
     err("E0110", 110, "unexpected_token", "Expected a specific token during parsing", DiagnosticCategory::Parser),
