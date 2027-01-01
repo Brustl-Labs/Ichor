@@ -696,7 +696,12 @@ pub fn parse_f64(input: str) -> Result<f64, ParseNumError> {
 
     let mut val = sig as f64;
     if exp10 > 350 {
-        val = 1.0e308 * 1.0e308;
+        let mut big = 10000000000000000.0;
+        big = big * big;
+        big = big * big;
+        big = big * big;
+        big = big * big;
+        val = big * big;
     } else if exp10 < -350 {
         val = 0.0;
     } else {
