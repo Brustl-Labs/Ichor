@@ -3047,13 +3047,15 @@ fn compute_specialization_object_key(
     opt_level: u8,
     overflow_checks: bool,
     target: &TargetConfig,
+    hybrid_c_active: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-spec-obj-v1");
+    h.write_str("ichor-spec-obj-v2");
     h.write_str(compiler_version);
     h.write_str(spec_fn_name);
     h.write_fingerprint(tmpl_fp);
     hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
+    h.write_bool(hybrid_c_active);
     h.finish()
 }
 
@@ -3130,14 +3132,16 @@ fn compute_module_object_key(
     opt_level: u8,
     overflow_checks: bool,
     target: &TargetConfig,
+    hybrid_c_active: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-hybrid-obj-v3");
+    h.write_str("ichor-hybrid-obj-v4");
     h.write_str(compiler_version);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
     h.write_fingerprint(module_sig_fp);
     hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
+    h.write_bool(hybrid_c_active);
     h.finish()
 }
 
@@ -3534,9 +3538,23 @@ fn module_has_aggregate_abi_boundary(
     false
 }
 
+struct CompiledModuleObject {
+    lowered: Option<Arc<LoweredModuleCodegen>>,
+    used_c_object: bool,
+    has_aggregate_abi_boundary: bool,
+}
+
 enum ModuleObjectCompileResult {
-    Compiled(Option<Arc<LoweredModuleCodegen>>),
+    Compiled(CompiledModuleObject),
     NeedsWholeProgram,
+}
+
+struct DirtyModuleCompileOutcome {
+    lowered_map: HashMap<ModuleId, Arc<LoweredModuleCodegen>>,
+    /// Per-module `(used_c_object, has_aggregate_abi_boundary)` recorded during compilation.
+    compiled_meta: HashMap<ModuleId, (bool, bool)>,
+    /// True if any compiled module in this batch used C object codegen.
+    any_used_c: bool,
 }
 
 fn external_fn_sigs_from_typed(typed: &ichor_typeck::TypedProgram) -> Vec<ExternalFnSig> {
@@ -3557,6 +3575,7 @@ fn compile_single_module_object(
     topo_order: &[ModuleId],
     mid: ModuleId,
     obj_path: &Path,
+    reuse_cranelift_obj: Option<&Path>,
     typed_skeleton: &ichor_typeck::TypedProgram,
     external_fns: &[ExternalFnSig],
     opt_level: u8,
@@ -3628,10 +3647,23 @@ fn compile_single_module_object(
     };
 
     let ext_ref: &[ExternalFnSig] = owned_ext_fns.as_deref().unwrap_or(external_fns);
+    let has_aggregate_abi_boundary = module_has_aggregate_abi_boundary(&mir, ext_ref);
     let use_c_object = frontend.module_uses_normative(mid)
         || mir_uses_c_runtime_intrinsics(&mir)
         || !cranelift_supports_mir(&mir)
-        || (hybrid_c_active && module_has_aggregate_abi_boundary(&mir, ext_ref));
+        || (hybrid_c_active && has_aggregate_abi_boundary);
+
+    if !use_c_object {
+        if let Some(existing_cranelift) = reuse_cranelift_obj {
+            if link_or_copy_binary(existing_cranelift, obj_path).is_ok() {
+                return Ok(ModuleObjectCompileResult::Compiled(CompiledModuleObject {
+                    lowered: lowered_opt,
+                    used_c_object: false,
+                    has_aggregate_abi_boundary,
+                }));
+            }
+        }
+    }
 
     let t_cg = Instant::now();
     let obj_bytes = if use_c_object {
@@ -3648,14 +3680,18 @@ fn compile_single_module_object(
     })?;
     codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-    Ok(ModuleObjectCompileResult::Compiled(lowered_opt))
+    Ok(ModuleObjectCompileResult::Compiled(CompiledModuleObject {
+        lowered: lowered_opt,
+        used_c_object: use_c_object,
+        has_aggregate_abi_boundary,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_dirty_module_objects(
     frontend: &IncrementalFrontend,
     topo_order: &[ModuleId],
-    dirty: &[(ModuleId, PathBuf)],
+    dirty: &[(ModuleId, PathBuf, Option<PathBuf>)],
     typed_skeleton: &ichor_typeck::TypedProgram,
     external_fns: &[ExternalFnSig],
     opt_level: u8,
@@ -3664,17 +3700,22 @@ fn compile_dirty_module_objects(
     hybrid_c_active: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
-) -> Result<Option<HashMap<ModuleId, Arc<LoweredModuleCodegen>>>, Vec<Diagnostic>> {
+) -> Result<Option<DirtyModuleCompileOutcome>, Vec<Diagnostic>> {
     if dirty.is_empty() {
-        return Ok(Some(HashMap::new()));
+        return Ok(Some(DirtyModuleCompileOutcome {
+            lowered_map: HashMap::new(),
+            compiled_meta: HashMap::new(),
+            any_used_c: false,
+        }));
     }
     if dirty.len() == 1 {
-        let (mid, ref obj_path) = dirty[0];
+        let (mid, ref obj_path, ref reuse_cranelift) = dirty[0];
         return match compile_single_module_object(
             frontend,
             topo_order,
             mid,
             obj_path,
+            reuse_cranelift.as_deref(),
             typed_skeleton,
             external_fns,
             opt_level,
@@ -3686,12 +3727,21 @@ fn compile_dirty_module_objects(
         )
         .map_err(|d| vec![d])?
         {
-            ModuleObjectCompileResult::Compiled(lowered_opt) => {
-                let mut map = HashMap::new();
-                if let Some(cg) = lowered_opt {
-                    map.insert(mid, cg);
+            ModuleObjectCompileResult::Compiled(compiled) => {
+                let mut lowered_map = HashMap::new();
+                if let Some(cg) = compiled.lowered {
+                    lowered_map.insert(mid, cg);
                 }
-                Ok(Some(map))
+                let mut compiled_meta = HashMap::with_capacity(1);
+                compiled_meta.insert(
+                    mid,
+                    (compiled.used_c_object, compiled.has_aggregate_abi_boundary),
+                );
+                Ok(Some(DirtyModuleCompileOutcome {
+                    lowered_map,
+                    compiled_meta,
+                    any_used_c: compiled.used_c_object,
+                }))
             }
             ModuleObjectCompileResult::NeedsWholeProgram => Ok(None),
         };
@@ -3709,7 +3759,7 @@ fn compile_dirty_module_objects(
             for chunk in dirty.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     let mut chunk_res = Vec::with_capacity(chunk.len());
-                    for (mid, obj_path) in chunk {
+                    for (mid, obj_path, reuse_cranelift) in chunk {
                         chunk_res.push((
                             *mid,
                             compile_single_module_object(
@@ -3717,6 +3767,7 @@ fn compile_dirty_module_objects(
                                 topo_order,
                                 *mid,
                                 obj_path,
+                                reuse_cranelift.as_deref(),
                                 typed_skeleton,
                                 external_fns,
                                 opt_level,
@@ -3738,19 +3789,31 @@ fn compile_dirty_module_objects(
         });
 
     let mut lowered_map = HashMap::new();
+    let mut compiled_meta = HashMap::with_capacity(dirty.len());
+    let mut any_used_c = false;
     let mut all_supported = true;
     for (mid, r) in results {
         match r {
-            Ok(ModuleObjectCompileResult::Compiled(Some(cg))) => {
-                lowered_map.insert(mid, cg);
+            Ok(ModuleObjectCompileResult::Compiled(compiled)) => {
+                if let Some(cg) = compiled.lowered {
+                    lowered_map.insert(mid, cg);
+                }
+                any_used_c |= compiled.used_c_object;
+                compiled_meta.insert(
+                    mid,
+                    (compiled.used_c_object, compiled.has_aggregate_abi_boundary),
+                );
             }
-            Ok(ModuleObjectCompileResult::Compiled(None)) => {}
             Ok(ModuleObjectCompileResult::NeedsWholeProgram) => all_supported = false,
             Err(d) => return Err(vec![d]),
         }
     }
     if all_supported {
-        Ok(Some(lowered_map))
+        Ok(Some(DirtyModuleCompileOutcome {
+            lowered_map,
+            compiled_meta,
+            any_used_c,
+        }))
     } else {
         Ok(None)
     }
@@ -4465,45 +4528,6 @@ fn try_compile_incremental_cranelift(
     let objects_dir = cache_dir.join("objects");
     let _ = std::fs::create_dir_all(&objects_dir);
 
-    let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
-    let mut dirty_modules: Vec<(ModuleId, PathBuf)> = Vec::new();
-    let mut cached_obj_paths: Vec<PathBuf> = Vec::new();
-
-    for &mid in &check_out.topo_order {
-        let mod_path = frontend.module_path_str(mid).unwrap_or_default();
-        let src_fp = frontend
-            .module_source_fingerprint(mid)
-            .unwrap_or(Fingerprint::ZERO);
-        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
-        let obj_key = compute_module_object_key(
-            compiler_version,
-            &mod_path,
-            src_fp,
-            module_sig_fp,
-            options.backend,
-            options.opt_level,
-            overflow_checks,
-            &options.target,
-        );
-        let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
-        if is_valid_cached_object(&obj_path) {
-            touch_cache_file(&obj_path);
-            cached_obj_paths.push(obj_path.clone());
-        } else {
-            dirty_modules.push((mid, obj_path.clone()));
-        }
-        all_modules.push((mid, obj_path));
-    }
-
-    let mut modules_cached = cached_obj_paths.len();
-    let mut modules_recompiled = dirty_modules.len();
-
-    let mir_us = AtomicU64::new(0);
-    let codegen_us = AtomicU64::new(0);
-
-    let hybrid_c_active = frontend.any_module_uses_normative(&check_out.topo_order)
-        || frontend.any_module_needs_lowering(&check_out.topo_order);
-
     // Aggregate C runtime slice requirements from cached module summaries without parsing green modules.
     let mut rt_slices = ichor_codegen::c_runtime_cache::RuntimeSlices {
         needs_sys: false,
@@ -4521,6 +4545,55 @@ fn try_compile_incremental_cranelift(
         }
     }
 
+    // Compute initial hybrid C ABI mode upfront from all cached C-fallback signals before resolving
+    // cached object keys so untouched aggregate-boundary modules never hit stale Cranelift `.o` files.
+    let mut hybrid_c_active = frontend.any_module_uses_normative(&check_out.topo_order)
+        || frontend.any_module_needs_lowering(&check_out.topo_order)
+        || rt_slices.needs_sys
+        || rt_slices.needs_sync
+        || rt_slices.needs_eco
+        || rt_slices.needs_rt;
+
+    let mut module_key_inputs: Vec<(ModuleId, String, Fingerprint, Fingerprint)> =
+        Vec::with_capacity(check_out.topo_order.len());
+    let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
+    let mut dirty_modules: Vec<(ModuleId, PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut cached_obj_paths: Vec<PathBuf> = Vec::new();
+
+    for &mid in &check_out.topo_order {
+        let mod_path = frontend.module_path_str(mid).unwrap_or_default();
+        let src_fp = frontend
+            .module_source_fingerprint(mid)
+            .unwrap_or(Fingerprint::ZERO);
+        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
+        let obj_key = compute_module_object_key(
+            compiler_version,
+            &mod_path,
+            src_fp,
+            module_sig_fp,
+            options.backend,
+            options.opt_level,
+            overflow_checks,
+            &options.target,
+            hybrid_c_active,
+        );
+        let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
+        if is_valid_cached_object(&obj_path) {
+            touch_cache_file(&obj_path);
+            cached_obj_paths.push(obj_path.clone());
+        } else {
+            dirty_modules.push((mid, obj_path.clone(), None));
+        }
+        module_key_inputs.push((mid, mod_path, src_fp, module_sig_fp));
+        all_modules.push((mid, obj_path));
+    }
+
+    let mut modules_cached = cached_obj_paths.len();
+    let mut modules_recompiled = dirty_modules.len();
+
+    let mir_us = AtomicU64::new(0);
+    let codegen_us = AtomicU64::new(0);
+
     let mut fallback_typed_skeleton: Option<ichor_typeck::TypedProgram> = None;
     let mut external_fns_opt: Option<Vec<ExternalFnSig>> = None;
     let mut lowered_by_mod: HashMap<ModuleId, Arc<LoweredModuleCodegen>> = HashMap::new();
@@ -4529,7 +4602,7 @@ fn try_compile_incremental_cranelift(
         let symbols_cover_dirty = check_out.resolved_symbols.is_some()
             && dirty_modules
                 .iter()
-                .all(|(mid, _)| check_out.resolved_symbols_modules.contains(mid));
+                .all(|(mid, _, _)| check_out.resolved_symbols_modules.contains(mid));
         let typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_dirty {
             &check_out.resolved_symbols.as_ref().unwrap().typed
         } else {
@@ -4538,7 +4611,7 @@ fn try_compile_incremental_cranelift(
         };
         let external_fns = external_fn_sigs_from_typed(typed_skeleton);
 
-        let Some(lowered_map) = compile_dirty_module_objects(
+        let Some(compile_outcome) = compile_dirty_module_objects(
             frontend,
             &check_out.topo_order,
             &dirty_modules,
@@ -4554,9 +4627,143 @@ fn try_compile_incremental_cranelift(
         else {
             return Ok(None);
         };
-        lowered_by_mod.extend(lowered_map);
-
+        lowered_by_mod.extend(compile_outcome.lowered_map);
         external_fns_opt = Some(external_fns);
+
+        // If a dirty module triggered a late per-module C fallback while `hybrid_c_active` was
+        // `false`, escalate the entire build to `hybrid_c_active = true`, recompute cache keys,
+        // ensure no C object remains under a `hybrid_c_active = false` key, and recompile any
+        // module with an aggregate ABI boundary under the uniform C ABI before linking.
+        if !hybrid_c_active && compile_outcome.any_used_c {
+            hybrid_c_active = true;
+            let mut escalation_dirty: Vec<(ModuleId, PathBuf, Option<PathBuf>)> = Vec::new();
+            let mut new_cached_obj_paths: Vec<PathBuf> = Vec::new();
+            let mut reused_count: usize = 0;
+
+            for (idx, (mid, mod_path, src_fp, module_sig_fp)) in
+                module_key_inputs.iter().enumerate()
+            {
+                let old_obj_path = all_modules[idx].1.clone();
+                let new_key = compute_module_object_key(
+                    compiler_version,
+                    mod_path,
+                    *src_fp,
+                    *module_sig_fp,
+                    options.backend,
+                    options.opt_level,
+                    overflow_checks,
+                    &options.target,
+                    true,
+                );
+                let new_obj_path =
+                    objects_dir.join(format!("{:016x}{:016x}.o", new_key.0, new_key.1));
+                all_modules[idx].1 = new_obj_path.clone();
+
+                let compiled_in_pass1 = compile_outcome.compiled_meta.get(mid).copied();
+
+                // Never leave a C-compiled object stored under a `hybrid_c_active = false` key;
+                // otherwise a future incremental build starting with `hybrid_c_active = false`
+                // could silently hit that C `.o` and link it against Cranelift objects.
+                if let Some((true, _)) = compiled_in_pass1 {
+                    if !is_valid_cached_object(&new_obj_path) {
+                        let _ = link_or_copy_binary(&old_obj_path, &new_obj_path);
+                    }
+                    let _ = std::fs::remove_file(&old_obj_path);
+                    if is_valid_cached_object(&new_obj_path) {
+                        continue;
+                    }
+                }
+
+                if is_valid_cached_object(&new_obj_path) {
+                    touch_cache_file(&new_obj_path);
+                    new_cached_obj_paths.push(new_obj_path);
+                    reused_count += 1;
+                    continue;
+                }
+
+                match compiled_in_pass1 {
+                    Some((false, false)) => {
+                        // Already compiled via Cranelift in pass 1 and has no aggregate ABI
+                        // boundary, so its object under `hybrid_c_active = true` is identical.
+                        if link_or_copy_binary(&old_obj_path, &new_obj_path).is_ok() {
+                            continue;
+                        }
+                        escalation_dirty.push((*mid, new_obj_path, None));
+                    }
+                    Some((false, true)) => {
+                        // Compiled via Cranelift in pass 1, but has an aggregate ABI boundary:
+                        // must recompile via C under `hybrid_c_active = true`.
+                        escalation_dirty.push((*mid, new_obj_path, None));
+                    }
+                    Some((true, _)) => {
+                        escalation_dirty.push((*mid, new_obj_path, None));
+                    }
+                    None => {
+                        // Untouched cache hit from pass 1 (`hybrid_c_active = false`). Recompile
+                        // via C if it has an aggregate ABI boundary, or reuse `old_obj_path`
+                        // directly if it does not.
+                        escalation_dirty.push((*mid, new_obj_path, Some(old_obj_path)));
+                    }
+                }
+            }
+
+            if !escalation_dirty.is_empty() {
+                let symbols_cover_escalation = check_out.resolved_symbols.is_some()
+                    && escalation_dirty
+                        .iter()
+                        .all(|(mid, _, _)| check_out.resolved_symbols_modules.contains(mid));
+                let esc_typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_escalation {
+                    &check_out.resolved_symbols.as_ref().unwrap().typed
+                } else {
+                    fallback_typed_skeleton.get_or_insert_with(|| {
+                        frontend.build_resolved_symbols(&check_out.topo_order)
+                    })
+                };
+                let esc_external_fns = if symbols_cover_escalation {
+                    external_fns_opt
+                        .get_or_insert_with(|| external_fn_sigs_from_typed(esc_typed_skeleton))
+                } else {
+                    external_fns_opt = Some(external_fn_sigs_from_typed(esc_typed_skeleton));
+                    external_fns_opt.as_ref().unwrap()
+                };
+
+                let Some(esc_outcome) = compile_dirty_module_objects(
+                    frontend,
+                    &check_out.topo_order,
+                    &escalation_dirty,
+                    esc_typed_skeleton,
+                    esc_external_fns,
+                    options.opt_level,
+                    overflow_checks,
+                    &options.target,
+                    true,
+                    &mir_us,
+                    &codegen_us,
+                )?
+                else {
+                    return Ok(None);
+                };
+                lowered_by_mod.extend(esc_outcome.lowered_map);
+
+                let esc_recompiled = escalation_dirty
+                    .iter()
+                    .filter(|(mid, _, reuse)| {
+                        reuse.is_none()
+                            || esc_outcome
+                                .compiled_meta
+                                .get(mid)
+                                .is_none_or(|(used_c, _)| *used_c)
+                    })
+                    .count();
+                let esc_reused = escalation_dirty.len().saturating_sub(esc_recompiled);
+                reused_count += esc_reused;
+                modules_recompiled = all_modules.len().saturating_sub(reused_count);
+            } else {
+                modules_recompiled = all_modules.len().saturating_sub(reused_count);
+            }
+            cached_obj_paths = new_cached_obj_paths;
+            modules_cached = reused_count;
+        }
     }
 
     // Deduplicate and load/compile cached specialization objects (`objects/spec_*.o`)
@@ -4582,6 +4789,7 @@ fn try_compile_incremental_cranelift(
             options.opt_level,
             overflow_checks,
             &options.target,
+            hybrid_c_active,
         );
         let spec_path = objects_dir.join(format!("spec_{:016x}{:016x}.o", spec_key.0, spec_key.1));
         if is_valid_cached_object(&spec_path) {
@@ -4731,10 +4939,14 @@ fn try_compile_incremental_cranelift(
             };
             let external_fns =
                 external_fns_opt.unwrap_or_else(|| external_fn_sigs_from_typed(typed_skeleton));
+            let all_modules_dirty: Vec<(ModuleId, PathBuf, Option<PathBuf>)> = all_modules
+                .iter()
+                .map(|(mid, p)| (*mid, p.clone(), None))
+                .collect();
             if compile_dirty_module_objects(
                 frontend,
                 &check_out.topo_order,
-                &all_modules,
+                &all_modules_dirty,
                 typed_skeleton,
                 &external_fns,
                 options.opt_level,
@@ -5217,5 +5429,38 @@ mod cache_unit_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_module_object_key_distinguishes_hybrid_c_active() {
+        let target = TargetConfig::default();
+        let src_fp = Fingerprint(11, 22);
+        let sig_fp = Fingerprint(33, 44);
+        let key_cranelift = compute_module_object_key(
+            "0.1.0",
+            "lib.ichor",
+            src_fp,
+            sig_fp,
+            Backend::Cranelift,
+            0,
+            true,
+            &target,
+            false,
+        );
+        let key_hybrid_c = compute_module_object_key(
+            "0.1.0",
+            "lib.ichor",
+            src_fp,
+            sig_fp,
+            Backend::Cranelift,
+            0,
+            true,
+            &target,
+            true,
+        );
+        assert_ne!(
+            key_cranelift, key_hybrid_c,
+            "module object cache key must differ between Cranelift-only and hybrid-C ABI modes"
+        );
     }
 }

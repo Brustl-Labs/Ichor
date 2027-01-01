@@ -2614,3 +2614,281 @@ fn unified_full_bin_cache_key_hits_on_unchanged_whole_program_fallback_build() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn run_binary_exit_code(bin: &Path) -> i32 {
+    let out = Command::new(bin)
+        .output_retry()
+        .expect("failed to execute compiled binary");
+    out.status
+        .code()
+        .expect("binary terminated by signal instead of exiting cleanly")
+}
+
+#[test]
+fn incremental_normative_edit_recompiles_aggregate_boundary_module_with_c_abi() {
+    let dir = make_temp_dir("inc_normative_agg_abi");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_norm_abi");
+    let lib_f = dir.join("lib.ichor");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(
+        &lib_f,
+        "struct Pair {\n\
+         \ta: i64,\n\
+         \tb: i64,\n\
+         }\n\
+         fn make_pair(x: i64, y: i64) -> Pair {\n\
+         \treturn Pair { a: x, b: y };\n\
+         }\n\
+         fn sum_pair(p: Pair) -> i64 {\n\
+         \treturn p.a + p.b;\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         fn main() -> i64 {\n\
+         \tlet p = make_pair(14, 17);\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Build 1: warm pure-Cranelift cached build
+    let res1 = compile_file(&main_f, &opts).expect("initial pure-Cranelift build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(run_binary_exit_code(&out_bin), 31);
+
+    // Build 2: add a normative declaration (`type MyInt = i64;`) to `main.ichor`.
+    // Untouched `lib.ichor` must miss its stale Cranelift object key and recompile under C ABI.
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         type MyInt = i64;\n\
+         fn main() -> MyInt {\n\
+         \tlet p = make_pair(14, 17);\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res2 = compile_file(&main_f, &opts)
+        .expect("incremental build after adding normative declaration should succeed");
+    assert!(!res2.timings.cache_hit);
+    assert_eq!(
+        run_binary_exit_code(&out_bin),
+        31,
+        "binary after incremental normative edit must exit with 31 (no SIGSEGV / ABI mismatch)"
+    );
+
+    // Build 3: subsequent edit to `main.ichor` while still normative reuses cached C object for `lib.ichor`
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         type MyInt = i64;\n\
+         fn main() -> MyInt {\n\
+         \tlet p = make_pair(15, 16);\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res3 = compile_file(&main_f, &opts)
+        .expect("subsequent normative incremental edit should succeed");
+    assert!(!res3.timings.cache_hit);
+    assert_eq!(
+        res3.timings.modules_cached, 1,
+        "lib.ichor C object should be reused from cache"
+    );
+    assert_eq!(
+        res3.timings.modules_recompiled, 1,
+        "only main.ichor should recompile"
+    );
+    assert_eq!(run_binary_exit_code(&out_bin), 31);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_mem_alloc_in_library_module_uses_uniform_c_abi_across_struct_boundary() {
+    let dir = make_temp_dir("cold_mem_alloc_agg_abi");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_mem_alloc_abi");
+    let lib_f = dir.join("lib.ichor");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(
+        &lib_f,
+        "struct Pair {\n\
+         \ta: i64,\n\
+         \tb: i64,\n\
+         }\n\
+         fn make_pair(x: i64, y: i64) -> Pair {\n\
+         \tlet buf = mem_alloc(16, 8);\n\
+         \tmem_write_i64(buf, 0, x);\n\
+         \tmem_write_i64(buf, 8, y);\n\
+         \tlet a = mem_read_i64(buf, 0);\n\
+         \tlet b = mem_read_i64(buf, 8);\n\
+         \tmem_dealloc(buf, 16, 8);\n\
+         \treturn Pair { a: a, b: b };\n\
+         }\n\
+         fn sum_pair(p: Pair) -> i64 {\n\
+         \treturn p.a + p.b;\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         fn main() -> i64 {\n\
+         \tlet p = make_pair(14, 17);\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let res = compile_file(&main_f, &opts)
+        .expect("cold mem_alloc build under --backend=cranelift --cache should succeed");
+    assert!(!res.timings.cache_hit);
+    assert_eq!(
+        run_binary_exit_code(&out_bin),
+        31,
+        "cold mem_alloc library build must exit with 31 under uniform C ABI"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn late_c_fallback_escalates_hybrid_c_active_and_recompiles_aggregate_boundary() {
+    let dir = make_temp_dir("late_c_fallback_agg_abi");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_late_c_abi");
+    let lib_f = dir.join("lib.ichor");
+    let util_f = dir.join("util.ichor");
+    let helper_f = dir.join("helper.ichor");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(
+        &lib_f,
+        "struct Pair {\n\
+         \ta: i64,\n\
+         \tb: i64,\n\
+         }\n\
+         fn make_pair(x: i64, y: i64) -> Pair {\n\
+         \treturn Pair { a: x, b: y };\n\
+         }\n\
+         fn sum_pair(p: Pair) -> i64 {\n\
+         \treturn p.a + p.b;\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &util_f,
+        "fn add_one(x: i64) -> i64 {\n\
+         \treturn x + 1;\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &helper_f,
+        "fn helper_val(x: i64) -> i64 {\n\
+         \treturn x;\n\
+         }\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         import util;\n\
+         import helper;\n\
+         fn main() -> i64 {\n\
+         \tlet p = make_pair(add_one(13), helper_val(17));\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Build 1: pure Cranelift build (all 4 modules compiled with hybrid_c_active = false)
+    let res1 = compile_file(&main_f, &opts).expect("initial pure Cranelift build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(run_binary_exit_code(&out_bin), 31);
+
+    // Build 2: edit `helper.ichor` to call `println_str`, triggering a late per-module C fallback
+    // during MIR compilation (not flagged in upfront `cap_summary` intrinsic bits).
+    std::fs::write(
+        &helper_f,
+        "fn helper_val(x: i64) -> i64 {\n\
+         \tprintln_str(\"late\");\n\
+         \treturn x;\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res2 = compile_file(&main_f, &opts).expect("late C fallback escalation build should succeed");
+    assert!(!res2.timings.cache_hit);
+    assert_eq!(
+        run_binary_exit_code(&out_bin),
+        31,
+        "binary after late C fallback escalation must exit with 31"
+    );
+
+    // Build 3: edit `main.ichor` only while `helper.ichor` remains untouched.
+    // Must not silently link a Cranelift `main.o` against a C `helper.o`/`lib.o`.
+    std::fs::write(
+        &main_f,
+        "import lib;\n\
+         import util;\n\
+         import helper;\n\
+         fn main() -> i64 {\n\
+         \tlet p = make_pair(add_one(14), helper_val(16));\n\
+         \treturn sum_pair(p);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let res3 = compile_file(&main_f, &opts)
+        .expect("incremental edit to main.ichor after late C fallback must succeed");
+    assert!(!res3.timings.cache_hit);
+    assert_eq!(
+        run_binary_exit_code(&out_bin),
+        31,
+        "subsequent incremental edit after late C fallback must still exit with 31"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
