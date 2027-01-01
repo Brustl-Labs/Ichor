@@ -1,20 +1,93 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use ichor_ast::Item;
+use ichor_ast::{Block, Expr, ExprKind, Item, StmtKind};
 use ichor_lexer::TokenKind;
-use ichor_span::{Diagnostic, Severity};
+use ichor_span::{Diagnostic, FixApplicability, Severity, Span};
+use ichor_typeck::Type;
 
 use crate::db::{AnalysisDb, CancellationToken, Cancelled, DocumentState};
 use crate::index::{
-    builtin_signature, format_impl_title, format_type_expr, is_valid_identifier, unwrap_struct_name,
-    FileIndex, SymbolKey, SymbolKindTag, ALL_BUILTINS, ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
+    builtin_signature, find_ident_span_in, format_impl_title, format_type_expr,
+    is_valid_identifier, unwrap_struct_name, FileIndex, SymbolKey, SymbolKindTag, ALL_BUILTINS,
+    ALL_KEYWORDS, ALL_PRIMITIVE_TYPES,
 };
 use crate::protocol::*;
-use crate::text::{uri_to_path, LineIndex};
+use crate::text::{path_to_uri, uri_to_path, LineIndex};
+
+/// Resolves a diagnostic's optional `file` field to a canonical URI string.
+fn resolve_diagnostic_file_uri(
+    db: &AnalysisDb,
+    primary_uri: &str,
+    file_opt: Option<&str>,
+) -> String {
+    let Some(file_str) = file_opt else {
+        return primary_uri.to_string();
+    };
+    if file_str.is_empty() {
+        return primary_uri.to_string();
+    }
+    if file_str.starts_with("file://") {
+        if let Some(p) = uri_to_path(file_str) {
+            let canon = std::fs::canonicalize(&p).unwrap_or(p);
+            return path_to_uri(&canon);
+        }
+        return file_str.to_string();
+    }
+    let raw_path = PathBuf::from(file_str);
+    if raw_path.is_absolute() {
+        let canon = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+        return path_to_uri(&canon);
+    }
+    if let Some(primary_path) = uri_to_path(primary_uri) {
+        if let Some(parent) = primary_path.parent() {
+            let candidate = parent.join(&raw_path);
+            if candidate.is_file() {
+                let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                return path_to_uri(&canon);
+            }
+        }
+    }
+    for root in &db.workspace_roots {
+        let candidate = root.join(&raw_path);
+        if candidate.is_file() {
+            let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            return path_to_uri(&canon);
+        }
+    }
+    path_to_uri(&raw_path)
+}
+
+/// Resolves a diagnostic span in either the primary document or a secondary file.
+fn resolve_diagnostic_location(
+    db: &mut AnalysisDb,
+    primary_uri: &str,
+    primary_text: &str,
+    primary_line_index: &LineIndex,
+    file_opt: Option<&str>,
+    span: Span,
+) -> Location {
+    let target_uri = resolve_diagnostic_file_uri(db, primary_uri, file_opt);
+    if target_uri == primary_uri {
+        return Location {
+            uri: target_uri,
+            range: primary_line_index.span_to_range(primary_text, span),
+        };
+    }
+    db.ensure_loaded(&target_uri);
+    let range = db
+        .get_document(&target_uri)
+        .map(|doc| doc.line_index.span_to_range(&doc.text, span))
+        .unwrap_or_default();
+    Location {
+        uri: target_uri,
+        range,
+    }
+}
 
 /// Converts compiler `Diagnostic`s into LSP 3.17 `LspDiagnostic`s preserving exact error codes and spans.
 pub fn to_lsp_diagnostics(
+    db: &mut AnalysisDb,
     uri: &str,
     text: &str,
     line_index: &LineIndex,
@@ -31,24 +104,45 @@ pub fn to_lsp_diagnostics(
             };
             let mut related: Vec<DiagnosticRelatedInformation> = Vec::new();
             for sec in &d.secondary_spans {
+                let location = resolve_diagnostic_location(
+                    db,
+                    uri,
+                    text,
+                    line_index,
+                    sec.file.as_deref(),
+                    sec.span,
+                );
                 related.push(DiagnosticRelatedInformation {
-                    location: Location {
-                        uri: uri.to_string(),
-                        range: line_index.span_to_range(text, sec.span),
-                    },
+                    location,
                     message: sec.label.clone(),
                 });
             }
             for note in &d.notes {
-                let note_range = note
-                    .span
-                    .map(|s| line_index.span_to_range(text, s))
-                    .unwrap_or(range);
+                let location = match note.span {
+                    Some(s) => resolve_diagnostic_location(
+                        db,
+                        uri,
+                        text,
+                        line_index,
+                        note.file.as_deref(),
+                        s,
+                    ),
+                    None => {
+                        let target_uri =
+                            resolve_diagnostic_file_uri(db, uri, note.file.as_deref());
+                        let note_range = if target_uri == uri {
+                            range
+                        } else {
+                            Range::new(Position::new(0, 0), Position::new(0, 0))
+                        };
+                        Location {
+                            uri: target_uri,
+                            range: note_range,
+                        }
+                    }
+                };
                 related.push(DiagnosticRelatedInformation {
-                    location: Location {
-                        uri: uri.to_string(),
-                        range: note_range,
-                    },
+                    location,
                     message: note.message.clone(),
                 });
             }
@@ -1146,12 +1240,57 @@ pub fn handle_code_action(
     };
 
     let mut actions = Vec::new();
+    let fresh_lsp_diags =
+        to_lsp_diagnostics(db, uri, &doc.text, &doc.line_index, &analyzed.diagnostics);
+
+    // 1. Convert compiler `Diagnostic.fixes` for any overlapping diagnostics into LSP CodeActions.
+    for (comp_diag, lsp_diag) in analyzed.diagnostics.iter().zip(fresh_lsp_diags.iter()) {
+        if comp_diag.fixes.is_empty() {
+            continue;
+        }
+        let overlaps_req = ranges_overlap(lsp_diag.range, params.range)
+            || params
+                .context
+                .diagnostics
+                .iter()
+                .any(|cd| cd.code == lsp_diag.code && ranges_overlap(cd.range, lsp_diag.range));
+        if !overlaps_req {
+            continue;
+        }
+        for fix in &comp_diag.fixes {
+            let loc = resolve_diagnostic_location(
+                db,
+                uri,
+                &doc.text,
+                &doc.line_index,
+                fix.file.as_deref(),
+                fix.span,
+            );
+            let mut changes = HashMap::new();
+            changes.insert(
+                loc.uri,
+                vec![TextEdit {
+                    range: loc.range,
+                    new_text: fix.replacement.clone(),
+                }],
+            );
+            actions.push(CodeAction {
+                title: fix.message.clone(),
+                kind: Some("quickfix".to_string()),
+                diagnostics: Some(vec![lsp_diag.clone()]),
+                is_preferred: Some(fix.applicability == FixApplicability::MachineApplicable),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                }),
+            });
+        }
+    }
 
     // Use diagnostics from client context if provided, otherwise use fresh analysis diagnostics overlapping range
     let diagnostics: Vec<LspDiagnostic> = if !params.context.diagnostics.is_empty() {
         params.context.diagnostics.clone()
     } else {
-        to_lsp_diagnostics(uri, &doc.text, &doc.line_index, &analyzed.diagnostics)
+        fresh_lsp_diags
             .into_iter()
             .filter(|d| ranges_overlap(d.range, params.range))
             .collect()
@@ -1219,22 +1358,60 @@ pub fn handle_code_action(
                     }),
                 });
             }
-            // Missing struct field quick fix
-            "E0221" => {
-                if let Some(field_name) = extract_backticked(&diag.message) {
-                    let end_offset = doc.line_index.position_to_offset(&doc.text, diag.range.end);
-                    if let Some(brace_pos) = doc.text[..end_offset].rfind('}') {
+            // Missing struct field quick fix (`E0217`: struct_field_count_mismatch)
+            "E0217" => {
+                let start_offset = doc.line_index.position_to_offset(&doc.text, diag.range.start);
+                let end_offset = doc.line_index.position_to_offset(&doc.text, diag.range.end);
+                if let Some(brace_pos) = doc.text[..end_offset].rfind('}') {
+                    let lit_slice = &doc.text[start_offset.min(brace_pos)..brace_pos];
+                    let missing_fields: Vec<(String, String)> =
+                        if let Some(name) = extract_backticked(&diag.message) {
+                            if let Some(sinfo) = analyzed.typed.structs.get(name) {
+                                let present = collect_struct_lit_field_names(lit_slice);
+                                sinfo
+                                    .fields
+                                    .iter()
+                                    .filter(|(fname, _)| !present.contains(fname.as_str()))
+                                    .map(|(fname, fty)| {
+                                        (fname.clone(), default_placeholder_for_type(fty))
+                                    })
+                                    .collect()
+                            } else {
+                                vec![(name.to_string(), "0".to_string())]
+                            }
+                        } else {
+                            Vec::new()
+                        };
+
+                    if !missing_fields.is_empty() {
                         let insert_pos = doc.line_index.offset_to_position(&doc.text, brace_pos);
+                        let trimmed_before = lit_slice.trim_end();
+                        let needs_leading_comma =
+                            !trimmed_before.ends_with('{') && !trimmed_before.ends_with(',');
+                        let fields_text: Vec<String> = missing_fields
+                            .iter()
+                            .map(|(f, v)| format!("{}: {}", f, v))
+                            .collect();
+                        let new_text = if needs_leading_comma {
+                            format!(", {} ", fields_text.join(", "))
+                        } else {
+                            format!("{} ", fields_text.join(", "))
+                        };
+                        let title = if missing_fields.len() == 1 {
+                            format!("Add missing field `{}`", missing_fields[0].0)
+                        } else {
+                            format!("Add {} missing fields", missing_fields.len())
+                        };
                         let mut changes = HashMap::new();
                         changes.insert(
                             uri.clone(),
                             vec![TextEdit {
                                 range: Range::new(insert_pos, insert_pos),
-                                new_text: format!("{}: 0, ", field_name),
+                                new_text,
                             }],
                         );
                         actions.push(CodeAction {
-                            title: format!("Add missing field `{}`", field_name),
+                            title,
                             kind: Some("quickfix".to_string()),
                             diagnostics: Some(vec![diag.clone()]),
                             is_preferred: Some(true),
@@ -1297,7 +1474,44 @@ pub fn handle_formatting(
     let Some(doc) = db.get_document(uri).cloned() else {
         return Ok(Vec::new());
     };
-    let Ok(formatted) = ichor_fmt::format_source(&doc.text) else {
+
+    // Precedence: workspace `ichorfmt.toml` > client `FormattingOptions` > `FormatConfig::default()`.
+    let mut config_from_file: Option<ichor_fmt::FormatConfig> = None;
+    if let Some(doc_path) = uri_to_path(uri) {
+        if let Some(cfg_path) = ichor_fmt::find_config_file(&doc_path) {
+            if let Ok(cfg) = ichor_fmt::FormatConfig::from_file(&cfg_path) {
+                config_from_file = Some(cfg);
+            }
+        }
+    }
+    if config_from_file.is_none() {
+        for root in &db.workspace_roots {
+            if let Some(cfg_path) = ichor_fmt::find_config_file(root) {
+                if let Ok(cfg) = ichor_fmt::FormatConfig::from_file(&cfg_path) {
+                    config_from_file = Some(cfg);
+                    break;
+                }
+            }
+        }
+    }
+
+    let config = match config_from_file {
+        Some(cfg) => cfg,
+        None => {
+            let mut cfg = ichor_fmt::FormatConfig::default();
+            if let Some(ref opts) = params.options {
+                if let Some(ts) = opts.tab_size {
+                    let ts_usize = ts as usize;
+                    if (1..=16).contains(&ts_usize) {
+                        cfg.indent_width = ts_usize;
+                    }
+                }
+            }
+            cfg
+        }
+    };
+
+    let Ok(formatted) = ichor_fmt::format_source_with_config(&doc.text, &config) else {
         return Ok(Vec::new());
     };
     if formatted == doc.text {
@@ -1310,6 +1524,894 @@ pub fn handle_formatting(
         range: full_range,
         new_text: formatted,
     }])
+}
+
+pub fn handle_semantic_tokens_full(
+    db: &mut AnalysisDb,
+    params: &SemanticTokensParams,
+    token: &CancellationToken,
+) -> Result<SemanticTokens, Cancelled> {
+    if token.is_cancelled() {
+        return Err(Cancelled);
+    }
+    let uri = &params.text_document.uri;
+    let Some(analyzed) = db.analyze_file(uri, token)? else {
+        return Ok(SemanticTokens { data: Vec::new() });
+    };
+    let Some(parsed) = db.parsed_file(uri) else {
+        return Ok(SemanticTokens { data: Vec::new() });
+    };
+    let Some(doc) = db.get_document(uri).cloned() else {
+        return Ok(SemanticTokens { data: Vec::new() });
+    };
+
+    // Each raw token entry is (line, start_utf16_col, length_utf16, token_type, token_modifiers).
+    let mut raw_tokens: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
+
+    // Helper to split a byte span across newlines so every emitted token is single-line (LSP 3.17).
+    let mut push_span = |span: Span, tok_type: u32, tok_mods: u32| {
+        if span.start >= span.end || span.end > doc.text.len() {
+            return;
+        }
+        let mut cursor = span.start;
+        while cursor < span.end {
+            let slice = &doc.text[cursor..span.end];
+            let seg_len = slice.find('\n').unwrap_or(slice.len());
+            let mut seg_end = cursor + seg_len;
+            if seg_end > cursor && doc.text.as_bytes()[seg_end - 1] == b'\r' {
+                seg_end -= 1;
+            }
+            if seg_end > cursor {
+                let start_pos = doc.line_index.offset_to_position(&doc.text, cursor);
+                let end_pos = doc.line_index.offset_to_position(&doc.text, seg_end);
+                let utf16_len = end_pos.character.saturating_sub(start_pos.character);
+                if utf16_len > 0 {
+                    raw_tokens.push((
+                        start_pos.line,
+                        start_pos.character,
+                        utf16_len,
+                        tok_type,
+                        tok_mods,
+                    ));
+                }
+            }
+            cursor += seg_len + 1;
+        }
+    };
+
+    // 1. Comments via lossless trivia scanner
+    for trivia in ichor_fmt::scan_trivia(&doc.text, 0, doc.text.len()) {
+        if matches!(
+            trivia.kind,
+            ichor_fmt::TriviaKind::LineComment
+                | ichor_fmt::TriviaKind::DocComment
+                | ichor_fmt::TriviaKind::BlockComment
+        ) {
+            push_span(trivia.span, SEM_TYPE_COMMENT, 0);
+        }
+    }
+
+    // 2. Lexer tokens enriched with semantic index occurrences
+    for tok in &parsed.tokens {
+        if token.is_cancelled() {
+            return Err(Cancelled);
+        }
+        match &tok.kind {
+            TokenKind::Fn
+            | TokenKind::Async
+            | TokenKind::Await
+            | TokenKind::Struct
+            | TokenKind::Enum
+            | TokenKind::Trait
+            | TokenKind::Impl
+            | TokenKind::Effect
+            | TokenKind::Type
+            | TokenKind::Mod
+            | TokenKind::Use
+            | TokenKind::Import
+            | TokenKind::Pub
+            | TokenKind::Pkg
+            | TokenKind::Super
+            | TokenKind::Let
+            | TokenKind::Mut
+            | TokenKind::Move
+            | TokenKind::View
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::In
+            | TokenKind::Loop
+            | TokenKind::Match
+            | TokenKind::Return
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::Provide
+            | TokenKind::Try
+            | TokenKind::Catch
+            | TokenKind::Fails
+            | TokenKind::Needs
+            | TokenKind::Where
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::As
+            | TokenKind::Unsafe
+            | TokenKind::Extern
+            | TokenKind::Static
+            | TokenKind::Const => {
+                push_span(tok.span, SEM_TYPE_KEYWORD, 0);
+            }
+            TokenKind::IntLit(_) | TokenKind::FloatLit(_) => {
+                push_span(tok.span, SEM_TYPE_NUMBER, 0);
+            }
+            TokenKind::CharLit(_)
+            | TokenKind::StringLit(_)
+            | TokenKind::InterpStart(_)
+            | TokenKind::InterpMid(_)
+            | TokenKind::InterpEnd(_) => {
+                push_span(tok.span, SEM_TYPE_STRING, 0);
+            }
+            TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Eq
+            | TokenKind::EqEq
+            | TokenKind::Bang
+            | TokenKind::BangEq
+            | TokenKind::Lt
+            | TokenKind::Le
+            | TokenKind::Gt
+            | TokenKind::Ge
+            | TokenKind::Amp
+            | TokenKind::AmpAmp
+            | TokenKind::Pipe
+            | TokenKind::PipePipe
+            | TokenKind::Caret
+            | TokenKind::Tilde
+            | TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::Arrow
+            | TokenKind::FatArrow
+            | TokenKind::Question
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq => {
+                push_span(tok.span, SEM_TYPE_OPERATOR, 0);
+            }
+            TokenKind::Ident(name) => {
+                let classified = if let Some(occ) = analyzed.index.occurrence_at(tok.span.start) {
+                    if occ.span.start <= tok.span.start && tok.span.end <= occ.span.end {
+                        let mut mods = if occ.is_definition {
+                            SEM_MOD_DECLARATION
+                        } else {
+                            0
+                        };
+                        let ty = match &occ.key {
+                            SymbolKey::Module(_) => SEM_TYPE_NAMESPACE,
+                            SymbolKey::Struct(_) => SEM_TYPE_STRUCT,
+                            SymbolKey::Enum(_) => SEM_TYPE_ENUM,
+                            SymbolKey::EnumVariant { .. } => SEM_TYPE_ENUM_MEMBER,
+                            SymbolKey::Trait(_) | SymbolKey::Effect(_) => SEM_TYPE_INTERFACE,
+                            SymbolKey::TypeAlias(_) => SEM_TYPE_TYPE,
+                            SymbolKey::Function(fname) => {
+                                if builtin_signature(fname).is_some() {
+                                    mods |= SEM_MOD_DEFAULT_LIBRARY;
+                                }
+                                SEM_TYPE_FUNCTION
+                            }
+                            SymbolKey::Method { .. }
+                            | SymbolKey::TraitMethod { .. }
+                            | SymbolKey::EffectOp { .. } => SEM_TYPE_METHOD,
+                            SymbolKey::Field { .. } => SEM_TYPE_PROPERTY,
+                            SymbolKey::Param { .. } => SEM_TYPE_PARAMETER,
+                            SymbolKey::Const(_) => {
+                                mods |= SEM_MOD_READONLY;
+                                SEM_TYPE_VARIABLE
+                            }
+                            SymbolKey::Local { .. } | SymbolKey::Static(_) => SEM_TYPE_VARIABLE,
+                            SymbolKey::Impl(_) => SEM_TYPE_TYPE,
+                        };
+                        Some((ty, mods))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((ty, mods)) = classified {
+                    push_span(tok.span, ty, mods);
+                } else if name == "self" || name == "Self" {
+                    push_span(tok.span, SEM_TYPE_KEYWORD, 0);
+                } else if ALL_PRIMITIVE_TYPES.contains(&name.as_str()) {
+                    push_span(tok.span, SEM_TYPE_TYPE, SEM_MOD_DEFAULT_LIBRARY);
+                } else if builtin_signature(name).is_some() {
+                    push_span(tok.span, SEM_TYPE_FUNCTION, SEM_MOD_DEFAULT_LIBRARY);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Sort by (line, start_col) and deduplicate overlapping spans
+    raw_tokens.sort_by_key(|t| (t.0, t.1));
+    let mut data = Vec::with_capacity(raw_tokens.len() * 5);
+    let mut prev_line = 0u32;
+    let mut prev_start = 0u32;
+    let mut last_end: Option<(u32, u32)> = None;
+
+    for (line, start, len, tok_type, tok_mods) in raw_tokens {
+        if let Some((le_line, le_col)) = last_end {
+            if line == le_line && start < le_col {
+                continue;
+            }
+        }
+        let delta_line = line - prev_line;
+        let delta_start = if delta_line == 0 {
+            start - prev_start
+        } else {
+            start
+        };
+        data.push(delta_line);
+        data.push(delta_start);
+        data.push(len);
+        data.push(tok_type);
+        data.push(tok_mods);
+        prev_line = line;
+        prev_start = start;
+        last_end = Some((line, start + len));
+    }
+
+    Ok(SemanticTokens { data })
+}
+
+pub fn handle_inlay_hint(
+    db: &mut AnalysisDb,
+    params: &InlayHintParams,
+    token: &CancellationToken,
+) -> Result<Vec<InlayHint>, Cancelled> {
+    if token.is_cancelled() {
+        return Err(Cancelled);
+    }
+    let uri = &params.text_document.uri;
+    let Some(analyzed) = db.analyze_file(uri, token)? else {
+        return Ok(Vec::new());
+    };
+    let Some(parsed) = db.parsed_file(uri) else {
+        return Ok(Vec::new());
+    };
+    let Some(doc) = db.get_document(uri).cloned() else {
+        return Ok(Vec::new());
+    };
+
+    let mut hints = Vec::new();
+    for item in &parsed.program.items {
+        if token.is_cancelled() {
+            return Err(Cancelled);
+        }
+        collect_item_inlay_hints(
+            item,
+            &parsed.tokens,
+            &analyzed.typed,
+            &doc,
+            params.range,
+            &mut hints,
+        );
+    }
+    hints.sort_by_key(|h| h.position);
+    Ok(hints)
+}
+
+fn collect_item_inlay_hints(
+    item: &Item,
+    tokens: &[ichor_lexer::Token],
+    typed: &ichor_typeck::TypedProgram,
+    doc: &DocumentState,
+    req_range: Range,
+    out: &mut Vec<InlayHint>,
+) {
+    match item {
+        Item::Function(f) => {
+            collect_block_inlay_hints(&f.body, tokens, typed, doc, req_range, out);
+        }
+        Item::Impl(imp) => {
+            for m in &imp.methods {
+                collect_block_inlay_hints(&m.body, tokens, typed, doc, req_range, out);
+            }
+        }
+        Item::Mod(m) => {
+            if let Some(sub_items) = &m.items {
+                for sub in sub_items {
+                    collect_item_inlay_hints(sub, tokens, typed, doc, req_range, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_inlay_hints(
+    block: &Block,
+    tokens: &[ichor_lexer::Token],
+    typed: &ichor_typeck::TypedProgram,
+    doc: &DocumentState,
+    req_range: Range,
+    out: &mut Vec<InlayHint>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let { name, ty, init, .. } => {
+                if ty.is_none() {
+                    if let Some(inferred) = typed.expr_types.get(&init.key()) {
+                        if !inferred.is_error() {
+                            let name_span = find_ident_span_in(
+                                tokens,
+                                name,
+                                Span::new(stmt.span.start, init.span.start.max(stmt.span.start)),
+                            );
+                            let pos = doc.line_index.offset_to_position(&doc.text, name_span.end);
+                            if pos >= req_range.start && pos <= req_range.end {
+                                out.push(InlayHint {
+                                    position: pos,
+                                    label: format!(": {}", inferred),
+                                    kind: Some(INLAY_HINT_KIND_TYPE),
+                                    padding_left: Some(false),
+                                    padding_right: Some(false),
+                                });
+                            }
+                        }
+                    }
+                }
+                collect_expr_inlay_hints(init, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::LetPat { init, .. } => {
+                collect_expr_inlay_hints(init, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::Assign { target, value } => {
+                collect_expr_inlay_hints(target, tokens, typed, doc, req_range, out);
+                collect_expr_inlay_hints(value, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::Expr(e) => {
+                collect_expr_inlay_hints(e, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                collect_expr_inlay_hints(cond, tokens, typed, doc, req_range, out);
+                collect_block_inlay_hints(then_block, tokens, typed, doc, req_range, out);
+                if let Some(eb) = else_block {
+                    collect_block_inlay_hints(eb, tokens, typed, doc, req_range, out);
+                }
+            }
+            StmtKind::While { cond, body } => {
+                collect_expr_inlay_hints(cond, tokens, typed, doc, req_range, out);
+                collect_block_inlay_hints(body, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::For { iter, body, .. } => {
+                collect_expr_inlay_hints(iter, tokens, typed, doc, req_range, out);
+                collect_block_inlay_hints(body, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::Loop { body } | StmtKind::Scope { body } => {
+                collect_block_inlay_hints(body, tokens, typed, doc, req_range, out);
+            }
+            StmtKind::Return(opt) | StmtKind::BreakVal(opt) => {
+                if let Some(e) = opt {
+                    collect_expr_inlay_hints(e, tokens, typed, doc, req_range, out);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_expr_inlay_hints(tail, tokens, typed, doc, req_range, out);
+    }
+}
+
+fn collect_expr_inlay_hints(
+    expr: &Expr,
+    tokens: &[ichor_lexer::Token],
+    typed: &ichor_typeck::TypedProgram,
+    doc: &DocumentState,
+    req_range: Range,
+    out: &mut Vec<InlayHint>,
+) {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let Some(sig) = typed.functions.get(callee) {
+                emit_call_param_hints(&sig.params, args, doc, req_range, out);
+            }
+            for a in args {
+                collect_expr_inlay_hints(a, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::PathCall { path, args, .. } => {
+            if let Some(tail) = path.last() {
+                if let Some(sig) = typed.functions.get(tail) {
+                    emit_call_param_hints(&sig.params, args, doc, req_range, out);
+                }
+            }
+            for a in args {
+                collect_expr_inlay_hints(a, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_expr_inlay_hints(receiver, tokens, typed, doc, req_range, out);
+            for a in args {
+                collect_expr_inlay_hints(a, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::CallExpr { callee, args } => {
+            collect_expr_inlay_hints(callee, tokens, typed, doc, req_range, out);
+            for a in args {
+                collect_expr_inlay_hints(a, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_inlay_hints(lhs, tokens, typed, doc, req_range, out);
+            collect_expr_inlay_hints(rhs, tokens, typed, doc, req_range, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Borrow { expr: inner, .. }
+        | ExprKind::Deref(inner)
+        | ExprKind::TryOp(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::FieldAccess { base: inner, .. }
+        | ExprKind::TupleIndex { base: inner, .. } => {
+            collect_expr_inlay_hints(inner, tokens, typed, doc, req_range, out);
+        }
+        ExprKind::Index { base, index } => {
+            collect_expr_inlay_hints(base, tokens, typed, doc, req_range, out);
+            collect_expr_inlay_hints(index, tokens, typed, doc, req_range, out);
+        }
+        ExprKind::Range { start, end, .. } => {
+            collect_expr_inlay_hints(start, tokens, typed, doc, req_range, out);
+            collect_expr_inlay_hints(end, tokens, typed, doc, req_range, out);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, fval) in fields {
+                collect_expr_inlay_hints(fval, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::ArrayLit(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_expr_inlay_hints(e, tokens, typed, doc, req_range, out);
+            }
+        }
+        ExprKind::UnsafeBlock(b) => {
+            collect_block_inlay_hints(b, tokens, typed, doc, req_range, out);
+        }
+        ExprKind::Closure { body, .. } => {
+            collect_expr_inlay_hints(body, tokens, typed, doc, req_range, out);
+        }
+        _ => {}
+    }
+}
+
+fn emit_call_param_hints(
+    params: &[(String, bool, Type)],
+    args: &[Expr],
+    doc: &DocumentState,
+    req_range: Range,
+    out: &mut Vec<InlayHint>,
+) {
+    for (arg, (pname, _, _)) in args.iter().zip(params.iter()) {
+        if pname.is_empty() || pname == "_" {
+            continue;
+        }
+        if let ExprKind::Ident(ref arg_ident) = arg.kind {
+            if arg_ident == pname {
+                continue;
+            }
+        }
+        let pos = doc.line_index.offset_to_position(&doc.text, arg.span.start);
+        if pos >= req_range.start && pos <= req_range.end {
+            out.push(InlayHint {
+                position: pos,
+                label: format!("{}:", pname),
+                kind: Some(INLAY_HINT_KIND_PARAMETER),
+                padding_left: Some(false),
+                padding_right: Some(true),
+            });
+        }
+    }
+}
+
+pub fn handle_signature_help(
+    db: &mut AnalysisDb,
+    params: &TextDocumentPositionParams,
+    token: &CancellationToken,
+) -> Result<Option<SignatureHelp>, Cancelled> {
+    if token.is_cancelled() {
+        return Err(Cancelled);
+    }
+    let uri = &params.text_document.uri;
+    let Some(analyzed) = db.analyze_file(uri, token)? else {
+        return Ok(None);
+    };
+    let Some(doc) = db.get_document(uri).cloned() else {
+        return Ok(None);
+    };
+    let offset = doc.line_index.position_to_offset(&doc.text, params.position);
+
+    let Some((open_paren_offset, active_param)) = find_enclosing_call_paren(&doc.text[..offset])
+    else {
+        return Ok(None);
+    };
+
+    let before_paren = doc.text[..open_paren_offset].trim_end();
+    // Skip optional turbofish / generic args like `foo::<i64>(`
+    let before_generics = strip_trailing_generics(before_paren).trim_end();
+    let (callee_name, prefix_before_callee) = split_trailing_ident(before_generics);
+    if callee_name.is_empty() {
+        return Ok(None);
+    }
+
+    // Case 1: Dot-method call `recv.method(`
+    if let Some(before_dot) = prefix_before_callee.trim_end().strip_suffix('.') {
+        let (recv_ident, _) = split_trailing_ident(before_dot.trim_end());
+        if !recv_ident.is_empty() {
+            let locals = analyzed.index.visible_locals_at(open_paren_offset);
+            let recv_struct = locals
+                .iter()
+                .find(|b| b.name == recv_ident)
+                .and_then(|b| b.ty.as_ref())
+                .and_then(unwrap_struct_name)
+                .map(str::to_string)
+                .or_else(|| {
+                    analyzed
+                        .typed
+                        .functions
+                        .get(recv_ident)
+                        .and_then(|sig| unwrap_struct_name(&sig.return_type))
+                        .map(str::to_string)
+                });
+            if let Some(sname) = recv_struct {
+                for mdef in db.find_methods_for_type(uri, &sname, token)? {
+                    if mdef.name == callee_name {
+                        return Ok(Some(build_signature_help_from_label(
+                            &mdef.detail,
+                            None,
+                            active_param,
+                            true,
+                        )));
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    // Case 2: Path call `head::tail(`
+    if let Some(before_colons) = prefix_before_callee.trim_end().strip_suffix("::") {
+        let (head, _) = split_trailing_ident(before_colons.trim_end());
+        if !head.is_empty() && analyzed.typed.structs.contains_key(head) {
+            for mdef in db.find_methods_for_type(uri, head, token)? {
+                if mdef.name == callee_name {
+                    return Ok(Some(build_signature_help_from_label(
+                        &mdef.detail,
+                        None,
+                        active_param,
+                        false,
+                    )));
+                }
+            }
+        }
+    }
+
+    // Case 3: Function call (bare `foo(` or module-qualified `mod::foo(`)
+    if let Some(sig) = analyzed.typed.functions.get(callee_name) {
+        let param_labels: Vec<String> = sig
+            .params
+            .iter()
+            .map(|(n, m, t)| {
+                if *m {
+                    format!("mut {}: {}", n, t)
+                } else {
+                    format!("{}: {}", n, t)
+                }
+            })
+            .collect();
+        let label = format!(
+            "fn {}({}) -> {}",
+            sig.name,
+            param_labels.join(", "),
+            sig.return_type
+        );
+        let parameters: Vec<ParameterInformation> = param_labels
+            .into_iter()
+            .map(|p| ParameterInformation {
+                label: p,
+                documentation: None,
+            })
+            .collect();
+        let clamped_active = if parameters.is_empty() {
+            0
+        } else {
+            active_param.min((parameters.len() - 1) as u32)
+        };
+        return Ok(Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label,
+                documentation: None,
+                parameters: Some(parameters),
+                active_parameter: Some(clamped_active),
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(clamped_active),
+        }));
+    }
+
+    if let Some((sig, docs)) = builtin_signature(callee_name) {
+        return Ok(Some(build_signature_help_from_label(
+            sig,
+            Some(docs),
+            active_param,
+            false,
+        )));
+    }
+
+    if let Some(def) = db.find_definition(
+        uri,
+        &SymbolKey::Function(callee_name.to_string()),
+        token,
+    )? {
+        return Ok(Some(build_signature_help_from_label(
+            &def.detail,
+            None,
+            active_param,
+            false,
+        )));
+    }
+
+    Ok(None)
+}
+
+/// Scans backward from the end of `prefix` to find the innermost unclosed `(`
+/// and counts top-level commas after it.
+fn find_enclosing_call_paren(prefix: &str) -> Option<(usize, u32)> {
+    let bytes = prefix.as_bytes();
+    let mut i = bytes.len();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut commas = 0u32;
+
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        match b {
+            b'"' => {
+                // Skip string literal backward
+                while i > 0 {
+                    i -= 1;
+                    if bytes[i] == b'"' {
+                        let mut bs = 0usize;
+                        let mut j = i;
+                        while j > 0 && bytes[j - 1] == b'\\' {
+                            bs += 1;
+                            j -= 1;
+                        }
+                        if bs.is_multiple_of(2) {
+                            break;
+                        }
+                    }
+                }
+            }
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    return Some((i, commas));
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    // Reached enclosing block boundary without finding an open call paren
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                commas += 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_trailing_generics(s: &str) -> &str {
+    if !s.ends_with('>') {
+        return s;
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let before = &s[..i];
+                    return before.strip_suffix("::").unwrap_or(before);
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+fn build_signature_help_from_label(
+    label: &str,
+    docs: Option<&str>,
+    active_param: u32,
+    skip_self_param: bool,
+) -> SignatureHelp {
+    let params_list = extract_params_from_signature_label(label, skip_self_param);
+    let parameters: Vec<ParameterInformation> = params_list
+        .into_iter()
+        .map(|p| ParameterInformation {
+            label: p,
+            documentation: None,
+        })
+        .collect();
+    let clamped_active = if parameters.is_empty() {
+        0
+    } else {
+        active_param.min((parameters.len() - 1) as u32)
+    };
+    let documentation = docs.map(|d| MarkupContent {
+        kind: "markdown".to_string(),
+        value: d.to_string(),
+    });
+    SignatureHelp {
+        signatures: vec![SignatureInformation {
+            label: label.to_string(),
+            documentation,
+            parameters: Some(parameters),
+            active_parameter: Some(clamped_active),
+        }],
+        active_signature: Some(0),
+        active_parameter: Some(clamped_active),
+    }
+}
+
+fn extract_params_from_signature_label(label: &str, skip_self_param: bool) -> Vec<String> {
+    let Some(open) = label.find('(') else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, ch) in label[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close else {
+        return Vec::new();
+    };
+    let inner = label[open + 1..close_idx].trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+
+    // Split top-level commas respecting `<...>` and `(...)`
+    let mut parts = Vec::new();
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            ',' if angle == 0 && paren == 0 => {
+                let seg = inner[start..idx].trim();
+                if !seg.is_empty() {
+                    parts.push(seg.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+
+    if skip_self_param {
+        if let Some(first) = parts.first() {
+            let t = first.trim();
+            if t == "self" || t == "&self" || t == "&mut self" || t == "mut self" {
+                parts.remove(0);
+            }
+        }
+    }
+    parts
+}
+
+fn collect_struct_lit_field_names(lit_slice: &str) -> std::collections::HashSet<&str> {
+    let mut present = std::collections::HashSet::new();
+    let Some(open_brace) = lit_slice.find('{') else {
+        return present;
+    };
+    let body = &lit_slice[open_brace + 1..];
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = body.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' | b'(' | b'[' => depth += 1,
+            b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if let Some(name) = extract_field_name(&body[start..i]) {
+                    present.insert(name);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = extract_field_name(&body[start..]) {
+        present.insert(name);
+    }
+    present
+}
+
+fn extract_field_name(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = trimmed.split(':').next()?.trim();
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn default_placeholder_for_type(ty: &Type) -> String {
+    match ty {
+        Type::Bool => "false".to_string(),
+        Type::F32 | Type::F64 => "0.0".to_string(),
+        Type::Str => "\"\"".to_string(),
+        Type::Char => "' '".to_string(),
+        Type::Unit => "()".to_string(),
+        _ => "0".to_string(),
+    }
 }
 
 fn ranges_overlap(a: Range, b: Range) -> bool {

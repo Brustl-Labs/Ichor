@@ -197,6 +197,35 @@ impl LspServer {
                     .unwrap_or(Value::Null),
                 ))]
             }
+            "workspace/didChangeWatchedFiles" => {
+                let Some(params) = notif.params else {
+                    return Vec::new();
+                };
+                let Ok(p) = serde_json::from_value::<DidChangeWatchedFilesParams>(params) else {
+                    return Vec::new();
+                };
+                let mut invalidated = false;
+                for change in &p.changes {
+                    if self.db.handle_watched_file_change(&change.uri, change.typ) {
+                        invalidated = true;
+                    }
+                }
+                if !invalidated {
+                    return Vec::new();
+                }
+                let open_uris: Vec<String> = self
+                    .db
+                    .documents
+                    .iter()
+                    .filter(|(_, d)| d.is_open)
+                    .map(|(u, _)| u.clone())
+                    .collect();
+                let mut out = Vec::new();
+                for open_uri in open_uris {
+                    out.extend(self.publish_diagnostics_for(&open_uri));
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -206,10 +235,16 @@ impl LspServer {
         let Ok(Some(analyzed)) = self.db.analyze_file(uri, &token) else {
             return Vec::new();
         };
-        let Some(doc) = self.db.get_document(uri) else {
+        let Some(doc) = self.db.get_document(uri).cloned() else {
             return Vec::new();
         };
-        let diags = handlers::to_lsp_diagnostics(uri, &doc.text, &doc.line_index, &analyzed.diagnostics);
+        let diags = handlers::to_lsp_diagnostics(
+            &mut self.db,
+            uri,
+            &doc.text,
+            &doc.line_index,
+            &analyzed.diagnostics,
+        );
         let params = PublishDiagnosticsParams {
             uri: uri.to_string(),
             version: doc.version,
@@ -403,6 +438,48 @@ impl LspServer {
                 };
                 match handlers::handle_formatting(&mut self.db, &params, token) {
                     Ok(edits) => Response::ok(req.id, serde_json::to_value(edits).unwrap()),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
+                }
+            }
+            "textDocument/semanticTokens/full" => {
+                let Ok(params) = parse_params::<SemanticTokensParams>(req.params) else {
+                    return Response::err(
+                        req.id,
+                        ERR_INVALID_PARAMS,
+                        "invalid semanticTokens params",
+                    );
+                };
+                match handlers::handle_semantic_tokens_full(&mut self.db, &params, token) {
+                    Ok(tokens) => Response::ok(req.id, serde_json::to_value(tokens).unwrap()),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
+                }
+            }
+            "textDocument/inlayHint" => {
+                let Ok(params) = parse_params::<InlayHintParams>(req.params) else {
+                    return Response::err(req.id, ERR_INVALID_PARAMS, "invalid inlayHint params");
+                };
+                match handlers::handle_inlay_hint(&mut self.db, &params, token) {
+                    Ok(hints) => Response::ok(req.id, serde_json::to_value(hints).unwrap()),
+                    Err(Cancelled) => {
+                        Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
+                    }
+                }
+            }
+            "textDocument/signatureHelp" => {
+                let Ok(params) = parse_params::<TextDocumentPositionParams>(req.params) else {
+                    return Response::err(
+                        req.id,
+                        ERR_INVALID_PARAMS,
+                        "invalid signatureHelp params",
+                    );
+                };
+                match handlers::handle_signature_help(&mut self.db, &params, token) {
+                    Ok(Some(help)) => Response::ok(req.id, serde_json::to_value(help).unwrap()),
+                    Ok(None) => Response::ok(req.id, Value::Null),
                     Err(Cancelled) => {
                         Response::err(req.id, ERR_REQUEST_CANCELLED, "request cancelled")
                     }

@@ -441,10 +441,166 @@ pub struct CodeActionParams {
     pub context: CodeActionContext,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormattingOptions {
+    #[serde(default)]
+    pub tab_size: Option<u32>,
+    #[serde(default)]
+    pub insert_spaces: Option<bool>,
+    #[serde(default)]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default)]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default)]
+    pub trim_final_newlines: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentFormattingParams {
     pub text_document: TextDocumentIdentifier,
+    #[serde(default)]
+    pub options: Option<FormattingOptions>,
+}
+
+pub const FILE_CHANGE_TYPE_CREATED: u32 = 1;
+pub const FILE_CHANGE_TYPE_CHANGED: u32 = 2;
+pub const FILE_CHANGE_TYPE_DELETED: u32 = 3;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEvent {
+    pub uri: String,
+    #[serde(rename = "type")]
+    pub typ: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DidChangeWatchedFilesParams {
+    pub changes: Vec<FileEvent>,
+}
+
+// --- LSP 3.17 Semantic Tokens ---
+
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "function",
+    "method",
+    "keyword",
+    "comment",
+    "string",
+    "number",
+    "operator",
+];
+
+pub const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",
+    "readonly",
+    "mutable",
+    "defaultLibrary",
+];
+
+pub const SEM_TYPE_NAMESPACE: u32 = 0;
+pub const SEM_TYPE_TYPE: u32 = 1;
+pub const SEM_TYPE_ENUM: u32 = 2;
+pub const SEM_TYPE_INTERFACE: u32 = 3;
+pub const SEM_TYPE_STRUCT: u32 = 4;
+pub const SEM_TYPE_TYPE_PARAMETER: u32 = 5;
+pub const SEM_TYPE_PARAMETER: u32 = 6;
+pub const SEM_TYPE_VARIABLE: u32 = 7;
+pub const SEM_TYPE_PROPERTY: u32 = 8;
+pub const SEM_TYPE_ENUM_MEMBER: u32 = 9;
+pub const SEM_TYPE_FUNCTION: u32 = 10;
+pub const SEM_TYPE_METHOD: u32 = 11;
+pub const SEM_TYPE_KEYWORD: u32 = 12;
+pub const SEM_TYPE_COMMENT: u32 = 13;
+pub const SEM_TYPE_STRING: u32 = 14;
+pub const SEM_TYPE_NUMBER: u32 = 15;
+pub const SEM_TYPE_OPERATOR: u32 = 16;
+
+pub const SEM_MOD_DECLARATION: u32 = 1 << 0;
+pub const SEM_MOD_READONLY: u32 = 1 << 1;
+pub const SEM_MOD_MUTABLE: u32 = 1 << 2;
+pub const SEM_MOD_DEFAULT_LIBRARY: u32 = 1 << 3;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokensParams {
+    pub text_document: TextDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokens {
+    pub data: Vec<u32>,
+}
+
+// --- LSP 3.17 Inlay Hints ---
+
+pub const INLAY_HINT_KIND_TYPE: u32 = 1;
+pub const INLAY_HINT_KIND_PARAMETER: u32 = 2;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHintParams {
+    pub text_document: TextDocumentIdentifier,
+    pub range: Range,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlayHint {
+    pub position: Position,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding_left: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub padding_right: Option<bool>,
+}
+
+// --- LSP 3.17 Signature Help ---
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParameterInformation {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<MarkupContent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureInformation {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<MarkupContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Vec<ParameterInformation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_parameter: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInformation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_signature: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_parameter: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,7 +608,7 @@ pub struct CancelParams {
     pub id: RequestId,
 }
 
-/// Returns the LSP 3.17 `InitializeResult` advertising all 10 capabilities + incremental sync.
+/// Returns the LSP 3.17 `InitializeResult` advertising all supported capabilities + incremental sync.
 pub fn initialize_result() -> Value {
     serde_json::json!({
         "capabilities": {
@@ -473,6 +629,9 @@ pub fn initialize_result() -> Value {
                 "triggerCharacters": [".", ":"],
                 "resolveProvider": false
             },
+            "signatureHelpProvider": {
+                "triggerCharacters": ["(", ","]
+            },
             "referencesProvider": true,
             "renameProvider": {
                 "prepareProvider": true
@@ -480,7 +639,15 @@ pub fn initialize_result() -> Value {
             "codeActionProvider": {
                 "codeActionKinds": ["quickfix"]
             },
-            "documentFormattingProvider": true
+            "documentFormattingProvider": true,
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                    "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                },
+                "full": true
+            },
+            "inlayHintProvider": true
         },
         "serverInfo": {
             "name": "ichor-lsp",
