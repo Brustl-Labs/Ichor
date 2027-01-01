@@ -872,7 +872,7 @@ int main(void) {
     atomic_init(&pf.saved_waker, 0);
     atomic_init(&pf.armed, 0);
 
-    uint64_t th = ichor_task_rt_spawn_poll(rt, (uint64_t)(uintptr_t)poll_park_once, (uint64_t)(uintptr_t)&pf, 0);
+    uint64_t th = ichor_task_rt_spawn_poll_result(rt, (uint64_t)(uintptr_t)poll_park_once, (uint64_t)(uintptr_t)&pf, 0);
     while (atomic_load_explicit(&pf.armed, memory_order_acquire) == 0) {
         ichor_sync_sleep_ns(1000000LL);
     }
@@ -1594,7 +1594,7 @@ int main(void) {
         memset(&frame, 0, sizeof(frame));
         atomic_init(&frame.cloned_waker, 0);
 
-        uint64_t th = ichor_task_rt_spawn_poll(
+        uint64_t th = ichor_task_rt_spawn_poll_result(
             rt,
             (uint64_t)(uintptr_t)poll_clone_and_complete,
             (uint64_t)(uintptr_t)&frame,
@@ -2620,6 +2620,389 @@ int main(void) {
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
     );
+}
+
+#[test]
+fn test_tsan_and_asan_multi_waiter_worker_join() {
+    let c_main = r#"
+typedef struct {
+    _Atomic uint64_t target_handle;
+    _Atomic int64_t waiters_entered;
+    _Atomic int64_t release_target;
+} multi_join_ctx_t;
+
+static int64_t slow_target_task(uint64_t raw) {
+    multi_join_ctx_t* ctx = (multi_join_ctx_t*)(uintptr_t)raw;
+    while (atomic_load_explicit(&ctx->release_target, memory_order_acquire) == 0) {
+        ichor_sync_sleep_ns(1000000LL);
+    }
+    return 123456;
+}
+
+static int64_t joining_worker_task(uint64_t raw) {
+    multi_join_ctx_t* ctx = (multi_join_ctx_t*)(uintptr_t)raw;
+    uint64_t h = 0;
+    while ((h = atomic_load_explicit(&ctx->target_handle, memory_order_acquire)) == 0) {
+        sched_yield();
+    }
+    atomic_fetch_add_explicit(&ctx->waiters_entered, 1, memory_order_acq_rel);
+    return ichor_task_rt_join(h);
+}
+
+int main(void) {
+    /* 1. Dual-worker join on a shared handle (reproduces the original exit-124 deadlock) */
+    {
+        uint64_t rt = ichor_task_rt_create(4);
+        if (!rt) return 1;
+        for (int iter = 0; iter < 16; ++iter) {
+            multi_join_ctx_t ctx;
+            atomic_init(&ctx.target_handle, 0);
+            atomic_init(&ctx.waiters_entered, 0);
+            atomic_init(&ctx.release_target, 0);
+
+            uint64_t target = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)slow_target_task, (uint64_t)(uintptr_t)&ctx);
+            atomic_store_explicit(&ctx.target_handle, target, memory_order_release);
+
+            uint64_t w1 = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)joining_worker_task, (uint64_t)(uintptr_t)&ctx);
+            uint64_t w2 = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)joining_worker_task, (uint64_t)(uintptr_t)&ctx);
+
+            while (atomic_load_explicit(&ctx.waiters_entered, memory_order_acquire) < 2) {
+                ichor_sync_sleep_ns(500000LL);
+            }
+            /* Let both workers park in their reactors before completing target */
+            ichor_sync_sleep_ns(5000000LL);
+            atomic_store_explicit(&ctx.release_target, 1, memory_order_release);
+
+            int64_t r1 = ichor_task_rt_join(w1);
+            int64_t r2 = ichor_task_rt_join(w2);
+            int64_t rtgt = ichor_task_rt_join(target);
+            ichor_task_rt_handle_destroy(w1);
+            ichor_task_rt_handle_destroy(w2);
+            ichor_task_rt_handle_destroy(target);
+
+            if (r1 != 123456 || r2 != 123456 || rtgt != 123456) {
+                fprintf(stderr, "dual-worker join mismatch: r1=%lld r2=%lld rtgt=%lld\n",
+                        (long long)r1, (long long)r2, (long long)rtgt);
+                ichor_task_rt_destroy(rt);
+                return 2;
+            }
+        }
+        ichor_task_rt_destroy(rt);
+    }
+
+    /* 2. Four concurrent workers joining one shared handle simultaneously */
+    {
+        uint64_t rt = ichor_task_rt_create(6);
+        if (!rt) return 3;
+        multi_join_ctx_t ctx;
+        atomic_init(&ctx.target_handle, 0);
+        atomic_init(&ctx.waiters_entered, 0);
+        atomic_init(&ctx.release_target, 0);
+
+        uint64_t target = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)slow_target_task, (uint64_t)(uintptr_t)&ctx);
+        atomic_store_explicit(&ctx.target_handle, target, memory_order_release);
+
+        uint64_t waiters[4];
+        for (int i = 0; i < 4; ++i) {
+            waiters[i] = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)joining_worker_task, (uint64_t)(uintptr_t)&ctx);
+        }
+        while (atomic_load_explicit(&ctx.waiters_entered, memory_order_acquire) < 4) {
+            ichor_sync_sleep_ns(500000LL);
+        }
+        ichor_sync_sleep_ns(5000000LL);
+        atomic_store_explicit(&ctx.release_target, 1, memory_order_release);
+
+        for (int i = 0; i < 4; ++i) {
+            int64_t r = ichor_task_rt_join(waiters[i]);
+            ichor_task_rt_handle_destroy(waiters[i]);
+            if (r != 123456) {
+                fprintf(stderr, "4-worker join mismatch at %d: %lld\n", i, (long long)r);
+                ichor_task_rt_handle_destroy(target);
+                ichor_task_rt_destroy(rt);
+                return 4;
+            }
+        }
+        ichor_task_rt_handle_destroy(target);
+        ichor_task_rt_destroy(rt);
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("multi_waiter_worker_join", "", c_main);
+    compile_and_run_c_runtime_under_asan("multi_waiter_worker_join", c_main);
+}
+
+#[test]
+fn test_asan_custom_poll_8byte_state_buffer() {
+    let c_main = r#"
+typedef struct {
+    int64_t counter;
+} compact_state_t;
+
+_Static_assert(sizeof(compact_state_t) == 8, "compact state must be exactly 8 bytes");
+
+static int64_t poll_compact(uint64_t state_ptr, uint64_t waker_h) {
+    compact_state_t* s = (compact_state_t*)(uintptr_t)state_ptr;
+    s->counter += 1;
+    if (s->counter < 3) {
+        ichor_task_rt_waker_wake(waker_h);
+        return ICHOR_POLL_PENDING;
+    }
+    return ICHOR_POLL_READY;
+}
+
+typedef struct {
+    int64_t step;
+    int64_t result;
+} result_state_t;
+
+static int64_t poll_with_result(uint64_t state_ptr, uint64_t waker_h) {
+    (void)waker_h;
+    result_state_t* s = (result_state_t*)(uintptr_t)state_ptr;
+    s->step = 1;
+    s->result = 99;
+    return ICHOR_POLL_READY;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(2);
+    if (!rt) return 1;
+
+    /* 1. Raw spawn_poll with an exact 8-byte heap buffer must NOT read out of bounds */
+    for (int i = 0; i < 16; ++i) {
+        compact_state_t* st = (compact_state_t*)malloc(sizeof(compact_state_t));
+        if (!st) return 2;
+        st->counter = 0;
+        uint64_t h = ichor_task_rt_spawn_poll(
+            rt, (uint64_t)(uintptr_t)poll_compact, (uint64_t)(uintptr_t)st, 0
+        );
+        int64_t res = ichor_task_rt_join(h);
+        ichor_task_rt_handle_destroy(h);
+        if (res != 0 || st->counter != 3) {
+            fprintf(stderr, "compact spawn_poll failed: res=%lld counter=%lld\n",
+                    (long long)res, (long long)st->counter);
+            free(st);
+            ichor_task_rt_destroy(rt);
+            return 3;
+        }
+        free(st);
+    }
+
+    /* 2. Raw scope_spawn_poll with an exact 8-byte heap buffer must NOT read out of bounds */
+    uint64_t sc = ichor_task_rt_scope_create(rt, 0);
+    compact_state_t* sc_states[8];
+    for (int i = 0; i < 8; ++i) {
+        sc_states[i] = (compact_state_t*)malloc(sizeof(compact_state_t));
+        if (!sc_states[i]) return 4;
+        sc_states[i]->counter = 0;
+        ichor_task_rt_scope_spawn_poll(
+            sc, (uint64_t)(uintptr_t)poll_compact, (uint64_t)(uintptr_t)sc_states[i]
+        );
+    }
+    int64_t stats[5] = { 0 };
+    ichor_task_rt_scope_join_all(sc, (uint64_t)(uintptr_t)stats);
+    for (int i = 0; i < 8; ++i) {
+        if (sc_states[i]->counter != 3) {
+            fprintf(stderr, "compact scope_spawn_poll failed at %d: counter=%lld\n",
+                    i, (long long)sc_states[i]->counter);
+            ichor_task_rt_destroy(rt);
+            return 5;
+        }
+        free(sc_states[i]);
+    }
+    if (stats[0] != 1 || stats[2] != 8 || stats[4] != 0) {
+        fprintf(stderr, "compact scope stats mismatch: ok=%lld comp=%lld sum=%lld\n",
+                (long long)stats[0], (long long)stats[2], (long long)stats[4]);
+        ichor_task_rt_destroy(rt);
+        return 6;
+    }
+
+    /* 3. Explicit opt-in spawn_poll_result reads slot 1 safely on a 16-byte buffer */
+    result_state_t* rs = (result_state_t*)calloc(1, sizeof(result_state_t));
+    if (!rs) return 7;
+    uint64_t rh = ichor_task_rt_spawn_poll_result(
+        rt, (uint64_t)(uintptr_t)poll_with_result, (uint64_t)(uintptr_t)rs, 0
+    );
+    int64_t rval = ichor_task_rt_join(rh);
+    ichor_task_rt_handle_destroy(rh);
+    free(rs);
+    ichor_task_rt_destroy(rt);
+    if (rval != 99) {
+        fprintf(stderr, "opt-in spawn_poll_result mismatch: %lld\n", (long long)rval);
+        return 8;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_asan("custom_poll_8byte_state", c_main);
+}
+
+#[test]
+fn test_tsan_waker_and_scope_seq_cst_stress() {
+    let c_main = r#"
+typedef struct {
+    _Atomic int64_t ready_flag;
+    _Atomic uint64_t waker_slot;
+} waker_race_t;
+
+static int64_t poll_waker_race(uint64_t raw, uint64_t waker_h) {
+    waker_race_t* st = (waker_race_t*)(uintptr_t)raw;
+    if (atomic_load_explicit(&st->waker_slot, memory_order_relaxed) == 0) {
+        uint64_t cloned = ichor_task_rt_waker_clone(waker_h);
+        uint64_t exp = 0;
+        if (!atomic_compare_exchange_strong_explicit(
+                &st->waker_slot, &exp, cloned, memory_order_release, memory_order_relaxed)) {
+            ichor_task_rt_waker_drop(cloned);
+        }
+    }
+    if (atomic_load_explicit(&st->ready_flag, memory_order_acquire) != 0) {
+        return ICHOR_POLL_READY;
+    }
+    return ICHOR_POLL_PENDING;
+}
+
+static int64_t waker_signaler_task(uint64_t raw) {
+    waker_race_t* st = (waker_race_t*)(uintptr_t)raw;
+    uint64_t wh = 0;
+    while ((wh = atomic_load_explicit(&st->waker_slot, memory_order_acquire)) == 0) {
+        ichor_sync_cpu_relax();
+    }
+    atomic_store_explicit(&st->ready_flag, 1, memory_order_release);
+    ichor_task_rt_waker_wake(wh);
+    return 0;
+}
+
+static int64_t tiny_scope_child(uint64_t arg) {
+    return (int64_t)arg + 1;
+}
+
+static int64_t worker_scope_driver(uint64_t rt_h) {
+    for (int iter = 0; iter < 64; ++iter) {
+        uint64_t sc = ichor_task_rt_scope_create(rt_h, 0);
+        for (int j = 0; j < 4; ++j) {
+            ichor_task_rt_scope_spawn(sc, (uint64_t)(uintptr_t)tiny_scope_child, (uint64_t)j);
+        }
+        int64_t stats[5] = { 0 };
+        ichor_task_rt_scope_join_all(sc, (uint64_t)(uintptr_t)stats);
+        if (stats[0] != 1 || stats[2] != 4) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    uint64_t rt = ichor_task_rt_create(4);
+    if (!rt) return 1;
+
+    /* 1. High-contention waker wakeups racing with POLL_PENDING transitions */
+    for (int iter = 0; iter < 128; ++iter) {
+        waker_race_t st;
+        atomic_init(&st.ready_flag, 0);
+        atomic_init(&st.waker_slot, 0);
+        uint64_t ph = ichor_task_rt_spawn_poll(
+            rt, (uint64_t)(uintptr_t)poll_waker_race, (uint64_t)(uintptr_t)&st, 0
+        );
+        uint64_t sh = ichor_task_rt_spawn(
+            rt, (uint64_t)(uintptr_t)waker_signaler_task, (uint64_t)(uintptr_t)&st
+        );
+        (void)ichor_task_rt_join(ph);
+        (void)ichor_task_rt_join(sh);
+        ichor_task_rt_handle_destroy(ph);
+        ichor_task_rt_handle_destroy(sh);
+        uint64_t wh = atomic_load_explicit(&st.waker_slot, memory_order_acquire);
+        if (wh) ichor_task_rt_waker_drop(wh);
+    }
+
+    /* 2. Concurrent worker-assisted scope group completions */
+    uint64_t drivers[4];
+    for (int i = 0; i < 4; ++i) {
+        drivers[i] = ichor_task_rt_spawn(rt, (uint64_t)(uintptr_t)worker_scope_driver, rt);
+    }
+    for (int i = 0; i < 4; ++i) {
+        int64_t rc = ichor_task_rt_join(drivers[i]);
+        ichor_task_rt_handle_destroy(drivers[i]);
+        if (rc != 0) {
+            ichor_task_rt_destroy(rt);
+            return 2;
+        }
+    }
+
+    ichor_task_rt_destroy(rt);
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_tsan("waker_and_scope_seq_cst_stress", "", c_main);
+}
+
+#[test]
+fn test_ubsan_and_c_backend_atomic_cas_fail_ordering_clamping() {
+    let c_main = r#"
+int main(void) {
+    uint64_t a = ichor_sync_atomic_create(10);
+    if (!a) return 1;
+
+    /* Exercise all 25 (succ, fail) ordering combinations on both failing and succeeding CAS */
+    for (int64_t succ = 0; succ <= 4; ++succ) {
+        for (int64_t fail = 0; fail <= 4; ++fail) {
+            int64_t cur = ichor_sync_atomic_load(a, 4);
+            /* Failing CAS (expected != current): directly exercises fail_ord clamping */
+            if (ichor_sync_atomic_cas(a, cur + 999, cur + 1, succ, fail)) {
+                fprintf(stderr, "unexpected CAS success for succ=%lld fail=%lld\n",
+                        (long long)succ, (long long)fail);
+                ichor_sync_atomic_destroy(a);
+                return 2;
+            }
+            /* Succeeding CAS */
+            if (!ichor_sync_atomic_cas(a, cur, cur + 1, succ, fail)) {
+                fprintf(stderr, "unexpected CAS failure for succ=%lld fail=%lld\n",
+                        (long long)succ, (long long)fail);
+                ichor_sync_atomic_destroy(a);
+                return 3;
+            }
+        }
+    }
+    int64_t final_v = ichor_sync_atomic_load(a, 4);
+    ichor_sync_atomic_destroy(a);
+    if (final_v != 10 + 25) {
+        fprintf(stderr, "unexpected final atomic value: %lld\n", (long long)final_v);
+        return 4;
+    }
+    return 0;
+}
+"#;
+    compile_and_run_c_runtime_under_asan("atomic_cas_fail_ordering_clamping", c_main);
+
+    // Also verify end-to-end via the C backend with Ichor's std::sync::atomic API
+    let ichor_src = r#"
+import std::sync::atomic;
+
+fn main() -> i64 {
+    let a = atomic_new(7);
+    let ok1 = atomic_compare_exchange(&a, 99, 8, ordering_relaxed(), ordering_seq_cst());
+    let ok2 = atomic_compare_exchange(&a, 7, 8, ordering_relaxed(), ordering_seq_cst());
+    let ok3 = atomic_compare_exchange(&a, 99, 9, ordering_release(), ordering_seq_cst());
+    let ok4 = atomic_compare_exchange(&a, 8, 9, ordering_release(), ordering_seq_cst());
+    let v = atomic_load(&a, ordering_seq_cst());
+    atomic_free(a);
+    if ok1 || !ok2 || ok3 || !ok4 || v != 9 {
+        return 1;
+    }
+    println_i64(0);
+    return 0;
+}
+"#;
+    let bin = compile_ichor_c_bin(ichor_src, "atomic_cas_clamping_c");
+    let mut cmd = Command::new(&bin);
+    let out = run_command_with_timeout(&mut cmd, DEFAULT_SUBPROCESS_TIMEOUT, "atomic_cas_clamping_c");
+    let _ = std::fs::remove_file(&bin);
+    assert!(
+        out.status.success(),
+        "atomic_cas_clamping_c failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
 
 

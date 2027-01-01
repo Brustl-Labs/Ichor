@@ -137,7 +137,7 @@ jobs:
           AFL_SKIP_CPUFREQ: "1"
           AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: "1"
           AFL_AUTORESUME: "0"
-          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:symbolize=1"
+          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:symbolize=0"
         run: |
           AFL_OUT="fuzz/out/afl/${{ matrix.target }}"
           MIN_DIR="fuzz/out/minimized/afl/${{ matrix.target }}"
@@ -156,7 +156,7 @@ jobs:
               CRASH_COUNT=$((CRASH_COUNT + 1))
               base="$(basename "$crash")"
               afl-tmin -i "$crash" -o "$MIN_DIR/min_$base" -- "./fuzz/out/afl/asan/${{ matrix.target }}" @@ || cp "$crash" "$MIN_DIR/$base"
-              "./fuzz/out/afl/asan/${{ matrix.target }}" "$MIN_DIR/min_$base" >"$MIN_DIR/trace_$base.log" 2>&1 || true
+              ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1" "./fuzz/out/afl/asan/${{ matrix.target }}" "$MIN_DIR/min_$base" >"$MIN_DIR/trace_$base.log" 2>&1 || true
             done
           fi
 

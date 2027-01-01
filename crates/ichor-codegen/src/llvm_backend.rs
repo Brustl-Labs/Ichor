@@ -1333,6 +1333,7 @@ fn runtime_intrinsic_ret_type(callee: &str) -> Type {
         | "task_rt_handle_destroy"
         | "task_rt_scope_spawn"
         | "task_rt_scope_spawn_poll"
+        | "task_rt_scope_spawn_poll_result"
         | "task_rt_scope_spawn_blocking"
         | "task_rt_scope_cancel"
         | "task_rt_scope_join_all"

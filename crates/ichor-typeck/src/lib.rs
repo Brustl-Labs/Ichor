@@ -14,7 +14,10 @@ pub use concurrency::{
     build_trait_violation_diagnostic, check_type_send, check_type_sync, ConcurrencyCtx,
     TraitImplInfo, TraitViolation,
 };
-pub use lower::{lower_high_level_program, mangle_type_expr, program_needs_lowering};
+pub use lower::{
+    lower_high_level_program, lower_module_with_env, mangle_type_expr, program_needs_lowering,
+    ExternalLoweringEnv, ModuleLoweringOutput,
+};
 
 const PRIMITIVE_TYPE_NAMES: &[&str] = &[
     "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "usize", "isize", "f32", "f64", "bool",
@@ -544,6 +547,47 @@ pub fn check_single_fn_with_env(
 }
 
 /// Checks a single function body against a pre-resolved symbol table and normative `TypeEnv`,
+/// Full per-function checking result including `method_resolutions` and `pattern_binding_types`
+/// needed by per-module MIR lowering.
+#[derive(Debug, Clone, Default)]
+pub struct SingleFnCheckResult {
+    pub expr_types: HashMap<(ModuleId, LocalExprId), Type>,
+    pub pattern_binding_types: HashMap<(Span, String), Type>,
+    pub method_resolutions: HashMap<(ModuleId, LocalExprId), (String, Option<bool>)>,
+    pub method_receiver_modes: HashMap<(ModuleId, LocalExprId), ReceiverMode>,
+    pub errors: Vec<Diagnostic>,
+}
+
+/// Checks a single function against a pre-resolved symbol table and `TypeEnv`,
+/// returning all per-expression type, pattern binding, method resolution, and receiver maps.
+pub fn check_single_fn_full(
+    fn_def: &FnDef,
+    structs: &HashMap<String, StructInfo>,
+    functions: &HashMap<String, FnSig>,
+    statics: &HashMap<String, StaticInfo>,
+    trait_impls: &HashMap<(String, MarkerTrait), TraitImplInfo>,
+    env: &TypeEnv,
+) -> SingleFnCheckResult {
+    let mut checker = FnChecker::new_with_env(
+        structs,
+        functions,
+        statics,
+        trait_impls,
+        Some(env),
+        &fn_def.name,
+        fn_def.is_unsafe,
+    );
+    checker.check_fn(fn_def);
+    SingleFnCheckResult {
+        expr_types: checker.expr_types,
+        pattern_binding_types: checker.pattern_binding_types,
+        method_resolutions: checker.method_resolutions,
+        method_receiver_modes: checker.method_receiver_modes,
+        errors: checker.errors,
+    }
+}
+
+/// Checks a single function against a pre-resolved symbol table and `TypeEnv`,
 /// returning per-expression types, recorded method receiver modes, and any diagnostics.
 #[allow(clippy::type_complexity)]
 pub fn check_single_fn_with_env_and_receivers(
@@ -8783,7 +8827,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
                 return Type::U64;
             }
-            "task_rt_scope_spawn" | "task_rt_scope_spawn_poll" | "task_rt_scope_spawn_blocking" => {
+            "task_rt_scope_spawn"
+            | "task_rt_scope_spawn_poll"
+            | "task_rt_scope_spawn_poll_result"
+            | "task_rt_scope_spawn_blocking" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
                 return Type::Unit;
             }
@@ -8799,7 +8846,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
                 return Type::U64;
             }
-            "task_rt_spawn_with_cancel" | "task_rt_spawn_poll" | "task_rt_spawn_blocking" => {
+            "task_rt_spawn_with_cancel"
+            | "task_rt_spawn_poll"
+            | "task_rt_spawn_poll_result"
+            | "task_rt_spawn_blocking" => {
                 self.check_builtin_args(
                     callee,
                     args,

@@ -453,7 +453,7 @@ fn main() {
     while k13 < 10000 {
         let sptr = states13 + ((k13 * 16) as u64);
         let fut = future_from_raw(fn_addr(w13_stackless_poll), sptr, 16);
-        scope_spawn_future(&mut sc13, fut);
+        scope_spawn_future_result(&mut sc13, fut);
         k13 += 1;
     }
     let jr13 = scope_join_all(sc13);
