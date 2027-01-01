@@ -2025,4 +2025,276 @@ fn test_stage2_shared_runtime_sqlite_demo_and_frontend_parity() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_stage2_elf64_wasm_memset_width_rdx_liveness_and_memory_grow() {
+    let dir = fresh_temp_dir("elf_wasm_memset_rdx_grow");
+    let stage2 = build_stage2_in(&dir);
+
+    let src_path = dir.join("backend_parity.ichor");
+    fs::write(
+        &src_path,
+        r#"
+struct Pair {
+    x: i64,
+    y: i64,
+}
+
+struct Chunk64 {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+    e: i64,
+    f: i64,
+    g: i64,
+    h: i64,
+}
+
+fn test_u8_repeat_32() -> i64 {
+    let guard_before: i64 = 123456789;
+    let a = [1 as u8; 32];
+    let guard_after: i64 = 987654321;
+    let mut sum: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 32 {
+        sum = sum + (a[i] as i64);
+        i = i + 1;
+    }
+    if guard_before != 123456789 || guard_after != 987654321 {
+        return -1;
+    }
+    return sum;
+}
+
+fn test_u8_repeat_8() -> i64 {
+    let a = [7 as u8; 8];
+    let mut i: i64 = 0;
+    let mut sum: i64 = 0;
+    while i < 8 {
+        if (a[i] as i64) != 7 {
+            return -1;
+        }
+        sum = sum + (a[i] as i64);
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn test_u16_u32_i64_repeats() -> i64 {
+    let g0: i64 = 111111;
+    let a16 = [1234 as u16; 16];
+    let a32 = [100000 as u32; 8];
+    let a64 = [42; 4];
+    let g1: i64 = 222222;
+    if g0 != 111111 || g1 != 222222 {
+        return -1;
+    }
+    let mut sum: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 16 {
+        sum = sum + (a16[i] as i64);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        sum = sum + (a32[i] as i64);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 4 {
+        sum = sum + a64[i];
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn test_compound_div_rem() -> i64 {
+    let mut s = Pair { x: 84, y: 37 };
+    s.x /= 2;
+    s.y %= 5;
+    let mut t = Pair { x: 100, y: 23 };
+    t.x /= 4;
+    t.x %= 7;
+    t.y %= 6;
+    return s.x * 1000 + s.y * 100 + t.x * 10 + t.y;
+}
+
+fn test_box_new_grow() -> i64 {
+    let mut i: i64 = 0;
+    let mut acc: i64 = 0;
+    while i < 9000 {
+        let b = box_new(Chunk64 {
+            a: i,
+            b: 1,
+            c: 2,
+            d: 3,
+            e: 4,
+            f: 5,
+            g: 6,
+            h: 7,
+        });
+        if i == 0 || i == 4500 || i == 8999 {
+            acc = acc + b.a + b.h;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn main() -> i64 {
+    println_i64(test_u8_repeat_32());
+    println_i64(test_u8_repeat_8());
+    println_i64(test_u16_u32_i64_repeats());
+    println_i64(test_compound_div_rem());
+    println_i64(test_box_new_grow());
+    return 0;
+}
+"#,
+    )
+    .expect("write backend_parity.ichor");
+
+    // 1. C reference backend
+    let c_bin = dir.join("parity_c");
+    let cb = Command::new(&stage2)
+        .args(["build", "--backend=c", "--opt=1"])
+        .arg(&src_path)
+        .args(["-o"])
+        .arg(&c_bin)
+        .output_retry()
+        .expect("build parity C");
+    assert!(cb.status.success(), "C build failed:\n{}", String::from_utf8_lossy(&cb.stderr));
+    let crun = Command::new(&c_bin).output_retry().expect("run parity C");
+    assert!(crun.status.success(), "C run failed: {:?}", crun.status);
+    let expected_stdout = String::from_utf8_lossy(&crun.stdout).to_string();
+    // 32, 56, 16*1234 + 8*100000 + 4*42 = 19744 + 800000 + 168 = 819912,
+    // 42*1000 + 2*100 + 4*10 + 5 = 42245,
+    // (0+7) + (4500+7) + (8999+7) = 13520
+    assert_eq!(
+        expected_stdout,
+        "32\n56\n819912\n42245\n13520\n",
+        "C reference output mismatch"
+    );
+
+    // 2. Native ELF64 backend at --opt=0 and --opt=2
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        for opt in ["--opt=0", "--opt=2"] {
+            let elf_bin = dir.join(format!("parity_elf_{}", opt.trim_start_matches("--opt=")));
+            let eb = Command::new(&stage2)
+                .args(["build", "--backend=native", opt])
+                .arg(&src_path)
+                .args(["-o"])
+                .arg(&elf_bin)
+                .output_retry()
+                .expect("build parity ELF64");
+            assert!(
+                eb.status.success(),
+                "ELF64 {} build failed:\n{}",
+                opt,
+                String::from_utf8_lossy(&eb.stderr)
+            );
+            let erun = Command::new(&elf_bin).output_retry().expect("run parity ELF64");
+            assert!(
+                erun.status.success(),
+                "ELF64 {} run failed: {:?}",
+                opt,
+                erun.status
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&erun.stdout),
+                expected_stdout,
+                "ELF64 {} output must match C reference",
+                opt
+            );
+        }
+    }
+
+    // 3. Wasm backend at --opt=0 and --opt=2
+    for opt in ["--opt=0", "--opt=2"] {
+        let wasm_bin = dir.join(format!("parity_wasm_{}.wasm", opt.trim_start_matches("--opt=")));
+        let wb = Command::new(&stage2)
+            .args(["build", "--backend=wasm", opt])
+            .arg(&src_path)
+            .args(["-o"])
+            .arg(&wasm_bin)
+            .output_retry()
+            .expect("build parity Wasm");
+        assert!(
+            wb.status.success(),
+            "Wasm {} build failed:\n{}",
+            opt,
+            String::from_utf8_lossy(&wb.stderr)
+        );
+        let wbytes = fs::read(&wasm_bin).expect("read parity_wasm.wasm");
+        assert!(wbytes.starts_with(b"\0asm\x01\0\0\0"));
+
+        if let Ok(node_check) = Command::new("node").arg("--version").output() {
+            if node_check.status.success() {
+                let wasm_path_js = serde_json_escape(&wasm_bin.display().to_string());
+                let wasi_script = format!(
+                    r#"const fs=require('fs');
+const b=fs.readFileSync({wasm_path_js});
+if(!WebAssembly.validate(b))process.exit(2);
+(async()=>{{
+  let WASI=null;
+  try{{({{WASI}}=require('node:wasi'));}}catch{{}}
+  if(WASI){{
+    const wasi=new WASI({{version:'preview1',returnOnExit:true}});
+    const imports=typeof wasi.getImportObject==='function'?wasi.getImportObject():{{wasi_snapshot_preview1:wasi.wasiImport}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    wasi.start(instance);
+    if(!instance.exports.memory||instance.exports.memory.buffer.byteLength<=16*65536){{
+      console.error('expected memory.grow beyond 16 pages, got',instance.exports.memory&&instance.exports.memory.buffer.byteLength);
+      process.exit(5);
+    }}
+  }}else{{
+    let mem=null;
+    const imports={{wasi_snapshot_preview1:{{fd_write:(fd,iovs,iovs_len,nwritten)=>{{
+      const dv=new DataView(mem.buffer);
+      let total=0;
+      for(let i=0;i<iovs_len;i++){{
+        const ptr=dv.getUint32(iovs+i*8,true);
+        const len=dv.getUint32(iovs+i*8+4,true);
+        const bytes=new Uint8Array(mem.buffer,ptr,len);
+        if(fd===1)fs.writeSync(1,bytes);
+        else if(fd===2)fs.writeSync(2,bytes);
+        total+=len;
+      }}
+      dv.setUint32(nwritten,total,true);
+      return 0;
+    }}}}}};
+    const {{instance}}=await WebAssembly.instantiate(b,imports);
+    mem=instance.exports.memory;
+    if(!mem||typeof instance.exports._start!=='function')process.exit(3);
+    instance.exports._start();
+    if(mem.buffer.byteLength<=16*65536){{
+      console.error('expected memory.grow beyond 16 pages, got',mem.buffer.byteLength);
+      process.exit(5);
+    }}
+  }}
+}})().catch(e=>{{console.error(e);process.exit(4);}});"#
+                );
+                let wrun = Command::new("node")
+                    .args(["-e", &wasi_script])
+                    .output()
+                    .expect("run parity Wasm under WASI");
+                assert!(
+                    wrun.status.success(),
+                    "Wasm {} WASI run failed ({:?}):\n{}",
+                    opt,
+                    wrun.status.code(),
+                    String::from_utf8_lossy(&wrun.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&wrun.stdout),
+                    expected_stdout,
+                    "Wasm {} WASI output must match C reference",
+                    opt
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
