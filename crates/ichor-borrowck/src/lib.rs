@@ -282,12 +282,21 @@ struct VarInfo {
     decl_span: Span,
 }
 
+#[derive(Debug, Clone)]
+struct LoopValueFrame {
+    holder: String,
+    entry_depth: usize,
+    origins: BTreeSet<Origin>,
+    borrows: Vec<(String, ActiveBorrow)>,
+}
+
 struct BorrowChecker<'a> {
     typed: &'a TypedProgram,
     expr_types: &'a HashMap<(ModuleId, LocalExprId), Type>,
     param_modes: Option<&'a HashMap<String, Vec<ParamMode>>>,
     scopes: Vec<HashMap<String, VarInfo>>,
     concurrency_scopes: Vec<(String, usize)>,
+    loop_value_stack: Vec<Option<LoopValueFrame>>,
     provide_depth: usize,
     errors: Vec<Diagnostic>,
 }
@@ -308,6 +317,7 @@ impl<'a> BorrowChecker<'a> {
             param_modes,
             scopes: vec![HashMap::new()],
             concurrency_scopes: Vec::new(),
+            loop_value_stack: Vec::new(),
             provide_depth: 0,
             errors: Vec::new(),
         }
@@ -470,9 +480,12 @@ impl<'a> BorrowChecker<'a> {
             Type::Tuple(elems) => elems
                 .iter()
                 .any(|e| self.type_contains_ref_inner(e, visited)),
-            Type::Generic { args, .. } => args
-                .iter()
-                .any(|a| self.type_contains_ref_inner(a, visited)),
+            Type::Generic { name, args } => {
+                matches!(name.as_str(), "Iter" | "IterMut")
+                    || args
+                        .iter()
+                        .any(|a| self.type_contains_ref_inner(a, visited))
+            }
             Type::Struct(name) => {
                 if !visited.insert(name.clone()) {
                     return false;
@@ -1207,21 +1220,30 @@ impl<'a> BorrowChecker<'a> {
             }
             StmtKind::While { cond, body } => {
                 self.check_expr(cond, false);
+                self.loop_value_stack.push(None);
                 self.check_loop_fixpoint("while", stmt.span, |this, iter| {
                     if iter > 0 {
                         this.check_expr(cond, false);
                     }
                     this.check_block(body, false, None);
                 });
+                self.loop_value_stack.pop();
             }
             StmtKind::For { pat, iter, body } => {
-                let iter_origins = self.check_expr(iter, false);
+                let iter_holder = format!(
+                    "__for_iter_{}_{}_{}",
+                    self.scopes.len(),
+                    self.loop_value_stack.len(),
+                    stmt.span.start
+                );
+                let iter_origins = self.check_expr_with_holder(iter, false, Some(&iter_holder));
                 let iter_ty = self
                     .expr_types
                     .get(&iter.key())
                     .cloned()
                     .unwrap_or(Type::Unit);
                 let elem_ty = iter_elem_type(&iter_ty);
+                self.loop_value_stack.push(None);
                 self.check_loop_fixpoint("for", stmt.span, |this, _| {
                     this.scopes.push(HashMap::new());
                     let mut ref_binders = Vec::new();
@@ -1240,11 +1262,15 @@ impl<'a> BorrowChecker<'a> {
                         this.release_borrows_held_by(&vname);
                     }
                 });
+                self.loop_value_stack.pop();
+                self.release_borrows_held_by(&iter_holder);
             }
             StmtKind::Loop { body } => {
+                self.loop_value_stack.push(None);
                 self.check_loop_fixpoint("loop", stmt.span, |this, _| {
                     this.check_block(body, false, None);
                 });
+                self.loop_value_stack.pop();
             }
             StmtKind::Scope { body } => {
                 let scope_entry_depth = self.scopes.len().saturating_sub(1);
@@ -1263,7 +1289,39 @@ impl<'a> BorrowChecker<'a> {
             }
             StmtKind::BreakVal(opt_expr) => {
                 if let Some(e) = opt_expr {
-                    self.check_expr(e, false);
+                    let active_frame = self
+                        .loop_value_stack
+                        .last()
+                        .and_then(|f| f.as_ref().map(|frame| (frame.holder.clone(), frame.entry_depth)));
+                    if let Some((loop_holder, entry_depth)) = active_frame {
+                        let origins = self.check_expr_with_holder(e, false, Some(&loop_holder));
+                        let mut captured_borrows: Vec<(String, ActiveBorrow)> = Vec::new();
+                        for (scope_idx, scope) in self.scopes.iter_mut().enumerate() {
+                            for (var_name, info) in scope.iter_mut() {
+                                let mut kept = Vec::with_capacity(info.borrows.len());
+                                for b in info.borrows.drain(..) {
+                                    if b.holder.as_deref() == Some(loop_holder.as_str()) {
+                                        if scope_idx < entry_depth {
+                                            captured_borrows.push((var_name.clone(), b));
+                                        }
+                                    } else {
+                                        kept.push(b);
+                                    }
+                                }
+                                info.borrows = kept;
+                            }
+                        }
+                        if let Some(Some(frame)) = self.loop_value_stack.last_mut() {
+                            frame.origins.extend(origins);
+                            for entry in captured_borrows {
+                                if !frame.borrows.contains(&entry) {
+                                    frame.borrows.push(entry);
+                                }
+                            }
+                        }
+                    } else {
+                        self.check_expr(e, false);
+                    }
                 }
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Error => {}
@@ -1553,6 +1611,25 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    fn check_write_borrow_conflict(&mut self, root: &str, target_path: &[PlaceProj], span: Span) {
+        let err = self.find_var(root).and_then(|(_, info)| {
+            info.borrows
+                .iter()
+                .find(|b| paths_overlap(&b.path, target_path))
+                .map(|b| {
+                    Diagnostic::error(
+                        "E0307",
+                        format!("cannot mutate `{}` because it is borrowed", root),
+                        span,
+                    )
+                    .with_note("borrow occurs here", Some(b.span))
+                })
+        });
+        if let Some(e) = err {
+            self.errors.push(e);
+        }
+    }
+
     fn check_assign_target(&mut self, target: &Expr, span: Span) {
         match &target.kind {
             ExprKind::Ident(name) => {
@@ -1605,10 +1682,13 @@ impl<'a> BorrowChecker<'a> {
                     }
                     Type::Box(_) => {
                         if let Some(root) = root_place_name(inner) {
-                            if let Some((_, info)) = self.find_var(&root) {
-                                let can_mut = info.mutable
-                                    || matches!(info.ty, Type::Ref { mutable: true, .. });
-                                if !can_mut {
+                            let target_path = self.owned_place_path(target);
+                            let can_mut = self.find_var(&root).map(|(_, info)| {
+                                info.mutable
+                                    || matches!(info.ty, Type::Ref { mutable: true, .. })
+                            });
+                            match can_mut {
+                                Some(false) => {
                                     self.errors.push(Diagnostic::error(
                                         "E0302",
                                         format!(
@@ -1618,10 +1698,20 @@ impl<'a> BorrowChecker<'a> {
                                         target.span,
                                     ));
                                 }
+                                Some(true) => {
+                                    self.check_write_borrow_conflict(&root, &target_path, span);
+                                }
+                                None => {}
                             }
                         }
                         if let PlaceOrigin::Owned { root, path } = self.classify_place(target) {
                             self.restore_assigned_place(&root, &path, target.span);
+                        }
+                    }
+                    Type::Ref { mutable: true, .. } => {
+                        if let Some(root) = root_place_name(inner) {
+                            let target_path = self.owned_place_path(target);
+                            self.check_write_borrow_conflict(&root, &target_path, span);
                         }
                     }
                     _ => {}
@@ -1645,33 +1735,25 @@ impl<'a> BorrowChecker<'a> {
                         target.span,
                     ));
                 } else if let Some(root) = root_place_name(base) {
-                    if !matches!(base_ty, Type::Ref { mutable: true, .. }) {
-                        let target_path = self.owned_place_path(target);
-                        if let Some((_, info)) = self.find_var(&root) {
-                            if !info.mutable {
-                                self.errors.push(Diagnostic::error(
-                                    "E0302",
-                                    format!("cannot mutate immutable variable `{}`", root),
-                                    target.span,
-                                ));
-                            } else if let Some(b) = info
-                                .borrows
-                                .iter()
-                                .find(|b| paths_overlap(&b.path, &target_path))
-                            {
-                                self.errors.push(
-                                    Diagnostic::error(
-                                        "E0307",
-                                        format!(
-                                            "cannot mutate `{}` because it is borrowed",
-                                            root
-                                        ),
-                                        span,
-                                    )
-                                    .with_note("borrow occurs here", Some(b.span)),
-                                );
-                            }
+                    let target_path = self.owned_place_path(target);
+                    let is_mut_ref_base = matches!(base_ty, Type::Ref { mutable: true, .. });
+                    let can_mut = self.find_var(&root).map(|(_, info)| {
+                        is_mut_ref_base
+                            || info.mutable
+                            || matches!(info.ty, Type::Ref { mutable: true, .. })
+                    });
+                    match can_mut {
+                        Some(false) => {
+                            self.errors.push(Diagnostic::error(
+                                "E0302",
+                                format!("cannot mutate immutable variable `{}`", root),
+                                target.span,
+                            ));
                         }
+                        Some(true) => {
+                            self.check_write_borrow_conflict(&root, &target_path, span);
+                        }
+                        None => {}
                     }
                 }
                 if matches!(
@@ -2276,19 +2358,48 @@ impl<'a> BorrowChecker<'a> {
             .expr_types
             .get(&expr.key())
             .is_some_and(|t| self.type_contains_ref(t));
+        let mutates_receiver = matches!(
+            method,
+            "iter_mut"
+                | "get_mut"
+                | "push"
+                | "pop"
+                | "retain"
+                | "insert"
+                | "remove"
+                | "clear"
+                | "push_str"
+                | "push_char"
+                | "set"
+                | "extend"
+                | "append"
+                | "truncate"
+                | "reverse"
+                | "sort"
+                | "swap_remove"
+        );
         let mut temp_holders: Vec<(String, bool)> = Vec::new();
         let mut returned_origins = BTreeSet::new();
 
         if returns_ref && !consumes {
             let recv_h = format!("__method_recv_{}", expr.id);
+            let borrow_kind = if mutates_receiver {
+                BorrowKind::Mut
+            } else {
+                BorrowKind::Shared
+            };
             if let Some(name) = root_place_name(receiver) {
                 returned_origins.extend(self.origins_for_place_borrow(&name));
                 let path = self.owned_place_path(receiver);
                 self.record_borrow(
                     &name,
                     &path,
-                    None,
-                    BorrowKind::Shared,
+                    if borrow_kind == BorrowKind::Mut {
+                        Some(receiver)
+                    } else {
+                        None
+                    },
+                    borrow_kind,
                     Some(recv_h.clone()),
                     expr.span,
                 );
@@ -2297,6 +2408,22 @@ impl<'a> BorrowChecker<'a> {
                 let recv_origins = self.check_expr_with_holder(receiver, true, Some(&recv_h));
                 returned_origins.extend(recv_origins);
                 temp_holders.push((recv_h, true));
+            }
+        } else if mutates_receiver && !consumes {
+            let recv_h = format!("__method_recv_{}", expr.id);
+            if let Some(name) = root_place_name(receiver) {
+                let path = self.owned_place_path(receiver);
+                self.record_borrow(
+                    &name,
+                    &path,
+                    Some(receiver),
+                    BorrowKind::Mut,
+                    Some(recv_h.clone()),
+                    expr.span,
+                );
+                temp_holders.push((recv_h, false));
+            } else {
+                self.check_expr(receiver, true);
             }
         } else {
             self.check_expr(receiver, !consumes);
@@ -3744,10 +3871,34 @@ impl<'a> BorrowChecker<'a> {
                 origins
             }
             ExprKind::LoopExpr(body) => {
+                let loop_holder =
+                    format!("__loop_val_{}_{}", expr.id, self.loop_value_stack.len());
+                let entry_depth = self.scopes.len();
+                self.loop_value_stack.push(Some(LoopValueFrame {
+                    holder: loop_holder,
+                    entry_depth,
+                    origins: BTreeSet::new(),
+                    borrows: Vec::new(),
+                }));
                 self.check_loop_fixpoint("loop", expr.span, |this, _| {
                     this.check_block(body, false, None);
                 });
-                BTreeSet::new()
+                let frame = self.loop_value_stack.pop().flatten();
+                if let Some(frame) = frame {
+                    if let Some(outer_holder) = holder {
+                        for (var_name, mut borrow) in frame.borrows {
+                            borrow.holder = Some(outer_holder.to_string());
+                            if let Some(info) = self.find_var_mut(&var_name) {
+                                if !info.borrows.contains(&borrow) {
+                                    info.borrows.push(borrow);
+                                }
+                            }
+                        }
+                    }
+                    frame.origins
+                } else {
+                    BTreeSet::new()
+                }
             }
             ExprKind::TryCatch {
                 try_block,
@@ -6870,6 +7021,661 @@ mod tests {
         assert!(
             errs.iter().any(|d| d.code == "E0313"),
             "expected E0313 for moving non-Copy payload out of &mut Enum, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn indirect_write_box_and_mut_ref_and_field_reject_e0307_and_allow_after_nll() {
+        let box_i64 = Type::Box(Box::new(Type::I64));
+        let ref_i64 = Type::Ref {
+            mutable: false,
+            inner: Box::new(Type::I64),
+        };
+        let mut_ref_i64 = Type::Ref {
+            mutable: true,
+            inner: Box::new(Type::I64),
+        };
+        let point_ty = Type::Struct("Point".into());
+        let box_point = Type::Box(Box::new(point_ty.clone()));
+        let mut_ref_point = Type::Ref {
+            mutable: true,
+            inner: Box::new(point_ty.clone()),
+        };
+
+        // 1. Probe 3A: `*b = 2` while `r = &*b` is live -> E0307
+        let mut t3a = empty_typed();
+        register_fn_sig(&mut t3a, "p3a", vec![("b", true, box_i64.clone())]);
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), box_i64.clone());
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::I64);
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), ref_i64.clone());
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), box_i64.clone());
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::I64);
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::I64);
+        t3a.expr_types.insert((ModuleId::ROOT, LocalExprId(7)), ref_i64.clone());
+
+        let f3a = mk_fn(
+            "p3a",
+            vec![mk_param_ast("b", true)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "r".into(),
+                        mutable: false,
+                        ty: None,
+                        init: mk_expr(
+                            3,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    2,
+                                    ExprKind::Deref(Box::new(mk_expr(
+                                        1,
+                                        ExprKind::Ident("b".into()),
+                                        Span::new(10, 11),
+                                    ))),
+                                    Span::new(9, 11),
+                                )),
+                            },
+                            Span::new(8, 11),
+                        ),
+                    },
+                    span: Span::new(0, 12),
+                },
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(
+                            5,
+                            ExprKind::Deref(Box::new(mk_expr(
+                                4,
+                                ExprKind::Ident("b".into()),
+                                Span::new(21, 22),
+                            ))),
+                            Span::new(20, 22),
+                        ),
+                        value: mk_expr(6, ExprKind::IntLit(2), Span::new(25, 26)),
+                    },
+                    span: Span::new(20, 27),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        7,
+                        ExprKind::Ident("r".into()),
+                        Span::new(30, 31),
+                    )),
+                    span: Span::new(30, 32),
+                },
+            ],
+            None,
+        );
+        let e3a = check_single_fn_borrows(&f3a, &t3a);
+        assert!(
+            e3a.iter().any(|d| d.code == "E0307"),
+            "expected E0307 for *b = 2 while &*b is live, got: {:?}",
+            e3a
+        );
+
+        // Valid NLL control: use `r` before `*b = 2` -> OK
+        let f3a_ok = mk_fn(
+            "p3a",
+            vec![mk_param_ast("b", true)],
+            vec![
+                f3a.body.stmts[0].clone(),
+                f3a.body.stmts[2].clone(),
+                f3a.body.stmts[1].clone(),
+            ],
+            None,
+        );
+        let e3a_ok = check_single_fn_borrows(&f3a_ok, &t3a);
+        assert!(
+            e3a_ok.is_empty(),
+            "expected *b = 2 after &*b expires to pass, got: {:?}",
+            e3a_ok
+        );
+
+        // 2. Probe 3B: `*r = 2` while `s = &*r` is live -> E0307
+        let mut t3b = empty_typed();
+        register_fn_sig(&mut t3b, "p3b", vec![("r", false, mut_ref_i64.clone())]);
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), mut_ref_i64.clone());
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::I64);
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), ref_i64.clone());
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), mut_ref_i64.clone());
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::I64);
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::I64);
+        t3b.expr_types.insert((ModuleId::ROOT, LocalExprId(7)), ref_i64.clone());
+
+        let f3b = mk_fn(
+            "p3b",
+            vec![mk_param_ast("r", false)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "s".into(),
+                        mutable: false,
+                        ty: None,
+                        init: mk_expr(
+                            3,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    2,
+                                    ExprKind::Deref(Box::new(mk_expr(
+                                        1,
+                                        ExprKind::Ident("r".into()),
+                                        Span::new(10, 11),
+                                    ))),
+                                    Span::new(9, 11),
+                                )),
+                            },
+                            Span::new(8, 11),
+                        ),
+                    },
+                    span: Span::new(0, 12),
+                },
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(
+                            5,
+                            ExprKind::Deref(Box::new(mk_expr(
+                                4,
+                                ExprKind::Ident("r".into()),
+                                Span::new(21, 22),
+                            ))),
+                            Span::new(20, 22),
+                        ),
+                        value: mk_expr(6, ExprKind::IntLit(2), Span::new(25, 26)),
+                    },
+                    span: Span::new(20, 27),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        7,
+                        ExprKind::Ident("s".into()),
+                        Span::new(30, 31),
+                    )),
+                    span: Span::new(30, 32),
+                },
+            ],
+            None,
+        );
+        let e3b = check_single_fn_borrows(&f3b, &t3b);
+        assert!(
+            e3b.iter().any(|d| d.code == "E0307"),
+            "expected E0307 for *r = 2 while &*r is live, got: {:?}",
+            e3b
+        );
+
+        // 3. Probe 3C: `r.x = 2` while `s = &r.x` is live -> E0307
+        let mut t3c = empty_typed();
+        register_fn_sig(&mut t3c, "p3c", vec![("r", false, mut_ref_point.clone())]);
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), mut_ref_point.clone());
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::I64);
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), ref_i64.clone());
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), mut_ref_point.clone());
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::I64);
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::I64);
+        t3c.expr_types.insert((ModuleId::ROOT, LocalExprId(7)), ref_i64.clone());
+
+        let f3c = mk_fn(
+            "p3c",
+            vec![mk_param_ast("r", false)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "s".into(),
+                        mutable: false,
+                        ty: None,
+                        init: mk_expr(
+                            3,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    2,
+                                    ExprKind::FieldAccess {
+                                        base: Box::new(mk_expr(
+                                            1,
+                                            ExprKind::Ident("r".into()),
+                                            Span::new(10, 11),
+                                        )),
+                                        field: "x".into(),
+                                    },
+                                    Span::new(10, 13),
+                                )),
+                            },
+                            Span::new(9, 13),
+                        ),
+                    },
+                    span: Span::new(0, 14),
+                },
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(
+                            5,
+                            ExprKind::FieldAccess {
+                                base: Box::new(mk_expr(
+                                    4,
+                                    ExprKind::Ident("r".into()),
+                                    Span::new(20, 21),
+                                )),
+                                field: "x".into(),
+                            },
+                            Span::new(20, 23),
+                        ),
+                        value: mk_expr(6, ExprKind::IntLit(2), Span::new(26, 27)),
+                    },
+                    span: Span::new(20, 28),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        7,
+                        ExprKind::Ident("s".into()),
+                        Span::new(30, 31),
+                    )),
+                    span: Span::new(30, 32),
+                },
+            ],
+            None,
+        );
+        let e3c = check_single_fn_borrows(&f3c, &t3c);
+        assert!(
+            e3c.iter().any(|d| d.code == "E0307"),
+            "expected E0307 for r.x = 2 while &r.x is live, got: {:?}",
+            e3c
+        );
+
+        // 4. Disjoint Box<Point> field write: `(*b).y = 2` while `s = &(*b).x` is live -> OK
+        let mut tdisj = empty_typed();
+        register_fn_sig(&mut tdisj, "disj", vec![("b", true, box_point.clone())]);
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), box_point.clone());
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), point_ty.clone());
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), Type::I64);
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), ref_i64.clone());
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), box_point.clone());
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(6)), point_ty.clone());
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(7)), Type::I64);
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(8)), Type::I64);
+        tdisj.expr_types.insert((ModuleId::ROOT, LocalExprId(9)), ref_i64.clone());
+
+        let fdisj = mk_fn(
+            "disj",
+            vec![mk_param_ast("b", true)],
+            vec![
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "s".into(),
+                        mutable: false,
+                        ty: None,
+                        init: mk_expr(
+                            4,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    3,
+                                    ExprKind::FieldAccess {
+                                        base: Box::new(mk_expr(
+                                            2,
+                                            ExprKind::Deref(Box::new(mk_expr(
+                                                1,
+                                                ExprKind::Ident("b".into()),
+                                                Span::new(10, 11),
+                                            ))),
+                                            Span::new(9, 11),
+                                        )),
+                                        field: "x".into(),
+                                    },
+                                    Span::new(9, 13),
+                                )),
+                            },
+                            Span::new(8, 13),
+                        ),
+                    },
+                    span: Span::new(0, 14),
+                },
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(
+                            7,
+                            ExprKind::FieldAccess {
+                                base: Box::new(mk_expr(
+                                    6,
+                                    ExprKind::Deref(Box::new(mk_expr(
+                                        5,
+                                        ExprKind::Ident("b".into()),
+                                        Span::new(21, 22),
+                                    ))),
+                                    Span::new(20, 22),
+                                )),
+                                field: "y".into(),
+                            },
+                            Span::new(20, 24),
+                        ),
+                        value: mk_expr(8, ExprKind::IntLit(2), Span::new(27, 28)),
+                    },
+                    span: Span::new(20, 29),
+                },
+                Stmt {
+                    kind: StmtKind::Expr(mk_expr(
+                        9,
+                        ExprKind::Ident("s".into()),
+                        Span::new(30, 31),
+                    )),
+                    span: Span::new(30, 32),
+                },
+            ],
+            None,
+        );
+        let edisj = check_single_fn_borrows(&fdisj, &tdisj);
+        assert!(
+            edisj.is_empty(),
+            "expected disjoint Box<Point> field write to pass, got: {:?}",
+            edisj
+        );
+    }
+
+    #[test]
+    fn loop_expr_break_val_propagates_origins_e0310_and_isolates_nested_loops() {
+        let ref_i64 = Type::Ref {
+            mutable: false,
+            inner: Box::new(Type::I64),
+        };
+
+        // 1. Probe 5A: `r = loop { let inner = 42; break &inner; }` -> E0310
+        let mut typed = empty_typed();
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), Type::I64);
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), Type::I64);
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), ref_i64.clone());
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), ref_i64.clone());
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::I64);
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(6)), Type::I64);
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(7)), ref_i64.clone());
+        typed.expr_types.insert((ModuleId::ROOT, LocalExprId(8)), ref_i64.clone());
+
+        let bad_fn = mk_fn(
+            "bad_loop_escape",
+            vec![],
+            vec![
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "outer".into(),
+                        mutable: true,
+                        ty: None,
+                        init: mk_expr(1, ExprKind::IntLit(1), Span::new(10, 11)),
+                    },
+                    span: Span::new(0, 12),
+                },
+                Stmt {
+                    kind: StmtKind::Let {
+                        name: "r".into(),
+                        mutable: true,
+                        ty: None,
+                        init: mk_expr(
+                            3,
+                            ExprKind::Borrow {
+                                mutable: false,
+                                expr: Box::new(mk_expr(
+                                    2,
+                                    ExprKind::Ident("outer".into()),
+                                    Span::new(21, 26),
+                                )),
+                            },
+                            Span::new(20, 26),
+                        ),
+                    },
+                    span: Span::new(15, 27),
+                },
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(4, ExprKind::Ident("r".into()), Span::new(30, 31)),
+                        value: mk_expr(
+                            8,
+                            ExprKind::LoopExpr(Block {
+                                stmts: vec![
+                                    Stmt {
+                                        kind: StmtKind::Let {
+                                            name: "inner".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            init: mk_expr(
+                                                5,
+                                                ExprKind::IntLit(42),
+                                                Span::new(45, 47),
+                                            ),
+                                        },
+                                        span: Span::new(35, 48),
+                                    },
+                                    Stmt {
+                                        kind: StmtKind::BreakVal(Some(mk_expr(
+                                            7,
+                                            ExprKind::Borrow {
+                                                mutable: false,
+                                                expr: Box::new(mk_expr(
+                                                    6,
+                                                    ExprKind::Ident("inner".into()),
+                                                    Span::new(56, 61),
+                                                )),
+                                            },
+                                            Span::new(55, 61),
+                                        ))),
+                                        span: Span::new(50, 62),
+                                    },
+                                ],
+                                tail_expr: None,
+                                span: Span::new(33, 65),
+                            }),
+                            Span::new(33, 65),
+                        ),
+                    },
+                    span: Span::new(30, 66),
+                },
+            ],
+            None,
+        );
+        let bad_errs = check_single_fn_borrows(&bad_fn, &typed);
+        assert!(
+            bad_errs.iter().any(|d| d.code == "E0310"),
+            "expected E0310 for escaping &inner from LoopExpr, got: {:?}",
+            bad_errs
+        );
+
+        // 2. Nested StmtKind::Loop inside LoopExpr does not leak &inner into outer LoopExpr
+        let mut tnested = typed.clone();
+        tnested.expr_types.insert((ModuleId::ROOT, LocalExprId(9)), Type::I64);
+        tnested.expr_types.insert((ModuleId::ROOT, LocalExprId(10)), ref_i64.clone());
+        let nested_ok_fn = mk_fn(
+            "nested_loop_isolated",
+            vec![],
+            vec![
+                bad_fn.body.stmts[0].clone(),
+                bad_fn.body.stmts[1].clone(),
+                Stmt {
+                    kind: StmtKind::Assign {
+                        target: mk_expr(4, ExprKind::Ident("r".into()), Span::new(30, 31)),
+                        value: mk_expr(
+                            8,
+                            ExprKind::LoopExpr(Block {
+                                stmts: vec![
+                                    Stmt {
+                                        kind: StmtKind::Let {
+                                            name: "inner".into(),
+                                            mutable: false,
+                                            ty: None,
+                                            init: mk_expr(
+                                                5,
+                                                ExprKind::IntLit(42),
+                                                Span::new(45, 47),
+                                            ),
+                                        },
+                                        span: Span::new(35, 48),
+                                    },
+                                    Stmt {
+                                        kind: StmtKind::Loop {
+                                            body: Block {
+                                                stmts: vec![Stmt {
+                                                    kind: StmtKind::BreakVal(Some(mk_expr(
+                                                        7,
+                                                        ExprKind::Borrow {
+                                                            mutable: false,
+                                                            expr: Box::new(mk_expr(
+                                                                6,
+                                                                ExprKind::Ident("inner".into()),
+                                                                Span::new(56, 61),
+                                                            )),
+                                                        },
+                                                        Span::new(55, 61),
+                                                    ))),
+                                                    span: Span::new(50, 62),
+                                                }],
+                                                tail_expr: None,
+                                                span: Span::new(49, 63),
+                                            },
+                                        },
+                                        span: Span::new(49, 63),
+                                    },
+                                    Stmt {
+                                        kind: StmtKind::BreakVal(Some(mk_expr(
+                                            10,
+                                            ExprKind::Borrow {
+                                                mutable: false,
+                                                expr: Box::new(mk_expr(
+                                                    9,
+                                                    ExprKind::Ident("outer".into()),
+                                                    Span::new(71, 76),
+                                                )),
+                                            },
+                                            Span::new(70, 76),
+                                        ))),
+                                        span: Span::new(65, 77),
+                                    },
+                                ],
+                                tail_expr: None,
+                                span: Span::new(33, 80),
+                            }),
+                            Span::new(33, 80),
+                        ),
+                    },
+                    span: Span::new(30, 81),
+                },
+            ],
+            None,
+        );
+        let nested_errs = check_single_fn_borrows(&nested_ok_fn, &tnested);
+        assert!(
+            nested_errs.is_empty(),
+            "expected nested StmtKind::Loop break not to leak into outer LoopExpr, got: {:?}",
+            nested_errs
+        );
+    }
+
+    #[test]
+    fn for_loop_iter_and_iter_mut_hold_collection_borrow_and_release_after_loop() {
+        let vec_i64 = Type::Generic {
+            name: "Vec".into(),
+            args: vec![Type::I64],
+        };
+        let iter_i64 = Type::Generic {
+            name: "Iter".into(),
+            args: vec![Type::I64],
+        };
+        let iter_mut_i64 = Type::Generic {
+            name: "IterMut".into(),
+            args: vec![Type::I64],
+        };
+
+        let make_for_fn = |iter_method: &str, iter_ty: Type, push_inside: bool| {
+            let mut typed = empty_typed();
+            register_fn_sig(&mut typed, "test_for", vec![("v", true, vec_i64.clone())]);
+            typed.expr_types.insert((ModuleId::ROOT, LocalExprId(1)), vec_i64.clone());
+            typed.expr_types.insert((ModuleId::ROOT, LocalExprId(2)), iter_ty);
+            typed.expr_types.insert((ModuleId::ROOT, LocalExprId(3)), vec_i64.clone());
+            typed.expr_types.insert((ModuleId::ROOT, LocalExprId(4)), Type::I64);
+            typed.expr_types.insert((ModuleId::ROOT, LocalExprId(5)), Type::Unit);
+
+            let push_stmt = Stmt {
+                kind: StmtKind::Expr(mk_expr(
+                    5,
+                    ExprKind::MethodCall {
+                        receiver: Box::new(mk_expr(
+                            3,
+                            ExprKind::Ident("v".into()),
+                            Span::new(30, 31),
+                        )),
+                        method: "push".into(),
+                        args: vec![mk_expr(4, ExprKind::IntLit(2), Span::new(37, 38))],
+                    },
+                    Span::new(30, 39),
+                )),
+                span: Span::new(30, 40),
+            };
+
+            let for_stmt = Stmt {
+                kind: StmtKind::For {
+                    pat: Pattern {
+                        kind: PatternKind::Binding {
+                            name: "x".into(),
+                            mutable: false,
+                        },
+                        span: Span::new(5, 6),
+                    },
+                    iter: mk_expr(
+                        2,
+                        ExprKind::MethodCall {
+                            receiver: Box::new(mk_expr(
+                                1,
+                                ExprKind::Ident("v".into()),
+                                Span::new(10, 11),
+                            )),
+                            method: iter_method.into(),
+                            args: vec![],
+                        },
+                        Span::new(10, 20),
+                    ),
+                    body: Block {
+                        stmts: if push_inside {
+                            vec![push_stmt.clone()]
+                        } else {
+                            vec![]
+                        },
+                        tail_expr: None,
+                        span: Span::new(22, 45),
+                    },
+                },
+                span: Span::new(0, 45),
+            };
+
+            let mut stmts = vec![for_stmt];
+            if !push_inside {
+                stmts.push(push_stmt);
+            }
+
+            let f = mk_fn("test_for", vec![mk_param_ast("v", true)], stmts, None);
+            check_single_fn_borrows(&f, &typed)
+        };
+
+        let iter_bad = make_for_fn("iter", iter_i64.clone(), true);
+        assert!(
+            iter_bad.iter().any(|d| d.code == "E0305"),
+            "expected E0305 for v.push(2) inside for x in v.iter(), got: {:?}",
+            iter_bad
+        );
+
+        let iter_mut_bad = make_for_fn("iter_mut", iter_mut_i64.clone(), true);
+        assert!(
+            iter_mut_bad.iter().any(|d| d.code == "E0305"),
+            "expected E0305 for v.push(2) inside for x in v.iter_mut(), got: {:?}",
+            iter_mut_bad
+        );
+
+        let iter_ok = make_for_fn("iter", iter_i64, false);
+        assert!(
+            iter_ok.is_empty(),
+            "expected v.push(2) after for x in v.iter() exits to pass, got: {:?}",
+            iter_ok
+        );
+
+        let iter_mut_ok = make_for_fn("iter_mut", iter_mut_i64, false);
+        assert!(
+            iter_mut_ok.is_empty(),
+            "expected v.push(2) after for x in v.iter_mut() exits to pass, got: {:?}",
+            iter_mut_ok
         );
     }
 }
