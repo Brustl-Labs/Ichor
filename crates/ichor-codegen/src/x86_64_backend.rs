@@ -1433,7 +1433,10 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
     let mut uses_div = false;
     let mut uses_rcx_special = false; // variable shift or rep movsb/stos*
     let mut uses_rep_string = false; // rep movsb/stos* clobbers rdi/rsi/rcx
-    let mut local_reads = vec![0usize; n_locals];
+    let mut is_param = vec![false; n_locals];
+    for &pid in &func.params {
+        is_param[pid] = true;
+    }
 
     let local_sizes: Vec<usize> = func
         .locals
@@ -1463,90 +1466,121 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
         }
     }
 
-    let mut weights = vec![0u64; n_locals];
-    // Track per-local block usage to determine if a local is live across any call
-    let mut local_blocks: Vec<Option<Option<BlockId>>> = vec![None; n_locals]; // None=unused, Some(Some(bb))=single bb, Some(None)=multi bb
-    let mut mark_bb = |lid: LocalId, bbid: BlockId| {
-        local_blocks[lid] = match local_blocks[lid] {
-            None => Some(Some(bbid)),
-            Some(Some(prev)) if prev == bbid => Some(Some(bbid)),
-            _ => Some(None),
-        };
-    };
+    struct LocalScanState {
+        weights: Vec<u64>,
+        reads: Vec<usize>,
+        // None=unused, Some(Some(bb))=single bb, Some(None)=multi bb
+        local_blocks: Vec<Option<Option<BlockId>>>,
+        first_pos: Vec<Option<usize>>,
+        last_pos: Vec<Option<usize>>,
+        read_after_alloc: Vec<bool>,
+    }
 
-    fn bump_place(
-        place: &Place,
-        w: u64,
-        bbid: BlockId,
-        weights: &mut [u64],
-        reads: &mut [usize],
-        local_blocks: &mut [Option<Option<BlockId>>],
-        is_write: bool,
-    ) {
-        let mut mark = |lid: LocalId| {
-            local_blocks[lid] = match local_blocks[lid] {
+    impl LocalScanState {
+        fn new(n_locals: usize) -> Self {
+            Self {
+                weights: vec![0u64; n_locals],
+                reads: vec![0usize; n_locals],
+                local_blocks: vec![None; n_locals],
+                first_pos: vec![None; n_locals],
+                last_pos: vec![None; n_locals],
+                read_after_alloc: vec![false; n_locals],
+            }
+        }
+
+        fn mark_bb(&mut self, lid: LocalId, bbid: BlockId) {
+            self.local_blocks[lid] = match self.local_blocks[lid] {
                 None => Some(Some(bbid)),
                 Some(Some(prev)) if prev == bbid => Some(Some(bbid)),
                 _ => Some(None),
             };
-        };
-        match place {
-            Place::Local(lid) => {
-                weights[*lid] = weights[*lid].saturating_add(w);
-                mark(*lid);
-                if !is_write {
-                    reads[*lid] += 1;
+        }
+
+        fn record_use(
+            &mut self,
+            lid: LocalId,
+            w: u64,
+            bbid: BlockId,
+            pos: usize,
+            is_read: bool,
+            is_box_new_val: bool,
+        ) {
+            self.weights[lid] = self.weights[lid].saturating_add(w);
+            self.mark_bb(lid, bbid);
+            if self.first_pos[lid].is_none() {
+                self.first_pos[lid] = Some(pos);
+            }
+            self.last_pos[lid] = Some(pos);
+            if is_read {
+                self.reads[lid] += 1;
+            }
+            if is_box_new_val {
+                // `BoxNew` calls `__ichor_alloc` BEFORE reading `value`,
+                // so `value` must survive across the allocation call.
+                self.read_after_alloc[lid] = true;
+            }
+        }
+
+        fn bump_place(
+            &mut self,
+            place: &Place,
+            w: u64,
+            bbid: BlockId,
+            pos: usize,
+            is_write: bool,
+            is_box_new_val: bool,
+        ) {
+            match place {
+                Place::Local(lid) => {
+                    self.record_use(*lid, w, bbid, pos, !is_write, is_box_new_val);
+                }
+                Place::Static(_) => {}
+                Place::Deref(lid) => {
+                    self.record_use(*lid, w, bbid, pos, true, is_box_new_val);
+                }
+                Place::Field { base, .. } => {
+                    self.bump_place(base, w, bbid, pos, is_write, is_box_new_val);
+                }
+                Place::Index { base, index, .. } => {
+                    self.bump_place(base, w, bbid, pos, is_write, is_box_new_val);
+                    self.bump_operand(index, w, bbid, pos, is_box_new_val);
                 }
             }
-            Place::Static(_) => {}
-            Place::Deref(lid) => {
-                weights[*lid] = weights[*lid].saturating_add(w);
-                mark(*lid);
-                reads[*lid] += 1;
-            }
-            Place::Field { base, .. } => {
-                bump_place(base, w, bbid, weights, reads, local_blocks, is_write)
-            }
-            Place::Index { base, index, .. } => {
-                bump_place(base, w, bbid, weights, reads, local_blocks, is_write);
-                bump_operand(index, w, bbid, weights, reads, local_blocks);
+        }
+
+        fn bump_operand(
+            &mut self,
+            op: &Operand,
+            w: u64,
+            bbid: BlockId,
+            pos: usize,
+            is_box_new_val: bool,
+        ) {
+            match op {
+                Operand::Copy(p) => self.bump_place(p, w, bbid, pos, false, is_box_new_val),
+                Operand::Move(lid) => {
+                    self.record_use(*lid, w, bbid, pos, true, is_box_new_val);
+                }
+                _ => {}
             }
         }
     }
 
-    fn bump_operand(
-        op: &Operand,
-        w: u64,
-        bbid: BlockId,
-        weights: &mut [u64],
-        reads: &mut [usize],
-        local_blocks: &mut [Option<Option<BlockId>>],
-    ) {
-        match op {
-            Operand::Copy(p) => bump_place(p, w, bbid, weights, reads, local_blocks, false),
-            Operand::Move(lid) => {
-                weights[*lid] = weights[*lid].saturating_add(w);
-                local_blocks[*lid] = match local_blocks[*lid] {
-                    None => Some(Some(bbid)),
-                    Some(Some(prev)) if prev == bbid => Some(Some(bbid)),
-                    _ => Some(None),
-                };
-                reads[*lid] += 1;
-            }
-            _ => {}
-        }
-    }
+    let mut scan = LocalScanState::new(n_locals);
+    let mut block_calls: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
 
     for &pid in &func.params {
-        mark_bb(pid, 0);
+        scan.mark_bb(pid, 0);
     }
 
     for bb in &func.blocks {
         let w = block_weight[bb.id];
-        for stmt in &bb.stmts {
+        let calls = &mut block_calls[bb.id];
+        for (stmt_idx, stmt) in bb.stmts.iter().enumerate() {
             match stmt {
                 MirStmt::Drop { place, ty, .. } => {
                     is_leaf = false;
+                    calls.push(stmt_idx);
                     max_call_args = max_call_args.max(1);
                     if !matches!(place, Place::Local(_))
                         || matches!(ty, Type::Struct(_) | Type::Array { .. })
@@ -1555,59 +1589,35 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
                             addr_taken[root_lid] = true;
                         }
                     }
-                    bump_place(
-                        place,
-                        w,
-                        bb.id,
-                        &mut weights,
-                        &mut local_reads,
-                        &mut local_blocks,
-                        false,
-                    );
+                    scan.bump_place(place, w, bb.id, stmt_idx, false, false);
                 }
                 MirStmt::Call { dest, args, .. } => {
                     is_leaf = false;
+                    calls.push(stmt_idx);
                     max_call_args = max_call_args.max(args.len().min(6));
                     for a in args {
-                        bump_operand(a, w, bb.id, &mut weights, &mut local_reads, &mut local_blocks);
+                        scan.bump_operand(a, w, bb.id, stmt_idx, false);
                     }
                     if let Some(d) = dest {
-                        weights[*d] = weights[*d].saturating_add(w);
-                        local_blocks[*d] = match local_blocks[*d] {
-                            None => Some(Some(bb.id)),
-                            Some(Some(prev)) if prev == bb.id => Some(Some(bb.id)),
-                            _ => Some(None),
-                        };
+                        scan.record_use(*d, w, bb.id, stmt_idx, false, false);
                     }
                 }
                 MirStmt::CallIndirect {
                     dest, callee, args, ..
                 } => {
                     is_leaf = false;
+                    calls.push(stmt_idx);
                     max_call_args = max_call_args.max(args.len().min(6));
-                    bump_operand(callee, w, bb.id, &mut weights, &mut local_reads, &mut local_blocks);
+                    scan.bump_operand(callee, w, bb.id, stmt_idx, false);
                     for a in args {
-                        bump_operand(a, w, bb.id, &mut weights, &mut local_reads, &mut local_blocks);
+                        scan.bump_operand(a, w, bb.id, stmt_idx, false);
                     }
                     if let Some(d) = dest {
-                        weights[*d] = weights[*d].saturating_add(w);
-                        local_blocks[*d] = match local_blocks[*d] {
-                            None => Some(Some(bb.id)),
-                            Some(Some(prev)) if prev == bb.id => Some(Some(bb.id)),
-                            _ => Some(None),
-                        };
+                        scan.record_use(*d, w, bb.id, stmt_idx, false, false);
                     }
                 }
                 MirStmt::Assign(place, rval) => {
-                    bump_place(
-                        place,
-                        w,
-                        bb.id,
-                        &mut weights,
-                        &mut local_reads,
-                        &mut local_blocks,
-                        true,
-                    );
+                    scan.bump_place(place, w, bb.id, stmt_idx, true, false);
                     match rval {
                         Rvalue::Use(op) | Rvalue::Unary(_, op) | Rvalue::Cast(op, _) => {
                             if let Some(pty) = place_type(place, func, ctx.layouts) {
@@ -1622,42 +1632,22 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
                                     uses_rep_string = true;
                                 }
                             }
-                            bump_operand(
-                                op,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                            );
+                            scan.bump_operand(op, w, bb.id, stmt_idx, false);
                         }
                         Rvalue::BoxNew { value, inner_ty } => {
                             is_leaf = false;
+                            calls.push(stmt_idx);
                             max_call_args = max_call_args.max(1);
                             if is_aggregate_ty(inner_ty) {
                                 uses_rcx_special = true;
                                 uses_rep_string = true;
                             }
-                            bump_operand(
-                                value,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                            );
+                            scan.bump_operand(value, w, bb.id, stmt_idx, true);
                         }
                         Rvalue::ArrayRepeat { value, .. } => {
                             uses_rcx_special = true;
                             uses_rep_string = true;
-                            bump_operand(
-                                value,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                            );
+                            scan.bump_operand(value, w, bb.id, stmt_idx, false);
                         }
                         Rvalue::Binary(op, l, r) => {
                             if matches!(op, BinaryOp::Div | BinaryOp::Rem)
@@ -1670,36 +1660,14 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
                             {
                                 uses_rcx_special = true;
                             }
-                            bump_operand(
-                                l,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                            );
-                            bump_operand(
-                                r,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                            );
+                            scan.bump_operand(l, w, bb.id, stmt_idx, false);
+                            scan.bump_operand(r, w, bb.id, stmt_idx, false);
                         }
                         Rvalue::Ref { place: rp, .. } => {
                             if let Some(root) = direct_addr_taken_local(rp) {
                                 addr_taken[root] = true;
                             }
-                            bump_place(
-                                rp,
-                                w,
-                                bb.id,
-                                &mut weights,
-                                &mut local_reads,
-                                &mut local_blocks,
-                                false,
-                            );
+                            scan.bump_place(rp, w, bb.id, stmt_idx, false, false);
                         }
                         Rvalue::StructInit { name, fields } => {
                             for (fname, fop) in fields {
@@ -1709,68 +1677,43 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
                                         uses_rep_string = true;
                                     }
                                 }
-                                bump_operand(
-                                    fop,
-                                    w,
-                                    bb.id,
-                                    &mut weights,
-                                    &mut local_reads,
-                                    &mut local_blocks,
-                                );
+                                scan.bump_operand(fop, w, bb.id, stmt_idx, false);
                             }
                         }
                         Rvalue::ArrayInit { elems, .. } => {
                             for e in elems {
-                                bump_operand(
-                                    e,
-                                    w,
-                                    bb.id,
-                                    &mut weights,
-                                    &mut local_reads,
-                                    &mut local_blocks,
-                                );
+                                scan.bump_operand(e, w, bb.id, stmt_idx, false);
                             }
                         }
                         Rvalue::SimdOp { .. } => {}
                     }
                 }
                 MirStmt::BoundsCheck { index, .. } => {
-                    bump_operand(
-                        index,
-                        w,
-                        bb.id,
-                        &mut weights,
-                        &mut local_reads,
-                        &mut local_blocks,
-                    );
+                    scan.bump_operand(index, w, bb.id, stmt_idx, false);
                 }
                 MirStmt::SimdStore { .. } => {}
             }
         }
+        let term_pos = bb.stmts.len();
         match &bb.terminator {
             Terminator::Branch { cond, .. } => {
-                bump_operand(
-                    cond,
-                    w,
-                    bb.id,
-                    &mut weights,
-                    &mut local_reads,
-                    &mut local_blocks,
-                );
+                scan.bump_operand(cond, w, bb.id, term_pos, false);
             }
             Terminator::Return(Some(op)) => {
-                bump_operand(
-                    op,
-                    w,
-                    bb.id,
-                    &mut weights,
-                    &mut local_reads,
-                    &mut local_blocks,
-                );
+                scan.bump_operand(op, w, bb.id, term_pos, false);
             }
             _ => {}
         }
     }
+
+    let LocalScanState {
+        weights,
+        reads: local_reads,
+        local_blocks,
+        first_pos,
+        last_pos,
+        read_after_alloc,
+    } = scan;
 
     // Identify fused-comparison locals that will never be materialized
     let mut fused_cmp_local = vec![false; n_locals];
@@ -1784,52 +1727,18 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
     let mut live_across_call = vec![!is_leaf; n_locals];
     if !is_leaf {
         for lid in 0..n_locals {
-            if func.params.contains(&lid) {
+            if is_param[lid] {
                 continue;
             }
             if let Some(Some(bbid)) = local_blocks[lid] {
-                let bb = &func.blocks[bbid];
-                let mut first_pos: Option<usize> = None;
-                let mut last_pos: Option<usize> = None;
-                let mut call_positions: Vec<usize> = Vec::new();
-                let mut read_after_alloc = false;
-                for (idx, stmt) in bb.stmts.iter().enumerate() {
-                    let touches = stmt_mentions_local(stmt, lid);
-                    if touches {
-                        if first_pos.is_none() {
-                            first_pos = Some(idx);
-                        }
-                        last_pos = Some(idx);
-                    }
-                    if let MirStmt::Assign(_, Rvalue::BoxNew { value, .. }) = stmt {
-                        if operand_mentions_local(value, lid) {
-                            // `BoxNew` calls `__ichor_alloc` BEFORE reading `value`,
-                            // so `value` must survive across the allocation call.
-                            read_after_alloc = true;
-                        }
-                    }
-                    if matches!(
-                        stmt,
-                        MirStmt::Call { .. }
-                            | MirStmt::Drop { .. }
-                            | MirStmt::Assign(_, Rvalue::BoxNew { .. })
-                    ) {
-                        call_positions.push(idx);
-                    }
-                }
-                let term_touches = match &bb.terminator {
-                    Terminator::Branch { cond, .. } => operand_mentions_local(cond, lid),
-                    Terminator::Return(Some(op)) => operand_mentions_local(op, lid),
-                    _ => false,
-                };
-                if term_touches {
-                    last_pos = Some(bb.stmts.len());
-                }
-                if let (Some(f), Some(l)) = (first_pos, last_pos) {
+                if let (Some(f), Some(l)) = (first_pos[lid], last_pos[lid]) {
                     // A call at `c == f` defines `lid` (dest of Call), and a call at `c == l`
                     // consumes `lid` as an argument; neither requires `lid` to survive ACROSS `c`
                     // (except `BoxNew`, which evaluates `value` AFTER calling `__ichor_alloc`).
-                    let crosses = read_after_alloc || call_positions.iter().any(|&c| c > f && c < l);
+                    let calls = &block_calls[bbid];
+                    let next_call_idx = calls.partition_point(|&c| c <= f);
+                    let crosses = read_after_alloc[lid]
+                        || calls.get(next_call_idx).is_some_and(|&c| c < l);
                     if !crosses {
                         live_across_call[lid] = false;
                     }
@@ -1938,7 +1847,7 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
     for lid in 0..n_locals {
         if let Some(loc) = locs[lid] {
             final_locs.push(loc);
-        } else if !fused_cmp_local[lid] && (weights[lid] > 0 || func.params.contains(&lid)) {
+        } else if !fused_cmp_local[lid] && (weights[lid] > 0 || is_param[lid]) {
             let sz = local_sizes[lid].max(1);
             let align = type_align_bytes(&func.locals[lid].ty, ctx.layouts);
             total_stack = (total_stack + sz + align - 1) & !(align - 1);
@@ -1969,64 +1878,6 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
         use_frame_ptr,
         frame_size,
         local_reads,
-    }
-}
-
-fn place_mentions_local(place: &Place, lid: LocalId) -> bool {
-    match place {
-        Place::Local(l) | Place::Deref(l) => *l == lid,
-        Place::Static(_) => false,
-        Place::Field { base, .. } => place_mentions_local(base, lid),
-        Place::Index { base, index, .. } => {
-            place_mentions_local(base, lid) || operand_mentions_local(index, lid)
-        }
-    }
-}
-
-fn operand_mentions_local(op: &Operand, lid: LocalId) -> bool {
-    match op {
-        Operand::Copy(p) => place_mentions_local(p, lid),
-        Operand::Move(l) => *l == lid,
-        _ => false,
-    }
-}
-
-fn stmt_mentions_local(stmt: &MirStmt, lid: LocalId) -> bool {
-    match stmt {
-        MirStmt::Drop { place, .. } => place_mentions_local(place, lid),
-        MirStmt::Call { dest, args, .. } => {
-            *dest == Some(lid) || args.iter().any(|a| operand_mentions_local(a, lid))
-        }
-        MirStmt::CallIndirect { dest, callee, args } => {
-            *dest == Some(lid)
-                || operand_mentions_local(callee, lid)
-                || args.iter().any(|a| operand_mentions_local(a, lid))
-        }
-        MirStmt::Assign(place, rval) => {
-            if place_mentions_local(place, lid) {
-                return true;
-            }
-            match rval {
-                Rvalue::Use(op)
-                | Rvalue::Unary(_, op)
-                | Rvalue::Cast(op, _)
-                | Rvalue::BoxNew { value: op, .. }
-                | Rvalue::ArrayRepeat { value: op, .. } => operand_mentions_local(op, lid),
-                Rvalue::Binary(_, l, r) => {
-                    operand_mentions_local(l, lid) || operand_mentions_local(r, lid)
-                }
-                Rvalue::Ref { place: rp, .. } => place_mentions_local(rp, lid),
-                Rvalue::StructInit { fields, .. } => {
-                    fields.iter().any(|(_, op)| operand_mentions_local(op, lid))
-                }
-                Rvalue::ArrayInit { elems, .. } => {
-                    elems.iter().any(|e| operand_mentions_local(e, lid))
-                }
-                Rvalue::SimdOp { .. } => false,
-            }
-        }
-        MirStmt::BoundsCheck { index, .. } => operand_mentions_local(index, lid),
-        MirStmt::SimdStore { .. } => false,
     }
 }
 
@@ -5705,5 +5556,357 @@ mod tests {
                 .expect_err("f64 must still fail with E0400 before MIR eligibility on unsupported target");
             assert_eq!(diag_f64.code, "E0400");
         }
+    }
+
+    fn is_callee_saved_loc(loc: Loc) -> bool {
+        matches!(
+            loc,
+            Loc::Reg(Reg::Rbx | Reg::R12 | Reg::R13 | Reg::R14 | Reg::R15)
+        )
+    }
+
+    fn is_caller_saved_loc(loc: Loc) -> bool {
+        matches!(
+            loc,
+            Loc::Reg(
+                Reg::R10 | Reg::R9 | Reg::R8 | Reg::Rcx | Reg::Rdx | Reg::Rsi | Reg::Rdi
+            )
+        )
+    }
+
+    #[test]
+    fn single_block_call_crossing_assigns_callee_vs_caller_saved_regs() {
+        let empty_structs = HashMap::new();
+        let empty_layouts = HashMap::new();
+        let ctx = BackendCtx {
+            structs: &empty_structs,
+            layouts: &empty_layouts,
+        };
+
+        let func = MirFunction {
+            name: "test_fn".into(),
+            params: vec![3],
+            return_type: Type::I64,
+            locals: vec![
+                make_local(0, "crossing", Type::I64),
+                make_local(1, "before_call", Type::I64),
+                make_local(2, "call_dest", Type::I64),
+                make_local(3, "param_local", Type::I64),
+                make_local(4, "out", Type::I64),
+            ],
+            blocks: vec![make_bb(
+                0,
+                vec![
+                    // stmt 0: crossing = param_local + 1 (param_local only used before call, but is param)
+                    MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Copy(Place::Local(3)),
+                            Operand::ConstInt(1, Type::I64),
+                        ),
+                    ),
+                    // stmt 1: before_call = 10
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::ConstInt(10, Type::I64)),
+                    ),
+                    // stmt 2: call_dest = helper(before_call)
+                    MirStmt::Call {
+                        dest: Some(2),
+                        callee: "helper".into(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    },
+                    // stmt 3: out = crossing + call_dest (crossing spans stmt 0..=3 across call at 2)
+                    MirStmt::Assign(
+                        Place::Local(4),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Copy(Place::Local(0)),
+                            Operand::Copy(Place::Local(2)),
+                        ),
+                    ),
+                ],
+                Terminator::Return(Some(Operand::Copy(Place::Local(4)))),
+            )],
+            multiversion: None,
+            fast_math: false,
+        };
+
+        let layout = analyze_and_allocate(&func, &ctx);
+        assert!(
+            is_callee_saved_loc(layout.locs[0]),
+            "local live across call must be callee-saved, got {:?}",
+            layout.locs[0]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[1]),
+            "local consumed at call without crossing must be caller-saved, got {:?}",
+            layout.locs[1]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[2]),
+            "local defined by call without crossing another call must be caller-saved, got {:?}",
+            layout.locs[2]
+        );
+        assert!(
+            is_callee_saved_loc(layout.locs[3]),
+            "function parameter must remain conservatively live across calls, got {:?}",
+            layout.locs[3]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[4]),
+            "local defined and returned after last call must be caller-saved, got {:?}",
+            layout.locs[4]
+        );
+    }
+
+    #[test]
+    fn box_new_value_local_is_marked_live_across_alloc() {
+        let empty_structs = HashMap::new();
+        let empty_layouts = HashMap::new();
+        let ctx = BackendCtx {
+            structs: &empty_structs,
+            layouts: &empty_layouts,
+        };
+
+        let func = make_main(
+            Type::Unit,
+            vec![
+                make_local(0, "val", Type::I64),
+                make_local(1, "boxed", Type::Box(Box::new(Type::I64))),
+                make_local(2, "loaded", Type::I64),
+            ],
+            vec![make_bb(
+                0,
+                vec![
+                    // stmt 0: val = 42
+                    MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::ConstInt(42, Type::I64)),
+                    ),
+                    // stmt 1: boxed = BoxNew(val) -- `__ichor_alloc` runs BEFORE reading `val`
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::BoxNew {
+                            value: Operand::Copy(Place::Local(0)),
+                            inner_ty: Type::I64,
+                        },
+                    ),
+                    // stmt 2: loaded = *boxed
+                    MirStmt::Assign(
+                        Place::Local(2),
+                        Rvalue::Use(Operand::Copy(Place::Deref(1))),
+                    ),
+                    // stmt 3: println_i64(loaded)
+                    MirStmt::Call {
+                        dest: None,
+                        callee: "println_i64".into(),
+                        args: vec![Operand::Copy(Place::Local(2))],
+                    },
+                    // stmt 4: drop(boxed)
+                    MirStmt::Drop {
+                        place: Place::Local(1),
+                        ty: Type::Box(Box::new(Type::I64)),
+                        shallow: false,
+                    },
+                ],
+                Terminator::Return(None),
+            )],
+        );
+
+        let layout = analyze_and_allocate(&func, &ctx);
+        assert!(
+            is_callee_saved_loc(layout.locs[0]),
+            "BoxNew value operand must survive across __ichor_alloc, got {:?}",
+            layout.locs[0]
+        );
+        assert!(
+            is_callee_saved_loc(layout.locs[1]),
+            "boxed local live across println_i64 call must be callee-saved, got {:?}",
+            layout.locs[1]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[2]),
+            "loaded local used only as println_i64 arg must be caller-saved, got {:?}",
+            layout.locs[2]
+        );
+
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            let mir = make_program(vec![], vec![func]);
+            let out = compile_and_run(&mir, false);
+            assert!(out.status.success(), "status={:?}", out.status);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+        }
+    }
+
+    #[test]
+    fn call_indirect_marks_crossing_locals_callee_saved() {
+        let empty_structs = HashMap::new();
+        let empty_layouts = HashMap::new();
+        let ctx = BackendCtx {
+            structs: &empty_structs,
+            layouts: &empty_layouts,
+        };
+
+        let main_fn = make_main(
+            Type::Unit,
+            vec![
+                make_local(
+                    0,
+                    "fn_ptr",
+                    Type::FnPtr {
+                        params: vec![Type::I64],
+                        ret: Box::new(Type::I64),
+                        effects: Vec::new(),
+                        is_extern: false,
+                        is_unsafe: false,
+                    },
+                ),
+                make_local(1, "live_across", Type::I64),
+                make_local(2, "arg", Type::I64),
+                make_local(3, "res", Type::I64),
+                make_local(4, "sum", Type::I64),
+            ],
+            vec![make_bb(
+                0,
+                vec![
+                    // stmt 0: fn_ptr = &add_one
+                    MirStmt::Assign(
+                        Place::Local(0),
+                        Rvalue::Use(Operand::FnAddr("add_one".into())),
+                    ),
+                    // stmt 1: live_across = 100
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Use(Operand::ConstInt(100, Type::I64)),
+                    ),
+                    // stmt 2: arg = 23
+                    MirStmt::Assign(
+                        Place::Local(2),
+                        Rvalue::Use(Operand::ConstInt(23, Type::I64)),
+                    ),
+                    // stmt 3: res = fn_ptr(arg)
+                    MirStmt::CallIndirect {
+                        dest: Some(3),
+                        callee: Operand::Copy(Place::Local(0)),
+                        args: vec![Operand::Copy(Place::Local(2))],
+                    },
+                    // stmt 4: sum = live_across + res
+                    MirStmt::Assign(
+                        Place::Local(4),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Copy(Place::Local(1)),
+                            Operand::Copy(Place::Local(3)),
+                        ),
+                    ),
+                    // stmt 5: println_i64(sum)
+                    MirStmt::Call {
+                        dest: None,
+                        callee: "println_i64".into(),
+                        args: vec![Operand::Copy(Place::Local(4))],
+                    },
+                ],
+                Terminator::Return(None),
+            )],
+        );
+
+        let layout = analyze_and_allocate(&main_fn, &ctx);
+        assert!(
+            is_caller_saved_loc(layout.locs[0]),
+            "fn_ptr consumed at CallIndirect without crossing must be caller-saved, got {:?}",
+            layout.locs[0]
+        );
+        assert!(
+            is_callee_saved_loc(layout.locs[1]),
+            "local live across CallIndirect must be callee-saved, got {:?}",
+            layout.locs[1]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[2]),
+            "arg consumed at CallIndirect must be caller-saved, got {:?}",
+            layout.locs[2]
+        );
+        assert!(
+            is_caller_saved_loc(layout.locs[3]),
+            "dest of CallIndirect used before next call must be caller-saved, got {:?}",
+            layout.locs[3]
+        );
+    }
+
+    #[test]
+    fn large_non_leaf_function_liveness_scales_linearly() {
+        let empty_structs = HashMap::new();
+        let empty_layouts = HashMap::new();
+        let ctx = BackendCtx {
+            structs: &empty_structs,
+            layouts: &empty_layouts,
+        };
+
+        let n_calls = 2_000usize;
+        // Local 0 is a long-lived accumulator crossing all 2,000 calls.
+        // Locals 1..=n_calls are short-lived single-call destinations.
+        let mut locals = Vec::with_capacity(n_calls + 1);
+        locals.push(make_local(0, "acc", Type::I64));
+        for i in 1..=n_calls {
+            locals.push(make_local(i, &format!("t{}", i), Type::I64));
+        }
+
+        let mut stmts = Vec::with_capacity(n_calls * 2 + 1);
+        stmts.push(MirStmt::Assign(
+            Place::Local(0),
+            Rvalue::Use(Operand::ConstInt(0, Type::I64)),
+        ));
+        for i in 1..=n_calls {
+            stmts.push(MirStmt::Call {
+                dest: Some(i),
+                callee: "helper".into(),
+                args: vec![Operand::ConstInt(i as i64, Type::I64)],
+            });
+            stmts.push(MirStmt::Assign(
+                Place::Local(0),
+                Rvalue::Binary(
+                    BinaryOp::Add,
+                    Operand::Copy(Place::Local(0)),
+                    Operand::Copy(Place::Local(i)),
+                ),
+            ));
+        }
+
+        let func = make_main(
+            Type::I64,
+            locals,
+            vec![make_bb(
+                0,
+                stmts,
+                Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+            )],
+        );
+
+        let start = std::time::Instant::now();
+        let layout = analyze_and_allocate(&func, &ctx);
+        let elapsed = start.elapsed();
+
+        assert_eq!(layout.locs.len(), n_calls + 1);
+        assert!(
+            is_callee_saved_loc(layout.locs[0]),
+            "accumulator crossing all calls must be callee-saved, got {:?}",
+            layout.locs[0]
+        );
+        // Short-lived call temps do not cross any call, so the top-weighted ones get caller-saved regs.
+        assert!(
+            is_caller_saved_loc(layout.locs[1]),
+            "short-lived call dest must be caller-saved, got {:?}",
+            layout.locs[1]
+        );
+        // Single-pass O(N_stmts + N_locals log N_calls) should finish in a few milliseconds even in debug builds.
+        assert!(
+            elapsed.as_millis() < 500,
+            "analyze_and_allocate took {:?} for {} calls (expected linear time)",
+            elapsed,
+            n_calls
+        );
     }
 }
