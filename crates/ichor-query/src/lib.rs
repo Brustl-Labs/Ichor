@@ -4,13 +4,19 @@ pub mod fingerprint;
 pub mod pipeline;
 
 pub use cache::{
-    decode_disk_cache, decode_module_shard, decode_query_index, load_disk_cache,
-    load_module_shard, load_query_index, module_shard_path, save_disk_cache, save_module_shard,
-    save_query_index, CacheLoadError, CachedCapabilitySummary, CachedConstSig, CachedFileMeta,
-    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
-    CachedTraitSig, DiskCacheData, ModuleShardData, ModuleShardSummary, QueryIndexData,
-    CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_INDEX_FILENAME, CACHE_MAGIC, CACHE_MODULES_DIR,
-    LEGACY_CACHE_FILENAME, MODULE_SHARD_MAGIC,
+    apply_query_delta, decode_disk_cache, decode_module_shard, decode_module_shard_cap_summary,
+    decode_module_shard_memos, decode_module_shard_signature_only, decode_query_delta,
+    decode_query_index, load_disk_cache, load_module_shard, load_module_shard_cap_summary,
+    load_module_shard_memos, load_module_shard_signature_only, load_query_delta, load_query_index,
+    module_shard_path, save_disk_cache, save_module_shard, save_query_delta, save_query_index,
+    CacheLoadError, CachedCapabilitySummary, CachedConstSig, CachedFileMeta, CachedFnSig,
+    CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig,
+    DiskCacheData, ModuleShardData, ModuleShardSummary, QueryDeltaData, QueryIndexData,
+    CACHE_DELTA_FILENAME, CACHE_DELTA_MAGIC, CACHE_FILENAME, CACHE_FORMAT_VERSION,
+    CACHE_INDEX_FILENAME, CACHE_MAGIC, CACHE_MODULES_DIR, CAP_FLAG_ECO_INTRINSICS,
+    CAP_FLAG_MEM_INTRINSICS, CAP_FLAG_RT_BRIDGE, CAP_FLAG_SYNC_INTRINSICS,
+    CAP_FLAG_SYS_INTRINSICS, DELTA_COMPACT_MAX_REVISIONS, DELTA_COMPACT_MODULE_RATIO_DEN,
+    DELTA_COMPACT_MODULE_RATIO_NUM, LEGACY_CACHE_FILENAME, MODULE_SHARD_MAGIC,
 };
 pub use engine::{MemoMeta, ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 pub use fingerprint::{
@@ -1379,6 +1385,211 @@ mod tests {
             "removing overlay must restore clean disk check, got {:?}",
             out3.diagnostics
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thirty_module_single_fn_edit_skips_green_modules_and_defers_cap_summary() {
+        let dir = temp_test_dir("thirty_mod_green_skip_cap_defer");
+        let cache_dir = dir.join(".ichor-cache");
+        let mut imports = String::new();
+        let mut calls = String::new();
+        let mut mod_paths = Vec::new();
+        for m in 0..30 {
+            let mp = dir.join(format!("mod_{m}.ichor"));
+            let mut src = String::new();
+            for f in 0..5 {
+                src.push_str(&format!(
+                    "fn mod_{m}_fn_{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+                    m * 5 + f + 1
+                ));
+            }
+            std::fs::write(&mp, src).unwrap();
+            mod_paths.push(mp);
+            imports.push_str(&format!("import mod_{m};\n"));
+            calls.push_str(&format!("    acc = acc + mod_{m}_fn_0(acc);\n"));
+        }
+        let main_f = dir.join("main.ichor");
+        std::fs::write(
+            &main_f,
+            format!("{imports}fn main() {{ let mut acc: i64 = 1;\n{calls}}}\n"),
+        )
+        .unwrap();
+
+        let opts = FrontendCheckOptions::default();
+        let fe1 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out1 = fe1.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        fe1.save_to_dir(&cache_dir).unwrap();
+
+        let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let delta_path = cache_dir.join(CACHE_DELTA_FILENAME);
+        assert!(index_path.is_file());
+        assert!(!delta_path.is_file(), "initial save compacts to query-index.bin");
+
+        // Backdate query-index.bin so we can assert it is NOT rewritten on a 1-fn edit.
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&index_path)
+                .unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        // Edit 1 function body in mod_0 only.
+        let mod0_id = out1.module_ids[&std::fs::canonicalize(&mod_paths[0]).unwrap()];
+        let mut edited_src = String::from("fn mod_0_fn_0(x: i64) -> i64 { return x + 999; }\n");
+        for f in 1..5 {
+            edited_src.push_str(&format!(
+                "fn mod_0_fn_{f}(x: i64) -> i64 {{ return x + {}; }}\n",
+                f + 1
+            ));
+        }
+        std::fs::write(&mod_paths[0], edited_src).unwrap();
+
+        let fe2 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out2 = fe2.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(!out2.stats.disk_cache_fallback);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+
+        // Only mod_0_fn_0 in mod_0 must execute TypecheckFnBody.
+        let reexec_fns = out2.stats.reexecuted_typecheck_fns();
+        assert_eq!(
+            reexec_fns,
+            vec![(mod0_id, "mod_0_fn_0".to_string())],
+            "expected only mod_0_fn_0 to re-typecheck, got {:?}",
+            reexec_fns
+        );
+
+        // Deferred CachedCapabilitySummary: zero cap summaries deserialized from disk during check_project!
+        assert_eq!(
+            fe2.cap_summary_loads(),
+            0,
+            "green module CachedCapabilitySummary payloads must not be deserialized during check_project"
+        );
+
+        // Explicitly requesting module_signature on a green module loads its deferred cap_summary on demand.
+        let mod1_id = out1.module_ids[&std::fs::canonicalize(&mod_paths[1]).unwrap()];
+        let mod1_sig = fe2.module_signature(mod1_id).unwrap();
+        assert_eq!(mod1_sig.fn_sigs.len(), 5);
+        assert_eq!(fe2.cap_summary_loads(), 1);
+
+        // save_to_dir writes compact query-cache.delta without rewriting query-index.bin.
+        fe2.save_to_dir(&cache_dir).unwrap();
+        assert!(delta_path.is_file(), "1-fn edit must write query-cache.delta");
+        let index_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+        assert_eq!(
+            index_mtime, old_time,
+            "query-index.bin must not be rewritten on a single-fn delta edit"
+        );
+
+        // Reloading replays query-cache.delta cleanly with zero fallback and zero re-execution.
+        let fe3 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out3 = fe3.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(!out3.stats.disk_cache_fallback);
+        assert!(out3.diagnostics.is_empty(), "{:?}", out3.diagnostics);
+        assert!(
+            out3.stats.reexecuted_typecheck_fns().is_empty(),
+            "warm rebuild after delta replay must re-execute zero functions"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delta_cache_compaction_and_corrupt_or_deleted_delta_fallback() {
+        let dir = temp_test_dir("delta_compact_and_corrupt");
+        let cache_dir = dir.join(".ichor-cache");
+        let mut imports = String::new();
+        let mut calls = String::new();
+        let mut mod_paths = Vec::new();
+        for m in 0..6 {
+            let mp = dir.join(format!("m{m}.ichor"));
+            std::fs::write(&mp, format!("fn f{m}(x: i64) -> i64 {{ return x + {m}; }}\n")).unwrap();
+            mod_paths.push(mp);
+            imports.push_str(&format!("import m{m};\n"));
+            calls.push_str(&format!("    acc = acc + f{m}(acc);\n"));
+        }
+        let main_f = dir.join("main.ichor");
+        std::fs::write(
+            &main_f,
+            format!("{imports}fn main() {{ let mut acc: i64 = 1;\n{calls}}}\n"),
+        )
+        .unwrap();
+
+        let opts = FrontendCheckOptions::default();
+        let fe0 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out0 = fe0.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out0.diagnostics.is_empty());
+        fe0.save_to_dir(&cache_dir).unwrap();
+
+        let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let delta_path = cache_dir.join(CACHE_DELTA_FILENAME);
+        assert!(index_path.is_file());
+        assert!(!delta_path.is_file());
+
+        // Perform DELTA_COMPACT_MAX_REVISIONS - 1 single-module edits: delta exists, no compaction yet.
+        for rev in 1..DELTA_COMPACT_MAX_REVISIONS {
+            std::fs::write(
+                &mod_paths[0],
+                format!("fn f0(x: i64) -> i64 {{ return x + {}; }}\n", rev + 10),
+            )
+            .unwrap();
+            let fe = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+            let out = fe.check_project(&main_f, &default_resolve_import, &opts);
+            assert!(!out.stats.disk_cache_fallback);
+            assert!(out.diagnostics.is_empty());
+            fe.save_to_dir(&cache_dir).unwrap();
+            assert!(
+                delta_path.is_file(),
+                "delta rev {rev} should write query-cache.delta before compaction threshold"
+            );
+        }
+
+        // Next edit hits DELTA_COMPACT_MAX_REVISIONS: compacts into query-index.bin and removes delta.
+        std::fs::write(
+            &mod_paths[0],
+            "fn f0(x: i64) -> i64 { return x + 999; }\n",
+        )
+        .unwrap();
+        let fe_compact = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out_compact = fe_compact.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(!out_compact.stats.disk_cache_fallback);
+        assert!(out_compact.diagnostics.is_empty());
+        fe_compact.save_to_dir(&cache_dir).unwrap();
+        assert!(index_path.is_file());
+        assert!(
+            !delta_path.is_file(),
+            "compaction must remove query-cache.delta after folding into query-index.bin"
+        );
+
+        // Create one fresh delta, then corrupt it -> load_or_new must fall back cleanly without panicking.
+        std::fs::write(
+            &mod_paths[0],
+            "fn f0(x: i64) -> i64 { return x + 1001; }\n",
+        )
+        .unwrap();
+        let fe_d = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let _ = fe_d.check_project(&main_f, &default_resolve_import, &opts);
+        fe_d.save_to_dir(&cache_dir).unwrap();
+        assert!(delta_path.is_file());
+
+        std::fs::write(&delta_path, b"CORRUPT_DELTA_BYTES").unwrap();
+        let fe_corrupt = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out_corrupt = fe_corrupt.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            out_corrupt.stats.disk_cache_fallback,
+            "corrupt query-cache.delta must trigger clean fallback"
+        );
+        assert!(out_corrupt.diagnostics.is_empty());
+
+        // Delete query-cache.delta -> load_or_new loads base query-index.bin cleanly without panicking.
+        std::fs::remove_file(&delta_path).unwrap();
+        let fe_deleted = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out_deleted = fe_deleted.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out_deleted.diagnostics.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

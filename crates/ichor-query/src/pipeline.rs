@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,10 +13,13 @@ use ichor_typeck::{
 };
 
 use crate::cache::{
-    load_module_shard, load_query_index, module_shard_path, save_module_shard, save_query_index,
-    CacheLoadError, CachedCapabilitySummary, CachedConstSig, CachedFileMeta, CachedFnSig,
-    CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig,
-    ModuleShardData, ModuleShardSummary, QueryIndexData, CACHE_INDEX_FILENAME,
+    apply_query_delta, load_module_shard_cap_summary, load_module_shard_memos,
+    load_module_shard_signature_only, load_query_delta, load_query_index, module_shard_path,
+    save_module_shard, save_query_delta, save_query_index, CacheLoadError, CachedCapabilitySummary,
+    CachedConstSig, CachedFileMeta, CachedFnSig, CachedImplSig, CachedModuleSignature,
+    CachedStaticSig, CachedTraitMethodSig, CachedTraitSig, ModuleShardData, ModuleShardSummary,
+    QueryDeltaData, QueryIndexData, CACHE_DELTA_FILENAME, CACHE_INDEX_FILENAME,
+    DELTA_COMPACT_MAX_REVISIONS, DELTA_COMPACT_MODULE_RATIO_DEN, DELTA_COMPACT_MODULE_RATIO_NUM,
     LEGACY_CACHE_FILENAME,
 };
 use crate::engine::{ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
@@ -2655,6 +2658,10 @@ impl<V> ShardedModuleMap<V> {
         self.shards.iter().all(|s| s.read().unwrap().is_empty())
     }
 
+    fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.read().unwrap().len()).sum()
+    }
+
     fn keys(&self) -> Vec<ModuleId> {
         let mut out = Vec::new();
         for s in &self.shards {
@@ -2666,6 +2673,11 @@ impl<V> ShardedModuleMap<V> {
     fn with_val<R>(&self, id: ModuleId, f: impl FnOnce(&V) -> R) -> Option<R> {
         let guard = self.shard(id).read().unwrap();
         guard.get(&id).map(f)
+    }
+
+    fn with_val_mut<R>(&self, id: ModuleId, f: impl FnOnce(&mut V) -> R) -> Option<R> {
+        let mut guard = self.shard(id).write().unwrap();
+        guard.get_mut(&id).map(f)
     }
 }
 
@@ -2821,9 +2833,14 @@ pub struct IncrementalFrontend {
     module_has_non_cranelift_sig: ShardedModuleMap<bool>,
     module_spec_deps: ShardedModuleMap<Vec<String>>,
     module_shard_summaries: ShardedModuleMap<ModuleShardSummary>,
-    // Sharded persistence tracking:
+    // Sharded & delta persistence tracking:
+    loaded_sigs: ShardedModuleMap<bool>,
+    loaded_caps: ShardedModuleMap<bool>,
     loaded_shards: ShardedModuleMap<bool>,
     dirty_shards: ShardedModuleMap<bool>,
+    accumulated_delta_modules: ShardedModuleMap<bool>,
+    base_index_revision: AtomicU64,
+    delta_revisions: AtomicU32,
     index_dirty: AtomicBool,
     // External `mod name;` tracking (`target_mod_id -> mod_name`):
     mod_loaded: ShardedModuleMap<String>,
@@ -2836,6 +2853,7 @@ pub struct IncrementalFrontend {
     source_overlays: RwLock<HashMap<String, String>>,
     ensure_parsed_ast_calls: AtomicU64,
     resolve_symbols_calls: AtomicU64,
+    cap_summary_loads: AtomicU64,
 }
 
 impl IncrementalFrontend {
@@ -2858,8 +2876,13 @@ impl IncrementalFrontend {
             module_has_non_cranelift_sig: ShardedModuleMap::new(),
             module_spec_deps: ShardedModuleMap::new(),
             module_shard_summaries: ShardedModuleMap::new(),
+            loaded_sigs: ShardedModuleMap::new(),
+            loaded_caps: ShardedModuleMap::new(),
             loaded_shards: ShardedModuleMap::new(),
             dirty_shards: ShardedModuleMap::new(),
+            accumulated_delta_modules: ShardedModuleMap::new(),
+            base_index_revision: AtomicU64::new(0),
+            delta_revisions: AtomicU32::new(0),
             index_dirty: AtomicBool::new(true),
             mod_loaded: ShardedModuleMap::new(),
             parsed_asts: ShardedModuleMap::new(),
@@ -2868,17 +2891,76 @@ impl IncrementalFrontend {
             source_overlays: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
             resolve_symbols_calls: AtomicU64::new(0),
+            cap_summary_loads: AtomicU64::new(0),
         }
     }
 
-    /// Loads an incremental frontend session from `cache_dir/query-index.bin`.
-    /// Per-module shards (`query-modules/<id>.bin`) are loaded lazily on demand.
-    /// If the index is missing, corrupt, or from an older format/compiler version, safely falls
-    /// back to a clean session without panicking.
+    /// Loads an incremental frontend session from `cache_dir/query-index.bin`, replaying
+    /// `cache_dir/query-cache.delta` on top if present.
+    /// Per-module shards (`query-modules/<id>.bin`) and their `CachedCapabilitySummary` payloads
+    /// are loaded lazily on demand.
+    /// If either file is corrupt or has a mismatched `CACHE_FORMAT_VERSION` or compiler version,
+    /// safely falls back to a clean session without panicking.
     pub fn load_or_new(cache_dir: &Path, compiler_version: &str) -> Self {
         let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let delta_path = cache_dir.join(CACHE_DELTA_FILENAME);
         match load_query_index(&index_path, compiler_version) {
-            Ok(data) => {
+            Ok(mut data) => {
+                let base_rev = data.revision;
+                let mut delta_count = 0u32;
+                let mut acc_delta_mods: HashMap<ModuleId, bool> = HashMap::new();
+
+                match load_query_delta(&delta_path, compiler_version) {
+                    Ok(delta) => {
+                        if delta.base_revision != base_rev {
+                            let fresh = Self::new(compiler_version);
+                            fresh.runtime.mark_disk_cache_fallback();
+                            return fresh;
+                        }
+                        delta_count = delta.delta_count;
+                        for (id, _) in &delta.modules {
+                            acc_delta_mods.insert(*id, true);
+                        }
+                        for &id in delta.module_file_meta.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_imports.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_has_statics.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_uses_normative.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_needs_lowering.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_has_non_cranelift_sig.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_spec_deps.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for &id in delta.module_shard_summaries.keys() {
+                            acc_delta_mods.insert(id, true);
+                        }
+                        for k in delta.index_memos.keys() {
+                            acc_delta_mods.insert(k.module_id(), true);
+                        }
+                        apply_query_delta(&mut data, delta);
+                    }
+                    Err(CacheLoadError::NotFound) => {
+                        // No delta file (e.g. freshly compacted or deleted): load base index cleanly.
+                    }
+                    Err(_) => {
+                        // Corrupt or mismatched delta file: fall back cleanly without panicking.
+                        let fresh = Self::new(compiler_version);
+                        fresh.runtime.mark_disk_cache_fallback();
+                        return fresh;
+                    }
+                }
+
                 let mut path_to_id = HashMap::new();
                 let mut id_to_path = HashMap::new();
                 let mut max_id = 0u64;
@@ -2907,8 +2989,13 @@ impl IncrementalFrontend {
                     ),
                     module_spec_deps: ShardedModuleMap::from_map(data.module_spec_deps),
                     module_shard_summaries: ShardedModuleMap::from_map(data.module_shard_summaries),
+                    loaded_sigs: ShardedModuleMap::new(),
+                    loaded_caps: ShardedModuleMap::new(),
                     loaded_shards: ShardedModuleMap::new(),
                     dirty_shards: ShardedModuleMap::new(),
+                    accumulated_delta_modules: ShardedModuleMap::from_map(acc_delta_mods),
+                    base_index_revision: AtomicU64::new(base_rev.0),
+                    delta_revisions: AtomicU32::new(delta_count),
                     index_dirty: AtomicBool::new(false),
                     mod_loaded: ShardedModuleMap::new(),
                     parsed_asts: ShardedModuleMap::new(),
@@ -2917,11 +3004,14 @@ impl IncrementalFrontend {
                     source_overlays: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
                     resolve_symbols_calls: AtomicU64::new(0),
+                    cap_summary_loads: AtomicU64::new(0),
                 }
             }
             Err(CacheLoadError::NotFound) => {
                 let fresh = Self::new(compiler_version);
-                if cache_dir.join(LEGACY_CACHE_FILENAME).is_file() {
+                if cache_dir.join(LEGACY_CACHE_FILENAME).is_file()
+                    || delta_path.is_file()
+                {
                     fresh.runtime.mark_disk_cache_fallback();
                 }
                 fresh
@@ -2942,6 +3032,27 @@ impl IncrementalFrontend {
     /// Returns how many times `resolve_symbols_from_signatures` was invoked in this session.
     pub fn resolve_symbols_calls(&self) -> u64 {
         self.resolve_symbols_calls.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many deferred `CachedCapabilitySummary` payloads were deserialized from disk
+    /// in this session.
+    pub fn cap_summary_loads(&self) -> u64 {
+        self.cap_summary_loads.load(Ordering::Relaxed)
+    }
+
+    /// Returns the packed `CAP_FLAG_*` runtime-slice intrinsic flags for `mod_id` from the
+    /// lightweight index without loading its module shard or deserializing `CachedCapabilitySummary`.
+    pub fn module_intrinsic_flags(&self, mod_id: ModuleId) -> Option<u8> {
+        if self.loaded_caps.contains_key(mod_id) {
+            if let Some(flags) = self
+                .module_signatures
+                .with_val(mod_id, |s| s.cap_summary.intrinsic_flags())
+            {
+                return Some(flags);
+            }
+        }
+        self.module_shard_summaries
+            .with_val(mod_id, |s| s.cap_intrinsic_flags)
     }
 
     /// Returns `true` if `path` currently has an in-memory source overlay registered.
@@ -3007,59 +3118,132 @@ impl IncrementalFrontend {
             .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
     }
 
-    /// Lazily loads a module's shard (`query-modules/<id>.bin`) into memory if it has not yet
-    /// been hydrated. If the shard is missing or corrupt, transparently falls back to parsing the
-    /// module and extracting its signature, marking the shard dirty for repair on `save_to_dir`.
-    fn ensure_module_shard_loaded(&self, mod_id: ModuleId) {
-        if self.loaded_shards.contains_key(mod_id) {
+    /// Recovers a module whose shard is missing or corrupt by re-parsing and extracting its
+    /// signature without panicking or invalidating clean sibling modules.
+    fn recover_corrupt_module_shard(&self, mod_id: ModuleId) {
+        self.runtime.remove_module_shard_memos(mod_id);
+        self.module_shard_summaries
+            .insert(mod_id, ModuleShardSummary::default());
+        if let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) {
+            let src = self
+                .id_to_path
+                .get_cloned(mod_id)
+                .and_then(|p| self.read_source(Path::new(&p)).ok());
+            let (sig, fn_names, has_statics) = extract_module_signature(&prog, src.as_deref());
+            let non_clif = !sig.extern_fns.is_empty()
+                || !sig.statics.is_empty()
+                || sig.fn_sigs.iter().any(|f| f.is_async);
+            self.module_needs_lowering
+                .insert(mod_id, sig.needs_lowering);
+            self.module_has_non_cranelift_sig.insert(mod_id, non_clif);
+            self.module_uses_normative
+                .insert(mod_id, sig.uses_normative);
+            self.module_signatures.insert(mod_id, sig);
+            self.module_fn_names.insert(mod_id, fn_names);
+            self.module_has_statics.insert(mod_id, has_statics);
+        }
+        self.dirty_shards.insert(mod_id, true);
+        self.accumulated_delta_modules.insert(mod_id, true);
+        self.index_dirty.store(true, Ordering::Relaxed);
+        self.loaded_sigs.insert(mod_id, true);
+        self.loaded_caps.insert(mod_id, true);
+        self.loaded_shards.insert(mod_id, true);
+    }
+
+    /// Lazily loads ONLY the core `CachedModuleSignature` (skipping `CachedCapabilitySummary`,
+    /// `fn_names`, and `memos` via the shard's byte-offset table) for `mod_id`.
+    fn ensure_module_signature_loaded(&self, mod_id: ModuleId) {
+        if self.loaded_sigs.contains_key(mod_id) {
             return;
         }
         if self.module_signatures.contains_key(mod_id) {
-            self.loaded_shards.insert(mod_id, true);
+            self.loaded_sigs.insert(mod_id, true);
             return;
         }
         let cache_dir_opt = self.cache_dir.read().unwrap().clone();
         if let Some(ref cache_dir) = cache_dir_opt {
             if self.module_shard_summaries.contains_key(mod_id) {
                 let sp = module_shard_path(cache_dir, mod_id);
-                match load_module_shard(&sp, &self.compiler_version, mod_id) {
-                    Ok(shard) => {
-                        if let Some(sig) = shard.signature {
+                match load_module_shard_signature_only(&sp, &self.compiler_version, mod_id) {
+                    Ok(sig_opt) => {
+                        if let Some(sig) = sig_opt {
                             self.module_signatures.insert(mod_id, sig);
                         }
-                        self.module_fn_names.insert(mod_id, shard.fn_names);
-                        self.runtime.insert_loaded_memos(shard.memos);
+                        self.loaded_sigs.insert(mod_id, true);
+                        return;
+                    }
+                    Err(_) => {
+                        self.recover_corrupt_module_shard(mod_id);
+                        return;
+                    }
+                }
+            }
+        }
+        self.loaded_sigs.insert(mod_id, true);
+    }
+
+    /// Lazily loads ONLY the deferred `CachedCapabilitySummary` for `mod_id` from its shard's
+    /// byte-offset table when capability checks or red-module queries request it.
+    fn ensure_module_cap_summary_loaded(&self, mod_id: ModuleId) {
+        if self.loaded_caps.contains_key(mod_id) {
+            return;
+        }
+        self.ensure_module_signature_loaded(mod_id);
+        if self.loaded_caps.contains_key(mod_id) {
+            return;
+        }
+        let cache_dir_opt = self.cache_dir.read().unwrap().clone();
+        if let Some(ref cache_dir) = cache_dir_opt {
+            if self.module_shard_summaries.contains_key(mod_id) {
+                let sp = module_shard_path(cache_dir, mod_id);
+                match load_module_shard_cap_summary(&sp, &self.compiler_version, mod_id) {
+                    Ok(Some(cap)) => {
+                        self.cap_summary_loads.fetch_add(1, Ordering::Relaxed);
+                        let _ = self.module_signatures.with_val_mut(mod_id, |sig| {
+                            sig.cap_summary = cap;
+                        });
+                        self.loaded_caps.insert(mod_id, true);
+                        return;
+                    }
+                    Ok(None) => {
+                        self.loaded_caps.insert(mod_id, true);
+                        return;
+                    }
+                    Err(_) => {
+                        self.recover_corrupt_module_shard(mod_id);
+                        return;
+                    }
+                }
+            }
+        }
+        self.loaded_caps.insert(mod_id, true);
+    }
+
+    /// Lazily loads a module's shard (`fn_names` + `memos`, and core signature if not yet loaded)
+    /// without eagerly deserializing `CachedCapabilitySummary`.
+    /// If the shard is missing or corrupt, transparently falls back to parsing the module and
+    /// extracting its signature, marking the shard dirty for repair on `save_to_dir`.
+    fn ensure_module_shard_loaded(&self, mod_id: ModuleId) {
+        if self.loaded_shards.contains_key(mod_id) {
+            return;
+        }
+        self.ensure_module_signature_loaded(mod_id);
+        if self.loaded_shards.contains_key(mod_id) {
+            return;
+        }
+        let cache_dir_opt = self.cache_dir.read().unwrap().clone();
+        if let Some(ref cache_dir) = cache_dir_opt {
+            if self.module_shard_summaries.contains_key(mod_id) {
+                let sp = module_shard_path(cache_dir, mod_id);
+                match load_module_shard_memos(&sp, &self.compiler_version, mod_id) {
+                    Ok((fn_names, memos)) => {
+                        self.module_fn_names.insert(mod_id, fn_names);
+                        self.runtime.insert_loaded_memos(memos);
                         self.loaded_shards.insert(mod_id, true);
                         return;
                     }
                     Err(_) => {
-                        // Missing or corrupt module shard: recover this module cleanly without
-                        // panicking or invalidating clean sibling modules.
-                        self.runtime.remove_module_shard_memos(mod_id);
-                        self.module_shard_summaries
-                            .insert(mod_id, ModuleShardSummary::default());
-                        if let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) {
-                            let src = self
-                                .id_to_path
-                                .get_cloned(mod_id)
-                                .and_then(|p| self.read_source(Path::new(&p)).ok());
-                            let (sig, fn_names, has_statics) =
-                                extract_module_signature(&prog, src.as_deref());
-                            let non_clif = !sig.extern_fns.is_empty()
-                                || !sig.statics.is_empty()
-                                || sig.fn_sigs.iter().any(|f| f.is_async);
-                            self.module_needs_lowering
-                                .insert(mod_id, sig.needs_lowering);
-                            self.module_has_non_cranelift_sig.insert(mod_id, non_clif);
-                            self.module_uses_normative
-                                .insert(mod_id, sig.uses_normative);
-                            self.module_signatures.insert(mod_id, sig);
-                            self.module_fn_names.insert(mod_id, fn_names);
-                            self.module_has_statics.insert(mod_id, has_statics);
-                        }
-                        self.dirty_shards.insert(mod_id, true);
-                        self.index_dirty.store(true, Ordering::Relaxed);
-                        self.loaded_shards.insert(mod_id, true);
+                        self.recover_corrupt_module_shard(mod_id);
                         return;
                     }
                 }
@@ -3068,10 +3252,13 @@ impl IncrementalFrontend {
         self.loaded_shards.insert(mod_id, true);
     }
 
-    /// Persists only dirty module shards (`query-modules/<id>.bin`) and the lightweight global
-    /// index (`query-index.bin`) atomically. Skips all disk writes when nothing changed.
+    /// Persists only dirty module shards (`query-modules/<id>.bin`) and either a compact
+    /// `query-cache.delta` (without rewriting `query-index.bin`) or a compacted `query-index.bin`
+    /// snapshot when delta entries exceed the configured ratio or revision limit.
+    /// Skips all disk writes when nothing changed.
     pub fn save_to_dir(&self, cache_dir: &Path) -> Result<(), String> {
         let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let delta_path = cache_dir.join(CACHE_DELTA_FILENAME);
         let dirty_mod_ids = self.dirty_shards.keys();
         if !self.runtime.is_dirty()
             && !self.index_dirty.load(Ordering::Relaxed)
@@ -3083,6 +3270,9 @@ impl IncrementalFrontend {
 
         // Write ONLY dirty module shards; never touch or re-hash clean module shards.
         for &mid in &dirty_mod_ids {
+            if self.module_signatures.contains_key(mid) && !self.loaded_caps.contains_key(mid) {
+                self.ensure_module_cap_summary_loaded(mid);
+            }
             let shard_memos = self.runtime.snapshot_module_shard_memos(mid);
             let shard = ModuleShardData {
                 compiler_version: self.compiler_version.clone(),
@@ -3093,24 +3283,113 @@ impl IncrementalFrontend {
             };
             let sp = module_shard_path(cache_dir, mid);
             save_module_shard(&sp, &shard)?;
+            self.accumulated_delta_modules.insert(mid, true);
         }
 
-        let modules: Vec<(ModuleId, String)> = self.id_to_path.to_map().into_iter().collect();
-        let idx = QueryIndexData {
-            compiler_version: self.compiler_version.clone(),
-            revision: self.runtime.current_revision(),
-            modules,
-            module_file_meta: self.module_file_meta.to_map(),
-            module_imports: self.module_imports.to_map(),
-            module_has_statics: self.module_has_statics.to_map(),
-            module_uses_normative: self.module_uses_normative.to_map(),
-            module_needs_lowering: self.module_needs_lowering.to_map(),
-            module_has_non_cranelift_sig: self.module_has_non_cranelift_sig.to_map(),
-            module_spec_deps: self.module_spec_deps.to_map(),
-            module_shard_summaries: self.module_shard_summaries.to_map(),
-            index_memos: self.runtime.snapshot_index_memos(),
-        };
-        save_query_index(&index_path, &idx)?;
+        let cur_rev = self.runtime.current_revision();
+        let base_rev = self.base_index_revision.load(Ordering::Relaxed);
+        let next_delta_count = self.delta_revisions.load(Ordering::Relaxed).saturating_add(1);
+        let total_modules = self.id_to_path.len();
+        let delta_mod_ids = self.accumulated_delta_modules.keys();
+
+        let should_compact = !index_path.is_file()
+            || base_rev == 0
+            || total_modules == 0
+            || next_delta_count >= DELTA_COMPACT_MAX_REVISIONS
+            || delta_mod_ids.len().saturating_mul(DELTA_COMPACT_MODULE_RATIO_DEN)
+                >= total_modules.saturating_mul(DELTA_COMPACT_MODULE_RATIO_NUM);
+
+        if should_compact {
+            let modules: Vec<(ModuleId, String)> = self.id_to_path.to_map().into_iter().collect();
+            let idx = QueryIndexData {
+                compiler_version: self.compiler_version.clone(),
+                revision: cur_rev,
+                modules,
+                module_file_meta: self.module_file_meta.to_map(),
+                module_imports: self.module_imports.to_map(),
+                module_has_statics: self.module_has_statics.to_map(),
+                module_uses_normative: self.module_uses_normative.to_map(),
+                module_needs_lowering: self.module_needs_lowering.to_map(),
+                module_has_non_cranelift_sig: self.module_has_non_cranelift_sig.to_map(),
+                module_spec_deps: self.module_spec_deps.to_map(),
+                module_shard_summaries: self.module_shard_summaries.to_map(),
+                index_memos: self.runtime.snapshot_index_memos(),
+            };
+            save_query_index(&index_path, &idx)?;
+            let _ = std::fs::remove_file(&delta_path);
+            self.base_index_revision.store(cur_rev.0, Ordering::Relaxed);
+            self.delta_revisions.store(0, Ordering::Relaxed);
+            self.accumulated_delta_modules.clear();
+        } else {
+            let delta_mod_set: HashSet<ModuleId> = delta_mod_ids.iter().copied().collect();
+            let mut modules = Vec::with_capacity(delta_mod_ids.len());
+            let mut module_file_meta = HashMap::new();
+            let mut module_imports = HashMap::new();
+            let mut module_has_statics = HashMap::new();
+            let mut module_uses_normative = HashMap::new();
+            let mut module_needs_lowering = HashMap::new();
+            let mut module_has_non_cranelift_sig = HashMap::new();
+            let mut module_spec_deps = HashMap::new();
+            let mut module_shard_summaries = HashMap::new();
+
+            for &mid in &delta_mod_ids {
+                if let Some(p) = self.id_to_path.get_cloned(mid) {
+                    modules.push((mid, p));
+                }
+                if let Some(v) = self.module_file_meta.get_cloned(mid) {
+                    module_file_meta.insert(mid, v);
+                }
+                if let Some(v) = self.module_imports.get_cloned(mid) {
+                    module_imports.insert(mid, v);
+                }
+                if let Some(v) = self.module_has_statics.get_cloned(mid) {
+                    module_has_statics.insert(mid, v);
+                }
+                if let Some(v) = self.module_uses_normative.get_cloned(mid) {
+                    module_uses_normative.insert(mid, v);
+                }
+                if let Some(v) = self.module_needs_lowering.get_cloned(mid) {
+                    module_needs_lowering.insert(mid, v);
+                }
+                if let Some(v) = self.module_has_non_cranelift_sig.get_cloned(mid) {
+                    module_has_non_cranelift_sig.insert(mid, v);
+                }
+                if let Some(v) = self.module_spec_deps.get_cloned(mid) {
+                    module_spec_deps.insert(mid, v);
+                }
+                if let Some(v) = self.module_shard_summaries.get_cloned(mid) {
+                    module_shard_summaries.insert(mid, v);
+                }
+            }
+
+            let base_revision = Revision(base_rev);
+            let mut index_memos = HashMap::new();
+            for (k, m) in self.runtime.snapshot_index_memos() {
+                if delta_mod_set.contains(&k.module_id()) || m.changed_at > base_revision {
+                    index_memos.insert(k, m);
+                }
+            }
+
+            let delta = QueryDeltaData {
+                compiler_version: self.compiler_version.clone(),
+                base_revision,
+                revision: cur_rev,
+                delta_count: next_delta_count,
+                modules,
+                module_file_meta,
+                module_imports,
+                module_has_statics,
+                module_uses_normative,
+                module_needs_lowering,
+                module_has_non_cranelift_sig,
+                module_spec_deps,
+                module_shard_summaries,
+                index_memos,
+            };
+            save_query_delta(&delta_path, &delta)?;
+            self.delta_revisions.store(next_delta_count, Ordering::Relaxed);
+        }
+
         *self.cache_dir.write().unwrap() = Some(cache_dir.to_path_buf());
         self.dirty_shards.clear();
         self.index_dirty.store(false, Ordering::Relaxed);
@@ -3126,6 +3405,7 @@ impl IncrementalFrontend {
         self.fn_expr_types.clear();
         self.ensure_parsed_ast_calls.store(0, Ordering::Relaxed);
         self.resolve_symbols_calls.store(0, Ordering::Relaxed);
+        self.cap_summary_loads.store(0, Ordering::Relaxed);
     }
 
     /// Returns the number of `ensure_parsed_ast` calls made in the current revision.
@@ -3298,6 +3578,7 @@ impl IncrementalFrontend {
     /// Records the mangled specialization function names used by `mod_id`.
     pub fn set_module_spec_deps(&self, mod_id: ModuleId, specs: Vec<String>) {
         self.module_spec_deps.insert(mod_id, specs);
+        self.accumulated_delta_modules.insert(mod_id, true);
         self.index_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -3306,7 +3587,7 @@ impl IncrementalFrontend {
     pub fn project_generic_templates_fingerprint(&self, topo_order: &[ModuleId]) -> Fingerprint {
         let mut h = Hasher128::new();
         for &mid in topo_order {
-            self.ensure_module_shard_loaded(mid);
+            self.ensure_module_signature_loaded(mid);
             if let Some(sig) = self.module_signatures.get_cloned(mid) {
                 h.write_fingerprint(sig.generic_template_fingerprint);
                 for s in &sig.structs {
@@ -3351,7 +3632,7 @@ impl IncrementalFrontend {
 
         // 1. Populate from cached module signatures
         for &mid in topo_order {
-            self.ensure_module_shard_loaded(mid);
+            self.ensure_module_signature_loaded(mid);
             let Some(sig) = self.module_signatures.get_cloned(mid) else {
                 continue;
             };
@@ -4131,6 +4412,7 @@ impl IncrementalFrontend {
                 })
                 .collect();
             self.module_spec_deps.insert(mod_id, spec_names);
+            self.accumulated_delta_modules.insert(mod_id, true);
             self.index_dirty.store(true, Ordering::Relaxed);
             self.lowered_modules.insert(mod_id, Arc::clone(cg));
         }
@@ -4160,9 +4442,11 @@ impl IncrementalFrontend {
     }
 
     /// Returns the cached `CachedModuleSignature` (including `CachedCapabilitySummary`) for `mod_id`,
-    /// without parsing the module from disk (lazily loading the module shard if needed).
+    /// without parsing the module from disk (lazily loading the module signature and deferred
+    /// capability summary from the shard if needed).
     pub fn module_signature(&self, mod_id: ModuleId) -> Option<CachedModuleSignature> {
-        self.ensure_module_shard_loaded(mod_id);
+        self.ensure_module_signature_loaded(mod_id);
+        self.ensure_module_cap_summary_loaded(mod_id);
         self.module_signatures.get_cloned(mod_id)
     }
 
@@ -4173,7 +4457,7 @@ impl IncrementalFrontend {
         let mut paths = HashMap::with_capacity(topo_order.len());
         let mut sigs = HashMap::with_capacity(topo_order.len());
         for &mid in topo_order {
-            self.ensure_module_shard_loaded(mid);
+            self.ensure_module_signature_loaded(mid);
             if let Some(p) = self.id_to_path.get_cloned(mid) {
                 paths.insert(mid, p);
             }
@@ -4289,6 +4573,8 @@ impl IncrementalFrontend {
         p2i.insert(key_str.clone(), id);
         drop(p2i);
         self.id_to_path.insert(id, key_str.clone());
+        self.accumulated_delta_modules.insert(id, true);
+        self.index_dirty.store(true, Ordering::Relaxed);
         (id, key_str)
     }
 
@@ -4351,6 +4637,7 @@ impl IncrementalFrontend {
                         if let Some(cur_meta) = disk_meta_opt {
                             if self.module_file_meta.get_cloned(mod_id) != Some(cur_meta) {
                                 self.module_file_meta.insert(mod_id, cur_meta);
+                                self.accumulated_delta_modules.insert(mod_id, true);
                                 self.index_dirty.store(true, Ordering::Relaxed);
                             }
                         }
@@ -4500,6 +4787,7 @@ impl IncrementalFrontend {
             );
             self.module_imports.insert(mod_id, Vec::new());
             self.module_uses_normative.insert(mod_id, false);
+            self.accumulated_delta_modules.insert(mod_id, true);
             self.index_dirty.store(true, Ordering::Relaxed);
             return Ok(Vec::new());
         };
@@ -4621,6 +4909,7 @@ impl IncrementalFrontend {
             h.finish()
         };
         self.module_imports.insert(mod_id, resolved_imports.clone());
+        self.accumulated_delta_modules.insert(mod_id, true);
         self.index_dirty.store(true, Ordering::Relaxed);
         self.runtime.record_execution(
             QueryKey::ModuleImports(mod_id),
@@ -4713,8 +5002,11 @@ impl IncrementalFrontend {
         self.module_signatures.insert(mod_id, sig);
         self.module_fn_names.insert(mod_id, fn_names);
         self.module_has_statics.insert(mod_id, has_statics);
+        self.loaded_sigs.insert(mod_id, true);
+        self.loaded_caps.insert(mod_id, true);
         self.loaded_shards.insert(mod_id, true);
         self.dirty_shards.insert(mod_id, true);
+        self.accumulated_delta_modules.insert(mod_id, true);
         self.index_dirty.store(true, Ordering::Relaxed);
 
         let (changed_at, _early_cutoff) =
@@ -5248,6 +5540,7 @@ impl IncrementalFrontend {
                     })
                     .collect();
                 self.module_spec_deps.insert(mod_id, spec_names);
+                self.accumulated_delta_modules.insert(mod_id, true);
                 self.index_dirty.store(true, Ordering::Relaxed);
                 self.lowered_modules.insert(mod_id, cg);
             }
@@ -5513,6 +5806,11 @@ impl IncrementalFrontend {
                 .get_memo(&QueryKey::ParseModule(mid))
                 .map(|m| m.changed_at)
                 .unwrap_or(self.runtime.current_revision());
+            let mod_nr_changed = self
+                .runtime
+                .get_memo(&QueryKey::ModuleNameResolution(mid))
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision());
             let module_shortcut_green = !self.dirty_shards.contains_key(mid)
                 && self
                     .module_shard_summaries
@@ -5521,6 +5819,7 @@ impl IncrementalFrontend {
                         s.verified_at > Revision::ZERO
                             && !s.has_diagnostics
                             && parse_changed <= s.verified_at
+                            && mod_nr_changed <= s.verified_at
                             && nr_changed_at <= s.verified_at
                     })
                     .unwrap_or(false);
@@ -5543,7 +5842,7 @@ impl IncrementalFrontend {
                 if !(self.module_uses_normative(mid) || self.module_needs_lowering(mid)) {
                     continue;
                 }
-                self.ensure_module_shard_loaded(mid);
+                self.ensure_module_signature_loaded(mid);
                 if let Some(sig) = self.module_signatures.get_cloned(mid) {
                     for f in &sig.fn_sigs {
                         if !f.generics.is_empty() {
@@ -5566,6 +5865,9 @@ impl IncrementalFrontend {
         let mut lowered_work: Vec<ModuleId> = Vec::new();
         for &mid in &active_candidates {
             self.ensure_module_shard_loaded(mid);
+            if any_normative && !generic_fn_names.is_empty() {
+                self.ensure_module_cap_summary_loaded(mid);
+            }
             active_phase4_mods.push(mid);
 
             let mod_needs_lowering = if any_normative {
@@ -5753,13 +6055,24 @@ impl IncrementalFrontend {
                     has_diagnostics = true;
                 }
             }
+            let cap_intrinsic_flags = if self.loaded_caps.contains_key(mid) {
+                self.module_signatures
+                    .with_val(mid, |s| s.cap_summary.intrinsic_flags())
+                    .unwrap_or(0)
+            } else {
+                self.module_shard_summaries
+                    .with_val(mid, |s| s.cap_intrinsic_flags)
+                    .unwrap_or(0)
+            };
             let summary = ModuleShardSummary {
                 verified_at: min_verified,
                 has_diagnostics,
                 query_count: shard_memos.len() as u32,
+                cap_intrinsic_flags,
             };
             if self.module_shard_summaries.get_cloned(mid) != Some(summary) {
                 self.module_shard_summaries.insert(mid, summary);
+                self.accumulated_delta_modules.insert(mid, true);
                 self.index_dirty.store(true, Ordering::Relaxed);
             }
         }
