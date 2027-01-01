@@ -519,6 +519,7 @@ class TestEndToEndRunner(unittest.TestCase):
             "hash_agg_1brc": "S001;42\nS002;-17\n",
             "stream_log_scan": "INFO id=0 st=500 sz=128\nWARN id=1 st=200 sz=64\n",
             "arena_tree_walk": "# nodes=4096 rounds=60 seed=9999\n0 -1 777\n1 0 333\n",
+            "json_parse_stream": '{"id":42,"v":99,"ok":1}\n{"id":7,"v":13,"ok":0}\n',
         }
 
         with tempfile.TemporaryDirectory() as td:
@@ -860,6 +861,9 @@ class TestRunnerCliHelp(unittest.TestCase):
         self.assertIn("Extra noise margin (%)", help_text)
         self.assertIn("--blood-version", help_text)
         self.assertIn("--no-fetch-blood", help_text)
+        self.assertIn("--sessions", help_text)
+        self.assertIn("--no-normalize-strip", help_text)
+        self.assertIn("--strict-binary-parity", help_text)
 
     def test_cli_help_flag_exits_zero(self) -> None:
         buf = io.StringIO()
@@ -869,6 +873,79 @@ class TestRunnerCliHelp(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--noise-margin-pct", buf.getvalue())
         self.assertIn("Extra noise margin (%)", buf.getvalue())
+
+
+class TestBinaryMetaAndStatisticalRigor(unittest.TestCase):
+    def test_high_variance_and_inconclusive_flags(self) -> None:
+        noisy = [10.0, 25.0, 11.0, 28.0, 9.0, 30.0]
+        s_noisy = summarize_samples(noisy, resamples=500, seed=42)
+        self.assertTrue(s_noisy.high_variance)
+        self.assertGreater(s_noisy.variance_ms2, 0.0)
+        self.assertGreater(s_noisy.stddev_ms, 0.0)
+        self.assertGreater(s_noisy.cv_pct, 10.0)
+
+        tight_a = [10.0, 10.1, 9.9, 10.05, 9.95, 10.02]
+        tight_b = [10.01, 9.98, 10.04, 9.99, 10.0, 10.03]
+        cmp_res = compare_against_competitor(tight_a, tight_b, "rust", resamples=500, seed=42)
+        self.assertTrue(cmp_res.inconclusive)
+        self.assertIn("inconclusive", cmp_res.flags)
+        self.assertFalse(cmp_res.high_variance_warning)
+
+    def test_binary_metadata_evaluation_matching_and_mismatch(self) -> None:
+        from bench.binary_meta import BinaryMetadata, evaluate_comparison_conditions
+
+        a = BinaryMetadata(
+            format="ELF64",
+            size_bytes=8192,
+            unstripped_size_bytes=12288,
+            normalized_strip=True,
+            stripped=True,
+            has_debug_info=False,
+            linking="dynamic",
+            shared_libraries=["libc.so.6"],
+            optimization_level="O3",
+            target_cpu="native",
+            runtime_config="ichor-aot",
+            build_flags=["--release"],
+        )
+        b = BinaryMetadata(
+            format="ELF64",
+            size_bytes=16384,
+            unstripped_size_bytes=409600,
+            normalized_strip=True,
+            stripped=True,
+            has_debug_info=False,
+            linking="dynamic",
+            shared_libraries=["libc.so.6"],
+            optimization_level="O3",
+            target_cpu="native",
+            runtime_config="rust-std",
+            build_flags=["-C", "opt-level=3", "-C", "target-cpu=native"],
+        )
+        cond_ok = evaluate_comparison_conditions({"ichor": a, "rust": b})
+        self.assertTrue(cond_ok.apples_to_apples)
+        self.assertEqual(cond_ok.mismatches, [])
+
+        c = BinaryMetadata(
+            format="ELF64",
+            size_bytes=409600,
+            unstripped_size_bytes=409600,
+            normalized_strip=False,
+            stripped=False,
+            has_debug_info=True,
+            linking="static",
+            shared_libraries=[],
+            optimization_level="O0",
+            target_cpu="generic",
+            runtime_config="rust-std",
+            build_flags=["--opt=0"],
+        )
+        cond_bad = evaluate_comparison_conditions({"ichor": a, "rust": c})
+        self.assertFalse(cond_bad.apples_to_apples)
+        self.assertTrue(any("optimization_level" in m for m in cond_bad.mismatches))
+        self.assertTrue(any("linking" in m for m in cond_bad.mismatches))
+        self.assertTrue(any("strip_status" in m for m in cond_bad.mismatches))
+        self.assertTrue(any("debug_info" in m for m in cond_bad.mismatches))
 
 
 if __name__ == "__main__":

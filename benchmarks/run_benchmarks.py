@@ -29,6 +29,9 @@ WORKLOAD_CATALOG = [
     ("string_proc", "String processing", True),
     ("alloc_bench", "Allocation", True),
     ("vec_fma", "Vector FMA (f64)", False),
+    ("hash_sort", "Collections (hash+sort)", False),
+    ("json_parse", "Structured parsing", False),
+    ("async_io_sim", "Async/IO scheduler", False),
 ]
 
 
@@ -41,18 +44,20 @@ def run_cmd(cmd, cwd=None):
     return dt_ms, res.stdout.strip()
 
 
-def compute_median_iqr(samples):
-    """Returns (median, iqr = Q3 - Q1) using exact lower/upper half medians."""
+def compute_summary_stats(samples):
+    """Returns (median, iqr, mean, stddev) using exact lower/upper half medians."""
     xs = sorted(samples)
     n = len(xs)
     med = statistics.median(xs)
+    mean = statistics.fmean(xs)
     if n < 2:
-        return med, 0.0
+        return med, 0.0, mean, 0.0
     lower = xs[: n // 2]
     upper = xs[(n + 1) // 2 :]
     q1 = statistics.median(lower)
     q3 = statistics.median(upper)
-    return med, q3 - q1
+    stddev = statistics.stdev(xs)
+    return med, q3 - q1, mean, stddev
 
 
 def measure_stats(fn, repeats):
@@ -65,8 +70,8 @@ def measure_stats(fn, repeats):
             expected_out = out
         elif out != expected_out:
             raise RuntimeError(f"Non-deterministic output across runs: {out!r} != {expected_out!r}")
-    med, iqr = compute_median_iqr(times)
-    return med, iqr, expected_out
+    med, iqr, mean, stddev = compute_summary_stats(times)
+    return med, iqr, mean, stddev, expected_out
 
 
 def generate_throughput_sources(num_fns: int, tmpdir: Path):
@@ -152,7 +157,7 @@ def main():
         "--runs",
         type=int,
         default=None,
-        help="Number of timed runtime iterations per benchmark (default: 15, or 3 with --quick)",
+        help="Number of timed runtime iterations per benchmark (default: 30, or 3 with --quick)",
     )
     parser.add_argument(
         "--compile-runs",
@@ -168,7 +173,7 @@ def main():
     )
     args = parser.parse_args()
 
-    runtime_runs = args.runs if args.runs is not None else (3 if args.quick else 15)
+    runtime_runs = args.runs if args.runs is not None else (3 if args.quick else 30)
     compile_runs = args.compile_runs if args.compile_runs is not None else (1 if args.quick else 5)
     throughput_fns = 300 if args.quick else 1000
 
@@ -214,7 +219,7 @@ def main():
         print(f"| {'Compiler':<22} | {'Compile Med (ms)':>16} | {'Compile IQR (ms)':>16} | {'Throughput (LOC/s)':>18} |")
         print(f"|{'-'*24}|{'-'*18}|{'-'*18}|{'-'*20}|")
         for label, cmd, out_bin, src_loc in compilers:
-            med_ms, iqr_ms, _ = measure_stats(lambda c=cmd: run_cmd(c), compile_runs)
+            med_ms, iqr_ms, _, _, _ = measure_stats(lambda c=cmd: run_cmd(c), compile_runs)
             _, run_out = run_cmd([out_bin])
             if expected_tp_out is None:
                 expected_tp_out = run_out
@@ -227,16 +232,16 @@ def main():
         # 2. Workload Compile-Latency & Runtime Benchmarks
         # ------------------------------------------------------------------
         print(
-            f"\n=== 8-Category Workload Benchmarks "
-            f"(runtime: median/IQR of {runtime_runs} runs; compile: {compile_runs} runs) ==="
+            f"\n=== Multi-Category Workload Benchmarks "
+            f"(runtime: median/mean±sd/IQR of {runtime_runs} runs; compile: {compile_runs} runs) ==="
         )
         print(
-            f"| {'Workload':<12} | {'Category':<20} | {'Compiler':<22} | "
-            f"{'Comp Med':>8} | {'Comp IQR':>8} | {'Run Med':>9} | {'Run IQR':>8} | {'vs C -O3':>8} | {'Output':>12} |"
+            f"| {'Workload':<12} | {'Category':<23} | {'Compiler':<22} | "
+            f"{'Comp Med':>8} | {'Run Med':>9} | {'Run Mean':>9} | {'Run SD':>8} | {'Run IQR':>8} | {'vs C -O3':>8} | {'Output':>12} |"
         )
         print(
-            f"|{'-'*14}|{'-'*22}|{'-'*24}|"
-            f"{'-'*10}|{'-'*10}|{'-'*11}|{'-'*10}|{'-'*10}|{'-'*14}|"
+            f"|{'-'*14}|{'-'*25}|{'-'*24}|"
+            f"{'-'*10}|{'-'*11}|{'-'*11}|{'-'*10}|{'-'*10}|{'-'*10}|{'-'*14}|"
         )
 
         native_summary = []
@@ -268,16 +273,16 @@ def main():
             nat_row = None
 
             for label, cmd, out_bin in configs:
-                comp_med, comp_iqr, _ = measure_stats(lambda c=cmd: run_cmd(c), compile_runs)
+                comp_med, comp_iqr, _, _, _ = measure_stats(lambda c=cmd: run_cmd(c), compile_runs)
                 # Warmup run before timed runtime measurements
                 _, warm_out = run_cmd([out_bin])
-                run_med, run_iqr, out = measure_stats(lambda b=out_bin: run_cmd([b]), runtime_runs)
+                run_med, run_iqr, run_mean, run_sd, out = measure_stats(lambda b=out_bin: run_cmd([b]), runtime_runs)
                 assert out == warm_out, f"Warmup output mismatch on {wl} for {label}: {out} != {warm_out}"
                 if expected_out is None:
                     expected_out = out
                 else:
                     assert out == expected_out, f"Output mismatch on {wl} for {label}: {out} != {expected_out}"
-                wl_results.append((label, comp_med, comp_iqr, run_med, run_iqr, out))
+                wl_results.append((label, comp_med, comp_iqr, run_med, run_mean, run_sd, run_iqr, out))
                 if label == c_label:
                     c_ref_run = run_med
                 elif label == "rustc -C opt-level=3":
@@ -285,11 +290,11 @@ def main():
                 elif label == "ichor (native x86_64)":
                     nat_row = (comp_med, comp_iqr, run_med, run_iqr)
 
-            for label, comp_med, comp_iqr, run_med, run_iqr, out in wl_results:
+            for label, comp_med, _comp_iqr, run_med, run_mean, run_sd, run_iqr, out in wl_results:
                 ratio_str = f"{run_med / c_ref_run:7.2f}x" if (c_ref_run and c_ref_run > 0) else "     n/a"
                 print(
-                    f"| {wl:<12} | {category:<20} | {label:<22} | "
-                    f"{comp_med:8.2f} | {comp_iqr:8.2f} | {run_med:9.2f} | {run_iqr:8.2f} | {ratio_str:>8} | {out:>12} |"
+                    f"| {wl:<12} | {category:<23} | {label:<22} | "
+                    f"{comp_med:8.2f} | {run_med:9.2f} | {run_mean:9.2f} | {run_sd:8.2f} | {run_iqr:8.2f} | {ratio_str:>8} | {out:>12} |"
                 )
 
             if nat_row is not None:

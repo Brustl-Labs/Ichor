@@ -7,8 +7,15 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::binmeta::{
+    evaluate_comparison_conditions, inspect_binary, normalize_binary_strip, BinaryMetadata,
+    ComparisonConditions,
+};
 use crate::json::JsonValue;
-use crate::stats::{compute_runtime_stats, fnv1a_64_hex, geometric_mean, safe_ratio, RuntimeStats};
+use crate::stats::{
+    compare_ratio_stats, compute_runtime_stats, fnv1a_64_hex, geometric_mean, safe_ratio,
+    RatioStats, RuntimeStats,
+};
 use crate::sysinfo::{
     collect_host_info, current_timestamp_utc, detect_git_commit, probe_version, HostInfo,
 };
@@ -24,6 +31,7 @@ pub struct RunConfig {
     pub workload_filter: Option<Vec<String>>,
     pub warmup: usize,
     pub samples: usize,
+    pub sessions: usize,
     pub ichor_bin: Option<String>,
     pub ichor_backend: String,
     pub rustc_bin: Option<String>,
@@ -31,6 +39,8 @@ pub struct RunConfig {
     pub require_blood: bool,
     pub cpu_core: Option<usize>,
     pub disable_taskset: bool,
+    pub normalize_strip: bool,
+    pub strict_binary_parity: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +59,8 @@ pub struct TargetResult {
     pub reason: Option<String>,
     pub compile_ms: Option<f64>,
     pub runtime: Option<RuntimeStats>,
+    pub session_medians_ms: Vec<f64>,
+    pub binary_metadata: Option<BinaryMetadata>,
     pub stdout: Option<String>,
 }
 
@@ -56,8 +68,10 @@ pub struct TargetResult {
 pub struct WorkloadRatios {
     pub ichor_vs_rust: Option<f64>,
     pub rust_over_ichor_speedup: Option<f64>,
+    pub ichor_vs_rust_stats: Option<RatioStats>,
     pub ichor_vs_blood: Option<f64>,
     pub blood_over_ichor_speedup: Option<f64>,
+    pub ichor_vs_blood_stats: Option<RatioStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,12 +85,16 @@ pub struct WorkloadReport {
     pub rust: TargetResult,
     pub blood: TargetResult,
     pub ratios: WorkloadRatios,
+    pub comparison_conditions: ComparisonConditions,
 }
 
 #[derive(Debug, Clone)]
 pub struct SummaryReport {
     pub workloads_total: usize,
     pub workloads_parity_verified: usize,
+    pub workloads_high_variance: usize,
+    pub workloads_inconclusive_vs_rust: usize,
+    pub workloads_apples_to_apples: usize,
     pub geomean_ichor_vs_rust: Option<f64>,
     pub geomean_speedup_vs_rust: Option<f64>,
     pub geomean_ichor_vs_blood: Option<f64>,
@@ -94,6 +112,8 @@ pub struct BenchmarkReport {
     pub blood_compiler: CompilerInfo,
     pub warmup: usize,
     pub samples: usize,
+    pub sessions: usize,
+    pub normalize_strip: bool,
     pub workloads_dir: String,
     pub workloads: Vec<WorkloadReport>,
     pub summary: SummaryReport,
@@ -136,6 +156,13 @@ impl BenchmarkReport {
         let config_json = JsonValue::obj(vec![
             ("warmup", JsonValue::num(self.warmup as f64)),
             ("samples", JsonValue::num(self.samples as f64)),
+            ("sessions", JsonValue::num(self.sessions as f64)),
+            (
+                "total_samples_per_target",
+                JsonValue::num((self.samples * self.sessions) as f64),
+            ),
+            ("execution_order", JsonValue::str_val("abba_interleaved")),
+            ("normalize_strip", JsonValue::Bool(self.normalize_strip)),
             ("workloads_dir", JsonValue::str_val(&self.workloads_dir)),
         ]);
 
@@ -171,12 +198,24 @@ impl BenchmarkReport {
                                     "rust_over_ichor_speedup",
                                     JsonValue::opt_num(w.ratios.rust_over_ichor_speedup),
                                 ),
+                                (
+                                    "ichor_vs_rust_stats",
+                                    ratio_stats_to_json(w.ratios.ichor_vs_rust_stats.as_ref()),
+                                ),
                                 ("ichor_vs_blood", JsonValue::opt_num(w.ratios.ichor_vs_blood)),
                                 (
                                     "blood_over_ichor_speedup",
                                     JsonValue::opt_num(w.ratios.blood_over_ichor_speedup),
                                 ),
+                                (
+                                    "ichor_vs_blood_stats",
+                                    ratio_stats_to_json(w.ratios.ichor_vs_blood_stats.as_ref()),
+                                ),
                             ]),
+                        ),
+                        (
+                            "comparison_conditions",
+                            w.comparison_conditions.to_json(),
                         ),
                     ])
                 })
@@ -191,6 +230,18 @@ impl BenchmarkReport {
             (
                 "workloads_parity_verified",
                 JsonValue::num(self.summary.workloads_parity_verified as f64),
+            ),
+            (
+                "workloads_high_variance",
+                JsonValue::num(self.summary.workloads_high_variance as f64),
+            ),
+            (
+                "workloads_inconclusive_vs_rust",
+                JsonValue::num(self.summary.workloads_inconclusive_vs_rust as f64),
+            ),
+            (
+                "workloads_apples_to_apples",
+                JsonValue::num(self.summary.workloads_apples_to_apples as f64),
             ),
             (
                 "geomean_ichor_vs_rust",
@@ -248,22 +299,26 @@ impl BenchmarkReport {
             compiler_badge(&self.blood_compiler)
         ));
         out.push_str(&format!(
-            "Config: warmup={}, samples={}\n\n",
-            self.warmup, self.samples
+            "Config: warmup={}, samples={}, sessions={} (total={} per target, ABBA interleaved, normalize_strip={})\n\n",
+            self.warmup,
+            self.samples,
+            self.sessions,
+            self.samples * self.sessions,
+            self.normalize_strip
         ));
 
         out.push_str(&format!(
-            "{:<14} {:<10} {:<16} {:>16} {:>16} {:>16} {:>11} {:>11}\n",
+            "{:<14} {:<12} {:<14} {:>20} {:>20} {:>20} {:>22} {:>16}\n",
             "Workload",
             "Category",
             "Checksum",
-            "Rust ms [IQR]",
-            "Ichor ms [IQR]",
-            "Blood ms [IQR]",
-            "Ichor/Rust",
-            "Ichor/Blood"
+            "Rust med[IQR±sd]",
+            "Ichor med[IQR±sd]",
+            "Blood med[IQR±sd]",
+            "Ichor/Rust [95% CI]",
+            "Flags"
         ));
-        out.push_str(&"-".repeat(118));
+        out.push_str(&"-".repeat(144));
         out.push('\n');
 
         for w in &self.workloads {
@@ -273,19 +328,19 @@ impl BenchmarkReport {
                 .map(|s| &s[..s.len().min(12)])
                 .unwrap_or("n/a");
             out.push_str(&format!(
-                "{:<14} {:<10} {:<16} {:>16} {:>16} {:>16} {:>11} {:>11}\n",
+                "{:<14} {:<12} {:<14} {:>20} {:>20} {:>20} {:>22} {:>16}\n",
                 w.name,
                 w.category,
                 chk,
                 format_target_cell(&w.rust),
                 format_target_cell(&w.ichor),
                 format_target_cell(&w.blood),
-                format_ratio_cell(w.ratios.ichor_vs_rust),
-                format_ratio_cell(w.ratios.ichor_vs_blood),
+                format_ratio_ci_cell(w.ratios.ichor_vs_rust, w.ratios.ichor_vs_rust_stats.as_ref()),
+                format_workload_flags(w),
             ));
         }
 
-        out.push_str(&"-".repeat(118));
+        out.push_str(&"-".repeat(144));
         out.push('\n');
         out.push_str(&format!(
             "Geometric Mean Ratio (lower is faster for Ichor): Ichor/Rust = {} (speedup {}) | Ichor/Blood = {} (speedup {})\n",
@@ -294,6 +349,15 @@ impl BenchmarkReport {
             format_ratio_cell(self.summary.geomean_ichor_vs_blood),
             format_speedup_cell(self.summary.geomean_speedup_vs_blood),
         ));
+        out.push_str(&format!(
+            "Statistical Rigor: high_variance={}/{} | inconclusive_vs_rust={}/{} | apples_to_apples={}/{}\n",
+            self.summary.workloads_high_variance,
+            self.summary.workloads_total,
+            self.summary.workloads_inconclusive_vs_rust,
+            self.summary.workloads_total,
+            self.summary.workloads_apples_to_apples,
+            self.summary.workloads_total,
+        ));
         out
     }
 
@@ -301,7 +365,7 @@ impl BenchmarkReport {
         let mut out = String::new();
         out.push_str("## Ichor Runtime Benchmark Summary\n\n");
         out.push_str(&format!(
-            "- **Commit**: `{}`\n- **Host**: `{}` ({} cores, `{}/{}`)\n- **SIMD**: `{}`\n- **Config**: warmup `{}`, samples `{}`\n",
+            "- **Commit**: `{}`\n- **Host**: `{}` ({} cores, `{}/{}`)\n- **SIMD**: `{}`\n- **Config**: warmup `{}`, samples `{}` × sessions `{}` (`{}` total/target, ABBA interleaved, strip-normalized: `{}`)\n",
             short_sha(&self.git_commit),
             self.host.cpu_model,
             self.host.cpu_cores,
@@ -314,6 +378,9 @@ impl BenchmarkReport {
             },
             self.warmup,
             self.samples,
+            self.sessions,
+            self.samples * self.sessions,
+            self.normalize_strip,
         ));
         out.push_str(&format!(
             "- **Compilers**: ichor `{}`, rust `{}` (`-C opt-level=3 -C target-cpu=native`), blood `{}`\n\n",
@@ -322,19 +389,20 @@ impl BenchmarkReport {
             compiler_badge(&self.blood_compiler),
         ));
 
-        out.push_str("| Workload | Category | Parity | Rust ms [IQR] | Ichor ms [IQR] | Blood ms [IQR] | Ichor/Rust | Ichor/Blood |\n");
-        out.push_str("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: |\n");
+        out.push_str("| Workload | Category | Parity | Rust ms (med / mean ± sd [IQR]) | Ichor ms (med / mean ± sd [IQR]) | Blood ms (med / mean ± sd [IQR]) | Ichor/Rust [95% CI] | Ichor/Blood [95% CI] | Flags |\n");
+        out.push_str("| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
         for w in &self.workloads {
             out.push_str(&format!(
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |\n",
                 w.name,
                 w.category,
                 if w.parity_verified { "PASS" } else { "FAIL" },
-                format_target_cell(&w.rust),
-                format_target_cell(&w.ichor),
-                format_target_cell(&w.blood),
-                format_ratio_cell(w.ratios.ichor_vs_rust),
-                format_ratio_cell(w.ratios.ichor_vs_blood),
+                format_target_md_cell(&w.rust),
+                format_target_md_cell(&w.ichor),
+                format_target_md_cell(&w.blood),
+                format_ratio_ci_cell(w.ratios.ichor_vs_rust, w.ratios.ichor_vs_rust_stats.as_ref()),
+                format_ratio_ci_cell(w.ratios.ichor_vs_blood, w.ratios.ichor_vs_blood_stats.as_ref()),
+                format_workload_flags(w),
             ));
         }
 
@@ -345,6 +413,49 @@ impl BenchmarkReport {
             format_ratio_cell(self.summary.geomean_ichor_vs_blood),
             format_speedup_cell(self.summary.geomean_speedup_vs_blood),
         ));
+        out.push_str(&format!(
+            "**Statistical Rigor & Binary Fairness**: high-variance `{}/{}`, inconclusive vs Rust `{}/{}`, apples-to-apples `{}/{}`\n\n",
+            self.summary.workloads_high_variance,
+            self.summary.workloads_total,
+            self.summary.workloads_inconclusive_vs_rust,
+            self.summary.workloads_total,
+            self.summary.workloads_apples_to_apples,
+            self.summary.workloads_total,
+        ));
+
+        // Apples-to-apples binary metadata transparency table
+        out.push_str("### Binary Metadata & Apples-to-Apples Comparison Conditions\n\n");
+        out.push_str("| Workload | Target | Opt | Format | Linking | Stripped | Debug Info | Size (B) | Shared Libs | Parity |\n");
+        out.push_str("| --- | --- | --- | --- | --- | :---: | :---: | ---: | --- | --- |\n");
+        for w in &self.workloads {
+            let cond_label = if w.comparison_conditions.apples_to_apples {
+                "MATCH".to_string()
+            } else {
+                format!("MISMATCH ({})", w.comparison_conditions.mismatches.join("; "))
+            };
+            for (t_name, t_res) in [("ichor", &w.ichor), ("rust", &w.rust), ("blood", &w.blood)] {
+                if let Some(ref bm) = t_res.binary_metadata {
+                    let libs = if bm.shared_libraries.is_empty() {
+                        "none".to_string()
+                    } else {
+                        bm.shared_libraries.join(", ")
+                    };
+                    out.push_str(&format!(
+                        "| `{}` | `{}` | `{}` | `{}` | `{}` | {} | {} | {} | `{}` | {} |\n",
+                        w.name,
+                        t_name,
+                        bm.optimization_level,
+                        bm.format,
+                        bm.linking,
+                        bm.stripped.map(|b| if b { "yes" } else { "no" }).unwrap_or("n/a"),
+                        bm.has_debug_info.map(|b| if b { "yes" } else { "no" }).unwrap_or("n/a"),
+                        bm.size_bytes,
+                        libs,
+                        cond_label,
+                    ));
+                }
+            }
+        }
         out
     }
 }
@@ -363,16 +474,58 @@ fn compiler_to_json(c: &CompilerInfo) -> JsonValue {
     ])
 }
 
+fn ratio_stats_to_json(rs: Option<&RatioStats>) -> JsonValue {
+    match rs {
+        Some(r) => JsonValue::obj(vec![
+            ("ratio", JsonValue::num(round4(r.ratio))),
+            (
+                "ci95",
+                JsonValue::Array(vec![
+                    JsonValue::num(round4(r.ci95_low)),
+                    JsonValue::num(round4(r.ci95_high)),
+                ]),
+            ),
+            ("inconclusive", JsonValue::Bool(r.inconclusive)),
+            ("high_variance", JsonValue::Bool(r.high_variance)),
+            ("verdict", JsonValue::str_val(&r.verdict)),
+        ]),
+        None => JsonValue::Null,
+    }
+}
+
 fn target_to_json(t: &TargetResult) -> JsonValue {
     let runtime_json = match &t.runtime {
         Some(r) => JsonValue::obj(vec![
             ("n", JsonValue::num(r.n as f64)),
             ("median_ms", JsonValue::num(round4(r.median_ms))),
+            ("mean_ms", JsonValue::num(round4(r.mean_ms))),
             ("q1_ms", JsonValue::num(round4(r.q1_ms))),
             ("q3_ms", JsonValue::num(round4(r.q3_ms))),
             ("iqr_ms", JsonValue::num(round4(r.iqr_ms))),
+            ("iqr_ratio_pct", JsonValue::num(round4(r.iqr_ratio_pct))),
+            ("p95_ms", JsonValue::num(round4(r.p95_ms))),
+            ("variance_ms2", JsonValue::num(round4(r.variance_ms2))),
+            ("stddev_ms", JsonValue::num(round4(r.stddev_ms))),
+            ("cv_pct", JsonValue::num(round4(r.cv_pct))),
+            (
+                "ci95_ms",
+                JsonValue::Array(vec![
+                    JsonValue::num(round4(r.ci95_low_ms)),
+                    JsonValue::num(round4(r.ci95_high_ms)),
+                ]),
+            ),
+            ("high_variance", JsonValue::Bool(r.high_variance)),
             ("min_ms", JsonValue::num(round4(r.min_ms))),
             ("max_ms", JsonValue::num(round4(r.max_ms))),
+            (
+                "session_medians_ms",
+                JsonValue::Array(
+                    t.session_medians_ms
+                        .iter()
+                        .map(|s| JsonValue::num(round4(*s)))
+                        .collect(),
+                ),
+            ),
             (
                 "samples_ms",
                 JsonValue::Array(
@@ -386,11 +539,17 @@ fn target_to_json(t: &TargetResult) -> JsonValue {
         None => JsonValue::Null,
     };
 
+    let binary_json = match &t.binary_metadata {
+        Some(bm) => bm.to_json(),
+        None => JsonValue::Null,
+    };
+
     JsonValue::obj(vec![
         ("status", JsonValue::str_val(&t.status)),
         ("reason", JsonValue::opt_str(t.reason.as_deref())),
         ("compile_ms", JsonValue::opt_num(t.compile_ms.map(round4))),
         ("runtime", runtime_json),
+        ("binary_metadata", binary_json),
     ])
 }
 
@@ -418,10 +577,57 @@ fn compiler_badge(c: &CompilerInfo) -> String {
 fn format_target_cell(t: &TargetResult) -> String {
     if t.status == "ok" {
         if let Some(r) = &t.runtime {
-            return format!("{:.2} [{:.2}]", r.median_ms, r.iqr_ms);
+            return format!("{:.2}[{:.2}±{:.2}]", r.median_ms, r.iqr_ms, r.stddev_ms);
         }
     }
     t.status.clone()
+}
+
+fn format_target_md_cell(t: &TargetResult) -> String {
+    if t.status == "ok" {
+        if let Some(r) = &t.runtime {
+            let warn = if r.high_variance { " ⚠" } else { "" };
+            return format!(
+                "{:.2} / {:.2} ± {:.2} [{:.2}]{}",
+                r.median_ms, r.mean_ms, r.stddev_ms, r.iqr_ms, warn
+            );
+        }
+    }
+    t.status.clone()
+}
+
+fn format_ratio_ci_cell(r: Option<f64>, stats: Option<&RatioStats>) -> String {
+    match (r, stats) {
+        (Some(v), Some(s)) => format!("{:.3}x [{:.3},{:.3}]", v, s.ci95_low, s.ci95_high),
+        (Some(v), None) => format!("{:.4}x", v),
+        _ => "n/a".to_string(),
+    }
+}
+
+fn format_workload_flags(w: &WorkloadReport) -> String {
+    let mut flags = Vec::new();
+    let any_hv = [(&w.ichor), (&w.rust), (&w.blood)]
+        .iter()
+        .any(|t| t.runtime.as_ref().map(|r| r.high_variance).unwrap_or(false));
+    if any_hv {
+        flags.push("HIGH-VAR");
+    }
+    if w.ratios
+        .ichor_vs_rust_stats
+        .as_ref()
+        .map(|s| s.inconclusive)
+        .unwrap_or(false)
+    {
+        flags.push("INCONCLUSIVE");
+    }
+    if !w.comparison_conditions.apples_to_apples {
+        flags.push("BIN-MISMATCH");
+    }
+    if flags.is_empty() {
+        "ok".to_string()
+    } else {
+        flags.join(",")
+    }
 }
 
 fn format_ratio_cell(r: Option<f64>) -> String {
@@ -718,6 +924,10 @@ fn workload_category(name: &str) -> &'static str {
         "mem_copy" | "sieve" | "string_proc" => "memory",
         "alloc_bench" => "allocation",
         "vec_fma" => "simd",
+        "hash_sort" => "collections",
+        "json_parse" => "parsing",
+        "async_io_sim" => "async_io",
+        "multi_module" => "multi_module",
         _ => "general",
     }
 }
@@ -729,27 +939,40 @@ fn discover_workloads(
     if !dir.is_dir() {
         return Err(format!("workloads directory does not exist: {}", dir.display()));
     }
-    let mut names = BTreeSet::new();
+    let mut flat_names = BTreeSet::new();
+    let mut dir_names = BTreeSet::new();
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read workloads dir {}: {}", dir.display(), e))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("failed to inspect dir entry: {}", e))?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("ichor") {
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                let ich = path.join("main.ichor");
+                let rs = path.join("main.rs");
+                if ich.is_file() && rs.is_file() {
+                    dir_names.insert(name.to_string());
+                }
+            }
+        } else if path.extension().and_then(|s| s.to_str()) == Some("ichor") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 let rs_path = dir.join(format!("{}.rs", stem));
                 if rs_path.is_file() {
-                    names.insert(stem.to_string());
+                    flat_names.insert(stem.to_string());
                 }
             }
         }
     }
 
+    let mut all_names = BTreeSet::new();
+    all_names.extend(flat_names.iter().cloned());
+    all_names.extend(dir_names.iter().cloned());
+
     let selected: Vec<String> = match filter {
         Some(wanted) => {
             let mut out = Vec::new();
             for w in wanted {
-                if !names.contains(w) {
+                if !all_names.contains(w) {
                     return Err(format!(
                         "requested workload '{}' not found as paired .ichor/.rs in {}",
                         w,
@@ -760,7 +983,7 @@ fn discover_workloads(
             }
             out
         }
-        None => names.into_iter().collect(),
+        None => all_names.into_iter().collect(),
     };
 
     if selected.is_empty() {
@@ -773,20 +996,39 @@ fn discover_workloads(
     Ok(selected
         .into_iter()
         .map(|name| {
-            let ichor_src = dir.join(format!("{}.ichor", name));
-            let rust_src = dir.join(format!("{}.rs", name));
-            let blood_cand = dir.join(format!("{}.blood", name));
-            let blood_src = if blood_cand.is_file() {
-                Some(blood_cand)
+            if dir_names.contains(&name) {
+                let sub = dir.join(&name);
+                let ichor_src = sub.join("main.ichor");
+                let rust_src = sub.join("main.rs");
+                let blood_cand = sub.join("main.blood");
+                let blood_src = if blood_cand.is_file() {
+                    Some(blood_cand)
+                } else {
+                    None
+                };
+                WorkloadSources {
+                    category: workload_category(&name).to_string(),
+                    name,
+                    ichor_src,
+                    rust_src,
+                    blood_src,
+                }
             } else {
-                None
-            };
-            WorkloadSources {
-                category: workload_category(&name).to_string(),
-                name,
-                ichor_src,
-                rust_src,
-                blood_src,
+                let ichor_src = dir.join(format!("{}.ichor", name));
+                let rust_src = dir.join(format!("{}.rs", name));
+                let blood_cand = dir.join(format!("{}.blood", name));
+                let blood_src = if blood_cand.is_file() {
+                    Some(blood_cand)
+                } else {
+                    None
+                };
+                WorkloadSources {
+                    category: workload_category(&name).to_string(),
+                    name,
+                    ichor_src,
+                    rust_src,
+                    blood_src,
+                }
             }
         })
         .collect())
@@ -982,6 +1224,25 @@ fn compile_blood(
     .map_err(|e| format!("failed to write package.blood: {}", e))?;
     fs::copy(src, pkg_dir.join("main.blood"))
         .map_err(|e| format!("failed to copy blood source: {}", e))?;
+    // For directory-based multi-module workloads (`<name>/main.blood`), stage sibling `.blood` modules too.
+    if src.file_name().and_then(|s| s.to_str()) == Some("main.blood") {
+        if let Some(src_dir) = src.parent() {
+            if let Ok(entries) = fs::read_dir(src_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension().and_then(|s| s.to_str()) == Some("blood")
+                        && p.file_name().and_then(|s| s.to_str()) != Some("main.blood")
+                    {
+                        if let Some(fname) = p.file_name() {
+                            fs::copy(&p, pkg_dir.join(fname))
+                                .map_err(|e| format!("failed to copy sibling blood module: {}", e))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let start = Instant::now();
     let out = Command::new(blood_bin)
@@ -1009,54 +1270,68 @@ fn compile_blood(
     Ok(elapsed_ms)
 }
 
-fn time_targets_abba(
-    targets: &[(&str, PathBuf, f64)],
+fn time_targets_abba_sessions(
+    targets: &[(&str, PathBuf, f64, BinaryMetadata)],
     warmup: usize,
     samples: usize,
+    sessions: usize,
     taskset: Option<(&Path, usize)>,
-) -> Result<Vec<RuntimeStats>, String> {
+) -> Result<Vec<(RuntimeStats, Vec<f64>)>, String> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
     if samples == 0 {
         return Err("samples must be >= 1".to_string());
     }
+    let eff_sessions = sessions.max(1);
+    let mut pooled: Vec<Vec<f64>> = vec![Vec::with_capacity(samples * eff_sessions); targets.len()];
+    let mut session_medians: Vec<Vec<f64>> = vec![Vec::with_capacity(eff_sessions); targets.len()];
 
-    // Interleaved warmup rounds across all targets
-    for _ in 0..warmup {
-        for (lang, bin, _) in targets {
-            let (out, _) = execute_binary_with_retry(bin, taskset)?;
+    for _session_idx in 0..eff_sessions {
+        // Interleaved warmup rounds across all targets for this independent session
+        for _ in 0..warmup {
+            for (lang, bin, _, _) in targets {
+                let (out, _) = execute_binary_with_retry(bin, taskset)?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "warmup execution failed for target '{}' ({})",
+                        lang,
+                        bin.display()
+                    ));
+                }
+            }
+        }
+
+        // ABBA alternating timed execution schedule
+        let schedule = generate_abba_indices(targets.len(), samples);
+        let mut per_target_timings: Vec<Vec<f64>> =
+            vec![Vec::with_capacity(samples); targets.len()];
+        for idx in schedule {
+            let (lang, ref bin, _, _) = targets[idx];
+            let (out, elapsed_ms) = execute_binary_with_retry(bin, taskset)?;
             if !out.status.success() {
                 return Err(format!(
-                    "warmup execution failed for target '{}' ({})",
+                    "timed execution failed for target '{}' ({})",
                     lang,
                     bin.display()
                 ));
             }
+            per_target_timings[idx].push(elapsed_ms);
         }
-    }
 
-    // ABBA alternating timed execution schedule
-    let schedule = generate_abba_indices(targets.len(), samples);
-    let mut per_target_timings: Vec<Vec<f64>> = vec![Vec::with_capacity(samples); targets.len()];
-    for idx in schedule {
-        let (lang, ref bin, _) = targets[idx];
-        let (out, elapsed_ms) = execute_binary_with_retry(bin, taskset)?;
-        if !out.status.success() {
-            return Err(format!(
-                "timed execution failed for target '{}' ({})",
-                lang,
-                bin.display()
-            ));
+        for (idx, timings) in per_target_timings.into_iter().enumerate() {
+            let sess_stats = compute_runtime_stats(&timings)
+                .ok_or_else(|| "samples must be >= 1".to_string())?;
+            session_medians[idx].push(sess_stats.median_ms);
+            pooled[idx].extend(timings);
         }
-        per_target_timings[idx].push(elapsed_ms);
     }
 
     let mut stats_out = Vec::with_capacity(targets.len());
-    for timings in &per_target_timings {
-        let stats = compute_runtime_stats(timings)
+    for (timings, s_meds) in pooled.into_iter().zip(session_medians) {
+        let stats = compute_runtime_stats(&timings)
             .ok_or_else(|| "samples must be >= 1".to_string())?;
-        stats_out.push(stats);
+        stats_out.push((stats, s_meds));
     }
     Ok(stats_out)
 }
@@ -1089,6 +1364,9 @@ impl Drop for TempDirGuard {
 pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
     if config.samples == 0 {
         return Err("--samples must be at least 1".to_string());
+    }
+    if config.sessions == 0 {
+        return Err("--sessions must be at least 1".to_string());
     }
 
     let workloads = discover_workloads(
@@ -1139,27 +1417,39 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
     let mut rust_ratios = Vec::new();
     let mut blood_ratios = Vec::new();
     let mut parity_verified_count = 0usize;
+    let mut high_variance_count = 0usize;
+    let mut inconclusive_vs_rust_count = 0usize;
+    let mut apples_to_apples_count = 0usize;
 
     for wl in &workloads {
         let wl_dir = tmp_guard.path.join(&wl.name);
         fs::create_dir_all(&wl_dir)
             .map_err(|e| format!("failed to create workload temp dir: {}", e))?;
 
-        // Phase 1: Compile all available targets and verify deterministic stdout parity BEFORE timing.
-        let mut compiled_bins: Vec<(&str, PathBuf, f64)> = Vec::new();
+        // Phase 1: Compile all available targets, normalize/inspect binary metadata, and verify parity BEFORE timing.
+        let mut compiled_bins: Vec<(&str, PathBuf, f64, BinaryMetadata)> = Vec::new();
 
         let mut rust_res = if let Some(ref rustc_bin) = rust_compiler.binary {
             let out_bin = wl_dir.join(format!("{}_rust", wl.name));
-            {
-                let compile_ms = compile_rust(Path::new(rustc_bin), &wl.rust_src, &out_bin)?;
-                compiled_bins.push(("rust", out_bin, compile_ms));
-                TargetResult {
-                    status: "pending".to_string(),
-                    reason: None,
-                    compile_ms: Some(compile_ms),
-                    runtime: None,
-                    stdout: None,
-                }
+            let compile_ms = compile_rust(Path::new(rustc_bin), &wl.rust_src, &out_bin)?;
+            let (raw_sz, norm_strip) = normalize_binary_strip(&out_bin, config.normalize_strip);
+            let meta = inspect_binary(
+                &out_bin,
+                "rust",
+                &rust_compiler.flags,
+                rust_compiler.version.as_deref(),
+                raw_sz,
+                norm_strip,
+            );
+            compiled_bins.push(("rust", out_bin, compile_ms, meta.clone()));
+            TargetResult {
+                status: "pending".to_string(),
+                reason: None,
+                compile_ms: Some(compile_ms),
+                runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: Some(meta),
+                stdout: None,
             }
         } else {
             TargetResult {
@@ -1167,27 +1457,38 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                 reason: rust_compiler.reason.clone(),
                 compile_ms: None,
                 runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: None,
                 stdout: None,
             }
         };
 
         let mut ichor_res = if let Some(ref ichor_bin) = ichor_compiler.binary {
             let out_bin = wl_dir.join(format!("{}_ichor", wl.name));
-            {
-                let compile_ms = compile_ichor(
+            let compile_ms = compile_ichor(
                 Path::new(ichor_bin),
                 &ichor_compiler.flags,
                 &wl.ichor_src,
                 &out_bin,
             )?;
-                compiled_bins.push(("ichor", out_bin, compile_ms));
-                TargetResult {
-                    status: "pending".to_string(),
-                    reason: None,
-                    compile_ms: Some(compile_ms),
-                    runtime: None,
-                    stdout: None,
-                }
+            let (raw_sz, norm_strip) = normalize_binary_strip(&out_bin, config.normalize_strip);
+            let meta = inspect_binary(
+                &out_bin,
+                "ichor",
+                &ichor_compiler.flags,
+                ichor_compiler.version.as_deref(),
+                raw_sz,
+                norm_strip,
+            );
+            compiled_bins.push(("ichor", out_bin, compile_ms, meta.clone()));
+            TargetResult {
+                status: "pending".to_string(),
+                reason: None,
+                compile_ms: Some(compile_ms),
+                runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: Some(meta),
+                stdout: None,
             }
         } else {
             TargetResult {
@@ -1195,6 +1496,8 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                 reason: ichor_compiler.reason.clone(),
                 compile_ms: None,
                 runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: None,
                 stdout: None,
             }
         };
@@ -1202,16 +1505,25 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
         let mut blood_res = match (&blood_compiler.binary, &wl.blood_src) {
             (Some(blood_bin), Some(blood_src)) => {
                 let out_bin = wl_dir.join(format!("{}_blood", wl.name));
-                {
-                    let compile_ms = compile_blood(Path::new(blood_bin), blood_src, &out_bin, &wl_dir)?;
-                    compiled_bins.push(("blood", out_bin, compile_ms));
-                    TargetResult {
-                        status: "pending".to_string(),
-                        reason: None,
-                        compile_ms: Some(compile_ms),
-                        runtime: None,
-                        stdout: None,
-                    }
+                let compile_ms = compile_blood(Path::new(blood_bin), blood_src, &out_bin, &wl_dir)?;
+                let (raw_sz, norm_strip) = normalize_binary_strip(&out_bin, config.normalize_strip);
+                let meta = inspect_binary(
+                    &out_bin,
+                    "blood",
+                    &blood_compiler.flags,
+                    blood_compiler.version.as_deref(),
+                    raw_sz,
+                    norm_strip,
+                );
+                compiled_bins.push(("blood", out_bin, compile_ms, meta.clone()));
+                TargetResult {
+                    status: "pending".to_string(),
+                    reason: None,
+                    compile_ms: Some(compile_ms),
+                    runtime: None,
+                    session_medians_ms: Vec::new(),
+                    binary_metadata: Some(meta),
+                    stdout: None,
                 }
             }
             (None, _) => TargetResult {
@@ -1219,6 +1531,8 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                 reason: blood_compiler.reason.clone(),
                 compile_ms: None,
                 runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: None,
                 stdout: None,
             },
             (Some(_), None) => TargetResult {
@@ -1226,14 +1540,36 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                 reason: Some(format!("no {}.blood source file found", wl.name)),
                 compile_ms: None,
                 runtime: None,
+                session_medians_ms: Vec::new(),
+                binary_metadata: None,
                 stdout: None,
             },
         };
 
+        // Evaluate apples-to-apples binary comparison conditions across compiled targets.
+        let cond_inputs: Vec<(&str, &BinaryMetadata)> = compiled_bins
+            .iter()
+            .map(|(lang, _, _, meta)| (*lang, meta))
+            .collect();
+        let comparison_conditions = evaluate_comparison_conditions(&cond_inputs);
+        if comparison_conditions.apples_to_apples {
+            apples_to_apples_count += 1;
+        } else {
+            let msg = format!(
+                "binary comparison condition mismatch on workload '{}': {}",
+                wl.name,
+                comparison_conditions.mismatches.join("; ")
+            );
+            if config.strict_binary_parity {
+                return Err(msg);
+            }
+            eprintln!("WARNING: {}", msg);
+        }
+
         // Parity check pass BEFORE recording any timing samples.
         let mut reference_stdout: Option<(String, String)> = None; // (lang, stdout)
         let mut verified_stdouts: Vec<String> = Vec::with_capacity(compiled_bins.len());
-        for (lang, bin, _) in &compiled_bins {
+        for (lang, bin, _, _) in &compiled_bins {
             let (out, _) = execute_binary_with_retry(bin, taskset_ref)?;
             if !out.status.success() {
                 return Err(format!(
@@ -1272,9 +1608,15 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             None => (false, None, None),
         };
 
-        // Phase 2: Interleaved warmup + ABBA monotonic-clock timed samples with optional taskset pinning.
-        let all_stats = time_targets_abba(&compiled_bins, config.warmup, config.samples, taskset_ref)?;
-        for (((lang, _, compile_ms), stats), stdout) in compiled_bins
+        // Phase 2: Multi-session interleaved warmup + ABBA monotonic-clock timed samples with optional taskset pinning.
+        let all_stats = time_targets_abba_sessions(
+            &compiled_bins,
+            config.warmup,
+            config.samples,
+            config.sessions,
+            taskset_ref,
+        )?;
+        for (((lang, _, compile_ms, meta), (stats, sess_meds)), stdout) in compiled_bins
             .iter()
             .zip(all_stats)
             .zip(verified_stdouts)
@@ -1284,6 +1626,8 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
                 reason: None,
                 compile_ms: Some(*compile_ms),
                 runtime: Some(stats),
+                session_medians_ms: sess_meds,
+                binary_metadata: Some(meta.clone()),
                 stdout: Some(stdout),
             };
             match *lang {
@@ -1306,6 +1650,11 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             (Some(r), Some(i)) => safe_ratio(r, i),
             _ => None,
         };
+        let ichor_vs_rust_stats = match (ichor_res.runtime.as_ref(), rust_res.runtime.as_ref()) {
+            (Some(i), Some(r)) => compare_ratio_stats(i, r),
+            _ => None,
+        };
+
         let ichor_vs_blood = match (ichor_med, blood_med) {
             (Some(i), Some(b)) => safe_ratio(i, b),
             _ => None,
@@ -1314,6 +1663,24 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             (Some(b), Some(i)) => safe_ratio(b, i),
             _ => None,
         };
+        let ichor_vs_blood_stats = match (ichor_res.runtime.as_ref(), blood_res.runtime.as_ref()) {
+            (Some(i), Some(b)) => compare_ratio_stats(i, b),
+            _ => None,
+        };
+
+        let any_hv = [&ichor_res, &rust_res, &blood_res]
+            .iter()
+            .any(|t| t.runtime.as_ref().map(|r| r.high_variance).unwrap_or(false));
+        if any_hv {
+            high_variance_count += 1;
+        }
+        if ichor_vs_rust_stats
+            .as_ref()
+            .map(|s| s.inconclusive)
+            .unwrap_or(false)
+        {
+            inconclusive_vs_rust_count += 1;
+        }
 
         if let Some(r) = ichor_vs_rust {
             rust_ratios.push(r);
@@ -1334,9 +1701,12 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
             ratios: WorkloadRatios {
                 ichor_vs_rust,
                 rust_over_ichor_speedup,
+                ichor_vs_rust_stats,
                 ichor_vs_blood,
                 blood_over_ichor_speedup,
+                ichor_vs_blood_stats,
             },
+            comparison_conditions,
         });
     }
 
@@ -1355,11 +1725,16 @@ pub fn run_benchmarks(config: &RunConfig) -> Result<BenchmarkReport, String> {
         blood_compiler,
         warmup: config.warmup,
         samples: config.samples,
+        sessions: config.sessions,
+        normalize_strip: config.normalize_strip,
         workloads_dir: config.workloads_dir.to_string_lossy().into_owned(),
         workloads: workload_reports,
         summary: SummaryReport {
             workloads_total: workloads.len(),
             workloads_parity_verified: parity_verified_count,
+            workloads_high_variance: high_variance_count,
+            workloads_inconclusive_vs_rust: inconclusive_vs_rust_count,
+            workloads_apples_to_apples: apples_to_apples_count,
             geomean_ichor_vs_rust,
             geomean_speedup_vs_rust,
             geomean_ichor_vs_blood,

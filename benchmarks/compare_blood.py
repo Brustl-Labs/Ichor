@@ -21,6 +21,8 @@ import dataclasses
 import json
 import os
 import platform
+import math
+import random
 import shutil
 import subprocess
 import sys
@@ -34,6 +36,11 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from bench.binary_meta import (  # noqa: E402
+    evaluate_comparison_conditions,
+    inspect_binary,
+    normalize_binary_strip,
+)
 from bench.blood_release import (  # noqa: E402
     BLOOD_RELEASES_URL,
     ensure_blood_binary,
@@ -70,14 +77,27 @@ class SummaryStats:
     iqr: float
     min_val: float
     max_val: float
+    mean: float = 0.0
+    variance: float = 0.0
+    stddev: float = 0.0
+    cv_pct: float = 0.0
+    ci95_low: float = 0.0
+    ci95_high: float = 0.0
+    high_variance: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "n": self.n,
             "median": round(self.median, 4),
+            "mean": round(self.mean, 4),
             "q1": round(self.q1, 4),
             "q3": round(self.q3, 4),
             "iqr": round(self.iqr, 4),
+            "variance": round(self.variance, 4),
+            "stddev": round(self.stddev, 4),
+            "cv_pct": round(self.cv_pct, 2),
+            "ci95": [round(self.ci95_low, 4), round(self.ci95_high, 4)],
+            "high_variance": self.high_variance,
             "min": round(self.min_val, 4),
             "max": round(self.max_val, 4),
         }
@@ -100,6 +120,8 @@ class TargetMeasurement:
     verified_stdout: str
     verified_exit_code: int
     incremental_compile_ms: Optional[SummaryStats] = None
+    binary_metadata: Optional[Dict[str, Any]] = None
+    session_medians_ms: List[float] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -122,12 +144,14 @@ class TargetMeasurement:
                 else None
             ),
             "runtime_ms": self.runtime_ms.to_dict(),
+            "session_medians_ms": [round(x, 4) for x in self.session_medians_ms],
             "runtime_peak_rss_kb": (
                 self.runtime_peak_rss_kb.to_dict()
                 if self.runtime_peak_rss_kb is not None
                 else None
             ),
             "binary_size_bytes": self.binary_size_bytes,
+            "binary_metadata": self.binary_metadata,
             "verified_stdout": self.verified_stdout,
             "verified_exit_code": self.verified_exit_code,
         }
@@ -152,22 +176,55 @@ def _percentile(sorted_vals: Sequence[float], p: float) -> float:
     return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
 
 
+def _bootstrap_median_ci95(samples: Sequence[float], resamples: int = 1000, seed: int = 20260101) -> Tuple[float, float]:
+    n = len(samples)
+    if n == 0:
+        return 0.0, 0.0
+    if n == 1:
+        v = float(samples[0])
+        return v, v
+    rng = random.Random(seed)
+    vals = [float(x) for x in samples]
+    meds: List[float] = []
+    for _ in range(resamples):
+        draw = sorted(vals[rng.randrange(n)] for _ in range(n))
+        meds.append(_percentile(draw, 0.50))
+    meds.sort()
+    return _percentile(meds, 0.025), _percentile(meds, 0.975)
+
+
 def compute_stats(samples: Sequence[float]) -> SummaryStats:
-    """Compute median, Q1, Q3, IQR (Q3 - Q1), min, and max for numeric samples."""
+    """Compute median, mean, Q1, Q3, IQR, variance, stddev, CV%, 95% CI, and variance flag."""
     if not samples:
         raise ValueError("Cannot compute stats for empty sample list")
     ordered = sorted(float(x) for x in samples)
+    n = len(ordered)
     q1 = _percentile(ordered, 0.25)
     med = _percentile(ordered, 0.50)
     q3 = _percentile(ordered, 0.75)
+    iqr = q3 - q1
+    mean = sum(ordered) / n
+    variance = sum((x - mean) ** 2 for x in ordered) / (n - 1) if n > 1 else 0.0
+    stddev = math.sqrt(variance)
+    cv_pct = (stddev / mean * 100.0) if mean > 0.0 else 0.0
+    iqr_ratio_pct = (iqr / med * 100.0) if med > 0.0 else 0.0
+    ci_lo, ci_hi = _bootstrap_median_ci95(ordered)
+    high_variance = (n >= 3) and (cv_pct > 10.0 or iqr_ratio_pct > 15.0)
     return SummaryStats(
-        n=len(ordered),
+        n=n,
         median=med,
         q1=q1,
         q3=q3,
-        iqr=q3 - q1,
+        iqr=iqr,
         min_val=ordered[0],
         max_val=ordered[-1],
+        mean=mean,
+        variance=variance,
+        stddev=stddev,
+        cv_pct=cv_pct,
+        ci95_low=ci_lo,
+        ci95_high=ci_hi,
+        high_variance=high_variance,
     )
 
 
@@ -499,6 +556,7 @@ class CompilerTarget:
     language: str  # "ichor" or "blood"
     compile_fn: Callable[[Path, Path, Path, int], RunResult]
     incremental_compile_fn: Optional[Callable[[Path, Path, Path, int], RunResult]] = None
+    flags: List[str] = field(default_factory=list)
 
 
 def make_ichor_target(ichor_bin: Path, backend: str) -> CompilerTarget:
@@ -544,6 +602,7 @@ def make_ichor_target(ichor_bin: Path, backend: str) -> CompilerTarget:
         language="ichor",
         compile_fn=_compile,
         incremental_compile_fn=_compile_incremental,
+        flags=list(extra_args),
     )
 
 
@@ -627,6 +686,7 @@ def make_blood_target(blood_bin: Path, mode: str) -> CompilerTarget:
         language="blood",
         compile_fn=_compile,
         incremental_compile_fn=_compile_incremental,
+        flags=[mode_flag],
     )
 
 
@@ -644,19 +704,24 @@ def benchmark_workload(
     warmup: int,
     tmpdir: Path,
     include_incremental: bool = False,
+    sessions: int = 1,
+    normalize_strip: bool = True,
 ) -> List[TargetMeasurement]:
     """
-    Compile, verify exact output/exit-code parity across all targets, then
-    measure compile latency, runtime latency, binary size, and peak RSS.
+    Compile, verify exact output/exit-code parity across all targets, inspect
+    binary metadata, then measure compile latency, interleaved multi-session
+    runtime latency, binary size, and peak RSS.
     """
     wl_dir = tmpdir / workload
     wl_dir.mkdir(parents=True, exist_ok=True)
+    eff_sessions = max(1, int(sessions))
 
     # Phase 1: Initial compile + strict output/exit-code parity check across ALL targets
     # before recording any timing results.
     parity_binaries: Dict[str, Path] = {}
     parity_outputs: List[Tuple[str, int, str]] = []
     src_meta: Dict[str, Tuple[Path, int, int]] = {}
+    active_targets: List[Tuple[int, CompilerTarget]] = []
 
     for idx, target in enumerate(targets):
         src = ichor_src if target.language == "ichor" else blood_src
@@ -666,6 +731,7 @@ def benchmark_workload(
         loc = text.count("\n") + (0 if text.endswith("\n") else 1)
         size_bytes = src.stat().st_size
         src_meta[target.label] = (src, loc, size_bytes)
+        active_targets.append((idx, target))
 
         out_bin = wl_dir / f"bin_{idx}"
         # Warmup compilation(s)
@@ -679,12 +745,10 @@ def benchmark_workload(
 
     verified_code, verified_stdout = verify_parity(workload, parity_outputs)
 
-    # Phase 2: Timed compile and runtime iterations
-    measurements: List[TargetMeasurement] = []
-    for idx, target in enumerate(targets):
-        if target.label not in src_meta:
-            continue
-        src, loc, src_bytes = src_meta[target.label]
+    # Phase 2: Timed compile iterations + binary metadata inspection
+    compile_results: Dict[str, Tuple[SummaryStats, Optional[SummaryStats], Optional[SummaryStats], int, Dict[str, Any]]] = {}
+    for idx, target in active_targets:
+        src, _loc, _src_bytes = src_meta[target.label]
         out_bin = parity_binaries[target.label]
 
         compile_times: List[float] = []
@@ -695,7 +759,13 @@ def benchmark_workload(
             if res.peak_rss_kb is not None:
                 compile_rss.append(res.peak_rss_kb)
 
+        strip_ok = False
+        if normalize_strip:
+            strip_ok = normalize_binary_strip(out_bin)
         binary_size = out_bin.stat().st_size
+        bin_meta = inspect_binary(
+            out_bin, target.language, target.flags, normalized_strip=strip_ok
+        ).to_dict()
 
         inc_comp_stats: Optional[SummaryStats] = None
         if include_incremental and target.incremental_compile_fn is not None:
@@ -708,28 +778,60 @@ def benchmark_workload(
                 inc_times.append(res.wall_ms)
             inc_comp_stats = compute_stats(inc_times)
 
-        # Runtime warmup (additional to parity check if warmup > 1)
-        for _ in range(max(0, warmup - 1)):
-            run_measured([str(out_bin)])
-
-        runtime_times: List[float] = []
-        runtime_rss: List[float] = []
-        for _ in range(iterations):
-            res = run_measured([str(out_bin)], check=False)
-            if res.returncode != verified_code or res.stdout != verified_stdout:
-                raise ParityError(
-                    f"Non-deterministic output on '{workload}' for '{target.label}': "
-                    f"(exit={res.returncode}, stdout={res.stdout!r}) != "
-                    f"(exit={verified_code}, stdout={verified_stdout!r})"
-                )
-            runtime_times.append(res.wall_ms)
-            if res.peak_rss_kb is not None:
-                runtime_rss.append(res.peak_rss_kb)
-
         comp_stats = compute_stats(compile_times)
-        run_stats = compute_stats(runtime_times)
         comp_rss_stats = compute_stats(compile_rss) if compile_rss else None
-        run_rss_stats = compute_stats(runtime_rss) if runtime_rss else None
+        compile_results[target.label] = (
+            comp_stats,
+            comp_rss_stats,
+            inc_comp_stats,
+            binary_size,
+            bin_meta,
+        )
+
+    # Phase 3: Interleaved multi-session runtime measurements (ABBA/alternating order)
+    runtime_times_by_label: Dict[str, List[float]] = {t.label: [] for _, t in active_targets}
+    runtime_rss_by_label: Dict[str, List[float]] = {t.label: [] for _, t in active_targets}
+    session_medians_by_label: Dict[str, List[float]] = {t.label: [] for _, t in active_targets}
+
+    for _sess in range(eff_sessions):
+        # Warmup per session across all targets
+        for _ in range(max(0, warmup)):
+            for _, target in active_targets:
+                run_measured([str(parity_binaries[target.label])])
+
+        sess_times: Dict[str, List[float]] = {t.label: [] for _, t in active_targets}
+        # Interleave target execution in alternating forward/reverse order per iteration
+        for it in range(iterations):
+            order = active_targets if (it % 2 == 0) else list(reversed(active_targets))
+            for _, target in order:
+                out_bin = parity_binaries[target.label]
+                res = run_measured([str(out_bin)], check=False)
+                if res.returncode != verified_code or res.stdout != verified_stdout:
+                    raise ParityError(
+                        f"Non-deterministic output on '{workload}' for '{target.label}': "
+                        f"(exit={res.returncode}, stdout={res.stdout!r}) != "
+                        f"(exit={verified_code}, stdout={verified_stdout!r})"
+                    )
+                sess_times[target.label].append(res.wall_ms)
+                runtime_times_by_label[target.label].append(res.wall_ms)
+                if res.peak_rss_kb is not None:
+                    runtime_rss_by_label[target.label].append(res.peak_rss_kb)
+
+        for _, target in active_targets:
+            st = sess_times[target.label]
+            session_medians_by_label[target.label].append(
+                _percentile(sorted(st), 0.50)
+            )
+
+    measurements: List[TargetMeasurement] = []
+    for _idx, target in active_targets:
+        _src, loc, src_bytes = src_meta[target.label]
+        comp_stats, comp_rss_stats, inc_comp_stats, binary_size, bin_meta = compile_results[
+            target.label
+        ]
+        run_stats = compute_stats(runtime_times_by_label[target.label])
+        run_rss = runtime_rss_by_label[target.label]
+        run_rss_stats = compute_stats(run_rss) if run_rss else None
 
         med_sec = comp_stats.median / 1000.0
         loc_per_sec = (loc / med_sec) if med_sec > 0 else 0.0
@@ -752,6 +854,8 @@ def benchmark_workload(
                 verified_stdout=verified_stdout,
                 verified_exit_code=verified_code,
                 incremental_compile_ms=inc_comp_stats,
+                binary_metadata=bin_meta,
+                session_medians_ms=session_medians_by_label[target.label],
             )
         )
     return measurements
@@ -840,7 +944,7 @@ def format_markdown(report: Dict[str, Any]) -> str:
         f"- **Ichor**: `{env['ichor_version']}` (`{env['ichor_bin']}`)",
         f"- **Blood**: `{env['blood_version']}`"
         + (f" (`{env['blood_bin']}`)" if env["blood_available"] else " *(unavailable — graceful CI fallback)*"),
-        f"- **Iterations**: `{report['config']['iterations']}` measured (after `{report['config']['warmup']}` warmup)",
+        f"- **Iterations**: `{report['config']['iterations']}` measured × `{report['config'].get('sessions', 1)}` session(s) (interleaved, after `{report['config']['warmup']}` warmup, strip-normalized: `{report['config'].get('normalize_strip', True)}`)",
         "",
     ]
 
@@ -924,6 +1028,34 @@ def format_markdown(report: Dict[str, Any]) -> str:
                 f"| **{_fmt_ratio(s.get('compile_rss_ratio_x'))}** |"
             )
 
+    bin_meta_rows: List[str] = []
+    for m in report["measurements"]:
+        bm = m.get("binary_metadata")
+        if isinstance(bm, dict):
+            libs = ", ".join(bm.get("shared_libraries") or []) or "none"
+            stripped = (
+                "yes" if bm.get("stripped") is True else ("no" if bm.get("stripped") is False else "n/a")
+            )
+            dbg = (
+                "yes" if bm.get("has_debug_info") is True else ("no" if bm.get("has_debug_info") is False else "n/a")
+            )
+            bin_meta_rows.append(
+                f"| `{m['workload']}` | {m['compiler']} | `{bm.get('optimization_level', 'unknown')}` "
+                f"| `{bm.get('format', 'unknown')}` | `{bm.get('linking', 'unknown')}` "
+                f"| {stripped} | {dbg} | {bm.get('size_bytes', m['binary_size_bytes']):,} | `{libs}` |"
+            )
+    if bin_meta_rows:
+        lines.extend(
+            [
+                "",
+                "## Binary Metadata",
+                "",
+                "| Workload | Compiler | Opt | Format | Linking | Stripped | Debug Info | Size (B) | Shared Libs |",
+                "|---|---|---|---|---|---:|---:|---:|---|",
+                *bin_meta_rows,
+            ]
+        )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -940,14 +1072,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--iterations",
         type=int,
-        default=15,
-        help="Measured iterations per metric after warmup (default: 15).",
+        default=30,
+        help="Measured iterations per metric per session after warmup (default: 30).",
     )
     parser.add_argument(
         "--warmup",
         type=int,
+        default=3,
+        help="Warmup iterations before timing (default: 3).",
+    )
+    parser.add_argument(
+        "--sessions",
+        type=int,
         default=1,
-        help="Warmup iterations before timing (default: 1).",
+        help="Independent benchmark sessions to reduce thermal/scheduling drift (default: 1).",
+    )
+    parser.add_argument(
+        "--no-normalize-strip",
+        action="store_true",
+        help="Disable strip normalization of compiled binaries before inspection/timing.",
     )
     parser.add_argument(
         "--workloads",
@@ -1097,6 +1240,8 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
                     warmup=args.warmup,
                     tmpdir=tmpdir,
                     include_incremental=args.include_incremental,
+                    sessions=getattr(args, "sessions", 1),
+                    normalize_strip=not getattr(args, "no_normalize_strip", False),
                 )
             )
 
@@ -1117,6 +1262,8 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
                     warmup=args.warmup,
                     tmpdir=tmpdir,
                     include_incremental=args.include_incremental,
+                    sessions=getattr(args, "sessions", 1),
+                    normalize_strip=not getattr(args, "no_normalize_strip", False),
                 )
             )
 
@@ -1141,6 +1288,8 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
         "config": {
             "iterations": args.iterations,
             "warmup": args.warmup,
+            "sessions": getattr(args, "sessions", 1),
+            "normalize_strip": not getattr(args, "no_normalize_strip", False),
             "workloads": workloads,
             "throughput_fns": args.throughput_fns,
             "ichor_backends": ichor_backends,

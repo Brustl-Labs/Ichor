@@ -1,3 +1,4 @@
+pub mod binmeta;
 pub mod compare;
 pub mod json;
 pub mod runner;

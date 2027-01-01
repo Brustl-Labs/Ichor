@@ -2,8 +2,9 @@
   "schema_version": "1.0.0",
   "toolchain_lock_file": "bench/toolchains.json",
   "runner_defaults": {
-    "warmup_iters": 2,
-    "abba_blocks": 5,
+    "warmup_iters": 5,
+    "abba_blocks": 15,
+    "sessions": 1,
     "cpu_core": 0,
     "bootstrap_resamples": 2000,
     "bootstrap_seed": 20260101,
@@ -66,6 +67,15 @@
       "params": {
         "num_nodes": 4096,
         "rounds": 60
+      }
+    },
+    "json_events_v1": {
+      "generator": "json_events",
+      "seed": 5005,
+      "output_path": "bench/datasets/json_events_v1.ndjson",
+      "expected_sha256": "00ec983d7992443f9341824f2f29f3c5fd08654a42c7eec6b9245ddd89f0f308",
+      "params": {
+        "num_records": 80000
       }
     }
   },
@@ -202,6 +212,40 @@
         "blood": {
           "status": "ready",
           "source": "bench/workloads/arena_tree_walk/main.blood",
+          "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        }
+      }
+    },
+    {
+      "id": "json_parse_stream",
+      "name": "Structured NDJSON Record Stream Parser",
+      "domain": "zero_copy_io_streaming",
+      "status": "ready",
+      "dataset_id": "json_events_v1",
+      "max_regression_pct": 5.0,
+      "parity": {
+        "method": "sha256",
+        "source": "stdout",
+        "output_file": null,
+        "expected": "21081ad59aa733d6286ab8d3ca04570627525405caebe8c8d375cf04d3598d7b"
+      },
+      "targets": {
+        "ichor": {
+          "status": "ready",
+          "source": "bench/workloads/json_parse_stream/main.ichor",
+          "build_cmd": ["{ichor_bin}", "build", "{source}", "--release", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "rust": {
+          "status": "ready",
+          "source": "bench/workloads/json_parse_stream/main.rs",
+          "build_cmd": ["{rustc_bin}", "-C", "opt-level=3", "-C", "target-cpu=native", "{source}", "-o", "{bin}"],
+          "run_cmd": ["{bin}", "{dataset}"]
+        },
+        "blood": {
+          "status": "ready",
+          "source": "bench/workloads/json_parse_stream/main.blood",
           "build_cmd": ["{blood_bin}", "build", "--release", "{source}", "-o", "{bin}"],
           "run_cmd": ["{bin}", "{dataset}"]
         }

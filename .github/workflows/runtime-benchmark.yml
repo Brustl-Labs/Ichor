@@ -19,13 +19,17 @@ on:
         required: false
         default: "10"
       warmup:
-        description: "Warmup iterations per target"
+        description: "Warmup iterations per target per session"
         required: false
-        default: "3"
+        default: "5"
       samples:
-        description: "Timed samples per target"
+        description: "Timed samples per target per session"
         required: false
-        default: "11"
+        default: "30"
+      sessions:
+        description: "Independent benchmark sessions"
+        required: false
+        default: "1"
 
 permissions:
   contents: read
@@ -87,8 +91,9 @@ jobs:
           THRESHOLD_PCT: ${{ inputs.threshold_pct || vars.BENCHMARK_THRESHOLD_PCT || '5' }}
           WORKLOAD_THRESHOLD_PCT: ${{ inputs.workload_threshold_pct || vars.BENCHMARK_WORKLOAD_THRESHOLD_PCT || '7' }}
           NOISE_MARGIN_PCT: ${{ inputs.noise_margin_pct || vars.BENCHMARK_NOISE_MARGIN_PCT || '10' }}
-          WARMUP: ${{ inputs.warmup || '3' }}
-          SAMPLES: ${{ inputs.samples || '11' }}
+          WARMUP: ${{ inputs.warmup || '5' }}
+          SAMPLES: ${{ inputs.samples || '30' }}
+          SESSIONS: ${{ inputs.sessions || '1' }}
         run: |
           mkdir -p artifacts
           run_micro_gate() {
@@ -98,8 +103,10 @@ jobs:
               --ichor-backend llvm \
               --blood-bin "$HOME/.blood/bin/blood" \
               --require-blood \
+              --strict-binary-parity \
               --warmup "$WARMUP" \
               --samples "$SAMPLES" \
+              --sessions "$SESSIONS" \
               --output-json artifacts/runtime-benchmark-report.json \
               --markdown-summary artifacts/runtime-benchmark-summary.md \
               --baseline benchmarks/baseline.json \
@@ -133,6 +140,7 @@ jobs:
               --ichor-bin ./target/release/ichor \
               --blood-bin "$HOME/.blood/bin/blood" \
               --require-blood \
+              --strict-binary-parity \
               --baseline bench/baseline.json \
               --noise-margin-pct "$NOISE_MARGIN_PCT" \
               --json-out artifacts/domain-benchmark-report.json \
