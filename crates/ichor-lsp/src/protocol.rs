@@ -651,7 +651,7 @@ pub fn initialize_result() -> Value {
         },
         "serverInfo": {
             "name": "ichor-lsp",
-            "version": "0.1.0"
+            "version": env!("CARGO_PKG_VERSION")
         }
     })
 }

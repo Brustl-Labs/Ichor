@@ -7,15 +7,26 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. v0.1.0); defaults to tag/SHA"
+        description: "Release version label (e.g. v0.0.1-pre-alpha); defaults to tag/SHA"
         required: false
         default: ""
+  workflow_call:
+    inputs:
+      tag:
+        description: "Git tag to build and publish (e.g. v0.0.1-pre-alpha)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -42,19 +53,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Resolve and validate release version
         id: meta
         env:
+          CALL_TAG: ${{ inputs.tag }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ -n "$INPUT_VERSION" ]]; then
+          IS_TAG_RELEASE=0
+          if [[ -n "$CALL_TAG" ]]; then
+            VER="$CALL_TAG"
+            IS_TAG_RELEASE=1
+          elif [[ -n "$INPUT_VERSION" ]]; then
             VER="$INPUT_VERSION"
           elif [[ "$REF_TYPE" == "tag" ]]; then
             VER="$REF_NAME"
+            IS_TAG_RELEASE=1
           else
             VER="dev-${GITHUB_SHA::8}"
           fi
@@ -64,7 +83,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "$REF_TYPE" == "tag" ]]; then
+          if [[ "$IS_TAG_RELEASE" -eq 1 ]]; then
             if [[ ! "$VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
               echo "error: release tag '${VER}' must follow vX.Y.Z semver format" >&2
               exit 1
@@ -129,7 +148,7 @@ jobs:
   publish-release:
     name: publish-release
     needs: build-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_call' && inputs.tag != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -137,6 +156,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Download all platform archives
         uses: actions/download-artifact@v4
@@ -146,7 +167,7 @@ jobs:
 
       - name: Generate and verify combined SHA256SUMS.txt
         env:
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           ./scripts/package-release.sh \
@@ -156,7 +177,7 @@ jobs:
 
       - name: Smoke-test Linux x86_64 archive via install.sh
         env:
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           INSTALL_TEST_DIR="${RUNNER_TEMP}/ichor-release-verify"
@@ -170,23 +191,40 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
+          FORCE_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
-          if [[ "$RELEASE_VERSION" == *-* ]]; then
+          if [[ "$RELEASE_VERSION" == *-* || "$FORCE_PRERELEASE" == "true" ]]; then
             EXTRA_ARGS+=(--prerelease)
           fi
-          gh release create "$RELEASE_VERSION" dist-all/* \
-            --verify-tag \
-            --title "Ichor ${RELEASE_VERSION}" \
-            --generate-notes \
-            "${EXTRA_ARGS[@]}"
+
+          IS_DRAFT=""
+          if IS_DRAFT="$(gh release view "$RELEASE_VERSION" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_VERSION}" >/dev/null
+              gh release upload "$RELEASE_VERSION" dist-all/* --clobber
+              gh release edit "$RELEASE_VERSION" \
+                --draft=false \
+                --title "Ichor ${RELEASE_VERSION}" \
+                "${EXTRA_ARGS[@]}"
+            else
+              echo "error: GitHub Release '${RELEASE_VERSION}' is already published" >&2
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_VERSION" dist-all/* \
+              --verify-tag \
+              --title "Ichor ${RELEASE_VERSION}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
 
       - name: Verify published GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           ASSETS="$(gh release view "$RELEASE_VERSION" --json assets --jq '.assets[].name')"
