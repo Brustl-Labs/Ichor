@@ -854,6 +854,316 @@ fn test_uring_stress_over_64_ops_and_prep_error_cleanup() -> i64 {
     return 0;
 }
 
+fn test_uring_defer_taskrun_submit_peek_pipe() -> i64 {
+    let ur = uring_create(32);
+    if ur.err != 0 { return 200; }
+    let mut ring = ur.ring;
+
+    // Whenever COOP_TASKRUN (256) or DEFER_TASKRUN (8192) is enabled,
+    // TASKRUN_FLAG (512) must also be enabled so IORING_SQ_TASKRUN is reliable.
+    let flags = uring_setup_flags(&ring);
+    if ((flags & 256) != 0 || (flags & 8192) != 0) && (flags & 512) == 0 {
+        uring_destroy(ring);
+        return 201;
+    }
+
+    let pp = os_pipe_create();
+    if pp.err != 0 {
+        uring_destroy(ring);
+        return 202;
+    }
+
+    let mut a = allocator_tracking();
+    let wbuf = alloc_allocate(&mut a, layout_array_u8(64));
+    let rbuf = alloc_allocate_zeroed(&mut a, layout_array_u8(64));
+    let batch = alloc_allocate(&mut a, layout_array_i64(4 * 3));
+    let mut i = 0;
+    while i < 64 { buf_write_u8(wbuf.ptr, i, (i * 7 + 13) & 255); i += 1; }
+
+    // 1. Non-blocking uring_submit + uring_peek_cqe on a ready pipe must not stall.
+    if os_write(pp.fd1, wbuf.ptr, 64) != 64 { return 203; }
+    if uring_prep_read(&mut ring, pp.fd0, rbuf.ptr, 64, -1, 6001 as u64) != 0 { return 204; }
+    if uring_submit(&ring) < 0 { return 205; }
+
+    let deadline1 = os_monotonic_ns() + 200_000_000;
+    let mut got_single = false;
+    while os_monotonic_ns() < deadline1 {
+        let cqe = uring_peek_cqe(&mut ring);
+        if cqe.valid {
+            if cqe.user_data != (6001 as u64) || cqe.res != 64 { return 206; }
+            got_single = true;
+            break;
+        }
+    }
+    if !got_single { return 207; }
+    let s_w = slice_from_raw(wbuf.ptr, 64);
+    let s_r = slice_from_raw(rbuf.ptr, 64);
+    if !slice_eq(&s_w, &s_r) { return 208; }
+
+    // 2. Non-blocking uring_submit + uring_peek_batch_cqe on a ready pipe must not stall.
+    i = 0;
+    while i < 64 { buf_write_u8(rbuf.ptr, i, 0); i += 1; }
+    if os_write(pp.fd1, wbuf.ptr, 64) != 64 { return 209; }
+    if uring_prep_read(&mut ring, pp.fd0, rbuf.ptr, 64, -1, 6002 as u64) != 0 { return 210; }
+    if uring_submit(&ring) < 0 { return 211; }
+
+    let deadline2 = os_monotonic_ns() + 200_000_000;
+    let mut got_batch = false;
+    while os_monotonic_ns() < deadline2 {
+        let n = uring_peek_batch_cqe(&mut ring, batch.ptr, 4);
+        if n < 0 { return 212; }
+        if n > 0 {
+            let cqe = uring_cqe_batch_get(batch.ptr, 0);
+            if n != 1 || cqe.user_data != (6002 as u64) || cqe.res != 64 { return 213; }
+            got_batch = true;
+            break;
+        }
+    }
+    if !got_batch { return 214; }
+    if !slice_eq(&s_w, &s_r) { return 215; }
+
+    alloc_deallocate(&mut a, wbuf.ptr, layout_array_u8(64));
+    alloc_deallocate(&mut a, rbuf.ptr, layout_array_u8(64));
+    alloc_deallocate(&mut a, batch.ptr, layout_array_i64(4 * 3));
+    os_close(pp.fd0);
+    os_close(pp.fd1);
+    uring_destroy(ring);
+    if allocator_has_leaks(&a) { return 216; }
+    return 0;
+}
+
+fn test_uring_pool_slot_wrap_and_exhaustion() -> i64 {
+    let ur = uring_create(4);
+    if ur.err != 0 { return 220; }
+    let mut ring = ur.ring;
+    let cap = uring_sq_entries(&ring);
+    if cap < 4 { uring_destroy(ring); return 221; }
+
+    let pp_a = os_pipe_create();
+    let pp_b = os_pipe_create();
+    if pp_a.err != 0 || pp_b.err != 0 { uring_destroy(ring); return 222; }
+
+    let mut a = allocator_tracking();
+    let wa = alloc_allocate(&mut a, layout_array_u8(32));
+    let wb = alloc_allocate(&mut a, layout_array_u8(32));
+    let ra0 = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
+    let ra1 = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
+    let rb0 = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
+    let rb1 = alloc_allocate_zeroed(&mut a, layout_array_u8(16));
+    let ptrs_a = alloc_allocate(&mut a, layout_array_u64(2));
+    let lens_a = alloc_allocate(&mut a, layout_array_i64(2));
+    let ptrs_b = alloc_allocate(&mut a, layout_array_u64(2));
+    let lens_b = alloc_allocate(&mut a, layout_array_i64(2));
+
+    let mut i = 0;
+    while i < 32 {
+        buf_write_u8(wa.ptr, i, (0x10 + i) & 255);
+        buf_write_u8(wb.ptr, i, (0x80 + i) & 255);
+        i += 1;
+    }
+    buf_write_u64(ptrs_a.ptr, 0, ra0.ptr);
+    buf_write_u64(ptrs_a.ptr, 1, ra1.ptr);
+    buf_write_i64(lens_a.ptr, 0, 16);
+    buf_write_i64(lens_a.ptr, 1, 16);
+    buf_write_u64(ptrs_b.ptr, 0, rb0.ptr);
+    buf_write_u64(ptrs_b.ptr, 1, rb1.ptr);
+    buf_write_i64(lens_b.ptr, 0, 16);
+    buf_write_i64(lens_b.ptr, 1, 16);
+
+    // 1. iov_pool wrap protection:
+    // Queue blocking readv on pipe A (occupies a slot), then wrap sq_tail by submitting `cap` NOPs
+    // so the next SQE lands on the same sq_tail & sq_mask index, then queue readv on pipe B.
+    if uring_prep_readv(&mut ring, pp_a.fd0, ptrs_a.ptr, lens_a.ptr, 2, -1, 6100 as u64) != 0 { return 223; }
+    if uring_submit(&ring) < 0 { return 224; }
+
+    let mut k = 0;
+    while k < cap {
+        if uring_prep_nop(&mut ring, (6150 + k) as u64) != 0 { return 225; }
+        k += 1;
+    }
+    if uring_submit_and_wait(&ring, cap) < 0 { return 226; }
+    k = 0;
+    while k < cap {
+        let ncqe = uring_wait_cqe(&mut ring);
+        if !ncqe.valid || ncqe.res != 0 { return 227; }
+        k += 1;
+    }
+
+    // Now sq_tail & sq_mask matches the original readv on pipe A!
+    if uring_prep_readv(&mut ring, pp_b.fd0, ptrs_b.ptr, lens_b.ptr, 2, -1, 6101 as u64) != 0 { return 228; }
+    if uring_submit(&ring) < 0 { return 229; }
+
+    // Unblock pipe B first, then pipe A, and verify neither iovec array was overwritten.
+    if os_write(pp_b.fd1, wb.ptr, 32) != 32 { return 230; }
+    if os_write(pp_a.fd1, wa.ptr, 32) != 32 { return 231; }
+    if uring_submit_and_wait(&ring, 2) < 0 { return 232; }
+    let mut seen_a = false;
+    let mut seen_b = false;
+    k = 0;
+    while k < 2 {
+        let cqe = uring_wait_cqe(&mut ring);
+        if !cqe.valid || cqe.res != 32 { return 233; }
+        if cqe.user_data == (6100 as u64) { seen_a = true; }
+        if cqe.user_data == (6101 as u64) { seen_b = true; }
+        k += 1;
+    }
+    if !seen_a || !seen_b { return 234; }
+    let mut j = 0;
+    while j < 16 {
+        if buf_read_u8(ra0.ptr, j) != ((0x10 + j) & 255) { return 235; }
+        if buf_read_u8(ra1.ptr, j) != ((0x20 + j) & 255) { return 236; }
+        if buf_read_u8(rb0.ptr, j) != ((0x80 + j) & 255) { return 237; }
+        if buf_read_u8(rb1.ptr, j) != ((0x90 + j) & 255) { return 238; }
+        j += 1;
+    }
+
+    // 2. iov_pool exhaustion (-EAGAIN) and reused user_data single-slot release:
+    // Fill all `cap` iov_pool slots with blocking readv ops (first two share user_data 6190).
+    k = 0;
+    while k < cap {
+        let ud = if k < 2 { 6190 as u64 } else { (6200 + k) as u64 };
+        if uring_prep_readv(&mut ring, pp_a.fd0, ptrs_a.ptr, lens_a.ptr, 2, -1, ud) != 0 { return 239; }
+        k += 1;
+    }
+    // Submit so SQ entries are free, but all iov_pool slots remain occupied in-flight.
+    if uring_submit(&ring) < 0 { return 240; }
+    // Next prep_readv and prep_writev must fail with -EAGAIN (-11) without advancing sq_tail.
+    if uring_prep_readv(&mut ring, pp_a.fd0, ptrs_a.ptr, lens_a.ptr, 2, -1, 6299 as u64) != -11 { return 241; }
+    if uring_prep_writev(&mut ring, pp_a.fd1, ptrs_a.ptr, lens_a.ptr, 2, -1, 6300 as u64) != -11 { return 242; }
+
+    // Unblock exactly one readv -> reaping it releases one slot (even with reused user_data).
+    if os_write(pp_a.fd1, wa.ptr, 32) != 32 { return 243; }
+    if uring_submit_and_wait(&ring, 1) < 0 { return 244; }
+    let one = uring_wait_cqe(&mut ring);
+    if !one.valid || one.res != 32 { return 245; }
+
+    // Now exactly one iov_pool slot is free: one prep_readv succeeds, a second returns -EAGAIN (-11).
+    if uring_prep_readv(&mut ring, pp_b.fd0, ptrs_b.ptr, lens_b.ptr, 2, -1, 6301 as u64) != 0 { return 246; }
+    if uring_prep_readv(&mut ring, pp_b.fd0, ptrs_b.ptr, lens_b.ptr, 2, -1, 6302 as u64) != -11 { return 247; }
+    if uring_submit(&ring) < 0 { return 248; }
+
+    // Drain remaining (cap - 1) readv ops on pipe A and 1 on pipe B.
+    k = 0;
+    while k < (cap - 1) {
+        if os_write(pp_a.fd1, wa.ptr, 32) != 32 { return 249; }
+        k += 1;
+    }
+    if os_write(pp_b.fd1, wb.ptr, 32) != 32 { return 250; }
+    if uring_submit_and_wait(&ring, cap) < 0 { return 251; }
+    k = 0;
+    while k < cap {
+        let rcqe = uring_wait_cqe(&mut ring);
+        if !rcqe.valid || rcqe.res != 32 { return 252; }
+        k += 1;
+    }
+
+    // 3. ts_pool wrap protection and exhaustion (-EAGAIN):
+    // Queue a long 5s timeout, wrap sq_tail with `cap` NOPs, then queue a short 2ms timeout.
+    if uring_prep_timeout(&mut ring, 5_000_000_000, 0, 0, 6400 as u64) != 0 { return 253; }
+    if uring_submit(&ring) < 0 { return 254; }
+    k = 0;
+    while k < cap {
+        if uring_prep_nop(&mut ring, (6450 + k) as u64) != 0 { return 255; }
+        k += 1;
+    }
+    if uring_submit_and_wait(&ring, cap) < 0 { return 256; }
+    k = 0;
+    while k < cap {
+        let ncqe = uring_wait_cqe(&mut ring);
+        if !ncqe.valid || ncqe.res != 0 { return 257; }
+        k += 1;
+    }
+
+    // Queue short 2ms timeout at wrapped sq_tail & sq_mask index; it must fire first (6401).
+    if uring_prep_timeout(&mut ring, 2_000_000, 0, 0, 6401 as u64) != 0 { return 258; }
+    if uring_submit_and_wait(&ring, 1) < 0 { return 259; }
+    let short_cqe = uring_wait_cqe(&mut ring);
+    if !short_cqe.valid || short_cqe.user_data != (6401 as u64) { return 260; }
+
+    // Cancel the still-pending 5s timeout (6400) via async_cancel and reap both CQEs.
+    if uring_prep_async_cancel(&mut ring, 6400 as u64, 0, 6402 as u64) != 0 { return 261; }
+    if uring_submit_and_wait(&ring, 2) < 0 { return 262; }
+    let tc1 = uring_wait_cqe(&mut ring);
+    let tc2 = uring_wait_cqe(&mut ring);
+    if !tc1.valid || !tc2.valid { return 263; }
+
+    // Exhaust all `cap` ts_pool slots, submit so SQ has space, verify next timeout returns -EAGAIN.
+    k = 0;
+    while k < cap {
+        if uring_prep_timeout(&mut ring, 5_000_000_000, 0, 0, (6500 + k) as u64) != 0 { return 264; }
+        k += 1;
+    }
+    if uring_submit(&ring) < 0 { return 265; }
+    if uring_prep_timeout(&mut ring, 5_000_000_000, 0, 0, 6599 as u64) != -11 { return 266; }
+
+    // Cancel and reap all `cap` timeouts one by one.
+    k = 0;
+    while k < cap {
+        if uring_prep_async_cancel(&mut ring, (6500 + k) as u64, 0, (6600 + k) as u64) != 0 { return 267; }
+        if uring_submit_and_wait(&ring, 2) < 0 { return 268; }
+        let c1 = uring_wait_cqe(&mut ring);
+        let c2 = uring_wait_cqe(&mut ring);
+        if !c1.valid || !c2.valid { return 269; }
+        k += 1;
+    }
+
+    // Verify ts_pool slots are released and a new timeout succeeds.
+    if uring_prep_timeout(&mut ring, 1_000_000, 0, 0, 6700 as u64) != 0 { return 270; }
+    if uring_submit_and_wait(&ring, 1) < 0 { return 271; }
+    let final_tc = uring_wait_cqe(&mut ring);
+    if !final_tc.valid || final_tc.user_data != (6700 as u64) { return 272; }
+
+    alloc_deallocate(&mut a, wa.ptr, layout_array_u8(32));
+    alloc_deallocate(&mut a, wb.ptr, layout_array_u8(32));
+    alloc_deallocate(&mut a, ra0.ptr, layout_array_u8(16));
+    alloc_deallocate(&mut a, ra1.ptr, layout_array_u8(16));
+    alloc_deallocate(&mut a, rb0.ptr, layout_array_u8(16));
+    alloc_deallocate(&mut a, rb1.ptr, layout_array_u8(16));
+    alloc_deallocate(&mut a, ptrs_a.ptr, layout_array_u64(2));
+    alloc_deallocate(&mut a, lens_a.ptr, layout_array_i64(2));
+    alloc_deallocate(&mut a, ptrs_b.ptr, layout_array_u64(2));
+    alloc_deallocate(&mut a, lens_b.ptr, layout_array_i64(2));
+    os_close(pp_a.fd0);
+    os_close(pp_a.fd1);
+    os_close(pp_b.fd0);
+    os_close(pp_b.fd1);
+    uring_destroy(ring);
+    if allocator_has_leaks(&a) { return 273; }
+    return 0;
+}
+
+fn test_uring_length_and_buf_index_bounds() -> i64 {
+    let ur = uring_create(16);
+    if ur.err != 0 { return 280; }
+    let mut ring = ur.ring;
+    let over_u32 = 4294967296; // UINT32_MAX + 1
+
+    // All length-taking prep helpers must reject lengths > UINT32_MAX with -EINVAL (-22)
+    // before acquiring an SQE.
+    if uring_prep_read(&mut ring, 0, 0 as u64, over_u32, 0, 7001 as u64) != -22 { return 281; }
+    if uring_prep_write(&mut ring, 0, 0 as u64, over_u32, 0, 7002 as u64) != -22 { return 282; }
+    if uring_prep_read_fixed(&mut ring, 0, 0 as u64, over_u32, 0, 0, 7003 as u64) != -22 { return 283; }
+    if uring_prep_write_fixed(&mut ring, 0, 0 as u64, over_u32, 0, 0, 7004 as u64) != -22 { return 284; }
+    if uring_prep_recv(&mut ring, 0, 0 as u64, over_u32, 0, 0, 7005 as u64) != -22 { return 285; }
+    if uring_prep_recv_buf_select(&mut ring, 0, over_u32, 0, 0, 0, 7006 as u64) != -22 { return 286; }
+    if uring_prep_send(&mut ring, 0, 0 as u64, over_u32, 0, 0, 7007 as u64) != -22 { return 287; }
+    if uring_prep_send_zc(&mut ring, 0, 0 as u64, over_u32, 0, 0, 0, 7008 as u64) != -22 { return 288; }
+    if uring_prep_splice(&mut ring, 0, -1, 1, -1, over_u32, 0, 0, 7009 as u64) != -22 { return 289; }
+
+    // Fixed buffer helpers must also reject buf_index > 65535 with -EINVAL (-22).
+    if uring_prep_read_fixed(&mut ring, 0, 0 as u64, 64, 0, 65536, 7010 as u64) != -22 { return 290; }
+    if uring_prep_write_fixed(&mut ring, 0, 0 as u64, 64, 0, 65536, 7011 as u64) != -22 { return 291; }
+
+    // Confirm none of the rejected preps consumed an SQE.
+    if uring_prep_nop(&mut ring, 7099 as u64) != 0 { return 292; }
+    if uring_submit_and_wait(&ring, 1) != 1 { return 293; }
+    let cqe = uring_wait_cqe(&mut ring);
+    if !cqe.valid || cqe.user_data != (7099 as u64) || cqe.res != 0 { return 294; }
+
+    uring_destroy(ring);
+    return 0;
+}
+
 fn main() -> i64 {
     if !uring_is_supported() {
         // On non-Linux or disabled environments, print 0 (covered by poll_test)
@@ -878,6 +1188,12 @@ fn main() -> i64 {
     if r8 != 0 { println_i64(r8); return r8; }
     let r9 = test_uring_stress_over_64_ops_and_prep_error_cleanup();
     if r9 != 0 { println_i64(r9); return r9; }
+    let r10 = test_uring_defer_taskrun_submit_peek_pipe();
+    if r10 != 0 { println_i64(r10); return r10; }
+    let r11 = test_uring_pool_slot_wrap_and_exhaustion();
+    if r11 != 0 { println_i64(r11); return r11; }
+    let r12 = test_uring_length_and_buf_index_bounds();
+    if r12 != 0 { println_i64(r12); return r12; }
     println_i64(0);
     return 0;
 }
