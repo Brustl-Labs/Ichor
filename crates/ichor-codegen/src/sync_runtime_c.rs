@@ -195,13 +195,27 @@ ICHOR_RT_API int64_t ichor_sync_atomic_swap(uint64_t h, int64_t v, int64_t ord) 
     return atomic_exchange_explicit(p, v, ichor_to_mem_order(ord));
 }
 
+static inline memory_order ichor_cas_fail_mem_order(memory_order smo, int64_t fail) {
+    memory_order fmo = ichor_to_mem_order(fail);
+    if (fmo == memory_order_release || fmo == memory_order_acq_rel) {
+        fmo = memory_order_acquire;
+    }
+    if (smo == memory_order_relaxed || smo == memory_order_release) {
+        return memory_order_relaxed;
+    }
+    if (smo == memory_order_acquire || smo == memory_order_acq_rel) {
+        return (fmo == memory_order_relaxed) ? memory_order_relaxed : memory_order_acquire;
+    }
+    return fmo;
+}
+
 ICHOR_RT_API bool ichor_sync_atomic_cas(uint64_t h, int64_t expected, int64_t desired, int64_t succ, int64_t fail) {
     if (!h) return false;
     _Atomic int64_t* p = (_Atomic int64_t*)(uintptr_t)h;
-    memory_order fmo = ichor_to_mem_order(fail);
-    if (fmo == memory_order_release || fmo == memory_order_acq_rel) fmo = memory_order_acquire;
+    memory_order smo = ichor_to_mem_order(succ);
+    memory_order fmo = ichor_cas_fail_mem_order(smo, fail);
     int64_t exp = expected;
-    return atomic_compare_exchange_strong_explicit(p, &exp, desired, ichor_to_mem_order(succ), fmo);
+    return atomic_compare_exchange_strong_explicit(p, &exp, desired, smo, fmo);
 }
 
 ICHOR_RT_API int64_t ichor_sync_atomic_fetch_and(uint64_t h, int64_t m, int64_t ord) {
@@ -1063,6 +1077,11 @@ struct ichor_scope_group_s;
 struct ichor_race_s;
 struct ichor_io_op_s;
 
+typedef struct ichor_task_waiter_node_s {
+    struct ichor_worker_s* worker;
+    struct ichor_task_waiter_node_s* next;
+} ichor_task_waiter_node_t;
+
 typedef struct ichor_task_s {
     _Alignas(64) ichor_task_kind_t kind;
     ichor_task_fn_t fn;
@@ -1082,7 +1101,8 @@ typedef struct ichor_task_s {
     _Atomic int64_t refcount; /* 1 for handle + 1 for runtime execution (or 1 for detached) */
     _Atomic int64_t cancelled;
     _Atomic uint32_t wait_state; /* RUNNING / HAS_WAITER / DONE */
-    _Atomic(struct ichor_worker_s*) waiter_worker;
+    _Atomic uint64_t waiter_workers_mask; /* lock-free bitmask for worker_id 0..63 */
+    _Atomic(ichor_task_waiter_node_t*) waiter_overflow; /* fallback list for worker_id >= 64 */
     uint8_t read_result_i64;
     uint8_t free_arg_on_done;
     uint8_t from_slab;
@@ -1537,6 +1557,12 @@ static inline void ichor_task_retain(ichor_task_t* t) {
 static inline void ichor_task_release(ichor_task_t* t) {
     if (!t) return;
     if (atomic_fetch_sub_explicit(&t->refcount, 1, memory_order_acq_rel) == 1) {
+        ichor_task_waiter_node_t* ov = atomic_exchange_explicit(&t->waiter_overflow, NULL, memory_order_acq_rel);
+        while (ov) {
+            ichor_task_waiter_node_t* next = ov->next;
+            free(ov);
+            ov = next;
+        }
         if (t->cancel_tok) {
             ichor_cancel_tok_release(t->cancel_tok);
             t->cancel_tok = NULL;
@@ -1546,6 +1572,43 @@ static inline void ichor_task_release(ichor_task_t* t) {
 }
 
 static inline void ichor_worker_unpark(ichor_worker_t* w);
+
+static inline bool ichor_task_add_overflow_waiter(ichor_task_t* t, ichor_worker_t* w) {
+    ichor_task_waiter_node_t* node = (ichor_task_waiter_node_t*)malloc(sizeof(ichor_task_waiter_node_t));
+    if (!node) return false;
+    node->worker = w;
+    ichor_task_waiter_node_t* head = atomic_load_explicit(&t->waiter_overflow, memory_order_acquire);
+    for (;;) {
+        node->next = head;
+        if (atomic_compare_exchange_weak_explicit(
+                &t->waiter_overflow, &head, node,
+                memory_order_seq_cst, memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+static inline void ichor_task_wake_all_worker_waiters(ichor_task_t* t) {
+    uint64_t wmask = atomic_exchange_explicit(&t->waiter_workers_mask, 0, memory_order_seq_cst);
+    if (wmask != 0 && t->rt) {
+        while (wmask != 0) {
+            int idx = __builtin_ctzll(wmask);
+            wmask &= (wmask - 1);
+            if (idx < t->rt->num_workers) {
+                ichor_worker_unpark(&t->rt->workers[idx]);
+            }
+        }
+    }
+    ichor_task_waiter_node_t* ov = atomic_exchange_explicit(&t->waiter_overflow, NULL, memory_order_seq_cst);
+    while (ov) {
+        ichor_task_waiter_node_t* next = ov->next;
+        if (ov->worker) {
+            ichor_worker_unpark(ov->worker);
+        }
+        free(ov);
+        ov = next;
+    }
+}
 
 static inline void ichor_task_complete(ichor_task_t* t, int64_t res) {
     if (t->free_arg_on_done && t->arg != 0) {
@@ -1589,12 +1652,9 @@ static inline void ichor_task_complete(ichor_task_t* t, int64_t res) {
         }
     }
 
-    uint32_t prev = atomic_exchange_explicit(&t->wait_state, ICHOR_TASK_DONE, memory_order_acq_rel);
+    uint32_t prev = atomic_exchange_explicit(&t->wait_state, ICHOR_TASK_DONE, memory_order_seq_cst);
     if (prev == ICHOR_TASK_HAS_WAITER) {
-        ichor_worker_t* ww = atomic_exchange_explicit(&t->waiter_worker, NULL, memory_order_acq_rel);
-        if (ww) {
-            ichor_worker_unpark(ww);
-        }
+        ichor_task_wake_all_worker_waiters(t);
 #if defined(__linux__)
         ichor_futex_wake_all(&t->wait_state);
 #else
@@ -1640,8 +1700,8 @@ static inline void ichor_task_complete(ichor_task_t* t, int64_t res) {
         int64_t rem = atomic_fetch_sub_explicit(&g->remaining, 1, memory_order_acq_rel) - 1;
         if (rem == 0) {
             pthread_mutex_lock(&g->mu);
-            atomic_store_explicit(&g->done, 1u, memory_order_release);
-            ichor_worker_t* gw = atomic_exchange_explicit(&g->waiter_worker, NULL, memory_order_acq_rel);
+            atomic_store_explicit(&g->done, 1u, memory_order_seq_cst);
+            ichor_worker_t* gw = atomic_exchange_explicit(&g->waiter_worker, NULL, memory_order_seq_cst);
             if (gw) {
                 ichor_worker_unpark(gw);
             }
@@ -3082,7 +3142,8 @@ ICHOR_RT_API void ichor_task_rt_waker_wake(uint64_t waker_h) {
     if (!waker_h) return;
     ichor_task_t* task = (ichor_task_t*)(uintptr_t)waker_h;
     ichor_task_retain(task);
-    int64_t st = atomic_load_explicit(&task->poll_state, memory_order_acquire);
+    atomic_thread_fence(memory_order_seq_cst);
+    int64_t st = atomic_load_explicit(&task->poll_state, memory_order_seq_cst);
     for (;;) {
         if (st == ICHOR_TASK_POLL_COMPLETE ||
             st == ICHOR_TASK_POLL_SCHEDULED ||
@@ -3141,7 +3202,7 @@ static inline void ichor_rt_exec_task(ichor_rt_t* rt, ichor_task_t* task) {
 
     if (task->kind == ICHOR_TASK_KIND_POLL) {
         ichor_task_retain(task);
-        atomic_store_explicit(&task->poll_state, ICHOR_TASK_POLL_RUNNING, memory_order_release);
+        atomic_store_explicit(&task->poll_state, ICHOR_TASK_POLL_RUNNING, memory_order_seq_cst);
         int64_t status = task->poll_fn(task->arg, (uint64_t)(uintptr_t)task);
         ichor_tls_current_task = prev_task;
         if (status == ICHOR_POLL_PENDING) {
@@ -3649,7 +3710,8 @@ static inline ichor_task_t* ichor_alloc_task(
     atomic_store_explicit(&t->poll_state, ICHOR_TASK_POLL_SCHEDULED, memory_order_relaxed);
     atomic_store_explicit(&t->cancelled, 0, memory_order_relaxed);
     atomic_store_explicit(&t->wait_state, ICHOR_TASK_RUNNING, memory_order_relaxed);
-    atomic_store_explicit(&t->waiter_worker, NULL, memory_order_relaxed);
+    atomic_store_explicit(&t->waiter_workers_mask, 0, memory_order_relaxed);
+    atomic_store_explicit(&t->waiter_overflow, NULL, memory_order_relaxed);
     atomic_store_explicit(&t->refcount, init_refcount, memory_order_relaxed);
     return t;
 }
@@ -3703,6 +3765,16 @@ ICHOR_RT_API uint64_t ichor_task_rt_spawn_with_cancel(uint64_t rt_h, uint64_t fn
 }
 
 ICHOR_RT_API uint64_t ichor_task_rt_spawn_poll(uint64_t rt_h, uint64_t poll_fn_ptr, uint64_t state_ptr, uint64_t cancel_tok_h) {
+    if (!rt_h || !poll_fn_ptr) return 0;
+    ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
+    ichor_task_t* t = ichor_alloc_task(rt, ICHOR_TASK_KIND_POLL, poll_fn_ptr, state_ptr, cancel_tok_h, false, false, NULL, 2);
+    if (!t) return 0;
+    atomic_fetch_add_explicit(&rt->active_tasks, 1, memory_order_acq_rel);
+    ichor_rt_schedule_task(rt, t);
+    return (uint64_t)(uintptr_t)t;
+}
+
+ICHOR_RT_API uint64_t ichor_task_rt_spawn_poll_result(uint64_t rt_h, uint64_t poll_fn_ptr, uint64_t state_ptr, uint64_t cancel_tok_h) {
     if (!rt_h || !poll_fn_ptr) return 0;
     ichor_rt_t* rt = (ichor_rt_t*)(uintptr_t)rt_h;
     ichor_task_t* t = ichor_alloc_task(rt, ICHOR_TASK_KIND_POLL, poll_fn_ptr, state_ptr, cancel_tok_h, true, false, NULL, 2);
@@ -3784,8 +3856,10 @@ ICHOR_RT_API int64_t ichor_task_rt_join(uint64_t handle_h) {
 
     /* Worker-assisted join: help run tasks and park in local reactor instead of spinning! */
     ichor_worker_t* w = ichor_tls_worker;
-    if (w) {
-        uint64_t my_bit = 1ULL << w->worker_id;
+    if (w && w->rt == t->rt) {
+        bool use_mask = (w->worker_id >= 0 && w->worker_id < 64);
+        uint64_t my_bit = use_mask ? (1ULL << w->worker_id) : 0ULL;
+        bool overflow_registered = false;
         while (atomic_load_explicit(&t->wait_state, memory_order_acquire) != ICHOR_TASK_DONE) {
             ichor_task_t* help = ichor_worker_find_task(w);
             if (help) {
@@ -3802,35 +3876,54 @@ ICHOR_RT_API int64_t ichor_task_rt_join(uint64_t handle_h) {
                 }
             }
             atomic_store_explicit(&w->park_state, ICHOR_WORKER_PARKED, memory_order_relaxed);
-            atomic_store_explicit(&t->waiter_worker, w, memory_order_release);
+            bool waiter_registered = true;
+            if (use_mask) {
+                atomic_fetch_or_explicit(&t->waiter_workers_mask, my_bit, memory_order_seq_cst);
+            } else if (!overflow_registered) {
+                overflow_registered = ichor_task_add_overflow_waiter(t, w);
+                waiter_registered = overflow_registered;
+            }
             uint32_t exp = ICHOR_TASK_RUNNING;
             (void)atomic_compare_exchange_strong_explicit(
                 &t->wait_state, &exp, ICHOR_TASK_HAS_WAITER,
-                memory_order_acq_rel, memory_order_acquire);
-            atomic_fetch_or_explicit(&w->rt->parked_workers, my_bit, memory_order_seq_cst);
-            if (atomic_load_explicit(&t->wait_state, memory_order_acquire) == ICHOR_TASK_DONE) {
-                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                memory_order_seq_cst, memory_order_acquire);
+            if (use_mask) {
+                atomic_fetch_or_explicit(&w->rt->parked_workers, my_bit, memory_order_seq_cst);
+            }
+            if (atomic_load_explicit(&t->wait_state, memory_order_seq_cst) == ICHOR_TASK_DONE) {
+                if (use_mask) {
+                    atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+                }
                 atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
                 break;
             }
             help = ichor_worker_find_task(w);
             if (help) {
-                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                if (use_mask) {
+                    atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+                }
                 atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
                 ichor_rt_exec_task(w->rt, help);
                 continue;
             }
-            if (w->reactor.backend != ICHOR_REACTOR_NONE) {
+            if (waiter_registered && w->reactor.backend != ICHOR_REACTOR_NONE) {
                 if (atomic_load_explicit(&w->park_state, memory_order_acquire) == ICHOR_WORKER_PARKED) {
                     ichor_reactor_poll(&w->reactor, -1);
                 }
             } else {
                 ichor_sync_cpu_relax();
             }
-            atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+            if (use_mask) {
+                atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
+                atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+            }
             atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
         }
-        atomic_store_explicit(&t->waiter_worker, NULL, memory_order_release);
+        if (use_mask) {
+            atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+        }
         return t->result;
     }
 
@@ -4056,9 +4149,9 @@ static inline void ichor_scope_group_wait_and_free(ichor_scope_group_t* g, int64
                     }
                 }
                 atomic_store_explicit(&w->park_state, ICHOR_WORKER_PARKED, memory_order_relaxed);
-                atomic_store_explicit(&g->waiter_worker, w, memory_order_release);
+                atomic_store_explicit(&g->waiter_worker, w, memory_order_seq_cst);
                 atomic_fetch_or_explicit(&w->rt->parked_workers, my_bit, memory_order_seq_cst);
-                if (atomic_load_explicit(&g->done, memory_order_acquire) != 0u) {
+                if (atomic_load_explicit(&g->done, memory_order_seq_cst) != 0u) {
                     atomic_fetch_and_explicit(&w->rt->parked_workers, ~my_bit, memory_order_relaxed);
                     atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
                     break;
@@ -4141,6 +4234,20 @@ ICHOR_RT_API void ichor_task_rt_scope_spawn(uint64_t scope_h, uint64_t fn_ptr, u
 }
 
 ICHOR_RT_API void ichor_task_rt_scope_spawn_poll(uint64_t scope_h, uint64_t poll_fn_ptr, uint64_t state_ptr) {
+    if (!scope_h || !poll_fn_ptr) return;
+    ichor_scope_group_t* g = (ichor_scope_group_t*)(uintptr_t)scope_h;
+    ichor_task_t* t = ichor_alloc_task(
+        g->rt, ICHOR_TASK_KIND_POLL, poll_fn_ptr, state_ptr,
+        (uint64_t)(uintptr_t)g->cancel, false, false, g, 2
+    );
+    if (!t) return;
+    atomic_fetch_add_explicit(&g->remaining, 1, memory_order_acq_rel);
+    ichor_scope_group_track(g, t);
+    atomic_fetch_add_explicit(&g->rt->active_tasks, 1, memory_order_acq_rel);
+    ichor_rt_schedule_task(g->rt, t);
+}
+
+ICHOR_RT_API void ichor_task_rt_scope_spawn_poll_result(uint64_t scope_h, uint64_t poll_fn_ptr, uint64_t state_ptr) {
     if (!scope_h || !poll_fn_ptr) return;
     ichor_scope_group_t* g = (ichor_scope_group_t*)(uintptr_t)scope_h;
     ichor_task_t* t = ichor_alloc_task(
@@ -4474,7 +4581,9 @@ ICHOR_RT_API void ichor_task_rt_with_timeout(uint64_t rt_h, uint64_t task_fn, ui
 
     ichor_worker_t* w = ichor_tls_worker;
     if (w && w->rt == rt) {
-        uint64_t my_bit = 1ULL << w->worker_id;
+        bool use_mask = (w->worker_id >= 0 && w->worker_id < 64);
+        uint64_t my_bit = use_mask ? (1ULL << w->worker_id) : 0ULL;
+        bool overflow_registered = false;
         for (;;) {
             if (atomic_load_explicit(&t->wait_state, memory_order_acquire) == ICHOR_TASK_DONE) {
                 val = t->result;
@@ -4491,26 +4600,40 @@ ICHOR_RT_API void ichor_task_rt_with_timeout(uint64_t rt_h, uint64_t task_fn, ui
                 continue;
             }
             atomic_store_explicit(&w->park_state, ICHOR_WORKER_PARKED, memory_order_relaxed);
-            atomic_store_explicit(&t->waiter_worker, w, memory_order_release);
+            bool waiter_registered = true;
+            if (use_mask) {
+                atomic_fetch_or_explicit(&t->waiter_workers_mask, my_bit, memory_order_seq_cst);
+            } else if (!overflow_registered) {
+                overflow_registered = ichor_task_add_overflow_waiter(t, w);
+                waiter_registered = overflow_registered;
+            }
             uint32_t exp = ICHOR_TASK_RUNNING;
             (void)atomic_compare_exchange_strong_explicit(
                 &t->wait_state, &exp, ICHOR_TASK_HAS_WAITER,
-                memory_order_acq_rel, memory_order_acquire);
-            atomic_fetch_or_explicit(&rt->parked_workers, my_bit, memory_order_seq_cst);
-            if (atomic_load_explicit(&t->wait_state, memory_order_acquire) == ICHOR_TASK_DONE) {
-                atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+                memory_order_seq_cst, memory_order_acquire);
+            if (use_mask) {
+                atomic_fetch_or_explicit(&rt->parked_workers, my_bit, memory_order_seq_cst);
+            }
+            if (atomic_load_explicit(&t->wait_state, memory_order_seq_cst) == ICHOR_TASK_DONE) {
+                if (use_mask) {
+                    atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+                }
                 atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
                 val = t->result;
                 break;
             }
             int64_t rem = deadline - ichor_task_rt_monotonic_ns();
             if (rem <= 0) {
-                atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+                if (use_mask) {
+                    atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+                    atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+                }
                 atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
                 timed_out = true;
                 break;
             }
-            if (w->reactor.backend != ICHOR_REACTOR_NONE) {
+            if (waiter_registered && w->reactor.backend != ICHOR_REACTOR_NONE) {
                 if (atomic_load_explicit(&w->park_state, memory_order_acquire) == ICHOR_WORKER_PARKED) {
                     ichor_reactor_poll(&w->reactor, rem);
                 } else if (w->reactor.local_submit_count > 0) {
@@ -4519,10 +4642,15 @@ ICHOR_RT_API void ichor_task_rt_with_timeout(uint64_t rt_h, uint64_t task_fn, ui
             } else {
                 ichor_sync_sleep_ns(rem < 1000000LL ? rem : 1000000LL);
             }
-            atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+            if (use_mask) {
+                atomic_fetch_and_explicit(&rt->parked_workers, ~my_bit, memory_order_relaxed);
+                atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+            }
             atomic_store_explicit(&w->park_state, ICHOR_WORKER_ACTIVE, memory_order_relaxed);
         }
-        atomic_store_explicit(&t->waiter_worker, NULL, memory_order_release);
+        if (use_mask) {
+            atomic_fetch_and_explicit(&t->waiter_workers_mask, ~my_bit, memory_order_relaxed);
+        }
     } else {
 #if defined(__linux__)
         for (;;) {

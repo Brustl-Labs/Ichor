@@ -8783,7 +8783,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64], span);
                 return Type::U64;
             }
-            "task_rt_scope_spawn" | "task_rt_scope_spawn_poll" | "task_rt_scope_spawn_blocking" => {
+            "task_rt_scope_spawn"
+            | "task_rt_scope_spawn_poll"
+            | "task_rt_scope_spawn_poll_result"
+            | "task_rt_scope_spawn_blocking" => {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
                 return Type::Unit;
             }
@@ -8799,7 +8802,10 @@ impl<'a> FnChecker<'a> {
                 self.check_builtin_args(callee, args, &[Type::U64, Type::U64, Type::U64], span);
                 return Type::U64;
             }
-            "task_rt_spawn_with_cancel" | "task_rt_spawn_poll" | "task_rt_spawn_blocking" => {
+            "task_rt_spawn_with_cancel"
+            | "task_rt_spawn_poll"
+            | "task_rt_spawn_poll_result"
+            | "task_rt_spawn_blocking" => {
                 self.check_builtin_args(
                     callee,
                     args,
