@@ -494,3 +494,33 @@ fn diff_float_rem_f32_and_f64_across_backends() {
     assert_eq!(clif_out, expected_stdout, "unexpected float rem stdout");
 }
 
+#[test]
+fn diff_top_level_const_items_across_all_backends() {
+    let src = r#"
+        const MAGIC: i64 = 42;
+        const NEG_OFFSET: i64 = -7;
+        const PI_APPROX: f64 = 3.5;
+        const ENABLED: bool = true;
+
+        fn main() {
+            println_i64(MAGIC);
+            println_i64(MAGIC + NEG_OFFSET);
+            println_f64(PI_APPROX);
+            println_bool(ENABLED);
+        }
+    "#;
+
+    let expected_stdout = "42\n35\n3.500000\ntrue\n";
+
+    for (backend, opt_level) in [
+        (Backend::Auto, 0),
+        (Backend::Cranelift, 0),
+        (Backend::Llvm, 3),
+        (Backend::C, 2),
+    ] {
+        let (code, stdout) = compile_and_run_with(src, backend, opt_level, LtoMode::None);
+        assert_eq!(code, 0, "unexpected exit code on {:?}", backend);
+        assert_eq!(stdout, expected_stdout, "unexpected stdout on {:?}", backend);
+    }
+}
+

@@ -1275,7 +1275,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
             found: 1,
         }
     );
-    assert_eq!(CACHE_FORMAT_VERSION, 9);
+    assert_eq!(CACHE_FORMAT_VERSION, 10);
 
     // Incremental check must fall back cleanly without panicking or stale hits
     let out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());

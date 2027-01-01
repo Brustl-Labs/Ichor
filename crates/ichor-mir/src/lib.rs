@@ -727,6 +727,19 @@ pub fn lower_program(program: &Program, typed: &TypedProgram) -> MirProgram {
                     });
                 }
             }
+            Item::Const(c) => {
+                if let Some(info) = typed.statics.get(&c.name) {
+                    let (init_int, init_float, init_bool) = eval_static_init(&c.init);
+                    statics.push(MirStatic {
+                        name: c.name.clone(),
+                        mutable: false,
+                        ty: normalize_mir_type(&info.ty),
+                        init_int,
+                        init_float,
+                        init_bool,
+                    });
+                }
+            }
             _ => {}
         }
     }

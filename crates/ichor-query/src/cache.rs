@@ -14,7 +14,7 @@ use crate::fingerprint::Fingerprint;
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
 pub const MODULE_SHARD_MAGIC: &[u8; 8] = b"ICHORMOD";
 pub const CACHE_DELTA_MAGIC: &[u8; 8] = b"ICHORDLT";
-pub const CACHE_FORMAT_VERSION: u32 = 9;
+pub const CACHE_FORMAT_VERSION: u32 = 10;
 pub const CACHE_INDEX_FILENAME: &str = "query-index.bin";
 pub const CACHE_DELTA_FILENAME: &str = "query-cache.delta";
 pub const CACHE_MODULES_DIR: &str = "query-modules";
@@ -63,11 +63,12 @@ pub struct CachedStaticSig {
     pub span: Span,
 }
 
-/// Exported const signature (without initializer expression) cached per module.
+/// Exported const signature (with semantic initializer fingerprint) cached per module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CachedConstSig {
     pub name: String,
     pub ty: TypeExpr,
+    pub init_fingerprint: Fingerprint,
     pub span: Span,
 }
 
@@ -890,6 +891,8 @@ impl BinWriter {
         for c in &sig.consts {
             self.write_str(&c.name);
             self.write_type_expr(&c.ty);
+            self.buf
+                .extend_from_slice(&c.init_fingerprint.to_le_bytes());
             self.write_span(c.span);
         }
 
@@ -1779,8 +1782,15 @@ impl<'a> BinReader<'a> {
         for _ in 0..const_count {
             let name = self.read_str()?;
             let ty = self.read_type_expr(0)?;
+            let init_fp_bytes: [u8; 16] = self.read_exact(16)?.try_into().unwrap();
+            let init_fingerprint = Fingerprint::from_le_bytes(init_fp_bytes);
             let span = self.read_span()?;
-            consts.push(CachedConstSig { name, ty, span });
+            consts.push(CachedConstSig {
+                name,
+                ty,
+                init_fingerprint,
+                span,
+            });
         }
 
         let fn_count = self.read_u32()? as usize;
@@ -3457,6 +3467,60 @@ mod tests {
                 found: prev_version,
             }
         );
+
+        let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
+    }
+
+    #[test]
+    fn cached_const_sig_init_fingerprint_round_trip() {
+        let cache_path = temp_cache_path("const_sig_init_fp");
+
+        let consts = vec![
+            CachedConstSig {
+                name: "MAGIC".to_string(),
+                ty: named_ty("i64", Span::new(13, 16)),
+                init_fingerprint: Fingerprint::from_le_bytes([
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                ]),
+                span: Span::new(0, 22),
+            },
+            CachedConstSig {
+                name: "FLAG".to_string(),
+                ty: named_ty("bool", Span::new(35, 39)),
+                init_fingerprint: Fingerprint::from_le_bytes([
+                    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+                ]),
+                span: Span::new(23, 45),
+            },
+        ];
+
+        let mut module_signatures = HashMap::new();
+        module_signatures.insert(
+            ModuleId(0),
+            CachedModuleSignature {
+                consts: consts.clone(),
+                ..Default::default()
+            },
+        );
+
+        let data = DiskCacheData {
+            compiler_version: "0.1.0-test".to_string(),
+            revision: Revision(1),
+            modules: vec![(ModuleId(0), "main.ichor".to_string())],
+            memos: HashMap::new(),
+            module_imports: HashMap::new(),
+            module_signatures,
+            module_fn_names: HashMap::new(),
+            module_has_statics: HashMap::new(),
+            module_uses_normative: HashMap::new(),
+            module_spec_deps: HashMap::new(),
+        };
+
+        save_disk_cache(&cache_path, &data).expect("save_disk_cache should succeed");
+        let loaded = load_disk_cache(&cache_path, "0.1.0-test")
+            .expect("load_disk_cache should round-trip CachedConstSig cleanly");
+
+        assert_eq!(loaded.module_signatures[&ModuleId(0)].consts, consts);
 
         let _ = std::fs::remove_dir_all(cache_path.parent().unwrap());
     }

@@ -1153,6 +1153,7 @@ fn extract_items_into_signature(
                 sig.consts.push(CachedConstSig {
                     name: c.name.clone(),
                     ty: c.ty.clone(),
+                    init_fingerprint: fingerprint_const_init(c),
                     span: c.span,
                 });
             }
@@ -1339,6 +1340,7 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
         h.write_u8(0x22);
         h.write_str(&c.name);
         hash_type_expr(&mut h, &c.ty);
+        h.write_fingerprint(c.init_fingerprint);
     }
 
     h.write_usize(sig.fn_sigs.len());
