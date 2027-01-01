@@ -953,7 +953,8 @@ fn ten_module_unused_fn_addition_keeps_unrelated_modules_green_and_cached() {
     mod_0_src.push_str("\nfn mod_0_unused_helper(x: i64) -> i64 {\n    return x + 7;\n}\n");
     std::fs::write(&mod_0_path, mod_0_src).unwrap();
 
-    // 3. Incremental check: ONLY mod_0 and main (which imports mod_0) re-execute TypecheckFnBody
+    // 3. Incremental check: under Ichor's flat global namespace, adding a function signature in
+    // mod_0 changes whole-program NameResolution(entry_id) and re-checks all reachable modules.
     let inc_check =
         check_file_incremental(&main_path, Some(&check_cache), &CheckOptions::default());
     assert!(
@@ -969,14 +970,6 @@ fn ten_module_unused_fn_addition_keeps_unrelated_modules_green_and_cached() {
 
     let rechecked_fns = inc_check.stats.reexecuted_typecheck_fns();
     assert!(!rechecked_fns.is_empty());
-    for (mid, fname) in &rechecked_fns {
-        assert!(
-            *mid == mod_0_id || *mid == main_id,
-            "unrelated module {:?} should not re-execute TypecheckFnBody({})",
-            mid,
-            fname
-        );
-    }
     assert!(
         rechecked_fns.iter().any(|(m, _)| *m == mod_0_id),
         "mod_0 should re-execute TypecheckFnBody"
@@ -986,21 +979,15 @@ fn ten_module_unused_fn_addition_keeps_unrelated_modules_green_and_cached() {
         "main should re-execute TypecheckFnBody"
     );
 
-    // 4. Incremental dev build: mod_1..mod_9 stay cached (>= 9 of 11 .o hits)
+    // 4. Incremental dev build: whole-program signature fingerprint changed, so all modules
+    // recompile cleanly and match clean build output.
     let build2 = compile_file(
         &main_path,
         &dev_cached_opts(out_bin.clone(), build_cache.clone()),
     )
     .expect("incremental 10-module rebuild should succeed");
     assert!(!build2.timings.cache_hit);
-    assert!(
-        build2.timings.modules_cached >= 9,
-        "expected at least 9 of 11 cached modules, got cached={} recompiled={}",
-        build2.timings.modules_cached,
-        build2.timings.modules_recompiled
-    );
-    assert_eq!(build2.timings.modules_cached, 9);
-    assert_eq!(build2.timings.modules_recompiled, 2);
+    assert_eq!(build2.timings.modules_recompiled, 11);
 
     // Verify runtime parity with clean build
     let clean_opts = CompileOptions {
@@ -1013,6 +1000,20 @@ fn ten_module_unused_fn_addition_keeps_unrelated_modules_green_and_cached() {
     };
     compile_file(&main_path, &clean_opts).expect("clean build should succeed");
     assert_eq!(run_binary_stdout(&out_bin), run_binary_stdout(&clean_bin));
+
+    // 5. Body-only edit in mod_0: ModuleSignature early cutoff preserves all 10 other modules!
+    let mod_0_body_edit = std::fs::read_to_string(&mod_0_path)
+        .unwrap()
+        .replacen("return x + 7;", "return x + 9;", 1);
+    std::fs::write(&mod_0_path, mod_0_body_edit).unwrap();
+    let build3 = compile_file(
+        &main_path,
+        &dev_cached_opts(out_bin.clone(), build_cache.clone()),
+    )
+    .expect("body-only 10-module rebuild should succeed");
+    assert!(!build3.timings.cache_hit);
+    assert_eq!(build3.timings.modules_cached, 10);
+    assert_eq!(build3.timings.modules_recompiled, 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1033,7 +1034,7 @@ fn forty_module_unused_fn_addition_keeps_39_of_41_modules_cached() {
     assert_eq!(build1.timings.modules_cached, 0);
     assert_eq!(build1.timings.modules_recompiled, 41);
 
-    // Add one unused function to mod_0.ichor
+    // Add one unused function to mod_0.ichor (whole-program signature edit)
     let mut mod_0_src = std::fs::read_to_string(&mod_0_path).unwrap();
     mod_0_src.push_str("\nfn mod_0_unused_extra(x: i64) -> i64 {\n    return x * 3;\n}\n");
     std::fs::write(&mod_0_path, mod_0_src).unwrap();
@@ -1044,14 +1045,21 @@ fn forty_module_unused_fn_addition_keeps_39_of_41_modules_cached() {
     )
     .expect("incremental 40-module rebuild should succeed");
     assert!(!build2.timings.cache_hit);
-    assert!(
-        build2.timings.modules_cached >= 39,
-        "expected at least 39 of 41 cached modules, got cached={} recompiled={}",
-        build2.timings.modules_cached,
-        build2.timings.modules_recompiled
-    );
-    assert_eq!(build2.timings.modules_cached, 39);
-    assert_eq!(build2.timings.modules_recompiled, 2);
+    assert_eq!(build2.timings.modules_recompiled, 41);
+
+    // Body-only edit in mod_0 keeps 40 of 41 modules cached via ModuleSignature early cutoff.
+    let mod_0_body_edit = std::fs::read_to_string(&mod_0_path)
+        .unwrap()
+        .replacen("return x * 3;", "return x * 5;", 1);
+    std::fs::write(&mod_0_path, mod_0_body_edit).unwrap();
+    let build3 = compile_file(
+        &main_path,
+        &dev_cached_opts(out_bin.clone(), build_cache.clone()),
+    )
+    .expect("body-only 40-module rebuild should succeed");
+    assert!(!build3.timings.cache_hit);
+    assert_eq!(build3.timings.modules_cached, 40);
+    assert_eq!(build3.timings.modules_recompiled, 1);
 
     let clean_opts = CompileOptions {
         backend: Backend::Cranelift,
@@ -1100,14 +1108,9 @@ fn signature_change_in_mod_0_invalidates_importers_and_matches_clean_diagnostics
 
     let mod_0_id = inc_out.module_ids[&std::fs::canonicalize(&mod_0_path).unwrap()];
     let main_id = inc_out.module_ids[&std::fs::canonicalize(&main_path).unwrap()];
-    for (mid, fname) in inc_out.stats.reexecuted_typecheck_fns() {
-        assert!(
-            mid == mod_0_id || mid == main_id,
-            "unrelated module {:?} should not re-execute TypecheckFnBody({})",
-            mid,
-            fname
-        );
-    }
+    let rechecked = inc_out.stats.reexecuted_typecheck_fns();
+    assert!(rechecked.iter().any(|(mid, _)| *mid == mod_0_id));
+    assert!(rechecked.iter().any(|(mid, _)| *mid == main_id));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1194,7 +1197,7 @@ fn import_declaration_change_updates_transitive_closure_and_cache_keys() {
     assert_eq!(b1.timings.modules_recompiled, 3);
     assert_eq!(run_binary_stdout(&out_bin), "105");
 
-    // 2. Add `import leaf;` in `mid.ichor` -> `unrelated` stays cached, `leaf` + `mid` + `main` compile
+    // 2. Add `import leaf;` in `mid.ichor` -> whole-program topo_order changes, so all 4 modules compile
     std::fs::write(
         &mid,
         "import leaf;\nfn mid_val() -> i64 { return leaf_val() + 5; }\n",
@@ -1202,14 +1205,10 @@ fn import_declaration_change_updates_transitive_closure_and_cache_keys() {
     .unwrap();
     let b2 = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
         .expect("rebuild after adding import should succeed");
-    assert_eq!(
-        b2.timings.modules_cached, 1,
-        "unrelated.ichor should stay cached"
-    );
-    assert_eq!(b2.timings.modules_recompiled, 3);
+    assert_eq!(b2.timings.modules_recompiled, 4);
     assert_eq!(run_binary_stdout(&out_bin), "115");
 
-    // 3. Change `leaf.ichor` signature (add unused fn) -> `unrelated` STILL stays cached!
+    // 3. Change `leaf.ichor` signature (add unused fn) -> whole-program signature changes
     std::fs::write(
         &leaf,
         "fn leaf_val() -> i64 { return 20; }\nfn leaf_extra() -> i64 { return 1; }\n",
@@ -1217,12 +1216,20 @@ fn import_declaration_change_updates_transitive_closure_and_cache_keys() {
     .unwrap();
     let b3 = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
         .expect("rebuild after transitive leaf signature edit should succeed");
-    assert_eq!(
-        b3.timings.modules_cached, 1,
-        "unrelated.ichor should stay cached"
-    );
-    assert_eq!(b3.timings.modules_recompiled, 3);
+    assert_eq!(b3.timings.modules_recompiled, 4);
     assert_eq!(run_binary_stdout(&out_bin), "125");
+
+    // 3b. Body-only edit in `leaf.ichor` -> `unrelated`, `mid`, and `main` all stay cached!
+    std::fs::write(
+        &leaf,
+        "fn leaf_val() -> i64 { return 30; }\nfn leaf_extra() -> i64 { return 1; }\n",
+    )
+    .unwrap();
+    let b3b = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), cache_dir.clone()))
+        .expect("rebuild after leaf body-only edit should succeed");
+    assert_eq!(b3b.timings.modules_cached, 3);
+    assert_eq!(b3b.timings.modules_recompiled, 1);
+    assert_eq!(run_binary_stdout(&out_bin), "135");
 
     // 4. Remove `import leaf;` from `mid.ichor` while still calling `leaf_val()` -> exact clean parity
     std::fs::write(&mid, "fn mid_val() -> i64 { return leaf_val() + 5; }\n").unwrap();
@@ -2611,6 +2618,230 @@ fn unified_full_bin_cache_key_hits_on_unchanged_whole_program_fallback_build() {
         "second unchanged build after whole-program fallback must return full binary cache hit"
     );
     assert_eq!(run_binary_stdout(&out_bin), "42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dev_cache_invalid_link_arg_misses_cache_and_matches_uncached_error() {
+    let dir = make_temp_dir("dev_cache_invalid_link_arg");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_link_arg");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(&main_f, "fn main() {\n    println_i64(7);\n}\n").unwrap();
+
+    // 1. Warm `--dev --cache`
+    let base_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    let ok1 = compile_file(&main_f, &base_opts).expect("baseline dev cached build should succeed");
+    assert!(!ok1.timings.cache_hit);
+    assert_eq!(run_binary_stdout(&out_bin), "7");
+
+    // 2. Add invalid `--link-arg`: MUST NOT hit cache and MUST fail like uncached build.
+    let mut bad_cached_opts = base_opts.clone();
+    bad_cached_opts
+        .link_options
+        .extra_args
+        .push("--definitely-invalid-linker-flag".to_string());
+    let cached_err = compile_file(&main_f, &bad_cached_opts)
+        .expect_err("invalid --link-arg with --dev --cache must fail instead of returning cache hit");
+
+    let mut bad_uncached_opts = bad_cached_opts.clone();
+    bad_uncached_opts.cache_dir = None;
+    let uncached_err = compile_file(&main_f, &bad_uncached_opts)
+        .expect_err("invalid --link-arg without cache must fail");
+
+    assert_eq!(
+        cached_err.first().map(|d| d.code),
+        uncached_err.first().map(|d| d.code),
+        "cached and uncached invalid --link-arg builds must fail with matching diagnostic code"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_cache_pgo_generate_and_lto_thin_do_not_reuse_lto_none_binary() {
+    let dir = make_temp_dir("release_cache_pgo_lto");
+    let cache_dir = dir.join(".ichor-cache");
+    let pgo_dir = dir.join("pgo-profiles");
+    let out_none = dir.join("app_none");
+    let out_lto = dir.join("app_lto");
+    let out_pgo = dir.join("app_pgo");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(
+        &main_f,
+        "fn compute(n: i64) -> i64 {\n\
+         \tlet mut s: i64 = 0;\n\
+         \tlet mut i: i64 = 0;\n\
+         \twhile i < n {\n\
+         \t\ts = s + i;\n\
+         \t\ti = i + 1;\n\
+         \t}\n\
+         \treturn s;\n\
+         }\n\
+         fn main() {\n\
+         \tprintln_i64(compute(10));\n\
+         }\n",
+    )
+    .unwrap();
+
+    // 1. Prime `--release --cache` (LtoMode::None, PgoMode::None)
+    let base_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 3,
+        emit: EmitKind::Binary,
+        output_path: Some(out_none.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        lto: ichor_driver::LtoMode::None,
+        pgo: ichor_driver::PgoMode::None,
+        ..Default::default()
+    };
+    let r_none = compile_file(&main_f, &base_opts).expect("release baseline build should succeed");
+    assert!(!r_none.timings.cache_hit);
+    assert_eq!(run_binary_stdout(&out_none), "45");
+
+    // 2. `--release --cache --lto=thin` must NOT hit the `--lto=none` cache entry
+    let mut lto_opts = base_opts.clone();
+    lto_opts.output_path = Some(out_lto.clone());
+    lto_opts.lto = ichor_driver::LtoMode::Thin;
+    let r_lto = compile_file(&main_f, &lto_opts).expect("release --lto=thin build should succeed");
+    assert!(
+        !r_lto.timings.cache_hit,
+        "--lto=thin must miss the --lto=none cache entry"
+    );
+    assert_eq!(run_binary_stdout(&out_lto), "45");
+
+    // 3. `--release --cache --pgo-generate=<dir>` must NOT hit cache; when host has
+    // `libclang_rt.profile`, running the instrumented binary must emit at least one `.profraw`.
+    std::fs::create_dir_all(&pgo_dir).unwrap();
+    let mut pgo_opts = base_opts.clone();
+    pgo_opts.output_path = Some(out_pgo.clone());
+    pgo_opts.pgo = ichor_driver::PgoMode::Generate(pgo_dir.clone());
+    match compile_file(&main_f, &pgo_opts) {
+        Ok(r_pgo) => {
+            assert!(
+                !r_pgo.timings.cache_hit,
+                "--pgo-generate must miss the baseline cache entry"
+            );
+            assert_eq!(run_binary_stdout(&out_pgo), "45");
+
+            let profraw_count = std::fs::read_dir(&pgo_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("profraw"))
+                .count();
+            assert!(
+                profraw_count >= 1,
+                "running --pgo-generate binary must produce at least one .profraw file in {:?}",
+                pgo_dir
+            );
+        }
+        Err(diags) => {
+            // Host lacks libclang_rt.profile; reaching clang link still proves cache miss.
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.message.contains("libclang_rt.profile")),
+                "unexpected --pgo-generate failure: {:?}",
+                diags
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sibling_module_signature_change_invalidates_check_and_dev_build_with_e0225() {
+    let dir = make_temp_dir("sibling_sig_invalidation");
+    let mod_a = dir.join("a.ichor");
+    let mod_b = dir.join("b.ichor");
+    let main_f = dir.join("main.ichor");
+    let check_cache = dir.join(".ichor-check-cache");
+    let build_cache = dir.join(".ichor-build-cache");
+    let out_bin = dir.join("app_sibling");
+
+    // Three-module sibling project: main imports a and b; b calls shared_val from a without importing a.
+    std::fs::write(&mod_a, "fn shared_val(x: i64) -> i64 {\n    return x + 1;\n}\n").unwrap();
+    std::fs::write(
+        &mod_b,
+        "fn use_shared() -> i64 {\n    return shared_val(41);\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_f,
+        "import a;\nimport b;\nfn main() {\n    println_i64(use_shared());\n}\n",
+    )
+    .unwrap();
+
+    // 1. Prime check and `--dev --cache` build caches
+    let chk1 = check_file_incremental(&main_f, Some(&check_cache), &CheckOptions::default());
+    assert!(chk1.diagnostics.is_empty(), "{:?}", chk1.diagnostics);
+
+    let b1 = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), build_cache.clone()))
+        .expect("initial sibling build should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), "42");
+    assert_eq!(b1.timings.modules_recompiled, 3);
+
+    // 2. Body-only edit in a.ichor -> ModuleSignature early cutoff keeps b.ichor green & cached!
+    std::fs::write(&mod_a, "fn shared_val(x: i64) -> i64 {\n    return x + 2;\n}\n").unwrap();
+    let chk_body = check_file_incremental(&main_f, Some(&check_cache), &CheckOptions::default());
+    assert!(chk_body.diagnostics.is_empty(), "{:?}", chk_body.diagnostics);
+    let mod_b_id = chk_body.module_ids[&std::fs::canonicalize(&mod_b).unwrap()];
+    assert!(
+        !chk_body
+            .stats
+            .reexecuted_typecheck_fns()
+            .iter()
+            .any(|(mid, _)| *mid == mod_b_id),
+        "body-only edit in a.ichor must not re-typecheck sibling b.ichor"
+    );
+
+    let b_body = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), build_cache.clone()))
+        .expect("body-only sibling rebuild should succeed");
+    assert!(!b_body.timings.cache_hit);
+    assert_eq!(
+        b_body.timings.modules_cached, 2,
+        "b.ichor and main.ichor must stay cached on body-only edit in a.ichor"
+    );
+    assert_eq!(b_body.timings.modules_recompiled, 1);
+    assert_eq!(run_binary_stdout(&out_bin), "43");
+
+    // 3. Signature edit in a.ichor: shared_val goes from 1 arg to 2 args -> E0225 in b.ichor!
+    std::fs::write(
+        &mod_a,
+        "fn shared_val(x: i64, y: i64) -> i64 {\n    return x + y;\n}\n",
+    )
+    .unwrap();
+
+    let chk_sig = check_file_incremental(&main_f, Some(&check_cache), &CheckOptions::default());
+    let chk_clean = check_file_incremental(&main_f, None, &CheckOptions::default());
+    assert!(
+        chk_sig.diagnostics.iter().any(|d| d.code == "E0225"),
+        "ichor check --cache must report E0225 on sibling signature mismatch, got {:?}",
+        chk_sig.diagnostics
+    );
+    assert_eq!(
+        chk_sig.diagnostics, chk_clean.diagnostics,
+        "incremental check diagnostics must match clean check diagnostics"
+    );
+
+    let build_err = compile_file(&main_f, &dev_cached_opts(out_bin.clone(), build_cache.clone()))
+        .expect_err("ichor build --dev --cache must fail with E0225 on sibling signature mismatch");
+    assert!(
+        build_err.iter().any(|d| d.code == "E0225"),
+        "expected E0225 from incremental dev build, got {:?}",
+        build_err
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

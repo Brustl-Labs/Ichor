@@ -2427,6 +2427,9 @@ pub(crate) fn compile_file_with_graph(
         && !options.test_mode
         && !options.sanitizer.is_enabled()
         && effective_linker.is_none()
+        && options.link_options.is_empty()
+        && options.lto == LtoMode::None
+        && matches!(options.pgo, PgoMode::None)
         && options.target.target_cpu.is_none()
         && options.target.target_features.is_empty()
         && (options.backend == Backend::Native
@@ -2436,6 +2439,8 @@ pub(crate) fn compile_file_with_graph(
         && options.cache_dir.is_some()
         && !options.test_mode
         && !options.sanitizer.is_enabled()
+        && options.lto == LtoMode::None
+        && matches!(options.pgo, PgoMode::None)
         && (options.backend == Backend::Cranelift
             || (options.backend == Backend::Auto
                 && options.opt_level == 0
@@ -2475,17 +2480,13 @@ pub(crate) fn compile_file_with_graph(
             check_program_capabilities(&ast, &origins, g)?;
         }
 
-        let compiler_version = format!("ichor-{}", env!("CARGO_PKG_VERSION"));
-        let key = compute_full_bin_cache_key(
+        let compiler_version = active_toolchain_version();
+        let build_cfg = BuildConfigFingerprint::from_compile_options(
             &compiler_version,
-            &module_fingerprints,
-            options.backend,
-            options.opt_level,
-            options.overflow_checks_enabled(),
-            &options.target,
+            options,
             effective_linker.as_deref(),
-            options.sanitizer,
         );
+        let key = compute_full_bin_cache_key(&build_cfg, &module_fingerprints);
 
         if options.emit == EmitKind::Binary {
             if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
@@ -2974,141 +2975,207 @@ fn link_or_copy_binary(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-fn hash_backend_opt_target(
-    h: &mut Hasher128,
-    backend: Backend,
-    opt_level: u8,
-    overflow_checks: bool,
-    target: &TargetConfig,
-) {
-    let b_tag: u64 = match backend {
-        Backend::Native => 1,
-        Backend::C => 2,
-        Backend::Auto => 3,
-        Backend::Cranelift => 4,
-        Backend::Llvm => 5,
-    };
-    h.write_u64(b_tag);
-    h.write_u8(opt_level);
-    h.write_bool(overflow_checks);
-    h.write_bool(target.target_cpu.is_some());
-    if let Some(cpu) = &target.target_cpu {
-        h.write_str(cpu);
-    }
-    h.write_usize(target.target_features.len());
-    for feat in &target.target_features {
-        h.write_str(feat);
-    }
-    h.write_bool(target.fast_math);
+/// Canonical, length-prefixed, version-tagged build configuration fingerprint
+/// shared across all binary, module-object, native-module, and specialization cache keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildConfigFingerprint {
+    pub compiler_version: String,
+    pub target_triple: String,
+    pub target_arch: String,
+    pub target_os: String,
+    pub target_platform: TargetPlatform,
+    pub backend: Backend,
+    pub opt_level: u8,
+    pub overflow_checks: bool,
+    pub target: TargetConfig,
+    pub lto: LtoMode,
+    pub pgo: PgoMode,
+    pub sanitizer: SanitizerMode,
+    pub test_mode: bool,
+    pub linker: Option<String>,
+    pub link_options: LinkOptions,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_full_bin_cache_key(
-    compiler_version: &str,
+impl BuildConfigFingerprint {
+    pub fn from_compile_options(
+        compiler_version: &str,
+        options: &CompileOptions,
+        effective_linker: Option<&str>,
+    ) -> Self {
+        Self {
+            compiler_version: compiler_version.to_string(),
+            target_triple: ichor_codegen::host_target_triple(),
+            target_arch: std::env::consts::ARCH.to_string(),
+            target_os: std::env::consts::OS.to_string(),
+            target_platform: TargetPlatform::host(),
+            backend: options.backend,
+            opt_level: options.opt_level,
+            overflow_checks: options.overflow_checks_enabled(),
+            target: options.target.clone(),
+            lto: options.lto,
+            pgo: options.pgo.clone(),
+            sanitizer: options.sanitizer,
+            test_mode: options.test_mode,
+            linker: effective_linker.map(|s| s.to_string()),
+            link_options: options.link_options.clone(),
+        }
+    }
+
+    pub fn write_to_hasher(&self, h: &mut Hasher128) {
+        h.write_str("ichor-build-cfg-v1");
+        h.write_str(&self.compiler_version);
+        h.write_str(&self.target_triple);
+        h.write_str(&self.target_arch);
+        h.write_str(&self.target_os);
+        let plat_tag: u64 = match self.target_platform {
+            TargetPlatform::Linux => 1,
+            TargetPlatform::MacOs => 2,
+            TargetPlatform::Windows => 3,
+            TargetPlatform::Other => 4,
+        };
+        h.write_u64(plat_tag);
+
+        let b_tag: u64 = match self.backend {
+            Backend::Native => 1,
+            Backend::C => 2,
+            Backend::Auto => 3,
+            Backend::Cranelift => 4,
+            Backend::Llvm => 5,
+        };
+        h.write_u64(b_tag);
+        h.write_u8(self.opt_level);
+        h.write_bool(self.overflow_checks);
+
+        h.write_bool(self.target.target_cpu.is_some());
+        if let Some(cpu) = &self.target.target_cpu {
+            h.write_str(cpu);
+        }
+        h.write_usize(self.target.target_features.len());
+        for feat in &self.target.target_features {
+            h.write_str(feat);
+        }
+        h.write_bool(self.target.fast_math);
+
+        let lto_tag: u64 = match self.lto {
+            LtoMode::None => 0,
+            LtoMode::Thin => 1,
+        };
+        h.write_u64(lto_tag);
+
+        match &self.pgo {
+            PgoMode::None => {
+                h.write_u64(0);
+            }
+            PgoMode::Generate(path) => {
+                h.write_u64(1);
+                h.write_str(&path.to_string_lossy());
+            }
+            PgoMode::Use(path) => {
+                h.write_u64(2);
+                h.write_str(&path.to_string_lossy());
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        h.write_bool(true);
+                        h.write_fingerprint(fingerprint_bytes(&bytes));
+                    }
+                    Err(_) => {
+                        h.write_bool(false);
+                    }
+                }
+            }
+        }
+
+        let s_tag: u64 = match self.sanitizer {
+            SanitizerMode::None => 0,
+            SanitizerMode::Address => 1,
+            SanitizerMode::Undefined => 2,
+            SanitizerMode::AddressAndUndefined => 3,
+            SanitizerMode::Thread => 4,
+        };
+        h.write_u64(s_tag);
+        h.write_bool(self.test_mode);
+
+        h.write_bool(self.linker.is_some());
+        if let Some(l) = &self.linker {
+            h.write_str(l);
+        }
+
+        h.write_usize(self.link_options.search_paths.len());
+        for dir in &self.link_options.search_paths {
+            h.write_str(&dir.to_string_lossy());
+        }
+        h.write_usize(self.link_options.libs.len());
+        for lib in &self.link_options.libs {
+            h.write_str(lib);
+        }
+        h.write_usize(self.link_options.extra_args.len());
+        for arg in &self.link_options.extra_args {
+            h.write_str(arg);
+        }
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        let mut h = Hasher128::new();
+        self.write_to_hasher(&mut h);
+        h.finish()
+    }
+}
+
+pub fn compute_full_bin_cache_key(
+    build_cfg: &BuildConfigFingerprint,
     modules: &[(String, Fingerprint)],
-    backend: Backend,
-    opt_level: u8,
-    overflow_checks: bool,
-    target: &TargetConfig,
-    linker: Option<&str>,
-    sanitizer: SanitizerMode,
 ) -> u64 {
     let mut h = Hasher128::new();
-    h.write_str("ichor-full-bin-v2");
-    h.write_str(compiler_version);
+    h.write_str("ichor-full-bin-v3");
+    build_cfg.write_to_hasher(&mut h);
     h.write_usize(modules.len());
     for (p, fp) in modules {
         h.write_str(p);
         h.write_fingerprint(*fp);
     }
-    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
-    h.write_bool(linker.is_some());
-    if let Some(l) = linker {
-        h.write_str(l);
-    }
-    let s_tag = match sanitizer {
-        SanitizerMode::None => 0u64,
-        SanitizerMode::Address => 1u64,
-        SanitizerMode::Undefined => 2u64,
-        SanitizerMode::AddressAndUndefined => 3u64,
-        SanitizerMode::Thread => 4u64,
-    };
-    h.write_u64(s_tag);
     let fp = h.finish();
     fp.0 ^ fp.1
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_specialization_object_key(
-    compiler_version: &str,
+    build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
     tmpl_fp: Fingerprint,
-    backend: Backend,
-    opt_level: u8,
-    overflow_checks: bool,
-    target: &TargetConfig,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-spec-obj-v1");
-    h.write_str(compiler_version);
+    h.write_str("ichor-spec-obj-v2");
+    build_cfg.write_to_hasher(&mut h);
     h.write_str(spec_fn_name);
     h.write_fingerprint(tmpl_fp);
-    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.finish()
 }
 
 fn compute_specialization_native_key(
-    compiler_version: &str,
+    build_cfg: &BuildConfigFingerprint,
     spec_fn_name: &str,
     tmpl_fp: Fingerprint,
-    overflow_checks: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-spec-nat-v1");
-    h.write_str(compiler_version);
+    h.write_str("ichor-spec-nat-v2");
+    build_cfg.write_to_hasher(&mut h);
     h.write_str(spec_fn_name);
     h.write_fingerprint(tmpl_fp);
-    h.write_bool(overflow_checks);
     h.finish()
-}
-
-fn collect_transitive_imports_topo(
-    frontend: &IncrementalFrontend,
-    root: ModuleId,
-) -> Vec<ModuleId> {
-    fn dfs(
-        frontend: &IncrementalFrontend,
-        mid: ModuleId,
-        visited: &mut HashSet<ModuleId>,
-        order: &mut Vec<ModuleId>,
-    ) {
-        if !visited.insert(mid) {
-            return;
-        }
-        for dep in frontend.module_imports_of(mid) {
-            dfs(frontend, dep, visited, order);
-        }
-        order.push(mid);
-    }
-    let mut visited = HashSet::new();
-    let mut order = Vec::new();
-    dfs(frontend, root, &mut visited, &mut order);
-    order
 }
 
 fn compute_module_transitive_sig_fingerprint(
     frontend: &IncrementalFrontend,
-    mid: ModuleId,
+    entry_id: ModuleId,
+    topo_order: &[ModuleId],
 ) -> Fingerprint {
-    let scoped_topo = collect_transitive_imports_topo(frontend, mid);
     let mut h = Hasher128::new();
-    h.write_str("ichor-mod-sig-v2");
-    let mnr_fp = frontend
-        .module_name_resolution_fingerprint(mid)
+    h.write_str("ichor-mod-sig-v3");
+    let nr_fp = frontend
+        .name_resolution_fingerprint(entry_id)
         .unwrap_or(Fingerprint::ZERO);
-    h.write_fingerprint(mnr_fp);
-    h.write_usize(scoped_topo.len());
-    for dep_id in scoped_topo {
+    h.write_fingerprint(nr_fp);
+    h.write_usize(topo_order.len());
+    for &dep_id in topo_order {
         if let Some(p) = frontend.module_path_str(dep_id) {
             h.write_str(&p);
         }
@@ -3120,41 +3187,33 @@ fn compute_module_transitive_sig_fingerprint(
     h.finish()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_module_object_key(
-    compiler_version: &str,
+pub fn compute_module_object_key(
+    build_cfg: &BuildConfigFingerprint,
     module_path: &str,
     source_fp: Fingerprint,
     module_sig_fp: Fingerprint,
-    backend: Backend,
-    opt_level: u8,
-    overflow_checks: bool,
-    target: &TargetConfig,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-hybrid-obj-v3");
-    h.write_str(compiler_version);
+    h.write_str("ichor-hybrid-obj-v4");
+    build_cfg.write_to_hasher(&mut h);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
     h.write_fingerprint(module_sig_fp);
-    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.finish()
 }
 
-fn compute_native_module_key(
-    compiler_version: &str,
+pub fn compute_native_module_key(
+    build_cfg: &BuildConfigFingerprint,
     module_path: &str,
     source_fp: Fingerprint,
     module_sig_fp: Fingerprint,
-    overflow_checks: bool,
 ) -> Fingerprint {
     let mut h = Hasher128::new();
-    h.write_str("ichor-native-obj-v2");
-    h.write_str(compiler_version);
+    h.write_str("ichor-native-obj-v3");
+    build_cfg.write_to_hasher(&mut h);
     h.write_str(module_path);
     h.write_fingerprint(source_fp);
     h.write_fingerprint(module_sig_fp);
-    h.write_bool(overflow_checks);
     h.finish()
 }
 
@@ -3968,7 +4027,7 @@ fn try_compile_incremental_native_with_frontend(
     cache_dir: &Path,
     out_path: &Path,
     cached_bin: &Path,
-    compiler_version: &str,
+    build_cfg: &BuildConfigFingerprint,
     overflow_checks: bool,
     total_start: Instant,
 ) -> Result<IncrementalNativeAttempt, Vec<Diagnostic>> {
@@ -3980,20 +4039,15 @@ fn try_compile_incremental_native_with_frontend(
     let mut dirty_modules: Vec<(usize, ModuleId, PathBuf)> = Vec::new();
     let mut cached_art_paths: Vec<PathBuf> = Vec::new();
     let mut artifacts: Vec<Option<NativeModuleArtifact>> = vec![None; mod_count];
+    let module_sig_fp =
+        compute_module_transitive_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
 
     for (slot, &mid) in check_out.topo_order.iter().enumerate() {
         let mod_path = frontend.module_path_str(mid).unwrap_or_default();
         let src_fp = frontend
             .module_source_fingerprint(mid)
             .unwrap_or(Fingerprint::ZERO);
-        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
-        let art_key = compute_native_module_key(
-            compiler_version,
-            &mod_path,
-            src_fp,
-            module_sig_fp,
-            overflow_checks,
-        );
+        let art_key = compute_native_module_key(build_cfg, &mod_path, src_fp, module_sig_fp);
         let art_path = native_dir.join(format!("{:016x}{:016x}.nat", art_key.0, art_key.1));
         if let Ok(mut file) = std::fs::File::open(&art_path) {
             use std::io::Read;
@@ -4078,12 +4132,7 @@ fn try_compile_incremental_native_with_frontend(
     let mut spec_art_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
     for (spec_fn_name, owner_mid) in &spec_owners {
-        let spec_key = compute_specialization_native_key(
-            compiler_version,
-            spec_fn_name,
-            tmpl_fp,
-            overflow_checks,
-        );
+        let spec_key = compute_specialization_native_key(build_cfg, spec_fn_name, tmpl_fp);
         let spec_path = native_dir.join(format!("spec_{:016x}{:016x}.nat", spec_key.0, spec_key.1));
         if let Ok(bytes) = std::fs::read(&spec_path) {
             if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
@@ -4341,16 +4390,9 @@ fn try_compile_incremental_dev(
             )
         })
         .collect();
-    let full_bin_key = compute_full_bin_cache_key(
-        &compiler_version,
-        &module_fingerprints,
-        options.backend,
-        options.opt_level,
-        overflow_checks,
-        &options.target,
-        effective_linker,
-        options.sanitizer,
-    );
+    let build_cfg =
+        BuildConfigFingerprint::from_compile_options(&compiler_version, options, effective_linker);
+    let full_bin_key = compute_full_bin_cache_key(&build_cfg, &module_fingerprints);
     let cached_bin = cache_dir.join(format!("{:016x}.bin", full_bin_key));
     if cached_bin.exists() && link_or_copy_binary(&cached_bin, &out_path).is_ok() {
         touch_cache_file(&cached_bin);
@@ -4404,7 +4446,7 @@ fn try_compile_incremental_dev(
             cache_dir,
             &out_path,
             &cached_bin,
-            &compiler_version,
+            &build_cfg,
             overflow_checks,
             total_start,
         )? {
@@ -4431,7 +4473,7 @@ fn try_compile_incremental_dev(
             cache_dir,
             &out_path,
             &cached_bin,
-            &compiler_version,
+            &build_cfg,
             overflow_checks,
             total_start,
         )? {
@@ -4454,7 +4496,7 @@ fn try_compile_incremental_cranelift(
     cache_dir: &Path,
     out_path: &Path,
     cached_bin: &Path,
-    compiler_version: &str,
+    build_cfg: &BuildConfigFingerprint,
     overflow_checks: bool,
     total_start: Instant,
 ) -> Result<Option<CompileResult>, Vec<Diagnostic>> {
@@ -4468,23 +4510,15 @@ fn try_compile_incremental_cranelift(
     let mut all_modules: Vec<(ModuleId, PathBuf)> = Vec::with_capacity(check_out.topo_order.len());
     let mut dirty_modules: Vec<(ModuleId, PathBuf)> = Vec::new();
     let mut cached_obj_paths: Vec<PathBuf> = Vec::new();
+    let module_sig_fp =
+        compute_module_transitive_sig_fingerprint(frontend, check_out.entry_id, &check_out.topo_order);
 
     for &mid in &check_out.topo_order {
         let mod_path = frontend.module_path_str(mid).unwrap_or_default();
         let src_fp = frontend
             .module_source_fingerprint(mid)
             .unwrap_or(Fingerprint::ZERO);
-        let module_sig_fp = compute_module_transitive_sig_fingerprint(frontend, mid);
-        let obj_key = compute_module_object_key(
-            compiler_version,
-            &mod_path,
-            src_fp,
-            module_sig_fp,
-            options.backend,
-            options.opt_level,
-            overflow_checks,
-            &options.target,
-        );
+        let obj_key = compute_module_object_key(build_cfg, &mod_path, src_fp, module_sig_fp);
         let obj_path = objects_dir.join(format!("{:016x}{:016x}.o", obj_key.0, obj_key.1));
         if is_valid_cached_object(&obj_path) {
             touch_cache_file(&obj_path);
@@ -4574,15 +4608,7 @@ fn try_compile_incremental_cranelift(
     let mut spec_obj_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
     for (spec_fn_name, owner_mid) in &spec_owners {
-        let spec_key = compute_specialization_object_key(
-            compiler_version,
-            spec_fn_name,
-            tmpl_fp,
-            options.backend,
-            options.opt_level,
-            overflow_checks,
-            &options.target,
-        );
+        let spec_key = compute_specialization_object_key(build_cfg, spec_fn_name, tmpl_fp);
         let spec_path = objects_dir.join(format!("spec_{:016x}{:016x}.o", spec_key.0, spec_key.1));
         if is_valid_cached_object(&spec_path) {
             touch_cache_file(&spec_path);
@@ -4897,19 +4923,15 @@ pub fn compile_source(
 
     // Check content-addressed incremental binary cache if configured
     let source_modules = [("<source>".to_string(), fingerprint_bytes(source.as_bytes()))];
-    let compiler_version = format!("ichor-{}", env!("CARGO_PKG_VERSION"));
+    let compiler_version = active_toolchain_version();
+    let build_cfg = BuildConfigFingerprint::from_compile_options(
+        &compiler_version,
+        options,
+        effective_linker.as_deref(),
+    );
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = compute_full_bin_cache_key(
-                &compiler_version,
-                &source_modules,
-                options.backend,
-                options.opt_level,
-                options.overflow_checks_enabled(),
-                &options.target,
-                effective_linker.as_deref(),
-                options.sanitizer,
-            );
+            let key = compute_full_bin_cache_key(&build_cfg, &source_modules);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             if cached.exists() && link_or_copy_binary(&cached, out_path).is_ok() {
                 touch_cache_file(&cached);
@@ -5072,16 +5094,7 @@ pub fn compile_source(
     // Populate incremental cache
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = compute_full_bin_cache_key(
-                &compiler_version,
-                &source_modules,
-                options.backend,
-                options.opt_level,
-                options.overflow_checks_enabled(),
-                &options.target,
-                effective_linker.as_deref(),
-                options.sanitizer,
-            );
+            let key = compute_full_bin_cache_key(&build_cfg, &source_modules);
             let cached = cache_dir.join(format!("{:016x}.bin", key));
             let _ = link_or_copy_binary(&out_path, &cached);
             prune_cache_dir_with_env(cache_dir, &[cached]);
@@ -5214,6 +5227,201 @@ mod cache_unit_tests {
         assert!(
             stale_after > stale_before,
             "stale cache file (> 60s old) must have its mtime refreshed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_build_config_fingerprint_changes_on_every_field_and_is_length_prefixed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_build_cfg_fp_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prof_path = dir.join("profile.profdata");
+        std::fs::write(&prof_path, b"profile-data-v1").unwrap();
+
+        let base = BuildConfigFingerprint::from_compile_options(
+            "0.1.0",
+            &CompileOptions::default(),
+            None,
+        );
+        let modules = vec![("main.ichor".to_string(), fingerprint_bytes(b"fn main() {}"))];
+        let src_fp = fingerprint_bytes(b"fn a() {}");
+        let sig_fp = fingerprint_bytes(b"sig-v1");
+
+        let base_fp = base.fingerprint();
+        let base_bin = compute_full_bin_cache_key(&base, &modules);
+        let base_obj = compute_module_object_key(&base, "a.ichor", src_fp, sig_fp);
+        let base_nat = compute_native_module_key(&base, "a.ichor", src_fp, sig_fp);
+        let base_spec_obj = compute_specialization_object_key(&base, "id__i64", sig_fp);
+        let base_spec_nat = compute_specialization_native_key(&base, "id__i64", sig_fp);
+
+        let assert_mutated_differs = |label: &str, mutated: &BuildConfigFingerprint| {
+            assert_ne!(
+                base_fp,
+                mutated.fingerprint(),
+                "BuildConfigFingerprint::fingerprint must change when `{}` changes",
+                label
+            );
+            assert_ne!(
+                base_bin,
+                compute_full_bin_cache_key(mutated, &modules),
+                "compute_full_bin_cache_key must change when `{}` changes",
+                label
+            );
+            assert_ne!(
+                base_obj,
+                compute_module_object_key(mutated, "a.ichor", src_fp, sig_fp),
+                "compute_module_object_key must change when `{}` changes",
+                label
+            );
+            assert_ne!(
+                base_nat,
+                compute_native_module_key(mutated, "a.ichor", src_fp, sig_fp),
+                "compute_native_module_key must change when `{}` changes",
+                label
+            );
+            assert_ne!(
+                base_spec_obj,
+                compute_specialization_object_key(mutated, "id__i64", sig_fp),
+                "compute_specialization_object_key must change when `{}` changes",
+                label
+            );
+            assert_ne!(
+                base_spec_nat,
+                compute_specialization_native_key(mutated, "id__i64", sig_fp),
+                "compute_specialization_native_key must change when `{}` changes",
+                label
+            );
+        };
+
+        let mut c = base.clone();
+        c.compiler_version = "0.2.0".to_string();
+        assert_mutated_differs("compiler_version", &c);
+
+        let mut c = base.clone();
+        c.target_triple = "aarch64-apple-darwin".to_string();
+        assert_mutated_differs("target_triple", &c);
+
+        let mut c = base.clone();
+        c.target_arch = if base.target_arch == "x86_64" {
+            "aarch64".to_string()
+        } else {
+            "x86_64".to_string()
+        };
+        assert_mutated_differs("target_arch", &c);
+
+        let mut c = base.clone();
+        c.target_os = if base.target_os == "linux" {
+            "macos".to_string()
+        } else {
+            "linux".to_string()
+        };
+        assert_mutated_differs("target_os", &c);
+
+        let mut c = base.clone();
+        c.target_platform = if base.target_platform == TargetPlatform::Linux {
+            TargetPlatform::MacOs
+        } else {
+            TargetPlatform::Linux
+        };
+        assert_mutated_differs("target_platform", &c);
+
+        let mut c = base.clone();
+        c.backend = Backend::Llvm;
+        assert_mutated_differs("backend", &c);
+
+        let mut c = base.clone();
+        c.opt_level = 3;
+        assert_mutated_differs("opt_level", &c);
+
+        let mut c = base.clone();
+        c.overflow_checks = !base.overflow_checks;
+        assert_mutated_differs("overflow_checks", &c);
+
+        let mut c = base.clone();
+        c.target.target_cpu = Some("native".to_string());
+        assert_mutated_differs("target.target_cpu", &c);
+
+        let mut c = base.clone();
+        c.target.target_features = vec!["+avx2".to_string()];
+        assert_mutated_differs("target.target_features", &c);
+
+        let mut c = base.clone();
+        c.target.fast_math = true;
+        assert_mutated_differs("target.fast_math", &c);
+
+        let mut c = base.clone();
+        c.lto = LtoMode::Thin;
+        assert_mutated_differs("lto", &c);
+
+        let mut pgo_gen_a = base.clone();
+        pgo_gen_a.pgo = PgoMode::Generate(dir.join("pgo_a"));
+        assert_mutated_differs("pgo::Generate", &pgo_gen_a);
+
+        let mut pgo_gen_b = base.clone();
+        pgo_gen_b.pgo = PgoMode::Generate(dir.join("pgo_b"));
+        assert_ne!(
+            pgo_gen_a.fingerprint(),
+            pgo_gen_b.fingerprint(),
+            "different PgoMode::Generate paths must yield distinct fingerprints"
+        );
+
+        let mut pgo_use = base.clone();
+        pgo_use.pgo = PgoMode::Use(prof_path.clone());
+        assert_mutated_differs("pgo::Use", &pgo_use);
+        let pgo_use_v1_fp = pgo_use.fingerprint();
+        let pgo_use_v1_bin = compute_full_bin_cache_key(&pgo_use, &modules);
+        std::fs::write(&prof_path, b"profile-data-v2-different-counters").unwrap();
+        assert_ne!(
+            pgo_use_v1_fp,
+            pgo_use.fingerprint(),
+            "modifying PgoMode::Use profile file contents must invalidate fingerprint"
+        );
+        assert_ne!(
+            pgo_use_v1_bin,
+            compute_full_bin_cache_key(&pgo_use, &modules),
+            "modifying PgoMode::Use profile file contents must invalidate full binary key"
+        );
+
+        let mut c = base.clone();
+        c.sanitizer = SanitizerMode::Address;
+        assert_mutated_differs("sanitizer", &c);
+
+        let mut c = base.clone();
+        c.test_mode = true;
+        assert_mutated_differs("test_mode", &c);
+
+        let mut c = base.clone();
+        c.linker = Some("lld".to_string());
+        assert_mutated_differs("linker", &c);
+
+        let mut c = base.clone();
+        c.link_options.search_paths.push(PathBuf::from("/tmp/lib"));
+        assert_mutated_differs("link_options.search_paths", &c);
+
+        let mut c = base.clone();
+        c.link_options.libs.push("m".to_string());
+        assert_mutated_differs("link_options.libs", &c);
+
+        let mut c = base.clone();
+        c.link_options
+            .extra_args
+            .push("--definitely-invalid-linker-flag".to_string());
+        assert_mutated_differs("link_options.extra_args", &c);
+
+        // Length-prefix ambiguity check: ["ab", "c"] vs ["a", "bc"] must hash differently.
+        let mut split_a = base.clone();
+        split_a.link_options.extra_args = vec!["ab".to_string(), "c".to_string()];
+        let mut split_b = base.clone();
+        split_b.link_options.extra_args = vec!["a".to_string(), "bc".to_string()];
+        assert_ne!(
+            split_a.fingerprint(),
+            split_b.fingerprint(),
+            "length-prefixed hashing must distinguish [\"ab\", \"c\"] from [\"a\", \"bc\"]"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
