@@ -138,6 +138,8 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
         self.assertIn("gh release view", publish_runs)
         self.assertIn("gh release upload", publish_runs)
         self.assertIn("gh release edit", publish_runs)
+        self.assertIn("summarize-notes", publish_runs)
+        self.assertNotIn("--generate-notes", publish_runs)
 
         # workflow_call support so release-drafter.yml can invoke release.yml without a PAT
         self.assertIn("workflow_call", triggers)
@@ -161,6 +163,12 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
         self.assertIn("release", cfg.get("exclude-labels", []))
         self.assertTrue(cfg.get("categories"), "release-drafter.yml must define categories")
         self.assertIn("$CHANGES", cfg.get("template", ""))
+        self.assertNotIn("$AUTHOR", cfg.get("change-template", ""))
+        self.assertNotIn("@$AUTHOR", cfg.get("change-template", ""))
+        self.assertNotIn("$CONTRIBUTORS", cfg.get("template", ""))
+        raw_cfg_text = RELEASE_DRAFTER_CONFIG.read_text(encoding="utf-8")
+        self.assertNotIn("$AUTHOR", raw_cfg_text)
+        self.assertNotIn("$CONTRIBUTORS", raw_cfg_text)
 
         wf = load_yaml_via_ruby(RELEASE_DRAFTER_WORKFLOW)
         self.assertEqual(wf.get("permissions"), {"contents": "read"})
@@ -188,6 +196,11 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
             {"contents": "write", "pull-requests": "write"},
         )
         self.assertIn("release-binaries", jobs["sync-release-pr"].get("needs", []))
+
+        prepare_runs = "\n".join(step.get("run", "") for step in jobs["prepare-release"].get("steps", []))
+        self.assertIn("summarize-notes", prepare_runs)
+        sync_runs = "\n".join(step.get("run", "") for step in jobs["sync-release-pr"].get("steps", []))
+        self.assertIn("summarize-notes", sync_runs)
 
         for job_id, job in jobs.items():
             if "uses" in job:
@@ -287,9 +300,14 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
             self.assertIn('version = "0.0.2"', (sb / "Cargo.toml").read_text(encoding="utf-8"))
             self.assertIn('version = "0.0.2"', (sb / "fuzz" / "Cargo.toml").read_text(encoding="utf-8"))
 
-            # 3. Verify render-pr-body embeds notes and next tag
+            # 3. Verify render-pr-body embeds summarized notes without author clutter and next tag
             notes_file = sb / "notes.md"
-            notes_file.write_text("## What's Changed\n\n- feat: example (#123) @dev\n", encoding="utf-8")
+            notes_file.write_text(
+                "## What's Changed\n\n"
+                "## 🚀 Features\n\n"
+                "- feat(cli): add json diagnostics (#123) @google-labs-stitch[bot]\n",
+                encoding="utf-8",
+            )
             body = subprocess.run(
                 [
                     "python3",
@@ -310,7 +328,8 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
             ).stdout
             self.assertIn("v0.0.2-pre-alpha", body)
             self.assertIn("v0.0.3-pre-alpha", body)
-            self.assertIn("feat: example (#123) @dev", body)
+            self.assertIn("- **🚀 Features** (#123): cli: add json diagnostics.", body)
+            self.assertNotIn("@google-labs-stitch[bot]", body)
             self.assertIn("workflow_call", body)
 
             # 4. Reject invalid semver
@@ -321,6 +340,159 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(bad.returncode, 0)
+
+    def _run_summarize(self, raw_notes: str) -> str:
+        proc = subprocess.run(
+            ["python3", str(RELEASE_DRAFTER_HELPER), "summarize-notes"],
+            input=raw_notes,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout
+
+    def test_changelog_summarizer_strips_authors_and_groups_categories(self) -> None:
+        raw_notes = (
+            "## What's Changed\n\n"
+            "## 🚀 Features\n\n"
+            "- feat(parser): support @derive(Debug) on structs (#145) (@google-labs-stitch[bot])\n"
+            "- feat(typeck): generic const params (#140) @google-labs-stitch[bot]\n"
+            "- feat(cli): add `--json` diagnostics output (#142) by @someone\n\n"
+            "## 🐛 Bug Fixes\n\n"
+            "- fix(borrowck): handle nested mutable reborrow (#141) @google-labs-stitch[bot]\n\n"
+            "## 🧰 Maintenance\n\n"
+            "- chore(ci): tighten workflow timeouts (#143) (@dev-user)\n"
+            "- chore: update Cargo.lock (#144) @google-labs-stitch[bot]\n"
+            "- ci: cache rust artifacts (#146) @google-labs-stitch[bot]\n"
+            "- chore(release): polish release drafter (#147) @google-labs-stitch[bot]\n"
+            "- docs(ci): document release steps (#148) @google-labs-stitch[bot]\n\n"
+            "**Full Changelog**: https://github.com/Brustl-Labs/Ichor/compare/v0.0.1-pre-alpha...v0.0.2-pre-alpha\n"
+        )
+
+        summarized = self._run_summarize(raw_notes)
+
+        # Zero bot/author handle clutter, while preserving Ichor @derive syntax
+        self.assertNotIn("@google-labs-stitch[bot]", summarized)
+        self.assertNotIn("(@google-labs-stitch[bot])", summarized)
+        self.assertNotIn("@someone", summarized)
+        self.assertNotIn("@dev-user", summarized)
+        self.assertIn("@derive(Debug)", summarized)
+
+        # Grouped per-category lines with sorted PR numbers
+        self.assertIn("- **🚀 Features** (#140, #142, #145):", summarized)
+        self.assertIn("- **🐛 Bug Fixes** (#141): borrowck: handle nested mutable reborrow.", summarized)
+        self.assertIn("- **🧰 Maintenance** (#143, #144, #146, #147, #148): 5 changes covering ", summarized)
+        self.assertIn("; and 2 more.", summarized)
+
+        # No long per-PR bullet list remains
+        bullet_lines = [ln for ln in summarized.splitlines() if ln.startswith("- ")]
+        self.assertEqual(len(bullet_lines), 3)
+
+        # Full Changelog link preserved
+        self.assertIn(
+            "**Full Changelog**: https://github.com/Brustl-Labs/Ichor/compare/v0.0.1-pre-alpha...v0.0.2-pre-alpha",
+            summarized,
+        )
+
+        # Strictly idempotent on re-run
+        resummarized = self._run_summarize(summarized)
+        self.assertEqual(resummarized, summarized)
+
+        # Release PR body embeds the exact summarized notes without author clutter
+        with tempfile.TemporaryDirectory() as sandbox:
+            sb = Path(sandbox)
+            raw_file = sb / "raw.md"
+            raw_file.write_text(raw_notes, encoding="utf-8")
+            sum_file = sb / "sum.md"
+            sum_file.write_text(summarized, encoding="utf-8")
+
+            body_from_raw = subprocess.run(
+                [
+                    "python3",
+                    str(RELEASE_DRAFTER_HELPER),
+                    "render-pr-body",
+                    "--version",
+                    "0.0.2",
+                    "--tag",
+                    "v0.0.2-pre-alpha",
+                    "--next-tag",
+                    "v0.0.3-pre-alpha",
+                    "--notes-file",
+                    str(raw_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            body_from_sum = subprocess.run(
+                [
+                    "python3",
+                    str(RELEASE_DRAFTER_HELPER),
+                    "render-pr-body",
+                    "--version",
+                    "0.0.2",
+                    "--tag",
+                    "v0.0.2-pre-alpha",
+                    "--next-tag",
+                    "v0.0.3-pre-alpha",
+                    "--notes-file",
+                    str(sum_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertEqual(body_from_raw, body_from_sum)
+            self.assertNotIn("@google-labs-stitch[bot]", body_from_raw)
+            self.assertIn("- **🚀 Features** (#140, #142, #145):", body_from_raw)
+
+    def test_changelog_summarizer_edge_cases(self) -> None:
+        # 1. Empty / no-changes input
+        for empty_input in (
+            "",
+            "   \n\n",
+            "## What's Changed\n\n* No changes merged since the previous release yet.\n",
+        ):
+            out = self._run_summarize(empty_input)
+            self.assertIn("## What's Changed", out)
+            self.assertIn("* No changes merged since the previous release yet.", out)
+            self.assertEqual(self._run_summarize(out), out)
+
+        # 2. Uncategorized PRs mixed with categorized PRs
+        mixed = (
+            "## What's Changed\n\n"
+            "- Add benchmark harness (#138) @google-labs-stitch[bot]\n"
+            "- Update README badges (#139) (@google-labs-stitch[bot])\n\n"
+            "## 🐛 Bug Fixes\n\n"
+            "- fix(tls): strict SNI verification (#140) @google-labs-stitch[bot]\n"
+        )
+        mixed_out = self._run_summarize(mixed)
+        self.assertNotIn("@google-labs-stitch[bot]", mixed_out)
+        self.assertIn("- **🐛 Bug Fixes** (#140): tls: strict SNI verification.", mixed_out)
+        self.assertIn("- **📦 Other Changes** (#138, #139): Add benchmark harness; Update README badges.", mixed_out)
+        self.assertEqual(self._run_summarize(mixed_out), mixed_out)
+
+        # 3. GitHub generate-notes format with `by @author in https://.../pull/N` and New Contributors
+        gh_generated = (
+            "## What's Changed\n"
+            "* feat(std): generic SwissTable Map by @google-labs-stitch[bot] in https://github.com/Brustl-Labs/Ichor/pull/138\n"
+            "* fix(codegen): ELF64 memset width by @google-labs-stitch[bot] in https://github.com/Brustl-Labs/Ichor/pull/143\n\n"
+            "## New Contributors\n"
+            "* @google-labs-stitch[bot] made their first contribution in https://github.com/Brustl-Labs/Ichor/pull/138\n\n"
+            "**Full Changelog**: https://github.com/Brustl-Labs/Ichor/compare/v0.0.1-pre-alpha...v0.0.2-pre-alpha\n"
+        )
+        gh_out = self._run_summarize(gh_generated)
+        self.assertNotIn("@google-labs-stitch[bot]", gh_out)
+        self.assertNotIn("New Contributors", gh_out)
+        self.assertNotIn("made their first contribution", gh_out)
+        self.assertIn("(#138, #143)", gh_out)
+        self.assertIn("std: generic SwissTable Map", gh_out)
+        self.assertIn("codegen: ELF64 memset width", gh_out)
+        self.assertIn(
+            "**Full Changelog**: https://github.com/Brustl-Labs/Ichor/compare/v0.0.1-pre-alpha...v0.0.2-pre-alpha",
+            gh_out,
+        )
+        self.assertEqual(self._run_summarize(gh_out), gh_out)
 
 
 class TestPackageReleaseScript(unittest.TestCase):
