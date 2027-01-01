@@ -19,6 +19,7 @@ import compiler::loader;
 import compiler::sema;
 import compiler::borrowck;
 import compiler::ir;
+import compiler::opt;
 import compiler::codegen_c;
 import compiler::codegen_wasm;
 import compiler::codegen_elf;
@@ -278,7 +279,7 @@ fn main() -> i64 {
 
     // Direct WebAssembly (.wasm) backend
     if backend_mode == 2 {
-        let ir = ir_lower_program(&ast);
+        let mut ir = ir_lower_program(&ast, opt_level);
         if ir.error_count != 0 {
             stderr_write(ir.error_msg.ptr, ir.error_msg.len);
             ir_free(ir);
@@ -289,7 +290,10 @@ fn main() -> i64 {
             bb_free(cache_dir);
             return 1;
         }
-        let wasm_bytes = codegen_emit_wasm(&ir);
+        if opt_level > 0 {
+            ir_optimize(&mut ir, opt_level);
+        }
+        let wasm_bytes = codegen_emit_wasm(&ir, opt_level);
         ir_free(ir);
         if output_path.len == 0 {
             bb_push_cstr(&mut output_path, "a.wasm");
@@ -324,7 +328,7 @@ fn main() -> i64 {
 
     // Direct native Linux x86_64 ELF64 backend
     if backend_mode == 1 {
-        let ir = ir_lower_program(&ast);
+        let mut ir = ir_lower_program(&ast, opt_level);
         if ir.error_count != 0 {
             stderr_write(ir.error_msg.ptr, ir.error_msg.len);
             ir_free(ir);
@@ -335,7 +339,10 @@ fn main() -> i64 {
             bb_free(cache_dir);
             return 1;
         }
-        let elf_bytes = codegen_emit_elf64(&ir);
+        if opt_level > 0 {
+            ir_optimize(&mut ir, opt_level);
+        }
+        let elf_bytes = codegen_emit_elf64(&ir, opt_level);
         ir_free(ir);
         if output_path.len == 0 {
             bb_push_cstr(&mut output_path, "a.out");
@@ -365,6 +372,7 @@ fn main() -> i64 {
     }
 
     // Default ISO C11 backend
+    let needs_eco = cg_uses_eco_rt(&ast);
     let c_src = codegen_emit_c(&ast);
     ast_free(ast);
 
@@ -410,7 +418,7 @@ fn main() -> i64 {
         bb_push_cstr(&mut output_path, "a.out");
     }
 
-    let cerr = codegen_compile_c_to_bin(&c_src, &output_path, opt_level);
+    let cerr = codegen_compile_c_to_bin(&c_src, &output_path, opt_level, needs_eco);
     bb_free(c_src);
     if cerr == 0 && incremental {
         let mut rt_path = bb_new();

@@ -1700,9 +1700,9 @@ fn test_reactor_batching_async_open_tcp_reuse_and_timer_heap_uring_and_fallback(
 fn test_no_per_op_fcntl_or_completion_slot_alloc_in_async_io_paths() {
     let root = workspace_root();
     let sync_rt = std::fs::read_to_string(
-        root.join("crates/ichor-codegen/src/sync_runtime_c.rs"),
+        root.join("runtime/ichor_sync_rt.c"),
     )
-    .expect("read sync_runtime_c.rs");
+    .expect("read runtime/ichor_sync_rt.c");
 
     for fn_name in [
         "ichor_task_rt_io_tcp_accept_start",

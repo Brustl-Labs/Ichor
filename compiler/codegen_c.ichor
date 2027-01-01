@@ -23,6 +23,97 @@ fn cg_uses_rt_bridge(ast: &Ast) -> bool {
         }
         i += 1;
     }
+    let mut ei = 0;
+    while ei < ast.ex_count {
+        if ast_ex_kind(ast, ei) == ex_call() {
+            let off = ast_ex_a(ast, ei);
+            let len = ast_ex_b(ast, ei);
+            if bb_starts_with_cstr(&ast.pool, off, len, "mem_")
+                || bb_starts_with_cstr(&ast.pool, off, len, "ichor_rt_")
+            {
+                return true;
+            }
+        }
+        ei += 1;
+    }
+    return false;
+}
+
+fn cg_uses_std_rt(ast: &Ast) -> bool {
+    let mut ti = 0;
+    while ti < ast.ty_count {
+        if ast_ty_kind(ast, ti) == ty_named() {
+            let off = ast_ty_a(ast, ti);
+            let len = ast_ty_b(ast, ti);
+            if bb_slice_eq_cstr(&ast.pool, off, len, "str") {
+                return true;
+            }
+        }
+        ti += 1;
+    }
+    let mut ei = 0;
+    while ei < ast.ex_count {
+        if ast_ex_kind(ast, ei) == ex_call() {
+            let off = ast_ex_a(ast, ei);
+            let len = ast_ex_b(ast, ei);
+            if bb_slice_eq_cstr(&ast.pool, off, len, "print_str")
+                || bb_slice_eq_cstr(&ast.pool, off, len, "println_str")
+                || bb_slice_eq_cstr(&ast.pool, off, len, "panic_str")
+                || bb_slice_eq_cstr(&ast.pool, off, len, "rt_panic_str")
+                || bb_starts_with_cstr(&ast.pool, off, len, "str_")
+            {
+                return true;
+            }
+        }
+        ei += 1;
+    }
+    return false;
+}
+
+fn cg_uses_sys_rt(ast: &Ast) -> bool {
+    let mut ei = 0;
+    while ei < ast.ex_count {
+        if ast_ex_kind(ast, ei) == ex_call() {
+            let off = ast_ex_a(ast, ei);
+            let len = ast_ex_b(ast, ei);
+            if bb_starts_with_cstr(&ast.pool, off, len, "sys_") {
+                return true;
+            }
+        }
+        ei += 1;
+    }
+    return false;
+}
+
+fn cg_uses_sync_rt(ast: &Ast) -> bool {
+    let mut ei = 0;
+    while ei < ast.ex_count {
+        if ast_ex_kind(ast, ei) == ex_call() {
+            let off = ast_ex_a(ast, ei);
+            let len = ast_ex_b(ast, ei);
+            if bb_starts_with_cstr(&ast.pool, off, len, "sync_")
+                || bb_starts_with_cstr(&ast.pool, off, len, "task_rt_")
+            {
+                return true;
+            }
+        }
+        ei += 1;
+    }
+    return false;
+}
+
+fn cg_uses_eco_rt(ast: &Ast) -> bool {
+    let mut ei = 0;
+    while ei < ast.ex_count {
+        if ast_ex_kind(ast, ei) == ex_call() {
+            let off = ast_ex_a(ast, ei);
+            let len = ast_ex_b(ast, ei);
+            if bb_starts_with_cstr(&ast.pool, off, len, "eco_") {
+                return true;
+            }
+        }
+        ei += 1;
+    }
     return false;
 }
 
@@ -180,6 +271,8 @@ fn cg_emit_c_type(out: &mut ByteBuf, ast: &Ast, ty_id: i64) {
         else if bb_slice_eq_cstr(&ast.pool, a, b, "f32") { bb_push_cstr(&mut *out, "float"); }
         else if bb_slice_eq_cstr(&ast.pool, a, b, "f64") { bb_push_cstr(&mut *out, "double"); }
         else if bb_slice_eq_cstr(&ast.pool, a, b, "bool") { bb_push_cstr(&mut *out, "bool"); }
+        else if bb_slice_eq_cstr(&ast.pool, a, b, "str") { bb_push_cstr(&mut *out, "ichor_str_t"); }
+        else if bb_slice_eq_cstr(&ast.pool, a, b, "Simd") { bb_push_cstr(&mut *out, "int64_t"); }
         else {
             bb_push_cstr(&mut *out, "ichor_struct_");
             bb_push_slice(&mut *out, &ast.pool, a, b);
@@ -198,6 +291,8 @@ fn cg_emit_c_type(out: &mut ByteBuf, ast: &Ast, ty_id: i64) {
         cg_emit_mangled_ty(&mut *out, ast, a);
         bb_push_cstr(&mut *out, "_");
         bb_push_i64(&mut *out, b);
+    } else if k == ty_slice() {
+        cg_emit_c_type(&mut *out, ast, a);
     }
 }
 
@@ -209,7 +304,7 @@ fn cg_emit_ret_type(out: &mut ByteBuf, ast: &Ast, ty_id: i64) {
     }
 }
 
-fn cg_try_rt_in_ancestors(base: &ByteBuf, out_path: &mut ByteBuf) -> bool {
+fn cg_try_rt_file_in_ancestors(base: &ByteBuf, rel_name: *const u8, out_path: &mut ByteBuf) -> bool {
     let mut cur_len = base.len;
     while cur_len >= 0 {
         bb_clear(&mut *out_path);
@@ -217,7 +312,8 @@ fn cg_try_rt_in_ancestors(base: &ByteBuf, out_path: &mut ByteBuf) -> bool {
             bb_push_bytes(&mut *out_path, base.ptr, cur_len);
             bb_push_byte(&mut *out_path, 47);
         }
-        bb_push_cstr(&mut *out_path, "runtime/ichor_rt.c");
+        bb_push_cstr(&mut *out_path, "runtime/");
+        bb_push_cstr(&mut *out_path, rel_name);
         if fs_exists(out_path.ptr, out_path.len) {
             return true;
         }
@@ -237,24 +333,44 @@ fn cg_try_rt_in_ancestors(base: &ByteBuf, out_path: &mut ByteBuf) -> bool {
     return false;
 }
 
-fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
-    // 1. Explicit override via ICHOR_RUNTIME_C
+fn cg_resolve_runtime_file(rel_name: *const u8, out_path: &mut ByteBuf) -> bool {
+    // 1. Explicit override via ICHOR_RUNTIME_C (sibling file in same runtime/ dir)
     let env_rt_len = env_get_cstr_len("ICHOR_RUNTIME_C");
     if env_rt_len > 0 {
-        bb_clear(&mut *out_path);
-        bb_reserve(&mut *out_path, env_rt_len + 1);
-        let n = env_get_cstr_copy("ICHOR_RUNTIME_C", out_path.ptr, env_rt_len);
+        let mut env_buf = bb_with_cap(env_rt_len + 1);
+        let n = env_get_cstr_copy("ICHOR_RUNTIME_C", env_buf.ptr, env_rt_len);
         if n > 0 {
-            out_path.len = n;
-            if fs_exists(out_path.ptr, out_path.len) {
-                return true;
+            env_buf.len = n;
+            if bytes_eq_cstr(cstr_ptr_u64(rel_name), cstr_len(rel_name), "ichor_rt.c") {
+                bb_clear(&mut *out_path);
+                bb_push_buf(&mut *out_path, &env_buf);
+                if fs_exists(out_path.ptr, out_path.len) {
+                    bb_free(env_buf);
+                    return true;
+                }
+            } else {
+                let mut slash = env_buf.len - 1;
+                while slash >= 0 && bb_byte_at(&env_buf, slash) != 47 {
+                    slash -= 1;
+                }
+                bb_clear(&mut *out_path);
+                if slash >= 0 {
+                    bb_push_bytes(&mut *out_path, env_buf.ptr, slash + 1);
+                }
+                bb_push_cstr(&mut *out_path, rel_name);
+                if fs_exists(out_path.ptr, out_path.len) {
+                    bb_free(env_buf);
+                    return true;
+                }
             }
         }
+        bb_free(env_buf);
     }
 
-    // 2. Direct relative path `runtime/ichor_rt.c`
+    // 2. Direct relative path `runtime/<rel_name>`
     bb_clear(&mut *out_path);
-    bb_push_cstr(&mut *out_path, "runtime/ichor_rt.c");
+    bb_push_cstr(&mut *out_path, "runtime/");
+    bb_push_cstr(&mut *out_path, rel_name);
     if fs_exists(out_path.ptr, out_path.len) {
         return true;
     }
@@ -266,7 +382,7 @@ fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
         let n = env_get_cstr_copy("ICHOR_STD_PATH", std_dir.ptr, std_len);
         if n > 0 {
             std_dir.len = n;
-            if cg_try_rt_in_ancestors(&std_dir, &mut *out_path) {
+            if cg_try_rt_file_in_ancestors(&std_dir, rel_name, &mut *out_path) {
                 bb_free(std_dir);
                 return true;
             }
@@ -281,7 +397,7 @@ fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
         let n = env_arg_copy(0, arg0.ptr, arg0_len);
         if n > 0 {
             arg0.len = n;
-            if cg_try_rt_in_ancestors(&arg0, &mut *out_path) {
+            if cg_try_rt_file_in_ancestors(&arg0, rel_name, &mut *out_path) {
                 bb_free(arg0);
                 return true;
             }
@@ -294,7 +410,7 @@ fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
     let cwd_len = env_cwd_copy(cwd.ptr, 4096);
     if cwd_len > 0 {
         cwd.len = cwd_len;
-        if cg_try_rt_in_ancestors(&cwd, &mut *out_path) {
+        if cg_try_rt_file_in_ancestors(&cwd, rel_name, &mut *out_path) {
             bb_free(cwd);
             return true;
         }
@@ -303,10 +419,16 @@ fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
     return false;
 }
 
-fn cg_emit_rt_bridge(out: &mut ByteBuf) {
+fn cg_resolve_rt_bridge_path(out_path: &mut ByteBuf) -> bool {
+    return cg_resolve_runtime_file("ichor_rt.c", &mut *out_path);
+}
+
+fn cg_emit_runtime_file(out: &mut ByteBuf, rel_name: *const u8) {
     let mut rt_path = bb_new();
-    if !cg_resolve_rt_bridge_path(&mut rt_path) {
-        stderr_writeln_cstr("ichorc: error: could not locate single-source C runtime `runtime/ichor_rt.c` (set ICHOR_RUNTIME_C)");
+    if !cg_resolve_runtime_file(rel_name, &mut rt_path) {
+        stderr_write_cstr("ichorc: error: could not locate single-source C runtime `runtime/");
+        stderr_write_cstr(rel_name);
+        stderr_writeln_cstr("` (set ICHOR_RUNTIME_C)");
         bb_free(rt_path);
         process_exit(1);
         return;
@@ -314,7 +436,9 @@ fn cg_emit_rt_bridge(out: &mut ByteBuf) {
     let fb = fs_read_file(rt_path.ptr, rt_path.len);
     bb_free(rt_path);
     if fb.err != 0 {
-        stderr_writeln_cstr("ichorc: error: failed to read `runtime/ichor_rt.c`");
+        stderr_write_cstr("ichorc: error: failed to read `runtime/");
+        stderr_write_cstr(rel_name);
+        stderr_writeln_cstr("`");
         fs_free_file_bytes(fb);
         process_exit(1);
         return;
@@ -322,6 +446,10 @@ fn cg_emit_rt_bridge(out: &mut ByteBuf) {
     bb_push_bytes(&mut *out, fb.ptr, fb.len);
     bb_push_cstr(&mut *out, "\n");
     fs_free_file_bytes(fb);
+}
+
+fn cg_emit_rt_bridge(out: &mut ByteBuf) {
+    cg_emit_runtime_file(&mut *out, "ichor_rt.c");
 }
 
 fn cg_emit_struct_topo(out: &mut ByteBuf, ast: &Ast, sidx: i64, visited: &mut I64Buf) {
@@ -672,11 +800,51 @@ fn cg_emit_expr(out: &mut ByteBuf, ast: &Ast, ex_id: i64) {
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_f64")
             || bb_slice_eq_cstr(&ast.pool, a, b, "print_bool")
             || bb_slice_eq_cstr(&ast.pool, a, b, "println_bool")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "print_str")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "println_str")
             || bb_slice_eq_cstr(&ast.pool, a, b, "assert")
             || bb_slice_eq_cstr(&ast.pool, a, b, "assume")
+            || bb_starts_with_cstr(&ast.pool, a, b, "eco_")
+            || bb_starts_with_cstr(&ast.pool, a, b, "sys_")
+            || bb_starts_with_cstr(&ast.pool, a, b, "sync_")
+            || bb_starts_with_cstr(&ast.pool, a, b, "task_rt_")
+            || bb_starts_with_cstr(&ast.pool, a, b, "str_")
         {
             bb_push_cstr(&mut *out, "ichor_");
             bb_push_slice(&mut *out, &ast.pool, a, b);
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "panic_str")
+            || bb_slice_eq_cstr(&ast.pool, a, b, "rt_panic_str")
+        {
+            bb_push_cstr(&mut *out, "ichor_rt_panic_str");
+        } else if bb_starts_with_cstr(&ast.pool, a, b, "simd_") {
+            bb_push_cstr(&mut *out, "((int64_t)0)");
+            return;
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_alloc") {
+            bb_push_cstr(&mut *out, "ichor_mem_alloc");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_dealloc") {
+            bb_push_cstr(&mut *out, "ichor_mem_dealloc");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_realloc") {
+            bb_push_cstr(&mut *out, "ichor_mem_realloc");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_zero_bytes") {
+            bb_push_cstr(&mut *out, "ichor_mem_zero_bytes");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_copy_bytes") {
+            bb_push_cstr(&mut *out, "ichor_rt_memcpy");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_read_u8") {
+            bb_push_cstr(&mut *out, "ichor_rt_read_u8");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_write_u8") {
+            bb_push_cstr(&mut *out, "ichor_rt_write_u8");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_read_i64") {
+            bb_push_cstr(&mut *out, "ichor_rt_read_i64");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_write_i64") {
+            bb_push_cstr(&mut *out, "ichor_rt_write_i64");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_read_u64") {
+            bb_push_cstr(&mut *out, "ichor_rt_read_u64");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_write_u64") {
+            bb_push_cstr(&mut *out, "ichor_rt_write_u64");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_slice") {
+            bb_push_cstr(&mut *out, "ichor_mem_slice");
+        } else if bb_slice_eq_cstr(&ast.pool, a, b, "mem_slice_mut") {
+            bb_push_cstr(&mut *out, "ichor_mem_slice_mut");
         } else if sema_find_extern(ast, a, b) >= 0 {
             bb_push_slice(&mut *out, &ast.pool, a, b);
         } else {
@@ -712,6 +880,32 @@ fn cg_emit_expr(out: &mut ByteBuf, ast: &Ast, ex_id: i64) {
         } else {
             bb_push_cstr(&mut *out, "0");
         }
+    } else if kind == ex_if() {
+        bb_push_cstr(&mut *out, "((");
+        cg_emit_expr(&mut *out, ast, a);
+        bb_push_cstr(&mut *out, ") ? (");
+        let t_tail = ast_blk_tail(ast, b);
+        if t_tail >= 0 {
+            cg_emit_expr(&mut *out, ast, t_tail);
+        } else {
+            bb_push_cstr(&mut *out, "0");
+        }
+        bb_push_cstr(&mut *out, ") : (");
+        if c >= 0 {
+            let e_tail = ast_blk_tail(ast, c);
+            if e_tail >= 0 {
+                cg_emit_expr(&mut *out, ast, e_tail);
+            } else {
+                bb_push_cstr(&mut *out, "0");
+            }
+        } else {
+            bb_push_cstr(&mut *out, "0");
+        }
+        bb_push_cstr(&mut *out, "))");
+    } else if kind == ex_match() || kind == ex_method_call() || kind == ex_path_val() {
+        bb_push_cstr(&mut *out, "0");
+    } else if kind == ex_try() {
+        cg_emit_expr(&mut *out, ast, a);
     }
 }
 
@@ -999,8 +1193,15 @@ fn cg_emit_fn_sig(out: &mut ByteBuf, ast: &Ast, fidx: i64) {
 fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     let mut out = bb_with_cap(32768);
     let needs_rt = cg_uses_rt_bridge(ast);
+    let needs_std = cg_uses_std_rt(ast);
+    let needs_sys = cg_uses_sys_rt(ast);
+    let needs_sync = cg_uses_sync_rt(ast);
+    let needs_eco = cg_uses_eco_rt(ast);
 
     bb_push_cstr(&mut out, "/* Generated by ichorc (Self-Hosted Ichor Compiler) */\n");
+    if needs_sys || needs_sync || needs_eco {
+        bb_push_cstr(&mut out, "#if defined(__linux__) && !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif\n");
+    }
     if needs_rt {
         bb_push_cstr(&mut out, "#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
     }
@@ -1016,8 +1217,26 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     bb_push_cstr(&mut out, "static inline void ichor_assert(bool cond) \{ if (!cond) \{ fprintf(stderr, \"assertion failed\\n\"); exit(101); \} \}\n");
     bb_push_cstr(&mut out, "static inline void ichor_assume(bool cond) \{ (void)cond; \}\n\n");
 
+    if needs_std {
+        cg_emit_runtime_file(&mut out, "ichor_std_rt.c");
+    }
     if needs_rt {
         cg_emit_rt_bridge(&mut out);
+        bb_push_cstr(&mut out, "static inline uint64_t ichor_mem_alloc(int64_t sz, int64_t align) \{ (void)align; return ichor_rt_alloc(sz); \}\n");
+        bb_push_cstr(&mut out, "static inline void ichor_mem_dealloc(uint64_t ptr, int64_t sz, int64_t align) \{ (void)sz; (void)align; ichor_rt_free(ptr); \}\n");
+        bb_push_cstr(&mut out, "static inline uint64_t ichor_mem_realloc(uint64_t ptr, int64_t old_sz, int64_t new_sz, int64_t align) \{ (void)old_sz; (void)align; return ichor_rt_realloc(ptr, new_sz); \}\n");
+        bb_push_cstr(&mut out, "static inline void ichor_mem_zero_bytes(uint64_t ptr, int64_t len) \{ ichor_rt_memset(ptr, 0, len); \}\n");
+        bb_push_cstr(&mut out, "static inline const uint8_t* ichor_mem_slice(uint64_t ptr, int64_t len) \{ (void)len; return (const uint8_t*)(uintptr_t)ptr; \}\n");
+        bb_push_cstr(&mut out, "static inline uint8_t* ichor_mem_slice_mut(uint64_t ptr, int64_t len) \{ (void)len; return (uint8_t*)(uintptr_t)ptr; \}\n\n");
+    }
+    if needs_sys {
+        cg_emit_runtime_file(&mut out, "ichor_sys_rt.c");
+    }
+    if needs_sync {
+        cg_emit_runtime_file(&mut out, "ichor_sync_rt.c");
+    }
+    if needs_eco {
+        cg_emit_runtime_file(&mut out, "ichor_eco_rt.h");
     }
 
     // Forward-declare structs
@@ -1173,11 +1392,13 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
         bb_push_cstr(&mut out, "\n");
     }
 
-    // Forward-declare all user functions
+    // Forward-declare all non-generic user functions
     let mut f = 0;
     while f < ast.fn_count {
-        cg_emit_fn_sig(&mut out, ast, f);
-        bb_push_cstr(&mut out, ";\n");
+        if (ib_get(&ast.fn_flags, f) & 2) == 0 {
+            cg_emit_fn_sig(&mut out, ast, f);
+            bb_push_cstr(&mut out, ";\n");
+        }
         f += 1;
     }
     bb_push_cstr(&mut out, "\n");
@@ -1185,11 +1406,13 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     // Emit function bodies
     let mut fb = 0;
     while fb < ast.fn_count {
-        cg_emit_fn_sig(&mut out, ast, fb);
-        bb_push_cstr(&mut out, " \{\n");
-        let body_blk = ib_get(&ast.fns, fb * 7 + 5);
-        cg_emit_block(&mut out, ast, body_blk, 1);
-        bb_push_cstr(&mut out, "\}\n\n");
+        if (ib_get(&ast.fn_flags, fb) & 2) == 0 {
+            cg_emit_fn_sig(&mut out, ast, fb);
+            bb_push_cstr(&mut out, " \{\n");
+            let body_blk = ib_get(&ast.fns, fb * 7 + 5);
+            cg_emit_block(&mut out, ast, body_blk, 1);
+            bb_push_cstr(&mut out, "\}\n\n");
+        }
         fb += 1;
     }
 
@@ -1239,7 +1462,7 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
     return out;
 }
 
-fn codegen_compile_c_to_bin(c_src: &ByteBuf, out_path: &ByteBuf, opt_level: i64) -> i64 {
+fn codegen_compile_c_to_bin(c_src: &ByteBuf, out_path: &ByteBuf, opt_level: i64, needs_eco: bool) -> i64 {
     let mut tmp_c = bb_new();
     bb_push_buf(&mut tmp_c, out_path);
     bb_push_cstr(&mut tmp_c, ".ichorc.c");
@@ -1256,9 +1479,31 @@ fn codegen_compile_c_to_bin(c_src: &ByteBuf, out_path: &ByteBuf, opt_level: i64)
     bb_push_i64(&mut cmd, opt_level);
     bb_push_cstr(&mut cmd, " \"");
     bb_push_buf(&mut cmd, &tmp_c);
-    bb_push_cstr(&mut cmd, "\" -o \"");
+    bb_push_cstr(&mut cmd, "\"");
+    if needs_eco {
+        let mut eco_c = bb_new();
+        if cg_resolve_runtime_file("ichor_eco_rt.c", &mut eco_c) {
+            let mut slash = eco_c.len - 1;
+            while slash >= 0 && bb_byte_at(&eco_c, slash) != 47 {
+                slash -= 1;
+            }
+            bb_push_cstr(&mut cmd, " \"");
+            bb_push_buf(&mut cmd, &eco_c);
+            bb_push_cstr(&mut cmd, "\"");
+            if slash > 0 {
+                bb_push_cstr(&mut cmd, " -I\"");
+                bb_push_bytes(&mut cmd, eco_c.ptr, slash);
+                bb_push_cstr(&mut cmd, "\"");
+            }
+        }
+        bb_free(eco_c);
+    }
+    bb_push_cstr(&mut cmd, " -o \"");
     bb_push_buf(&mut cmd, out_path);
     bb_push_cstr(&mut cmd, "\" -pthread");
+    if needs_eco {
+        bb_push_cstr(&mut cmd, " -ldl -lm");
+    }
 
     let rc = process_exec(cmd.ptr, cmd.len);
     fs_remove(tmp_c.ptr, tmp_c.len);
