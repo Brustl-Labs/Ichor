@@ -16,7 +16,7 @@ use ichor_typeck::{StructInfo, Type, TypedProgram};
 
 use crate::{
     compute_struct_layouts, AliasMeta, BasicBlock, BlockId, LocalDecl, LocalId, MirFunction,
-    MirStmt, Operand, Place, Rvalue, StructLayout, Terminator,
+    MirStmt, Operand, Place, Rvalue, SimdOp, StructLayout, Terminator,
 };
 
 pub const AWAIT_YIELD_MARKER: &str = "__ichor_await_yield";
@@ -384,6 +384,143 @@ fn transform_async_fn(
         }
     }
 
+    fn rewrite_simd_op(
+        sop: &SimdOp,
+        frame_name: &str,
+        orig_locals: &[LocalDecl],
+        local_is_unit: &[bool],
+        poll_locals: &mut Vec<LocalDecl>,
+        out_stmts: &mut Vec<MirStmt>,
+    ) -> SimdOp {
+        let mut rw = |op: &Operand| {
+            rewrite_operand(
+                op,
+                frame_name,
+                orig_locals,
+                local_is_unit,
+                poll_locals,
+                out_stmts,
+            )
+        };
+        match sop {
+            SimdOp::Splat { value, vec_ty } => SimdOp::Splat {
+                value: rw(value),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::FromArray { array, vec_ty } => SimdOp::FromArray {
+                array: rw(array),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::ToArray { vector, vec_ty } => SimdOp::ToArray {
+                vector: rw(vector),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Extract {
+                vector,
+                lane,
+                vec_ty,
+            } => SimdOp::Extract {
+                vector: rw(vector),
+                lane: rw(lane),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Insert {
+                vector,
+                lane,
+                value,
+                vec_ty,
+            } => SimdOp::Insert {
+                vector: rw(vector),
+                lane: rw(lane),
+                value: rw(value),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Fma { a, b, c, vec_ty } => SimdOp::Fma {
+                a: rw(a),
+                b: rw(b),
+                c: rw(c),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Cmp {
+                op,
+                lhs,
+                rhs,
+                vec_ty,
+            } => SimdOp::Cmp {
+                op: *op,
+                lhs: rw(lhs),
+                rhs: rw(rhs),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Select {
+                mask,
+                on_true,
+                on_false,
+                vec_ty,
+            } => SimdOp::Select {
+                mask: rw(mask),
+                on_true: rw(on_true),
+                on_false: rw(on_false),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::MaskAny { mask, lanes } => SimdOp::MaskAny {
+                mask: rw(mask),
+                lanes: *lanes,
+            },
+            SimdOp::MaskAll { mask, lanes } => SimdOp::MaskAll {
+                mask: rw(mask),
+                lanes: *lanes,
+            },
+            SimdOp::MaskBitmask { mask, lanes } => SimdOp::MaskBitmask {
+                mask: rw(mask),
+                lanes: *lanes,
+            },
+            SimdOp::Reduce { op, vector, vec_ty } => SimdOp::Reduce {
+                op: *op,
+                vector: rw(vector),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Shuffle {
+                a,
+                b,
+                indices,
+                vec_ty,
+            } => SimdOp::Shuffle {
+                a: rw(a),
+                b: rw(b),
+                indices: indices.clone(),
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::Load {
+                base_ptr,
+                offset,
+                arr_len,
+                vec_ty,
+            } => SimdOp::Load {
+                base_ptr: rw(base_ptr),
+                offset: rw(offset),
+                arr_len: *arr_len,
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::MaskedLoad {
+                base_ptr,
+                offset,
+                mask,
+                default,
+                arr_len,
+                vec_ty,
+            } => SimdOp::MaskedLoad {
+                base_ptr: rw(base_ptr),
+                offset: rw(offset),
+                mask: rw(mask),
+                default: rw(default),
+                arr_len: *arr_len,
+                vec_ty: vec_ty.clone(),
+            },
+            SimdOp::CpuFeature(feature) => SimdOp::CpuFeature(feature.clone()),
+        }
+    }
+
     // Rewrite each original basic block, splitting at suspension points.
     for orig_bb in &orig.blocks {
         let mut cur_bb_id = orig_bb.id + 1;
@@ -737,7 +874,14 @@ fn transform_async_fn(
                             ),
                             t.clone(),
                         ),
-                        Rvalue::SimdOp(s) => Rvalue::SimdOp(s.clone()),
+                        Rvalue::SimdOp(s) => Rvalue::SimdOp(Box::new(rewrite_simd_op(
+                            s,
+                            &frame_name,
+                            &orig.locals,
+                            &local_is_unit,
+                            &mut poll_locals,
+                            &mut out_stmts,
+                        ))),
                     };
                     out_stmts.push(MirStmt::Assign(new_place, new_rv));
                     poll_blocks[cur_bb_id].stmts.extend(out_stmts);
@@ -867,8 +1011,58 @@ fn transform_async_fn(
                         shallow: *shallow,
                     });
                 }
-                MirStmt::SimdStore { .. } => {
-                    poll_blocks[cur_bb_id].stmts.push(stmt.clone());
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    arr_len,
+                    vec_ty,
+                } => {
+                    let mut out_stmts = Vec::new();
+                    let new_base_ptr = rewrite_operand(
+                        base_ptr,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut out_stmts,
+                    );
+                    let new_offset = rewrite_operand(
+                        offset,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut out_stmts,
+                    );
+                    let new_mask = mask.as_ref().map(|m| {
+                        rewrite_operand(
+                            m,
+                            &frame_name,
+                            &orig.locals,
+                            &local_is_unit,
+                            &mut poll_locals,
+                            &mut out_stmts,
+                        )
+                    });
+                    let new_value = rewrite_operand(
+                        value,
+                        &frame_name,
+                        &orig.locals,
+                        &local_is_unit,
+                        &mut poll_locals,
+                        &mut out_stmts,
+                    );
+                    out_stmts.push(MirStmt::SimdStore {
+                        base_ptr: new_base_ptr,
+                        offset: new_offset,
+                        mask: new_mask,
+                        value: new_value,
+                        arr_len: *arr_len,
+                        vec_ty: vec_ty.clone(),
+                    });
+                    poll_blocks[cur_bb_id].stmts.extend(out_stmts);
                 }
                 MirStmt::BoundsCheck { index, len } => {
                     let mut out_stmts = Vec::new();
