@@ -112,6 +112,15 @@ def detect_binary(explicit: Optional[str], env_var: Optional[str], default_names
     return None
 
 
+def _version_matches(detected: str, expected: str) -> bool:
+    """Return True if detected matches expected exactly or at a version boundary."""
+    if not expected:
+        return False
+    if detected == expected:
+        return True
+    return detected.startswith(expected) and detected[len(expected)] in (".", "-", "+")
+
+
 def inspect_toolchains(
     tc_lock: Dict[str, Any],
     bins: Dict[str, Optional[str]],
@@ -154,12 +163,7 @@ def inspect_toolchains(
                 if m:
                     detected = m.group(1)
                     entry["detected_version"] = detected
-                    entry["lock_matched"] = (
-                        detected == expected_version
-                        or detected.startswith(expected_version)
-                        or detected == locked
-                        or detected.startswith(locked)
-                    )
+                    entry["lock_matched"] = _version_matches(detected, expected_version)
             except Exception as exc:
                 entry["raw_version"] = f"error: {exc}"
 
@@ -444,7 +448,8 @@ def run_benchmark_manifest(
     if strict_toolchains:
         for name, info in toolchain_report.items():
             if info["available"] and not info["lock_matched"]:
-                msg = f"{name}: locked={info['locked_version']}, detected={info['detected_version']}"
+                expected = info.get("resolved_version") or info["locked_version"]
+                msg = f"{name}: locked={expected}, detected={info['detected_version']}"
                 if msg not in strict_failures:
                     strict_failures.append(msg)
     if strict_failures:

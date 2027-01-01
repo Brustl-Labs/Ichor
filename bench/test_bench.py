@@ -787,6 +787,52 @@ class TestBloodReleaseResolution(unittest.TestCase):
             self.assertEqual(report["blood"]["resolved_version"], "0.0.31")
             self.assertTrue(report["blood"]["lock_matched"])
 
+    def test_inspect_toolchains_rejects_stale_locked_binary_when_resolved_is_newer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock_blood = Path(td) / "blood"
+            mock_blood.write_text("#!/bin/sh\necho 'blood 0.0.30 (mock)'\n", encoding="utf-8")
+            mock_blood.chmod(mock_blood.stat().st_mode | stat.S_IXUSR)
+            tc_lock = json.loads(TOOLCHAINS_PATH.read_text(encoding="utf-8"))
+            tc_lock["toolchains"]["blood"]["locked_version"] = "0.0.30"
+            tc_lock["toolchains"]["blood"]["enforcement"] = "strict"
+
+            report, failures = inspect_toolchains(
+                tc_lock,
+                {"ichor": None, "rust": None, "blood": str(mock_blood)},
+                resolved_versions={"blood": "0.0.31"},
+            )
+            self.assertEqual(report["blood"]["detected_version"], "0.0.30")
+            self.assertEqual(report["blood"]["resolved_version"], "0.0.31")
+            self.assertFalse(report["blood"]["lock_matched"])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("locked=0.0.31", failures[0])
+            self.assertIn("detected=0.0.30", failures[0])
+
+            # Falls back to locked_version only when resolved_versions is absent/None
+            report_fallback, failures_fallback = inspect_toolchains(
+                tc_lock,
+                {"ichor": None, "rust": None, "blood": str(mock_blood)},
+                resolved_versions=None,
+            )
+            self.assertEqual(failures_fallback, [])
+            self.assertTrue(report_fallback["blood"]["lock_matched"])
+
+    def test_inspect_toolchains_does_not_false_match_version_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock_blood = Path(td) / "blood"
+            mock_blood.write_text("#!/bin/sh\necho 'blood 0.0.30 (mock)'\n", encoding="utf-8")
+            mock_blood.chmod(mock_blood.stat().st_mode | stat.S_IXUSR)
+            tc_lock = json.loads(TOOLCHAINS_PATH.read_text(encoding="utf-8"))
+            tc_lock["toolchains"]["blood"]["enforcement"] = "strict"
+
+            report, failures = inspect_toolchains(
+                tc_lock,
+                {"ichor": None, "rust": None, "blood": str(mock_blood)},
+                resolved_versions={"blood": "0.0.3"},
+            )
+            self.assertFalse(report["blood"]["lock_matched"])
+            self.assertEqual(len(failures), 1)
+
     def test_ensure_blood_binary_explicit_and_no_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             mock_blood = Path(td) / "blood"
