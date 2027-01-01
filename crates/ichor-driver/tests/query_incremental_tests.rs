@@ -1614,7 +1614,7 @@ fn prune_cache_dir_evicts_oldest_bin_and_obj_files_while_preserving_protected_an
     // Tight byte cap of 2200 bytes: total is 4000 bytes -> must evict oldest evictable files
     // (old_bin and mid_obj), keeping active_obj (protected), new_bin (newest), query-cache.bin,
     // and the temporary .*.tmp file.
-    prune_cache_dir(&cache_dir, &[active_obj.clone()], 2200, 512);
+    prune_cache_dir(&cache_dir, std::slice::from_ref(&active_obj), 2200, 512);
 
     assert!(query_cache.exists(), "query-cache.bin must be preserved");
     assert!(tmp_file.exists(), "temporary .*.tmp file must be preserved");
@@ -1633,7 +1633,7 @@ fn prune_cache_dir_evicts_oldest_bin_and_obj_files_while_preserving_protected_an
     );
 
     // Entry-count cap test: max_entries = 1 with active_obj protected must evict new_bin too
-    prune_cache_dir(&cache_dir, &[active_obj.clone()], 1024 * 1024, 1);
+    prune_cache_dir(&cache_dir, std::slice::from_ref(&active_obj), 1024 * 1024, 1);
     assert!(active_obj.exists(), "protected artifact must remain");
     assert!(
         !new_bin.exists(),

@@ -702,9 +702,7 @@ fn prop_compiled_std_slot_map_differential() {
                 }
                 SlotMapOp::Clear => {
                     let _ = writeln!(script, "4");
-                    for slot in &mut handles {
-                        *slot = None;
-                    }
+                    handles.fill(None);
                     live_count = 0;
                     expected.push(0);
                 }

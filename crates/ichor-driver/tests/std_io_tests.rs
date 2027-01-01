@@ -274,9 +274,7 @@ fn test_compile_time_buffer_ownership_while_in_flight_rejected() {
 
     // 1. Attempting to use or free a BytesMut after moving it into an in-flight io_uring read -> E0301
     let bad_uring_use = tmp.join("bad_inflight_buf.ichor");
-    let src1 = format!(
-        "import std::bytes::bytes;\nimport std::io::traits;\nfn main() -> i64 {{\n    let er = io_engine_create(16, io_backend_auto());\n    let mut eng = er.engine;\n    let br = bytes_mut_with_capacity(64);\n    let buf = br.buf;\n    zc_read_submit(&mut eng, 0, buf, 64, 0, 1 as u64);\n    let illegal = bytes_mut_len(&buf);\n    return illegal;\n}}\n"
-    );
+    let src1 = "import std::bytes::bytes;\nimport std::io::traits;\nfn main() -> i64 {\n    let er = io_engine_create(16, io_backend_auto());\n    let mut eng = er.engine;\n    let br = bytes_mut_with_capacity(64);\n    let buf = br.buf;\n    zc_read_submit(&mut eng, 0, buf, 64, 0, 1 as u64);\n    let illegal = bytes_mut_len(&buf);\n    return illegal;\n}\n";
     std::fs::write(&bad_uring_use, src1).unwrap();
     std::env::set_var("ICHOR_STD_PATH", root.join("std"));
     let err1 = check_file(&bad_uring_use).expect_err("expected compile-time E0301 on in-flight buffer use");

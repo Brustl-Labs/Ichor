@@ -1206,6 +1206,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn lexes_function_and_literals() {
         let src = "fn main() -> i64 { let x = 1_000; let y = 3.14; return x; }";
         let tokens = lex(src).unwrap();

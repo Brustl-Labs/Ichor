@@ -14,7 +14,7 @@ fn cli_check_json_and_message_format_aliases_work_on_manifest_project() {
     let project = root.join("examples/log_metrics");
 
     for flag in ["--json", "--message-format=json"] {
-        let out = Command::new(&bin)
+        let out = Command::new(bin)
             .args(["check", project.to_str().unwrap(), flag])
             .output()
             .expect("run ichor check");
@@ -43,7 +43,7 @@ fn cli_doc_generates_markdown_and_json_for_log_metrics() {
     let id = CLI_TEST_ID.fetch_add(1, Ordering::Relaxed);
     let doc_dir = std::env::temp_dir().join(format!("ichor_cli_doc_{}_{}", std::process::id(), id));
 
-    let out = Command::new(&bin)
+    let out = Command::new(bin)
         .args([
             "doc",
             project.to_str().unwrap(),
@@ -62,7 +62,7 @@ fn cli_doc_generates_markdown_and_json_for_log_metrics() {
     assert!(md.contains("parse_log_line"), "missing parser symbol");
     assert!(md.contains("ServiceSummary"), "missing aggregator symbol");
 
-    let json_out = Command::new(&bin)
+    let json_out = Command::new(bin)
         .args(["doc", project.to_str().unwrap(), "--json"])
         .output()
         .expect("run ichor doc --json");
@@ -79,7 +79,7 @@ fn cli_bench_runs_and_emits_json_report() {
     let bin = ichor_bin();
     let project = root.join("examples/log_metrics");
 
-    let out = Command::new(&bin)
+    let out = Command::new(bin)
         .args([
             "bench",
             project.to_str().unwrap(),
@@ -109,7 +109,7 @@ fn cli_test_and_run_pass_on_log_metrics_showcase() {
     let bin = ichor_bin();
     let project = root.join("examples/log_metrics");
 
-    let run_out = Command::new(&bin)
+    let run_out = Command::new(bin)
         .args(["run", project.to_str().unwrap()])
         .output()
         .expect("run ichor run examples/log_metrics");
@@ -125,7 +125,7 @@ fn cli_test_and_run_pass_on_log_metrics_showcase() {
         run_stdout
     );
 
-    let test_out = Command::new(&bin)
+    let test_out = Command::new(bin)
         .args(["test", project.to_str().unwrap()])
         .output()
         .expect("run ichor test examples/log_metrics");

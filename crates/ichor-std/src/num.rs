@@ -314,6 +314,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn parses_unsigned_and_floats() {
         assert_eq!(parse_u64("18_446_744_073_709_551_615"), Ok(u64::MAX));
         assert_eq!(parse_u64("-1"), Err(ParseNumError::Underflow));

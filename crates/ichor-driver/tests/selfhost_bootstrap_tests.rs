@@ -850,7 +850,7 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
     .expect("write assert_fail.ichor");
 
     // 1. Self-hosted C backend: stderr diagnostic + exit(101) (not abort)
-    let c_build = Command::new(&stage1)
+    let c_build = Command::new(stage1)
         .args(["build"])
         .arg(&fail_src)
         .args(["-o"])
@@ -879,7 +879,7 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
 
     // 2. Self-hosted ELF64 backend: stderr diagnostic + exit(101) (not silent exit 1)
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        let elf_build = Command::new(&stage1)
+        let elf_build = Command::new(stage1)
             .args(["build", "--backend=native"])
             .arg(&fail_src)
             .args(["-o"])
@@ -908,7 +908,7 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
     }
 
     // 3. Self-hosted WebAssembly backend: documented `unreachable` (0x00) trap contract
-    let wasm_build = Command::new(&stage1)
+    let wasm_build = Command::new(stage1)
         .args(["build", "--emit=wasm"])
         .arg(&fail_src)
         .args(["-o"])

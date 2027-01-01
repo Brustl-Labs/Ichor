@@ -5468,9 +5468,11 @@ mod cache_unit_tests {
 
     #[test]
     fn compute_module_object_key_distinguishes_hybrid_c_active() {
-        let mut opts = CompileOptions::default();
-        opts.backend = Backend::Cranelift;
-        opts.opt_level = 0;
+        let opts = CompileOptions {
+            backend: Backend::Cranelift,
+            opt_level: 0,
+            ..CompileOptions::default()
+        };
         let build_cfg = BuildConfigFingerprint::from_compile_options("0.1.0", &opts, None);
         let src_fp = Fingerprint(11, 22);
         let sig_fp = Fingerprint(33, 44);

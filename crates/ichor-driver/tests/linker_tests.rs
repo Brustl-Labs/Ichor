@@ -228,7 +228,7 @@ fn cli_linker_and_env_override_behavior() {
     let out_bin = dir.join("out_bin");
 
     // 1. Invalid --linker path returns non-zero exit code and clear message
-    let bad_cli = Command::new(&ichor_bin)
+    let bad_cli = Command::new(ichor_bin)
         .args([
             "build",
             main_ichor.to_str().unwrap(),
@@ -249,7 +249,7 @@ fn cli_linker_and_env_override_behavior() {
     );
 
     // 2. Invalid ICHOR_LINKER env var returns non-zero exit code and clear message
-    let bad_env = Command::new(&ichor_bin)
+    let bad_env = Command::new(ichor_bin)
         .env(LINKER_ENV_VAR, "/no/such/env/linker")
         .args([
             "build",
@@ -270,7 +270,7 @@ fn cli_linker_and_env_override_behavior() {
     );
 
     // 3. Valid ICHOR_LINKER=ld.bfd + --timings reports separate link phase & linker=ld.bfd
-    let ok_env = Command::new(&ichor_bin)
+    let ok_env = Command::new(ichor_bin)
         .env(LINKER_ENV_VAR, "ld.bfd")
         .args([
             "build",
@@ -297,7 +297,7 @@ fn cli_linker_and_env_override_behavior() {
 
     // 4. CLI --linker overrides ICHOR_LINKER (when ld.gold is available)
     if PathBuf::from("/usr/bin/ld.gold").is_file() {
-        let override_cli = Command::new(&ichor_bin)
+        let override_cli = Command::new(ichor_bin)
             .env(LINKER_ENV_VAR, "ld.bfd")
             .args([
                 "build",
