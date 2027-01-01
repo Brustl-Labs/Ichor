@@ -157,6 +157,7 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
         self.assertIn("pre-alpha", cfg.get("tag-template", ""))
         self.assertIn("pre-alpha", cfg.get("name-template", ""))
         self.assertIs(cfg.get("prerelease"), True)
+        self.assertIs(cfg.get("include-pre-releases"), True)
         self.assertIn("release", cfg.get("exclude-labels", []))
         self.assertTrue(cfg.get("categories"), "release-drafter.yml must define categories")
         self.assertIn("$CHANGES", cfg.get("template", ""))
@@ -200,6 +201,13 @@ class TestReleaseWorkflowHardening(unittest.TestCase):
                 uses = step.get("uses")
                 if uses:
                     self.assertIn("@", uses, f"action '{uses}' must pin version")
+                    if uses.startswith("release-drafter/release-drafter@"):
+                        version_input = str(step.get("with", {}).get("version", ""))
+                        self.assertNotIn(
+                            "-pre-alpha",
+                            version_input,
+                            f"step '{step.get('name')}' must pass bare semver to version (templates already append -pre-alpha)",
+                        )
                 run_script = step.get("run", "")
                 self.assertNotIn(
                     "${{ github.event.",

@@ -1,6 +1,7 @@
 name-template: "Ichor v$RESOLVED_VERSION-pre-alpha"
 tag-template: "v$RESOLVED_VERSION-pre-alpha"
 prerelease: true
+include-pre-releases: true
 
 categories:
   - title: "🚀 Features"

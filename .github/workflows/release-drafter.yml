@@ -83,7 +83,7 @@ jobs:
           config-name: release-drafter.yml
           tag: ${{ needs.detect-release.outputs.release_tag }}
           name: Ichor ${{ needs.detect-release.outputs.release_tag }}
-          version: ${{ needs.detect-release.outputs.current_version }}-pre-alpha
+          version: ${{ needs.detect-release.outputs.current_version }}
           prerelease: true
           publish: false
           commitish: ${{ github.sha }}
@@ -142,7 +142,7 @@ jobs:
           config-name: release-drafter.yml
           tag: ${{ needs.detect-release.outputs.next_tag }}
           name: Ichor ${{ needs.detect-release.outputs.next_tag }}
-          version: ${{ needs.detect-release.outputs.next_version }}-pre-alpha
+          version: ${{ needs.detect-release.outputs.next_version }}
           prerelease: true
           publish: false
           commitish: main
