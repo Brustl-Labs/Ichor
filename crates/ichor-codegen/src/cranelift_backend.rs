@@ -4,7 +4,6 @@ use std::process::Command;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Value};
-use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -116,7 +115,7 @@ struct ExternDecls {
 
 fn declare_externs(module: &mut ObjectModule) -> Result<ExternDecls, Diagnostic> {
     let ptr_ty = module.target_config().pointer_type();
-    let cc = CallConv::SystemV;
+    let cc = module.isa().default_call_conv();
 
     let mut decl = |name: &str, params: &[types::Type], ret: Option<types::Type>| -> Result<FuncId, Diagnostic> {
         let mut sig = module.make_signature();
@@ -224,7 +223,7 @@ fn compile_mir_into_module(
 ) -> Result<(), Diagnostic> {
     check_cranelift_supported(mir)?;
     let ptr_ty = module.target_config().pointer_type();
-    let cc = CallConv::SystemV;
+    let cc = module.isa().default_call_conv();
     let externs = declare_externs(module)?;
 
     let struct_map: HashMap<String, StructInfo> = mir
@@ -1367,9 +1366,19 @@ pub fn emit_clif_ir_with_options(
 }
 
 fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
+    let cc = crate::linker::find_c_driver();
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in RUNTIME_SHIM_C.as_bytes() {
-        hash ^= b as u64;
+    for chunk in [
+        std::env::consts::ARCH.as_bytes(),
+        std::env::consts::OS.as_bytes(),
+        cc.as_bytes(),
+        RUNTIME_SHIM_C.as_bytes(),
+    ] {
+        for &b in chunk {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
         hash = hash.wrapping_mul(0x100000001b3);
     }
     let rt_obj = std::env::temp_dir().join(format!("ichor_cranelift_rt_{:016x}.o", hash));
@@ -1394,7 +1403,6 @@ fn ensure_runtime_shim_object() -> Result<PathBuf, Diagnostic> {
         )
     })?;
 
-    let cc = crate::linker::find_c_driver();
     let res = Command::new(cc)
         .arg("-O2")
         .arg("-fPIC")
@@ -1555,7 +1563,7 @@ pub fn link_objects_via_cranelift_with_runtimes(
             cmd.arg(flag);
         }
     }
-    if needs_pthread {
+    if needs_pthread && resolved_linker.platform != crate::linker::TargetPlatform::Windows {
         cmd.arg("-pthread");
     }
     if !has_lm && resolved_linker.platform != crate::linker::TargetPlatform::Windows {

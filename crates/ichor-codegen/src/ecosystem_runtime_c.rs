@@ -160,7 +160,9 @@ fn compute_eco_cache_key(
         h2 = fnv1a_64(h2, bytes);
         h2 = fnv1a_64(h2, &[0x5a]);
     };
-    feed(b"ichor-eco-rt-static-lib-v2");
+    feed(b"ichor-eco-rt-static-lib-v3");
+    feed(std::env::consts::ARCH.as_bytes());
+    feed(std::env::consts::OS.as_bytes());
     feed(compiler.as_bytes());
     feed(&[opt_level]);
     feed(eco_static_lib_filename(platform).as_bytes());
@@ -231,14 +233,16 @@ pub fn build_eco_compile_args(
         args.push("-pthread".to_string());
     }
     if let Some(cpu) = &target.target_cpu {
-        args.push(format!("-march={}", cpu));
+        args.push(crate::host_target_cpu_flag(cpu));
     }
     for feat in &target.target_features {
         if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                args.push(format!("-m{}", clang_name));
-            } else {
-                args.push(format!("-mno-{}", clang_name));
+            if !clang_name.is_empty() {
+                if enabled {
+                    args.push(format!("-m{}", clang_name));
+                } else {
+                    args.push(format!("-mno-{}", clang_name));
+                }
             }
         }
     }

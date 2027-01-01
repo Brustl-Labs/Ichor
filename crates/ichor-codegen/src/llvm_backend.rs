@@ -10,9 +10,42 @@ use ichor_typeck::{StructInfo, Type};
 
 use crate::{parse_target_feature, LtoMode, PgoMode, TargetConfig};
 
-const TARGET_DATALAYOUT: &str =
-    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
-const TARGET_TRIPLE: &str = "x86_64-pc-linux-gnu";
+/// Returns the LLVM `target triple` string for `(arch, os)`.
+pub fn llvm_target_triple_for(arch: &str, os: &str) -> String {
+    crate::target_triple_for(arch, os)
+}
+
+/// Returns the LLVM `target datalayout` string for `(arch, os)`.
+pub fn llvm_target_datalayout_for(arch: &str, os: &str) -> &'static str {
+    match (
+        crate::TargetArch::from_arch(arch),
+        crate::linker::TargetPlatform::from_os(os),
+    ) {
+        (crate::TargetArch::X86_64, crate::linker::TargetPlatform::MacOs) => {
+            "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        }
+        (crate::TargetArch::Aarch64, crate::linker::TargetPlatform::MacOs) => {
+            "e-m:o-i64:64-i128:128-n32:64-S128"
+        }
+        (crate::TargetArch::Aarch64, crate::linker::TargetPlatform::Linux) => {
+            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+        }
+        (crate::TargetArch::Aarch64, _) => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+        _ => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+    }
+}
+
+/// Emits valid textual LLVM IR targeting an explicit `(arch, os)` pair.
+pub fn generate_llvm_ir_for_target(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+    arch: &str,
+    os: &str,
+) -> String {
+    let all_indices: Vec<usize> = (0..mir.functions.len()).collect();
+    generate_llvm_ir_for_cgu_target(mir, target, overflow_checks, 0, 1, &all_indices, arch, os)
+}
 
 /// Returns true if a type is passed/returned via pointer/sret in the uniform Ichor ABI.
 /// Including `Type::Simd` guarantees identical SysV ABI across multiversioned ISA clones
@@ -302,6 +335,30 @@ fn generate_llvm_ir_for_cgu(
     total_cgus: usize,
     fn_indices: &[usize],
 ) -> String {
+    generate_llvm_ir_for_cgu_target(
+        mir,
+        target,
+        overflow_checks,
+        cgu_idx,
+        total_cgus,
+        fn_indices,
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_llvm_ir_for_cgu_target(
+    mir: &MirProgram,
+    target: &TargetConfig,
+    overflow_checks: bool,
+    cgu_idx: usize,
+    total_cgus: usize,
+    fn_indices: &[usize],
+    arch: &str,
+    os: &str,
+) -> String {
+    let is_x86_64 = crate::TargetArch::from_arch(arch) == crate::TargetArch::X86_64;
     let is_multi_cgu = total_cgus > 1;
     let is_primary_cgu = cgu_idx == 0;
 
@@ -336,8 +393,16 @@ fn generate_llvm_ir_for_cgu(
     } else {
         let _ = writeln!(out, "; ModuleID = 'ichor_module'");
     }
-    let _ = writeln!(out, "target datalayout = \"{}\"", TARGET_DATALAYOUT);
-    let _ = writeln!(out, "target triple = \"{}\"\n", TARGET_TRIPLE);
+    let _ = writeln!(
+        out,
+        "target datalayout = \"{}\"",
+        llvm_target_datalayout_for(arch, os)
+    );
+    let _ = writeln!(
+        out,
+        "target triple = \"{}\"\n",
+        llvm_target_triple_for(arch, os)
+    );
 
     // Struct type definitions (emitted in physical layout order from `mir.layouts`)
     for s in &mir.structs {
@@ -784,7 +849,7 @@ fn generate_llvm_ir_for_cgu(
     }
 
     if need_cpu_init && is_primary_cgu {
-        emit_cpu_init_ctor(&mut fn_buf, &all_mv_functions, !is_multi_cgu);
+        emit_cpu_init_ctor(&mut fn_buf, &all_mv_functions, !is_multi_cgu, is_x86_64);
     }
 
     // Emit C main entry point calling @ichor_fn_main (only in CGU 0)
@@ -855,15 +920,21 @@ fn generate_llvm_ir_for_cgu(
     let default_attrs = build_default_fn_attrs(target);
     let _ = writeln!(out, "attributes #0 = {{ {} }}", default_attrs);
     if cgu_has_multiversion {
-        out.push_str(
-            "attributes #1 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse2,-sse4.2,-avx,-avx2,-fma\" }\n",
-        );
-        out.push_str(
-            "attributes #2 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse4.2,-avx,-avx2,-fma\" }\n",
-        );
-        out.push_str(
-            "attributes #3 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+avx2,+fma,+bmi,+bmi2\" }\n",
-        );
+        if is_x86_64 {
+            out.push_str(
+                "attributes #1 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse2,-sse4.2,-avx,-avx2,-fma\" }\n",
+            );
+            out.push_str(
+                "attributes #2 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+sse4.2,-avx,-avx2,-fma\" }\n",
+            );
+            out.push_str(
+                "attributes #3 = { nounwind noinline \"target-cpu\"=\"x86-64\" \"target-features\"=\"+avx2,+fma,+bmi,+bmi2\" }\n",
+            );
+        } else {
+            out.push_str("attributes #1 = { nounwind noinline }\n");
+            out.push_str("attributes #2 = { nounwind noinline }\n");
+            out.push_str("attributes #3 = { nounwind noinline }\n");
+        }
     }
     out.push('\n');
 
@@ -954,7 +1025,12 @@ fn emit_multiversion_dispatcher(out: &mut String, mir: &MirProgram, func: &MirFu
     out.push_str("}\n\n");
 }
 
-fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction], is_internal: bool) {
+fn emit_cpu_init_ctor(
+    out: &mut String,
+    mv_functions: &[&MirFunction],
+    is_internal: bool,
+    is_x86_64: bool,
+) {
     // Bitmask layout in @ichor_cpu_features:
     // bit 0 (1):  sse4_2
     // bit 1 (2):  avx
@@ -964,6 +1040,21 @@ fn emit_cpu_init_ctor(out: &mut String, mv_functions: &[&MirFunction], is_intern
     // bit 5 (32): bmi2
     let linkage = if is_internal { "internal " } else { "" };
     let _ = writeln!(out, "define {}void @ichor_init_cpu_features() nounwind {{", linkage);
+    if !is_x86_64 {
+        // Non-x86_64 targets (e.g. aarch64 Linux / Apple Silicon macOS) do not support x86
+        // `cpuid` / `xgetbv` instructions; initialize x86 feature mask to 0 and dispatch
+        // multiversioned functions cleanly to their portable baseline implementation.
+        out.push_str("entry:\n  store i32 0, ptr @ichor_cpu_features, align 4\n");
+        for func in mv_functions {
+            let _ = writeln!(
+                out,
+                "  store ptr @ichor_fn_{}.baseline, ptr @ichor_mv_ptr_{}, align 8",
+                func.name, func.name
+            );
+        }
+        out.push_str("  ret void\n}\n\n");
+        return;
+    }
     out.push_str(
         "entry:\n\
   ; Query CPUID leaf 1 (SSE4.2, OSXSAVE, AVX, FMA)\n\
@@ -4858,10 +4949,12 @@ pub fn compile_via_llvm_with_link_options(
     for raw in &target.target_features {
         match parse_target_feature(raw) {
             Ok((enabled, _, clang_name)) => {
-                if enabled {
-                    parsed_feature_flags.push(format!("-m{}", clang_name));
-                } else {
-                    parsed_feature_flags.push(format!("-mno-{}", clang_name));
+                if !clang_name.is_empty() {
+                    if enabled {
+                        parsed_feature_flags.push(format!("-m{}", clang_name));
+                    } else {
+                        parsed_feature_flags.push(format!("-mno-{}", clang_name));
+                    }
                 }
             }
             Err(msg) => {
@@ -4881,9 +4974,9 @@ pub fn compile_via_llvm_with_link_options(
 
     let has_multiversion = mir.functions.iter().any(|f| f.multiversion.is_some());
     let march_flag: Option<String> = if let Some(cpu) = &target.target_cpu {
-        Some(format!("-march={}", cpu))
+        Some(crate::host_target_cpu_flag(cpu))
     } else if opt_level >= 3 && !has_multiversion && target.target_features.is_empty() {
-        Some("-march=native".to_string())
+        Some(crate::host_target_cpu_flag("native"))
     } else {
         None
     };
@@ -5518,5 +5611,42 @@ mod tests {
             .expect("run LLVM LtoMode::Thin executable");
         assert_eq!(status_thin.code(), Some(0));
         let _ = std::fs::remove_file(&out_thin);
+    }
+
+    #[test]
+    fn llvm_ir_target_triple_datalayout_and_multiversion_are_portable_across_linux_and_macos() {
+        let mir = make_mir_with_calls_and_mv();
+        let target = TargetConfig::default();
+
+        // Linux x86_64: ELF datalayout + x86_64 triple + cpuid dispatch
+        let ir_linux_x64 = generate_llvm_ir_for_target(&mir, &target, false, "x86_64", "linux");
+        assert!(ir_linux_x64.contains("target triple = \"x86_64-pc-linux-gnu\""));
+        assert!(ir_linux_x64.contains("target datalayout = \"e-m:e-"));
+        assert!(ir_linux_x64.contains("asm \"cpuid\""));
+        assert!(ir_linux_x64.contains("\"target-cpu\"=\"x86-64\""));
+
+        // macOS x86_64: Mach-O datalayout (m:o) + x86_64-apple-darwin + cpuid dispatch
+        let ir_macos_x64 = generate_llvm_ir_for_target(&mir, &target, false, "x86_64", "macos");
+        assert!(ir_macos_x64.contains("target triple = \"x86_64-apple-darwin\""));
+        assert!(ir_macos_x64.contains("target datalayout = \"e-m:o-"));
+        assert!(ir_macos_x64.contains("asm \"cpuid\""));
+
+        // Linux aarch64: ELF aarch64 datalayout + no x86 cpuid/xgetbv/x86-64 attributes
+        let ir_linux_arm64 = generate_llvm_ir_for_target(&mir, &target, false, "aarch64", "linux");
+        assert!(ir_linux_arm64.contains("target triple = \"aarch64-unknown-linux-gnu\""));
+        assert!(ir_linux_arm64.contains("target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\""));
+        assert!(!ir_linux_arm64.contains("asm \"cpuid\""));
+        assert!(!ir_linux_arm64.contains("asm \"xgetbv\""));
+        assert!(!ir_linux_arm64.contains("\"target-cpu\"=\"x86-64\""));
+        assert!(ir_linux_arm64.contains("store ptr @ichor_fn_mv_kernel.baseline, ptr @ichor_mv_ptr_mv_kernel"));
+
+        // macOS aarch64 (Apple Silicon): Mach-O aarch64 datalayout + no x86 cpuid/xgetbv
+        let ir_macos_arm64 = generate_llvm_ir_for_target(&mir, &target, false, "aarch64", "macos");
+        assert!(ir_macos_arm64.contains("target triple = \"aarch64-apple-darwin\""));
+        assert!(ir_macos_arm64.contains("target datalayout = \"e-m:o-i64:64-i128:128-n32:64-S128\""));
+        assert!(!ir_macos_arm64.contains("asm \"cpuid\""));
+        assert!(!ir_macos_arm64.contains("asm \"xgetbv\""));
+        assert!(!ir_macos_arm64.contains("\"target-cpu\"=\"x86-64\""));
+        assert!(ir_macos_arm64.contains("store ptr @ichor_fn_mv_kernel.baseline, ptr @ichor_mv_ptr_mv_kernel"));
     }
 }

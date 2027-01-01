@@ -780,6 +780,8 @@ static void ichor_sqlite_load_once(void) {
         "libsqlite3.so",
         "libsqlite3.dylib",
         "/usr/lib/libsqlite3.dylib",
+        "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",
+        "/usr/local/opt/sqlite/lib/libsqlite3.dylib",
         NULL
     };
 #endif

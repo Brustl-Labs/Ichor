@@ -445,28 +445,34 @@ fn main() {
     )
     .expect("compile multiversion binary");
 
-    // Verify .avx2 clone uses AVX2+FMA and .baseline clone does NOT use %ymm or vfmadd
-    let avx2_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.avx2");
-    let base_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.baseline");
-    assert!(
-        avx2_asm.contains("%ymm") && avx2_asm.contains("vfmadd"),
-        "expected AVX2+FMA in .avx2 clone, got:\n{}",
-        avx2_asm
-    );
-    assert!(
-        !has_wide_vector_reg(&base_asm) && !base_asm.contains("vfmadd"),
-        "baseline clone must NOT contain AVX2/AVX-512/FMA instructions, got:\n{}",
-        base_asm
-    );
+    // Verify .avx2 clone uses AVX2+FMA and .baseline clone does NOT use %ymm or vfmadd on x86_64
+    #[cfg(target_arch = "x86_64")]
+    {
+        let avx2_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.avx2");
+        let base_asm = disassemble_fn(&bin, "ichor_fn_mv_fma_kernel.baseline");
+        assert!(
+            avx2_asm.contains("%ymm") && avx2_asm.contains("vfmadd"),
+            "expected AVX2+FMA in .avx2 clone, got:\n{}",
+            avx2_asm
+        );
+        assert!(
+            !has_wide_vector_reg(&base_asm) && !base_asm.contains("vfmadd"),
+            "baseline clone must NOT contain AVX2/AVX-512/FMA instructions, got:\n{}",
+            base_asm
+        );
+    }
 
-    // 1. Run on host (AVX2 enabled): 16 * (2*3 + 1) = 112, +1 = 113
+    // 1. Run on host: 16 * (2*3 + 1) = 112, +1 = 113
     let out_host = Command::new(&bin)
         .env_remove("ICHOR_DISABLE_AVX2")
         .env_remove("ICHOR_CPU_FEATURES")
         .output_retry()
         .expect("run multiversion on host");
     assert!(out_host.status.success());
+    #[cfg(target_arch = "x86_64")]
     assert_eq!(String::from_utf8_lossy(&out_host.stdout), "true\n113\n");
+    #[cfg(not(target_arch = "x86_64"))]
+    assert_eq!(String::from_utf8_lossy(&out_host.stdout), "false\n113\n");
 
     // 2. Run with ICHOR_DISABLE_AVX2=1 (clean fallback to sse4_2/baseline)
     let out_no_avx2 = Command::new(&bin)

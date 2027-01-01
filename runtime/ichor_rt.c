@@ -10,7 +10,10 @@
  * and by the self-hosted `.ichor` compiler (`compiler/`).
  */
 
-#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 

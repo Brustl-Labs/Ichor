@@ -466,14 +466,16 @@ pub fn compile_module_to_object_via_c(
         .arg("-fPIC")
         .arg(opt_flag);
     if let Some(cpu) = &target.target_cpu {
-        compile_cmd.arg(format!("-march={}", cpu));
+        compile_cmd.arg(crate::host_target_cpu_flag(cpu));
     }
     for feat in &target.target_features {
         if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                compile_cmd.arg(format!("-m{}", clang_name));
-            } else {
-                compile_cmd.arg(format!("-mno-{}", clang_name));
+            if !clang_name.is_empty() {
+                if enabled {
+                    compile_cmd.arg(format!("-m{}", clang_name));
+                } else {
+                    compile_cmd.arg(format!("-mno-{}", clang_name));
+                }
             }
         }
     }
@@ -2818,14 +2820,16 @@ pub fn compile_via_c_with_link_options(
                         let mut compile_cmd = Command::new(compiler);
                         compile_cmd.arg("-std=c11").arg("-fwrapv").arg(opt_flag);
                         if let Some(cpu) = &target.target_cpu {
-                            compile_cmd.arg(format!("-march={}", cpu));
+                            compile_cmd.arg(crate::host_target_cpu_flag(cpu));
                         }
                         for feat in &target.target_features {
                             if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-                                if enabled {
-                                    compile_cmd.arg(format!("-m{}", clang_name));
-                                } else {
-                                    compile_cmd.arg(format!("-mno-{}", clang_name));
+                                if !clang_name.is_empty() {
+                                    if enabled {
+                                        compile_cmd.arg(format!("-m{}", clang_name));
+                                    } else {
+                                        compile_cmd.arg(format!("-mno-{}", clang_name));
+                                    }
                                 }
                             }
                         }
