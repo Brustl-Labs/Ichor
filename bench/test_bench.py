@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / "bench" / "manifest.json"
@@ -22,12 +25,22 @@ TOOLCHAINS_PATH = REPO_ROOT / "bench" / "toolchains.json"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from bench.blood_release import (
+    BloodBinaryResult,
+    ensure_blood_binary,
+    fetch_blood_release,
+    load_fallback_blood_version,
+    parse_sha256sums,
+    platform_asset_name,
+    resolve_latest_blood_release,
+)
 from bench.datasets import ensure_dataset, file_sha256
 from bench.parity import ParityGateError, compute_digest, verify_parity
 from bench.runner import (
     build_arg_parser,
     build_pinned_command,
     generate_abba_schedule,
+    inspect_toolchains,
     main as runner_main,
     run_benchmark_manifest,
 )
@@ -54,6 +67,8 @@ class TestManifestSchema(unittest.TestCase):
         self.assertIn("ichor", tc["toolchains"])
         self.assertIn("rust", tc["toolchains"])
         self.assertIn("blood", tc["toolchains"])
+        self.assertEqual(tc["toolchains"]["blood"]["locked_version"], "0.0.30")
+        self.assertEqual(tc["toolchains"]["blood"]["release_policy"], "latest")
 
         # All 4 core domains must be represented with at least one suite and a Rust reference
         domains_present = {s["domain"] for s in manifest["suites"]}
@@ -355,7 +370,7 @@ class TestEndToEndRunner(unittest.TestCase):
             "import stat, sys\n"
             "from pathlib import Path\n"
             "if '--version' in sys.argv:\n"
-            "    print('blood 0.0.23 (mock)')\n"
+            "    print('blood 0.0.30 (mock)')\n"
             "    raise SystemExit(0)\n"
             "out_idx = sys.argv.index('-o') + 1\n"
             "out_path = Path(sys.argv[out_idx])\n"
@@ -586,11 +601,219 @@ class TestEndToEndRunner(unittest.TestCase):
                         )
 
 
+class TestBloodReleaseResolution(unittest.TestCase):
+    def test_load_fallback_version_matches_toolchains_json(self) -> None:
+        self.assertEqual(load_fallback_blood_version(TOOLCHAINS_PATH), "0.0.30")
+
+    def test_platform_asset_names(self) -> None:
+        self.assertEqual(
+            platform_asset_name("0.0.30", system="Linux", machine="x86_64"),
+            "blood-0.0.30-linux-x86_64.tar.gz",
+        )
+        self.assertEqual(
+            platform_asset_name("v0.0.30", system="Linux", machine="aarch64"),
+            "blood-0.0.30-linux-arm64.tar.gz",
+        )
+        self.assertEqual(
+            platform_asset_name("0.0.30", system="Darwin", machine="arm64"),
+            "blood-0.0.30-macos-arm64.tar.gz",
+        )
+        self.assertEqual(
+            platform_asset_name("0.0.30", system="Windows", machine="AMD64"),
+            "blood-0.0.30-windows-x86_64.zip",
+        )
+
+    def test_resolve_explicit_version_without_network(self) -> None:
+        def fail_opener(*_args, **_kwargs):
+            raise AssertionError("network must not be called for explicit version")
+
+        res = resolve_latest_blood_release("v0.0.30", opener=fail_opener)
+        self.assertEqual(res.version, "0.0.30")
+        self.assertEqual(res.tag, "v0.0.30")
+        self.assertEqual(res.source, "explicit")
+
+    def test_resolve_latest_via_github_api(self) -> None:
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"tag_name": "v0.0.31"}).encode("utf-8")
+
+        res = resolve_latest_blood_release(
+            "latest", offline=False, opener=lambda _req, timeout=15.0: FakeResp()
+        )
+        self.assertEqual(res.version, "0.0.31")
+        self.assertEqual(res.tag, "v0.0.31")
+        self.assertEqual(res.source, "github_api")
+        self.assertIsNone(res.warning)
+
+    def test_resolve_latest_falls_back_to_redirect_when_api_fails(self) -> None:
+        class FakeRedirectResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def geturl(self) -> str:
+                return "https://github.com/anomalyco/blood/releases/tag/v0.0.32"
+
+        def opener(req, timeout=15.0):
+            if "api.github.com" in req.full_url:
+                raise OSError("rate limited")
+            return FakeRedirectResp()
+
+        res = resolve_latest_blood_release("latest", offline=False, opener=opener)
+        self.assertEqual(res.version, "0.0.32")
+        self.assertEqual(res.tag, "v0.0.32")
+        self.assertEqual(res.source, "github_redirect")
+        self.assertIsNotNone(res.warning)
+
+    def test_resolve_latest_falls_back_to_toolchains_when_offline_or_unreachable(self) -> None:
+        res_offline = resolve_latest_blood_release(
+            "latest", offline=True, toolchains_path=TOOLCHAINS_PATH
+        )
+        self.assertEqual(res_offline.version, "0.0.30")
+        self.assertEqual(res_offline.source, "fallback_offline")
+
+        def fail_opener(*_args, **_kwargs):
+            raise OSError("network down")
+
+        res_err = resolve_latest_blood_release(
+            "latest", offline=False, toolchains_path=TOOLCHAINS_PATH, opener=fail_opener
+        )
+        self.assertEqual(res_err.version, "0.0.30")
+        self.assertEqual(res_err.source, "fallback")
+        self.assertIsNotNone(res_err.warning)
+
+    def test_fetch_blood_release_verifies_sha256_extracts_and_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            archive_buf = io.BytesIO()
+            with tarfile.open(fileobj=archive_buf, mode="w:gz") as tf:
+                payload = b"#!/bin/sh\necho 'blood 0.0.30 (mock)'\n"
+                info = tarfile.TarInfo(name="blood")
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+            archive_bytes = archive_buf.getvalue()
+            archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+            asset = "blood-0.0.30-linux-x86_64.tar.gz"
+            sums_bytes = f"{archive_sha}  {asset}\n".encode("utf-8")
+
+            self.assertEqual(parse_sha256sums(sums_bytes.decode("utf-8"), asset), archive_sha)
+
+            download_calls = []
+
+            class BytesResp:
+                def __init__(self, data: bytes) -> None:
+                    self._bio = io.BytesIO(data)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self, n: int = -1) -> bytes:
+                    return self._bio.read(n)
+
+            def fake_opener(req, timeout=120.0):
+                download_calls.append(req.full_url)
+                if req.full_url.endswith("SHA256SUMS.txt"):
+                    return BytesResp(sums_bytes)
+                if req.full_url.endswith(asset):
+                    return BytesResp(archive_bytes)
+                raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+            install_root = td_path / ".blood"
+            bin1 = fetch_blood_release(
+                "0.0.30",
+                install_root=install_root,
+                system="Linux",
+                machine="x86_64",
+                opener=fake_opener,
+            )
+            self.assertTrue(bin1.is_file())
+            self.assertEqual(len(download_calls), 2)
+            self.assertTrue((install_root / "bin" / "blood").is_symlink())
+
+            # Second call reuses cache without any network calls
+            bin2 = fetch_blood_release(
+                "0.0.30",
+                install_root=install_root,
+                system="Linux",
+                machine="x86_64",
+                opener=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should use cache")),
+            )
+            self.assertEqual(bin1, bin2)
+
+            # Corrupt SHA-256 is rejected
+            bad_root = td_path / ".blood_bad"
+            bad_sums = f"{'0' * 64}  {asset}\n".encode("utf-8")
+
+            def bad_opener(req, timeout=120.0):
+                if req.full_url.endswith("SHA256SUMS.txt"):
+                    return BytesResp(bad_sums)
+                return BytesResp(archive_bytes)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                fetch_blood_release(
+                    "0.0.30",
+                    install_root=bad_root,
+                    system="Linux",
+                    machine="x86_64",
+                    opener=bad_opener,
+                )
+            self.assertIn("SHA-256 mismatch", str(ctx.exception))
+
+    def test_inspect_toolchains_accepts_resolved_latest_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock_blood = Path(td) / "blood"
+            mock_blood.write_text("#!/bin/sh\necho 'blood 0.0.31 (mock)'\n", encoding="utf-8")
+            mock_blood.chmod(mock_blood.stat().st_mode | stat.S_IXUSR)
+            tc_lock = json.loads(TOOLCHAINS_PATH.read_text(encoding="utf-8"))
+            report, failures = inspect_toolchains(
+                tc_lock,
+                {"ichor": None, "rust": None, "blood": str(mock_blood)},
+                resolved_versions={"blood": "0.0.31"},
+            )
+            self.assertEqual(failures, [])
+            self.assertEqual(report["blood"]["detected_version"], "0.0.31")
+            self.assertEqual(report["blood"]["resolved_version"], "0.0.31")
+            self.assertTrue(report["blood"]["lock_matched"])
+
+    def test_ensure_blood_binary_explicit_and_no_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mock_blood = Path(td) / "blood"
+            mock_blood.write_text("#!/bin/sh\necho 'blood 0.0.30'\n", encoding="utf-8")
+            mock_blood.chmod(mock_blood.stat().st_mode | stat.S_IXUSR)
+
+            res = ensure_blood_binary(str(mock_blood))
+            self.assertIsInstance(res, BloodBinaryResult)
+            self.assertEqual(res.binary, mock_blood.resolve())
+            self.assertEqual(res.source, "explicit_bin")
+
+            with mock.patch.dict(os.environ, {"BLOOD_BIN": ""}, clear=False):
+                with mock.patch("bench.blood_release.shutil.which", return_value=None):
+                    res_none = ensure_blood_binary(
+                        None, auto_fetch=False, install_root=Path(td) / "empty_root"
+                    )
+                    self.assertIsNone(res_none.binary)
+                    self.assertEqual(res_none.source, "unavailable")
+
+
 class TestRunnerCliHelp(unittest.TestCase):
     def test_format_help_renders_all_options(self) -> None:
         help_text = build_arg_parser().format_help()
         self.assertIn("--noise-margin-pct", help_text)
         self.assertIn("Extra noise margin (%)", help_text)
+        self.assertIn("--blood-version", help_text)
+        self.assertIn("--no-fetch-blood", help_text)
 
     def test_cli_help_flag_exits_zero(self) -> None:
         buf = io.StringIO()

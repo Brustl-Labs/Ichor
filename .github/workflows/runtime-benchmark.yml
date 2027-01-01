@@ -50,29 +50,27 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache Blood toolchain (v0.0.23)
+      - name: Resolve latest anomalyco/blood release
+        id: resolve-blood
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 bench/blood_release.py --resolve-only --github-output
+
+      - name: Cache Blood toolchain (v${{ steps.resolve-blood.outputs.version }})
         id: cache-blood
         uses: actions/cache@v4
         with:
-          path: ~/.blood/v0.0.23
-          key: blood-0.0.23-${{ runner.os }}-${{ runner.arch }}
+          path: ~/.blood/v${{ steps.resolve-blood.outputs.version }}
+          key: blood-${{ steps.resolve-blood.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install pinned anomalyco/blood toolchain (v0.0.23)
+      - name: Install latest anomalyco/blood toolchain (v${{ steps.resolve-blood.outputs.version }})
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          BLOOD_VERSION="0.0.23"
-          BLOOD_SHA256="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
-          BLOOD_DIR="$HOME/.blood/v${BLOOD_VERSION}"
-          mkdir -p "$HOME/.blood/bin"
-          if [ ! -x "$BLOOD_DIR/blood" ]; then
-            mkdir -p "$BLOOD_DIR"
-            ARCHIVE="/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$ARCHIVE"
-            echo "${BLOOD_SHA256}  ${ARCHIVE}" | sha256sum -c -
-            tar -xzf "$ARCHIVE" -C "$BLOOD_DIR"
-            rm -f "$ARCHIVE"
-          fi
-          ln -sf "$BLOOD_DIR/blood" "$HOME/.blood/bin/blood"
+          python3 bench/blood_release.py \
+            --version "${{ steps.resolve-blood.outputs.version }}" \
+            --install-root "$HOME/.blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 

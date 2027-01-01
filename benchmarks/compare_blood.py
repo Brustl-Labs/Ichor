@@ -31,6 +31,16 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from bench.blood_release import (  # noqa: E402
+    BLOOD_RELEASES_URL,
+    ensure_blood_binary,
+    fetch_blood_release,
+    resolve_latest_blood_release,
+)
+
 BLOOD_WORKLOADS_DIR = Path(__file__).resolve().parent / "blood"
 DEFAULT_WORKLOADS = ["fib_rec", "sum_loop", "collatz", "sieve", "log_metrics"]
 BLOOD_INSTALL_SCRIPT_URL = (
@@ -367,23 +377,43 @@ def detect_ichor_binary(
     return default_bin.resolve()
 
 
-def setup_blood(install_root: Optional[Path] = None) -> Path:
-    """Download and run the official anomalyco/blood installer script."""
-    curl = shutil.which("curl")
-    if not curl:
-        raise RuntimeError("curl is required for --setup-blood")
-    with tempfile.TemporaryDirectory(prefix="blood_setup_") as tmp:
-        installer = Path(tmp) / "install.sh"
-        run_measured([curl, "-fsSL", BLOOD_INSTALL_SCRIPT_URL, "-o", str(installer)])
-        cmd = ["sh", str(installer)]
-        if install_root is not None:
-            cmd.extend(["--root", str(install_root)])
-        run_measured(cmd)
-    root = install_root if install_root is not None else (Path.home() / ".blood")
-    blood_bin = root / "bin" / "blood"
-    if not blood_bin.is_file():
-        raise RuntimeError(f"Blood installer succeeded but {blood_bin} was not found")
-    return blood_bin.resolve()
+def setup_blood(
+    install_root: Optional[Path] = None,
+    version: Optional[str] = None,
+) -> Path:
+    """Resolve and fetch the latest (or specified) anomalyco/blood release from GitHub Releases."""
+    resolution = resolve_latest_blood_release(requested_version=version)
+    if resolution.warning:
+        print(f"WARNING: {resolution.warning}", file=sys.stderr)
+    return fetch_blood_release(resolution.version, install_root=install_root)
+
+
+def resolve_blood_binary(
+    explicit_path: Optional[str] = None,
+    *,
+    requested_version: Optional[str] = None,
+    auto_fetch: Optional[bool] = None,
+    install_root: Optional[Path] = None,
+) -> Tuple[Optional[Path], str]:
+    """Resolve the Blood compiler binary, fetching the latest GitHub release by default."""
+    if explicit_path or os.environ.get("BLOOD_BIN"):
+        local = detect_blood_binary(explicit_path)
+        return local, "explicit" if explicit_path else "env_blood_bin"
+
+    if auto_fetch is False:
+        return detect_blood_binary(None), "local"
+
+    res = ensure_blood_binary(
+        None,
+        requested_version=requested_version,
+        auto_fetch=auto_fetch,
+        install_root=install_root,
+    )
+    if res.warning:
+        print(f"WARNING: {res.warning}", file=sys.stderr)
+    if res.binary is not None:
+        return res.binary, res.source
+    return detect_blood_binary(None), res.source
 
 
 def probe_version(cmd: Sequence[str]) -> str:
@@ -952,7 +982,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--blood-bin",
         type=str,
         default=None,
-        help="Path to blood binary (default: BLOOD_BIN, PATH, or ~/.blood/bin/blood).",
+        help="Path to blood binary (overrides latest GitHub release auto-fetch).",
+    )
+    parser.add_argument(
+        "--blood-version",
+        type=str,
+        default=None,
+        help=f"Target anomalyco/blood release from {BLOOD_RELEASES_URL} ('latest' or semver; default: latest).",
+    )
+    parser.add_argument(
+        "--no-fetch-blood",
+        action="store_true",
+        help="Disable automatic latest anomalyco/blood release fetch; only use local binary.",
     )
     parser.add_argument(
         "--blood-modes",
@@ -968,13 +1009,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--setup-blood",
         action="store_true",
-        help="Download and install Blood via anomalyco/blood's official installer before benchmarking.",
+        help="Explicitly fetch and install the latest anomalyco/blood release from GitHub Releases before benchmarking.",
     )
     parser.add_argument(
         "--blood-root",
         type=str,
         default=None,
-        help="Optional install root passed to --setup-blood (default: ~/.blood).",
+        help="Optional install/cache root for fetched Blood releases (default: ~/.blood).",
     )
     parser.add_argument(
         "--include-incremental",
@@ -1011,11 +1052,18 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
     ichor_bin = detect_ichor_binary(args.ichor_bin, auto_build=not args.no_build)
 
     blood_bin: Optional[Path]
+    blood_source: str
+    root_path = Path(args.blood_root).expanduser() if args.blood_root else None
     if args.setup_blood:
-        root_path = Path(args.blood_root).expanduser() if args.blood_root else None
-        blood_bin = setup_blood(root_path)
+        blood_bin = setup_blood(root_path, version=args.blood_version)
+        blood_source = "setup_blood"
     else:
-        blood_bin = detect_blood_binary(args.blood_bin)
+        blood_bin, blood_source = resolve_blood_binary(
+            args.blood_bin,
+            requested_version=args.blood_version,
+            auto_fetch=False if args.no_fetch_blood else None,
+            install_root=root_path,
+        )
 
     if blood_bin is None and args.require_blood:
         raise RuntimeError(
@@ -1083,6 +1131,7 @@ def run_suite(args: argparse.Namespace) -> Dict[str, Any]:
             "ichor_version": probe_version([str(ichor_bin), "--help"]),
             "blood_available": blood_bin is not None,
             "blood_bin": str(blood_bin) if blood_bin is not None else None,
+            "blood_release_source": blood_source,
             "blood_version": (
                 probe_version([str(blood_bin), "--version"])
                 if blood_bin is not None

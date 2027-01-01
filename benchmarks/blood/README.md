@@ -13,24 +13,29 @@ Every workload implements the exact same algorithm, `i64` arithmetic, loop bound
 | `sum_loop` | `sum_loop.ichor`, `sum_loop.blood` | 50,000,000-iteration LCG checksum — tight integer ALU loop | `1952672704` |
 | `collatz` | `collatz.ichor`, `collatz.blood` | Total Collatz steps for `n = 1..=200000` — branch-heavy integer control flow | `22938602` |
 | `sieve` | `sieve.ichor`, `sieve.blood` | Sieve of Eratosthenes (`10,000` × `1,500` iterations) — array memory iteration & mutation | `1843500` |
+| `log_metrics` | `log_metrics.ichor`, `log_metrics.blood` | Structured log metrics aggregation — loop + branching + checksum | `1645175` |
 
 ## Usage
 
-### 1. Run with Blood auto-detection (graceful CI fallback if unavailable)
-`compare_blood.py` locates `blood` in order: `--blood-bin`, `BLOOD_BIN`, `PATH`, `~/.blood/bin/blood`. If `blood` is not installed, it reports Blood as unavailable and still benchmarks Ichor cleanly (pass `--require-blood` to fail instead).
+### 1. Run with automatic latest Blood release resolution (default)
+By default, `compare_blood.py` resolves and fetches the latest `anomalyco/blood` release from `https://github.com/anomalyco/blood/releases` (verifying `SHA256SUMS.txt` and caching under `~/.blood/v<version>/blood` with a symlink at `~/.blood/bin/blood`). If offline or unable to reach GitHub, it falls back to any locally installed `blood` (`BLOOD_BIN`, `PATH`, or `~/.blood/bin/blood`) or benchmarks Ichor cleanly (pass `--require-blood` to fail instead).
 
 ```bash
 python3 benchmarks/compare_blood.py
 ```
 
-### 2. Install Blood and run full head-to-head comparison
+### 2. Override version, disable auto-fetch, or save reports
 ```bash
-# Option A: automatic setup using Blood's official installer
+# Explicitly fetch latest Blood release and run 15 measured iterations
 python3 benchmarks/compare_blood.py --setup-blood --iterations 15
 
-# Option B: point at an existing Blood binary and save Markdown + JSON reports
+# Pin a specific release version
+python3 benchmarks/compare_blood.py --blood-version 0.0.30 --iterations 15
+
+# Use an existing local Blood binary without network fetch and save Markdown + JSON reports
 python3 benchmarks/compare_blood.py \
   --blood-bin ~/.blood/bin/blood \
+  --no-fetch-blood \
   --blood-modes release \
   --iterations 15 \
   --warmup 1 \
@@ -49,54 +54,61 @@ python3 -m unittest -v benchmarks/test_compare_blood.py
 
 - **Cold compilation isolation**: Ichor compiles without `--cache` to a fresh output path. Blood stages each workload in a fresh temporary package (`package.blood` + `main.blood`) with a brand-new `--db` store directory, fresh `BLOOD_CACHE_DIR`, and `BLOOD_TOOLCHAIN_AUTO=0` on every compile iteration so no prior verdicts or object caches are reused.
 - **Statistical rigor**: Each metric runs `1` warmup iteration followed by `15` measured iterations (configurable via `--iterations`), reporting **median** and **IQR (`Q3 - Q1`)** along with relative speedup ratios (`blood_median / ichor_median`, where `>1.00x` means Ichor is faster / smaller / lower RSS).
-- **Peak RSS**: Uses GNU `/usr/bin/time -f %M` when available, falling back to POSIX `os.wait4` `ru_maxrss` (note: when falling back to `os.wait4` from Python on Linux, tiny binaries whose RSS is below the Python runner's own ~15 MB RSS inherit the parent's `hiwater_rss` floor).
+- **Peak RSS**: Uses GNU `/usr/bin/time -f %M` when available, falling back to POSIX `os.wait4` `ru_maxrss` (note: when falling back to `os.wait4` from Python on Linux, tiny binaries whose RSS is below the Python runner's own ~24 MB RSS inherit the parent's `hiwater_rss` floor).
 
 ## Baseline Measured Results (15 Iterations)
 
 - **OS / Arch**: `Linux-6.18.65-x86_64-with-glibc2.39` (4 CPUs, Clang 18.1.3)
 - **Ichor**: `v0.1.0` (`--backend=native`, `--backend=c --opt=3`, `--release` / LLVM)
-- **Blood**: `blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)` (`--release`)
+- **Blood**: `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)` (`--release`)
 - **Iterations**: `15` measured (after `1` warmup)
 
 | Workload | Compiler | Compile (ms) [IQR] | Throughput (LOC/s) | Throughput (KB/s) | Runtime (ms) [IQR] | Binary Size (B) | Compile RSS (KB) | Output |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `compile_throughput_300fn` | ichor (native) | 13.52 [0.81] | 266,603 | 4,330.3 | 0.43 [0.04] | 106,249 | 15,616 [0] | `48232` |
-| `compile_throughput_300fn` | ichor (c -O3) | 660.45 [15.48] | 5,457 | 88.6 | 2.16 [0.11] | 44,920 | 60,840 [6] | `48232` |
-| `compile_throughput_300fn` | ichor (llvm --release) | 519.96 [10.75] | 6,931 | 112.6 | 2.10 [0.11] | 36,696 | 54,224 [4] | `48232` |
-| `compile_throughput_300fn` | blood (--release) | 1859.40 [42.40] | 1,939 | 30.4 | 2.21 [0.20] | 260,360 | 237,220 [1,564] | `48232` |
-| `fib_rec` | ichor (native) | 3.11 [0.13] | 3,213 | 44.9 | 931.16 [15.85] | 898 | 15,616 [0] | `39088169` |
-| `fib_rec` | ichor (c -O3) | 192.71 [6.11] | 52 | 0.7 | 150.29 [1.90] | 16,088 | 56,064 [0] | `39088169` |
-| `fib_rec` | ichor (llvm --release) | 133.12 [2.98] | 75 | 1.1 | 150.34 [1.67] | 16,048 | 50,304 [0] | `39088169` |
-| `fib_rec` | blood (--release) | 1494.46 [28.49] | 9 | 0.2 | 231.62 [8.08] | 211,208 | 210,584 [2,816] | `39088169` |
-| `sum_loop` | ichor (native) | 3.18 [0.35] | 4,714 | 102.5 | 717.65 [17.88] | 1,068 | 15,616 [0] | `1952672704` |
-| `sum_loop` | ichor (c -O3) | 197.88 [4.91] | 76 | 1.6 | 102.72 [1.97] | 16,096 | 56,832 [0] | `1952672704` |
-| `sum_loop` | ichor (llvm --release) | 147.66 [2.95] | 102 | 2.2 | 102.59 [1.54] | 16,056 | 50,944 [0] | `1952672704` |
-| `sum_loop` | blood (--release) | 1555.72 [63.92] | 12 | 0.3 | 80.03 [1.18] | 211,208 | 210,308 [968] | `1952672704` |
-| `collatz` | ichor (native) | 3.02 [0.11] | 7,606 | 130.8 | 502.26 [9.53] | 1,252 | 15,616 [0] | `22938602` |
-| `collatz` | ichor (c -O3) | 203.57 [5.28] | 113 | 1.9 | 35.92 [1.75] | 16,096 | 56,704 [0] | `22938602` |
-| `collatz` | ichor (llvm --release) | 145.73 [5.10] | 158 | 2.7 | 34.78 [0.70] | 16,056 | 51,072 [0] | `22938602` |
-| `collatz` | blood (--release) | 1542.42 [41.69] | 16 | 0.3 | 72.13 [1.12] | 211,208 | 209,692 [1,808] | `22938602` |
-| `sieve` | ichor (native) | 3.32 [0.19] | 9,952 | 192.9 | 281.68 [9.27] | 1,688 | 15,616 [0] | `1843500` |
-| `sieve` | ichor (c -O3) | 222.47 [6.95] | 148 | 2.9 | 31.64 [0.72] | 16,096 | 58,624 [0] | `1843500` |
-| `sieve` | ichor (llvm --release) | 222.32 [3.46] | 148 | 2.9 | 31.81 [0.79] | 20,152 | 54,528 [0] | `1843500` |
-| `sieve` | blood (--release) | 1498.52 [70.81] | 23 | 0.5 | 35.70 [0.79] | 219,400 | 211,332 [1,876] | `1843500` |
+| `compile_throughput_300fn` | ichor (native) | 35.36 [0.82] | 101,912 | 1,655.3 | 0.44 [0.08] | 44,837 | 24,832 [0] | `48232` |
+| `compile_throughput_300fn` | ichor (c -O3) | 323.43 [19.86] | 11,143 | 181.0 | 2.50 [0.11] | 49,224 | 59,208 [10] | `48232` |
+| `compile_throughput_300fn` | ichor (llvm --release) | 269.04 [15.94] | 13,396 | 217.6 | 2.61 [0.43] | 41,000 | 52,764 [10] | `48232` |
+| `compile_throughput_300fn` | blood (--release) | 1734.67 [30.72] | 2,079 | 32.6 | 2.30 [0.11] | 166,304 | 200,212 [4,498] | `48232` |
+| `fib_rec` | ichor (native) | 3.73 [0.10] | 2,678 | 37.4 | 310.14 [14.03] | 1,400 | 24,832 [0] | `39088169` |
+| `fib_rec` | ichor (c -O3) | 132.88 [9.58] | 75 | 1.1 | 151.02 [1.57] | 7,968 | 57,600 [0] | `39088169` |
+| `fib_rec` | ichor (llvm --release) | 103.40 [3.66] | 97 | 1.4 | 153.94 [2.08] | 7,928 | 51,072 [0] | `39088169` |
+| `fib_rec` | blood (--release) | 1355.86 [29.31] | 10 | 0.2 | 257.51 [4.49] | 137,632 | 171,472 [1,666] | `39088169` |
+| `sum_loop` | ichor (native) | 4.18 [0.43] | 3,590 | 78.1 | 160.92 [13.99] | 1,416 | 24,832 [0] | `1952672704` |
+| `sum_loop` | ichor (c -O3) | 136.28 [1.97] | 110 | 2.4 | 103.98 [1.73] | 7,976 | 58,368 [0] | `1952672704` |
+| `sum_loop` | ichor (llvm --release) | 117.31 [2.12] | 128 | 2.8 | 102.31 [0.90] | 7,936 | 51,712 [0] | `1952672704` |
+| `sum_loop` | blood (--release) | 1387.69 [56.77] | 13 | 0.3 | 82.42 [4.58] | 137,632 | 170,428 [1,226] | `1952672704` |
+| `collatz` | ichor (native) | 4.05 [0.22] | 5,684 | 97.8 | 346.84 [3.71] | 1,559 | 24,832 [0] | `22938602` |
+| `collatz` | ichor (c -O3) | 147.84 [7.74] | 156 | 2.7 | 36.52 [1.29] | 7,976 | 58,240 [0] | `22938602` |
+| `collatz` | ichor (llvm --release) | 120.88 [6.64] | 190 | 3.3 | 35.50 [0.63] | 7,936 | 51,840 [0] | `22938602` |
+| `collatz` | blood (--release) | 1364.47 [44.08] | 18 | 0.3 | 74.08 [1.46] | 137,632 | 170,120 [988] | `22938602` |
+| `sieve` | ichor (native) | 4.29 [0.16] | 7,701 | 149.3 | 89.99 [7.50] | 1,761 | 24,832 [0] | `1843500` |
+| `sieve` | ichor (c -O3) | 167.45 [6.61] | 197 | 3.8 | 33.33 [1.15] | 7,976 | 60,032 [0] | `1843500` |
+| `sieve` | ichor (llvm --release) | 150.67 [6.64] | 219 | 4.2 | 30.16 [0.74] | 12,032 | 53,888 [0] | `1843500` |
+| `sieve` | blood (--release) | 1387.65 [41.20] | 25 | 0.5 | 32.36 [1.13] | 149,920 | 170,588 [1,834] | `1843500` |
+| `log_metrics` | ichor (native) | 4.65 [0.24] | 12,258 | 378.9 | 45.60 [0.77] | 3,571 | 24,832 [0] | `1645175` |
+| `log_metrics` | ichor (c -O3) | 158.05 [4.06] | 361 | 11.2 | 3.47 [0.08] | 8,024 | 60,288 [0] | `1645175` |
+| `log_metrics` | ichor (llvm --release) | 138.34 [7.60] | 412 | 12.7 | 3.73 [0.27] | 7,984 | 54,656 [0] | `1645175` |
+| `log_metrics` | blood (--release) | 1365.80 [34.95] | 42 | 1.2 | 10.28 [0.30] | 149,920 | 171,212 [1,306] | `1645175` |
 
 ### Relative Ratios: Ichor vs. `blood (--release)` (`>1.00x` = Ichor faster / smaller / lower RSS)
 
 | Workload | Ichor Target | Compile Speedup | Runtime Speedup | Binary Size Reduction | Compile RSS Reduction |
 |---|---|---:|---:|---:|---:|
-| `compile_throughput_300fn` | ichor (native) | **137.55x** | **5.12x** | **2.45x** | **15.19x** |
-| `compile_throughput_300fn` | ichor (c -O3) | **2.82x** | **1.03x** | **5.80x** | **3.90x** |
-| `compile_throughput_300fn` | ichor (llvm --release) | **3.58x** | **1.05x** | **7.10x** | **4.37x** |
-| `fib_rec` | ichor (native) | **480.20x** | **0.25x** | **235.20x** | **13.49x** |
-| `fib_rec` | ichor (c -O3) | **7.76x** | **1.54x** | **13.13x** | **3.76x** |
-| `fib_rec` | ichor (llvm --release) | **11.23x** | **1.54x** | **13.16x** | **4.19x** |
-| `sum_loop` | ichor (native) | **488.93x** | **0.11x** | **197.76x** | **13.47x** |
-| `sum_loop` | ichor (c -O3) | **7.86x** | **0.78x** | **13.12x** | **3.70x** |
-| `sum_loop` | ichor (llvm --release) | **10.54x** | **0.78x** | **13.15x** | **4.13x** |
-| `collatz` | ichor (native) | **510.10x** | **0.14x** | **168.70x** | **13.43x** |
-| `collatz` | ichor (c -O3) | **7.58x** | **2.01x** | **13.12x** | **3.70x** |
-| `collatz` | ichor (llvm --release) | **10.58x** | **2.07x** | **13.15x** | **4.11x** |
-| `sieve` | ichor (native) | **451.91x** | **0.13x** | **129.98x** | **13.53x** |
-| `sieve` | ichor (c -O3) | **6.74x** | **1.13x** | **13.63x** | **3.60x** |
-| `sieve` | ichor (llvm --release) | **6.74x** | **1.12x** | **10.89x** | **3.88x** |
+| `compile_throughput_300fn` | ichor (native) | **49.05x** | **5.23x** | **3.71x** | **8.06x** |
+| `compile_throughput_300fn` | ichor (c -O3) | **5.36x** | **0.92x** | **3.38x** | **3.38x** |
+| `compile_throughput_300fn` | ichor (llvm --release) | **6.45x** | **0.88x** | **4.06x** | **3.79x** |
+| `fib_rec` | ichor (native) | **363.06x** | **0.83x** | **98.31x** | **6.91x** |
+| `fib_rec` | ichor (c -O3) | **10.20x** | **1.71x** | **17.27x** | **2.98x** |
+| `fib_rec` | ichor (llvm --release) | **13.11x** | **1.67x** | **17.36x** | **3.36x** |
+| `sum_loop` | ichor (native) | **332.16x** | **0.51x** | **97.20x** | **6.86x** |
+| `sum_loop` | ichor (c -O3) | **10.18x** | **0.79x** | **17.26x** | **2.92x** |
+| `sum_loop` | ichor (llvm --release) | **11.83x** | **0.81x** | **17.34x** | **3.30x** |
+| `collatz` | ichor (native) | **337.22x** | **0.21x** | **88.28x** | **6.85x** |
+| `collatz` | ichor (c -O3) | **9.23x** | **2.03x** | **17.26x** | **2.92x** |
+| `collatz` | ichor (llvm --release) | **11.29x** | **2.09x** | **17.34x** | **3.28x** |
+| `sieve` | ichor (native) | **323.83x** | **0.36x** | **85.13x** | **6.87x** |
+| `sieve` | ichor (c -O3) | **8.29x** | **0.97x** | **18.80x** | **2.84x** |
+| `sieve` | ichor (llvm --release) | **9.21x** | **1.07x** | **12.46x** | **3.17x** |
+| `log_metrics` | ichor (native) | **293.72x** | **0.23x** | **41.98x** | **6.89x** |
+| `log_metrics` | ichor (c -O3) | **8.64x** | **2.96x** | **18.68x** | **2.84x** |
+| `log_metrics` | ichor (llvm --release) | **9.87x** | **2.76x** | **18.78x** | **3.13x** |

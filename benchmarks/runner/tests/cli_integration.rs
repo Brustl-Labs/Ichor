@@ -117,7 +117,7 @@ fn create_mock_blood(path: &Path, override_output: Option<&str>) {
             r#"#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${{1:-}}" == "--version" ]]; then
-  echo "blood 0.0.23-mock"
+  echo "blood 0.0.30-mock"
   exit 0
 fi
 OUT=""
@@ -137,7 +137,7 @@ chmod +x "$OUT"
         r#"#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
-  echo "blood 0.0.23-mock"
+  echo "blood 0.0.30-mock"
   exit 0
 fi
 OUT=""

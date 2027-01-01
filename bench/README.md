@@ -45,8 +45,11 @@ python3 bench/runner.py \
   --json-out /tmp/ichor_bench_curr.json
 ```
 
-### Passing a Blood Binary
-If `blood` is installed on `PATH` or at `~/.blood/bin/blood`, the runner detects it automatically. Otherwise pass `--blood-bin /path/to/blood` (or `--require-blood` to fail when Blood is absent).
+### Blood Toolchain Resolution
+By default, `bench/runner.py` resolves and fetches the latest `anomalyco/blood` release from `https://github.com/anomalyco/blood/releases` (verifying `SHA256SUMS.txt` and caching under `~/.blood/v<version>/blood` with a symlink at `~/.blood/bin/blood`). You can override or disable this behavior with:
+- `--blood-bin /path/to/blood` (or `BLOOD_BIN`) to use a specific local binary
+- `--blood-version <semver>` (or `BLOOD_VERSION`) to pin a specific release version
+- `--no-fetch-blood` (or `BLOOD_AUTO_FETCH=0` / `BLOOD_OFFLINE=1`) to skip network resolution and use only locally installed binaries (pass `--require-blood` to fail when Blood is absent).
 
 ### Running Tests
 ```bash
