@@ -131,12 +131,14 @@ class TestBloodDetectionAndFallback(unittest.TestCase):
                 "0",
                 "--workloads",
                 "collatz",
+                "--no-fetch-blood",
                 "--require-blood",
             ]
         )
-        with mock.patch.object(cb, "detect_blood_binary", return_value=None):
-            with self.assertRaises(RuntimeError) as ctx:
-                cb.run_suite(args)
+        with mock.patch.dict(os.environ, {"BLOOD_BIN": ""}, clear=False):
+            with mock.patch.object(cb, "detect_blood_binary", return_value=None):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cb.run_suite(args)
         self.assertIn("--require-blood", str(ctx.exception))
 
     def test_graceful_fallback_without_blood(self) -> None:
@@ -156,10 +158,12 @@ class TestBloodDetectionAndFallback(unittest.TestCase):
                 "0",
                 "--workloads",
                 "collatz",
+                "--no-fetch-blood",
             ]
         )
-        with mock.patch.object(cb, "detect_blood_binary", return_value=None):
-            report = cb.run_suite(args)
+        with mock.patch.dict(os.environ, {"BLOOD_BIN": ""}, clear=False):
+            with mock.patch.object(cb, "detect_blood_binary", return_value=None):
+                report = cb.run_suite(args)
 
         self.assertFalse(report["environment"]["blood_available"])
         self.assertEqual(report["environment"]["blood_version"], "unavailable")
@@ -173,6 +177,30 @@ class TestBloodDetectionAndFallback(unittest.TestCase):
         self.assertIn("graceful CI fallback", md)
         self.assertIn("22938602", md)
 
+    def test_resolve_blood_binary_uses_latest_auto_fetch_by_default(self) -> None:
+        fake_path = Path("/tmp/fake_v0030/blood")
+        from bench.blood_release import BloodBinaryResult
+
+        with mock.patch.dict(os.environ, {"BLOOD_BIN": ""}, clear=False):
+            with mock.patch.object(
+                cb,
+                "ensure_blood_binary",
+                return_value=BloodBinaryResult(
+                    binary=fake_path,
+                    version="0.0.30",
+                    source="fetched:github_api",
+                ),
+            ) as mock_ensure:
+                path, source = cb.resolve_blood_binary(None, requested_version="latest")
+        self.assertEqual(path, fake_path)
+        self.assertEqual(source, "fetched:github_api")
+        mock_ensure.assert_called_once_with(
+            None,
+            requested_version="latest",
+            auto_fetch=None,
+            install_root=None,
+        )
+
 
 class TestMockedBloodIntegration(unittest.TestCase):
     def _write_fake_blood(self, path: Path, output_text: str, log_file: Path) -> None:
@@ -182,7 +210,7 @@ from pathlib import Path
 
 args = sys.argv[1:]
 if "--version" in args:
-    print("blood 0.0.23-mock")
+    print("blood 0.0.30-mock")
     sys.exit(0)
 
 out_path = None
@@ -249,7 +277,7 @@ out_path.chmod(out_path.stat().st_mode | stat.S_IXUSR)
 
             data = json.loads(json_out.read_text(encoding="utf-8"))
             self.assertTrue(data["environment"]["blood_available"])
-            self.assertEqual(data["environment"]["blood_version"], "blood 0.0.23-mock")
+            self.assertEqual(data["environment"]["blood_version"], "blood 0.0.30-mock")
             self.assertEqual(len(data["measurements"]), 3)
             self.assertEqual(len(data["speedups"]), 2)
 

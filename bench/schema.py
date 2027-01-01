@@ -82,6 +82,12 @@ def validate_toolchain_lock(data: Any) -> List[str]:
         mode = cfg.get("enforcement", "warn")
         if mode not in ("warn", "strict"):
             errors.append(f"{prefix}.enforcement must be 'warn' or 'strict'")
+        policy = cfg.get("release_policy")
+        if policy is not None and policy not in ("locked", "latest"):
+            errors.append(f"{prefix}.release_policy must be 'locked' or 'latest'")
+        releases_url = cfg.get("releases_url")
+        if releases_url is not None:
+            _check_non_empty_str(releases_url, f"{prefix}.releases_url", errors)
 
     return errors
 

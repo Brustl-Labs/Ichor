@@ -34,6 +34,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from bench.blood_release import ensure_blood_binary
 from bench.datasets import ensure_dataset
 from bench.parity import ParityGateError, ParityResult, verify_parity
 from bench.schema import SchemaValidationError, load_and_validate_manifest
@@ -111,9 +112,19 @@ def detect_binary(explicit: Optional[str], env_var: Optional[str], default_names
     return None
 
 
+def _version_matches(detected: str, expected: str) -> bool:
+    """Return True if detected matches expected exactly or at a version boundary."""
+    if not expected:
+        return False
+    if detected == expected:
+        return True
+    return detected.startswith(expected) and detected[len(expected)] in (".", "-", "+")
+
+
 def inspect_toolchains(
     tc_lock: Dict[str, Any],
     bins: Dict[str, Optional[str]],
+    resolved_versions: Optional[Dict[str, Optional[str]]] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Detect toolchain versions and compare against bench/toolchains.json locks."""
     results: Dict[str, Any] = {}
@@ -122,11 +133,15 @@ def inspect_toolchains(
     for name, cfg in tc_lock.get("toolchains", {}).items():
         bin_path = bins.get(name)
         locked = cfg["locked_version"]
+        resolved_target = (resolved_versions or {}).get(name)
+        expected_version = resolved_target or locked
         enforcement = cfg.get("enforcement", "warn")
         entry: Dict[str, Any] = {
             "binary": bin_path,
             "available": bin_path is not None,
             "locked_version": locked,
+            "resolved_version": resolved_target,
+            "release_policy": cfg.get("release_policy", "locked"),
             "detected_version": None,
             "raw_version": None,
             "lock_matched": False,
@@ -148,15 +163,13 @@ def inspect_toolchains(
                 if m:
                     detected = m.group(1)
                     entry["detected_version"] = detected
-                    entry["lock_matched"] = detected == locked or detected.startswith(
-                        locked
-                    )
+                    entry["lock_matched"] = _version_matches(detected, expected_version)
             except Exception as exc:
                 entry["raw_version"] = f"error: {exc}"
 
         if entry["available"] and not entry["lock_matched"] and enforcement == "strict":
             strict_failures.append(
-                f"{name}: locked={locked}, detected={entry['detected_version']}"
+                f"{name}: locked={expected_version}, detected={entry['detected_version']}"
             )
         results[name] = entry
 
@@ -362,6 +375,8 @@ def run_benchmark_manifest(
     ichor_bin: Optional[str] = None,
     rustc_bin: Optional[str] = None,
     blood_bin: Optional[str] = None,
+    blood_version: Optional[str] = None,
+    auto_fetch_blood: Optional[bool] = None,
     require_blood: bool = False,
     strict_toolchains: bool = False,
     baseline_path: Optional[Path] = None,
@@ -388,6 +403,23 @@ def run_benchmark_manifest(
     )
     eff_seed = defaults["bootstrap_seed"] if bootstrap_seed is None else bootstrap_seed
 
+    blood_res_version: Optional[str] = None
+    blood_detected_bin: Optional[str] = None
+    if "blood" in competitors or blood_bin is not None or require_blood:
+        tc_path = root / manifest["toolchain_lock_file"]
+        blood_res = ensure_blood_binary(
+            blood_bin,
+            requested_version=blood_version,
+            auto_fetch=auto_fetch_blood,
+            toolchains_path=tc_path,
+        )
+        if blood_res.warning:
+            print(f"WARNING: {blood_res.warning}", file=sys.stderr)
+        blood_detected_bin = str(blood_res.binary) if blood_res.binary is not None else None
+        blood_res_version = blood_res.version
+    else:
+        blood_detected_bin = detect_binary(blood_bin, "BLOOD_BIN", ["blood", "~/.blood/bin/blood"])
+
     bins = {
         "ichor": detect_binary(
             ichor_bin,
@@ -395,7 +427,7 @@ def run_benchmark_manifest(
             [str(root / "target" / "release" / "ichor"), str(root / "target" / "debug" / "ichor"), "ichor"],
         ),
         "rust": detect_binary(rustc_bin, "RUSTC_BIN", ["rustc"]),
-        "blood": detect_binary(blood_bin, "BLOOD_BIN", ["blood", "~/.blood/bin/blood"]),
+        "blood": blood_detected_bin,
     }
 
     if bins["ichor"] is None:
@@ -408,11 +440,16 @@ def run_benchmark_manifest(
     if require_blood and bins["blood"] is None:
         raise RuntimeError("blood binary not found and --require-blood was specified.")
 
-    toolchain_report, strict_failures = inspect_toolchains(tc_lock, bins)
+    toolchain_report, strict_failures = inspect_toolchains(
+        tc_lock,
+        bins,
+        resolved_versions={"blood": blood_res_version} if blood_res_version else None,
+    )
     if strict_toolchains:
         for name, info in toolchain_report.items():
             if info["available"] and not info["lock_matched"]:
-                msg = f"{name}: locked={info['locked_version']}, detected={info['detected_version']}"
+                expected = info.get("resolved_version") or info["locked_version"]
+                msg = f"{name}: locked={expected}, detected={info['detected_version']}"
                 if msg not in strict_failures:
                     strict_failures.append(msg)
     if strict_failures:
@@ -798,6 +835,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ichor-bin", default=None, help="Path to ichor binary")
     parser.add_argument("--rustc-bin", default=None, help="Path to rustc binary")
     parser.add_argument("--blood-bin", default=None, help="Path to blood binary")
+    parser.add_argument(
+        "--blood-version",
+        default=None,
+        help="Target anomalyco/blood release version ('latest' or semver; default: latest)",
+    )
+    parser.add_argument(
+        "--no-fetch-blood",
+        action="store_true",
+        help="Disable automatic latest anomalyco/blood release fetch from GitHub Releases",
+    )
     parser.add_argument("--require-blood", action="store_true", help="Fail if blood is unavailable")
     parser.add_argument(
         "--strict-toolchains",
@@ -840,6 +887,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ichor_bin=args.ichor_bin,
             rustc_bin=args.rustc_bin,
             blood_bin=args.blood_bin,
+            blood_version=args.blood_version,
+            auto_fetch_blood=False if args.no_fetch_blood else None,
             require_blood=args.require_blood,
             strict_toolchains=args.strict_toolchains,
             baseline_path=args.baseline,
