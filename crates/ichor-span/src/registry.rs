@@ -156,6 +156,7 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0226", 226, "argument_type_mismatch", "Function argument type does not match parameter type", DiagnosticCategory::Type),
     err("E0227", 227, "undefined_function", "Call to an undefined function or intrinsic", DiagnosticCategory::Resolution),
     err("E0228", 228, "non_copy_array_repeat", "Array repeat expression requires a `Copy` element type", DiagnosticCategory::Type),
+    err("E0229", 229, "duplicate_struct_field", "Duplicate field in struct or enum variant literal", DiagnosticCategory::Type),
     err("E0230", 230, "unsupported_simd_lane_type", "Unsupported SIMD vector lane element type", DiagnosticCategory::Type),
     err("E0231", 231, "unsupported_simd_lane_count", "Unsupported SIMD vector lane count (must be power of two in 2..=64)", DiagnosticCategory::Type),
     err("E0232", 232, "invalid_simd_shuffle_mask", "SIMD shuffle mask must be a constant integer array literal", DiagnosticCategory::Type),
@@ -213,6 +214,10 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0411", 411, "native_object_write_error", "Failed to write native/LLVM object or IR file", DiagnosticCategory::Codegen),
     err("E0412", 412, "native_linker_failed", "Native/LLVM linker or toolchain invocation failed", DiagnosticCategory::Codegen),
     err("E0413", 413, "native_io_error", "Native/LLVM backend I/O or verification error", DiagnosticCategory::Codegen),
+    err("E0414", 414, "native_unsupported_sanitizer", "Native backend does not support sanitizer instrumentation", DiagnosticCategory::Codegen),
+    err("E0415", 415, "native_unsupported_link_options", "Native backend does not support external linker flags", DiagnosticCategory::Codegen),
+    err("E0416", 416, "native_missing_entry_point", "Native x86_64 backend requires a `main` entry function", DiagnosticCategory::Codegen),
+    err("E0417", 417, "native_unresolved_symbol", "Unresolved function symbol during native x86_64 code generation", DiagnosticCategory::Codegen),
     err("E0420", 420, "cranelift_flag_error", "Cranelift settings flag configuration error", DiagnosticCategory::Codegen),
     err("E0421", 421, "cranelift_target_error", "Cranelift host target ISA selection error", DiagnosticCategory::Codegen),
     err("E0422", 422, "cranelift_isa_error", "Cranelift ISA builder error", DiagnosticCategory::Codegen),
@@ -242,6 +247,10 @@ pub const DIAGNOSTIC_REGISTRY: &[DiagnosticCodeInfo] = &[
     err("E0503", 503, "missing_host_capability", "Package uses a host capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
     err("E0504", 504, "invalid_capability_manifest", "Invalid or malformed `ichor.toml` capability manifest", DiagnosticCategory::Io),
     err("E0505", 505, "package_test_failed", "Package or workspace test execution failed", DiagnosticCategory::Io),
+    // SAFETY-REVIEW: diagnostic registry description referencing unsafe language capability.
+    err("E0506", 506, "missing_unsafe_capability", "Package uses `unsafe` capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
+    err("E0507", 507, "missing_ffi_capability", "Package uses `allow_ffi` capability not granted in root `ichor.toml`", DiagnosticCategory::Effect),
+    err("E0508", 508, "missing_capability_summary", "Missing capability summary for module under default-deny policy", DiagnosticCategory::Effect),
 
     // --- Concurrency & Thread Safety (E0601..E0606) ---
     err("E0601", 601, "non_send_across_thread_boundary", "Value does not implement `Send` and cannot be transferred across a thread boundary", DiagnosticCategory::Type),

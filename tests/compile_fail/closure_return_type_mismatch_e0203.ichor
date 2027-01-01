@@ -1,0 +1,7 @@
+// expect-error: E0203
+// category: type-safety
+// description: A closure whose body type does not match its expected return type must be rejected during static checking
+
+fn main() {
+    let _f: fn(i64) -> i64 = |x| true
+}

@@ -2309,6 +2309,7 @@ fn run_lint_command(args: &[String]) -> ExitCode {
     let mut config_path: Option<PathBuf> = None;
     let mut cache_dir_opt: Option<PathBuf> = None;
     let mut deny_warnings = false;
+    let mut verbose = false;
     let mut paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
@@ -2326,12 +2327,14 @@ fn run_lint_command(args: &[String]) -> ExitCode {
                 println!("  --cache-dir <dir>    Directory for per-definition lint cache (default: .ichor-cache)");
                 println!("  --no-cache           Disable per-definition lint caching");
                 println!("  --deny-warnings      Exit non-zero if any warnings are emitted");
+                println!("  -v, --verbose        Print lint fix and cache statistics summary to stderr");
                 return ExitCode::SUCCESS;
             }
             "--fix" => fix = true,
             "--dry-run" => dry_run = true,
             "--no-cache" => use_cache = false,
             "--deny-warnings" => deny_warnings = true,
+            "-v" | "--verbose" => verbose = true,
             "--config" => {
                 if i + 1 >= args.len() {
                     eprintln!("error: `--config` requires a path argument");
@@ -2487,16 +2490,17 @@ fn run_lint_command(args: &[String]) -> ExitCode {
     }
 
     if json_format {
-        print!(
-            "{}",
-            ichor_lint::render_lint_json(
-                &sources,
-                &all_diags,
-                total_applied,
-                &all_skipped,
-                total_cache_stats,
-            )
-        );
+        print!("{}", ichor_lint::render_lint_json(&sources, &all_diags));
+        if verbose {
+            eprintln!(
+                "{}",
+                ichor_lint::render_lint_stats_summary(
+                    total_applied,
+                    &all_skipped,
+                    total_cache_stats,
+                )
+            );
+        }
     } else {
         for d in &all_diags {
             let f = d.file.as_deref().unwrap_or("<input>");
@@ -2507,6 +2511,16 @@ fn run_lint_command(args: &[String]) -> ExitCode {
             eprintln!("applied {} validated autofix(es)", total_applied);
         } else if fix && dry_run && total_applied > 0 {
             eprintln!("dry-run: {} validated autofix(es) would be applied", total_applied);
+        }
+        if verbose {
+            eprintln!(
+                "{}",
+                ichor_lint::render_lint_stats_summary(
+                    total_applied,
+                    &all_skipped,
+                    total_cache_stats,
+                )
+            );
         }
     }
 

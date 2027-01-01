@@ -14,8 +14,8 @@ pub use registry::{
     DIAGNOSTIC_REGISTRY, DIAGNOSTIC_SCHEMA_VERSION, REGISTRY_VERSION,
 };
 pub use render::{
-    render_compact, render_diagnostics_with_format, render_json, render_sarif, render_single_tty,
-    ColorMode, OutputFormat, RenderOptions,
+    render_compact, render_diagnostics_with_format, render_json, render_json_with_ok, render_sarif,
+    render_single_tty, ColorMode, OutputFormat, RenderOptions,
 };
 pub use suggest::{damerau_levenshtein, format_suggestion_note, suggest_near_names};
 
@@ -247,6 +247,33 @@ mod tests {
             let info = lookup_code(code).unwrap_or_else(|| panic!("missing {}", code));
             assert_eq!(info.name, expected_name);
             assert_eq!(info.category, DiagnosticCategory::Codegen);
+        }
+    }
+
+    #[test]
+    fn semantic_codes_do_not_collide_across_crates() {
+        let expected = [
+            ("E0218", "struct_field_type_mismatch", DiagnosticCategory::Type),
+            ("E0219", "unknown_struct_field", DiagnosticCategory::Resolution),
+            ("E0220", "field_access_on_non_struct", DiagnosticCategory::Type),
+            ("E0229", "duplicate_struct_field", DiagnosticCategory::Type),
+            ("E0405", "unchecked_pointer_cast", DiagnosticCategory::Type),
+            ("E0411", "native_object_write_error", DiagnosticCategory::Codegen),
+            ("E0412", "native_linker_failed", DiagnosticCategory::Codegen),
+            ("E0414", "native_unsupported_sanitizer", DiagnosticCategory::Codegen),
+            ("E0415", "native_unsupported_link_options", DiagnosticCategory::Codegen),
+            ("E0416", "native_missing_entry_point", DiagnosticCategory::Codegen),
+            ("E0417", "native_unresolved_symbol", DiagnosticCategory::Codegen),
+            ("E0501", "effect_signature_mismatch", DiagnosticCategory::Effect),
+            ("E0502", "unknown_effect", DiagnosticCategory::Effect),
+            ("E0506", "missing_unsafe_capability", DiagnosticCategory::Effect),
+            ("E0507", "missing_ffi_capability", DiagnosticCategory::Effect),
+            ("E0508", "missing_capability_summary", DiagnosticCategory::Effect),
+        ];
+        for (code, name, category) in expected {
+            let info = lookup_code(code).unwrap_or_else(|| panic!("missing {}", code));
+            assert_eq!(info.name, name, "code {} name mismatch", code);
+            assert_eq!(info.category, category, "code {} category mismatch", code);
         }
     }
 }

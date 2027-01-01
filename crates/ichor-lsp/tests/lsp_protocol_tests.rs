@@ -1344,4 +1344,579 @@ fn demo() -> Score {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn module_qualified_path_call_resolves_definition_hover_references_and_rename() {
+    let dir = make_temp_dir("mod_path_call");
+    let helper_path = dir.join("helper.ichor");
+    let main_path = dir.join("main.ichor");
+
+    let helper_src = "pub fn greet(x: i64) -> i64 {\n    return x + 1;\n}\n";
+    let main_src = "import helper;\n\nfn main() {\n    let v = helper::greet(41);\n    println_i64(v);\n}\n";
+    std::fs::write(&helper_path, helper_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let helper_uri = path_to_uri(&std::fs::canonicalize(&helper_path).unwrap());
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    ));
+
+    // Line 3: `    let v = helper::greet(41);` -> `greet` starts at col 20
+    let pos = json!({ "line": 3, "character": 22 });
+
+    // 1. Definition jumps to helper.ichor at `greet`
+    let def_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": main_uri }, "position": pos }),
+    )));
+    let loc: Location = serde_json::from_value(def_val).expect("expected definition location");
+    assert_eq!(loc.uri, helper_uri);
+    assert_eq!(loc.range.start.line, 0);
+
+    // 2. Hover shows `fn greet(x: i64) -> i64`
+    let hover_val = unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": main_uri }, "position": pos }),
+    )));
+    let hover: Hover = serde_json::from_value(hover_val).expect("expected hover");
+    assert!(
+        hover.contents.value.contains("fn greet"),
+        "unexpected hover: {}",
+        hover.contents.value
+    );
+
+    // 3. References include both helper.ichor definition and main.ichor call site
+    let refs_val = unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/references",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": pos,
+            "context": { "includeDeclaration": true }
+        }),
+    )));
+    let refs: Vec<Location> = serde_json::from_value(refs_val).unwrap();
+    assert!(refs.iter().any(|l| l.uri == helper_uri), "missing def in refs: {:?}", refs);
+    assert!(refs.iter().any(|l| l.uri == main_uri), "missing call in refs: {:?}", refs);
+
+    // 4. Rename updates both helper.ichor and main.ichor
+    let rename_val = unwrap_ok(server.handle_message(req(
+        5,
+        "textDocument/rename",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": pos,
+            "newName": "salute"
+        }),
+    )));
+    let edit: WorkspaceEdit = serde_json::from_value(rename_val).unwrap();
+    let changes = edit.changes.expect("expected workspace edit changes");
+    assert!(changes.contains_key(&helper_uri), "missing helper.ichor edit");
+    assert!(changes.contains_key(&main_uri), "missing main.ichor edit");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn formatting_respects_ichorfmt_toml_and_client_formatting_options() {
+    // Part A: workspace with 2-space ichorfmt.toml
+    let dir = make_temp_dir("fmt_config");
+    std::fs::write(dir.join("ichorfmt.toml"), "indent_width = 2\n").unwrap();
+    let file_path = dir.join("main.ichor");
+    let src = "fn main() {\n    let x = 1;\n    println_i64(x);\n}\n";
+    std::fs::write(&file_path, src).unwrap();
+    let uri = path_to_uri(&std::fs::canonicalize(&file_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": src
+            }
+        }),
+    ));
+
+    let edits_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": uri },
+            "options": { "tabSize": 4, "insertSpaces": true }
+        }),
+    )));
+    let edits: Vec<TextEdit> = serde_json::from_value(edits_val).unwrap();
+    assert_eq!(edits.len(), 1, "expected 2-space reformat edit under ichorfmt.toml");
+    assert!(
+        edits[0].new_text.contains("\n  let x = 1;\n"),
+        "expected 2-space indent, got:\n{}",
+        edits[0].new_text
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part B: workspace without ichorfmt.toml falls back to client FormattingOptions.tabSize
+    let dir2 = make_temp_dir("fmt_opts_fallback");
+    let file2 = dir2.join("main.ichor");
+    std::fs::write(&file2, src).unwrap();
+    let uri2 = path_to_uri(&std::fs::canonicalize(&file2).unwrap());
+
+    let mut server2 = LspServer::new();
+    unwrap_ok(server2.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir2) }),
+    )));
+    server2.handle_message(notif("initialized", json!({})));
+    server2.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri2,
+                "languageId": "ichor",
+                "version": 1,
+                "text": src
+            }
+        }),
+    ));
+
+    let edits_val2 = unwrap_ok(server2.handle_message(req(
+        2,
+        "textDocument/formatting",
+        json!({
+            "textDocument": { "uri": uri2 },
+            "options": { "tabSize": 2, "insertSpaces": true }
+        }),
+    )));
+    let edits2: Vec<TextEdit> = serde_json::from_value(edits_val2).unwrap();
+    assert_eq!(edits2.len(), 1, "expected 2-space edit from FormattingOptions.tabSize");
+    assert!(
+        edits2[0].new_text.contains("\n  let x = 1;\n"),
+        "expected 2-space indent from options, got:\n{}",
+        edits2[0].new_text
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn code_actions_handle_e0217_missing_fields_and_compiler_diagnostic_fixes() {
+    let dir = make_temp_dir("code_actions_e0217_fixes");
+    let main_path = dir.join("main.ichor");
+    let src = "\
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn main() {
+    let count = 1;
+    let p = Point { x: 1 };
+    let z = conut;
+    println_i64(z);
+}
+";
+    std::fs::write(&main_path, src).unwrap();
+    let uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    let pub_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": src
+            }
+        }),
+    )));
+
+    // Verify E0217 was emitted for missing field `y`
+    let e0217 = pub_diags
+        .diagnostics
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0217"))
+        .expect("expected E0217 diagnostic");
+
+    let actions_e0217_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": e0217.range,
+            "context": { "diagnostics": [e0217] }
+        }),
+    )));
+    let actions_e0217: Vec<CodeAction> = serde_json::from_value(actions_e0217_val).unwrap();
+    assert!(
+        actions_e0217.iter().any(|a| a.title.contains("y")),
+        "expected E0217 quickfix for missing field `y`, got {:?}",
+        actions_e0217
+    );
+    let edit_text = actions_e0217
+        .iter()
+        .find(|a| a.title.contains("y"))
+        .and_then(|a| a.edit.as_ref())
+        .and_then(|e| e.changes.as_ref())
+        .and_then(|c| c.get(&uri))
+        .and_then(|es| es.first())
+        .map(|te| te.new_text.as_str())
+        .unwrap_or("");
+    assert!(
+        edit_text.contains("y: 0"),
+        "expected E0217 edit to insert `y: 0`, got `{}`",
+        edit_text
+    );
+
+    // Verify compiler Diagnostic.fixes (near-name suggestion `conut` -> `count`) is converted to CodeAction
+    let e0211 = pub_diags
+        .diagnostics
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0211"))
+        .expect("expected E0211 diagnostic");
+    let actions_fix_val = unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": e0211.range,
+            "context": { "diagnostics": [e0211] }
+        }),
+    )));
+    let actions_fix: Vec<CodeAction> = serde_json::from_value(actions_fix_val).unwrap();
+    assert!(
+        actions_fix.iter().any(|a| a.title.contains("count")),
+        "expected compiler Diagnostic.fixes CodeAction replacing `conut` with `count`, got {:?}",
+        actions_fix
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_file_secondary_diagnostic_spans_and_notes_resolve_secondary_uri() {
+    let dir = make_temp_dir("cross_file_diags");
+    let helper_path = dir.join("helper.ichor");
+    let main_path = dir.join("main.ichor");
+
+    let helper_src = "// header comment\n\npub fn greet(x: i64) -> i64 {\n    return x + 1;\n}\n";
+    let main_src = "import helper;\n\nfn main() {\n    let v = greet(true);\n    println_i64(v);\n}\n";
+    std::fs::write(&helper_path, helper_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let helper_uri = path_to_uri(&std::fs::canonicalize(&helper_path).unwrap());
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    let pub_diags = extract_diagnostics(server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    )));
+
+    let e0226 = pub_diags
+        .diagnostics
+        .iter()
+        .find(|d| d.code.as_deref() == Some("E0226"))
+        .expect("expected E0226 argument type mismatch diagnostic");
+    let related = e0226
+        .related_information
+        .as_ref()
+        .expect("expected relatedInformation for cross-file callee definition");
+    assert!(
+        related
+            .iter()
+            .any(|ri| ri.location.uri == helper_uri && ri.location.range.start.line == 2),
+        "expected secondary span pointing to helper.ichor line 2, got {:?}",
+        related
+    );
+
+    // Also directly test to_lsp_diagnostics with explicit file on secondary span & note
+    let fn_offset = helper_src.find("pub fn greet").unwrap();
+    let mut synthetic = ichor_span::Diagnostic::error(
+        "E0205",
+        "type mismatch",
+        ichor_span::Span::new(0, 6),
+    );
+    synthetic.secondary_spans.push(
+        ichor_span::LabeledSpan::new(
+            ichor_span::Span::new(fn_offset, fn_offset + 12),
+            "defined in helper",
+        )
+        .with_file(helper_path.display().to_string()),
+    );
+    synthetic.notes.push(
+        ichor_span::DiagnosticNote::new(
+            "see helper definition",
+            Some(ichor_span::Span::new(fn_offset, fn_offset + 12)),
+        )
+        .with_file(helper_path.display().to_string()),
+    );
+    let main_doc = server.db.get_document(&main_uri).unwrap().clone();
+    let converted = ichor_lsp::handlers::to_lsp_diagnostics(
+        &mut server.db,
+        &main_uri,
+        &main_doc.text,
+        &main_doc.line_index,
+        &[synthetic],
+    );
+    let rels = converted[0].related_information.as_ref().unwrap();
+    assert_eq!(rels.len(), 2);
+    for ri in rels {
+        assert_eq!(ri.location.uri, helper_uri);
+        assert_eq!(ri.location.range.start.line, 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watched_files_notification_invalidates_unopened_file_caches() {
+    let dir = make_temp_dir("watched_files");
+    let helper_path = dir.join("helper.ichor");
+    let main_path = dir.join("main.ichor");
+
+    std::fs::write(&helper_path, "pub fn compute(x: i64) -> i64 {\n    return x + 1;\n}\n").unwrap();
+    let main_src = "import helper;\n\nfn main() {\n    let v = helper::compute(5);\n    println_i64(v);\n}\n";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let helper_uri = path_to_uri(&std::fs::canonicalize(&helper_path).unwrap());
+    let main_uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    server.handle_message(notif("initialized", json!({})));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": main_src
+            }
+        }),
+    ));
+
+    let pos = json!({ "line": 3, "character": 22 });
+    let hover1: Hover = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": main_uri }, "position": pos }),
+    ))))
+    .unwrap();
+    assert!(
+        hover1.contents.value.contains("-> i64"),
+        "expected initial i64 return type, got: {}",
+        hover1.contents.value
+    );
+
+    // Externally edit unopened helper.ichor on disk to return `bool`
+    std::fs::write(&helper_path, "pub fn compute(x: i64) -> bool {\n    return x > 0;\n}\n").unwrap();
+
+    // Send workspace/didChangeWatchedFiles notification
+    let out_msgs = server.handle_message(notif(
+        "workspace/didChangeWatchedFiles",
+        json!({
+            "changes": [{ "uri": helper_uri, "type": 2 }]
+        }),
+    ));
+    let refreshed_diags = extract_diagnostics(out_msgs);
+    assert!(
+        !refreshed_diags.diagnostics.is_empty(),
+        "expected refreshed diagnostics on main.ichor after helper.ichor return type changed"
+    );
+
+    // Hover must now reflect `-> bool`
+    let hover2: Hover = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": main_uri }, "position": pos }),
+    ))))
+    .unwrap();
+    assert!(
+        hover2.contents.value.contains("-> bool"),
+        "expected updated bool return type after didChangeWatchedFiles, got: {}",
+        hover2.contents.value
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lsp_3_17_providers_semantic_tokens_inlay_hints_and_signature_help() {
+    let dir = make_temp_dir("lsp_3_17_providers");
+    let main_path = dir.join("main.ichor");
+    // Include a UTF-16 surrogate pair emoji in a comment to verify UTF-16 column encoding
+    let src = "\
+// 🚀 greeting
+fn add(alpha: i64, beta: i64) -> i64 {
+    return alpha + beta;
+}
+
+fn main() {
+    let total = add(10, 20);
+    println_i64(total);
+}
+";
+    std::fs::write(&main_path, src).unwrap();
+    let uri = path_to_uri(&std::fs::canonicalize(&main_path).unwrap());
+
+    let mut server = LspServer::new();
+    let init = unwrap_ok(server.handle_message(req(
+        1,
+        "initialize",
+        json!({ "rootUri": path_to_uri(&dir) }),
+    )));
+    let caps = &init["capabilities"];
+    assert!(caps["semanticTokensProvider"]["full"].as_bool() == Some(true));
+    assert_eq!(caps["inlayHintProvider"], json!(true));
+    assert!(caps["signatureHelpProvider"]["triggerCharacters"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("(")));
+
+    server.handle_message(notif("initialized", json!({})));
+    server.handle_message(notif(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "ichor",
+                "version": 1,
+                "text": src
+            }
+        }),
+    ));
+
+    // 1. textDocument/semanticTokens/full
+    let sem_val = unwrap_ok(server.handle_message(req(
+        2,
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": uri } }),
+    )));
+    let sem: SemanticTokens = serde_json::from_value(sem_val).unwrap();
+    assert!(!sem.data.is_empty());
+    assert_eq!(sem.data.len() % 5, 0, "semantic tokens data must be 5-tuples");
+    // First token is line 0 comment `// 🚀 greeting`:
+    // "// " (3) + "🚀" (2 UTF-16) + " greeting" (9) = 14 UTF-16 units
+    assert_eq!(sem.data[0], 0); // deltaLine
+    assert_eq!(sem.data[1], 0); // deltaStart
+    assert_eq!(sem.data[2], 14); // UTF-16 length
+    assert_eq!(sem.data[3], SEM_TYPE_COMMENT);
+
+    // 2. textDocument/inlayHint
+    let hints_val = unwrap_ok(server.handle_message(req(
+        3,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 10, "character": 0 }
+            }
+        }),
+    )));
+    let hints: Vec<InlayHint> = serde_json::from_value(hints_val).unwrap();
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.kind == Some(INLAY_HINT_KIND_TYPE) && h.label == ": i64" && h.position.line == 6),
+        "expected inferred `: i64` type hint on `let total`, got {:?}",
+        hints
+    );
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.kind == Some(INLAY_HINT_KIND_PARAMETER) && h.label == "alpha:"),
+        "expected parameter hint `alpha:`, got {:?}",
+        hints
+    );
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.kind == Some(INLAY_HINT_KIND_PARAMETER) && h.label == "beta:"),
+        "expected parameter hint `beta:`, got {:?}",
+        hints
+    );
+
+    // 3. textDocument/signatureHelp inside `add(10, 20)`
+    // Line 6: `    let total = add(10, 20);`
+    // Col 21 is inside first arg (`10`), col 25 is inside second arg (`20`)
+    let sig1: SignatureHelp = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        4,
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 6, "character": 21 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(sig1.active_signature, Some(0));
+    assert_eq!(sig1.active_parameter, Some(0));
+    assert!(sig1.signatures[0].label.contains("fn add(alpha: i64, beta: i64) -> i64"));
+    assert_eq!(sig1.signatures[0].parameters.as_ref().unwrap().len(), 2);
+
+    let sig2: SignatureHelp = serde_json::from_value(unwrap_ok(server.handle_message(req(
+        5,
+        "textDocument/signatureHelp",
+        json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 6, "character": 25 }
+        }),
+    ))))
+    .unwrap();
+    assert_eq!(sig2.active_parameter, Some(1));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 

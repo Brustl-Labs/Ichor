@@ -3360,7 +3360,7 @@ fn check_incremental_capabilities(
             CapModuleSource::MissingFallback(None) => {
                 diags.push(
                     Diagnostic::error(
-                        "E0501",
+                        "E0508",
                         format!(
                             "missing capability summary for module `{}` (failing closed under default-deny)",
                             mod_path_str

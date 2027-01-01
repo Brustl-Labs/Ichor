@@ -1944,7 +1944,24 @@ fn visit_expr(
                     record_enum_path_occurrences(path, expr.span, uri, tokens, typed, index);
                 } else {
                     let head_span = find_ident_span_in(tokens, head, expr.span);
-                    if typed.structs.contains_key(head) {
+                    let is_struct = typed.structs.contains_key(head);
+                    let is_type_head = is_struct
+                        || ALL_PRIMITIVE_TYPES.contains(&head.as_str())
+                        || matches!(
+                            head.as_str(),
+                            "Self"
+                                | "Vec"
+                                | "Map"
+                                | "Set"
+                                | "HashMap"
+                                | "String"
+                                | "Box"
+                                | "Channel"
+                                | "Mutex"
+                                | "Atomic"
+                                | "File"
+                        );
+                    if is_struct {
                         index.occurrences.push(SymbolOccurrence {
                             key: SymbolKey::Struct(head.clone()),
                             name: head.clone(),
@@ -1953,14 +1970,42 @@ fn visit_expr(
                             is_definition: false,
                             inferred_type: Some(Type::Struct(head.clone())),
                         });
+                    } else if !is_type_head {
+                        let module_prefix = path[..path.len() - 1].join("::");
+                        let mod_key = index
+                            .occurrences
+                            .iter()
+                            .find_map(|o| match &o.key {
+                                SymbolKey::Module(target)
+                                    if o.name == module_prefix || o.name == *head =>
+                                {
+                                    Some(SymbolKey::Module(target.clone()))
+                                }
+                                _ => None,
+                            });
+                        if let Some(key) = mod_key {
+                            index.occurrences.push(SymbolOccurrence {
+                                key,
+                                name: head.clone(),
+                                uri: uri.to_string(),
+                                span: head_span,
+                                is_definition: false,
+                                inferred_type: None,
+                            });
+                        }
                     }
                     let tail_search = Span::new(head_span.end, expr.span.end.max(head_span.end));
                     let tail_span = find_ident_span_in(tokens, tail, tail_search);
-                    index.occurrences.push(SymbolOccurrence {
-                        key: SymbolKey::Method {
+                    let tail_key = if is_type_head {
+                        SymbolKey::Method {
                             type_name: head.clone(),
                             method_name: tail.clone(),
-                        },
+                        }
+                    } else {
+                        SymbolKey::Function(tail.clone())
+                    };
+                    index.occurrences.push(SymbolOccurrence {
+                        key: tail_key,
                         name: tail.clone(),
                         uri: uri.to_string(),
                         span: tail_span,

@@ -530,7 +530,7 @@ pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic>
             let span = pkg.requested.unsafe_span.unwrap_or(Span::dummy());
             diags.push(
                 Diagnostic::error(
-                    "E0501",
+                    "E0506",
                     format!(
                         "{} requests `unsafe` capability in its manifest, but root `ichor.toml` does not grant `unsafe = true`",
                         dep_desc
@@ -552,7 +552,7 @@ pub fn check_manifest_capability_grants(graph: &PackageGraph) -> Vec<Diagnostic>
             let span = pkg.requested.ffi_span.unwrap_or(Span::dummy());
             diags.push(
                 Diagnostic::error(
-                    "E0502",
+                    "E0507",
                     format!(
                         "{} requests `allow_ffi` capability in its manifest, but root `ichor.toml` does not grant `allow_ffi = true`",
                         dep_desc
@@ -746,7 +746,7 @@ impl<'a> ItemCapChecker<'a> {
         };
         self.diags.push(
             Diagnostic::error(
-                "E0501",
+                "E0506",
                 format!(
                     "{} is not permitted to {} (missing capability `unsafe`)",
                     dep_desc, action
@@ -773,7 +773,7 @@ impl<'a> ItemCapChecker<'a> {
         };
         self.diags.push(
             Diagnostic::error(
-                "E0502",
+                "E0507",
                 format!(
                     "{} is not permitted to {} (missing capability `allow_ffi`)",
                     dep_desc, action
