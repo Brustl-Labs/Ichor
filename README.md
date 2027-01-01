@@ -241,7 +241,7 @@ The root `Cargo.toml` defines **18 workspace members** (17 crates under `crates/
 
 - **Core compiler pipeline**: `ichor-span`, `ichor-lexer`, `ichor-ast`, `ichor-parser`, `ichor-typeck`, `ichor-borrowck`, `ichor-mir`, `ichor-codegen`, `ichor-query`, `ichor-driver`, `ichor-cli`.
 - **Packaging, formatting, linting & IDE tooling**: `ichor-manifest`, `ichor-fmt`, `ichor-lint`, `ichor-lsp`.
-- **Standard library, testing & benchmarking**: `ichor-std`, `ichor-proptest`, `ichor-bench-runner` (`benchmarks/runner`).
+- **Test oracle, property testing & benchmarking**: `ichor-std` (internal host-side reference oracle for `ichor-proptest`/Miri/fuzzing; the authoritative Ichor standard library lives in `std/`), `ichor-proptest`, `ichor-bench-runner` (`benchmarks/runner`).
 
 **External dependency footprint**:
 - `ichor-codegen` depends on **Cranelift `0.116`** (`cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-object`, `cranelift-native`, and their transitive crates) to power `--backend=cranelift`.

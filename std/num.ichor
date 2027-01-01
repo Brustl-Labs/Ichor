@@ -1,7 +1,11 @@
 // std/num.ichor
-// Explicit checked, wrapping, and saturating integer arithmetic helpers.
+// Explicit checked, wrapping, and saturating integer arithmetic helpers,
+// plus pure-Ichor numeric string parsers (`parse_i64`, `parse_i64_radix`,
+// `parse_u64`, `parse_u64_radix`, `parse_f64`).
 // All routines are implemented using overflow-free operations so they behave
 // identically in debug (--opt=0, overflow traps enabled) and release builds.
+
+import std::result;
 
 struct CheckedI64 {
     value: i64,
@@ -214,4 +218,528 @@ fn saturating_mul(a: i64, b: i64) -> i64 {
         return i64_min();
     }
     return i64_max();
+}
+
+// ============================================================================
+// Pure-Ichor Numeric String Parsers
+// ============================================================================
+
+/// Structured error returned by numeric parsing functions in `std::num`.
+pub enum ParseNumError {
+    Empty,
+    InvalidRadix,
+    InvalidDigit,
+    Overflow,
+    Underflow,
+    InvalidFormat,
+}
+
+/// Maps a `ParseNumError` variant to a stable integer code for comparisons.
+pub fn parse_num_error_code(err: ParseNumError) -> i64 {
+    match err {
+        ParseNumError::Empty => 1,
+        ParseNumError::InvalidRadix => 2,
+        ParseNumError::InvalidDigit => 3,
+        ParseNumError::Overflow => 4,
+        ParseNumError::Underflow => 5,
+        ParseNumError::InvalidFormat => 6,
+    }
+}
+
+fn num_is_ascii_ws(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn num_digit_value(b: i64, radix: i64) -> i64 {
+    let mut val = -1;
+    if b >= 48 && b <= 57 {
+        val = b - 48;
+    } else if b >= 97 && b <= 122 {
+        val = b - 97 + 10;
+    } else if b >= 65 && b <= 90 {
+        val = b - 65 + 10;
+    }
+    if val >= 0 && val < radix {
+        return val;
+    }
+    return -1;
+}
+
+fn parse_i64_digits_range(
+    input: str,
+    start: i64,
+    end: i64,
+    radix: i64,
+    negative: bool,
+) -> Result<i64, ParseNumError> {
+    let mut idx = start;
+    let mut saw_digit = false;
+    let mut acc: i64 = 0;
+
+    while idx < end {
+        let b = str_byte_at(input, idx);
+        if b == 95 {
+            idx = idx + 1;
+        } else {
+            let d = num_digit_value(b, radix);
+            if d < 0 {
+                return Result::Err(ParseNumError::InvalidDigit);
+            }
+            saw_digit = true;
+            if negative {
+                let m = checked_mul(acc, radix);
+                if !m.valid {
+                    return Result::Err(ParseNumError::Underflow);
+                }
+                let s = checked_sub(m.value, d);
+                if !s.valid {
+                    return Result::Err(ParseNumError::Underflow);
+                }
+                acc = s.value;
+            } else {
+                let m = checked_mul(acc, radix);
+                if !m.valid {
+                    return Result::Err(ParseNumError::Overflow);
+                }
+                let s = checked_add(m.value, d);
+                if !s.valid {
+                    return Result::Err(ParseNumError::Overflow);
+                }
+                acc = s.value;
+            }
+            idx = idx + 1;
+        }
+    }
+
+    if !saw_digit {
+        return Result::Err(ParseNumError::Empty);
+    }
+    return Result::Ok(acc);
+}
+
+fn parse_u64_digits_range(
+    input: str,
+    start: i64,
+    end: i64,
+    radix: i64,
+) -> Result<u64, ParseNumError> {
+    let mut idx = start;
+    let mut saw_digit = false;
+    let mut acc = 0 as u64;
+    let radix_u64 = radix as u64;
+
+    while idx < end {
+        let b = str_byte_at(input, idx);
+        if b == 95 {
+            idx = idx + 1;
+        } else {
+            let d = num_digit_value(b, radix);
+            if d < 0 {
+                return Result::Err(ParseNumError::InvalidDigit);
+            }
+            saw_digit = true;
+            let m = checked_mul_u64(acc, radix_u64);
+            if !m.valid {
+                return Result::Err(ParseNumError::Overflow);
+            }
+            let s = checked_add_u64(m.value, d as u64);
+            if !s.valid {
+                return Result::Err(ParseNumError::Overflow);
+            }
+            acc = s.value;
+            idx = idx + 1;
+        }
+    }
+
+    if !saw_digit {
+        return Result::Err(ParseNumError::Empty);
+    }
+    return Result::Ok(acc);
+}
+
+/// Parses a signed 64-bit integer with optional sign, radix prefix (`0x`, `0b`, `0o`),
+/// and `_` digit separators.
+pub fn parse_i64(input: str) -> Result<i64, ParseNumError> {
+    let len = str_len(input);
+    let mut start = 0;
+    while start < len {
+        if num_is_ascii_ws(str_byte_at(input, start)) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = len;
+    while end > start {
+        if num_is_ascii_ws(str_byte_at(input, end - 1)) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return Result::Err(ParseNumError::Empty);
+    }
+
+    let mut neg = false;
+    let first = str_byte_at(input, start);
+    if first == 45 {
+        neg = true;
+        start = start + 1;
+    } else if first == 43 {
+        start = start + 1;
+    }
+
+    let mut radix = 10;
+    if end - start >= 2 {
+        if str_byte_at(input, start) == 48 {
+            let p = str_byte_at(input, start + 1);
+            if p == 120 || p == 88 {
+                radix = 16;
+                start = start + 2;
+            } else if p == 98 || p == 66 {
+                radix = 2;
+                start = start + 2;
+            } else if p == 111 || p == 79 {
+                radix = 8;
+                start = start + 2;
+            }
+        }
+    }
+
+    return parse_i64_digits_range(input, start, end, radix, neg);
+}
+
+/// Parses a signed 64-bit integer in an explicit radix (`2..=36`) with optional sign
+/// and `_` digit separators.
+pub fn parse_i64_radix(input: str, radix: i64) -> Result<i64, ParseNumError> {
+    if radix < 2 || radix > 36 {
+        return Result::Err(ParseNumError::InvalidRadix);
+    }
+    let len = str_len(input);
+    let mut start = 0;
+    while start < len {
+        if num_is_ascii_ws(str_byte_at(input, start)) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = len;
+    while end > start {
+        if num_is_ascii_ws(str_byte_at(input, end - 1)) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return Result::Err(ParseNumError::Empty);
+    }
+
+    let mut neg = false;
+    let first = str_byte_at(input, start);
+    if first == 45 {
+        neg = true;
+        start = start + 1;
+    } else if first == 43 {
+        start = start + 1;
+    }
+
+    return parse_i64_digits_range(input, start, end, radix, neg);
+}
+
+/// Parses an unsigned 64-bit integer with optional `+`, radix prefix (`0x`, `0b`, `0o`),
+/// and `_` digit separators.
+pub fn parse_u64(input: str) -> Result<u64, ParseNumError> {
+    let len = str_len(input);
+    let mut start = 0;
+    while start < len {
+        if num_is_ascii_ws(str_byte_at(input, start)) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = len;
+    while end > start {
+        if num_is_ascii_ws(str_byte_at(input, end - 1)) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return Result::Err(ParseNumError::Empty);
+    }
+
+    if str_byte_at(input, start) == 43 {
+        start = start + 1;
+    }
+    if start < end {
+        if str_byte_at(input, start) == 45 {
+            return Result::Err(ParseNumError::Underflow);
+        }
+    }
+
+    let mut radix = 10;
+    if end - start >= 2 {
+        if str_byte_at(input, start) == 48 {
+            let p = str_byte_at(input, start + 1);
+            if p == 120 || p == 88 {
+                radix = 16;
+                start = start + 2;
+            } else if p == 98 || p == 66 {
+                radix = 2;
+                start = start + 2;
+            } else if p == 111 || p == 79 {
+                radix = 8;
+                start = start + 2;
+            }
+        }
+    }
+
+    return parse_u64_digits_range(input, start, end, radix);
+}
+
+/// Parses an unsigned 64-bit integer in an explicit radix (`2..=36`) with optional `+`
+/// and `_` digit separators.
+pub fn parse_u64_radix(input: str, radix: i64) -> Result<u64, ParseNumError> {
+    if radix < 2 || radix > 36 {
+        return Result::Err(ParseNumError::InvalidRadix);
+    }
+    let len = str_len(input);
+    let mut start = 0;
+    while start < len {
+        if num_is_ascii_ws(str_byte_at(input, start)) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = len;
+    while end > start {
+        if num_is_ascii_ws(str_byte_at(input, end - 1)) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return Result::Err(ParseNumError::Empty);
+    }
+
+    if str_byte_at(input, start) == 43 {
+        start = start + 1;
+    }
+    if start < end {
+        if str_byte_at(input, start) == 45 {
+            return Result::Err(ParseNumError::Underflow);
+        }
+    }
+
+    return parse_u64_digits_range(input, start, end, radix);
+}
+
+/// Parses a 64-bit floating-point number with optional sign, `_` digit separators,
+/// decimal point, and scientific exponent (`e`/`E`).
+/// Rejects trimmed inputs longer than 1024 bytes and rejects `NaN` results as `InvalidFormat`.
+pub fn parse_f64(input: str) -> Result<f64, ParseNumError> {
+    let total_len = str_len(input);
+    let mut start = 0;
+    while start < total_len {
+        if num_is_ascii_ws(str_byte_at(input, start)) {
+            start = start + 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = total_len;
+    while end > start {
+        if num_is_ascii_ws(str_byte_at(input, end - 1)) {
+            end = end - 1;
+        } else {
+            break;
+        }
+    }
+    let trimmed_len = end - start;
+    if trimmed_len <= 0 {
+        return Result::Err(ParseNumError::Empty);
+    }
+    if trimmed_len > 1024 {
+        return Result::Err(ParseNumError::InvalidFormat);
+    }
+
+    let mut idx = start;
+    let mut neg = false;
+    let first = str_byte_at(input, idx);
+    if first == 45 {
+        neg = true;
+        idx = idx + 1;
+    } else if first == 43 {
+        idx = idx + 1;
+    }
+
+    let mut sig = 0 as u64;
+    let mut sig_digits = 0;
+    let mut exp10 = 0;
+    let mut saw_digit = false;
+    let max_sig_digits = 18;
+    let ten = 10 as u64;
+
+    // Integer part
+    while idx < end {
+        let c = str_byte_at(input, idx);
+        if c == 95 {
+            idx = idx + 1;
+        } else if c >= 48 && c <= 57 {
+            saw_digit = true;
+            if sig_digits == 0 && c == 48 {
+                // Leading zero does not consume significand precision
+            } else if sig_digits < max_sig_digits {
+                sig = sig * ten + ((c - 48) as u64);
+                sig_digits = sig_digits + 1;
+            } else {
+                if exp10 < 1000000 {
+                    exp10 = exp10 + 1;
+                }
+            }
+            idx = idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    // Fractional part
+    if idx < end {
+        if str_byte_at(input, idx) == 46 {
+            idx = idx + 1;
+            while idx < end {
+                let c = str_byte_at(input, idx);
+                if c == 95 {
+                    idx = idx + 1;
+                } else if c >= 48 && c <= 57 {
+                    saw_digit = true;
+                    if sig_digits == 0 && c == 48 {
+                        if exp10 > -1000000 {
+                            exp10 = exp10 - 1;
+                        }
+                    } else if sig_digits < max_sig_digits {
+                        sig = sig * ten + ((c - 48) as u64);
+                        sig_digits = sig_digits + 1;
+                        exp10 = exp10 - 1;
+                    }
+                    idx = idx + 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    if !saw_digit {
+        return Result::Err(ParseNumError::InvalidFormat);
+    }
+
+    // Exponent part
+    if idx < end {
+        let ec = str_byte_at(input, idx);
+        if ec == 101 || ec == 69 {
+            idx = idx + 1;
+            let mut exp_neg = false;
+            if idx < end {
+                let sc = str_byte_at(input, idx);
+                if sc == 45 {
+                    exp_neg = true;
+                    idx = idx + 1;
+                } else if sc == 43 {
+                    idx = idx + 1;
+                }
+            }
+            let mut exp_part = 0;
+            let mut saw_exp_digit = false;
+            while idx < end {
+                let c = str_byte_at(input, idx);
+                if c == 95 {
+                    idx = idx + 1;
+                } else if c >= 48 && c <= 57 {
+                    saw_exp_digit = true;
+                    if exp_part < 100000 {
+                        exp_part = exp_part * 10 + (c - 48);
+                    }
+                    idx = idx + 1;
+                } else {
+                    break;
+                }
+            }
+            if !saw_exp_digit {
+                return Result::Err(ParseNumError::InvalidFormat);
+            }
+            if exp_neg {
+                exp10 = exp10 - exp_part;
+            } else {
+                exp10 = exp10 + exp_part;
+            }
+        }
+    }
+
+    if idx != end {
+        return Result::Err(ParseNumError::InvalidFormat);
+    }
+
+    if sig == (0 as u64) {
+        if neg {
+            return Result::Ok(0.0 - 0.0);
+        }
+        return Result::Ok(0.0);
+    }
+
+    let mut val = sig as f64;
+    if exp10 > 350 {
+        val = 1.0e308 * 1.0e308;
+    } else if exp10 < -350 {
+        val = 0.0;
+    } else {
+        let mut e = exp10;
+        while e >= 16 {
+            val = val * 10000000000000000.0;
+            e = e - 16;
+        }
+        while e >= 8 {
+            val = val * 100000000.0;
+            e = e - 8;
+        }
+        while e >= 4 {
+            val = val * 10000.0;
+            e = e - 4;
+        }
+        while e > 0 {
+            val = val * 10.0;
+            e = e - 1;
+        }
+        while e <= -16 {
+            val = val / 10000000000000000.0;
+            e = e + 16;
+        }
+        while e <= -8 {
+            val = val / 100000000.0;
+            e = e + 8;
+        }
+        while e <= -4 {
+            val = val / 10000.0;
+            e = e + 4;
+        }
+        while e < 0 {
+            val = val / 10.0;
+            e = e + 1;
+        }
+    }
+
+    if !(val == val) {
+        return Result::Err(ParseNumError::InvalidFormat);
+    }
+    if neg {
+        val = 0.0 - val;
+    }
+    return Result::Ok(val);
 }

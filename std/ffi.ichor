@@ -24,6 +24,11 @@ pub fn ffi_err_invalid_utf8() -> i64 {
     4
 }
 
+/// Error code returned when heap allocation fails or `n + 1` overflows `i64`.
+pub fn ffi_err_out_of_memory() -> i64 {
+    5
+}
+
 /// Owned, heap-allocated, NUL-terminated C string guaranteed to contain no interior NUL bytes.
 pub struct CString {
     pub ptr: u64,
@@ -38,9 +43,17 @@ pub struct CStr {
 }
 
 /// Constructs an owned NUL-terminated `CString` from an Ichor `str`.
-/// Returns `Result::Err(ffi_err_interior_nul())` if `s` contains an interior NUL byte (`0`).
+/// Returns `Result::Err(ffi_err_interior_nul())` if `s` contains an interior NUL byte (`0`),
+/// `Result::Err(ffi_err_invalid_len())` if `str_len(s) < 0`, or
+/// `Result::Err(ffi_err_out_of_memory())` if `n + 1` overflows `i64` or allocation fails.
 pub fn cstring_from_str(s: str) -> Result<CString, i64> {
     let n = str_len(s);
+    if n < 0 {
+        return Result::Err(ffi_err_invalid_len());
+    }
+    if n >= 9223372036854775807 {
+        return Result::Err(ffi_err_out_of_memory());
+    }
     let mut i = 0;
     while i < n {
         if str_byte_at(s, i) == 0 {
@@ -50,6 +63,9 @@ pub fn cstring_from_str(s: str) -> Result<CString, i64> {
     }
     let cap = n + 1;
     let p = mem_alloc(cap, 1);
+    if p == (0 as u64) {
+        return Result::Err(ffi_err_out_of_memory());
+    }
     if n > 0 {
         mem_copy_bytes(p, str_ptr(s), n);
     }
@@ -102,14 +118,18 @@ pub fn cstring_free(s: CString) {
     }
 }
 
-/// Wraps a raw `*const u8` NUL-terminated C string pointer into a `CStr` view.
-/// Returns `Option::None` if `ptr` is NULL.
-pub fn cstr_from_ptr(ptr: *const u8) -> Option<CStr> {
+/// Wraps a raw `*const u8` NUL-terminated UTF-8 C string pointer into a `CStr` view.
+/// Returns `Option::None` if `ptr` is NULL or if the bytes are not valid UTF-8.
+// SAFETY: Caller must guarantee `ptr` is either NULL or points to a valid, readable, NUL-terminated buffer.
+pub unsafe fn cstr_from_ptr(ptr: *const u8) -> Option<CStr> {
     let addr = cstr_ptr_u64(ptr);
     if addr == (0 as u64) {
         return Option::None;
     }
     let n = cstr_len(ptr);
+    if !utf8_is_valid_raw(addr, n) {
+        return Option::None;
+    }
     Option::Some(CStr { ptr: addr, len: n })
 }
 

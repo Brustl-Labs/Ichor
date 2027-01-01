@@ -1,0 +1,12 @@
+// category: unsafe-boundary
+// description: Calling unsafe std::ffi cstr_from_ptr from safe code outside an unsafe block
+// expect-error: E0402
+// expect-substring: unsafe
+
+import std::ffi;
+
+fn main() -> i64 {
+    let p = ffi_str_ptr("hello");
+    let _ = cstr_from_ptr(p);
+    return 0;
+}

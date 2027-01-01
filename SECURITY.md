@@ -125,7 +125,7 @@ Security and soundness guarantees apply across the following components of `Brus
 | **Compiler Frontend & Borrow Checker** | `crates/ichor-lexer`, `crates/ichor-parser`, `crates/ichor-typeck`, `crates/ichor-borrowck` | Rejection of use-after-free/use-after-move (`E0301`), mutable aliasing (`E0305`–`E0308`), dangling views (`E0309`–`E0311`), and unguarded `unsafe` operations (`E0401`–`E0405`); parser/lexer crash-freedom on untrusted `.ichor` input. |
 | **MIR, Codegen & Native Backends** | `crates/ichor-mir`, `crates/ichor-codegen`, `crates/ichor-driver` | Memory-safe lowering, deterministic RAII drop elaboration, valid aliasing metadata (`noalias`/`restrict`), and absence of miscompilation that breaks safe `.ichor` invariants. |
 | **Runtime & Async Executor** | `crates/ichor-driver`, runtime / executor & I/O layers | Absence of data races, use-after-free, buffer overflows, or undefined behavior in runtime scheduling, arenas, and host I/O bridges. |
-| **Standard Library** | `crates/ichor-std`, `std/` | Memory safety and bounds-checked abstractions in UTF-8, numeric parsing, formatting, collections, and allocators. |
+| **Standard Library** | `std/` (and host test oracle `crates/ichor-std`) | Memory safety and bounds-checked abstractions in UTF-8, numeric parsing, formatting, collections, FFI, and allocators. |
 | **Package & Capability Verifier** | `crates/ichor-manifest`, `crates/ichor-cli` (`ichor audit`) | Enforcement of default-deny, non-inheriting third-party package capabilities (`E0501`–`E0503`) and lockfile integrity. |
 
 Out of scope for security advisories:
