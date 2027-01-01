@@ -465,3 +465,222 @@ fn main() {
         diags
     );
 }
+
+#[test]
+fn a3_local_fnptr_fails_unhandled_rejected_and_handled_accepted() {
+    let unhandled_src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let f = fallible
+    let _x = f()
+}
+"#;
+    let diags = check_source(unhandled_src)
+        .expect_err("expected A3 unhandled local FnPtr fails call to fail check");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E0245" && d.message.contains("MyErr")),
+        "expected E0245 naming MyErr for local FnPtr call, got: {:?}",
+        diags
+    );
+
+    let handled_propagate_src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn caller() -> i64 fails MyErr {
+    let f = fallible
+    f()?
+}
+
+fn main() {
+    let _v = try {
+        let f = fallible
+        f()?
+    } catch (_e) {
+        -1
+    }
+}
+"#;
+    check_source(handled_propagate_src)
+        .expect("expected handled local FnPtr calls with ? and try/catch to pass");
+}
+
+#[test]
+fn a4_callexpr_fnptr_fails_unhandled_control() {
+    let src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let f = fallible
+    let _x = (f)()
+}
+"#;
+    let diags = check_source(src)
+        .expect_err("expected A4 control (f)() unhandled fails call to fail check");
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E0245" && d.message.contains("MyErr")),
+        "expected E0245 naming MyErr for (f)() control call, got: {:?}",
+        diags
+    );
+}
+
+#[test]
+fn a7_closure_param_fnptr_fails_unhandled_rejected_and_handled_accepted() {
+    let unhandled_src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let f = fallible
+    let run = |cb| {
+        let _x = cb()
+        0
+    }
+    let _r = run(f)
+}
+"#;
+    let diags = check_source(unhandled_src)
+        .expect_err("expected A7 unhandled closure-captured/param FnPtr fails call to fail check");
+    assert!(
+        diags.iter().any(|d| d.code == "E0245" || d.code == "E0226"),
+        "expected E0245 or E0226 for closure param FnPtr fails call, got: {:?}",
+        diags
+    );
+
+    let closure_local_unhandled_src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let c = || {
+        let f = fallible
+        f()
+    }
+    let _r = c()
+}
+"#;
+    let diags_cap = check_source(closure_local_unhandled_src)
+        .expect_err("expected local FnPtr fails call inside closure to fail check");
+    assert!(
+        diags_cap
+            .iter()
+            .any(|d| d.code == "E0245" && d.message.contains("MyErr")),
+        "expected E0245 naming MyErr for FnPtr call in closure, got: {:?}",
+        diags_cap
+    );
+
+    let handled_src = r#"
+struct MyErr { code: i64 }
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let c = || -> i64 {
+        let f = fallible
+        try {
+            f()?
+        } catch (_e) {
+            -1
+        }
+    }
+    let _r = c()
+}
+"#;
+    check_source(handled_src)
+        .expect("expected closure handling local FnPtr fails call via try/catch to pass");
+}
+
+#[test]
+fn a1_a2_a5_closure_return_type_mismatch_rejected_and_valid_closures_accepted() {
+    // A1: mismatched closure return in typed let binding
+    let a1_src = r#"
+fn main() {
+    let _f: fn(i64) -> i64 = |x| true
+}
+"#;
+    let a1_diags = check_source(a1_src)
+        .expect_err("expected A1 mismatched closure return in let binding to fail check");
+    assert!(
+        a1_diags.iter().any(|d| d.code == "E0203"),
+        "expected E0203 for A1 closure return mismatch in let binding, got: {:?}",
+        a1_diags
+    );
+
+    // A2: mismatched closure return in function call argument
+    let a2_src = r#"
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() {
+    let _r = apply(|x| true, 1)
+}
+"#;
+    let a2_diags = check_source(a2_src)
+        .expect_err("expected A2 mismatched closure return in call arg to fail check");
+    assert!(
+        a2_diags
+            .iter()
+            .any(|d| d.code == "E0203" || d.code == "E0226"),
+        "expected E0203 or E0226 for A2 closure return mismatch, got: {:?}",
+        a2_diags
+    );
+
+    // A5: unit-returning closure block where i64 is expected
+    let a5_src = r#"
+fn main() {
+    let _f: fn(i64) -> i64 = |x| {
+        let _y = x + 1
+    }
+}
+"#;
+    let a5_diags = check_source(a5_src)
+        .expect_err("expected A5 unit-returning closure block to fail check");
+    assert!(
+        a5_diags.iter().any(|d| d.code == "E0203"),
+        "expected E0203 for A5 unit-to-i64 closure return mismatch, got: {:?}",
+        a5_diags
+    );
+
+    // Valid closures and diverging closure body must pass
+    let valid_src = r#"
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() {
+    let f: fn(i64) -> i64 = |x| x + 1
+    let g: fn(i64) -> i64 = |x| {
+        return x + 2
+    }
+    let _a = f(1)
+    let _b = g(2)
+    let _c = apply(|x| x * 3, 4)
+}
+"#;
+    check_source(valid_src).expect("expected valid and diverging closures to pass check");
+}
