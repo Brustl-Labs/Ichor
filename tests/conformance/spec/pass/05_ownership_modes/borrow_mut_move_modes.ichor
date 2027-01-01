@@ -5,8 +5,8 @@ struct Account {
     balance: i64,
 }
 
-// Borrow-by-default parameter: no lifetime annotation, no hidden clone
-fn summary(acc: Account) -> str {
+// Explicit immutable view borrow: no lifetime annotation, no hidden clone
+fn summary(acc: view Account) -> str {
     "Account #{acc.id}: {acc.balance}"
 }
 
@@ -30,7 +30,7 @@ fn richer(a: view Account, b: view Account) -> view i64 {
 
 fn main() {
     let mut acc = Account { id: 1, balance: 100 }
-    let s = summary(acc)
+    let s = summary(&acc)
     deposit(mut acc, 250)
     let final_bal = close_account(move acc)
 }

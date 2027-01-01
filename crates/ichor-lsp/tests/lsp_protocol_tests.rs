@@ -1,6 +1,45 @@
+use std::ffi::OsString;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static ICHOR_STD_PATH_LOCK: RwLock<()> = RwLock::new(());
+
+fn read_std_path_guard() -> RwLockReadGuard<'static, ()> {
+    ICHOR_STD_PATH_LOCK
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct ScopedStdPathEnv {
+    previous: Option<OsString>,
+    _guard: RwLockWriteGuard<'static, ()>,
+}
+
+impl ScopedStdPathEnv {
+    fn set(path: &Path) -> Self {
+        let guard = ICHOR_STD_PATH_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("ICHOR_STD_PATH");
+        std::env::set_var("ICHOR_STD_PATH", path);
+        Self {
+            previous,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for ScopedStdPathEnv {
+    fn drop(&mut self) {
+        if let Some(prev) = self.previous.take() {
+            std::env::set_var("ICHOR_STD_PATH", prev);
+        } else {
+            std::env::remove_var("ICHOR_STD_PATH");
+        }
+    }
+}
 
 use ichor_lsp::protocol::*;
 use ichor_lsp::text::path_to_uri;
@@ -469,7 +508,7 @@ fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     let main_uri = path_to_uri(&main_path);
 
     // Point ICHOR_STD_PATH to ext_dir so `import ext_mod;` resolves outside workspace root
-    std::env::set_var("ICHOR_STD_PATH", &ext_dir);
+    let _std_path_env = ScopedStdPathEnv::set(&ext_dir);
 
     let mut server = LspServer::new();
     unwrap_ok(server.handle_message(req(1, "initialize", json!({ "rootUri": path_to_uri(&ws_dir) }))));
@@ -525,13 +564,14 @@ fn prepare_rename_and_rename_reject_invalid_identifiers_and_external_symbols() {
     )));
     assert_eq!(kw_err.code, ERR_INVALID_PARAMS);
 
-    std::env::remove_var("ICHOR_STD_PATH");
+    drop(_std_path_env);
     let _ = std::fs::remove_dir_all(&ws_dir);
     let _ = std::fs::remove_dir_all(&ext_dir);
 }
 
 #[test]
 fn code_actions_provide_quickfixes_for_mutability_and_imports() {
+    let _std_path_guard = read_std_path_guard();
     let dir = make_temp_dir("code_actions");
     let helper_path = dir.join("helper.ichor");
     let main_path = dir.join("main.ichor");
@@ -589,6 +629,7 @@ fn main() {
 
 #[test]
 fn completion_supports_import_paths_and_scope_suggestions() {
+    let _std_path_guard = read_std_path_guard();
     let dir = make_temp_dir("import_comp");
     let sub = dir.join("utils");
     std::fs::create_dir_all(&sub).unwrap();
@@ -756,6 +797,7 @@ fn document_formatting_provider_formats_document_idempotently() {
 
 #[test]
 fn task_cli_opens_cleanly_and_supports_document_symbols_hover_and_definition() {
+    let _std_path_guard = read_std_path_guard();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -910,6 +952,7 @@ fn task_cli_opens_cleanly_and_supports_document_symbols_hover_and_definition() {
 
 #[test]
 fn mod_ichor_directory_and_ichor_toml_path_dependencies_resolve_cleanly() {
+    let _std_path_guard = read_std_path_guard();
     let root = make_temp_dir("manifest_and_mod");
     let dep_dir = root.join("mylib");
     let app_dir = root.join("myapp");

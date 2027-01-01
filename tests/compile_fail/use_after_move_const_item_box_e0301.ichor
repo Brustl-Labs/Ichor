@@ -1,0 +1,16 @@
+// category: use-after-free
+// description: A const item in the file must not disable Box<i64> move checking
+// expect-error: E0301
+
+const FLAG: i64 = 1;
+
+fn take(b: Box<i64>) -> i64 {
+    return *b;
+}
+
+fn main() {
+    let b = box_new(42);
+    let x = take(b);
+    let y = take(b);
+    println_i64(x + y + FLAG);
+}

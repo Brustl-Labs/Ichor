@@ -1,0 +1,20 @@
+// category: use-after-free
+// description: A const item in the file must not disable non-Copy struct move checking
+// expect-error: E0301
+
+const FLAG: i64 = 1;
+
+struct Holder {
+    b: Box<i64>,
+}
+
+fn take(h: Holder) -> i64 {
+    return *h.b;
+}
+
+fn main() {
+    let h = Holder { b: box_new(42) };
+    let x = take(h);
+    let y = take(h);
+    println_i64(x + y + FLAG);
+}

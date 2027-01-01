@@ -1,0 +1,19 @@
+// category: use-after-free
+// description: Calling a consuming owned-self method with a borrowed alias of the same receiver must be rejected
+// expect-error: E0301
+
+struct S {
+    b: Box<i64>,
+}
+
+impl S {
+    fn consume(self, other: &S) -> i64 {
+        return *other.b;
+    }
+}
+
+fn main() {
+    let s = S { b: box_new(42) };
+    let v = s.consume(&s);
+    println_i64(v);
+}
