@@ -174,8 +174,8 @@ version = "0.1.0"
 
     let diags = check_package(&dir.join("ichor.toml")).expect_err("must reject ungranted unsafe");
     assert!(
-        diags.iter().any(|d| d.code == "E0501"),
-        "expected E0501, got: {:?}",
+        diags.iter().any(|d| d.code == "E0506"),
+        "expected E0506, got: {:?}",
         diags
     );
 
@@ -227,8 +227,8 @@ ffi_dep = { path = "deps/ffi_dep", unsafe = true }
 
     let diags = check_package(&dir.join("ichor.toml")).expect_err("must reject ungranted FFI");
     assert!(
-        diags.iter().any(|d| d.code == "E0502"),
-        "expected E0502, got: {:?}",
+        diags.iter().any(|d| d.code == "E0507"),
+        "expected E0507, got: {:?}",
         diags
     );
     let rendered = render_diagnostics("ichor.toml", "", &diags);
@@ -352,7 +352,7 @@ dep_b = { path = "deps/dep_b" }
     let diags = check_package(&dir.join("ichor.toml"))
         .expect_err("ungranted sibling dep_b must be rejected");
     assert_eq!(diags.len(), 1);
-    assert_eq!(diags[0].code, "E0501");
+    assert_eq!(diags[0].code, "E0506");
     let rendered = render_diagnostics("ichor.toml", "", &diags);
     assert!(rendered.contains("dep_b"));
     assert!(rendered.contains("deps/dep_b/src/lib.ichor:1:"));
@@ -413,8 +413,8 @@ dep_c = { path = "../dep_c", unsafe = true }
     let diags = check_package(&dir.join("ichor.toml"))
         .expect_err("transitive dep_c must NOT inherit unsafe from dep_a");
     assert!(
-        diags.iter().any(|d| d.code == "E0501"),
-        "expected E0501, got: {:?}",
+        diags.iter().any(|d| d.code == "E0506"),
+        "expected E0506, got: {:?}",
         diags
     );
     let rendered = render_diagnostics("ichor.toml", "", &diags);
@@ -567,8 +567,8 @@ fn bypass_fn() -> i64 {
     );
     let check_diags2 =
         check_package(&dir.join("ichor.toml")).expect_err("local bypass must fail capability checks");
-    assert!(check_diags2.iter().any(|d| d.code == "E0501"), "{:?}", check_diags2);
-    assert!(check_diags2.iter().any(|d| d.code == "E0502"), "{:?}", check_diags2);
+    assert!(check_diags2.iter().any(|d| d.code == "E0506"), "{:?}", check_diags2);
+    assert!(check_diags2.iter().any(|d| d.code == "E0507"), "{:?}", check_diags2);
     assert!(check_diags2.iter().any(|d| d.code == "E0503"), "{:?}", check_diags2);
 
     let _ = fs::remove_dir_all(&dir);
@@ -837,12 +837,12 @@ evil = { path = "../evil_spoof" }
     assert!(legit_owner.granted.allow_unsafe);
     assert!(legit_owner.granted.allow_ffi);
 
-    // Both check and build must reject `evil_spoof` with E0501.
+    // Both check and build must reject `evil_spoof` with E0506.
     let diags = check_package(&dir.join("ichor.toml"))
         .expect_err("colliding transitive dep must not inherit direct dep grants");
     assert!(
-        diags.iter().any(|d| d.code == "E0501"),
-        "expected E0501, got: {:?}",
+        diags.iter().any(|d| d.code == "E0506"),
+        "expected E0506, got: {:?}",
         diags
     );
     let rendered = render_diagnostics("ichor.toml", "", &diags);
@@ -914,9 +914,9 @@ unsafe = true
 
     let diags = check_package(&dir.join("ichor.toml"))
         .expect_err("ambiguous name-based grant must not be inherited by colliding transitive deps");
-    let e0501_count = diags.iter().filter(|d| d.code == "E0501").count();
+    let e0506_count = diags.iter().filter(|d| d.code == "E0506").count();
     assert_eq!(
-        e0501_count, 2,
+        e0506_count, 2,
         "both colliding transitive deps must be denied unsafe, got: {:?}",
         diags
     );
@@ -1009,8 +1009,8 @@ fn unowned_non_std_file_fails_closed_under_default_deny() {
     let check_diags = check_package(&app_dir.join("ichor.toml"))
         .expect_err("unowned non-std file using unsafe must fail closed in ichor check");
     assert!(
-        check_diags.iter().any(|d| d.code == "E0501"),
-        "expected E0501 for unowned file, got: {:?}",
+        check_diags.iter().any(|d| d.code == "E0506"),
+        "expected E0506 for unowned file, got: {:?}",
         check_diags
     );
 
@@ -1025,8 +1025,8 @@ fn unowned_non_std_file_fails_closed_under_default_deny() {
     let build_diags = compile_package(&app_dir.join("ichor.toml"), &opts)
         .expect_err("unowned non-std file using unsafe must fail closed in ichor build");
     assert!(
-        build_diags.iter().any(|d| d.code == "E0501"),
-        "expected E0501 in compile_package for unowned file, got: {:?}",
+        build_diags.iter().any(|d| d.code == "E0506"),
+        "expected E0506 in compile_package for unowned file, got: {:?}",
         build_diags
     );
 

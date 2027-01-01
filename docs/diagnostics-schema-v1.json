@@ -121,7 +121,7 @@
         },
         "category": {
           "type": "string",
-          "enum": ["lexer", "parser", "resolution", "type", "ownership", "effect", "codegen", "io"]
+          "enum": ["lexer", "parser", "resolution", "type", "ownership", "effect", "codegen", "io", "lint"]
         },
         "severity": {
           "type": "string",

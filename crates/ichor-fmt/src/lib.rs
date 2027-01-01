@@ -3,10 +3,10 @@ pub mod cst;
 pub mod diff;
 pub mod formatter;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ichor_span::{span_to_source_pos, Diagnostic, DiagnosticFix, FixApplicability, Span};
-use serde::Serialize;
+use ichor_span::{render_json_with_ok, Diagnostic, DiagnosticFix, FixApplicability, Span};
 
 pub use config::{
     find_config_file, FormatConfig, CONFIG_FILENAME, DEFAULT_INDENT_WIDTH, DEFAULT_MAX_WIDTH,
@@ -23,44 +23,6 @@ pub struct FileFormatOutcome {
     pub original: String,
     pub formatted: String,
     pub diff: String,
-}
-
-/// Structured JSON diagnostic emitted by `ichor fmt --check --format json`.
-#[derive(Debug, Clone, Serialize)]
-pub struct FormatJsonSpan {
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub start_line: usize,
-    pub start_col: usize,
-    pub end_line: usize,
-    pub end_col: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FormatJsonFix {
-    pub message: String,
-    pub span: FormatJsonSpan,
-    pub replacement: String,
-    pub applicability: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FormatJsonDiagnostic {
-    pub code: &'static str,
-    pub code_name: &'static str,
-    pub severity: &'static str,
-    pub file: String,
-    pub span: FormatJsonSpan,
-    pub message: String,
-    pub fix: FormatJsonFix,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FormatCheckJsonReport {
-    pub ok: bool,
-    pub checked_files: usize,
-    pub unformatted_files: Vec<String>,
-    pub diagnostics: Vec<FormatJsonDiagnostic>,
 }
 
 /// Checks whether `source` is already canonically formatted using default config and returns the outcome.
@@ -110,51 +72,20 @@ pub fn unformatted_diagnostic(outcome: &FileFormatOutcome) -> Diagnostic {
     )
 }
 
-/// Renders `ichor fmt --check --format json` output for a batch of file outcomes.
+/// Renders `ichor fmt --check --format json` output in the shared v1 diagnostics JSON schema.
 pub fn render_check_json(outcomes: &[FileFormatOutcome]) -> String {
-    let mut unformatted_files = Vec::new();
+    let mut sources = HashMap::with_capacity(outcomes.len());
     let mut diagnostics = Vec::new();
 
     for outcome in outcomes {
         if outcome.changed {
-            unformatted_files.push(outcome.path.clone());
-            let full_span = Span::new(0, outcome.original.len());
-            let pos = span_to_source_pos(&outcome.original, full_span);
-            let span_json = FormatJsonSpan {
-                start_byte: pos.start_byte,
-                end_byte: pos.end_byte,
-                start_line: pos.start_line,
-                start_col: pos.start_col,
-                end_line: pos.end_line,
-                end_col: pos.end_col,
-            };
-            diagnostics.push(FormatJsonDiagnostic {
-                code: "W0790",
-                code_name: "unformatted_file",
-                severity: "warning",
-                file: outcome.path.clone(),
-                span: span_json.clone(),
-                message: format!(
-                    "file `{}` is not formatted according to canonical `ichor fmt` style",
-                    outcome.path
-                ),
-                fix: FormatJsonFix {
-                    message: "format file with `ichor fmt`".to_string(),
-                    span: span_json,
-                    replacement: outcome.formatted.clone(),
-                    applicability: FixApplicability::MachineApplicable.as_str(),
-                },
-            });
+            sources.insert(outcome.path.clone(), outcome.original.clone());
+            diagnostics.push(unformatted_diagnostic(outcome));
         }
     }
 
-    let report = FormatCheckJsonReport {
-        ok: unformatted_files.is_empty(),
-        checked_files: outcomes.len(),
-        unformatted_files,
-        diagnostics,
-    };
-    serde_json::to_string_pretty(&report).expect("JSON serialization cannot fail") + "\n"
+    let ok = diagnostics.is_empty();
+    render_json_with_ok(&sources, "<input>", &diagnostics, ok)
 }
 
 /// Recursively discovers `.ichor` source files under the given paths in deterministic sorted order.
@@ -301,10 +232,58 @@ fn   add( a:i64,b : i64 )->i64{
 
         let json_str = render_check_json(&[outcome]);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["schema_version"], ichor_span::DIAGNOSTIC_SCHEMA_VERSION);
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["diagnostics"][0]["code"], "W0790");
-        assert_eq!(parsed["diagnostics"][0]["file"], "demo.ichor");
-        assert!(parsed["diagnostics"][0]["fix"]["replacement"].is_string());
+        assert_eq!(parsed["diagnostics"][0]["code_name"], "unformatted_file");
+        assert_eq!(parsed["diagnostics"][0]["code_id"], 790);
+        assert_eq!(parsed["diagnostics"][0]["category"], "lint");
+        assert_eq!(parsed["diagnostics"][0]["spans"][0]["file"], "demo.ichor");
+        assert_eq!(parsed["diagnostics"][0]["spans"][0]["is_primary"], true);
+        assert!(parsed["diagnostics"][0]["notes"].is_array());
+        assert!(parsed["diagnostics"][0]["fixes"][0]["replacement"].is_string());
+    }
+
+    #[test]
+    fn formatter_preserves_screaming_snake_comparisons_nested_generics_raw_ptrs_and_multiline_closures() {
+        let src = r#"const MAX_SIZE: i64 = 100;
+const MIN_SIZE: i64 = 0;
+
+fn check_bounds(p: *const *mut i64, nested: Vec<Option<Box<i64>>>) -> bool {
+    let _ = p;
+    let _ = nested;
+    let in_range = MAX_SIZE < 10 && MIN_SIZE > 0;
+    let f = {
+        |x|
+        x + 1
+    };
+    let _ = f;
+    return in_range;
+}
+"#;
+        let once = format_source(src).expect("format once");
+        let twice = format_source(&once).expect("format twice");
+        assert_eq!(once, twice, "must be strictly idempotent");
+        assert!(
+            once.contains("MAX_SIZE < 10 && MIN_SIZE > 0"),
+            "SCREAMING_SNAKE_CASE comparison corrupted:\n{}",
+            once
+        );
+        assert!(
+            once.contains("Vec<Option<Box<i64>>>"),
+            "3-level nested generic corrupted:\n{}",
+            once
+        );
+        assert!(
+            once.contains("p: *const *mut i64"),
+            "*const *mut pointer spacing corrupted:\n{}",
+            once
+        );
+        assert!(
+            once.contains("        |x|\n"),
+            "multiline closure parameter spacing corrupted:\n{}",
+            once
+        );
     }
 
     #[test]

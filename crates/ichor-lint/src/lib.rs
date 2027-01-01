@@ -13,7 +13,7 @@ use ichor_span::{collect_and_sort, Diagnostic, Span, DEFAULT_MAX_ERRORS_PER_FILE
 pub use cache::{LintCache, LintCacheStats, LINT_CACHE_FILENAME};
 pub use config::{LintConfig, LintGroup, RuleLevel, LINT_CONFIG_FILENAME};
 pub use fix::{apply_fixes_validated, validate_source_in_memory, FixOutcome, SkippedFix};
-pub use report::{render_lint_json, JsonFix, JsonLintDiagnostic, JsonLintReport, JsonSpan};
+pub use report::{render_lint_json, render_lint_stats_summary};
 pub use rules::{lookup_rule, LintRuleMeta, BUILTIN_LINT_RULES};
 
 /// Options controlling a lint run.
@@ -374,14 +374,21 @@ fn second_fn() {
         let res = lint_source("demo.ichor", src, &LintConfig::default(), None, &LintOptions::default());
         let mut sources = HashMap::new();
         sources.insert("demo.ichor".to_string(), src.to_string());
-        let json_str = render_lint_json(&sources, &res.diagnostics, 0, &[], res.cache_stats);
+        let json_str = render_lint_json(&sources, &res.diagnostics);
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["schema_version"], ichor_span::DIAGNOSTIC_SCHEMA_VERSION);
+        assert_eq!(parsed["ok"], true);
         let d = &parsed["diagnostics"][0];
         assert_eq!(d["code"], "W0730");
+        assert_eq!(d["code_name"], "unused_variable");
+        assert_eq!(d["code_id"], 730);
+        assert_eq!(d["category"], "lint");
         assert_eq!(d["severity"], "warning");
-        assert_eq!(d["file"], "demo.ichor");
+        assert_eq!(d["spans"][0]["file"], "demo.ichor");
+        assert_eq!(d["spans"][0]["is_primary"], true);
         assert!(d["message"].as_str().unwrap().contains("unused"));
-        assert!(d["span"]["start_line"].as_u64().unwrap() == 2);
-        assert_eq!(d["fix"]["replacement"], "_unused");
+        assert_eq!(d["spans"][0]["start_line"].as_u64().unwrap(), 2);
+        assert!(d["notes"].is_array());
+        assert_eq!(d["fixes"][0]["replacement"], "_unused");
     }
 }
