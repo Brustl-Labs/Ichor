@@ -9,6 +9,24 @@
 import compiler::buf;
 import compiler::ir;
 
+fn opt_ty_is_unsigned(ty: i64) -> bool {
+    return ty == ir_ty_u8() || ty == ir_ty_u16() || ty == ir_ty_u32() || ty == ir_ty_u64();
+}
+
+fn opt_ty_signed_bitwidth(ty: i64) -> i64 {
+    if ty == ir_ty_i8() { return 8; }
+    if ty == ir_ty_i16() { return 16; }
+    if ty == ir_ty_i32() { return 32; }
+    return 64;
+}
+
+fn opt_ty_signed_min(ty: i64) -> i64 {
+    if ty == ir_ty_i8() { return -128; }
+    if ty == ir_ty_i16() { return -32768; }
+    if ty == ir_ty_i32() { return -2147483648; }
+    return (-9223372036854775807) - 1;
+}
+
 fn opt_copy_expr_node(m: &mut IrModule, dst_id: i64, src_id: i64) {
     let k = ir_ex_kind(&*m, src_id);
     let a = ir_ex_a(&*m, src_id);
@@ -40,6 +58,11 @@ fn opt_expr_is_pure(m: &IrModule, ex_id: i64) -> bool {
         let rhs = ir_ex_c(m, ex_id);
         if op == ir_bin_div() || op == ir_bin_rem() {
             if ir_ex_kind(m, rhs) != ir_ex_const() || ir_ex_a(m, rhs) == 0 {
+                return false;
+            }
+            if ir_ex_a(m, rhs) == -1
+                && (ir_ty_is_signed(ir_ex_ty(m, ex_id)) != 0 || ir_ty_is_signed(ir_ex_ty(m, lhs)) != 0)
+            {
                 return false;
             }
         }
@@ -217,11 +240,20 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         if bk == ir_ex_const() {
             let bv = ir_ex_a(&*m, b);
             if a == ir_un_neg() {
-                // Guard against i64::MIN overflow
-                let min_i64 = (-9223372036854775807) - 1;
-                if bv != min_i64 {
-                    ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0 - bv, 0, 0, ty);
-                    return changes + 1;
+                let bty = ir_ex_ty(&*m, b);
+                if !ir_ty_is_float(ty) && !ir_ty_is_float(bty)
+                    && !opt_ty_is_unsigned(ty) && !opt_ty_is_unsigned(bty)
+                {
+                    // Guard against i64::MIN overflow and narrow-int overflow
+                    let min_i64 = (-9223372036854775807) - 1;
+                    if bv != min_i64 && opt_fold_cast_const(bv, bty) == bv {
+                        let neg_val = 0 - bv;
+                        let masked = opt_fold_cast_const(neg_val, ty);
+                        if ty == ir_ty_i64() || masked == neg_val {
+                            ir_set_ex(&mut *m, ex_id, ir_ex_const(), masked, 0, 0, ty);
+                            return changes + 1;
+                        }
+                    }
                 }
             } else if a == ir_un_not() {
                 let mut res = 0;
@@ -244,36 +276,57 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         let rk = ir_ex_kind(&*m, c);
         let lv = ir_ex_a(&*m, b);
         let rv = ir_ex_a(&*m, c);
+        let lty = ir_ex_ty(&*m, b);
+        let rty = ir_ex_ty(&*m, c);
+        let is_float_op = ir_ty_is_float(lty) || ir_ty_is_float(rty) || ir_ty_is_float(ty);
 
-        // Constant folding when both operands are integer constants
-        if lk == ir_ex_const() && rk == ir_ex_const() {
+        // Constant folding when both operands are non-float, non-unsigned integer/bool constants
+        if lk == ir_ex_const() && rk == ir_ex_const()
+            && !is_float_op
+            && !opt_ty_is_unsigned(lty) && !opt_ty_is_unsigned(rty) && !opt_ty_is_unsigned(ty)
+            && opt_fold_cast_const(lv, lty) == lv && opt_fold_cast_const(rv, rty) == rv
+        {
             let mut folded = 1;
             let mut res = 0;
+            let mut is_cmp = 0;
             if a == ir_bin_add() { res = lv + rv; }
             else if a == ir_bin_sub() { res = lv - rv; }
             else if a == ir_bin_mul() { res = lv * rv; }
             else if a == ir_bin_div() {
-                let min_i64 = (-9223372036854775807) - 1;
-                if rv == 0 || (lv == min_i64 && rv == -1) { folded = 0; }
+                let min_val = opt_ty_signed_min(lty);
+                if rv == 0 || (lv == min_val && rv == -1) { folded = 0; }
                 else { res = lv / rv; }
             } else if a == ir_bin_rem() {
-                let min_i64 = (-9223372036854775807) - 1;
-                if rv == 0 || (lv == min_i64 && rv == -1) { folded = 0; }
+                let min_val = opt_ty_signed_min(lty);
+                if rv == 0 || (lv == min_val && rv == -1) { folded = 0; }
                 else { res = lv % rv; }
             } else if a == ir_bin_bitand() { res = lv & rv; }
             else if a == ir_bin_bitor() { res = lv | rv; }
             else if a == ir_bin_bitxor() { res = lv ^ rv; }
             else if a == ir_bin_shl() {
-                if rv >= 0 && rv < 64 { res = lv << rv; } else { folded = 0; }
+                let bw = opt_ty_signed_bitwidth(ty);
+                if rv >= 0 && rv < bw { res = lv << rv; } else { folded = 0; }
             } else if a == ir_bin_shr() {
-                if rv >= 0 && rv < 64 { res = lv >> rv; } else { folded = 0; }
-            } else if a == ir_bin_eq() { if lv == rv { res = 1; } else { res = 0; } }
-            else if a == ir_bin_ne() { if lv != rv { res = 1; } else { res = 0; } }
-            else if a == ir_bin_lt() { if lv < rv { res = 1; } else { res = 0; } }
-            else if a == ir_bin_le() { if lv <= rv { res = 1; } else { res = 0; } }
-            else if a == ir_bin_gt() { if lv > rv { res = 1; } else { res = 0; } }
-            else if a == ir_bin_ge() { if lv >= rv { res = 1; } else { res = 0; } }
+                let bw = opt_ty_signed_bitwidth(ty);
+                if rv >= 0 && rv < bw { res = lv >> rv; } else { folded = 0; }
+            } else if a == ir_bin_eq() { is_cmp = 1; if lv == rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_ne() { is_cmp = 1; if lv != rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_lt() { is_cmp = 1; if lv < rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_le() { is_cmp = 1; if lv <= rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_gt() { is_cmp = 1; if lv > rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_ge() { is_cmp = 1; if lv >= rv { res = 1; } else { res = 0; } }
             else { folded = 0; }
+
+            if folded != 0 {
+                if is_cmp == 0 {
+                    let masked = opt_fold_cast_const(res, ty);
+                    if ty != ir_ty_i64() && masked != res {
+                        folded = 0;
+                    } else {
+                        res = masked;
+                    }
+                }
+            }
 
             if folded != 0 {
                 ir_set_ex(&mut *m, ex_id, ir_ex_const(), res, 0, 0, ty);
@@ -282,7 +335,7 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         }
 
         // Algebraic simplifications with RHS constant
-        if rk == ir_ex_const() {
+        if rk == ir_ex_const() && !is_float_op {
             if (a == ir_bin_add() || a == ir_bin_sub() || a == ir_bin_bitor()
                 || a == ir_bin_bitxor() || a == ir_bin_shl() || a == ir_bin_shr()) && rv == 0
             {
@@ -309,7 +362,7 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         }
 
         // Algebraic simplifications with LHS constant
-        if lk == ir_ex_const() {
+        if lk == ir_ex_const() && !is_float_op {
             if (a == ir_bin_add() || a == ir_bin_bitor() || a == ir_bin_bitxor()) && lv == 0 {
                 opt_copy_expr_node(&mut *m, ex_id, c);
                 return changes + 1;
@@ -333,7 +386,7 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         }
 
         // Same-local algebraic identities: x - x == 0, x ^ x == 0, x == x -> 1, x != x -> 0
-        if lk == ir_ex_local() && rk == ir_ex_local() && lv == rv {
+        if lk == ir_ex_local() && rk == ir_ex_local() && lv == rv && !is_float_op {
             if a == ir_bin_sub() || a == ir_bin_bitxor() {
                 ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0, 0, 0, ty);
                 return changes + 1;
@@ -352,7 +405,7 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
 
     if k == ir_ex_cast() {
         changes += opt_fold_expr(&mut *m, fidx, a, &mut *env_kind, &mut *env_val);
-        if b == c {
+        if b == c && (b == ir_ty_i64() || b == ir_ty_u64() || b == ir_ty_f32() || b == ir_ty_f64() || b == ir_ty_ptr()) {
             opt_copy_expr_node(&mut *m, ex_id, a);
             return changes + 1;
         }
@@ -377,6 +430,15 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
             }
             return changes + 1;
         }
+        // Collect locals written inside either branch to invalidate in parent env
+        let mut written = ib_new();
+        let mut wi = 0;
+        while wi < env_kind.len {
+            ib_push(&mut written, 0);
+            wi += 1;
+        }
+        opt_collect_written_expr(&*m, b, &mut written);
+        opt_collect_written_expr(&*m, c, &mut written);
         // Fold branches conservatively without leaking mutations across branches
         let mut ek_t = ib_new();
         let mut ev_t = ib_new();
@@ -398,6 +460,8 @@ fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf,
         ib_free(ev_t);
         ib_free(ek_e);
         ib_free(ev_e);
+        opt_env_invalidate_written(&mut *env_kind, &mut *env_val, &written);
+        ib_free(written);
         return changes;
     }
 

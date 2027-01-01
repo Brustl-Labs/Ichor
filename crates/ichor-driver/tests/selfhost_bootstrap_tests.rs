@@ -2297,4 +2297,551 @@ if(!WebAssembly.validate(b))process.exit(2);
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_stage1_opt_branch_invalidation_type_guards_and_div_trap_parity() {
+    let dir = fresh_temp_dir("stage1_opt_soundness");
+    let stage1 = cached_stage1();
+
+    // 1. Branch invalidation (if-expression, short-circuit && and ||) + narrow/unsigned int parity
+    //    Stage 1 ichorc must produce identical runtime output at --opt=0 and --opt=2 on both
+    //    native ELF64 and WebAssembly.
+    let parity_src = dir.join("opt_soundness_parity.ichor");
+    fs::write(
+        &parity_src,
+        r#"
+fn test_if_expr_mut(flag: bool) -> i64 {
+    let mut x = 10;
+    let r = if flag {
+        x = 20;
+        1
+    } else {
+        2
+    };
+    return x + r;
+}
+
+fn test_if_expr_else_mut(flag: bool) -> i64 {
+    let mut x = 10;
+    let r = if flag {
+        2
+    } else {
+        x = 20;
+        1
+    };
+    return x + r;
+}
+
+fn test_and_mut(flag: bool, inner: bool) -> i64 {
+    let mut x = 10;
+    let ok = flag && (if inner {
+        x = 20;
+        true
+    } else {
+        false
+    });
+    if ok {
+        return x + 1;
+    }
+    return x;
+}
+
+fn test_or_mut(flag: bool, inner: bool) -> i64 {
+    let mut x = 10;
+    let ok = flag || (if inner {
+        x = 20;
+        true
+    } else {
+        false
+    });
+    if ok {
+        return x + 1;
+    }
+    return x;
+}
+
+fn main() -> i64 {
+    // Exact reproduction cases (must return 21, not 11)
+    println_i64(test_if_expr_mut(true));
+    println_i64(test_if_expr_mut(false));
+    println_i64(test_if_expr_else_mut(false));
+    println_i64(test_if_expr_else_mut(true));
+    println_i64(test_and_mut(true, true));
+    println_i64(test_and_mut(false, true));
+    println_i64(test_or_mut(false, true));
+    println_i64(test_or_mut(true, true));
+
+    // Narrow signed and unsigned integer constant expressions & casts
+    let i8_sum: i8 = (10 as i8) + (20 as i8);
+    let i8_ovf: i8 = (100 as i8) + (100 as i8);
+    let i8_wrap: i8 = ((100 as i8) + (100 as i8)) as i8;
+    let i8_neg_min: i8 = -(-128 as i8);
+    let i16_neg: i16 = -(5 as i16);
+    let i8_shl_ok: i8 = (1 as i8) << 2;
+    let i8_shl_wide: i8 = (1 as i8) << 8;
+    let u8_cast: u8 = (-1 as u8);
+    let u16_cast: u16 = (-1 as u16);
+    let u32_cast: u32 = (-1 as u32);
+    let u8_sum: u8 = (200 as u8) + (100 as u8);
+    let u8_cmp: bool = (255 as u8) > (1 as u8);
+    let u64_cmp: bool = (-1 as u64) > (1 as u64);
+
+    println_i64(i8_sum as i64);
+    println_i64(i8_ovf as i64);
+    println_i64(i8_wrap as i64);
+    println_i64(i8_neg_min as i64);
+    println_i64(i16_neg as i64);
+    println_i64(i8_shl_ok as i64);
+    println_i64(i8_shl_wide as i64);
+    println_i64(u8_cast as i64);
+    println_i64(u16_cast as i64);
+    println_i64(u32_cast as i64);
+    println_i64(u8_sum as i64);
+    if u8_cmp { println_i64(1); } else { println_i64(0); }
+    if u64_cmp { println_i64(1); } else { println_i64(0); }
+    return 0;
+}
+"#,
+    )
+    .expect("write opt_soundness_parity.ichor");
+
+    let run_wasm_node = |wasm_path: &Path| -> std::process::Output {
+        let js = format!(
+            r#"const fs=require('fs');const b=fs.readFileSync({:?});
+if(!WebAssembly.validate(b))process.exit(2);
+let s='';const m=new WebAssembly.Module(b);
+const i=new WebAssembly.Instance(m,{{wasi_snapshot_preview1:{{fd_write:(fd,iovs,len,nw)=>{{
+const dv=new DataView(i.exports.memory.buffer),u8=new Uint8Array(i.exports.memory.buffer);
+let tot=0;for(let k=0;k<len;k++){{const p=dv.getUint32(iovs+k*8,true),l=dv.getUint32(iovs+k*8+4,true);
+s+=Buffer.from(u8.subarray(p,p+l)).toString('utf8');tot+=l;}}dv.setUint32(nw,tot,true);return 0;}}}}}});
+i.exports._start();process.stdout.write(s);"#,
+            wasm_path.to_string_lossy()
+        );
+        Command::new("node")
+            .args(["-e", &js])
+            .output_retry()
+            .expect("run wasm via node")
+    };
+
+    let elf_o0 = dir.join("parity_o0.elf");
+    let elf_o2 = dir.join("parity_o2.elf");
+    let wasm_o0 = dir.join("parity_o0.wasm");
+    let wasm_o2 = dir.join("parity_o2.wasm");
+
+    for (flag, opt, out) in [
+        ("--backend=native", "--opt=0", &elf_o0),
+        ("--backend=native", "--opt=2", &elf_o2),
+        ("--backend=wasm", "--opt=0", &wasm_o0),
+        ("--backend=wasm", "--opt=2", &wasm_o2),
+    ] {
+        let b = Command::new(stage1)
+            .args(["build", flag, opt])
+            .arg(&parity_src)
+            .args(["-o"])
+            .arg(out)
+            .output_retry()
+            .expect("stage1 build opt_soundness_parity");
+        assert!(
+            b.status.success(),
+            "stage1 failed building parity {} {}: {}",
+            flag,
+            opt,
+            String::from_utf8_lossy(&b.stderr)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let r0 = Command::new(&elf_o0).output_retry().expect("run elf o0");
+        let r2 = Command::new(&elf_o2).output_retry().expect("run elf o2");
+        assert!(r0.status.success(), "elf o0 failed: {:?}", r0.status);
+        assert!(r2.status.success(), "elf o2 failed: {:?}", r2.status);
+        let out0 = String::from_utf8_lossy(&r0.stdout);
+        let out2 = String::from_utf8_lossy(&r2.stdout);
+        assert_eq!(out0, out2, "ELF64 --opt=0 and --opt=2 output diverged");
+        let lines: Vec<&str> = out2.lines().collect();
+        assert_eq!(lines[0], "21", "if-expr mutation (true) must return 21");
+        assert_eq!(lines[1], "12", "if-expr mutation (false) must return 12");
+        assert_eq!(lines[2], "21", "if-expr else mutation (false) must return 21");
+        assert_eq!(lines[3], "12", "if-expr else mutation (true) must return 12");
+        assert_eq!(lines[4], "21", "short-circuit && mutation (true) must return 21");
+        assert_eq!(lines[5], "10", "short-circuit && mutation (false) must return 10");
+        assert_eq!(lines[6], "21", "short-circuit || mutation (false) must return 21");
+        assert_eq!(lines[7], "11", "short-circuit || mutation (true) must return 11");
+    }
+
+    if let Ok(node_check) = Command::new("node").arg("--version").output_retry() {
+        if node_check.status.success() {
+            let r0 = run_wasm_node(&wasm_o0);
+            let r2 = run_wasm_node(&wasm_o2);
+            assert!(
+                r0.status.success(),
+                "wasm o0 failed: {}",
+                String::from_utf8_lossy(&r0.stderr)
+            );
+            assert!(
+                r2.status.success(),
+                "wasm o2 failed: {}",
+                String::from_utf8_lossy(&r2.stderr)
+            );
+            let out0 = String::from_utf8_lossy(&r0.stdout);
+            let out2 = String::from_utf8_lossy(&r2.stdout);
+            assert_eq!(out0, out2, "Wasm --opt=0 and --opt=2 output diverged");
+            let lines: Vec<&str> = out2.lines().collect();
+            assert_eq!(lines[0], "21", "wasm if-expr mutation (true) must return 21");
+            assert_eq!(lines[4], "21", "wasm short-circuit && mutation (true) must return 21");
+            assert_eq!(lines[6], "21", "wasm short-circuit || mutation (false) must return 21");
+        }
+    }
+
+    // 2. Signed i64::MIN / -1 and i64::MIN % -1 must NOT be eliminated by DCE or `* 0`
+    let div_trap_src = dir.join("div_min_trap.ichor");
+    fs::write(
+        &div_trap_src,
+        r#"
+fn trigger_div(v: i64) -> i64 {
+    let dead = v / -1;
+    return (v / -1) * 0;
+}
+fn main() -> i64 {
+    let min_i64 = (-9223372036854775807) - 1;
+    println_i64(trigger_div(min_i64));
+    return 0;
+}
+"#,
+    )
+    .expect("write div_min_trap.ichor");
+
+    let rem_trap_src = dir.join("rem_min_trap.ichor");
+    fs::write(
+        &rem_trap_src,
+        r#"
+fn trigger_rem(v: i64) -> i64 {
+    let dead = v % -1;
+    return (v % -1) * 0;
+}
+fn main() -> i64 {
+    let min_i64 = (-9223372036854775807) - 1;
+    println_i64(trigger_rem(min_i64));
+    return 0;
+}
+"#,
+    )
+    .expect("write rem_min_trap.ichor");
+
+    for (name, src, wasm_must_trap) in [
+        ("div_min", &div_trap_src, true),
+        ("rem_min", &rem_trap_src, false),
+    ] {
+        let t_elf_o0 = dir.join(format!("{}_o0.elf", name));
+        let t_elf_o2 = dir.join(format!("{}_o2.elf", name));
+        let t_wasm_o0 = dir.join(format!("{}_o0.wasm", name));
+        let t_wasm_o2 = dir.join(format!("{}_o2.wasm", name));
+
+        for (flag, opt, out) in [
+            ("--backend=native", "--opt=0", &t_elf_o0),
+            ("--backend=native", "--opt=2", &t_elf_o2),
+            ("--backend=wasm", "--opt=0", &t_wasm_o0),
+            ("--backend=wasm", "--opt=2", &t_wasm_o2),
+        ] {
+            let b = Command::new(stage1)
+                .args(["build", flag, opt])
+                .arg(src)
+                .args(["-o"])
+                .arg(out)
+                .output_retry()
+                .expect("stage1 build trap test");
+            assert!(
+                b.status.success(),
+                "stage1 failed building {} {} {}: {}",
+                name,
+                flag,
+                opt,
+                String::from_utf8_lossy(&b.stderr)
+            );
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let r0 = Command::new(&t_elf_o0).output_retry().expect("run trap elf o0");
+            let r2 = Command::new(&t_elf_o2).output_retry().expect("run trap elf o2");
+            assert!(!r0.status.success(), "ELF64 {} --opt=0 must trap", name);
+            assert!(
+                !r2.status.success(),
+                "ELF64 {} --opt=2 must preserve trap (not eliminated by DCE or * 0)",
+                name
+            );
+        }
+
+        if let Ok(node_check) = Command::new("node").arg("--version").output_retry() {
+            if node_check.status.success() {
+                let r0 = run_wasm_node(&t_wasm_o0);
+                let r2 = run_wasm_node(&t_wasm_o2);
+                assert_eq!(
+                    r0.status.success(),
+                    r2.status.success(),
+                    "Wasm {} --opt=0 and --opt=2 trap behavior must match",
+                    name
+                );
+                if wasm_must_trap {
+                    assert!(
+                        !r2.status.success(),
+                        "Wasm {} --opt=2 must preserve signed division overflow trap",
+                        name
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_opt_ir_unit_float_guards_type_folding_and_purity() {
+    let root = workspace_root();
+    let dir = fresh_temp_dir("opt_ir_unit");
+    let stage1 = cached_stage1();
+
+    // 1. Direct IR-level unit test of compiler/opt.ichor verifying:
+    //    - Float (f32/f64) same-local x-x and comparisons are NEVER folded to ir_ex_const
+    //    - i64 same-local identities still fold
+    //    - Unsigned binary/unary ops are not mis-folded as signed 64-bit
+    //    - Narrow signed integer ops respect width bounds
+    //    - opt_expr_is_pure returns false for signed div/rem by -1
+    let unit_src = dir.join("opt_ir_unit.ichor");
+    let unit_bin = dir.join("opt_ir_unit_bin");
+    fs::write(
+        &unit_src,
+        r#"
+import compiler::buf;
+import compiler::ir;
+import compiler::opt;
+
+fn add_test_fn(m: &mut IrModule, nlocals: i64, blk_id: i64) -> i64 {
+    let meta_start = m.local_meta_count;
+    let mut i = 0;
+    while i < nlocals {
+        ib_push(&mut m.local_meta, ir_ty_i64());
+        ib_push(&mut m.local_meta, i * 8);
+        ib_push(&mut m.local_meta, 8);
+        ib_push(&mut m.local_meta, 0);
+        m.local_meta_count += 1;
+        i += 1;
+    }
+    let fidx = m.fn_count;
+    ib_push(&mut m.fns, 0);
+    ib_push(&mut m.fns, 0);
+    ib_push(&mut m.fns, nlocals);
+    ib_push(&mut m.fns, nlocals);
+    ib_push(&mut m.fns, ir_ty_i64());
+    ib_push(&mut m.fns, blk_id);
+    ib_push(&mut m.fns, meta_start);
+    ib_push(&mut m.fns, nlocals * 8);
+    ib_push(&mut m.fns, 0);
+    m.fn_count += 1;
+    return fidx;
+}
+
+fn mk_bin_local(m: &mut IrModule, op: i64, slot: i64, op_ty: i64, res_ty: i64) -> i64 {
+    let l = ir_add_ex(&mut *m, ir_ex_local(), slot, 0, 0, op_ty);
+    let r = ir_add_ex(&mut *m, ir_ex_local(), slot, 0, 0, op_ty);
+    return ir_add_ex(&mut *m, ir_ex_binary(), op, l, r, res_ty);
+}
+
+fn mk_bin_const(m: &mut IrModule, op: i64, lv: i64, rv: i64, op_ty: i64, res_ty: i64) -> i64 {
+    let l = ir_add_ex(&mut *m, ir_ex_const(), lv, 0, 0, op_ty);
+    let r = ir_add_ex(&mut *m, ir_ex_const(), rv, 0, 0, op_ty);
+    return ir_add_ex(&mut *m, ir_ex_binary(), op, l, r, res_ty);
+}
+
+fn mk_un_const(m: &mut IrModule, op: i64, v: i64, ty: i64) -> i64 {
+    let inner = ir_add_ex(&mut *m, ir_ex_const(), v, 0, 0, ty);
+    return ir_add_ex(&mut *m, ir_ex_unary(), op, inner, 0, ty);
+}
+
+fn main() -> i64 {
+    let mut m = ir_new();
+
+    // Build expressions to test under ir_optimize(&mut m, 2)
+    // Float same-local operations (slot 0 = f64, slot 1 = f32)
+    let f64_sub = mk_bin_local(&mut m, ir_bin_sub(), 0, ir_ty_f64(), ir_ty_f64());
+    let f64_eq = mk_bin_local(&mut m, ir_bin_eq(), 0, ir_ty_f64(), ir_ty_bool());
+    let f64_ne = mk_bin_local(&mut m, ir_bin_ne(), 0, ir_ty_f64(), ir_ty_bool());
+    let f64_lt = mk_bin_local(&mut m, ir_bin_lt(), 0, ir_ty_f64(), ir_ty_bool());
+    let f64_le = mk_bin_local(&mut m, ir_bin_le(), 0, ir_ty_f64(), ir_ty_bool());
+    let f64_gt = mk_bin_local(&mut m, ir_bin_gt(), 0, ir_ty_f64(), ir_ty_bool());
+    let f64_ge = mk_bin_local(&mut m, ir_bin_ge(), 0, ir_ty_f64(), ir_ty_bool());
+    let f32_eq = mk_bin_local(&mut m, ir_bin_eq(), 1, ir_ty_f32(), ir_ty_bool());
+
+    // Valid i64 same-local identities must still fold
+    let i64_sub = mk_bin_local(&mut m, ir_bin_sub(), 2, ir_ty_i64(), ir_ty_i64());
+    let i64_eq = mk_bin_local(&mut m, ir_bin_eq(), 2, ir_ty_i64(), ir_ty_bool());
+
+    // Unsigned & narrow integer folding
+    let u64_gt = mk_bin_const(&mut m, ir_bin_gt(), -1, 1, ir_ty_u64(), ir_ty_bool());
+    let u8_add = mk_bin_const(&mut m, ir_bin_add(), 200, 100, ir_ty_u8(), ir_ty_u8());
+    let i8_ok = mk_bin_const(&mut m, ir_bin_add(), 10, 20, ir_ty_i8(), ir_ty_i8());
+    let i8_ovf = mk_bin_const(&mut m, ir_bin_add(), 100, 100, ir_ty_i8(), ir_ty_i8());
+    let i8_neg_ok = mk_un_const(&mut m, ir_un_neg(), 5, ir_ty_i8());
+    let i8_neg_ovf = mk_un_const(&mut m, ir_un_neg(), -128, ir_ty_i8());
+    let u8_neg = mk_un_const(&mut m, ir_un_neg(), 5, ir_ty_u8());
+
+    // Purity checks for signed div/rem by -1
+    let d1_l = ir_add_ex(&mut m, ir_ex_local(), 2, 0, 0, ir_ty_i64());
+    let d1_r = ir_add_ex(&mut m, ir_ex_const(), -1, 0, 0, ir_ty_i64());
+    let s_div_neg1 = ir_add_ex(&mut m, ir_ex_binary(), ir_bin_div(), d1_l, d1_r, ir_ty_i64());
+
+    let r1_l = ir_add_ex(&mut m, ir_ex_local(), 2, 0, 0, ir_ty_i64());
+    let r1_r = ir_add_ex(&mut m, ir_ex_const(), -1, 0, 0, ir_ty_i64());
+    let s_rem_neg1 = ir_add_ex(&mut m, ir_ex_binary(), ir_bin_rem(), r1_l, r1_r, ir_ty_i64());
+
+    let d2_l = ir_add_ex(&mut m, ir_ex_local(), 2, 0, 0, ir_ty_i64());
+    let d2_r = ir_add_ex(&mut m, ir_ex_const(), 2, 0, 0, ir_ty_i64());
+    let s_div_two = ir_add_ex(&mut m, ir_ex_binary(), ir_bin_div(), d2_l, d2_r, ir_ty_i64());
+
+    if opt_expr_is_pure(&m, s_div_neg1) { return 1; }
+    if opt_expr_is_pure(&m, s_rem_neg1) { return 2; }
+    if !opt_expr_is_pure(&m, s_div_two) { return 3; }
+
+    // Wrap expressions in print statements so DCE keeps them alive and optimizer folds them
+    let start = m.idx_list.len;
+    let mut cnt = 0;
+    let exprs_to_keep = [
+        f64_sub, f64_eq, f64_ne, f64_lt, f64_le, f64_gt, f64_ge, f32_eq,
+        i64_sub, i64_eq, u64_gt, u8_add, i8_ok, i8_ovf, i8_neg_ok, i8_neg_ovf, u8_neg
+    ];
+    let mut idx = 0;
+    while idx < 17 {
+        let pe = ir_add_ex(&mut m, ir_ex_print(), exprs_to_keep[idx], 1, 0, ir_ty_void());
+        let st = ir_add_st(&mut m, ir_st_expr(), pe, 0, 0, 0);
+        ib_push(&mut m.idx_list, st);
+        cnt += 1;
+        idx += 1;
+    }
+    let blk = ir_add_blk(&mut m, start, cnt, -1);
+    add_test_fn(&mut m, 3, blk);
+
+    ir_optimize(&mut m, 2);
+
+    // Float expressions must remain ir_ex_binary (never folded to ir_ex_const)
+    if ir_ex_kind(&m, f64_sub) != ir_ex_binary() { return 10; }
+    if ir_ex_kind(&m, f64_eq) != ir_ex_binary() { return 11; }
+    if ir_ex_kind(&m, f64_ne) != ir_ex_binary() { return 12; }
+    if ir_ex_kind(&m, f64_lt) != ir_ex_binary() { return 13; }
+    if ir_ex_kind(&m, f64_le) != ir_ex_binary() { return 14; }
+    if ir_ex_kind(&m, f64_gt) != ir_ex_binary() { return 15; }
+    if ir_ex_kind(&m, f64_ge) != ir_ex_binary() { return 16; }
+    if ir_ex_kind(&m, f32_eq) != ir_ex_binary() { return 17; }
+
+    // i64 same-local identities must still fold
+    if ir_ex_kind(&m, i64_sub) != ir_ex_const() || ir_ex_a(&m, i64_sub) != 0 { return 20; }
+    if ir_ex_kind(&m, i64_eq) != ir_ex_const() || ir_ex_a(&m, i64_eq) != 1 { return 21; }
+
+    // Unsigned ops must not fold in signed 64-bit arithmetic
+    if ir_ex_kind(&m, u64_gt) != ir_ex_binary() { return 30; }
+    if ir_ex_kind(&m, u8_add) != ir_ex_binary() { return 31; }
+    if ir_ex_kind(&m, u8_neg) != ir_ex_unary() { return 32; }
+
+    // Narrow signed ops: in-range folds, overflow does not diverge
+    if ir_ex_kind(&m, i8_ok) != ir_ex_const() || ir_ex_a(&m, i8_ok) != 30 { return 40; }
+    if ir_ex_kind(&m, i8_ovf) != ir_ex_binary() { return 41; }
+    if ir_ex_kind(&m, i8_neg_ok) != ir_ex_const() || ir_ex_a(&m, i8_neg_ok) != -5 { return 42; }
+    if ir_ex_kind(&m, i8_neg_ovf) != ir_ex_unary() { return 43; }
+
+    ir_free(m);
+    println_i64(777);
+    return 0;
+}
+"#,
+    )
+    .expect("write opt_ir_unit.ichor");
+
+    let build = Command::new(stage1)
+        .current_dir(&root)
+        .args(["build", "--backend=c", "--opt=2"])
+        .arg(&unit_src)
+        .args(["-o"])
+        .arg(&unit_bin)
+        .output_retry()
+        .expect("stage1 build opt_ir_unit");
+    assert!(
+        build.status.success(),
+        "stage1 failed building opt_ir_unit:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&unit_bin)
+        .output_retry()
+        .expect("run opt_ir_unit");
+    assert!(
+        run.status.success(),
+        "opt_ir_unit failed with exit {:?}:\nstdout: {}\nstderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "777");
+
+    // 2. IEEE 754 NaN & Inf self-comparison runtime check at --opt=0 and --opt=2
+    let float_src = dir.join("float_nan_inf.ichor");
+    let float_o0 = dir.join("float_nan_inf_o0");
+    let float_o2 = dir.join("float_nan_inf_o2");
+    fs::write(
+        &float_src,
+        r#"
+fn check_float(x: f64) -> i64 {
+    let mut bits = 0;
+    if x == x { bits = bits + 1; }
+    if x != x { bits = bits + 2; }
+    if x < x  { bits = bits + 4; }
+    if x <= x { bits = bits + 8; }
+    if x > x  { bits = bits + 16; }
+    if x >= x { bits = bits + 32; }
+    let d = x - x;
+    if d == d { bits = bits + 64; }
+    return bits;
+}
+
+fn main() -> i64 {
+    let zero: f64 = 0.0;
+    let one: f64 = 1.0;
+    let nan: f64 = zero / zero;
+    let inf: f64 = one / zero;
+    // NaN: only != is true (bit 2), NaN - NaN is NaN so d==d is false -> 2
+    println_i64(check_float(nan));
+    // Inf: ==, <=, >= are true (1+8+32=41), Inf - Inf is NaN so d==d is false -> 41
+    println_i64(check_float(inf));
+    // Normal 1.0: ==, <=, >= are true (41), 1.0 - 1.0 == 0.0 so d==d is true (+64=105)
+    println_i64(check_float(one));
+    return 0;
+}
+"#,
+    )
+    .expect("write float_nan_inf.ichor");
+
+    for (opt, out) in [("--opt=0", &float_o0), ("--opt=2", &float_o2)] {
+        let b = Command::new(stage1)
+            .args(["build", "--backend=c", opt])
+            .arg(&float_src)
+            .args(["-o"])
+            .arg(out)
+            .output_retry()
+            .expect("stage1 build float_nan_inf");
+        assert!(
+            b.status.success(),
+            "stage1 failed building float_nan_inf {}: {}",
+            opt,
+            String::from_utf8_lossy(&b.stderr)
+        );
+    }
+    let f0 = Command::new(&float_o0).output_retry().expect("run float o0");
+    let f2 = Command::new(&float_o2).output_retry().expect("run float o2");
+    assert!(f0.status.success() && f2.status.success());
+    assert_eq!(String::from_utf8_lossy(&f0.stdout), "2\n41\n105\n");
+    assert_eq!(String::from_utf8_lossy(&f2.stdout), "2\n41\n105\n");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
