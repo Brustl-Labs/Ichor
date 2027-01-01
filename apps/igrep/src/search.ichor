@@ -1,0 +1,934 @@
+/// Zero-per-line-allocation file search engine for `igrep`.
+/// Supports literal `memmem`/`memmem_ci` fast paths, prefiltered Thompson NFA regex,
+/// binary file detection, word/line boundaries, invert-match, context (`-A`/`-B`/`-C`),
+/// count (`-c`), files-with-matches (`-l`), only-matching (`-o`), and ripgrep JSONL (`--json`).
+import std::sys::ffi;
+import buf;
+import cli;
+import regex;
+
+pub struct SearchStats {
+    pub searches: i64,
+    pub searches_with_match: i64,
+    pub bytes_searched: i64,
+    pub matched_lines: i64,
+    pub matches: i64,
+}
+
+pub fn stats_new() -> SearchStats {
+    SearchStats {
+        searches: 0,
+        searches_with_match: 0,
+        bytes_searched: 0,
+        matched_lines: 0,
+        matches: 0,
+    }
+}
+
+pub struct WorkerScratch {
+    pub file_buf: Buf,
+    pub out_buf: Buf,
+    pub re_sc: RegexScratch,
+    pub ctx_starts: I64Vec,
+    pub ctx_ends: I64Vec,
+    pub ctx_lnums: I64Vec,
+    pub stats: SearchStats,
+}
+
+pub fn worker_scratch_new() -> WorkerScratch {
+    WorkerScratch {
+        file_buf: buf_with_cap(262_144),
+        out_buf: buf_with_cap(65_536),
+        re_sc: re_scratch_new(),
+        ctx_starts: i64vec_new(),
+        ctx_ends: i64vec_new(),
+        ctx_lnums: i64vec_new(),
+        stats: stats_new(),
+    }
+}
+
+pub fn worker_scratch_free(ws: WorkerScratch) {
+    buf_free(ws.file_buf);
+    buf_free(ws.out_buf);
+    re_scratch_free(ws.re_sc);
+    i64vec_free(ws.ctx_starts);
+    i64vec_free(ws.ctx_ends);
+    i64vec_free(ws.ctx_lnums);
+}
+
+fn is_binary_buffer(ptr: u64, len: i64) -> bool {
+    if len <= 0 {
+        return false;
+    }
+    let check_len = if len < 8192 { len } else { 8192 };
+    // SAFETY: `ptr` has at least `check_len` readable bytes.
+    let nul_pos = unsafe { ichor_rt_memchr(ptr, check_len, 0) };
+    return nul_pos >= 0;
+}
+
+fn check_word_bounds(line: u64, line_len: i64, ms: i64, me: i64) -> bool {
+    if ms > 0 {
+        if is_word_byte(read_byte_raw(line, ms - 1)) {
+            return false;
+        }
+    }
+    if me < line_len {
+        if is_word_byte(read_byte_raw(line, me)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_literal_in_buf(hay: u64, hay_len: i64, needle: u64, needle_len: i64, ci: bool) -> i64 {
+    if ci {
+        // SAFETY: `hay` has `hay_len` bytes and `needle` has `needle_len` bytes.
+        return unsafe { ichor_rt_memmem_ci(hay, hay_len, needle, needle_len) };
+    }
+    // SAFETY: `hay` has `hay_len` bytes and `needle` has `needle_len` bytes.
+    return unsafe { ichor_rt_memmem(hay, hay_len, needle, needle_len) };
+}
+
+fn emit_line_prefix(
+    out: &mut Buf,
+    path: u64,
+    plen: i64,
+    line_num: i64,
+    show_fn: bool,
+    show_ln: bool,
+    sep: i64
+) {
+    if show_fn {
+        buf_push_raw(&mut *out, path, plen);
+        buf_push_byte(&mut *out, sep);
+    }
+    if show_ln {
+        buf_push_i64(&mut *out, line_num);
+        buf_push_byte(&mut *out, sep);
+    }
+}
+
+fn emit_json_begin(out: &mut Buf, path: u64, plen: i64) {
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "type");
+    buf_push_jstr(&mut *out, "begin");
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "data");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "path");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "text");
+    buf_push_byte(&mut *out, 34);
+    buf_push_json_escaped(&mut *out, path, plen);
+    buf_push_byte(&mut *out, 34);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 10);
+}
+
+fn emit_json_match_or_ctx(
+    out: &mut Buf,
+    is_match: bool,
+    path: u64,
+    plen: i64,
+    line: u64,
+    line_len: i64,
+    has_nl: bool,
+    line_num: i64,
+    abs_off: i64,
+    sub_starts: &I64Vec,
+    sub_ends: &I64Vec,
+) {
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "type");
+    if is_match {
+        buf_push_jstr(&mut *out, "match");
+    } else {
+        buf_push_jstr(&mut *out, "context");
+    }
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "data");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "path");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "text");
+    buf_push_byte(&mut *out, 34);
+    buf_push_json_escaped(&mut *out, path, plen);
+    buf_push_byte(&mut *out, 34);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "lines");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "text");
+    buf_push_byte(&mut *out, 34);
+    buf_push_json_escaped(&mut *out, line, line_len);
+    if has_nl {
+        buf_push_str(&mut *out, "\\n");
+    }
+    buf_push_byte(&mut *out, 34);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "line_number");
+    buf_push_i64(&mut *out, line_num);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "absolute_offset");
+    buf_push_i64(&mut *out, abs_off);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "submatches");
+    buf_push_byte(&mut *out, 91);
+    if is_match {
+        let nsub = sub_starts.len;
+        let mut i = 0;
+        while i < nsub {
+            if i > 0 {
+                buf_push_byte(&mut *out, 44);
+            }
+            let s = i64vec_get(sub_starts, i);
+            let e = i64vec_get(sub_ends, i);
+            buf_push_byte(&mut *out, 123);
+            buf_push_jkey(&mut *out, "match");
+            buf_push_byte(&mut *out, 123);
+            buf_push_jkey(&mut *out, "text");
+            buf_push_byte(&mut *out, 34);
+            if e > s {
+                buf_push_json_escaped(&mut *out, line + (s as u64), e - s);
+            }
+            buf_push_byte(&mut *out, 34);
+            buf_push_byte(&mut *out, 125);
+            buf_push_byte(&mut *out, 44);
+            buf_push_jkey(&mut *out, "start");
+            buf_push_i64(&mut *out, s);
+            buf_push_byte(&mut *out, 44);
+            buf_push_jkey(&mut *out, "end");
+            buf_push_i64(&mut *out, e);
+            buf_push_byte(&mut *out, 125);
+            i += 1;
+        }
+    }
+    buf_push_byte(&mut *out, 93);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 10);
+}
+
+fn emit_json_end(
+    out: &mut Buf,
+    path: u64,
+    plen: i64,
+    bytes_searched: i64,
+    matched_lines: i64,
+    matches: i64
+) {
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "type");
+    buf_push_jstr(&mut *out, "end");
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "data");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "path");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "text");
+    buf_push_byte(&mut *out, 34);
+    buf_push_json_escaped(&mut *out, path, plen);
+    buf_push_byte(&mut *out, 34);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "binary_offset");
+    buf_push_str(&mut *out, "null");
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "stats");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "elapsed");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "secs");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "nanos");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "human");
+    buf_push_jstr(&mut *out, "0.000000s");
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "searches");
+    buf_push_i64(&mut *out, 1);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "searches_with_match");
+    buf_push_i64(&mut *out, if matched_lines > 0 { 1 } else { 0 });
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "bytes_searched");
+    buf_push_i64(&mut *out, bytes_searched);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "bytes_printed");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "matched_lines");
+    buf_push_i64(&mut *out, matched_lines);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "matches");
+    buf_push_i64(&mut *out, matches);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 10);
+}
+
+/// Finds next match of `re` in `line[from..line_len)` respecting `-w` and `-x`.
+fn find_match_in_line(
+    re: &Regex,
+    sc: &mut RegexScratch,
+    line: u64,
+    line_len: i64,
+    from: i64,
+    word_re: bool,
+    line_re: bool,
+) -> bool {
+    if re.is_pure_literal {
+        let needle_ptr = if re.case_insensitive { re.prefilter_ci.ptr } else { re.prefilter.ptr };
+        let needle_len = re.prefilter.len;
+        if needle_len == 0 {
+            if line_re && line_len != 0 {
+                return false;
+            }
+            if from <= line_len {
+                sc.match_start = from;
+                sc.match_end = from;
+                return true;
+            }
+            return false;
+        }
+        if line_re {
+            if from != 0 || line_len != needle_len {
+                return false;
+            }
+            let hit = find_literal_in_buf(
+                line,
+                line_len,
+                needle_ptr,
+                needle_len,
+                re.case_insensitive
+            );
+            if hit == 0 {
+                sc.match_start = 0;
+                sc.match_end = needle_len;
+                return true;
+            }
+            return false;
+        }
+        let mut pos = from;
+        while pos <= line_len - needle_len {
+            let hit = find_literal_in_buf(
+                line + (pos as u64),
+                line_len - pos,
+                needle_ptr,
+                needle_len,
+                re.case_insensitive,
+            );
+            if hit < 0 {
+                return false;
+            }
+            let ms = pos + hit;
+            let me = ms + needle_len;
+            if !word_re || check_word_bounds(line, line_len, ms, me) {
+                sc.match_start = ms;
+                sc.match_end = me;
+                return true;
+            }
+            pos = ms + 1;
+        }
+        return false;
+    }
+
+    // Regex path
+    let mut pos = from;
+    while pos <= line_len {
+        if !re_find_in_line(re, &mut *sc, line, line_len, pos) {
+            return false;
+        }
+        let ms = sc.match_start;
+        let me = sc.match_end;
+        let mut ok = true;
+        if line_re {
+            if ms != 0 || me != line_len {
+                ok = false;
+            }
+        }
+        if ok && word_re {
+            if !check_word_bounds(line, line_len, ms, me) {
+                ok = false;
+            }
+        }
+        if ok {
+            return true;
+        }
+        if me > pos {
+            pos = ms + 1;
+        } else {
+            pos += 1;
+        }
+    }
+    false
+}
+
+/// Fast whole-buffer scan for pure-literal or prefiltered regex without context/invert/json/only-matching.
+fn search_buffer_fast(
+    data: u64,
+    len: i64,
+    path: u64,
+    plen: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    show_fn: bool,
+    show_ln: bool,
+    count_mode: bool,
+    files_with: bool,
+    files_without: bool,
+    quiet: bool,
+    max_count: i64,
+    word_re: bool,
+    line_re: bool,
+) -> i64 {
+    let needle_ptr = if re.case_insensitive { re.prefilter_ci.ptr } else { re.prefilter.ptr };
+    let needle_len = re.prefilter.len;
+    let pure_simple = re.is_pure_literal && !word_re && !line_re;
+
+    let mut pos = 0;
+    let mut match_lines = 0;
+    let mut line_num = 1;
+    let mut counted_to = 0;
+
+    while pos < len {
+        let rel_hit = find_literal_in_buf(
+            data + (pos as u64),
+            len - pos,
+            needle_ptr,
+            needle_len,
+            re.case_insensitive,
+        );
+        if rel_hit < 0 {
+            break;
+        }
+        let hit = pos + rel_hit;
+        // Find containing line [line_start, line_end)
+        let mut line_start = 0;
+        if hit > 0 {
+            // SAFETY: `data` has at least `hit` readable bytes.
+            let prev_nl = unsafe { ichor_rt_memrchr(data, hit, 10) };
+            if prev_nl >= 0 {
+                line_start = prev_nl + 1;
+            }
+        }
+        // SAFETY: `data + hit` has `len - hit` readable bytes.
+        let rel_nl = unsafe { ichor_rt_memchr(data + (hit as u64), len - hit, 10) };
+        let line_end = if rel_nl < 0 { len } else { hit + rel_nl };
+        let next_pos = if rel_nl < 0 { len } else { line_end + 1 };
+
+        // Trim trailing \r for regex/matching if needed
+        let mut line_clean_end = line_end;
+        if line_clean_end > line_start && read_byte_raw(data, line_clean_end - 1) == 13 {
+            line_clean_end -= 1;
+        }
+        let line_ptr = data + (line_start as u64);
+        let line_len = line_clean_end - line_start;
+
+        let mut is_hit = true;
+        if !pure_simple {
+            let start_off = if re.anchored_start || line_re { 0 } else { hit - line_start };
+            is_hit = find_match_in_line(
+                re,
+                &mut ws.re_sc,
+                line_ptr,
+                line_len,
+                start_off,
+                word_re,
+                line_re
+            );
+            if !is_hit && !re.anchored_start && !line_re {
+                // Retry from 0 only if there was another match earlier (not possible since `hit` is first prefilter hit in line)
+                // If prefilter matched here but regex failed (e.g. `fn 123`), continue scanning rest of this line!
+                pos = hit + 1;
+                continue;
+            }
+        }
+
+        if is_hit {
+            match_lines += 1;
+            if quiet {
+                return 1;
+            }
+            if files_without {
+                return 1;
+            }
+            if files_with {
+                buf_push_raw(&mut ws.out_buf, path, plen);
+                buf_push_byte(&mut ws.out_buf, 10);
+                return 1;
+            }
+            if !count_mode {
+                if show_ln {
+                    if line_start > counted_to {
+                        // SAFETY: `data + counted_to` has `line_start - counted_to` readable bytes.
+                        line_num += unsafe { ichor_rt_count_byte(data + (counted_to as u64), line_start - counted_to, 10) };
+                        counted_to = line_start;
+                    }
+                }
+                emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                buf_push_byte(&mut ws.out_buf, 10);
+            }
+            if max_count >= 0 && match_lines >= max_count {
+                break;
+            }
+        }
+        pos = next_pos;
+    }
+
+    if files_without {
+        if match_lines == 0 {
+            buf_push_raw(&mut ws.out_buf, path, plen);
+            buf_push_byte(&mut ws.out_buf, 10);
+        }
+        return if match_lines == 0 { 1 } else { 0 };
+    }
+    if count_mode && match_lines > 0 {
+        if show_fn {
+            buf_push_raw(&mut ws.out_buf, path, plen);
+            buf_push_byte(&mut ws.out_buf, 58);
+        }
+        buf_push_i64(&mut ws.out_buf, match_lines);
+        buf_push_byte(&mut ws.out_buf, 10);
+    }
+    match_lines
+}
+
+/// General line-by-line search supporting all flags (`-v`, `-A`/`-B`/`-C`, `-o`, `--json`, `-w`, `-x`, `-m`, multi-pattern).
+fn search_buffer_general(
+    data: u64,
+    len: i64,
+    path: u64,
+    plen: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    cfg: &Config,
+    show_fn: bool,
+    show_ln: bool,
+) -> i64 {
+    let mut match_lines = 0;
+    let mut total_matches = 0;
+    let mut json_begun = false;
+    let mut after_rem = 0;
+    let mut last_printed_line = 0;
+    let mut printed_any_in_file = false;
+    let before_ctx = cfg.before_context;
+    let after_ctx = cfg.after_context;
+    let has_ctx = before_ctx > 0 || after_ctx > 0;
+    let mut sub_starts = i64vec_new();
+    let mut sub_ends = i64vec_new();
+
+    i64vec_clear(&mut ws.ctx_starts);
+    i64vec_clear(&mut ws.ctx_ends);
+    i64vec_clear(&mut ws.ctx_lnums);
+
+    let mut pos = 0;
+    let mut line_num = 0;
+
+    while pos < len {
+        line_num += 1;
+        let line_start = pos;
+        // SAFETY: `data + pos` has `len - pos` readable bytes.
+        let rel_nl = unsafe { ichor_rt_memchr(data + (pos as u64), len - pos, 10) };
+        let has_nl = rel_nl >= 0;
+        let line_end = if has_nl { pos + rel_nl } else { len };
+        pos = if has_nl { line_end + 1 } else { len };
+
+        let mut clean_end = line_end;
+        if clean_end > line_start && read_byte_raw(data, clean_end - 1) == 13 {
+            clean_end -= 1;
+        }
+        let line_ptr = data + (line_start as u64);
+        let line_len = clean_end - line_start;
+
+        let raw_matched = find_match_in_line(
+            re,
+            &mut ws.re_sc,
+            line_ptr,
+            line_len,
+            0,
+            cfg.word_regexp,
+            cfg.line_regexp
+        );
+        let is_match = if cfg.invert_match { !raw_matched } else { raw_matched };
+
+        if is_match {
+            match_lines += 1;
+            if cfg.quiet {
+                i64vec_free(sub_starts);
+                i64vec_free(sub_ends);
+                return 1;
+            }
+            if cfg.files_without_match {
+                i64vec_free(sub_starts);
+                i64vec_free(sub_ends);
+                return 0;
+            }
+            if cfg.files_with_matches {
+                buf_push_raw(&mut ws.out_buf, path, plen);
+                buf_push_byte(&mut ws.out_buf, 10);
+                i64vec_free(sub_starts);
+                i64vec_free(sub_ends);
+                return 1;
+            }
+            if cfg.count_mode {
+                total_matches += 1;
+                if cfg.max_count >= 0 && match_lines >= cfg.max_count {
+                    break;
+                }
+                continue;
+            }
+
+            if cfg.json_mode && !json_begun {
+                emit_json_begin(&mut ws.out_buf, path, plen);
+                json_begun = true;
+            }
+
+            // Emit buffered before-context lines
+            if before_ctx > 0 && ws.ctx_starts.len > 0 {
+                let first_ctx_ln = i64vec_get(&ws.ctx_lnums, 0);
+                if !cfg.json_mode && has_ctx && printed_any_in_file && first_ctx_ln > last_printed_line + 1 {
+                    buf_push_str(&mut ws.out_buf, "--\n");
+                }
+                let nc = ws.ctx_starts.len;
+                let mut ci = 0;
+                while ci < nc {
+                    let cs = i64vec_get(&ws.ctx_starts, ci);
+                    let ce = i64vec_get(&ws.ctx_ends, ci);
+                    let cln = i64vec_get(&ws.ctx_lnums, ci);
+                    if cln > last_printed_line {
+                        if cfg.json_mode {
+                            emit_json_match_or_ctx(
+                                &mut ws.out_buf,
+                                false,
+                                path,
+                                plen,
+                                data + (cs as u64),
+                                ce - cs,
+                                true,
+                                cln,
+                                cs,
+                                &sub_starts,
+                                &sub_ends,
+                            );
+                        } else {
+                            emit_line_prefix(&mut ws.out_buf, path, plen, cln, show_fn, show_ln, 45);
+                            buf_push_raw(&mut ws.out_buf, data + (cs as u64), ce - cs);
+                            buf_push_byte(&mut ws.out_buf, 10);
+                        }
+                        last_printed_line = cln;
+                        printed_any_in_file = true;
+                    }
+                    ci += 1;
+                }
+                i64vec_clear(&mut ws.ctx_starts);
+                i64vec_clear(&mut ws.ctx_ends);
+                i64vec_clear(&mut ws.ctx_lnums);
+            } else if !cfg.json_mode && has_ctx && printed_any_in_file && line_num > last_printed_line + 1 {
+                buf_push_str(&mut ws.out_buf, "--\n");
+            }
+
+            if cfg.only_matching && !cfg.invert_match {
+                let mut mpos = 0;
+                while mpos <= line_len {
+                    if !find_match_in_line(
+                        re,
+                        &mut ws.re_sc,
+                        line_ptr,
+                        line_len,
+                        mpos,
+                        cfg.word_regexp,
+                        cfg.line_regexp
+                    ) {
+                        break;
+                    }
+                    let ms = ws.re_sc.match_start;
+                    let me = ws.re_sc.match_end;
+                    total_matches += 1;
+                    emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                    if me > ms {
+                        buf_push_raw(&mut ws.out_buf, line_ptr + (ms as u64), me - ms);
+                    }
+                    buf_push_byte(&mut ws.out_buf, 10);
+                    if me > mpos {
+                        mpos = me;
+                    } else {
+                        mpos += 1;
+                    }
+                }
+            } else if cfg.json_mode {
+                i64vec_clear(&mut sub_starts);
+                i64vec_clear(&mut sub_ends);
+                if !cfg.invert_match {
+                    let mut mpos = 0;
+                    while mpos <= line_len {
+                        if !find_match_in_line(
+                            re,
+                            &mut ws.re_sc,
+                            line_ptr,
+                            line_len,
+                            mpos,
+                            cfg.word_regexp,
+                            cfg.line_regexp
+                        ) {
+                            break;
+                        }
+                        let ms = ws.re_sc.match_start;
+                        let me = ws.re_sc.match_end;
+                        i64vec_push(&mut sub_starts, ms);
+                        i64vec_push(&mut sub_ends, me);
+                        total_matches += 1;
+                        if me > mpos {
+                            mpos = me;
+                        } else {
+                            mpos += 1;
+                        }
+                    }
+                } else {
+                    total_matches += 1;
+                }
+                emit_json_match_or_ctx(
+                    &mut ws.out_buf,
+                    true,
+                    path,
+                    plen,
+                    line_ptr,
+                    line_len,
+                    has_nl,
+                    line_num,
+                    line_start,
+                    &sub_starts,
+                    &sub_ends,
+                );
+            } else {
+                total_matches += 1;
+                emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 58);
+                buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                buf_push_byte(&mut ws.out_buf, 10);
+            }
+
+            last_printed_line = line_num;
+            printed_any_in_file = true;
+            after_rem = after_ctx;
+
+            if cfg.max_count >= 0 && match_lines >= cfg.max_count {
+                break;
+            }
+        } else {
+            if after_rem > 0 && !cfg.count_mode && !cfg.files_with_matches && !cfg.files_without_match && !cfg.quiet {
+                if cfg.json_mode {
+                    emit_json_match_or_ctx(
+                        &mut ws.out_buf,
+                        false,
+                        path,
+                        plen,
+                        line_ptr,
+                        line_len,
+                        has_nl,
+                        line_num,
+                        line_start,
+                        &sub_starts,
+                        &sub_ends,
+                    );
+                } else {
+                    emit_line_prefix(&mut ws.out_buf, path, plen, line_num, show_fn, show_ln, 45);
+                    buf_push_raw(&mut ws.out_buf, line_ptr, line_len);
+                    buf_push_byte(&mut ws.out_buf, 10);
+                }
+                last_printed_line = line_num;
+                printed_any_in_file = true;
+                after_rem -= 1;
+            } else if before_ctx > 0 && !cfg.count_mode && !cfg.files_with_matches && !cfg.files_without_match && !cfg.quiet {
+                // Keep rolling window of last `before_ctx` lines
+                if ws.ctx_starts.len >= before_ctx {
+                    let nc = ws.ctx_starts.len;
+                    let mut k = 0;
+                    while k < nc - 1 {
+                        let ns = i64vec_get(&ws.ctx_starts, k + 1);
+                        let ne = i64vec_get(&ws.ctx_ends, k + 1);
+                        let nl = i64vec_get(&ws.ctx_lnums, k + 1);
+                        i64vec_set(&mut ws.ctx_starts, k, ns);
+                        i64vec_set(&mut ws.ctx_ends, k, ne);
+                        i64vec_set(&mut ws.ctx_lnums, k, nl);
+                        k += 1;
+                    }
+                    ws.ctx_starts.len = nc - 1;
+                    ws.ctx_ends.len = nc - 1;
+                    ws.ctx_lnums.len = nc - 1;
+                }
+                i64vec_push(&mut ws.ctx_starts, line_start);
+                i64vec_push(&mut ws.ctx_ends, clean_end);
+                i64vec_push(&mut ws.ctx_lnums, line_num);
+            }
+        }
+    }
+
+    i64vec_free(sub_starts);
+    i64vec_free(sub_ends);
+
+    if cfg.files_without_match {
+        if match_lines == 0 {
+            buf_push_raw(&mut ws.out_buf, path, plen);
+            buf_push_byte(&mut ws.out_buf, 10);
+            return 1;
+        }
+        return 0;
+    }
+    if cfg.count_mode && match_lines > 0 {
+        if show_fn {
+            buf_push_raw(&mut ws.out_buf, path, plen);
+            buf_push_byte(&mut ws.out_buf, 58);
+        }
+        buf_push_i64(&mut ws.out_buf, match_lines);
+        buf_push_byte(&mut ws.out_buf, 10);
+    }
+    if cfg.json_mode && json_begun {
+        emit_json_end(&mut ws.out_buf, path, plen, len, match_lines, total_matches);
+    }
+    ws.stats.matched_lines += match_lines;
+    ws.stats.matches += total_matches;
+    match_lines
+}
+
+/// Searches a raw memory buffer `data[0..len)` and appends results to `ws.out_buf`.
+/// Returns > 0 if any match (or files-without-match hit) occurred.
+pub fn search_buffer(
+    data: u64,
+    len: i64,
+    path: u64,
+    plen: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    cfg: &Config,
+    show_fn: bool,
+    show_ln: bool,
+) -> i64 {
+    ws.stats.searches += 1;
+    ws.stats.bytes_searched += len;
+    if !cfg.search_binary {
+        if is_binary_buffer(data, len) {
+            return 0;
+        }
+    }
+    let can_fast = re.prefilter.len > 0
+        && !cfg.invert_match
+        && !cfg.only_matching
+        && !cfg.json_mode
+        && cfg.after_context == 0
+        && cfg.before_context == 0;
+
+    let hits = if can_fast {
+        search_buffer_fast(
+            data,
+            len,
+            path,
+            plen,
+            re,
+            &mut *ws,
+            show_fn,
+            show_ln,
+            cfg.count_mode,
+            cfg.files_with_matches,
+            cfg.files_without_match,
+            cfg.quiet,
+            cfg.max_count,
+            cfg.word_regexp,
+            cfg.line_regexp,
+        )
+    } else {
+        search_buffer_general(data, len, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
+    };
+    if hits > 0 {
+        ws.stats.searches_with_match += 1;
+    }
+    hits
+}
+
+/// Reads a file into `ws.file_buf` (reusing allocation!) and searches it.
+pub fn search_file(
+    path: u64,
+    plen: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    cfg: &Config,
+    show_fn: bool,
+    show_ln: bool,
+) -> i64 {
+    // SAFETY: `ichor_rt_open` validates `path` and opens read-only.
+    let fd = unsafe { ichor_rt_open(path, plen, 0, 0) };
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: `fd` is a valid open file descriptor.
+    let sz = unsafe { ichor_rt_file_size(fd) };
+    if sz <= 0 {
+        // SAFETY: Closing open descriptor `fd`.
+        unsafe { ichor_rt_close(fd); }
+        if sz == 0 && cfg.files_without_match {
+            buf_push_raw(&mut ws.out_buf, path, plen);
+            buf_push_byte(&mut ws.out_buf, 10);
+            return 1;
+        }
+        return 0;
+    }
+    buf_clear(&mut ws.file_buf);
+    buf_reserve(&mut ws.file_buf, sz);
+    let mut got = 0;
+    while got < sz {
+        // SAFETY: `ws.file_buf.ptr + got` has at least `sz - got` writable bytes.
+        let n = unsafe { ichor_rt_read(fd, ws.file_buf.ptr + (got as u64), sz - got) };
+        if n <= 0 {
+            break;
+        }
+        got += n;
+    }
+    // SAFETY: Closing open descriptor `fd`.
+    unsafe { ichor_rt_close(fd); }
+    ws.file_buf.len = got;
+    if got <= 0 {
+        return 0;
+    }
+    search_buffer(ws.file_buf.ptr, got, path, plen, re, &mut *ws, cfg, show_fn, show_ln)
+}
+
+/// Reads all bytes from an open file descriptor (e.g. stdin fd=0) into `ws.file_buf` and searches it.
+pub fn search_fd_stream(
+    fd: i64,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    cfg: &Config,
+    show_fn: bool,
+    show_ln: bool,
+) -> i64 {
+    buf_clear(&mut ws.file_buf);
+    while true {
+        buf_reserve(&mut ws.file_buf, 65_536);
+        let avail = ws.file_buf.cap - ws.file_buf.len;
+        // SAFETY: `ws.file_buf.ptr + ws.file_buf.len` has `avail` writable bytes.
+        let n = unsafe { ichor_rt_read(fd, ws.file_buf.ptr + (ws.file_buf.len as u64), avail) };
+        if n <= 0 {
+            break;
+        }
+        ws.file_buf.len += n;
+    }
+    let label = "<stdin>";
+    search_buffer(
+        ws.file_buf.ptr,
+        ws.file_buf.len,
+        str_ptr(label),
+        str_len(label),
+        re,
+        &mut *ws,
+        cfg,
+        show_fn,
+        show_ln
+    )
+}

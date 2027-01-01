@@ -323,6 +323,19 @@ fn emit_runtime_extern_decls(
             ("ichor_rt_read", "int64_t ichor_rt_read(int64_t fd, uint64_t buf_ptr, int64_t len)"),
             ("ichor_rt_write", "int64_t ichor_rt_write(int64_t fd, uint64_t buf_ptr, int64_t len)"),
             ("ichor_rt_clock_monotonic", "int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out)"),
+            ("ichor_rt_dir_open", "uint64_t ichor_rt_dir_open(uint64_t path_ptr, int64_t path_len)"),
+            ("ichor_rt_dir_next", "int64_t ichor_rt_dir_next(uint64_t dir_handle, uint64_t name_buf, int64_t name_cap, uint64_t type_out)"),
+            ("ichor_rt_dir_close", "void ichor_rt_dir_close(uint64_t dir_handle)"),
+            ("ichor_rt_is_dir", "int64_t ichor_rt_is_dir(uint64_t path_ptr, int64_t path_len)"),
+            ("ichor_rt_is_symlink", "int64_t ichor_rt_is_symlink(uint64_t path_ptr, int64_t path_len)"),
+            ("ichor_rt_isatty", "int64_t ichor_rt_isatty(int64_t fd)"),
+            ("ichor_rt_memchr", "int64_t ichor_rt_memchr(uint64_t hay, int64_t hay_len, int64_t byte_val)"),
+            ("ichor_rt_memrchr", "int64_t ichor_rt_memrchr(uint64_t hay, int64_t hay_len, int64_t byte_val)"),
+            ("ichor_rt_memcmp", "int64_t ichor_rt_memcmp(uint64_t a, uint64_t b, int64_t len)"),
+            ("ichor_rt_memmem", "int64_t ichor_rt_memmem(uint64_t hay, int64_t hay_len, uint64_t needle, int64_t needle_len)"),
+            ("ichor_rt_memmem_ci", "int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower, int64_t needle_len)"),
+            ("ichor_rt_count_byte", "int64_t ichor_rt_count_byte(uint64_t hay, int64_t hay_len, int64_t byte_val)"),
+            ("ichor_rt_parallel_run", "int64_t ichor_rt_parallel_run(int64_t num_threads, uint64_t fn_ptr, uint64_t ctx_raw)"),
         ];
         for &(name, sig) in RT_PROTOS {
             if !mir_externs.contains(name) && seen.insert(sig.to_string()) {

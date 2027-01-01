@@ -16,7 +16,11 @@
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if !defined(__APPLE__) && !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -490,4 +494,279 @@ int64_t ichor_rt_clock_monotonic(uint64_t secs_out, uint64_t nanos_out) {
     *(int64_t*)(uintptr_t)secs_out = (int64_t)ts.tv_sec;
     *(int64_t*)(uintptr_t)nanos_out = (int64_t)ts.tv_nsec;
     return 0;
+}
+
+/* --- Directory traversal, terminal detection, and fast byte scanning --- */
+
+uint64_t ichor_rt_dir_open(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) {
+        ichor_rt_saved_errno = EINVAL;
+        return 0;
+    }
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    DIR* d = opendir(path_buf);
+    if (d == NULL) {
+        ichor_rt_saved_errno = errno;
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)d;
+}
+
+int64_t ichor_rt_dir_next(uint64_t dir_handle, uint64_t name_buf, int64_t name_cap, uint64_t type_out) {
+    if (dir_handle == 0 || name_buf == 0 || name_cap <= 0) {
+        ichor_rt_saved_errno = EINVAL;
+        return -1;
+    }
+    DIR* d = (DIR*)(uintptr_t)dir_handle;
+    errno = 0;
+    struct dirent* ent = readdir(d);
+    if (ent == NULL) {
+        if (errno != 0) {
+            ichor_rt_saved_errno = errno;
+            return -1;
+        }
+        return 0;
+    }
+    size_t len = strlen(ent->d_name);
+    if ((int64_t)len > name_cap) {
+        len = (size_t)name_cap;
+    }
+    if (len > 0) {
+        memcpy((void*)(uintptr_t)name_buf, ent->d_name, len);
+    }
+    if (type_out != 0) {
+        int64_t kind = 0;
+#ifdef DT_REG
+        if (ent->d_type == DT_REG) kind = 1;
+        else if (ent->d_type == DT_DIR) kind = 2;
+        else if (ent->d_type == DT_LNK) kind = 3;
+#endif
+        *(int64_t*)(uintptr_t)type_out = kind;
+    }
+    return (int64_t)len;
+}
+
+void ichor_rt_dir_close(uint64_t dir_handle) {
+    if (dir_handle != 0) {
+        closedir((DIR*)(uintptr_t)dir_handle);
+    }
+}
+
+int64_t ichor_rt_is_dir(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) return 0;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    struct stat st;
+    if (stat(path_buf, &st) == 0 && S_ISDIR(st.st_mode)) {
+        return 1;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_is_symlink(uint64_t path_ptr, int64_t path_len) {
+    if (path_ptr == 0 || path_len <= 0 || path_len >= 4096) return 0;
+    char path_buf[4096];
+    memcpy(path_buf, (const void*)(uintptr_t)path_ptr, (size_t)path_len);
+    path_buf[path_len] = '\0';
+    struct stat st;
+    if (lstat(path_buf, &st) == 0 && S_ISLNK(st.st_mode)) {
+        return 1;
+    }
+    return 0;
+}
+
+int64_t ichor_rt_isatty(int64_t fd) {
+    if (fd < 0) return 0;
+    return isatty((int)fd) ? 1 : 0;
+}
+
+int64_t ichor_rt_memchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return -1;
+    const uint8_t* base = (const uint8_t*)(uintptr_t)hay;
+    const void* found = memchr(base, (int)(byte_val & 0xFF), (size_t)hay_len);
+    if (found == NULL) return -1;
+    return (int64_t)((const uint8_t*)found - base);
+}
+
+int64_t ichor_rt_memrchr(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return -1;
+    const uint8_t* base = (const uint8_t*)(uintptr_t)hay;
+    uint8_t target = (uint8_t)(byte_val & 0xFF);
+    for (int64_t i = hay_len - 1; i >= 0; i--) {
+        if (base[i] == target) return i;
+    }
+    return -1;
+}
+
+int64_t ichor_rt_memcmp(uint64_t a, uint64_t b, int64_t len) {
+    if (len <= 0) return 0;
+    if (a == 0 || b == 0) return (a < b) ? -1 : (a > b ? 1 : 0);
+    return (int64_t)memcmp((const void*)(uintptr_t)a, (const void*)(uintptr_t)b, (size_t)len);
+}
+
+int64_t ichor_rt_memmem(uint64_t hay, int64_t hay_len, uint64_t needle, int64_t needle_len) {
+    if (needle_len <= 0) return 0;
+    if (hay == 0 || needle == 0 || hay_len < needle_len) return -1;
+    const uint8_t* h = (const uint8_t*)(uintptr_t)hay;
+    const uint8_t* n = (const uint8_t*)(uintptr_t)needle;
+    if (needle_len == 1) {
+        const void* f = memchr(h, (int)n[0], (size_t)hay_len);
+        return f ? (int64_t)((const uint8_t*)f - h) : -1;
+    }
+    uint8_t first = n[0];
+    uint8_t last = n[needle_len - 1];
+    size_t max_start = (size_t)(hay_len - needle_len);
+    size_t pos = 0;
+    while (pos <= max_start) {
+        const uint8_t* hit = (const uint8_t*)memchr(h + pos, (int)first, max_start - pos + 1);
+        if (hit == NULL) return -1;
+        size_t idx = (size_t)(hit - h);
+        if (h[idx + (size_t)needle_len - 1] == last) {
+            if (needle_len == 2 || memcmp(h + idx + 1, n + 1, (size_t)needle_len - 2) == 0) {
+                return (int64_t)idx;
+            }
+        }
+        pos = idx + 1;
+    }
+    return -1;
+}
+
+static inline uint8_t ichor_rt_ascii_lower(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
+}
+
+int64_t ichor_rt_memmem_ci(uint64_t hay, int64_t hay_len, uint64_t needle_lower, int64_t needle_len) {
+    if (needle_len <= 0) return 0;
+    if (hay == 0 || needle_lower == 0 || hay_len < needle_len) return -1;
+    const uint8_t* h = (const uint8_t*)(uintptr_t)hay;
+    const uint8_t* n = (const uint8_t*)(uintptr_t)needle_lower;
+    size_t max_start = (size_t)(hay_len - needle_len);
+    /* Prefer any case-invariant byte (non-ASCII-letter) as a memchr anchor! */
+    int64_t anchor = -1;
+    for (int64_t k = 0; k < needle_len; k++) {
+        uint8_t c = ichor_rt_ascii_lower(n[k]);
+        if (c < 'a' || c > 'z') {
+            anchor = k;
+            break;
+        }
+    }
+    uint8_t last_lo = ichor_rt_ascii_lower(n[needle_len - 1]);
+    if (anchor >= 0) {
+        uint8_t ab = n[anchor];
+        size_t pos = 0;
+        while (pos <= max_start) {
+            const uint8_t* hit = (const uint8_t*)memchr(h + pos + (size_t)anchor, (int)ab, max_start - pos + 1);
+            if (hit == NULL) return -1;
+            size_t idx = (size_t)(hit - h) - (size_t)anchor;
+            if (ichor_rt_ascii_lower(h[idx + (size_t)needle_len - 1]) == last_lo) {
+                int64_t k = 0;
+                while (k < needle_len - 1 && ichor_rt_ascii_lower(h[idx + (size_t)k]) == ichor_rt_ascii_lower(n[k])) {
+                    k++;
+                }
+                if (k >= needle_len - 1) return (int64_t)idx;
+            }
+            pos = idx + 1;
+        }
+        return -1;
+    }
+    uint8_t first_lo = ichor_rt_ascii_lower(n[0]);
+    uint8_t first_hi = (uint8_t)(first_lo - 32);
+    size_t i = 0;
+    /* Portable 64-bit SWAR: test 8 bytes per iteration for (byte | 0x20) == first_lo */
+    uint64_t pat8 = (uint64_t)first_lo * 0x0101010101010101ULL;
+    uint64_t case8 = 0x2020202020202020ULL;
+    while (i + 8 <= max_start + 1) {
+        uint64_t word = 0;
+        memcpy(&word, h + i, 8);
+        uint64_t x = (word | case8) ^ pat8;
+        uint64_t has_zero = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        if (has_zero != 0) {
+            for (size_t b = 0; b < 8; b++) {
+                size_t idx = i + b;
+                uint8_t c = h[idx];
+                if (c == first_lo || c == first_hi) {
+                    if (ichor_rt_ascii_lower(h[idx + (size_t)needle_len - 1]) == last_lo) {
+                        int64_t k = 1;
+                        while (k < needle_len - 1 && ichor_rt_ascii_lower(h[idx + (size_t)k]) == ichor_rt_ascii_lower(n[k])) {
+                            k++;
+                        }
+                        if (k >= needle_len - 1) return (int64_t)idx;
+                    }
+                }
+            }
+        }
+        i += 8;
+    }
+    for (; i <= max_start; i++) {
+        uint8_t c = h[i];
+        if (c == first_lo || c == first_hi) {
+            if (ichor_rt_ascii_lower(h[i + (size_t)needle_len - 1]) == last_lo) {
+                int64_t k = 1;
+                while (k < needle_len - 1 && ichor_rt_ascii_lower(h[i + (size_t)k]) == ichor_rt_ascii_lower(n[k])) {
+                    k++;
+                }
+                if (k >= needle_len - 1) return (int64_t)i;
+            }
+        }
+    }
+    return -1;
+}
+
+int64_t ichor_rt_count_byte(uint64_t hay, int64_t hay_len, int64_t byte_val) {
+    if (hay == 0 || hay_len <= 0) return 0;
+    const uint8_t* p = (const uint8_t*)(uintptr_t)hay;
+    const uint8_t* end = p + (size_t)hay_len;
+    int target = (int)(byte_val & 0xFF);
+    int64_t count = 0;
+    while (p < end) {
+        const uint8_t* hit = (const uint8_t*)memchr(p, target, (size_t)(end - p));
+        if (hit == NULL) break;
+        count++;
+        p = hit + 1;
+    }
+    return count;
+}
+
+#ifndef _WIN32
+typedef struct {
+    int64_t (*fn)(uint64_t);
+    uint64_t ctx;
+} ichor_rt_par_arg_t;
+
+static void* ichor_rt_par_tramp(void* p) {
+    ichor_rt_par_arg_t* a = (ichor_rt_par_arg_t*)p;
+    (void)a->fn(a->ctx);
+    return NULL;
+}
+#endif
+
+int64_t ichor_rt_parallel_run(int64_t num_threads, uint64_t fn_ptr, uint64_t ctx_raw) {
+    if (fn_ptr == 0 || num_threads <= 0) return -EINVAL;
+    int64_t (*fn)(uint64_t) = (int64_t (*)(uint64_t))(uintptr_t)fn_ptr;
+#ifdef _WIN32
+    return fn(ctx_raw);
+#else
+    if (num_threads == 1) {
+        return fn(ctx_raw);
+    }
+    if (num_threads > 64) num_threads = 64;
+    ichor_rt_par_arg_t arg;
+    arg.fn = fn;
+    arg.ctx = ctx_raw;
+    pthread_t tids[64];
+    int64_t spawned = 0;
+    for (int64_t i = 0; i < num_threads - 1; i++) {
+        if (pthread_create(&tids[spawned], NULL, ichor_rt_par_tramp, &arg) == 0) {
+            spawned++;
+        }
+    }
+    (void)fn(ctx_raw);
+    for (int64_t i = 0; i < spawned; i++) {
+        (void)pthread_join(tids[i], NULL);
+    }
+    return 0;
+#endif
 }

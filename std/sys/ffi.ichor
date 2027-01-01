@@ -50,6 +50,21 @@ extern "C" {
     fn ichor_rt_last_errno() -> i64;
     fn ichor_rt_set_last_errno(err: i64);
     fn ichor_rt_clock_monotonic(secs_out: u64, nanos_out: u64) -> i64;
+
+    fn ichor_rt_dir_open(path_ptr: u64, path_len: i64) -> u64;
+    fn ichor_rt_dir_next(dir_handle: u64, name_buf: u64, name_cap: i64, type_out: u64) -> i64;
+    fn ichor_rt_dir_close(dir_handle: u64);
+    fn ichor_rt_is_dir(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_is_symlink(path_ptr: u64, path_len: i64) -> i64;
+    fn ichor_rt_isatty(fd: i64) -> i64;
+
+    fn ichor_rt_memchr(hay: u64, hay_len: i64, byte_val: i64) -> i64;
+    fn ichor_rt_memrchr(hay: u64, hay_len: i64, byte_val: i64) -> i64;
+    fn ichor_rt_memcmp(a: u64, b: u64, len: i64) -> i64;
+    fn ichor_rt_memmem(hay: u64, hay_len: i64, needle: u64, needle_len: i64) -> i64;
+    fn ichor_rt_memmem_ci(hay: u64, hay_len: i64, needle_lower: u64, needle_len: i64) -> i64;
+    fn ichor_rt_count_byte(hay: u64, hay_len: i64, byte_val: i64) -> i64;
+    fn ichor_rt_parallel_run(num_threads: i64, fn_ptr: u64, ctx_raw: u64) -> i64;
 }
 
 // Returns the byte length of a NUL-terminated C string literal/pointer.

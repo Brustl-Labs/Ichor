@@ -1,0 +1,918 @@
+/// Fast recursive directory walker using `d_type`, hierarchical `.gitignore` rules,
+/// hidden-file filtering, and `-g`/`-t` glob & type filters.
+import std::sys::ffi;
+import std::sync;
+import buf;
+import cli;
+import gitignore;
+import glob;
+import regex;
+import search;
+
+fn file_matches_cli_filters(cfg: &Config, rel_ptr: u64, rel_len: i64, name_ptr: u64, name_len: i64) -> bool {
+    let ng = strlist_len(&cfg.globs);
+    if ng > 0 {
+        let mut has_include = false;
+        let mut matched_include = false;
+        let mut excluded = false;
+        let mut i = 0;
+        while i < ng {
+            let gp = strlist_ptr(&cfg.globs, i);
+            let gl = strlist_item_len(&cfg.globs, i);
+            let neg = strlist_flag(&cfg.globs, i) != 0;
+            if !neg {
+                has_include = true;
+            }
+            if cli_glob_matches(gp, gl, rel_ptr, rel_len, name_ptr, name_len, false) {
+                if neg {
+                    excluded = true;
+                } else {
+                    matched_include = true;
+                    excluded = false;
+                }
+            }
+            i += 1;
+        }
+        if excluded {
+            return false;
+        }
+        if has_include && !matched_include {
+            return false;
+        }
+    }
+    let nt = strlist_len(&cfg.types);
+    if nt > 0 {
+        let mut has_inc = false;
+        let mut matched_inc = false;
+        let mut i = 0;
+        while i < nt {
+            let tp = strlist_ptr(&cfg.types, i);
+            let tl = strlist_item_len(&cfg.types, i);
+            let neg = strlist_flag(&cfg.types, i) != 0;
+            if !neg {
+                has_inc = true;
+            }
+            if type_matches_path(tp, tl, name_ptr, name_len) {
+                if neg {
+                    return false;
+                }
+                matched_inc = true;
+            }
+            i += 1;
+        }
+        if has_inc && !matched_inc {
+            return false;
+        }
+    }
+    true
+}
+
+fn dir_excluded_by_glob(cfg: &Config, rel_ptr: u64, rel_len: i64, name_ptr: u64, name_len: i64) -> bool {
+    let ng = strlist_len(&cfg.globs);
+    if ng == 0 {
+        return false;
+    }
+    let mut i = 0;
+    while i < ng {
+        let neg = strlist_flag(&cfg.globs, i) != 0;
+        if neg {
+            let gp = strlist_ptr(&cfg.globs, i);
+            let gl = strlist_item_len(&cfg.globs, i);
+            if cli_glob_matches(gp, gl, rel_ptr, rel_len, name_ptr, name_len, false) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn walk_dir_rec(
+    cfg: &Config,
+    dir_buf: &mut Buf,
+    rel_buf: &mut Buf,
+    rules: &mut IgnoreRules,
+    out_files: &mut StrList,
+    name_buf: &mut Buf,
+    type_cell: u64,
+    depth: i64,
+    strip_dot_slash: bool,
+) {
+    if cfg.max_depth >= 0 && depth > cfg.max_depth {
+        return;
+    }
+    // SAFETY: `dir_buf` holds a valid path slice of length `dir_buf.len`.
+    let dh = unsafe { ichor_rt_dir_open(dir_buf.ptr, dir_buf.len) };
+    if dh == (0 as u64) {
+        return;
+    }
+    let cp = ignore_checkpoint(&*rules);
+    let data_cp = rules.data.len;
+    let saved_dir_len = dir_buf.len;
+    let saved_rel_len = rel_buf.len;
+
+    // Read directory entries once, recording whether `.gitignore` or `.ignore` exist
+    // so we avoid wasted `open()` syscalls in directories without ignore files.
+    let mut entries = strlist_new();
+    let mut has_gitignore = false;
+    let mut has_dotignore = false;
+
+    while true {
+        // SAFETY: `dh` is an open DIR*, `name_buf` has capacity `name_buf.cap`, `type_cell` points to 8 bytes.
+        let nlen = unsafe { ichor_rt_dir_next(dh, name_buf.ptr, name_buf.cap, type_cell) };
+        if nlen <= 0 {
+            break;
+        }
+        let c0 = read_byte_raw(name_buf.ptr, 0);
+        if c0 == 46 {
+            if nlen == 1 {
+                continue;
+            }
+            if nlen == 2 && read_byte_raw(name_buf.ptr, 1) == 46 {
+                continue;
+            }
+            if !cfg.no_ignore {
+                if nlen == 10 && raw_eq_str(name_buf.ptr, nlen, ".gitignore") {
+                    has_gitignore = true;
+                } else if nlen == 7 && raw_eq_str(name_buf.ptr, nlen, ".ignore") {
+                    has_dotignore = true;
+                }
+            }
+            if raw_eq_str(name_buf.ptr, nlen, ".git") {
+                continue;
+            }
+            if !cfg.hidden {
+                continue;
+            }
+        }
+        // SAFETY: `type_cell` is a valid aligned 8-byte buffer written by `ichor_rt_dir_next`.
+        let kind = unsafe { ichor_rt_read_i64(type_cell, 0) };
+        if kind == 3 {
+            continue;
+        }
+        strlist_push_raw(&mut entries, name_buf.ptr, nlen, kind);
+    }
+
+    // SAFETY: Closing open directory stream `dh` before recursing or loading ignore files.
+    unsafe { ichor_rt_dir_close(dh); }
+
+    if has_gitignore {
+        buf_push_byte(&mut *dir_buf, 47);
+        buf_push_str(&mut *dir_buf, ".gitignore");
+        ignore_load_file(&mut *rules, dir_buf.ptr, dir_buf.len, rel_buf.ptr, rel_buf.len);
+        dir_buf.len = saved_dir_len;
+    }
+    if has_dotignore {
+        buf_push_byte(&mut *dir_buf, 47);
+        buf_push_str(&mut *dir_buf, ".ignore");
+        ignore_load_file(&mut *rules, dir_buf.ptr, dir_buf.len, rel_buf.ptr, rel_buf.len);
+        dir_buf.len = saved_dir_len;
+    }
+
+    let mut subdirs = strlist_new();
+    let n_ent = strlist_len(&entries);
+    let mut ei = 0;
+    while ei < n_ent {
+        let ep = strlist_ptr(&entries, ei);
+        let nlen = strlist_item_len(&entries, ei);
+        let mut kind = strlist_flag(&entries, ei);
+
+        // Build full path in `dir_buf` and relative path in `rel_buf`
+        if saved_dir_len > 0 {
+            if read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+                buf_push_byte(&mut *dir_buf, 47);
+            }
+        }
+        buf_push_raw(&mut *dir_buf, ep, nlen);
+
+        if saved_rel_len > 0 {
+            buf_push_byte(&mut *rel_buf, 47);
+        }
+        buf_push_raw(&mut *rel_buf, ep, nlen);
+
+        if kind == 0 {
+            // Unknown d_type: fallback to lstat/stat
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_lnk = unsafe { ichor_rt_is_symlink(dir_buf.ptr, dir_buf.len) };
+            if is_lnk != 0 {
+                dir_buf.len = saved_dir_len;
+                rel_buf.len = saved_rel_len;
+                ei += 1;
+                continue;
+            }
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_d = unsafe { ichor_rt_is_dir(dir_buf.ptr, dir_buf.len) };
+            kind = if is_d != 0 { 2 } else { 1 };
+        }
+
+        let is_dir = kind == 2;
+        let mut skip = false;
+        if !cfg.no_ignore {
+            if ignore_is_ignored(&*rules, rel_buf.ptr, rel_buf.len, ep, nlen, is_dir) {
+                skip = true;
+            }
+        }
+        if !skip {
+            if is_dir {
+                if !dir_excluded_by_glob(cfg, rel_buf.ptr, rel_buf.len, ep, nlen) {
+                    if cfg.max_depth < 0 || depth < cfg.max_depth {
+                        strlist_push_raw(&mut subdirs, ep, nlen, 0);
+                    }
+                }
+            } else {
+                if file_matches_cli_filters(cfg, rel_buf.ptr, rel_buf.len, ep, nlen) {
+                    if strip_dot_slash && dir_buf.len >= 2
+                        && read_byte_raw(dir_buf.ptr, 0) == 46
+                        && read_byte_raw(dir_buf.ptr, 1) == 47
+                    {
+                        strlist_push_raw(
+                            &mut *out_files,
+                            dir_buf.ptr + (2 as u64),
+                            dir_buf.len - 2,
+                            0
+                        );
+                    } else {
+                        strlist_push_raw(&mut *out_files, dir_buf.ptr, dir_buf.len, 0);
+                    }
+                }
+            }
+        }
+        dir_buf.len = saved_dir_len;
+        rel_buf.len = saved_rel_len;
+        ei += 1;
+    }
+
+    strlist_free(entries);
+
+    let n_sub = strlist_len(&subdirs);
+    let mut si = 0;
+    while si < n_sub {
+        let sp = strlist_ptr(&subdirs, si);
+        let sl = strlist_item_len(&subdirs, si);
+        if saved_dir_len > 0 {
+            if read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+                buf_push_byte(&mut *dir_buf, 47);
+            }
+        }
+        buf_push_raw(&mut *dir_buf, sp, sl);
+        if saved_rel_len > 0 {
+            buf_push_byte(&mut *rel_buf, 47);
+        }
+        buf_push_raw(&mut *rel_buf, sp, sl);
+
+        walk_dir_rec(
+            cfg,
+            &mut *dir_buf,
+            &mut *rel_buf,
+            &mut *rules,
+            &mut *out_files,
+            &mut *name_buf,
+            type_cell,
+            depth + 1,
+            strip_dot_slash,
+        );
+
+        dir_buf.len = saved_dir_len;
+        rel_buf.len = saved_rel_len;
+        si += 1;
+    }
+
+    strlist_free(subdirs);
+    ignore_restore(&mut *rules, cp, data_cp);
+}
+
+/// Walks all configured paths and returns the collected candidate file list.
+pub fn collect_files(cfg: &Config, out_files: &mut StrList) {
+    let mut rules = ignore_new();
+    let mut dir_buf = buf_with_cap(4096);
+    let mut rel_buf = buf_with_cap(4096);
+    let mut name_buf = buf_with_cap(1024);
+    // SAFETY: Allocates an 8-byte aligned cell for `ichor_rt_dir_next` `d_type` output.
+    let type_cell = unsafe { ichor_rt_alloc(8) };
+
+    let n_paths = strlist_len(&cfg.paths);
+    if n_paths == 0 {
+        // Implicit `.` walk (strip `./` prefix just like `rg`)
+        buf_clear(&mut dir_buf);
+        buf_push_str(&mut dir_buf, ".");
+        buf_clear(&mut rel_buf);
+        if !cfg.no_ignore {
+            ignore_load_file(&mut rules, str_ptr(".git/info/exclude"), 17, str_ptr(""), 0);
+        }
+        walk_dir_rec(
+            cfg,
+            &mut dir_buf,
+            &mut rel_buf,
+            &mut rules,
+            &mut *out_files,
+            &mut name_buf,
+            type_cell,
+            0,
+            true
+        );
+    } else {
+        let mut pi = 0;
+        while pi < n_paths {
+            let pp = strlist_ptr(&cfg.paths, pi);
+            let pl = strlist_item_len(&cfg.paths, pi);
+            // SAFETY: `pp` has `pl` readable bytes.
+            let is_d = unsafe { ichor_rt_is_dir(pp, pl) };
+            if is_d != 0 {
+                buf_clear(&mut dir_buf);
+                buf_push_raw(&mut dir_buf, pp, pl);
+                // Strip trailing slash unless path is `/`
+                while dir_buf.len > 1 && read_byte_raw(dir_buf.ptr, dir_buf.len - 1) == 47 {
+                    dir_buf.len -= 1;
+                }
+                buf_clear(&mut rel_buf);
+                let cp = ignore_checkpoint(&rules);
+                let data_cp = rules.data.len;
+                if !cfg.no_ignore {
+                    let saved = dir_buf.len;
+                    buf_push_str(&mut dir_buf, "/.git/info/exclude");
+                    ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+                    dir_buf.len = saved;
+                }
+                walk_dir_rec(
+                    cfg,
+                    &mut dir_buf,
+                    &mut rel_buf,
+                    &mut rules,
+                    &mut *out_files,
+                    &mut name_buf,
+                    type_cell,
+                    0,
+                    false
+                );
+                ignore_restore(&mut rules, cp, data_cp);
+            } else {
+                // Direct file argument: include without gitignore filtering (matching rg/bgrep)
+                let base_off = path_basename_offset(pp, pl);
+                let bptr = pp + (base_off as u64);
+                let blen = pl - base_off;
+                if file_matches_cli_filters(cfg, pp, pl, bptr, blen) {
+                    strlist_push_raw(&mut *out_files, pp, pl, 0);
+                }
+            }
+            pi += 1;
+        }
+    }
+
+    if cfg.sort_mode == 1 {
+        strlist_sort(&mut *out_files, false);
+    } else if cfg.sort_mode == 2 {
+        strlist_sort(&mut *out_files, true);
+    }
+
+    if type_cell != (0 as u64) {
+        // SAFETY: `type_cell` was allocated by `ichor_rt_alloc(8)` above.
+        unsafe { ichor_rt_free(type_cell); }
+    }
+    buf_free(name_buf);
+    buf_free(rel_buf);
+    buf_free(dir_buf);
+    ignore_free(rules);
+}
+
+/// Fused recursive walk + immediate file search (or `--files` output) for a single subtree.
+/// Eliminates intermediate file-list buffering and overlaps traversal with searching across worker threads.
+pub fn walk_subtree_and_search(
+    cfg: &Config,
+    dir_buf: &mut Buf,
+    rel_buf: &mut Buf,
+    rules: &mut IgnoreRules,
+    re: &Regex,
+    ws: &mut WorkerScratch,
+    out_mutex: u64,
+    found_atomic: u64,
+    name_buf: &mut Buf,
+    type_cell: u64,
+    depth: i64,
+    strip_dot_slash: bool,
+    show_fn: bool,
+    show_ln: bool,
+    files_only: bool,
+) -> i64 {
+    if cfg.max_depth >= 0 && depth > cfg.max_depth {
+        return 0;
+    }
+    if cfg.quiet {
+        if sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+            return 1;
+        }
+    }
+    // SAFETY: `dir_buf` holds a valid path slice of length `dir_buf.len`.
+    let dh = unsafe { ichor_rt_dir_open(dir_buf.ptr, dir_buf.len) };
+    if dh == (0 as u64) {
+        return 0;
+    }
+    let cp = ignore_checkpoint(&*rules);
+    let data_cp = rules.data.len;
+    let saved_dir_len = dir_buf.len;
+    let saved_rel_len = rel_buf.len;
+
+    let mut entries = strlist_new();
+    let mut has_gitignore = false;
+    let mut has_dotignore = false;
+
+    while true {
+        // SAFETY: `dh` is an open DIR*, `name_buf` has capacity `name_buf.cap`, `type_cell` points to 8 bytes.
+        let nlen = unsafe { ichor_rt_dir_next(dh, name_buf.ptr, name_buf.cap, type_cell) };
+        if nlen <= 0 {
+            break;
+        }
+        let c0 = read_byte_raw(name_buf.ptr, 0);
+        if c0 == 46 {
+            if nlen == 1 {
+                continue;
+            }
+            if nlen == 2 && read_byte_raw(name_buf.ptr, 1) == 46 {
+                continue;
+            }
+            if !cfg.no_ignore {
+                if nlen == 10 && raw_eq_str(name_buf.ptr, nlen, ".gitignore") {
+                    has_gitignore = true;
+                } else if nlen == 7 && raw_eq_str(name_buf.ptr, nlen, ".ignore") {
+                    has_dotignore = true;
+                }
+            }
+            if raw_eq_str(name_buf.ptr, nlen, ".git") {
+                continue;
+            }
+            if !cfg.hidden {
+                continue;
+            }
+        }
+        // SAFETY: `type_cell` is a valid aligned 8-byte buffer written by `ichor_rt_dir_next`.
+        let kind = unsafe { ichor_rt_read_i64(type_cell, 0) };
+        if kind == 3 {
+            continue;
+        }
+        strlist_push_raw(&mut entries, name_buf.ptr, nlen, kind);
+    }
+
+    // SAFETY: Closing open directory stream `dh` before recursing or opening files.
+    unsafe { ichor_rt_dir_close(dh); }
+
+    if has_gitignore {
+        buf_push_byte(&mut *dir_buf, 47);
+        buf_push_str(&mut *dir_buf, ".gitignore");
+        ignore_load_file(&mut *rules, dir_buf.ptr, dir_buf.len, rel_buf.ptr, rel_buf.len);
+        dir_buf.len = saved_dir_len;
+    }
+    if has_dotignore {
+        buf_push_byte(&mut *dir_buf, 47);
+        buf_push_str(&mut *dir_buf, ".ignore");
+        ignore_load_file(&mut *rules, dir_buf.ptr, dir_buf.len, rel_buf.ptr, rel_buf.len);
+        dir_buf.len = saved_dir_len;
+    }
+
+    let mut local_found = 0;
+    let mut subdirs = strlist_new();
+    let n_ent = strlist_len(&entries);
+    let mut ei = 0;
+    while ei < n_ent {
+        let ep = strlist_ptr(&entries, ei);
+        let nlen = strlist_item_len(&entries, ei);
+        let mut kind = strlist_flag(&entries, ei);
+
+        if saved_dir_len > 0 {
+            if read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+                buf_push_byte(&mut *dir_buf, 47);
+            }
+        }
+        buf_push_raw(&mut *dir_buf, ep, nlen);
+
+        if saved_rel_len > 0 {
+            buf_push_byte(&mut *rel_buf, 47);
+        }
+        buf_push_raw(&mut *rel_buf, ep, nlen);
+
+        if kind == 0 {
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_lnk = unsafe { ichor_rt_is_symlink(dir_buf.ptr, dir_buf.len) };
+            if is_lnk != 0 {
+                dir_buf.len = saved_dir_len;
+                rel_buf.len = saved_rel_len;
+                ei += 1;
+                continue;
+            }
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_d = unsafe { ichor_rt_is_dir(dir_buf.ptr, dir_buf.len) };
+            kind = if is_d != 0 { 2 } else { 1 };
+        }
+
+        let is_dir = kind == 2;
+        let mut skip = false;
+        if !cfg.no_ignore {
+            if ignore_is_ignored(&*rules, rel_buf.ptr, rel_buf.len, ep, nlen, is_dir) {
+                skip = true;
+            }
+        }
+        if !skip {
+            if is_dir {
+                if !dir_excluded_by_glob(cfg, rel_buf.ptr, rel_buf.len, ep, nlen) {
+                    if cfg.max_depth < 0 || depth < cfg.max_depth {
+                        strlist_push_raw(&mut subdirs, ep, nlen, 0);
+                    }
+                }
+            } else {
+                if file_matches_cli_filters(cfg, rel_buf.ptr, rel_buf.len, ep, nlen) {
+                    let mut out_ptr = dir_buf.ptr;
+                    let mut out_len = dir_buf.len;
+                    if strip_dot_slash && out_len >= 2
+                        && read_byte_raw(out_ptr, 0) == 46
+                        && read_byte_raw(out_ptr, 1) == 47
+                    {
+                        out_ptr = out_ptr + (2 as u64);
+                        out_len -= 2;
+                    }
+                    if files_only {
+                        buf_push_raw(&mut ws.out_buf, out_ptr, out_len);
+                        buf_push_byte(&mut ws.out_buf, 10);
+                        local_found = 1;
+                    } else {
+                        let hits = search_file(
+                            out_ptr,
+                            out_len,
+                            re,
+                            &mut *ws,
+                            cfg,
+                            show_fn,
+                            show_ln
+                        );
+                        if hits > 0 {
+                            local_found = 1;
+                            if cfg.quiet {
+                                sync_atomic_store(found_atomic, 1, ordering_release());
+                                dir_buf.len = saved_dir_len;
+                                rel_buf.len = saved_rel_len;
+                                break;
+                            }
+                        }
+                    }
+                    if ws.out_buf.len >= 32_768 {
+                        sync_mutex_lock(out_mutex);
+                        buf_flush_fd(&mut ws.out_buf, 1);
+                        sync_mutex_unlock(out_mutex);
+                    }
+                }
+            }
+        }
+        dir_buf.len = saved_dir_len;
+        rel_buf.len = saved_rel_len;
+        ei += 1;
+    }
+
+    strlist_free(entries);
+
+    let n_sub = strlist_len(&subdirs);
+    let mut si = 0;
+    while si < n_sub {
+        if cfg.quiet {
+            if sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+                break;
+            }
+        }
+        let sp = strlist_ptr(&subdirs, si);
+        let sl = strlist_item_len(&subdirs, si);
+        if saved_dir_len > 0 {
+            if read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+                buf_push_byte(&mut *dir_buf, 47);
+            }
+        }
+        buf_push_raw(&mut *dir_buf, sp, sl);
+        if saved_rel_len > 0 {
+            buf_push_byte(&mut *rel_buf, 47);
+        }
+        buf_push_raw(&mut *rel_buf, sp, sl);
+
+        let sub_hit = walk_subtree_and_search(
+            cfg,
+            &mut *dir_buf,
+            &mut *rel_buf,
+            &mut *rules,
+            re,
+            &mut *ws,
+            out_mutex,
+            found_atomic,
+            &mut *name_buf,
+            type_cell,
+            depth + 1,
+            strip_dot_slash,
+            show_fn,
+            show_ln,
+            files_only,
+        );
+        if sub_hit != 0 {
+            local_found = 1;
+        }
+        dir_buf.len = saved_dir_len;
+        rel_buf.len = saved_rel_len;
+        si += 1;
+    }
+
+    strlist_free(subdirs);
+    ignore_restore(&mut *rules, cp, data_cp);
+    local_found
+}
+
+/// Scans only the root directory level, returning top-level files in `root_files` and
+/// top-level subdirectories (names) in `top_dirs` for parallel subtree dispatch.
+pub fn scan_root_level(
+    cfg: &Config,
+    root_ptr: u64,
+    root_len: i64,
+    strip_dot_slash: bool,
+    root_files: &mut StrList,
+    top_dirs: &mut StrList,
+) {
+    let mut rules = ignore_new();
+    let mut dir_buf = buf_with_cap(4096);
+    buf_push_raw(&mut dir_buf, root_ptr, root_len);
+    while dir_buf.len > 1 && read_byte_raw(dir_buf.ptr, dir_buf.len - 1) == 47 {
+        dir_buf.len -= 1;
+    }
+    let saved_dir_len = dir_buf.len;
+
+    if !cfg.no_ignore {
+        buf_push_str(&mut dir_buf, "/.git/info/exclude");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = saved_dir_len;
+    }
+
+    // SAFETY: `dir_buf` holds a valid path slice.
+    let dh = unsafe { ichor_rt_dir_open(dir_buf.ptr, dir_buf.len) };
+    if dh == (0 as u64) {
+        buf_free(dir_buf);
+        ignore_free(rules);
+        return;
+    }
+
+    let mut name_buf = buf_with_cap(1024);
+    // SAFETY: Allocates an 8-byte aligned cell for `d_type`.
+    let type_cell = unsafe { ichor_rt_alloc(8) };
+    let mut entries = strlist_new();
+    let mut has_gitignore = false;
+    let mut has_dotignore = false;
+
+    while true {
+        // SAFETY: `dh` is open, `name_buf` has `name_buf.cap` bytes, `type_cell` is 8 bytes.
+        let nlen = unsafe { ichor_rt_dir_next(dh, name_buf.ptr, name_buf.cap, type_cell) };
+        if nlen <= 0 {
+            break;
+        }
+        let c0 = read_byte_raw(name_buf.ptr, 0);
+        if c0 == 46 {
+            if nlen == 1 {
+                continue;
+            }
+            if nlen == 2 && read_byte_raw(name_buf.ptr, 1) == 46 {
+                continue;
+            }
+            if !cfg.no_ignore {
+                if nlen == 10 && raw_eq_str(name_buf.ptr, nlen, ".gitignore") {
+                    has_gitignore = true;
+                } else if nlen == 7 && raw_eq_str(name_buf.ptr, nlen, ".ignore") {
+                    has_dotignore = true;
+                }
+            }
+            if raw_eq_str(name_buf.ptr, nlen, ".git") {
+                continue;
+            }
+            if !cfg.hidden {
+                continue;
+            }
+        }
+        // SAFETY: `type_cell` is a valid 8-byte buffer.
+        let kind = unsafe { ichor_rt_read_i64(type_cell, 0) };
+        if kind == 3 {
+            continue;
+        }
+        strlist_push_raw(&mut entries, name_buf.ptr, nlen, kind);
+    }
+    // SAFETY: Closing `dh`.
+    unsafe { ichor_rt_dir_close(dh); }
+
+    if has_gitignore {
+        buf_push_str(&mut dir_buf, "/.gitignore");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = saved_dir_len;
+    }
+    if has_dotignore {
+        buf_push_str(&mut dir_buf, "/.ignore");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = saved_dir_len;
+    }
+
+    let mut lvl1_dirs = strlist_new();
+    let n_ent = strlist_len(&entries);
+    let mut ei = 0;
+    while ei < n_ent {
+        let ep = strlist_ptr(&entries, ei);
+        let nlen = strlist_item_len(&entries, ei);
+        let mut kind = strlist_flag(&entries, ei);
+
+        if saved_dir_len > 0 && read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+            buf_push_byte(&mut dir_buf, 47);
+        }
+        buf_push_raw(&mut dir_buf, ep, nlen);
+
+        if kind == 0 {
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_lnk = unsafe { ichor_rt_is_symlink(dir_buf.ptr, dir_buf.len) };
+            if is_lnk != 0 {
+                dir_buf.len = saved_dir_len;
+                ei += 1;
+                continue;
+            }
+            // SAFETY: `dir_buf` holds a valid path.
+            let is_d = unsafe { ichor_rt_is_dir(dir_buf.ptr, dir_buf.len) };
+            kind = if is_d != 0 { 2 } else { 1 };
+        }
+        let is_dir = kind == 2;
+        let mut skip = false;
+        if !cfg.no_ignore {
+            if ignore_is_ignored(&rules, ep, nlen, ep, nlen, is_dir) {
+                skip = true;
+            }
+        }
+        if !skip {
+            if is_dir {
+                if !dir_excluded_by_glob(cfg, ep, nlen, ep, nlen) {
+                    if cfg.max_depth < 0 || cfg.max_depth > 0 {
+                        strlist_push_raw(&mut lvl1_dirs, ep, nlen, 1);
+                    }
+                }
+            } else {
+                if file_matches_cli_filters(cfg, ep, nlen, ep, nlen) {
+                    if strip_dot_slash && dir_buf.len >= 2
+                        && read_byte_raw(dir_buf.ptr, 0) == 46
+                        && read_byte_raw(dir_buf.ptr, 1) == 47
+                    {
+                        strlist_push_raw(
+                            &mut *root_files,
+                            dir_buf.ptr + (2 as u64),
+                            dir_buf.len - 2,
+                            0
+                        );
+                    } else {
+                        strlist_push_raw(&mut *root_files, dir_buf.ptr, dir_buf.len, 0);
+                    }
+                }
+            }
+        }
+        dir_buf.len = saved_dir_len;
+        ei += 1;
+    }
+
+    // Expand level-1 subdirs that do not have a local `.gitignore`/`.ignore` into level-2 work items
+    // so large parent directories (like `crates/` or `src/`) parallelize evenly across all cores.
+    let mut rel_buf = buf_with_cap(1024);
+    let n_l1 = strlist_len(&lvl1_dirs);
+    let mut li = 0;
+    while li < n_l1 {
+        let dp = strlist_ptr(&lvl1_dirs, li);
+        let dlen = strlist_item_len(&lvl1_dirs, li);
+        if cfg.max_depth == 1 {
+            strlist_push_raw(&mut *top_dirs, dp, dlen, 1);
+            li += 1;
+            continue;
+        }
+        if saved_dir_len > 0 && read_byte_raw(dir_buf.ptr, saved_dir_len - 1) != 47 {
+            buf_push_byte(&mut dir_buf, 47);
+        }
+        buf_push_raw(&mut dir_buf, dp, dlen);
+        let sub_dir_len = dir_buf.len;
+
+        // SAFETY: `dir_buf` holds a valid subdirectory path.
+        let sdh = unsafe { ichor_rt_dir_open(dir_buf.ptr, dir_buf.len) };
+        if sdh == (0 as u64) {
+            dir_buf.len = saved_dir_len;
+            li += 1;
+            continue;
+        }
+
+        let mut sub_entries = strlist_new();
+        let mut sub_has_ignore = false;
+        while true {
+            // SAFETY: `sdh` is open, `name_buf` has `name_buf.cap` bytes, `type_cell` is 8 bytes.
+            let snlen = unsafe { ichor_rt_dir_next(sdh, name_buf.ptr, name_buf.cap, type_cell) };
+            if snlen <= 0 {
+                break;
+            }
+            let c0 = read_byte_raw(name_buf.ptr, 0);
+            if c0 == 46 {
+                if snlen == 1 {
+                    continue;
+                }
+                if snlen == 2 && read_byte_raw(name_buf.ptr, 1) == 46 {
+                    continue;
+                }
+                if !cfg.no_ignore {
+                    if (snlen == 10 && raw_eq_str(name_buf.ptr, snlen, ".gitignore"))
+                        || (snlen == 7 && raw_eq_str(name_buf.ptr, snlen, ".ignore"))
+                    {
+                        sub_has_ignore = true;
+                        break;
+                    }
+                }
+                if raw_eq_str(name_buf.ptr, snlen, ".git") {
+                    continue;
+                }
+                if !cfg.hidden {
+                    continue;
+                }
+            }
+            // SAFETY: `type_cell` is a valid 8-byte buffer.
+            let skind = unsafe { ichor_rt_read_i64(type_cell, 0) };
+            if skind == 3 {
+                continue;
+            }
+            strlist_push_raw(&mut sub_entries, name_buf.ptr, snlen, skind);
+        }
+        // SAFETY: Closing `sdh`.
+        unsafe { ichor_rt_dir_close(sdh); }
+
+        if sub_has_ignore {
+            strlist_push_raw(&mut *top_dirs, dp, dlen, 1);
+        } else {
+            let n_se = strlist_len(&sub_entries);
+            let mut si = 0;
+            while si < n_se {
+                let sep = strlist_ptr(&sub_entries, si);
+                let snlen = strlist_item_len(&sub_entries, si);
+                let mut skind = strlist_flag(&sub_entries, si);
+
+                buf_push_byte(&mut dir_buf, 47);
+                buf_push_raw(&mut dir_buf, sep, snlen);
+
+                buf_clear(&mut rel_buf);
+                buf_push_raw(&mut rel_buf, dp, dlen);
+                buf_push_byte(&mut rel_buf, 47);
+                buf_push_raw(&mut rel_buf, sep, snlen);
+
+                if skind == 0 {
+                    // SAFETY: `dir_buf` holds a valid path.
+                    let is_lnk = unsafe { ichor_rt_is_symlink(dir_buf.ptr, dir_buf.len) };
+                    if is_lnk != 0 {
+                        dir_buf.len = sub_dir_len;
+                        si += 1;
+                        continue;
+                    }
+                    // SAFETY: `dir_buf` holds a valid path.
+                    let is_d = unsafe { ichor_rt_is_dir(dir_buf.ptr, dir_buf.len) };
+                    skind = if is_d != 0 { 2 } else { 1 };
+                }
+                let is_dir = skind == 2;
+                let mut skip = false;
+                if !cfg.no_ignore {
+                    if ignore_is_ignored(&rules, rel_buf.ptr, rel_buf.len, sep, snlen, is_dir) {
+                        skip = true;
+                    }
+                }
+                if !skip {
+                    if is_dir {
+                        if !dir_excluded_by_glob(cfg, rel_buf.ptr, rel_buf.len, sep, snlen) {
+                            if cfg.max_depth < 0 || cfg.max_depth > 1 {
+                                strlist_push_raw(&mut *top_dirs, rel_buf.ptr, rel_buf.len, 2);
+                            }
+                        }
+                    } else {
+                        if file_matches_cli_filters(cfg, rel_buf.ptr, rel_buf.len, sep, snlen) {
+                            if strip_dot_slash && dir_buf.len >= 2
+                                && read_byte_raw(dir_buf.ptr, 0) == 46
+                                && read_byte_raw(dir_buf.ptr, 1) == 47
+                            {
+                                strlist_push_raw(
+                                    &mut *root_files,
+                                    dir_buf.ptr + (2 as u64),
+                                    dir_buf.len - 2,
+                                    0
+                                );
+                            } else {
+                                strlist_push_raw(&mut *root_files, dir_buf.ptr, dir_buf.len, 0);
+                            }
+                        }
+                    }
+                }
+                dir_buf.len = sub_dir_len;
+                si += 1;
+            }
+        }
+        strlist_free(sub_entries);
+        dir_buf.len = saved_dir_len;
+        li += 1;
+    }
+
+    buf_free(rel_buf);
+    strlist_free(lvl1_dirs);
+    strlist_free(entries);
+    if type_cell != (0 as u64) {
+        // SAFETY: `type_cell` was allocated above.
+        unsafe { ichor_rt_free(type_cell); }
+    }
+    buf_free(name_buf);
+    buf_free(dir_buf);
+    ignore_free(rules);
+}

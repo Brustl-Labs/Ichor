@@ -1,0 +1,566 @@
+/// `rg`/`bgrep`-compatible CLI argument parser for `igrep`.
+import std::sys::ffi;
+import buf;
+
+pub struct Config {
+    pub patterns: StrList,
+    pub paths: StrList,
+    pub globs: StrList,
+    pub types: StrList,
+    pub fixed_strings: bool,
+    pub ignore_case: bool,
+    pub smart_case: bool,
+    pub word_regexp: bool,
+    pub line_regexp: bool,
+    pub invert_match: bool,
+    pub count_mode: bool,
+    pub files_with_matches: bool,
+    pub files_without_match: bool,
+    pub files_only: bool,
+    pub only_matching: bool,
+    pub quiet: bool,
+    pub json_mode: bool,
+    pub show_line_number: i64, // -1=auto, 0=no, 1=yes
+    pub show_filename: i64, // -1=auto, 0=no, 1=yes
+    pub max_count: i64, // -1=unlimited
+    pub after_context: i64,
+    pub before_context: i64,
+    pub hidden: bool,
+    pub no_ignore: bool,
+    pub search_binary: bool,
+    pub sort_mode: i64, // 0=none, 1=path asc, 2=path desc
+    pub threads: i64, // 0=auto
+    pub no_messages: bool,
+    pub max_depth: i64, // -1=unlimited
+    pub show_help: bool,
+    pub show_version: bool,
+    pub has_error: bool,
+    pub explicit_paths: bool,
+}
+
+pub fn config_new() -> Config {
+    Config {
+        patterns: strlist_new(),
+        paths: strlist_new(),
+        globs: strlist_new(),
+        types: strlist_new(),
+        fixed_strings: false,
+        ignore_case: false,
+        smart_case: false,
+        word_regexp: false,
+        line_regexp: false,
+        invert_match: false,
+        count_mode: false,
+        files_with_matches: false,
+        files_without_match: false,
+        files_only: false,
+        only_matching: false,
+        quiet: false,
+        json_mode: false,
+        show_line_number: -1,
+        show_filename: -1,
+        max_count: -1,
+        after_context: 0,
+        before_context: 0,
+        hidden: false,
+        no_ignore: false,
+        search_binary: false,
+        sort_mode: 0,
+        threads: 0,
+        no_messages: false,
+        max_depth: -1,
+        show_help: false,
+        show_version: false,
+        has_error: false,
+        explicit_paths: false,
+    }
+}
+
+pub fn config_free(cfg: Config) {
+    strlist_free(cfg.patterns);
+    strlist_free(cfg.paths);
+    strlist_free(cfg.globs);
+    strlist_free(cfg.types);
+}
+
+fn err_msg(s: str) {
+    write_all_fd(2, str_ptr(s), str_len(s));
+}
+
+fn err_msg_arg(prefix: str, ptr: u64, len: i64) {
+    write_all_fd(2, str_ptr(prefix), str_len(prefix));
+    write_all_fd(2, ptr, len);
+    write_all_fd(2, str_ptr("\n"), 1);
+}
+
+pub fn print_version() {
+    let s = "igrep 0.1.0 (Ichor)\n";
+    write_all_fd(1, str_ptr(s), str_len(s));
+}
+
+pub fn print_help() {
+    let mut b = buf_new();
+    buf_push_str(&mut b, "igrep 0.1.0 — fast recursive search tool written in Ichor\n\n");
+    buf_push_str(
+        &mut b,
+        "USAGE:\n    igrep [OPTIONS] PATTERN [PATH ...]\n    igrep [OPTIONS] -e PATTERN ... [PATH ...]\n    igrep [OPTIONS] --files [PATH ...]\n\n"
+    );
+    buf_push_str(&mut b, "SEARCH OPTIONS:\n");
+    buf_push_str(&mut b, "  -e, --regexp PATTERN        Search for PATTERN (repeatable)\n");
+    buf_push_str(&mut b, "  -F, --fixed-strings         Treat pattern as literal string\n");
+    buf_push_str(&mut b, "  -i, --ignore-case           Case-insensitive search\n");
+    buf_push_str(&mut b, "  -s, --case-sensitive        Case-sensitive search (default)\n");
+    buf_push_str(
+        &mut b,
+        "  -S, --smart-case            Case-insensitive if pattern has no uppercase\n"
+    );
+    buf_push_str(&mut b, "  -w, --word-regexp           Match whole words only\n");
+    buf_push_str(&mut b, "  -x, --line-regexp           Match whole lines only\n");
+    buf_push_str(&mut b, "  -v, --invert-match          Select non-matching lines\n");
+    buf_push_str(&mut b, "  -m, --max-count NUM         Limit matching lines per file\n");
+    buf_push_str(&mut b, "  -a, --text                  Search binary files as text\n");
+    buf_push_str(&mut b, "  -j, --threads NUM           Number of worker threads (0 = auto)\n");
+    buf_push_str(&mut b, "      --sort MODE             Sort paths ascending: none, path\n");
+    buf_push_str(&mut b, "      --sortr MODE            Sort paths descending: none, path\n");
+    buf_push_str(&mut b, "      --sort-files            Alias for --sort path\n\n");
+    buf_push_str(&mut b, "FILTER OPTIONS:\n");
+    buf_push_str(&mut b, "  -., --hidden                Search hidden files and directories\n");
+    buf_push_str(&mut b, "      --no-ignore             Ignore .gitignore and .ignore files\n");
+    buf_push_str(
+        &mut b,
+        "  -u, --unrestricted          -u: no-ignore, -uu: +hidden, -uuu: +binary\n"
+    );
+    buf_push_str(
+        &mut b,
+        "  -g, --glob GLOB             Include/exclude (!GLOB) paths matching GLOB\n"
+    );
+    buf_push_str(&mut b, "  -G, --glob-not GLOB         Exclude paths matching GLOB\n");
+    buf_push_str(&mut b, "  -t, --type TYPE             Only search files matching TYPE\n");
+    buf_push_str(&mut b, "  -T, --type-not TYPE         Exclude files matching TYPE\n");
+    buf_push_str(&mut b, "  -d, --max-depth NUM         Limit directory traversal depth\n\n");
+    buf_push_str(&mut b, "OUTPUT OPTIONS:\n");
+    buf_push_str(&mut b, "  -n, --line-number           Print 1-based line numbers\n");
+    buf_push_str(&mut b, "  -N, --no-line-number        Suppress line numbers\n");
+    buf_push_str(&mut b, "  -H, --with-filename         Print file path prefix\n");
+    buf_push_str(&mut b, "  -I, --no-filename           Suppress file path prefix\n");
+    buf_push_str(&mut b, "  -c, --count                 Print matching line count per file\n");
+    buf_push_str(&mut b, "  -l, --files-with-matches    Print paths with at least one match\n");
+    buf_push_str(&mut b, "      --files-without-match   Print paths with no matches\n");
+    buf_push_str(&mut b, "      --files                 Print each file that would be searched\n");
+    buf_push_str(&mut b, "  -o, --only-matching         Print each matching span on its own line\n");
+    buf_push_str(&mut b, "  -q, --quiet                 Suppress output; exit 0 on first match\n");
+    buf_push_str(&mut b, "      --json                  Emit ripgrep-compatible JSON Lines\n");
+    buf_push_str(&mut b, "  -A, --after-context NUM     Print NUM lines after each match\n");
+    buf_push_str(&mut b, "  -B, --before-context NUM    Print NUM lines before each match\n");
+    buf_push_str(
+        &mut b,
+        "  -C, --context NUM           Print NUM lines before and after each match\n"
+    );
+    buf_push_str(&mut b, "  -h, --help                  Print this help message\n");
+    buf_push_str(&mut b, "  -V, --version               Print version\n");
+    write_all_fd(1, b.ptr, b.len);
+    buf_free(b);
+}
+
+fn add_glob_arg(cfg: &mut Config, ptr: u64, len: i64, invert: bool) {
+    if len <= 0 {
+        return;
+    }
+    let mut p = ptr;
+    let mut n = len;
+    let mut neg = invert;
+    if read_byte_raw(p, 0) == 33 {
+        neg = !neg;
+        p = p + (1 as u64);
+        n -= 1;
+    }
+    if n > 0 {
+        strlist_push_raw(&mut cfg.globs, p, n, if neg { 1 } else { 0 });
+    }
+}
+
+fn arg_ptr(idx: i64) -> u64 {
+    // SAFETY: `ichor_rt_argv_ptr` bounds-checks `idx` against `argc`.
+    return unsafe { ichor_rt_argv_ptr(idx) };
+}
+
+fn arg_len(idx: i64) -> i64 {
+    // SAFETY: `ichor_rt_argv_len` bounds-checks `idx` against `argc`.
+    return unsafe { ichor_rt_argv_len(idx) };
+}
+
+pub fn parse_cli() -> Config {
+    let mut cfg = config_new();
+    // SAFETY: Reads `argc` saved at startup.
+    let argc = unsafe { ichor_rt_argc() };
+    let mut positional_only = false;
+    let mut unrestricted_count = 0;
+    let mut i = 1;
+    while i < argc {
+        let ptr = arg_ptr(i);
+        let len = arg_len(i);
+        if ptr == (0 as u64) || len < 0 {
+            i += 1;
+            continue;
+        }
+        if !positional_only && len >= 2 && read_byte_raw(ptr, 0) == 45 {
+            if raw_eq_str(ptr, len, "--") {
+                positional_only = true;
+                i += 1;
+                continue;
+            }
+            if read_byte_raw(ptr, 1) == 45 {
+                // Long option
+                // Check for `--opt=val`
+                // SAFETY: `ptr` has `len` readable bytes.
+                let eq_pos = unsafe { ichor_rt_memchr(ptr, len, 61) };
+                let opt_len = if eq_pos >= 0 { eq_pos } else { len };
+                let has_inline = eq_pos >= 0;
+                let inline_ptr = if has_inline { ptr + ((eq_pos + 1) as u64) } else { 0 as u64 };
+                let inline_len = if has_inline { len - eq_pos - 1 } else { 0 };
+
+                if raw_eq_str(ptr, opt_len, "--help") {
+                    cfg.show_help = true;
+                    return cfg;
+                } else if raw_eq_str(ptr, opt_len, "--version") {
+                    cfg.show_version = true;
+                    return cfg;
+                } else if raw_eq_str(ptr, opt_len, "--fixed-strings") {
+                    cfg.fixed_strings = true;
+                } else if raw_eq_str(ptr, opt_len, "--ignore-case") {
+                    cfg.ignore_case = true;
+                    cfg.smart_case = false;
+                } else if raw_eq_str(ptr, opt_len, "--case-sensitive") {
+                    cfg.ignore_case = false;
+                    cfg.smart_case = false;
+                } else if raw_eq_str(ptr, opt_len, "--smart-case") {
+                    cfg.smart_case = true;
+                    cfg.ignore_case = false;
+                } else if raw_eq_str(ptr, opt_len, "--word-regexp") {
+                    cfg.word_regexp = true;
+                } else if raw_eq_str(ptr, opt_len, "--line-regexp") {
+                    cfg.line_regexp = true;
+                } else if raw_eq_str(ptr, opt_len, "--invert-match") {
+                    cfg.invert_match = true;
+                } else if raw_eq_str(ptr, opt_len, "--count") {
+                    cfg.count_mode = true;
+                } else if raw_eq_str(ptr, opt_len, "--files-with-matches") {
+                    cfg.files_with_matches = true;
+                } else if raw_eq_str(ptr, opt_len, "--files-without-match") {
+                    cfg.files_without_match = true;
+                } else if raw_eq_str(ptr, opt_len, "--files") {
+                    cfg.files_only = true;
+                } else if raw_eq_str(ptr, opt_len, "--only-matching") {
+                    cfg.only_matching = true;
+                } else if raw_eq_str(ptr, opt_len, "--quiet") {
+                    cfg.quiet = true;
+                } else if raw_eq_str(ptr, opt_len, "--json") {
+                    cfg.json_mode = true;
+                } else if raw_eq_str(ptr, opt_len, "--line-number") {
+                    cfg.show_line_number = 1;
+                } else if raw_eq_str(ptr, opt_len, "--no-line-number") {
+                    cfg.show_line_number = 0;
+                } else if raw_eq_str(ptr, opt_len, "--with-filename") {
+                    cfg.show_filename = 1;
+                } else if raw_eq_str(ptr, opt_len, "--no-filename") {
+                    cfg.show_filename = 0;
+                } else if raw_eq_str(ptr, opt_len, "--hidden") {
+                    cfg.hidden = true;
+                } else if raw_eq_str(ptr, opt_len, "--no-hidden") {
+                    cfg.hidden = false;
+                } else if raw_eq_str(ptr, opt_len, "--no-ignore") || raw_eq_str(
+                    ptr,
+                    opt_len,
+                    "--no-ignore-vcs"
+                ) {
+                    cfg.no_ignore = true;
+                } else if raw_eq_str(ptr, opt_len, "--text") {
+                    cfg.search_binary = true;
+                } else if raw_eq_str(ptr, opt_len, "--unrestricted") {
+                    unrestricted_count += 1;
+                } else if raw_eq_str(ptr, opt_len, "--sort-files") {
+                    cfg.sort_mode = 1;
+                } else if raw_eq_str(ptr, opt_len, "--no-sort-files") {
+                    cfg.sort_mode = 0;
+                } else if raw_eq_str(ptr, opt_len, "--no-messages") {
+                    cfg.no_messages = true;
+                } else if raw_eq_str(ptr, opt_len, "--no-heading") || raw_eq_str(
+                    ptr,
+                    opt_len,
+                    "--heading"
+                ) || raw_eq_str(ptr, opt_len, "--no-config") {
+                    // Accepted for rg/bgrep compatibility
+                } else if raw_eq_str(ptr, opt_len, "--color") {
+                    if !has_inline {
+                        i += 1;
+                    }
+                } else if raw_eq_str(ptr, opt_len, "--sort") || raw_eq_str(ptr, opt_len, "--sortr") {
+                    let desc = raw_eq_str(ptr, opt_len, "--sortr");
+                    let mut vptr = inline_ptr;
+                    let mut vlen = inline_len;
+                    if !has_inline {
+                        i += 1;
+                        if i >= argc {
+                            err_msg("igrep: --sort requires a value\n");
+                            cfg.has_error = true;
+                            return cfg;
+                        }
+                        vptr = arg_ptr(i);
+                        vlen = arg_len(i);
+                    }
+                    if raw_eq_str(vptr, vlen, "none") {
+                        cfg.sort_mode = 0;
+                    } else if raw_eq_str(vptr, vlen, "path") {
+                        cfg.sort_mode = if desc { 2 } else { 1 };
+                    } else {
+                        err_msg_arg("igrep: unsupported sort mode: ", vptr, vlen);
+                        cfg.has_error = true;
+                        return cfg;
+                    }
+                } else if raw_eq_str(ptr, opt_len, "--regexp")
+                    || raw_eq_str(ptr, opt_len, "--glob")
+                    || raw_eq_str(ptr, opt_len, "--glob-not")
+                    || raw_eq_str(ptr, opt_len, "--type")
+                    || raw_eq_str(ptr, opt_len, "--type-not")
+                    || raw_eq_str(ptr, opt_len, "--max-count")
+                    || raw_eq_str(ptr, opt_len, "--after-context")
+                    || raw_eq_str(ptr, opt_len, "--before-context")
+                    || raw_eq_str(ptr, opt_len, "--context")
+                    || raw_eq_str(ptr, opt_len, "--threads")
+                    || raw_eq_str(ptr, opt_len, "--max-depth")
+                    || raw_eq_str(ptr, opt_len, "--maxdepth")
+                {
+                    let mut vptr = inline_ptr;
+                    let mut vlen = inline_len;
+                    if !has_inline {
+                        i += 1;
+                        if i >= argc {
+                            err_msg_arg("igrep: option requires a value: ", ptr, opt_len);
+                            cfg.has_error = true;
+                            return cfg;
+                        }
+                        vptr = arg_ptr(i);
+                        vlen = arg_len(i);
+                    }
+                    if raw_eq_str(ptr, opt_len, "--regexp") {
+                        strlist_push_raw(&mut cfg.patterns, vptr, vlen, 0);
+                    } else if raw_eq_str(ptr, opt_len, "--glob") {
+                        add_glob_arg(&mut cfg, vptr, vlen, false);
+                    } else if raw_eq_str(ptr, opt_len, "--glob-not") {
+                        add_glob_arg(&mut cfg, vptr, vlen, true);
+                    } else if raw_eq_str(ptr, opt_len, "--type") {
+                        strlist_push_raw(&mut cfg.types, vptr, vlen, 0);
+                    } else if raw_eq_str(ptr, opt_len, "--type-not") {
+                        strlist_push_raw(&mut cfg.types, vptr, vlen, 1);
+                    } else {
+                        let num = parse_nonneg_i64(vptr, vlen);
+                        if num < 0 {
+                            err_msg_arg("igrep: invalid numeric value: ", vptr, vlen);
+                            cfg.has_error = true;
+                            return cfg;
+                        }
+                        if raw_eq_str(ptr, opt_len, "--max-count") {
+                            cfg.max_count = num;
+                        } else if raw_eq_str(ptr, opt_len, "--after-context") {
+                            cfg.after_context = num;
+                        } else if raw_eq_str(ptr, opt_len, "--before-context") {
+                            cfg.before_context = num;
+                        } else if raw_eq_str(ptr, opt_len, "--context") {
+                            cfg.after_context = num;
+                            cfg.before_context = num;
+                        } else if raw_eq_str(ptr, opt_len, "--threads") {
+                            cfg.threads = num;
+                        } else {
+                            cfg.max_depth = num;
+                        }
+                    }
+                } else {
+                    err_msg_arg("igrep: unknown option: ", ptr, len);
+                    cfg.has_error = true;
+                    return cfg;
+                }
+                i += 1;
+                continue;
+            }
+            // Short option cluster `-abc` or `-m5` or `-e pat`
+            let mut k = 1;
+            while k < len {
+                let ch = read_byte_raw(ptr, k);
+                if ch == 104 {
+                    // -h
+                    cfg.show_help = true;
+                    return cfg;
+                } else if ch == 86 {
+                    // -V
+                    cfg.show_version = true;
+                    return cfg;
+                } else if ch == 70 {
+                    // -F
+                    cfg.fixed_strings = true;
+                } else if ch == 105 {
+                    // -i
+                    cfg.ignore_case = true;
+                    cfg.smart_case = false;
+                } else if ch == 115 {
+                    // -s
+                    cfg.ignore_case = false;
+                    cfg.smart_case = false;
+                } else if ch == 83 {
+                    // -S
+                    cfg.smart_case = true;
+                    cfg.ignore_case = false;
+                } else if ch == 119 {
+                    // -w
+                    cfg.word_regexp = true;
+                } else if ch == 120 {
+                    // -x
+                    cfg.line_regexp = true;
+                } else if ch == 118 {
+                    // -v
+                    cfg.invert_match = true;
+                } else if ch == 99 {
+                    // -c
+                    cfg.count_mode = true;
+                } else if ch == 108 {
+                    // -l
+                    cfg.files_with_matches = true;
+                } else if ch == 111 {
+                    // -o
+                    cfg.only_matching = true;
+                } else if ch == 113 {
+                    // -q
+                    cfg.quiet = true;
+                } else if ch == 110 {
+                    // -n
+                    cfg.show_line_number = 1;
+                } else if ch == 78 {
+                    // -N
+                    cfg.show_line_number = 0;
+                } else if ch == 72 {
+                    // -H
+                    cfg.show_filename = 1;
+                } else if ch == 73 {
+                    // -I
+                    cfg.show_filename = 0;
+                } else if ch == 46 {
+                    // -.
+                    cfg.hidden = true;
+                } else if ch == 97 {
+                    // -a
+                    cfg.search_binary = true;
+                } else if ch == 117 {
+                    // -u
+                    unrestricted_count += 1;
+                } else if ch == 101 || ch == 103 || ch == 71 || ch == 116 || ch == 84
+                    || ch == 109 || ch == 65 || ch == 66 || ch == 67 || ch == 106 || ch == 100
+                {
+                    // Option with value: rest of cluster or next argv
+                    let mut vptr = 0 as u64;
+                    let mut vlen = 0;
+                    if k + 1 < len {
+                        vptr = ptr + ((k + 1) as u64);
+                        vlen = len - k - 1;
+                    } else {
+                        i += 1;
+                        if i >= argc {
+                            err_msg_arg("igrep: option requires a value: ", ptr, len);
+                            cfg.has_error = true;
+                            return cfg;
+                        }
+                        vptr = arg_ptr(i);
+                        vlen = arg_len(i);
+                    }
+                    if ch == 101 {
+                        strlist_push_raw(&mut cfg.patterns, vptr, vlen, 0);
+                    } else if ch == 103 {
+                        add_glob_arg(&mut cfg, vptr, vlen, false);
+                    } else if ch == 71 {
+                        add_glob_arg(&mut cfg, vptr, vlen, true);
+                    } else if ch == 116 {
+                        strlist_push_raw(&mut cfg.types, vptr, vlen, 0);
+                    } else if ch == 84 {
+                        strlist_push_raw(&mut cfg.types, vptr, vlen, 1);
+                    } else {
+                        let num = parse_nonneg_i64(vptr, vlen);
+                        if num < 0 {
+                            err_msg_arg("igrep: invalid numeric value: ", vptr, vlen);
+                            cfg.has_error = true;
+                            return cfg;
+                        }
+                        if ch == 109 {
+                            cfg.max_count = num;
+                        } else if ch == 65 {
+                            cfg.after_context = num;
+                        } else if ch == 66 {
+                            cfg.before_context = num;
+                        } else if ch == 67 {
+                            cfg.after_context = num;
+                            cfg.before_context = num;
+                        } else if ch == 106 {
+                            cfg.threads = num;
+                        } else {
+                            cfg.max_depth = num;
+                        }
+                    }
+                    break;
+                } else {
+                    err_msg_arg("igrep: unknown option: ", ptr, len);
+                    cfg.has_error = true;
+                    return cfg;
+                }
+                k += 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Positional argument: first is pattern (unless --files or -e was given), rest are paths
+        if !cfg.files_only && strlist_len(&cfg.patterns) == 0 {
+            strlist_push_raw(&mut cfg.patterns, ptr, len, 0);
+        } else {
+            strlist_push_raw(&mut cfg.paths, ptr, len, 0);
+            cfg.explicit_paths = true;
+        }
+        i += 1;
+    }
+
+    if unrestricted_count >= 1 {
+        cfg.no_ignore = true;
+    }
+    if unrestricted_count >= 2 {
+        cfg.hidden = true;
+    }
+    if unrestricted_count >= 3 {
+        cfg.search_binary = true;
+    }
+
+    // Resolve smart-case: ignore case iff no pattern has an uppercase ASCII letter
+    if cfg.smart_case {
+        let mut has_upper = false;
+        let np = strlist_len(&cfg.patterns);
+        let mut pi = 0;
+        while pi < np {
+            let pp = cfg.patterns.data.ptr + (i64vec_get(&cfg.patterns.offsets, pi) as u64);
+            let pl = i64vec_get(&cfg.patterns.lens, pi);
+            let mut ci = 0;
+            while ci < pl {
+                let c = read_byte_raw(pp, ci);
+                if c >= 65 && c <= 90 {
+                    has_upper = true;
+                    break;
+                }
+                ci += 1;
+            }
+            if has_upper {
+                break;
+            }
+            pi += 1;
+        }
+        cfg.ignore_case = !has_upper;
+    }
+
+    if !cfg.files_only && strlist_len(&cfg.patterns) == 0 {
+        err_msg("igrep: missing search pattern (try --help)\n");
+        cfg.has_error = true;
+    }
+    cfg
+}

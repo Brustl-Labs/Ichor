@@ -1,0 +1,411 @@
+/// Glob matcher (`*`, `**`, `?`, `[...]`, `{a,b}`) and built-in file type filters.
+import std::sys::ffi;
+import buf;
+
+fn byte_eq_ci(a: i64, b: i64, ci: bool) -> bool {
+    if ci {
+        return ascii_lower_byte(a) == ascii_lower_byte(b);
+    }
+    a == b
+}
+
+fn match_char_class(pat: u64, plen: i64, p_start: i64, ch: i64, ci: bool) -> i64 {
+    let mut p = p_start + 1;
+    if p >= plen {
+        return -1;
+    }
+    let mut negated = false;
+    let first = read_byte_raw(pat, p);
+    if first == 33 || first == 94 {
+        negated = true;
+        p += 1;
+    }
+    let mut matched = false;
+    let tc = if ci { ascii_lower_byte(ch) } else { ch };
+    let mut first_in_class = true;
+    while p < plen {
+        let c = read_byte_raw(pat, p);
+        if c == 93 {
+            if !first_in_class {
+                let ok = if negated { !matched } else { matched };
+                if ok {
+                    return p + 1;
+                }
+                return -1;
+            }
+        }
+        first_in_class = false;
+        let mut lo = c;
+        if c == 92 {
+            if p + 1 < plen {
+                p += 1;
+                lo = read_byte_raw(pat, p);
+            }
+        }
+        if p + 2 < plen {
+            let dash = read_byte_raw(pat, p + 1);
+            let next_c = read_byte_raw(pat, p + 2);
+            if dash == 45 && next_c != 93 {
+                let mut hi = next_c;
+                p += 2;
+                if hi == 92 {
+                    if p + 1 < plen {
+                        p += 1;
+                        hi = read_byte_raw(pat, p);
+                    }
+                }
+                let lo_c = if ci { ascii_lower_byte(lo) } else { lo };
+                let hi_c = if ci { ascii_lower_byte(hi) } else { hi };
+                if tc >= lo_c && tc <= hi_c {
+                    matched = true;
+                }
+                p += 1;
+                continue;
+            }
+        }
+        let cmp_c = if ci { ascii_lower_byte(lo) } else { lo };
+        if tc == cmp_c {
+            matched = true;
+        }
+        p += 1;
+    }
+        - 1
+}
+
+fn glob_match_impl(pat: u64, plen: i64, pi: i64, txt: u64, tlen: i64, ti: i64, ci: bool, depth: i64) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let mut p = pi;
+    let mut t = ti;
+    while p < plen {
+        let pc = read_byte_raw(pat, p);
+        if pc == 42 {
+            // Check for `**`
+            let mut is_double = false;
+            if p + 1 < plen {
+                if read_byte_raw(pat, p + 1) == 42 {
+                    is_double = true;
+                }
+            }
+            if is_double {
+                while p < plen {
+                    if read_byte_raw(pat, p) != 42 {
+                        break;
+                    }
+                    p += 1;
+                }
+                // `**/` can match zero directory segments
+                if p < plen {
+                    if read_byte_raw(pat, p) == 47 {
+                        if glob_match_impl(pat, plen, p + 1, txt, tlen, t, ci, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                if p == plen {
+                    return true;
+                }
+                let mut k = t;
+                while k <= tlen {
+                    if glob_match_impl(pat, plen, p, txt, tlen, k, ci, depth + 1) {
+                        return true;
+                    }
+                    k += 1;
+                }
+                return false;
+            }
+            // Single `*` matches anything except `/`
+            while p < plen {
+                if read_byte_raw(pat, p) != 42 {
+                    break;
+                }
+                p += 1;
+            }
+            let mut k = t;
+            while k <= tlen {
+                if glob_match_impl(pat, plen, p, txt, tlen, k, ci, depth + 1) {
+                    return true;
+                }
+                if k < tlen {
+                    if read_byte_raw(txt, k) == 47 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            return false;
+        }
+        if pc == 123 {
+            // Brace alternation `{a,b,c}`
+            let mut close = p + 1;
+            let mut brace_depth = 1;
+            while close < plen {
+                let bc = read_byte_raw(pat, close);
+                if bc == 123 {
+                    brace_depth += 1;
+                } else if bc == 125 {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        break;
+                    }
+                }
+                close += 1;
+            }
+            if close < plen {
+                let mut alt_start = p + 1;
+                let mut scan = p + 1;
+                let mut bd = 0;
+                while scan <= close {
+                    let sc = if scan < close { read_byte_raw(pat, scan) } else { 44 };
+                    if sc == 123 {
+                        bd += 1;
+                    } else if sc == 125 {
+                        bd -= 1;
+                    } else if sc == 44 && bd == 0 {
+                        let alt_len = scan - alt_start;
+                        // Try matching alt prefix followed by remainder after `}`
+                        let mut matched_alt = false;
+                        if alt_len == 0 {
+                            matched_alt = glob_match_impl(
+                                pat,
+                                plen,
+                                close + 1,
+                                txt,
+                                tlen,
+                                t,
+                                ci,
+                                depth + 1
+                            );
+                        } else {
+                            // Fast path for literal alternatives (e.g. `*.{rs,ichor}`)
+                            let mut is_lit = true;
+                            let mut ai = 0;
+                            while ai < alt_len {
+                                let ac = read_byte_raw(pat, alt_start + ai);
+                                if ac == 42 || ac == 63 || ac == 91 || ac == 123 || ac == 92 {
+                                    is_lit = false;
+                                    break;
+                                }
+                                ai += 1;
+                            }
+                            if is_lit {
+                                if t + alt_len <= tlen {
+                                    let mut eq = true;
+                                    let mut ci_idx = 0;
+                                    while ci_idx < alt_len {
+                                        if !byte_eq_ci(
+                                            read_byte_raw(pat, alt_start + ci_idx),
+                                            read_byte_raw(txt, t + ci_idx),
+                                            ci
+                                        ) {
+                                            eq = false;
+                                            break;
+                                        }
+                                        ci_idx += 1;
+                                    }
+                                    if eq {
+                                        matched_alt = glob_match_impl(
+                                            pat,
+                                            plen,
+                                            close + 1,
+                                            txt,
+                                            tlen,
+                                            t + alt_len,
+                                            ci,
+                                            depth + 1
+                                        );
+                                    }
+                                }
+                            } else {
+                                let mut split = t;
+                                while split <= tlen {
+                                    if glob_match_impl(
+                                        pat,
+                                        alt_start + alt_len,
+                                        alt_start,
+                                        txt,
+                                        split,
+                                        t,
+                                        ci,
+                                        depth + 1
+                                    ) {
+                                        if glob_match_impl(
+                                            pat,
+                                            plen,
+                                            close + 1,
+                                            txt,
+                                            tlen,
+                                            split,
+                                            ci,
+                                            depth + 1
+                                        ) {
+                                            matched_alt = true;
+                                            break;
+                                        }
+                                    }
+                                    split += 1;
+                                }
+                            }
+                        }
+                        if matched_alt {
+                            return true;
+                        }
+                        alt_start = scan + 1;
+                    }
+                    scan += 1;
+                }
+                return false;
+            }
+        }
+        if t >= tlen {
+            return false;
+        }
+        let tc = read_byte_raw(txt, t);
+        if pc == 63 {
+            if tc == 47 {
+                return false;
+            }
+            p += 1;
+            t += 1;
+            continue;
+        }
+        if pc == 91 {
+            if tc == 47 {
+                return false;
+            }
+            let next_p = match_char_class(pat, plen, p, tc, ci);
+            if next_p < 0 {
+                return false;
+            }
+            p = next_p;
+            t += 1;
+            continue;
+        }
+        if pc == 92 {
+            if p + 1 < plen {
+                p += 1;
+                let esc = read_byte_raw(pat, p);
+                if !byte_eq_ci(esc, tc, ci) {
+                    return false;
+                }
+                p += 1;
+                t += 1;
+                continue;
+            }
+        }
+        if !byte_eq_ci(pc, tc, ci) {
+            return false;
+        }
+        p += 1;
+        t += 1;
+    }
+    t == tlen
+}
+
+pub fn glob_match(pat: u64, plen: i64, txt: u64, tlen: i64, ci: bool) -> bool {
+    glob_match_impl(pat, plen, 0, txt, tlen, 0, ci, 0)
+}
+
+pub fn path_basename_offset(path: u64, len: i64) -> i64 {
+    // SAFETY: `path` has `len` readable bytes.
+    let slash = unsafe { ichor_rt_memrchr(path, len, 47) };
+    if slash < 0 {
+        return 0;
+    }
+    slash + 1
+}
+
+/// Checks if a file path matches a `-g` glob pattern (either basename if no `/` or full relative path).
+pub fn cli_glob_matches(
+    pat: u64,
+    plen: i64,
+    rel_path: u64,
+    rel_len: i64,
+    name: u64,
+    name_len: i64,
+    ci: bool
+) -> bool {
+    // SAFETY: `pat` has `plen` readable bytes.
+    let slash_pos = unsafe { ichor_rt_memchr(pat, plen, 47) };
+    let has_slash = slash_pos >= 0;
+    if !has_slash {
+        return glob_match(pat, plen, name, name_len, ci);
+    }
+    let mut p_ptr = pat;
+    let mut p_len = plen;
+    if p_len > 0 {
+        if read_byte_raw(p_ptr, 0) == 47 {
+            p_ptr = p_ptr + (1 as u64);
+            p_len -= 1;
+        }
+    }
+    glob_match(p_ptr, p_len, rel_path, rel_len, ci)
+}
+
+/// Matches built-in ripgrep-compatible file types (`-t` / `-T`).
+pub fn type_matches_path(tptr: u64, tlen: i64, name: u64, nlen: i64) -> bool {
+    if raw_eq_str(tptr, tlen, "rust") || raw_eq_str(tptr, tlen, "rs") {
+        return raw_ends_with_str(name, nlen, ".rs");
+    }
+    if raw_eq_str(tptr, tlen, "ichor") {
+        return raw_ends_with_str(name, nlen, ".ichor");
+    }
+    if raw_eq_str(tptr, tlen, "c") {
+        return raw_ends_with_str(name, nlen, ".c") || raw_ends_with_str(name, nlen, ".h");
+    }
+    if raw_eq_str(tptr, tlen, "cpp") {
+        return raw_ends_with_str(name, nlen, ".cpp")
+            || raw_ends_with_str(name, nlen, ".cc")
+            || raw_ends_with_str(name, nlen, ".cxx")
+            || raw_ends_with_str(name, nlen, ".hpp")
+            || raw_ends_with_str(name, nlen, ".hh")
+            || raw_ends_with_str(name, nlen, ".h");
+    }
+    if raw_eq_str(tptr, tlen, "py") || raw_eq_str(tptr, tlen, "python") {
+        return raw_ends_with_str(name, nlen, ".py") || raw_ends_with_str(name, nlen, ".pyi");
+    }
+    if raw_eq_str(tptr, tlen, "js") {
+        return raw_ends_with_str(name, nlen, ".js")
+            || raw_ends_with_str(name, nlen, ".mjs")
+            || raw_ends_with_str(name, nlen, ".cjs")
+            || raw_ends_with_str(name, nlen, ".jsx");
+    }
+    if raw_eq_str(tptr, tlen, "ts") {
+        return raw_ends_with_str(name, nlen, ".ts")
+            || raw_ends_with_str(name, nlen, ".mts")
+            || raw_ends_with_str(name, nlen, ".cts")
+            || raw_ends_with_str(name, nlen, ".tsx");
+    }
+    if raw_eq_str(tptr, tlen, "md") || raw_eq_str(tptr, tlen, "markdown") {
+        return raw_ends_with_str(name, nlen, ".md") || raw_ends_with_str(name, nlen, ".markdown");
+    }
+    if raw_eq_str(tptr, tlen, "json") {
+        return raw_ends_with_str(name, nlen, ".json") || raw_ends_with_str(name, nlen, ".jsonl");
+    }
+    if raw_eq_str(tptr, tlen, "toml") {
+        return raw_ends_with_str(name, nlen, ".toml");
+    }
+    if raw_eq_str(tptr, tlen, "yaml") || raw_eq_str(tptr, tlen, "yml") {
+        return raw_ends_with_str(name, nlen, ".yaml") || raw_ends_with_str(name, nlen, ".yml");
+    }
+    if raw_eq_str(tptr, tlen, "sh") {
+        return raw_ends_with_str(name, nlen, ".sh") || raw_ends_with_str(name, nlen, ".bash");
+    }
+    if raw_eq_str(tptr, tlen, "html") {
+        return raw_ends_with_str(name, nlen, ".html") || raw_ends_with_str(name, nlen, ".htm");
+    }
+    if raw_eq_str(tptr, tlen, "css") {
+        return raw_ends_with_str(name, nlen, ".css");
+    }
+    if raw_eq_str(tptr, tlen, "go") {
+        return raw_ends_with_str(name, nlen, ".go");
+    }
+    if raw_eq_str(tptr, tlen, "txt") {
+        return raw_ends_with_str(name, nlen, ".txt");
+    }
+    if raw_eq_str(tptr, tlen, "blood") {
+        return raw_ends_with_str(name, nlen, ".blood");
+    }
+    false
+}

@@ -1,0 +1,833 @@
+/// `igrep` — fast, feature-competitive ripgrep/bgrep-compatible CLI search tool in Ichor.
+import std::sys::ffi;
+import std::sync;
+
+import buf;
+import cli;
+import gitignore;
+import glob;
+import regex;
+import search;
+import walker;
+
+// Shared read-only context passed to parallel worker threads via a flat i64 slot table.
+// Slot layout (16 x i64):
+//   0: files_data_ptr (u64)
+//   1: files_offsets_ptr (u64)
+//   2: files_lens_ptr (u64)
+//   3: num_files (i64)
+//   4: next_idx_atomic_raw (u64)
+//   5: out_mutex_raw (u64)
+//   6: found_atomic_raw (u64)
+//   7: pattern_ptr (u64)
+//   8: pattern_len (i64)
+//   9: flags_bitmask (i64):
+//      bit 0: ignore_case
+//      bit 1: fixed_strings
+//      bit 2: word_regexp
+//      bit 3: line_regexp
+//      bit 4: invert_match
+//      bit 5: count_mode
+//      bit 6: files_with_matches
+//      bit 7: files_without_match
+//      bit 8: only_matching
+//      bit 9: quiet
+//      bit 10: search_binary
+//      bit 11: show_fn
+//      bit 12: show_ln
+//  10: max_count (i64)
+//  11: after_context (i64)
+//  12: before_context (i64)
+
+fn parallel_worker(ctx_raw: u64) -> i64 {
+    // SAFETY: `ctx_raw` points to a valid 16-element `i64` parameter block alive until `scope_join_all`.
+    let files_data = unsafe { ichor_rt_read_u64(ctx_raw, 0) };
+    // SAFETY: Valid slot 1 in `ctx_raw`.
+    let files_offs = unsafe { ichor_rt_read_u64(ctx_raw, 1) };
+    // SAFETY: Valid slot 2 in `ctx_raw`.
+    let files_lens = unsafe { ichor_rt_read_u64(ctx_raw, 2) };
+    // SAFETY: Valid slot 3 in `ctx_raw`.
+    let num_files = unsafe { ichor_rt_read_i64(ctx_raw, 3) };
+    // SAFETY: Valid slot 4 in `ctx_raw`.
+    let next_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 4) };
+    // SAFETY: Valid slot 5 in `ctx_raw`.
+    let out_mutex = unsafe { ichor_rt_read_u64(ctx_raw, 5) };
+    // SAFETY: Valid slot 6 in `ctx_raw`.
+    let found_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 6) };
+    // SAFETY: Valid slot 7 in `ctx_raw`.
+    let pat_ptr = unsafe { ichor_rt_read_u64(ctx_raw, 7) };
+    // SAFETY: Valid slot 8 in `ctx_raw`.
+    let pat_len = unsafe { ichor_rt_read_i64(ctx_raw, 8) };
+    // SAFETY: Valid slot 9 in `ctx_raw`.
+    let flags = unsafe { ichor_rt_read_i64(ctx_raw, 9) };
+    // SAFETY: Valid slot 10 in `ctx_raw`.
+    let max_count = unsafe { ichor_rt_read_i64(ctx_raw, 10) };
+    // SAFETY: Valid slot 11 in `ctx_raw`.
+    let after_ctx = unsafe { ichor_rt_read_i64(ctx_raw, 11) };
+    // SAFETY: Valid slot 12 in `ctx_raw`.
+    let before_ctx = unsafe { ichor_rt_read_i64(ctx_raw, 12) };
+
+    let mut cfg = config_new();
+    cfg.ignore_case = (flags & 1) != 0;
+    cfg.fixed_strings = (flags & 2) != 0;
+    cfg.word_regexp = (flags & 4) != 0;
+    cfg.line_regexp = (flags & 8) != 0;
+    cfg.invert_match = (flags & 16) != 0;
+    cfg.count_mode = (flags & 32) != 0;
+    cfg.files_with_matches = (flags & 64) != 0;
+    cfg.files_without_match = (flags & 128) != 0;
+    cfg.only_matching = (flags & 256) != 0;
+    cfg.quiet = (flags & 512) != 0;
+    cfg.search_binary = (flags & 1024) != 0;
+    let show_fn = (flags & 2048) != 0;
+    let show_ln = (flags & 4096) != 0;
+    cfg.max_count = max_count;
+    cfg.after_context = after_ctx;
+    cfg.before_context = before_ctx;
+
+    let re = re_compile(pat_ptr, pat_len, cfg.ignore_case, cfg.fixed_strings);
+    let mut ws = worker_scratch_new();
+    let mut local_found = 0;
+    let batch = 8;
+
+    while true {
+        if cfg.quiet {
+            if sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+                break;
+            }
+        }
+        let start = sync_atomic_fetch_add(next_atomic, batch, ordering_relaxed());
+        if start >= num_files {
+            break;
+        }
+        let mut end = start + batch;
+        if end > num_files {
+            end = num_files;
+        }
+        let mut idx = start;
+        while idx < end {
+            // SAFETY: `idx < num_files`, so reading offset/len is in-bounds.
+            let off = unsafe { ichor_rt_read_i64(files_offs, idx) };
+            // SAFETY: `idx < num_files`, so reading length is in-bounds.
+            let plen = unsafe { ichor_rt_read_i64(files_lens, idx) };
+            let pptr = files_data + (off as u64);
+            let hits = search_file(pptr, plen, &re, &mut ws, &cfg, show_fn, show_ln);
+            if hits > 0 {
+                local_found = 1;
+                if cfg.quiet {
+                    sync_atomic_store(found_atomic, 1, ordering_release());
+                    break;
+                }
+            }
+            if ws.out_buf.len >= 32_768 {
+                sync_mutex_lock(out_mutex);
+                buf_flush_fd(&mut ws.out_buf, 1);
+                sync_mutex_unlock(out_mutex);
+            }
+            idx += 1;
+        }
+    }
+
+    if ws.out_buf.len > 0 {
+        sync_mutex_lock(out_mutex);
+        buf_flush_fd(&mut ws.out_buf, 1);
+        sync_mutex_unlock(out_mutex);
+    }
+    if local_found != 0 {
+        sync_atomic_store(found_atomic, 1, ordering_release());
+    }
+
+    worker_scratch_free(ws);
+    re_free(re);
+    config_free(cfg);
+    0
+}
+
+// Fused parallel subtree walk+search worker.
+// Slot layout (20 x i64):
+//   0..12: same as parallel_worker (0..3 = top_dirs data/offs/lens/num_dirs)
+//  13: root_ptr (u64)
+//  14: root_len (i64)
+//  15: strip_dot_slash (i64)
+//  16: files_only (i64)
+//  17: extra_flags (bit 0: hidden, bit 1: no_ignore)
+//  18: max_depth (i64)
+fn parallel_subtree_worker(ctx_raw: u64) -> i64 {
+    // SAFETY: `ctx_raw` points to a valid 20-element `i64` parameter block alive until threads join.
+    let dirs_data = unsafe { ichor_rt_read_u64(ctx_raw, 0) };
+    // SAFETY: Valid slot 1.
+    let dirs_offs = unsafe { ichor_rt_read_u64(ctx_raw, 1) };
+    // SAFETY: Valid slot 2.
+    let dirs_lens = unsafe { ichor_rt_read_u64(ctx_raw, 2) };
+    // SAFETY: Valid slot 3.
+    let num_dirs = unsafe { ichor_rt_read_i64(ctx_raw, 3) };
+    // SAFETY: Valid slot 4.
+    let next_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 4) };
+    // SAFETY: Valid slot 5.
+    let out_mutex = unsafe { ichor_rt_read_u64(ctx_raw, 5) };
+    // SAFETY: Valid slot 6.
+    let found_atomic = unsafe { ichor_rt_read_u64(ctx_raw, 6) };
+    // SAFETY: Valid slot 7.
+    let pat_ptr = unsafe { ichor_rt_read_u64(ctx_raw, 7) };
+    // SAFETY: Valid slot 8.
+    let pat_len = unsafe { ichor_rt_read_i64(ctx_raw, 8) };
+    // SAFETY: Valid slot 9.
+    let flags = unsafe { ichor_rt_read_i64(ctx_raw, 9) };
+    // SAFETY: Valid slot 10.
+    let max_count = unsafe { ichor_rt_read_i64(ctx_raw, 10) };
+    // SAFETY: Valid slot 11.
+    let after_ctx = unsafe { ichor_rt_read_i64(ctx_raw, 11) };
+    // SAFETY: Valid slot 12.
+    let before_ctx = unsafe { ichor_rt_read_i64(ctx_raw, 12) };
+    // SAFETY: Valid slot 13.
+    let root_ptr = unsafe { ichor_rt_read_u64(ctx_raw, 13) };
+    // SAFETY: Valid slot 14.
+    let root_len = unsafe { ichor_rt_read_i64(ctx_raw, 14) };
+    // SAFETY: Valid slot 15.
+    let strip_ds_i = unsafe { ichor_rt_read_i64(ctx_raw, 15) };
+    let strip_ds = strip_ds_i != 0;
+    // SAFETY: Valid slot 16.
+    let files_only_i = unsafe { ichor_rt_read_i64(ctx_raw, 16) };
+    let files_only = files_only_i != 0;
+    // SAFETY: Valid slot 17.
+    let extra_flags = unsafe { ichor_rt_read_i64(ctx_raw, 17) };
+    // SAFETY: Valid slot 18.
+    let max_depth = unsafe { ichor_rt_read_i64(ctx_raw, 18) };
+    // SAFETY: Valid slot 19.
+    let dirs_flags = unsafe { ichor_rt_read_u64(ctx_raw, 19) };
+
+    let mut cfg = config_new();
+    cfg.ignore_case = (flags & 1) != 0;
+    cfg.fixed_strings = (flags & 2) != 0;
+    cfg.word_regexp = (flags & 4) != 0;
+    cfg.line_regexp = (flags & 8) != 0;
+    cfg.invert_match = (flags & 16) != 0;
+    cfg.count_mode = (flags & 32) != 0;
+    cfg.files_with_matches = (flags & 64) != 0;
+    cfg.files_without_match = (flags & 128) != 0;
+    cfg.only_matching = (flags & 256) != 0;
+    cfg.quiet = (flags & 512) != 0;
+    cfg.search_binary = (flags & 1024) != 0;
+    let show_fn = (flags & 2048) != 0;
+    let show_ln = (flags & 4096) != 0;
+    cfg.max_count = max_count;
+    cfg.after_context = after_ctx;
+    cfg.before_context = before_ctx;
+    cfg.hidden = (extra_flags & 1) != 0;
+    cfg.no_ignore = (extra_flags & 2) != 0;
+    cfg.max_depth = max_depth;
+
+    let re = if files_only {
+        re_compile(str_ptr(""), 0, false, true)
+    } else {
+        re_compile(pat_ptr, pat_len, cfg.ignore_case, cfg.fixed_strings)
+    };
+    let mut ws = worker_scratch_new();
+    let mut rules = ignore_new();
+    let mut dir_buf = buf_with_cap(4096);
+    let mut rel_buf = buf_with_cap(4096);
+    let mut name_buf = buf_with_cap(1024);
+    // SAFETY: Allocates an 8-byte cell for `d_type`.
+    let type_cell = unsafe { ichor_rt_alloc(8) };
+
+    buf_push_raw(&mut dir_buf, root_ptr, root_len);
+    while dir_buf.len > 1 && read_byte_raw(dir_buf.ptr, dir_buf.len - 1) == 47 {
+        dir_buf.len -= 1;
+    }
+    let root_clean_len = dir_buf.len;
+
+    if !cfg.no_ignore {
+        buf_push_str(&mut dir_buf, "/.git/info/exclude");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = root_clean_len;
+
+        buf_push_str(&mut dir_buf, "/.gitignore");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = root_clean_len;
+
+        buf_push_str(&mut dir_buf, "/.ignore");
+        ignore_load_file(&mut rules, dir_buf.ptr, dir_buf.len, str_ptr(""), 0);
+        dir_buf.len = root_clean_len;
+    }
+
+    let mut local_found = 0;
+    while true {
+        if cfg.quiet {
+            if sync_atomic_load(found_atomic, ordering_relaxed()) != 0 {
+                break;
+            }
+        }
+        let idx = sync_atomic_fetch_add(next_atomic, 1, ordering_relaxed());
+        if idx >= num_dirs {
+            break;
+        }
+        // SAFETY: `idx < num_dirs`.
+        let off = unsafe { ichor_rt_read_i64(dirs_offs, idx) };
+        // SAFETY: `idx < num_dirs`.
+        let dlen = unsafe { ichor_rt_read_i64(dirs_lens, idx) };
+        // SAFETY: `idx < num_dirs`.
+        let start_depth = unsafe { ichor_rt_read_i64(dirs_flags, idx) };
+        let dptr = dirs_data + (off as u64);
+
+        dir_buf.len = root_clean_len;
+        if root_clean_len > 0 && read_byte_raw(dir_buf.ptr, root_clean_len - 1) != 47 {
+            buf_push_byte(&mut dir_buf, 47);
+        }
+        buf_push_raw(&mut dir_buf, dptr, dlen);
+
+        buf_clear(&mut rel_buf);
+        buf_push_raw(&mut rel_buf, dptr, dlen);
+
+        let hit = walk_subtree_and_search(
+            &cfg,
+            &mut dir_buf,
+            &mut rel_buf,
+            &mut rules,
+            &re,
+            &mut ws,
+            out_mutex,
+            found_atomic,
+            &mut name_buf,
+            type_cell,
+            start_depth,
+            strip_ds,
+            show_fn,
+            show_ln,
+            files_only,
+        );
+        if hit != 0 {
+            local_found = 1;
+        }
+    }
+
+    if ws.out_buf.len > 0 {
+        sync_mutex_lock(out_mutex);
+        buf_flush_fd(&mut ws.out_buf, 1);
+        sync_mutex_unlock(out_mutex);
+    }
+    if local_found != 0 {
+        sync_atomic_store(found_atomic, 1, ordering_release());
+    }
+
+    if type_cell != (0 as u64) {
+        // SAFETY: `type_cell` was allocated above.
+        unsafe { ichor_rt_free(type_cell); }
+    }
+    buf_free(name_buf);
+    buf_free(rel_buf);
+    buf_free(dir_buf);
+    ignore_free(rules);
+    worker_scratch_free(ws);
+    re_free(re);
+    config_free(cfg);
+    0
+}
+
+fn run_parallel_single_dir(
+    cfg: &Config,
+    root_ptr: u64,
+    root_len: i64,
+    strip_ds: bool,
+    pat_ptr: u64,
+    pat_len: i64,
+    use_fixed: bool,
+    show_fn: bool,
+    show_ln: bool,
+    files_only: bool,
+    threads: i64,
+) -> bool {
+    let mut root_files = strlist_new();
+    let mut top_dirs = strlist_new();
+    scan_root_level(cfg, root_ptr, root_len, strip_ds, &mut root_files, &mut top_dirs);
+
+    let next_atomic = atomic_new(0);
+    let found_atomic = atomic_new(0);
+    let out_mutex = mutex_new(0);
+
+    // Process root-level files directly on main thread into out_buf before parallel subtrees
+    let n_rf = strlist_len(&root_files);
+    if n_rf > 0 {
+        let mut ws = worker_scratch_new();
+        if files_only {
+            let mut ri = 0;
+            while ri < n_rf {
+                buf_push_raw(
+                    &mut ws.out_buf,
+                    strlist_ptr(&root_files, ri),
+                    strlist_item_len(&root_files, ri)
+                );
+                buf_push_byte(&mut ws.out_buf, 10);
+                ri += 1;
+            }
+            atomic_store(&found_atomic, 1, ordering_release());
+        } else {
+            let re = re_compile(pat_ptr, pat_len, cfg.ignore_case, use_fixed);
+            let mut ri = 0;
+            while ri < n_rf {
+                let hits = search_file(
+                    strlist_ptr(&root_files, ri),
+                    strlist_item_len(&root_files, ri),
+                    &re,
+                    &mut ws,
+                    cfg,
+                    show_fn,
+                    show_ln,
+                );
+                if hits > 0 {
+                    atomic_store(&found_atomic, 1, ordering_release());
+                    if cfg.quiet {
+                        break;
+                    }
+                }
+                ri += 1;
+            }
+            re_free(re);
+        }
+        buf_flush_fd(&mut ws.out_buf, 1);
+        worker_scratch_free(ws);
+    }
+
+    let n_dirs = strlist_len(&top_dirs);
+    if n_dirs > 0 {
+        let mut eff_threads = threads;
+        if eff_threads > n_dirs {
+            eff_threads = n_dirs;
+        }
+        // SAFETY: Allocates a 20-slot `i64` parameter block for parallel subtree workers.
+        let ctx = unsafe { ichor_rt_alloc(20 * 8) };
+        let mut flags = 0;
+        if cfg.ignore_case { flags = flags | 1; }
+        if use_fixed { flags = flags | 2; }
+        if cfg.word_regexp { flags = flags | 4; }
+        if cfg.line_regexp { flags = flags | 8; }
+        if cfg.invert_match { flags = flags | 16; }
+        if cfg.count_mode { flags = flags | 32; }
+        if cfg.files_with_matches { flags = flags | 64; }
+        if cfg.files_without_match { flags = flags | 128; }
+        if cfg.only_matching { flags = flags | 256; }
+        if cfg.quiet { flags = flags | 512; }
+        if cfg.search_binary { flags = flags | 1024; }
+        if show_fn { flags = flags | 2048; }
+        if show_ln { flags = flags | 4096; }
+
+        let mut extra_flags = 0;
+        if cfg.hidden { extra_flags = extra_flags | 1; }
+        if cfg.no_ignore { extra_flags = extra_flags | 2; }
+
+        // SAFETY: Writing slots 0..18 into the 20-slot allocated `ctx` buffer.
+        unsafe {
+            ichor_rt_write_u64(ctx, 0, top_dirs.data.ptr);
+            ichor_rt_write_u64(ctx, 1, top_dirs.offsets.ptr);
+            ichor_rt_write_u64(ctx, 2, top_dirs.lens.ptr);
+            ichor_rt_write_i64(ctx, 3, n_dirs);
+            ichor_rt_write_u64(ctx, 4, atomic_raw(&next_atomic));
+            ichor_rt_write_u64(ctx, 5, mutex_raw(&out_mutex));
+            ichor_rt_write_u64(ctx, 6, atomic_raw(&found_atomic));
+            ichor_rt_write_u64(ctx, 7, pat_ptr);
+            ichor_rt_write_i64(ctx, 8, pat_len);
+            ichor_rt_write_i64(ctx, 9, flags);
+            ichor_rt_write_i64(ctx, 10, cfg.max_count);
+            ichor_rt_write_i64(ctx, 11, cfg.after_context);
+            ichor_rt_write_i64(ctx, 12, cfg.before_context);
+            ichor_rt_write_u64(ctx, 13, root_ptr);
+            ichor_rt_write_i64(ctx, 14, root_len);
+            ichor_rt_write_i64(ctx, 15, if strip_ds { 1 } else { 0 });
+            ichor_rt_write_i64(ctx, 16, if files_only { 1 } else { 0 });
+            ichor_rt_write_i64(ctx, 17, extra_flags);
+            ichor_rt_write_i64(ctx, 18, cfg.max_depth);
+            ichor_rt_write_u64(ctx, 19, top_dirs.flags.ptr);
+        }
+
+        // SAFETY: `parallel_subtree_worker` has signature `fn(u64) -> i64` and `ctx` lives until join.
+        unsafe { ichor_rt_parallel_run(eff_threads, fn_addr(parallel_subtree_worker), ctx); }
+        // SAFETY: All threads joined; freeing `ctx`.
+        unsafe { ichor_rt_free(ctx); }
+    }
+
+    let any = atomic_load(&found_atomic, ordering_acquire()) != 0;
+    mutex_free(out_mutex);
+    atomic_free(found_atomic);
+    atomic_free(next_atomic);
+    strlist_free(top_dirs);
+    strlist_free(root_files);
+    any
+}
+
+fn emit_json_summary(out: &mut Buf, stats: &SearchStats) {
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "type");
+    buf_push_jstr(&mut *out, "summary");
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "data");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "elapsed_total");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "secs");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "nanos");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "human");
+    buf_push_jstr(&mut *out, "0.000000s");
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "stats");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "elapsed");
+    buf_push_byte(&mut *out, 123);
+    buf_push_jkey(&mut *out, "secs");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "nanos");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "human");
+    buf_push_jstr(&mut *out, "0.000000s");
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "searches");
+    buf_push_i64(&mut *out, stats.searches);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "searches_with_match");
+    buf_push_i64(&mut *out, stats.searches_with_match);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "bytes_searched");
+    buf_push_i64(&mut *out, stats.bytes_searched);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "bytes_printed");
+    buf_push_i64(&mut *out, 0);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "matched_lines");
+    buf_push_i64(&mut *out, stats.matched_lines);
+    buf_push_byte(&mut *out, 44);
+    buf_push_jkey(&mut *out, "matches");
+    buf_push_i64(&mut *out, stats.matches);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 125);
+    buf_push_byte(&mut *out, 10);
+}
+
+fn build_combined_pattern(cfg: &Config, out: &mut Buf) {
+    let np = strlist_len(&cfg.patterns);
+    if np == 1 {
+        buf_push_raw(&mut *out, strlist_ptr(&cfg.patterns, 0), strlist_item_len(&cfg.patterns, 0));
+        return;
+    }
+    // Combine multiple `-e` patterns with `|` alternation (escaping literals if `-F`)
+    let mut i = 0;
+    while i < np {
+        if i > 0 {
+            buf_push_byte(&mut *out, 124);
+        }
+        buf_push_str(&mut *out, "(?:");
+        let pp = strlist_ptr(&cfg.patterns, i);
+        let pl = strlist_item_len(&cfg.patterns, i);
+        if cfg.fixed_strings {
+            let mut k = 0;
+            while k < pl {
+                let c = read_byte_raw(pp, k);
+                if c == 46 || c == 42 || c == 43 || c == 63 || c == 91 || c == 93
+                    || c == 40 || c == 41 || c == 123 || c == 125 || c == 124
+                    || c == 94 || c == 36 || c == 92
+                {
+                    buf_push_byte(&mut *out, 92);
+                }
+                buf_push_byte(&mut *out, c);
+                k += 1;
+            }
+        } else {
+            buf_push_raw(&mut *out, pp, pl);
+        }
+        buf_push_byte(&mut *out, 41);
+        i += 1;
+    }
+}
+
+fn main() -> i64 {
+    let cfg = parse_cli();
+    if cfg.show_help {
+        print_help();
+        config_free(cfg);
+        return 0;
+    }
+    if cfg.show_version {
+        print_version();
+        config_free(cfg);
+        return 0;
+    }
+    if cfg.has_error {
+        config_free(cfg);
+        return 2;
+    }
+
+    // `--files` mode: walk and print candidate paths directly with buffered stdout
+    if cfg.files_only {
+        let mut threads = cfg.threads;
+        if threads <= 0 {
+            threads = hw_concurrency();
+        }
+        if threads > 16 {
+            threads = 16;
+        }
+        let n_paths = strlist_len(&cfg.paths);
+        let mut single_dir_ok = false;
+        if n_paths == 0 {
+            single_dir_ok = true;
+        } else if n_paths == 1 {
+            let pp0 = strlist_ptr(&cfg.paths, 0);
+            let pl0 = strlist_item_len(&cfg.paths, 0);
+            // SAFETY: `pp0` has `pl0` readable bytes.
+            let is_d0 = unsafe { ichor_rt_is_dir(pp0, pl0) };
+            if is_d0 != 0 {
+                single_dir_ok = true;
+            }
+        }
+        let can_par_files = threads > 1
+            && cfg.sort_mode == 0
+            && strlist_len(&cfg.globs) == 0
+            && strlist_len(&cfg.types) == 0
+            && single_dir_ok;
+        if can_par_files {
+            let root_p = if n_paths == 0 { str_ptr(".") } else { strlist_ptr(&cfg.paths, 0) };
+            let root_l = if n_paths == 0 { 1 } else { strlist_item_len(&cfg.paths, 0) };
+            let any_f = run_parallel_single_dir(
+                &cfg,
+                root_p,
+                root_l,
+                n_paths == 0,
+                str_ptr(""),
+                0,
+                true,
+                false,
+                false,
+                true,
+                threads,
+            );
+            config_free(cfg);
+            return if any_f { 0 } else { 1 };
+        }
+        let mut files = strlist_with_cap(1024, 65_536);
+        collect_files(&cfg, &mut files);
+        let n = strlist_len(&files);
+        let mut out = buf_with_cap(65_536);
+        let mut i = 0;
+        while i < n {
+            buf_push_raw(&mut out, strlist_ptr(&files, i), strlist_item_len(&files, i));
+            buf_push_byte(&mut out, 10);
+            if out.len >= 65_536 {
+                buf_flush_fd(&mut out, 1);
+            }
+            i += 1;
+        }
+        buf_flush_fd(&mut out, 1);
+        buf_free(out);
+        strlist_free(files);
+        config_free(cfg);
+        return if n > 0 { 0 } else { 1 };
+    }
+
+    // Compile pattern (single or combined `-e` alternation)
+    let mut pat_buf = buf_with_cap(128);
+    build_combined_pattern(&cfg, &mut pat_buf);
+    let use_fixed = cfg.fixed_strings && strlist_len(&cfg.patterns) == 1;
+    let re = re_compile(pat_buf.ptr, pat_buf.len, cfg.ignore_case, use_fixed);
+    if !re.valid {
+        let msg = "igrep: invalid regular expression\n";
+        write_all_fd(2, str_ptr(msg), str_len(msg));
+        re_free(re);
+        buf_free(pat_buf);
+        config_free(cfg);
+        return 2;
+    }
+
+    // SAFETY: Queries whether stdin (fd 0) and stdout (fd 1) are TTYs.
+    let stdin_tty_i = unsafe { ichor_rt_isatty(0) };
+    let stdin_tty = stdin_tty_i != 0;
+    // SAFETY: Queries whether stdout (fd 1) is a TTY.
+    let stdout_tty_i = unsafe { ichor_rt_isatty(1) };
+    let stdout_tty = stdout_tty_i != 0;
+
+    let show_ln = if cfg.show_line_number == 1 {
+        true
+    } else if cfg.show_line_number == 0 {
+        false
+    } else {
+        stdout_tty
+    };
+
+    // Check stdin search mode: no explicit paths & stdin is not a TTY, or single path `-`
+    let mut use_stdin = false;
+    if !cfg.explicit_paths && !stdin_tty {
+        use_stdin = true;
+    } else if strlist_len(&cfg.paths) == 1 {
+        if raw_eq_str(strlist_ptr(&cfg.paths, 0), strlist_item_len(&cfg.paths, 0), "-") {
+            use_stdin = true;
+        }
+    }
+
+    if use_stdin {
+        let show_fn = cfg.show_filename == 1;
+        let mut ws = worker_scratch_new();
+        let hits = search_fd_stream(0, &re, &mut ws, &cfg, show_fn, show_ln);
+        if cfg.json_mode {
+            emit_json_summary(&mut ws.out_buf, &ws.stats);
+        }
+        buf_flush_fd(&mut ws.out_buf, 1);
+        worker_scratch_free(ws);
+        re_free(re);
+        buf_free(pat_buf);
+        config_free(cfg);
+        return if hits > 0 { 0 } else { 1 };
+    }
+
+    // Determine default filename display:
+    // Off only when searching a single explicit non-directory file (unless `-H` given).
+    let mut single_file_arg = false;
+    if strlist_len(&cfg.paths) == 1 {
+        let pp = strlist_ptr(&cfg.paths, 0);
+        let pl = strlist_item_len(&cfg.paths, 0);
+        // SAFETY: `pp` has `pl` readable bytes.
+        let is_d1 = unsafe { ichor_rt_is_dir(pp, pl) };
+        if is_d1 == 0 {
+            single_file_arg = true;
+        }
+    }
+    let show_fn = if cfg.show_filename == 1 {
+        true
+    } else if cfg.show_filename == 0 {
+        false
+    } else {
+        !single_file_arg
+    };
+
+    let mut threads = cfg.threads;
+    if threads <= 0 {
+        threads = hw_concurrency();
+    }
+    if threads > 16 {
+        threads = 16;
+    }
+
+    // Fast fused parallel walk+search path for single-directory walks (overlaps directory traversal and scanning!)
+    let n_paths = strlist_len(&cfg.paths);
+    let can_fused_par = threads > 1
+        && cfg.sort_mode == 0
+        && !cfg.json_mode
+        && strlist_len(&cfg.globs) == 0
+        && strlist_len(&cfg.types) == 0
+        && (n_paths == 0 || (n_paths == 1 && !single_file_arg));
+
+    if can_fused_par {
+        let root_p = if n_paths == 0 { str_ptr(".") } else { strlist_ptr(&cfg.paths, 0) };
+        let root_l = if n_paths == 0 { 1 } else { strlist_item_len(&cfg.paths, 0) };
+        let any_hit = run_parallel_single_dir(
+            &cfg,
+            root_p,
+            root_l,
+            n_paths == 0,
+            pat_buf.ptr,
+            pat_buf.len,
+            use_fixed,
+            show_fn,
+            show_ln,
+            false,
+            threads,
+        );
+        re_free(re);
+        buf_free(pat_buf);
+        config_free(cfg);
+        return if any_hit { 0 } else { 1 };
+    }
+
+    let mut files = strlist_with_cap(1024, 65_536);
+    collect_files(&cfg, &mut files);
+    let num_files = strlist_len(&files);
+
+    let can_parallel = threads > 1
+        && num_files >= 24
+        && cfg.sort_mode == 0
+        && !cfg.json_mode;
+
+    let mut any_match = false;
+
+    if can_parallel {
+        let next_atomic = atomic_new(0);
+        let found_atomic = atomic_new(0);
+        let out_mutex = mutex_new(0);
+
+        // SAFETY: Allocates a 16-slot `i64` parameter block for parallel workers.
+        let ctx = unsafe { ichor_rt_alloc(16 * 8) };
+        let mut flags = 0;
+        if cfg.ignore_case { flags = flags | 1; }
+        if use_fixed { flags = flags | 2; }
+        if cfg.word_regexp { flags = flags | 4; }
+        if cfg.line_regexp { flags = flags | 8; }
+        if cfg.invert_match { flags = flags | 16; }
+        if cfg.count_mode { flags = flags | 32; }
+        if cfg.files_with_matches { flags = flags | 64; }
+        if cfg.files_without_match { flags = flags | 128; }
+        if cfg.only_matching { flags = flags | 256; }
+        if cfg.quiet { flags = flags | 512; }
+        if cfg.search_binary { flags = flags | 1024; }
+        if show_fn { flags = flags | 2048; }
+        if show_ln { flags = flags | 4096; }
+
+        // SAFETY: Writing slots 0..12 into the 16-slot allocated `ctx` buffer.
+        unsafe {
+            ichor_rt_write_u64(ctx, 0, files.data.ptr);
+            ichor_rt_write_u64(ctx, 1, files.offsets.ptr);
+            ichor_rt_write_u64(ctx, 2, files.lens.ptr);
+            ichor_rt_write_i64(ctx, 3, num_files);
+            ichor_rt_write_u64(ctx, 4, atomic_raw(&next_atomic));
+            ichor_rt_write_u64(ctx, 5, mutex_raw(&out_mutex));
+            ichor_rt_write_u64(ctx, 6, atomic_raw(&found_atomic));
+            ichor_rt_write_u64(ctx, 7, pat_buf.ptr);
+            ichor_rt_write_i64(ctx, 8, pat_buf.len);
+            ichor_rt_write_i64(ctx, 9, flags);
+            ichor_rt_write_i64(ctx, 10, cfg.max_count);
+            ichor_rt_write_i64(ctx, 11, cfg.after_context);
+            ichor_rt_write_i64(ctx, 12, cfg.before_context);
+        }
+
+        // SAFETY: `parallel_worker` has signature `fn(u64) -> i64` and `ctx` stays alive until all threads join.
+        unsafe { ichor_rt_parallel_run(threads, fn_addr(parallel_worker), ctx); }
+
+        any_match = atomic_load(&found_atomic, ordering_acquire()) != 0;
+        // SAFETY: All workers joined; freeing `ctx`.
+        unsafe { ichor_rt_free(ctx); }
+        mutex_free(out_mutex);
+        atomic_free(found_atomic);
+        atomic_free(next_atomic);
+    } else {
+        let mut ws = worker_scratch_new();
+        let mut i = 0;
+        while i < num_files {
+            let pp = strlist_ptr(&files, i);
+            let pl = strlist_item_len(&files, i);
+            let hits = search_file(pp, pl, &re, &mut ws, &cfg, show_fn, show_ln);
+            if hits > 0 {
+                any_match = true;
+                if cfg.quiet {
+                    break;
+                }
+            }
+            if ws.out_buf.len >= 65_536 {
+                buf_flush_fd(&mut ws.out_buf, 1);
+            }
+            i += 1;
+        }
+        if cfg.json_mode {
+            emit_json_summary(&mut ws.out_buf, &ws.stats);
+        }
+        buf_flush_fd(&mut ws.out_buf, 1);
+        worker_scratch_free(ws);
+    }
+
+    strlist_free(files);
+    re_free(re);
+    buf_free(pat_buf);
+    config_free(cfg);
+    if any_match { 0 } else { 1 }
+}
