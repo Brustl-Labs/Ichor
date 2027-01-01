@@ -1,0 +1,19 @@
+// expect-error: E0245
+// category: type-safety
+// description: Calling a `fails` FnPtr inside a closure without `?` or `try`/`catch` must be rejected
+
+struct MyErr {
+    code: i64,
+}
+
+fn fallible() -> i64 fails MyErr {
+    42
+}
+
+fn main() {
+    let c = || {
+        let f = fallible
+        f()
+    }
+    let _r = c()
+}

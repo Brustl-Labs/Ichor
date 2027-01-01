@@ -3833,6 +3833,47 @@ impl ActiveEffectBinding {
     }
 }
 
+struct CallableTarget {
+    params: Vec<Type>,
+    ret: Type,
+    effects: Vec<String>,
+    is_unsafe: bool,
+    is_extern: bool,
+}
+
+impl CallableTarget {
+    fn from_type(ty: Type) -> Result<Self, Type> {
+        match ty {
+            Type::FnPtr {
+                params,
+                ret,
+                effects,
+                is_unsafe,
+                is_extern,
+            } => Ok(Self {
+                params,
+                ret: *ret,
+                effects,
+                is_unsafe,
+                is_extern,
+            }),
+            Type::Closure {
+                params,
+                ret,
+                effects,
+                ..
+            } => Ok(Self {
+                params,
+                ret: *ret,
+                effects,
+                is_unsafe: false,
+                is_extern: false,
+            }),
+            other => Err(other),
+        }
+    }
+}
+
 struct FnChecker<'a> {
     structs: &'a HashMap<String, StructInfo>,
     functions: &'a HashMap<String, FnSig>,
@@ -3998,6 +4039,111 @@ impl<'a> FnChecker<'a> {
             )
             .with_primary_label(format!("unhandled `fails {}` error(s)", err_list)),
         );
+    }
+
+    fn check_callable_call(
+        &mut self,
+        target: CallableTarget,
+        callee_name: Option<&str>,
+        args: &[Expr],
+        is_try_operand: bool,
+        span: Span,
+    ) -> Type {
+        if target.is_extern && self.unsafe_depth == 0 {
+            let msg = match callee_name {
+                Some(name) => format!(
+                    // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                    "call to extern FFI function pointer `{}` requires an `unsafe` block or `unsafe fn`",
+                    name
+                ),
+                // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
+                None => "call through extern FFI function pointer requires an `unsafe` block or `unsafe fn`".to_string(),
+            };
+            self.errors.push(
+                Diagnostic::error("E0403", msg, span).with_note(
+                    "foreign functions cannot be verified by the Ichor compiler",
+                    None,
+                ),
+            );
+        } else if target.is_unsafe && self.unsafe_depth == 0 {
+            let msg = match callee_name {
+                Some(name) => format!(
+                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                    "call to unsafe function pointer `{}` requires an `unsafe` block or `unsafe fn`",
+                    name
+                ),
+                // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
+                None => "call through unsafe function pointer requires an `unsafe` block or `unsafe fn`".to_string(),
+            };
+            self.errors.push(
+                Diagnostic::error("E0402", msg, span).with_note(
+                    "caller must uphold the function's safety invariants inside `unsafe`",
+                    None,
+                ),
+            );
+        }
+        if args.len() != target.params.len() {
+            let msg = match callee_name {
+                Some(name) => format!(
+                    "function `{}` expects {} arguments, found {}",
+                    name,
+                    target.params.len(),
+                    args.len()
+                ),
+                None => format!(
+                    "function pointer expects {} argument(s), found {}",
+                    target.params.len(),
+                    args.len()
+                ),
+            };
+            self.errors.push(Diagnostic::error("E0225", msg, span));
+        }
+        for (arg, pty) in args.iter().zip(target.params.iter()) {
+            let actual = self.check_expr(arg, Some(pty));
+            if !types_compatible(&actual, pty) {
+                let msg = match callee_name {
+                    Some(name) => format!(
+                        "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
+                        name, pty, actual
+                    ),
+                    None => format!(
+                        "argument type mismatch: expected `{}`, found `{}`",
+                        pty, actual
+                    ),
+                };
+                self.errors.push(Diagnostic::error("E0226", msg, arg.span));
+            }
+        }
+        for arg in args.iter().skip(target.params.len()) {
+            self.check_expr(arg, None);
+        }
+        for eff in &target.effects {
+            let msg = match callee_name {
+                Some(name) => format!(
+                    "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
+                    name, eff
+                ),
+                None => format!(
+                    "call through function pointer requires effect `{}` which is not provided or declared in `needs`",
+                    eff
+                ),
+            };
+            self.require_effect(eff, msg, span);
+        }
+        if let Type::Enum(ref ename) = target.ret {
+            if let Some((_, fail_tys)) = self
+                .env
+                .and_then(|e| e.fails_result_enums.get(ename))
+                .cloned()
+            {
+                let callee_desc = match callee_name {
+                    Some(name) => format!("function `{}`", name),
+                    None => "function value".to_string(),
+                };
+                self.check_call_fails(&callee_desc, &fail_tys, is_try_operand, span);
+            }
+        }
+        target.ret
     }
 
     fn build_catch_error_type(&mut self, collected: &[Type], span: Span) -> Type {
@@ -5289,103 +5435,9 @@ impl<'a> FnChecker<'a> {
             } => self.check_call(callee, type_args, args, expected, is_try_operand, expr.span),
             ExprKind::CallExpr { callee, args } => {
                 let callee_ty = self.check_expr(callee, None);
-                let callable = match callee_ty {
-                    Type::FnPtr {
-                        params,
-                        ret,
-                        effects,
-                        is_unsafe,
-                        is_extern,
-                    } => Ok((params, ret, effects, is_unsafe, is_extern)),
-                    Type::Closure {
-                        params,
-                        ret,
-                        effects,
-                        ..
-                    } => Ok((params, ret, effects, false, false)),
-                    other => Err(other),
-                };
-                match callable {
-                    Ok((params, ret, effects, is_unsafe, is_extern)) => {
-                        if is_extern && self.unsafe_depth == 0 {
-                            self.errors.push(
-                                Diagnostic::error(
-                                    "E0403",
-                                    // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
-                                    "call through extern FFI function pointer requires an `unsafe` block or `unsafe fn`",
-                                    expr.span,
-                                )
-                                .with_note(
-                                    "foreign functions cannot be verified by the Ichor compiler",
-                                    None,
-                                ),
-                            );
-                        } else if is_unsafe && self.unsafe_depth == 0 {
-                            self.errors.push(
-                                Diagnostic::error(
-                                    "E0402",
-                                    // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
-                                    "call through unsafe function pointer requires an `unsafe` block or `unsafe fn`",
-                                    expr.span,
-                                )
-                                .with_note(
-                                    "caller must uphold the function's safety invariants inside `unsafe`",
-                                    None,
-                                ),
-                            );
-                        }
-                        if args.len() != params.len() {
-                            self.errors.push(Diagnostic::error(
-                                "E0225",
-                                format!(
-                                    "function pointer expects {} argument(s), found {}",
-                                    params.len(),
-                                    args.len()
-                                ),
-                                expr.span,
-                            ));
-                        }
-                        for (arg, pty) in args.iter().zip(params.iter()) {
-                            let aty = self.check_expr(arg, Some(pty));
-                            if !types_compatible(&aty, pty) {
-                                self.errors.push(Diagnostic::error(
-                                    "E0226",
-                                    format!(
-                                        "argument type mismatch: expected `{}`, found `{}`",
-                                        pty, aty
-                                    ),
-                                    arg.span,
-                                ));
-                            }
-                        }
-                        for arg in args.iter().skip(params.len()) {
-                            self.check_expr(arg, None);
-                        }
-                        for eff in &effects {
-                            self.require_effect(
-                                eff,
-                                format!(
-                                    "call through function pointer requires effect `{}` which is not provided or declared in `needs`",
-                                    eff
-                                ),
-                                expr.span,
-                            );
-                        }
-                        if let Type::Enum(ref ename) = *ret {
-                            if let Some((_, fail_tys)) = self
-                                .env
-                                .and_then(|e| e.fails_result_enums.get(ename))
-                                .cloned()
-                            {
-                                self.check_call_fails(
-                                    "function value",
-                                    &fail_tys,
-                                    is_try_operand,
-                                    expr.span,
-                                );
-                            }
-                        }
-                        *ret
+                match CallableTarget::from_type(callee_ty) {
+                    Ok(target) => {
+                        self.check_callable_call(target, None, args, is_try_operand, expr.span)
                     }
                     Err(Type::Error) => {
                         for a in args {
@@ -6052,9 +6104,36 @@ impl<'a> FnChecker<'a> {
                 self.closure_effect_collector = prev_collector;
                 self.active_effects = prev_effects;
                 self.scopes.pop();
+                let ret_ty = match exp_ret {
+                    Some(er) => {
+                        if !body_ty.is_error()
+                            && body_ty != Type::Never
+                            && !types_compatible(&body_ty, &er)
+                        {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0203",
+                                    format!(
+                                        "mismatched closure return type: expected `{}`, found `{}`",
+                                        er, body_ty
+                                    ),
+                                    body.span,
+                                )
+                                .with_primary_label(format!(
+                                    "expected `{}`, found `{}`",
+                                    er, body_ty
+                                )),
+                            );
+                            body_ty
+                        } else {
+                            er
+                        }
+                    }
+                    None => body_ty,
+                };
                 Type::Closure {
                     params: param_tys,
-                    ret: Box::new(exp_ret.unwrap_or(body_ty)),
+                    ret: Box::new(ret_ty),
                     effects: collected,
                     captures: Box::new(captures),
                 }
@@ -8892,95 +8971,10 @@ impl<'a> FnChecker<'a> {
         }
 
         // Check local closure / FnPtr variable call
-        let local_callable = match self.lookup(callee) {
-            Some(Type::FnPtr {
-                params,
-                ret,
-                effects,
-                is_unsafe,
-                is_extern,
-            }) => Some((params, ret, effects, is_unsafe, is_extern)),
-            Some(Type::Closure {
-                params,
-                ret,
-                effects,
-                ..
-            }) => Some((params, ret, effects, false, false)),
-            _ => None,
-        };
-        if let Some((params, ret, effects, is_unsafe, is_extern)) = local_callable {
-            if is_extern && self.unsafe_depth == 0 {
-                self.errors.push(
-                    Diagnostic::error(
-                        "E0403",
-                        format!(
-                            // SAFETY-REVIEW: diagnostic string enforcing E0403 unsafe boundary.
-                            "call to extern FFI function pointer `{}` requires an `unsafe` block or `unsafe fn`",
-                            callee
-                        ),
-                        span,
-                    )
-                    .with_note(
-                        "foreign functions cannot be verified by the Ichor compiler",
-                        None,
-                    ),
-                );
-            } else if is_unsafe && self.unsafe_depth == 0 {
-                self.errors.push(
-                    Diagnostic::error(
-                        "E0402",
-                        format!(
-                            // SAFETY-REVIEW: diagnostic string enforcing E0402 unsafe boundary.
-                            "call to unsafe function pointer `{}` requires an `unsafe` block or `unsafe fn`",
-                            callee
-                        ),
-                        span,
-                    )
-                    .with_note(
-                        "caller must uphold the function's safety invariants inside `unsafe`",
-                        None,
-                    ),
-                );
+        if let Some(local_ty) = self.lookup(callee) {
+            if let Ok(target) = CallableTarget::from_type(local_ty) {
+                return self.check_callable_call(target, Some(callee), args, is_try_operand, span);
             }
-            if args.len() != params.len() {
-                self.errors.push(Diagnostic::error(
-                    "E0225",
-                    format!(
-                        "function `{}` expects {} arguments, found {}",
-                        callee,
-                        params.len(),
-                        args.len()
-                    ),
-                    span,
-                ));
-            }
-            for (arg, pty) in args.iter().zip(params.iter()) {
-                let actual = self.check_expr(arg, Some(pty));
-                if !types_compatible(&actual, pty) {
-                    self.errors.push(Diagnostic::error(
-                        "E0226",
-                        format!(
-                            "argument type mismatch in call to `{}`: expected `{}`, found `{}`",
-                            callee, pty, actual
-                        ),
-                        arg.span,
-                    ));
-                }
-            }
-            for arg in args.iter().skip(params.len()) {
-                self.check_expr(arg, None);
-            }
-            for eff in &effects {
-                self.require_effect(
-                    eff,
-                    format!(
-                        "call to `{}` requires effect `{}` which is not provided or declared in `needs`",
-                        callee, eff
-                    ),
-                    span,
-                );
-            }
-            return *ret;
         }
 
         // Check tuple struct constructor call (e.g. `UserId(42)`)
@@ -10740,6 +10734,341 @@ mod receiver_mutability_tests {
             Some(&ReceiverMode::SharedRef)
         );
         assert!(checker.errors.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod callable_and_closure_tests {
+    use super::*;
+    use ichor_ast::{Block, Expr, ExprKind, LocalExprId, ModuleId, Stmt, StmtKind};
+
+    #[test]
+    fn local_fnptr_and_callexpr_both_enforce_fails_e0245() {
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        let fails_enum_name = "__FailsResult_i64__MyErr".to_string();
+        env.fails_result_enums.insert(
+            fails_enum_name.clone(),
+            (Type::I64, vec![Type::Struct("MyErr".into())]),
+        );
+
+        let fn_ty = Type::FnPtr {
+            params: vec![],
+            ret: Box::new(Type::Enum(fails_enum_name)),
+            effects: vec![],
+            is_unsafe: false,
+            is_extern: false,
+        };
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        checker.env = Some(&env);
+        checker.insert("f".into(), fn_ty);
+
+        // Unhandled local identifier call `f()` must emit E0245.
+        checker.check_call("f", &[], &[], None, false, Span::new(0, 3));
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|d| d.code == "E0245" && d.message.contains("`f`") && d.message.contains("MyErr")),
+            "expected E0245 for unhandled local FnPtr call, got {:?}",
+            checker.errors
+        );
+
+        // Handled local identifier call `f()?` (`is_try_operand = true`) must not emit E0245.
+        checker.errors.clear();
+        checker.check_call("f", &[], &[], None, true, Span::new(4, 8));
+        assert!(
+            checker.errors.is_empty(),
+            "expected no errors for handled local FnPtr call, got {:?}",
+            checker.errors
+        );
+
+        // Unhandled CallExpr `(f)()` must also emit E0245.
+        let call_expr = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(2),
+            kind: ExprKind::CallExpr {
+                callee: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(1),
+                    kind: ExprKind::Ident("f".into()),
+                    span: Span::new(10, 11),
+                }),
+                args: vec![],
+            },
+            span: Span::new(9, 14),
+        };
+        checker.check_expr(&call_expr, None);
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|d| d.code == "E0245" && d.message.contains("MyErr")),
+            "expected E0245 for unhandled CallExpr FnPtr call, got {:?}",
+            checker.errors
+        );
+    }
+
+    #[test]
+    fn closure_return_validation_emits_e0203_and_preserves_body_type() {
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+
+        let expected_fn = Type::FnPtr {
+            params: vec![Type::I64],
+            ret: Box::new(Type::I64),
+            effects: vec![],
+            is_unsafe: false,
+            is_extern: false,
+        };
+
+        // 1. Mismatched expression body `|x| true` against `fn(i64) -> i64`
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        let mismatched_closure = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(10),
+            kind: ExprKind::Closure {
+                params: vec![("x".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(11),
+                    kind: ExprKind::BoolLit(true),
+                    span: Span::new(4, 8),
+                }),
+            },
+            span: Span::new(0, 8),
+        };
+        let ty = checker.check_expr(&mismatched_closure, Some(&expected_fn));
+        assert!(
+            checker.errors.iter().any(|d| d.code == "E0203"),
+            "expected E0203 for mismatched closure return, got {:?}",
+            checker.errors
+        );
+        match ty {
+            Type::Closure { ret, .. } => assert_eq!(*ret, Type::Bool),
+            other => panic!("expected Type::Closure, got {:?}", other),
+        }
+
+        // 2. Unit-returning block body `|x| { let y = x }` against `fn(i64) -> i64`
+        checker.errors.clear();
+        let unit_block_closure = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(20),
+            kind: ExprKind::Closure {
+                params: vec![("x".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(21),
+                    kind: ExprKind::BlockExpr(Block {
+                        stmts: vec![],
+                        tail_expr: None,
+                        span: Span::new(10, 12),
+                    }),
+                    span: Span::new(10, 12),
+                }),
+            },
+            span: Span::new(6, 12),
+        };
+        let ty = checker.check_expr(&unit_block_closure, Some(&expected_fn));
+        assert!(
+            checker.errors.iter().any(|d| d.code == "E0203"),
+            "expected E0203 for unit-returning closure block, got {:?}",
+            checker.errors
+        );
+        match ty {
+            Type::Closure { ret, .. } => assert_eq!(*ret, Type::Unit),
+            other => panic!("expected Type::Closure, got {:?}", other),
+        }
+
+        // 3. Diverging body `|x| { return x }` against `fn(i64) -> i64` must be allowed
+        checker.errors.clear();
+        let diverging_closure = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(30),
+            kind: ExprKind::Closure {
+                params: vec![("x".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(31),
+                    kind: ExprKind::BlockExpr(Block {
+                        stmts: vec![Stmt {
+                            kind: StmtKind::Return(Some(Expr {
+                                module_id: ModuleId::ROOT,
+                                id: LocalExprId(32),
+                                kind: ExprKind::Ident("x".into()),
+                                span: Span::new(20, 21),
+                            })),
+                            span: Span::new(13, 21),
+                        }],
+                        tail_expr: None,
+                        span: Span::new(12, 22),
+                    }),
+                    span: Span::new(12, 22),
+                }),
+            },
+            span: Span::new(8, 22),
+        };
+        let ty = checker.check_expr(&diverging_closure, Some(&expected_fn));
+        assert!(
+            checker.errors.is_empty(),
+            "expected diverging closure body to pass, got {:?}",
+            checker.errors
+        );
+        match ty {
+            Type::Closure { ret, .. } => assert_eq!(*ret, Type::I64),
+            other => panic!("expected Type::Closure, got {:?}", other),
+        }
+
+        // 4. Error body `|x| unknown_ident` must not emit cascading E0203
+        checker.errors.clear();
+        let err_closure = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(40),
+            kind: ExprKind::Closure {
+                params: vec![("x".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(41),
+                    kind: ExprKind::Ident("unknown_ident".into()),
+                    span: Span::new(30, 43),
+                }),
+            },
+            span: Span::new(26, 43),
+        };
+        checker.check_expr(&err_closure, Some(&expected_fn));
+        assert!(
+            checker.errors.iter().any(|d| d.code == "E0211"),
+            "expected E0211 for unknown identifier, got {:?}",
+            checker.errors
+        );
+        assert!(
+            !checker.errors.iter().any(|d| d.code == "E0203"),
+            "must not emit cascading E0203 when closure body is Type::Error, got {:?}",
+            checker.errors
+        );
+    }
+
+    #[test]
+    fn closure_param_fnptr_fails_emits_e0245_and_call_arg_closure_mismatch_emits_e0203_and_e0226() {
+        let structs = HashMap::new();
+        let mut functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        let fails_enum_name = "__FailsResult_i64__MyErr".to_string();
+        env.fails_result_enums.insert(
+            fails_enum_name.clone(),
+            (Type::I64, vec![Type::Struct("MyErr".into())]),
+        );
+
+        let fallible_fn_ty = Type::FnPtr {
+            params: vec![],
+            ret: Box::new(Type::Enum(fails_enum_name)),
+            effects: vec![],
+            is_unsafe: false,
+            is_extern: false,
+        };
+        let expected_runner_ty = Type::FnPtr {
+            params: vec![fallible_fn_ty],
+            ret: Box::new(Type::I64),
+            effects: vec![],
+            is_unsafe: false,
+            is_extern: false,
+        };
+
+        // Closure parameter `cb` inferred as fallible FnPtr, invoked as `cb()` without `?`.
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        checker.env = Some(&env);
+        let closure_with_param = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(50),
+            kind: ExprKind::Closure {
+                params: vec![("cb".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(51),
+                    kind: ExprKind::Call {
+                        callee: "cb".into(),
+                        type_args: vec![],
+                        args: vec![],
+                    },
+                    span: Span::new(6, 10),
+                }),
+            },
+            span: Span::new(0, 10),
+        };
+        checker.check_expr(&closure_with_param, Some(&expected_runner_ty));
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|d| d.code == "E0245" && d.message.contains("`cb`") && d.message.contains("MyErr")),
+            "expected E0245 for unhandled closure-parameter FnPtr call, got {:?}",
+            checker.errors
+        );
+
+        // Call-site `apply(|x| true)` where `apply(f: fn(i64) -> i64)` must emit both E0203 and E0226.
+        functions.insert(
+            "apply".into(),
+            FnSig {
+                name: "apply".into(),
+                params: vec![(
+                    "f".into(),
+                    false,
+                    Type::FnPtr {
+                        params: vec![Type::I64],
+                        ret: Box::new(Type::I64),
+                        effects: vec![],
+                        is_unsafe: false,
+                        is_extern: false,
+                    },
+                )],
+                return_type: Type::I64,
+                is_async: false,
+                is_unsafe: false,
+                is_extern: false,
+                extern_abi: None,
+                fast_math: false,
+                multiversion: None,
+                span: Span::new(0, 1),
+            },
+        );
+        let mut checker2 =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        let arg_closure = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(60),
+            kind: ExprKind::Closure {
+                params: vec![("x".into(), None)],
+                body: Box::new(Expr {
+                    module_id: ModuleId::ROOT,
+                    id: LocalExprId(61),
+                    kind: ExprKind::BoolLit(true),
+                    span: Span::new(14, 18),
+                }),
+            },
+            span: Span::new(10, 18),
+        };
+        checker2.check_call("apply", &[], &[arg_closure], None, false, Span::new(4, 19));
+        assert!(
+            checker2.errors.iter().any(|d| d.code == "E0203"),
+            "expected E0203 for mismatched closure argument body, got {:?}",
+            checker2.errors
+        );
+        assert!(
+            checker2.errors.iter().any(|d| d.code == "E0226"),
+            "expected caller-side E0226 for mismatched closure argument, got {:?}",
+            checker2.errors
+        );
     }
 }
 
