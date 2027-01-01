@@ -1,16 +1,20 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ichor_ast::{
-    ExternFnDecl, FieldDef, FnDef, Item, ReprKind, StaticDef, StructDef, TraitImplDef, TypeExpr,
-    TypeExprKind,
+    ConstDef, EffectDef, EnumDef, ExternFnDecl, FieldDef, FnDef, FnSigDef, GenericParam, ImplDef,
+    Item, ModDef, ModuleId, Program, ReprKind, StaticDef, StructDef, TraitDef, TraitImplDef,
+    TypeAliasDef, TypeExpr, TypeExprKind, VariantKind,
 };
 use ichor_manifest::{active_toolchain_version, MANIFEST_FILENAME};
 use ichor_span::{span_to_source_pos, suggest_near_names, SourcePos, Span};
 use ichor_typeck::{Type, TypedProgram};
 
 use crate::guide::json_escape;
-use crate::{is_ichor_source_path, load_source_file};
+use crate::{
+    inject_builtin_prelude, is_ichor_source_path, load_source_file, resolve_import_path_flexible,
+    resolve_mod_path,
+};
 
 /// Kind of a compiler-resolved symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +24,14 @@ pub enum SymbolKind {
     Struct,
     Field,
     Static,
+    Const,
+    Mod,
+    TypeAlias,
+    Enum,
+    Trait,
+    Impl,
     TraitImpl,
+    Effect,
     Builtin,
 }
 
@@ -32,7 +43,14 @@ impl SymbolKind {
             Self::Struct => "struct",
             Self::Field => "field",
             Self::Static => "static",
+            Self::Const => "const",
+            Self::Mod => "mod",
+            Self::TypeAlias => "type",
+            Self::Enum => "enum",
+            Self::Trait => "trait",
+            Self::Impl => "impl",
             Self::TraitImpl => "impl",
+            Self::Effect => "effect",
             Self::Builtin => "builtin",
         }
     }
@@ -253,6 +271,76 @@ fn format_type_expr(ty: &TypeExpr) -> String {
     }
 }
 
+fn format_generics(generics: &[GenericParam]) -> String {
+    if generics.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = generics
+        .iter()
+        .map(|g| match g {
+            GenericParam::Type { name, bounds, .. } => {
+                if bounds.is_empty() {
+                    name.clone()
+                } else {
+                    let bstrs: Vec<String> = bounds.iter().map(|b| b.join("::")).collect();
+                    format!("{}: {}", name, bstrs.join(" + "))
+                }
+            }
+            GenericParam::Const { name, ty, .. } => {
+                format!("const {}: {}", name, format_type_expr(ty))
+            }
+        })
+        .collect();
+    format!("<{}>", parts.join(", "))
+}
+
+fn format_fn_sig_def(sig: &FnSigDef, resolved: Option<&ichor_typeck::FnSig>) -> String {
+    let mut prefix = String::new();
+    if sig.is_const {
+        prefix.push_str("const ");
+    }
+    if sig.is_unsafe {
+        prefix.push_str("unsafe ");
+    }
+    if sig.is_async {
+        prefix.push_str("async ");
+    }
+    let gen = format_generics(&sig.generics);
+    let params: Vec<String> = sig
+        .params
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let ty_str = resolved
+                .and_then(|r| r.params.get(idx))
+                .filter(|(_, _, t)| !t.is_error())
+                .map(|(_, _, t)| t.to_string())
+                .unwrap_or_else(|| format_type_expr(&p.ty));
+            if p.mutable {
+                format!("mut {}: {}", p.name, ty_str)
+            } else {
+                format!("{}: {}", p.name, ty_str)
+            }
+        })
+        .collect();
+    let ret_str = resolved
+        .map(|r| &r.return_type)
+        .filter(|t| !t.is_error())
+        .map(|t| {
+            if *t == Type::Unit {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        })
+        .unwrap_or_else(|| sig.return_type.as_ref().map(format_type_expr));
+
+    match ret_str {
+        Some(rt) => format!("{}fn {}{}({}) -> {}", prefix, sig.name, gen, params.join(", "), rt),
+        None => format!("{}fn {}{}({})", prefix, sig.name, gen, params.join(", ")),
+    }
+}
+
 fn format_fn_signature(f: &FnDef, typed: &TypedProgram) -> String {
     let mut prefix = String::new();
     if f.is_unsafe {
@@ -261,28 +349,47 @@ fn format_fn_signature(f: &FnDef, typed: &TypedProgram) -> String {
     if f.is_async {
         prefix.push_str("async ");
     }
+    let gen = format_generics(&f.generics);
     if let Some(sig) = typed.functions.get(&f.name) {
         let params: Vec<String> = sig
             .params
             .iter()
-            .map(|(n, m, t)| {
-                if *m {
-                    format!("mut {}: {}", n, t)
+            .enumerate()
+            .map(|(idx, (n, m, t))| {
+                let ty_str = if !t.is_error() {
+                    t.to_string()
                 } else {
-                    format!("{}: {}", n, t)
+                    f.params
+                        .get(idx)
+                        .map(|p| format_type_expr(&p.ty))
+                        .unwrap_or_else(|| t.to_string())
+                };
+                if *m {
+                    format!("mut {}: {}", n, ty_str)
+                } else {
+                    format!("{}: {}", n, ty_str)
                 }
             })
             .collect();
-        if sig.return_type == Type::Unit {
-            format!("{}fn {}({})", prefix, sig.name, params.join(", "))
+        let ret_str = if !sig.return_type.is_error() {
+            if sig.return_type == Type::Unit {
+                None
+            } else {
+                Some(sig.return_type.to_string())
+            }
         } else {
-            format!(
-                "{}fn {}({}) -> {}",
+            f.return_type.as_ref().map(format_type_expr)
+        };
+        match ret_str {
+            None => format!("{}fn {}{}({})", prefix, sig.name, gen, params.join(", ")),
+            Some(rt) => format!(
+                "{}fn {}{}({}) -> {}",
                 prefix,
                 sig.name,
+                gen,
                 params.join(", "),
-                sig.return_type
-            )
+                rt
+            ),
         }
     } else {
         let params: Vec<String> = f
@@ -298,13 +405,14 @@ fn format_fn_signature(f: &FnDef, typed: &TypedProgram) -> String {
             .collect();
         match &f.return_type {
             Some(rt) => format!(
-                "{}fn {}({}) -> {}",
+                "{}fn {}{}({}) -> {}",
                 prefix,
                 f.name,
+                gen,
                 params.join(", "),
                 format_type_expr(rt)
             ),
-            None => format!("{}fn {}({})", prefix, f.name, params.join(", ")),
+            None => format!("{}fn {}{}({})", prefix, f.name, gen, params.join(", ")),
         }
     }
 }
@@ -398,6 +506,123 @@ fn format_trait_impl_signature(ti: &TraitImplDef) -> String {
     let unsafe_kw = if ti.is_unsafe { "unsafe " } else { "" };
     let neg = if ti.is_negative { "!" } else { "" };
     format!("{}impl {}{} for {}", unsafe_kw, neg, ti.trait_kind, ti.target_type)
+}
+
+fn format_const_signature(c: &ConstDef, typed: &TypedProgram) -> String {
+    let ty_str = typed
+        .statics
+        .get(&c.name)
+        .filter(|info| !info.ty.is_error())
+        .map(|info| info.ty.to_string())
+        .unwrap_or_else(|| format_type_expr(&c.ty));
+    format!("const {}: {}", c.name, ty_str)
+}
+
+fn format_mod_signature(m: &ModDef) -> String {
+    format!("mod {}", m.name)
+}
+
+fn format_type_alias_signature(ta: &TypeAliasDef) -> String {
+    let gen = format_generics(&ta.generics);
+    format!("type {}{} = {}", ta.name, gen, format_type_expr(&ta.ty))
+}
+
+fn format_enum_signature(e: &EnumDef, typed: &TypedProgram) -> String {
+    let gen = format_generics(&e.generics);
+    let enum_info = typed.enums.get(&e.name);
+    let variants: Vec<String> = e
+        .variants
+        .iter()
+        .map(|v| {
+            let resolved_v = enum_info.and_then(|ei| ei.variants.iter().find(|rv| rv.name == v.name));
+            match &v.kind {
+                VariantKind::Unit => v.name.clone(),
+                VariantKind::Tuple(tys) => {
+                    let fields: Vec<String> = tys
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, ty)| {
+                            resolved_v
+                                .and_then(|rv| rv.tuple_fields.get(idx))
+                                .filter(|t| !t.is_error())
+                                .map(|t| t.to_string())
+                                .unwrap_or_else(|| format_type_expr(ty))
+                        })
+                        .collect();
+                    format!("{}({})", v.name, fields.join(", "))
+                }
+                VariantKind::Struct(sfields) => {
+                    let fields: Vec<String> = sfields
+                        .iter()
+                        .map(|f| {
+                            let ty_str = resolved_v
+                                .and_then(|rv| rv.struct_fields.iter().find(|(n, _)| n == &f.name))
+                                .filter(|(_, t)| !t.is_error())
+                                .map(|(_, t)| t.to_string())
+                                .unwrap_or_else(|| format_type_expr(&f.ty));
+                            format!("{}: {}", f.name, ty_str)
+                        })
+                        .collect();
+                    format!("{} {{ {} }}", v.name, fields.join(", "))
+                }
+            }
+        })
+        .collect();
+    if variants.is_empty() {
+        format!("enum {}{} {{}}", e.name, gen)
+    } else {
+        format!("enum {}{} {{ {} }}", e.name, gen, variants.join(", "))
+    }
+}
+
+fn format_trait_signature(tr: &TraitDef) -> String {
+    let gen = format_generics(&tr.generics);
+    let super_str = if tr.supertraits.is_empty() {
+        String::new()
+    } else {
+        let s: Vec<String> = tr.supertraits.iter().map(|p| p.join("::")).collect();
+        format!(": {}", s.join(" + "))
+    };
+    let mut members: Vec<String> = Vec::new();
+    for at in &tr.assoc_types {
+        members.push(format!("type {}", at));
+    }
+    for m in &tr.methods {
+        members.push(format_fn_sig_def(&m.sig, None));
+    }
+    if members.is_empty() {
+        format!("trait {}{}{} {{}}", tr.name, gen, super_str)
+    } else {
+        format!("trait {}{}{} {{ {} }}", tr.name, gen, super_str, members.join("; "))
+    }
+}
+
+fn format_impl_signature(imp: &ImplDef) -> String {
+    let unsafe_kw = if imp.is_unsafe { "unsafe " } else { "" };
+    let gen = format_generics(&imp.generics);
+    let target = format_type_expr(&imp.target_type);
+    match &imp.trait_ref {
+        Some(tr) => format!("{}impl{} {} for {}", unsafe_kw, gen, format_type_expr(tr), target),
+        None => format!("{}impl{} {}", unsafe_kw, gen, target),
+    }
+}
+
+fn format_effect_signature(ef: &EffectDef, typed: &TypedProgram) -> String {
+    let gen = format_generics(&ef.generics);
+    let ef_info = typed.effects.get(&ef.name);
+    let ops: Vec<String> = ef
+        .operations
+        .iter()
+        .map(|op| {
+            let resolved = ef_info.and_then(|ei| ei.operations.get(&op.name));
+            format_fn_sig_def(op, resolved)
+        })
+        .collect();
+    if ops.is_empty() {
+        format!("effect {}{} {{}}", ef.name, gen)
+    } else {
+        format!("effect {}{} {{ {} }}", ef.name, gen, ops.join("; "))
+    }
 }
 
 /// Extracts leading doc comments (`///` or contiguous `//` lines immediately preceding `span.start`).
@@ -654,19 +879,134 @@ pub fn locate_std_dir(search_from: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Parses and typechecks a single `.ichor` file using the compiler frontend, extracting
-/// all exported items, signatures, doc comments, and spans.
+/// Caches lexed and parsed `.ichor` modules across inspection queries to avoid
+/// reparsing shared transitive imports (such as `std::*`).
+#[derive(Default)]
+struct InspectModuleCache {
+    parsed: HashMap<PathBuf, (String, Program)>,
+    next_module_id: u32,
+}
+
+impl InspectModuleCache {
+    fn load_parsed(&mut self, file_path: &Path) -> Result<(PathBuf, String, Program), String> {
+        let canonical =
+            std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+        if let Some((src, prog)) = self.parsed.get(&canonical) {
+            return Ok((canonical, src.clone(), prog.clone()));
+        }
+        let source = load_source_file(file_path)?;
+        let (tokens, _lex_errs) = ichor_lexer::lex_lossy(&source);
+        let mod_id = ModuleId(self.next_module_id);
+        self.next_module_id = self.next_module_id.wrapping_add(1);
+        let (program, _parse_errs) = ichor_parser::parse_lossy_with_module_id(&tokens, mod_id);
+        self.parsed
+            .insert(canonical.clone(), (source.clone(), program.clone()));
+        Ok((canonical, source, program))
+    }
+}
+
+/// Loads `entry_path` and all transitively reachable `import` / `mod` targets into a
+/// merged `Program` for cross-module typechecking.
+///
+/// - Uses the compiler's shared `resolve_import_path_flexible` and `resolve_mod_path`.
+/// - Prevents infinite recursion on cyclic module graphs via `active_stack` and `visited`.
+/// - Falls back to partial inspection if any imported or `mod`-referenced file is missing
+///   or unreadable.
+fn load_program_for_inspect(
+    entry_path: &Path,
+    cache: &mut InspectModuleCache,
+) -> Result<(String, Program, Program), String> {
+    let (entry_canon, entry_source, entry_program) = cache.load_parsed(entry_path)?;
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut active_stack: HashSet<PathBuf> = HashSet::new();
+    let mut merged_items: Vec<Item> = Vec::new();
+
+    fn visit(
+        file_path: &Path,
+        cache: &mut InspectModuleCache,
+        visited: &mut HashSet<PathBuf>,
+        active_stack: &mut HashSet<PathBuf>,
+        merged_items: &mut Vec<Item>,
+    ) {
+        let Ok((canonical, _src, prog)) = cache.load_parsed(file_path) else {
+            return;
+        };
+        if visited.contains(&canonical) || active_stack.contains(&canonical) {
+            return;
+        }
+        active_stack.insert(canonical.clone());
+
+        let mut own_items = Vec::new();
+        for item in prog.items {
+            match item {
+                Item::Import(imp) => {
+                    if let Ok(target) =
+                        resolve_import_path_flexible(file_path, &imp.path, imp.span, None)
+                    {
+                        visit(&target, cache, visited, active_stack, merged_items);
+                    }
+                }
+                Item::Mod(m) => {
+                    if let Some(inline_items) = m.items {
+                        own_items.extend(inline_items);
+                    } else if let Ok(target) = resolve_mod_path(file_path, &m.name, m.span) {
+                        visit(&target, cache, visited, active_stack, merged_items);
+                    }
+                }
+                other => own_items.push(other),
+            }
+        }
+        merged_items.extend(own_items);
+        active_stack.remove(&canonical);
+        visited.insert(canonical);
+    }
+
+    // Visit entry's dependencies first, then append entry's own items.
+    active_stack.insert(entry_canon.clone());
+    let mut entry_own_items = Vec::new();
+    for item in &entry_program.items {
+        match item {
+            Item::Import(imp) => {
+                if let Ok(target) =
+                    resolve_import_path_flexible(entry_path, &imp.path, imp.span, None)
+                {
+                    visit(&target, cache, &mut visited, &mut active_stack, &mut merged_items);
+                }
+            }
+            Item::Mod(m) => {
+                if let Some(ref inline_items) = m.items {
+                    entry_own_items.extend(inline_items.clone());
+                } else if let Ok(target) = resolve_mod_path(entry_path, &m.name, m.span) {
+                    visit(&target, cache, &mut visited, &mut active_stack, &mut merged_items);
+                }
+            }
+            other => entry_own_items.push(other.clone()),
+        }
+    }
+    merged_items.extend(entry_own_items);
+    active_stack.remove(&entry_canon);
+    visited.insert(entry_canon);
+
+    let mut merged_program = Program {
+        items: merged_items,
+    };
+    inject_builtin_prelude(&mut merged_program, None);
+    Ok((entry_source, entry_program, merged_program))
+}
+
+/// Parses and typechecks a single `.ichor` file using the compiler frontend (with
+/// transitive import/mod resolution), extracting all exported items, signatures,
+/// doc comments, and spans.
 fn inspect_single_file(
     file_path: &Path,
     root_dir: &Path,
     is_std: bool,
     include_fields_in_items: bool,
     include_source: bool,
+    cache: &mut InspectModuleCache,
 ) -> Result<ModuleMapEntry, String> {
-    let source = load_source_file(file_path)?;
-    let (tokens, _lex_errs) = ichor_lexer::lex_lossy(&source);
-    let (program, _parse_errs) = ichor_parser::parse_lossy(&tokens);
-    let (typed, _type_errs) = ichor_typeck::check_program_lossy(&program);
+    let (source, program, merged_program) = load_program_for_inspect(file_path, cache)?;
+    let (typed, _type_errs) = ichor_typeck::check_program_lossy(&merged_program);
 
     let module = module_name_for_file(file_path, root_dir, is_std);
     let display_path = file_path
@@ -810,13 +1150,165 @@ fn inspect_single_file(
                     is_std,
                 });
             }
-            Item::Const(_)
-            | Item::Mod(_)
-            | Item::TypeAlias(_)
-            | Item::Enum(_)
-            | Item::Trait(_)
-            | Item::Impl(_)
-            | Item::Effect(_) => {}
+            Item::Const(c) => {
+                let pos = span_to_source_pos(&source, c.span);
+                items.push(SymbolInfo {
+                    name: c.name.clone(),
+                    qualified_name: format!("{}::{}", module, c.name),
+                    module: module.clone(),
+                    kind: SymbolKind::Const,
+                    signature: format_const_signature(c, &typed),
+                    docs: extract_leading_doc_comment(&source, c.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, c.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
+            Item::Mod(m) => {
+                let pos = span_to_source_pos(&source, m.span);
+                items.push(SymbolInfo {
+                    name: m.name.clone(),
+                    qualified_name: format!("{}::{}", module, m.name),
+                    module: module.clone(),
+                    kind: SymbolKind::Mod,
+                    signature: format_mod_signature(m),
+                    docs: extract_leading_doc_comment(&source, m.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, m.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
+            Item::TypeAlias(ta) => {
+                let pos = span_to_source_pos(&source, ta.span);
+                items.push(SymbolInfo {
+                    name: ta.name.clone(),
+                    qualified_name: format!("{}::{}", module, ta.name),
+                    module: module.clone(),
+                    kind: SymbolKind::TypeAlias,
+                    signature: format_type_alias_signature(ta),
+                    docs: extract_leading_doc_comment(&source, ta.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, ta.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
+            Item::Enum(e) => {
+                let pos = span_to_source_pos(&source, e.span);
+                items.push(SymbolInfo {
+                    name: e.name.clone(),
+                    qualified_name: format!("{}::{}", module, e.name),
+                    module: module.clone(),
+                    kind: SymbolKind::Enum,
+                    signature: format_enum_signature(e, &typed),
+                    docs: extract_leading_doc_comment(&source, e.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, e.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
+            Item::Trait(tr) => {
+                let pos = span_to_source_pos(&source, tr.span);
+                items.push(SymbolInfo {
+                    name: tr.name.clone(),
+                    qualified_name: format!("{}::{}", module, tr.name),
+                    module: module.clone(),
+                    kind: SymbolKind::Trait,
+                    signature: format_trait_signature(tr),
+                    docs: extract_leading_doc_comment(&source, tr.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, tr.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
+            Item::Impl(imp) => {
+                let pos = span_to_source_pos(&source, imp.span);
+                let target_str = format_type_expr(&imp.target_type);
+                let impl_name = match &imp.trait_ref {
+                    Some(tr) => format!("{} for {}", format_type_expr(tr), target_str),
+                    None => target_str.clone(),
+                };
+                items.push(SymbolInfo {
+                    name: impl_name.clone(),
+                    qualified_name: format!("{}::{}", module, impl_name),
+                    module: module.clone(),
+                    kind: SymbolKind::Impl,
+                    signature: format_impl_signature(imp),
+                    docs: extract_leading_doc_comment(&source, imp.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, imp.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+                if include_fields_in_items {
+                    for method in &imp.methods {
+                        let mpos = span_to_source_pos(&source, method.span);
+                        items.push(SymbolInfo {
+                            name: method.name.clone(),
+                            qualified_name: format!("{}::{}::{}", module, target_str, method.name),
+                            module: module.clone(),
+                            kind: SymbolKind::Function,
+                            signature: format_fn_signature(method, &typed),
+                            docs: extract_leading_doc_comment(&source, method.span),
+                            file: display_path.clone(),
+                            span: Some(mpos.into()),
+                            source: if include_source {
+                                slice_source(&source, method.span)
+                            } else {
+                                None
+                            },
+                            is_std,
+                        });
+                    }
+                }
+            }
+            Item::Effect(ef) => {
+                let pos = span_to_source_pos(&source, ef.span);
+                items.push(SymbolInfo {
+                    name: ef.name.clone(),
+                    qualified_name: format!("{}::{}", module, ef.name),
+                    module: module.clone(),
+                    kind: SymbolKind::Effect,
+                    signature: format_effect_signature(ef, &typed),
+                    docs: extract_leading_doc_comment(&source, ef.span),
+                    file: display_path.clone(),
+                    span: Some(pos.into()),
+                    source: if include_source {
+                        slice_source(&source, ef.span)
+                    } else {
+                        None
+                    },
+                    is_std,
+                });
+            }
         }
     }
 
@@ -866,9 +1358,10 @@ pub fn map_target(target: Option<&str>) -> Result<MapReport, String> {
                     std_dir.display()
                 ));
             }
+            let mut cache = InspectModuleCache::default();
             let mut modules = Vec::with_capacity(files.len());
             for f in &files {
-                modules.push(inspect_single_file(f, &std_dir, true, false, false)?);
+                modules.push(inspect_single_file(f, &std_dir, true, false, false, &mut cache)?);
             }
             return Ok(MapReport {
                 version: ver,
@@ -924,9 +1417,10 @@ pub fn map_target(target: Option<&str>) -> Result<MapReport, String> {
         ));
     }
 
+    let mut cache = InspectModuleCache::default();
     let mut modules = Vec::with_capacity(files.len());
     for f in &files {
-        modules.push(inspect_single_file(f, &root_dir, false, false, false)?);
+        modules.push(inspect_single_file(f, &root_dir, false, false, false, &mut cache)?);
     }
 
     Ok(MapReport {
@@ -974,9 +1468,12 @@ pub fn show_symbol(
     } else {
         base_path.clone()
     };
+    let mut cache = InspectModuleCache::default();
     if let Ok(user_files) = discover_project_ichor_files(&base_path, false) {
         for f in &user_files {
-            if let Ok(entry) = inspect_single_file(f, &user_root, false, true, include_source) {
+            if let Ok(entry) =
+                inspect_single_file(f, &user_root, false, true, include_source, &mut cache)
+            {
                 all_symbols.extend(entry.items);
             }
         }
@@ -986,7 +1483,9 @@ pub fn show_symbol(
     if let Some(std_dir) = locate_std_dir(Some(&base_path)) {
         if let Ok(std_files) = discover_project_ichor_files(&std_dir, true) {
             for f in &std_files {
-                if let Ok(entry) = inspect_single_file(f, &std_dir, true, true, include_source) {
+                if let Ok(entry) =
+                    inspect_single_file(f, &std_dir, true, true, include_source, &mut cache)
+                {
                     all_symbols.extend(entry.items);
                 }
             }
@@ -1267,3 +1766,246 @@ pub fn render_show_json(report: &ShowReport) -> String {
     out.push_str("  ]\n}\n");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_inspect_{}_{}_{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn inspect_covers_all_12_non_import_ast_items() {
+        let dir = temp_test_dir("all12");
+        let sub_file = dir.join("helper.ichor");
+        std::fs::write(&sub_file, "pub struct HelperVal { v: i64 }\n").unwrap();
+
+        let src = r#"
+/// External submodule declaration.
+mod helper;
+
+/// Constant limit.
+const MAX_ITEMS: i64 = 64;
+
+/// Static counter.
+static mut COUNTER: i64 = 0;
+
+/// Type alias for IDs.
+type ItemId = i64;
+
+/// Extern C hook.
+extern "C" fn c_hook(x: i64) -> i64;
+
+/// Main struct.
+struct Widget {
+    id: ItemId,
+}
+
+/// Marker trait impl.
+unsafe impl Send for Widget {}
+
+/// Color enum.
+enum Color {
+    Red,
+    Rgb(i64, i64, i64),
+}
+
+/// Drawable trait.
+trait Drawable {
+    fn draw(self: &Widget) -> i64;
+}
+
+/// Trait implementation.
+impl Drawable for Widget {
+    fn draw(self: &Widget) -> i64 {
+        return self.id;
+    }
+}
+
+/// Logger effect.
+effect Logger {
+    fn log(code: i64);
+}
+
+/// Top-level function.
+fn make_widget(id: ItemId) -> Widget {
+    return Widget { id: id };
+}
+"#;
+        let main_file = dir.join("main.ichor");
+        std::fs::write(&main_file, src).unwrap();
+
+        let report = map_target(Some(main_file.to_str().unwrap())).expect("map_target succeeds");
+        assert_eq!(report.modules.len(), 1);
+        let items = &report.modules[0].items;
+
+        let find = |kind: SymbolKind, name_substr: &str| -> &SymbolInfo {
+            items
+                .iter()
+                .find(|s| s.kind == kind && s.name.contains(name_substr))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing symbol kind={:?} name~=`{}`; got: {:?}",
+                        kind,
+                        name_substr,
+                        items
+                            .iter()
+                            .map(|i| (i.kind, i.name.as_str(), i.signature.as_str()))
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+
+        // 1. Mod
+        let m = find(SymbolKind::Mod, "helper");
+        assert_eq!(m.signature, "mod helper");
+        assert_eq!(m.docs.as_deref(), Some("External submodule declaration."));
+        assert!(m.span.is_some());
+
+        // 2. Const
+        let c = find(SymbolKind::Const, "MAX_ITEMS");
+        assert_eq!(c.signature, "const MAX_ITEMS: i64");
+        assert_eq!(c.docs.as_deref(), Some("Constant limit."));
+        assert!(c.span.is_some());
+
+        // 3. Static
+        let st = find(SymbolKind::Static, "COUNTER");
+        assert_eq!(st.signature, "static mut COUNTER: i64");
+        assert_eq!(st.docs.as_deref(), Some("Static counter."));
+
+        // 4. TypeAlias
+        let ta = find(SymbolKind::TypeAlias, "ItemId");
+        assert_eq!(ta.signature, "type ItemId = i64");
+        assert_eq!(ta.docs.as_deref(), Some("Type alias for IDs."));
+
+        // 5. ExternFn
+        let ef = find(SymbolKind::ExternFn, "c_hook");
+        assert_eq!(ef.signature, "extern \"C\" fn c_hook(x: i64) -> i64");
+        assert_eq!(ef.docs.as_deref(), Some("Extern C hook."));
+
+        // 6. Struct
+        let s = find(SymbolKind::Struct, "Widget");
+        assert!(s.signature.starts_with("struct Widget {"));
+        assert_eq!(s.docs.as_deref(), Some("Main struct."));
+
+        // 7. TraitImpl
+        let ti = find(SymbolKind::TraitImpl, "Send for Widget");
+        assert_eq!(ti.signature, "unsafe impl Send for Widget");
+        assert_eq!(ti.docs.as_deref(), Some("Marker trait impl."));
+
+        // 8. Enum
+        let en = find(SymbolKind::Enum, "Color");
+        assert!(en.signature.contains("enum Color {"));
+        assert!(en.signature.contains("Red"));
+        assert!(en.signature.contains("Rgb(i64, i64, i64)"));
+        assert_eq!(en.docs.as_deref(), Some("Color enum."));
+
+        // 9. Trait
+        let tr = find(SymbolKind::Trait, "Drawable");
+        assert!(tr.signature.contains("trait Drawable"));
+        assert!(tr.signature.contains("fn draw("));
+        assert_eq!(tr.docs.as_deref(), Some("Drawable trait."));
+
+        // 10. Impl
+        let im = find(SymbolKind::Impl, "Drawable for Widget");
+        assert_eq!(im.signature, "impl Drawable for Widget");
+        assert_eq!(im.docs.as_deref(), Some("Trait implementation."));
+
+        // 11. Effect
+        let eff = find(SymbolKind::Effect, "Logger");
+        assert!(eff.signature.contains("effect Logger"));
+        assert!(eff.signature.contains("fn log(code: i64)"));
+        assert_eq!(eff.docs.as_deref(), Some("Logger effect."));
+
+        // 12. Function
+        let f = find(SymbolKind::Function, "make_widget");
+        assert!(f.signature.contains("fn make_widget("));
+        assert!(f.signature.contains("-> Widget"));
+        assert_eq!(f.docs.as_deref(), Some("Top-level function."));
+
+        // Also verify `show_symbol` finds all newly supported kinds.
+        for query in ["MAX_ITEMS", "ItemId", "Color", "Drawable", "Logger", "helper"] {
+            let show = show_symbol(query, Some(&main_file), true)
+                .unwrap_or_else(|e| panic!("show_symbol(`{}`) failed: {}", query, e));
+            assert!(!show.matches.is_empty(), "no matches for `{}`", query);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_resolves_cross_module_types_and_caches_imports() {
+        let dir = temp_test_dir("cross_mod");
+        let types_file = dir.join("types.ichor");
+        std::fs::write(
+            &types_file,
+            "pub struct Point { x: i64, y: i64 }\npub enum Shape { Circle(i64), Rect(Point) }\n",
+        )
+        .unwrap();
+
+        let consumer_file = dir.join("consumer.ichor");
+        std::fs::write(
+            &consumer_file,
+            "import types;\nfn make_point(x: i64, y: i64) -> Point {\n    return Point { x: x, y: y };\n}\nfn inspect_shape(s: Shape) -> i64 { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut cache = InspectModuleCache::default();
+        let entry = inspect_single_file(&consumer_file, &dir, false, false, false, &mut cache)
+            .expect("inspect consumer succeeds");
+        assert_eq!(cache.parsed.len(), 2, "expected both consumer and imported types cached");
+
+        // Only consumer's own items should be emitted (not types.ichor's items).
+        assert_eq!(entry.items.len(), 2);
+        let mk = entry.items.iter().find(|s| s.name == "make_point").unwrap();
+        assert_eq!(mk.signature, "fn make_point(x: i64, y: i64) -> Point");
+        let sh = entry.items.iter().find(|s| s.name == "inspect_shape").unwrap();
+        assert_eq!(sh.signature, "fn inspect_shape(s: Shape) -> i64");
+
+        // Inspecting again reuses cache without growing it.
+        let _ = inspect_single_file(&types_file, &dir, false, false, false, &mut cache)
+            .expect("inspect types succeeds");
+        assert_eq!(cache.parsed.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_handles_cyclic_imports_and_missing_imports_gracefully() {
+        let dir = temp_test_dir("cycle_missing");
+        let a_file = dir.join("a.ichor");
+        let b_file = dir.join("b.ichor");
+        std::fs::write(
+            &a_file,
+            "import b;\nimport nonexistent::missing_mod;\nstruct A { v: i64 }\nfn from_a(x: B) -> A { return A { v: x.w }; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b_file,
+            "import a;\nstruct B { w: i64 }\nfn from_b(x: A) -> B { return B { w: x.v }; }\n",
+        )
+        .unwrap();
+
+        let mut cache = InspectModuleCache::default();
+        let entry_a = inspect_single_file(&a_file, &dir, false, false, false, &mut cache)
+            .expect("cyclic + missing import should not fail or infinite-loop");
+        let fn_a = entry_a.items.iter().find(|s| s.name == "from_a").unwrap();
+        assert_eq!(fn_a.signature, "fn from_a(x: B) -> A");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

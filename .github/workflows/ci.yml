@@ -61,6 +61,12 @@ jobs:
       - name: Run normative spec checker unit tests
         run: python3 -m unittest -v tools/test_spec_check.py
 
+      - name: Verify docs/stdlib.md covers all std/ modules
+        run: python3 tools/check_stdlib_docs.py --ichor-bin ./target/release/ichor
+
+      - name: Run stdlib docs verifier unit tests
+        run: python3 -m unittest -v tools/test_check_stdlib_docs.py
+
       - name: Run example programs
         run: |
           ./target/release/ichor run examples/hello.ichor --backend=native --opt=0 --timings

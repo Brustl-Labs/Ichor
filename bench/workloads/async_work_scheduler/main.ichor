@@ -1,6 +1,12 @@
 // Domain 3: Lightweight concurrency & async scheduler (parallel task fan-out / work-stealing)
-// Status: pending (awaiting Ichor async/task scheduler runtime implementation).
-// Deterministic dataset: task_graph_v1 (seed=3003, num_tasks=2048, min_work=200, max_work=1200)
+// Uses Ichor's `std::tasks` M:N work-stealing executor (`executor_new`, `executor_spawn`, `task_join`)
+// over deterministic dataset task_graph_v1 (seed=3003, num_tasks=2048, min_work=200, max_work=1200).
+
+import std::alloc::allocator;
+import std::bytes::slice;
+import std::sys::poll;
+import std::fs::mmap;
+import std::tasks;
 
 fn run_task(work_iters: i64, task_seed: i64) -> i64 {
     let mut s: i64 = task_seed;
@@ -12,22 +18,138 @@ fn run_task(work_iters: i64, task_seed: i64) -> i64 {
     return s;
 }
 
-fn main() {
-    // Sequential fallback specification until Ichor lightweight async/task scheduler lands.
-    let mut state: i64 = 3003;
+fn task_worker(arg: u64) -> i64 {
+    let work_iters = mem_read_i64(arg, 0);
+    let task_seed = mem_read_i64(arg, 1);
+    return run_task(work_iters, task_seed);
+}
+
+fn parse_i64_token(ptr: u64, pos_in: i64, limit: i64) -> i64 {
+    let mut i = pos_in;
+    while i < limit {
+        let b = buf_read_u8(ptr, i);
+        if b != 32 && b != 9 && b != 13 && b != 10 {
+            break;
+        }
+        i += 1;
+    }
+    let mut neg = false;
+    if i < limit && buf_read_u8(ptr, i) == 45 {
+        neg = true;
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while i < limit {
+        let b = buf_read_u8(ptr, i);
+        if b < 48 || b > 57 {
+            break;
+        }
+        val = val * 10 + (b - 48);
+        i += 1;
+    }
+    if neg {
+        return 0 - val;
+    }
+    return val;
+}
+
+fn advance_token(ptr: u64, pos_in: i64, limit: i64) -> i64 {
+    let mut i = pos_in;
+    while i < limit {
+        let b = buf_read_u8(ptr, i);
+        if b != 32 && b != 9 && b != 13 && b != 10 {
+            break;
+        }
+        i += 1;
+    }
+    while i < limit {
+        let b = buf_read_u8(ptr, i);
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            break;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+fn main() -> i64 {
+    if os_args_count() < 2 {
+        return 1;
+    }
+    let path = os_arg_slice(1);
+    if slice_is_empty(&path) {
+        return 1;
+    }
+    let mr = mmap_open_path_ro(&path);
+    if mr.err != 0 {
+        return 1;
+    }
+    let view = mr.view;
+
+    let max_tasks: i64 = 4096;
+    let tasks_buf = mem_alloc(max_tasks * 16, 8);
+    let mut num_tasks: i64 = 0;
+
+    let data = mmap_as_slice(&view);
+    let ptr = slice_ptr(&data);
+    let total_len = slice_len(&data);
+    let mut pos: i64 = 0;
+    while pos < total_len && num_tasks < max_tasks {
+        let line_start = pos;
+        while pos < total_len && buf_read_u8(ptr, pos) != 10 {
+            pos += 1;
+        }
+        let line_end = pos;
+        if pos < total_len && buf_read_u8(ptr, pos) == 10 {
+            pos += 1;
+        }
+        if line_end > line_start {
+            // Format: <task_id> <work_iters> <task_seed>
+            let after_id = advance_token(ptr, line_start, line_end);
+            let work = parse_i64_token(ptr, after_id, line_end);
+            let after_work = advance_token(ptr, after_id, line_end);
+            let tseed = parse_i64_token(ptr, after_work, line_end);
+            let slot_ptr = tasks_buf + ((num_tasks * 16) as u64);
+            mem_write_i64(slot_ptr, 0, work);
+            mem_write_i64(slot_ptr, 1, tseed);
+            num_tasks += 1;
+        }
+    }
+    mmap_close(view);
+
+    if num_tasks == 0 {
+        mem_dealloc(tasks_buf, max_tasks * 16, 8);
+        return 1;
+    }
+
+    let exec = executor_new(4);
+    let handles_buf = mem_alloc(num_tasks * 8, 8);
+
+    let mut i: i64 = 0;
+    while i < num_tasks {
+        let arg_ptr = tasks_buf + ((i * 16) as u64);
+        let h = executor_spawn(&exec, fn_addr(task_worker), arg_ptr);
+        mem_write_u64(handles_buf, i, h.handle);
+        i += 1;
+    }
+
     let mut xor_acc: i64 = 0;
     let mut sum_acc: i64 = 0;
-    let mut task_id: i64 = 0;
-    while task_id < 2048 {
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let work = 200 + (state % 1001);
-        state = (state * 1103515245 + 12345) & 2147483647;
-        let tseed = state;
-        let res = run_task(work, tseed);
+    i = 0;
+    while i < num_tasks {
+        let h = TaskHandle { handle: mem_read_u64(handles_buf, i) };
+        let res = task_join(&h);
+        task_handle_free(h);
         xor_acc = xor_acc ^ res;
         sum_acc = (sum_acc + (res & 65535)) & 2147483647;
-        task_id += 1;
+        i += 1;
     }
+
+    executor_destroy(exec);
+    mem_dealloc(handles_buf, num_tasks * 8, 8);
+    mem_dealloc(tasks_buf, max_tasks * 16, 8);
+
     println_i64(xor_acc);
     println_i64(sum_acc);
+    return 0;
 }
