@@ -147,9 +147,77 @@ impl SanitizerMode {
     }
 }
 
+/// Target CPU architecture recognized by the Ichor codegen pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+    Other,
+}
+
+impl TargetArch {
+    /// Returns the compile-time host CPU architecture.
+    pub fn host() -> Self {
+        Self::from_arch(std::env::consts::ARCH)
+    }
+
+    /// Parses a Rust `std::env::consts::ARCH` (or common alias like `arm64`/`amd64`) into `TargetArch`.
+    pub fn from_arch(arch: &str) -> Self {
+        match arch.trim().to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" => Self::X86_64,
+            "aarch64" | "arm64" => Self::Aarch64,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Other => "unknown",
+        }
+    }
+}
+
+/// Returns the C/LLVM compiler flag for selecting `cpu` on `arch`.
+///
+/// On `x86_64`, GCC/Clang accept `-march=<cpu>` (including `-march=native`).
+/// On `aarch64` (macOS Apple Clang and Linux Clang/GCC), `-march=native` is rejected
+/// by Apple Clang and older Clang drivers, whereas `-mcpu=<cpu>` (including `-mcpu=native`)
+/// is supported across macOS and Linux.
+pub fn target_cpu_compiler_flag_for_arch(arch: &str, cpu: &str) -> String {
+    match TargetArch::from_arch(arch) {
+        TargetArch::Aarch64 => format!("-mcpu={}", cpu),
+        TargetArch::X86_64 | TargetArch::Other => format!("-march={}", cpu),
+    }
+}
+
+/// Returns the C/LLVM compiler flag for selecting `cpu` on the current host architecture.
+pub fn host_target_cpu_flag(cpu: &str) -> String {
+    target_cpu_compiler_flag_for_arch(std::env::consts::ARCH, cpu)
+}
+
+/// Returns the canonical LLVM/Rust-style target triple for `(arch, os)`.
+pub fn target_triple_for(arch: &str, os: &str) -> String {
+    match (TargetArch::from_arch(arch), TargetPlatform::from_os(os)) {
+        (TargetArch::X86_64, TargetPlatform::Linux) => "x86_64-pc-linux-gnu".to_string(),
+        (TargetArch::Aarch64, TargetPlatform::Linux) => "aarch64-unknown-linux-gnu".to_string(),
+        (TargetArch::X86_64, TargetPlatform::MacOs) => "x86_64-apple-darwin".to_string(),
+        (TargetArch::Aarch64, TargetPlatform::MacOs) => "aarch64-apple-darwin".to_string(),
+        (TargetArch::X86_64, TargetPlatform::Windows) => "x86_64-pc-windows-msvc".to_string(),
+        (TargetArch::Aarch64, TargetPlatform::Windows) => "aarch64-pc-windows-msvc".to_string(),
+        _ => format!("{}-unknown-{}", arch, os),
+    }
+}
+
+/// Returns the canonical target triple for the current host.
+pub fn host_target_triple() -> String {
+    target_triple_for(std::env::consts::ARCH, std::env::consts::OS)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetConfig {
-    /// Static target CPU selection (`-C target-cpu=...`, e.g., `native`, `x86-64`).
+    /// Static target CPU selection (`-C target-cpu=...`, e.g., `native`, `x86-64`, `apple-m1`).
     pub target_cpu: Option<String>,
     /// Static target feature flags (`-C target-feature=+avx2,+fma,-bmi2`).
     pub target_features: Vec<String>,
@@ -157,8 +225,11 @@ pub struct TargetConfig {
     pub fast_math: bool,
 }
 
-/// Validates and normalizes a single target feature token (e.g. `+avx2`, `-sse4_2`, `bmi1`)
+/// Validates and normalizes a single target feature token (e.g. `+avx2`, `-sse4_2`, `bmi1`, `+neon`)
 /// into `(enabled, llvm_feature_name, clang_flag_suffix)`.
+///
+/// An empty `clang_flag_suffix` indicates the feature should be emitted in LLVM IR target-features
+/// attributes without passing a `-m<name>` driver flag to `clang`.
 pub fn parse_target_feature(raw: &str) -> Result<(bool, &'static str, &'static str), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -184,9 +255,19 @@ pub fn parse_target_feature(raw: &str) -> Result<(bool, &'static str, &'static s
         "lzcnt" => ("lzcnt", "lzcnt"),
         "f16c" => ("f16c", "f16c"),
         "avx512f" => ("avx512f", "avx512f"),
+        // ARM64 / AArch64 LLVM target features
+        "neon" => ("neon", ""),
+        "crc" => ("crc", ""),
+        "aes" => ("aes", ""),
+        "sha2" => ("sha2", ""),
+        "dotprod" => ("dotprod", ""),
+        "fp16" | "fullfp16" => ("fullfp16", ""),
+        "lse" => ("lse", ""),
+        "sve" => ("sve", ""),
+        "sve2" => ("sve2", ""),
         other => {
             return Err(format!(
-                "unsupported target feature `{}` (supported: sse2, sse4_1, sse4_2, avx, avx2, fma, bmi1, bmi2, popcnt, lzcnt, f16c, avx512f)",
+                "unsupported target feature `{}` (supported: sse2, sse4_1, sse4_2, avx, avx2, fma, bmi1, bmi2, popcnt, lzcnt, f16c, avx512f, neon, crc, aes, sha2, dotprod, fp16, lse, sve, sve2)",
                 other
             ));
         }
@@ -782,12 +863,79 @@ mod tests {
             ("aarch64", "linux"),
             ("aarch64", "android"),
             ("x86_64", "macos"),
+            ("aarch64", "macos"),
             ("x86_64", "windows"),
         ] {
             assert_eq!(
                 select_backend_for_target(&mir, &opts, arch, os).unwrap(),
                 Backend::Cranelift,
                 "expected Auto fallback to Cranelift on {}-{}",
+                arch,
+                os
+            );
+        }
+    }
+
+    #[test]
+    fn target_arch_triple_and_cpu_flags_cover_linux_and_macos_multi_arch() {
+        assert_eq!(TargetArch::from_arch("x86_64"), TargetArch::X86_64);
+        assert_eq!(TargetArch::from_arch("amd64"), TargetArch::X86_64);
+        assert_eq!(TargetArch::from_arch("aarch64"), TargetArch::Aarch64);
+        assert_eq!(TargetArch::from_arch("arm64"), TargetArch::Aarch64);
+
+        assert_eq!(target_triple_for("x86_64", "linux"), "x86_64-pc-linux-gnu");
+        assert_eq!(
+            target_triple_for("aarch64", "linux"),
+            "aarch64-unknown-linux-gnu"
+        );
+        assert_eq!(target_triple_for("x86_64", "macos"), "x86_64-apple-darwin");
+        assert_eq!(
+            target_triple_for("aarch64", "macos"),
+            "aarch64-apple-darwin"
+        );
+
+        assert_eq!(
+            target_cpu_compiler_flag_for_arch("x86_64", "native"),
+            "-march=native"
+        );
+        assert_eq!(
+            target_cpu_compiler_flag_for_arch("aarch64", "native"),
+            "-mcpu=native"
+        );
+        assert_eq!(
+            target_cpu_compiler_flag_for_arch("arm64", "apple-m1"),
+            "-mcpu=apple-m1"
+        );
+
+        assert_eq!(parse_target_feature("+neon").unwrap(), (true, "neon", ""));
+        assert_eq!(
+            parse_target_feature("+dotprod").unwrap(),
+            (true, "dotprod", "")
+        );
+        assert_eq!(
+            parse_target_feature("+avx2").unwrap(),
+            (true, "avx2", "avx2")
+        );
+    }
+
+    #[test]
+    fn auto_backend_selects_llvm_for_release_across_all_supported_targets() {
+        let mir = simple_i64_mir();
+        let release_opts = CodegenOptions {
+            backend: Backend::Auto,
+            opt_level: 3,
+            ..CodegenOptions::default()
+        };
+        for (arch, os) in [
+            ("x86_64", "linux"),
+            ("aarch64", "linux"),
+            ("x86_64", "macos"),
+            ("aarch64", "macos"),
+        ] {
+            assert_eq!(
+                select_backend_for_target(&mir, &release_opts, arch, os).unwrap(),
+                Backend::Llvm,
+                "expected Auto -O3 to select Llvm on {}-{}",
                 arch,
                 os
             );

@@ -31,21 +31,16 @@ pub enum TargetPlatform {
 impl TargetPlatform {
     /// Returns the compile-time host target platform.
     pub fn host() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::Linux
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Self::MacOs
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self::Windows
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Self::Other
+        Self::from_os(std::env::consts::OS)
+    }
+
+    /// Parses a Rust `std::env::consts::OS` (or common alias like `darwin`) into `TargetPlatform`.
+    pub fn from_os(os: &str) -> Self {
+        match os.trim().to_ascii_lowercase().as_str() {
+            "linux" => Self::Linux,
+            "macos" | "darwin" => Self::MacOs,
+            "windows" => Self::Windows,
+            _ => Self::Other,
         }
     }
 
@@ -229,10 +224,17 @@ impl ResolvedLinker {
         let thread_count = threads.max(1);
 
         match (&self.platform, &self.kind) {
-            (TargetPlatform::Linux | TargetPlatform::MacOs, LinkerKind::Lld | LinkerKind::Mold) => {
+            (TargetPlatform::Linux, LinkerKind::Lld | LinkerKind::Mold) => {
                 args.push(format!("-Wl,--thinlto-jobs={}", thread_count));
                 if let Some(dir) = cache_dir {
                     args.push(format!("-Wl,--thinlto-cache-dir={}", dir.display()));
+                }
+            }
+            (TargetPlatform::MacOs, LinkerKind::Lld) => {
+                // Mach-O ld64.lld supports --thinlto-jobs and Mach-O -cache_path_lto <dir>.
+                args.push(format!("-Wl,--thinlto-jobs={}", thread_count));
+                if let Some(dir) = cache_dir {
+                    args.push(format!("-Wl,-cache_path_lto,{}", dir.display()));
                 }
             }
             (TargetPlatform::Windows, LinkerKind::Lld) => {
@@ -242,7 +244,7 @@ impl ResolvedLinker {
                 }
             }
             _ => {
-                // Omit ThinLTO linker flags for unsupported linkers (ld.bfd, ld.gold, Custom, etc.).
+                // Omit ThinLTO linker flags for unsupported linkers (ld.bfd, ld.gold, Custom, Apple ld64/ld-prime, etc.).
             }
         }
 
@@ -1095,5 +1097,53 @@ mod tests {
         let win_gnu_flags = TargetPlatform::Windows.eco_link_flags(Some(&LinkerKind::Bfd));
         assert_eq!(win_gnu_flags, vec!["-lws2_32".to_string()]);
         assert!(!win_gnu_flags.iter().any(|f| f == "-ldl"));
+    }
+
+    #[test]
+    fn macos_ld64_and_ld64_lld_emit_macho_compatible_flags() {
+        assert_eq!(TargetPlatform::from_os("linux"), TargetPlatform::Linux);
+        assert_eq!(TargetPlatform::from_os("macos"), TargetPlatform::MacOs);
+        assert_eq!(TargetPlatform::from_os("darwin"), TargetPlatform::MacOs);
+        assert_eq!(TargetPlatform::from_os("windows"), TargetPlatform::Windows);
+
+        let cache = Path::new("/tmp/ichor-macos-thinlto");
+
+        let mac_ld64 = discover_linker_with_lookup(
+            TargetPlatform::MacOs,
+            None,
+            mock_lookup(&["ld"]),
+            |_| false,
+        )
+        .expect("macOS should fall back to Apple ld64");
+        assert_eq!(mac_ld64.kind, LinkerKind::Ld64);
+        assert!(
+            mac_ld64.build_driver_link_args("clang", 8).is_empty(),
+            "Apple ld64 must not receive GNU -fuse-ld or --threads flags"
+        );
+        assert!(
+            mac_ld64.build_thinlto_link_args(8, Some(cache)).is_empty(),
+            "Apple ld64 must not receive ELF --thinlto-cache-dir flags"
+        );
+
+        let mac_lld = discover_linker_with_lookup(
+            TargetPlatform::MacOs,
+            None,
+            mock_lookup(&["ld64.lld", "ld"]),
+            |_| false,
+        )
+        .expect("macOS should select ld64.lld when present");
+        assert_eq!(mac_lld.kind, LinkerKind::Lld);
+        let thinlto_args = mac_lld.build_thinlto_link_args(4, Some(cache));
+        assert_eq!(
+            thinlto_args,
+            vec![
+                "-Wl,--thinlto-jobs=4",
+                "-Wl,-cache_path_lto,/tmp/ichor-macos-thinlto"
+            ]
+        );
+        assert!(
+            !thinlto_args.iter().any(|a| a.contains("--thinlto-cache-dir")),
+            "macOS ld64.lld must use Mach-O -cache_path_lto instead of ELF --thinlto-cache-dir"
+        );
     }
 }

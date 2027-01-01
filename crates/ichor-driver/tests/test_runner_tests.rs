@@ -277,7 +277,11 @@ fn fail_case() {
     )
     .unwrap();
 
-    for backend in &["--backend=native", "--backend=cranelift", "--backend=c"] {
+    let mut backends = vec!["--backend=auto", "--backend=cranelift", "--backend=c"];
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        backends.insert(0, "--backend=native");
+    }
+    for backend in &backends {
         let out = run_ichor(&dir, &["test", file.to_str().unwrap(), backend]);
         assert_eq!(
             out.status.code(),

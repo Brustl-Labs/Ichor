@@ -14,8 +14,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 VERIFY_SH = REPO_ROOT / "scripts" / "verify.sh"
 MAKEFILE = REPO_ROOT / "Makefile"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "nightly-qa.yml"
 FUZZ_NIGHTLY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "fuzz-nightly.yml"
+PACKAGE_RELEASE_SH = REPO_ROOT / "scripts" / "package-release.sh"
+INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 SANITIZERS_ENV = REPO_ROOT / "fuzz" / "profiles" / "sanitizers.env"
 RULESET_JSON = REPO_ROOT / ".github" / "rulesets" / "main-branch-protection.json"
 
@@ -111,6 +114,20 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
         jobs = data.get("jobs", {})
         self.assertIn("build-and-test", jobs)
         self.assertIn("fuzz-smoke", jobs)
+        self.assertIn("multi-arch", jobs)
+
+        multi_arch_matrix = (
+            jobs["multi-arch"].get("strategy", {}).get("matrix", {}).get("include", [])
+        )
+        multi_arch_targets = {entry.get("target") for entry in multi_arch_matrix}
+        self.assertTrue(
+            {
+                "aarch64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+                "x86_64-apple-darwin",
+            }.issubset(multi_arch_targets),
+            f"multi-arch CI matrix missing expected targets: {multi_arch_targets}",
+        )
 
         for job_id, job in jobs.items():
             timeout = job.get("timeout-minutes")
@@ -262,6 +279,52 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
                 check=True,
             )
             self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_release_workflow_and_packaging_scripts_cover_all_four_targets(self) -> None:
+        self.assertTrue(RELEASE_WORKFLOW.is_file(), "release.yml must exist")
+        self.assertTrue(PACKAGE_RELEASE_SH.is_file(), "scripts/package-release.sh must exist")
+        self.assertTrue(INSTALL_SH.is_file(), "scripts/install.sh must exist")
+        self.assertTrue(PACKAGE_RELEASE_SH.stat().st_mode & stat.S_IXUSR)
+        self.assertTrue(INSTALL_SH.stat().st_mode & stat.S_IXUSR)
+
+        data = load_yaml_via_ruby(RELEASE_WORKFLOW)
+        jobs = data.get("jobs", {})
+        self.assertIn("build-release", jobs)
+        self.assertIn("publish-release", jobs)
+
+        matrix = jobs["build-release"].get("strategy", {}).get("matrix", {}).get("include", [])
+        targets = {entry.get("target") for entry in matrix}
+        self.assertEqual(
+            targets,
+            {
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+            },
+        )
+        for job_id, job in jobs.items():
+            for step in job.get("steps", []):
+                uses = step.get("uses")
+                if uses:
+                    self.assertIn("@", uses, f"release job '{job_id}' action '{uses}' must pin version")
+
+        proc = subprocess.run(
+            [str(INSTALL_SH), "--print-target"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn(
+            proc.stdout.strip(),
+            {
+                "x86_64-unknown-linux-gnu",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "aarch64-apple-darwin",
+            },
+        )
 
 
 if __name__ == "__main__":

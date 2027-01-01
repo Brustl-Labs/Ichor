@@ -88,10 +88,10 @@ During MIR lowering (`ichor-mir`), every live local of type `Box<T>` (or a struc
 
 | Backend | CLI Flag | Implementation | Target / Platform Constraints | Primary Role |
 | --- | --- | --- | --- | --- |
-| **Native ELF64** | `--backend=native` | `x86_64_backend.rs` | **`x86_64` Linux only** (`cfg!(all(target_arch = "x86_64", target_os = "linux"))`) | Sub-millisecond dev compiles without external assembler/linker |
-| **Cranelift** | `--backend=cranelift` | `cranelift_backend.rs` | Host ISA via `cranelift-native` (`0.116`), System V calling convention | Fast in-memory dev object codegen with full scalar/aggregate/float support |
-| **LLVM 18 IR** | `--backend=llvm` | `llvm_backend.rs` | Textual LLVM 18 IR (`x86_64-pc-linux-gnu`) compiled via host `clang` | Peak-performance release builds (`-O3`, SIMD, ThinLTO, PGO) |
-| **Optimizing C11** | `--backend=c` | `c_backend.rs` | Portable C11 compiled via host `clang` or `cc` | Optimizing C11 codegen, C/POSIX runtime intrinsics, FFI, and sanitizers |
+| **Native ELF64** | `--backend=native` | `x86_64_backend.rs` | **`x86_64` Linux only** (`cfg!(all(target_arch = "x86_64", target_os = "linux"))`; fails with `E0400` elsewhere) | Sub-millisecond dev compiles without external assembler/linker |
+| **Cranelift** | `--backend=cranelift` | `cranelift_backend.rs` | Host ISA via `cranelift-native` (`0.116`) & ISA default calling convention (Linux/macOS `x86_64` & `aarch64`) | Fast in-memory dev object codegen with full scalar/aggregate/float support |
+| **LLVM 18 IR** | `--backend=llvm` | `llvm_backend.rs` | Textual LLVM 18 IR with host-matched target triple/datalayout (`x86_64`/`aarch64` Linux & macOS) compiled via host `clang` | Peak-performance release builds (`-O3`, SIMD, ThinLTO, PGO) |
+| **Optimizing C11** | `--backend=c` | `c_backend.rs` | Portable C11 compiled via host `clang` or `cc` (Linux/macOS `x86_64` & `aarch64`) | Optimizing C11 codegen, C/POSIX runtime intrinsics, FFI, and sanitizers |
 
 ### Automatic Backend Selection (`--backend=auto`)
 

@@ -15,9 +15,25 @@
 
 ## Quick Start
 
-### Prerequisites
+### Supported Platforms & Architectures
+
+Ichor supports **Linux** and **macOS** on both **`x86_64`** and **`arm64` / `aarch64`**:
+
+| Platform | Architecture | Release Target | `--backend=auto` (dev) | `--release` (`llvm`) | `--backend=c` | `--backend=native` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `native` / `cranelift` | Supported (`-march=native`) | Supported | Supported (ELF64) |
+| Linux | `aarch64` / `arm64` | `aarch64-unknown-linux-gnu` | `cranelift` | Supported (`-mcpu=native`) | Supported | `E0400` (`x86_64` Linux only) |
+| macOS | `arm64` (Apple Silicon) | `aarch64-apple-darwin` | `cranelift` | Supported (`-mcpu=native`) | Supported | `E0400` (`x86_64` Linux only) |
+| macOS | `x86_64` (Intel) | `x86_64-apple-darwin` | `cranelift` | Supported (`-march=native`) | Supported | `E0400` (`x86_64` Linux only) |
+
+### Install Prebuilt Binary (Linux & macOS)
+```bash
+curl -fsSL https://raw.githubusercontent.com/Brustl-Labs/Ichor/main/scripts/install.sh | bash
+```
+
+### Prerequisites (Building from Source)
 - Rust toolchain (`cargo` / `rustc` 1.75+)
-- C11 compiler (`clang` or `gcc`) for `--backend=c` and linking `--backend=cranelift` (`clang` is required for `--backend=llvm`; standalone `--backend=native` builds on `x86_64` Linux require no external toolchain)
+- C11 compiler (`clang` or `gcc` on Linux; Xcode Command Line Tools `clang` on macOS) for `--backend=c` and linking `--backend=cranelift` (`clang` is required for `--backend=llvm`; standalone `--backend=native` builds on `x86_64` Linux require no external toolchain)
 - Python 3.8+ for running the benchmark suite
 
 ### Build

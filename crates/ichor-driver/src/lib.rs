@@ -2662,7 +2662,19 @@ fn is_valid_cached_object(path: &Path) -> bool {
         }
         magic == [0x7f, b'E', b'L', b'F']
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_err() {
+            return false;
+        }
+        // Mach-O 64-bit little-endian (MH_MAGIC_64 = 0xfeedfacf)
+        magic == [0xcf, 0xfa, 0xed, 0xfe]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         true
     }

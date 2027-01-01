@@ -54,7 +54,7 @@ impl RuntimeSlices {
         } else if self.needs_sync {
             rt_src.push_str(crate::sync_runtime_c::SYNC_RUNTIME_HEADERS);
         } else if self.needs_rt {
-            rt_src.push_str("#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
+            rt_src.push_str("#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n#define _DARWIN_C_SOURCE\n#endif\n#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)\n#define _POSIX_C_SOURCE 200809L\n#endif\n");
         }
         rt_src.push_str("#include <stdint.h>\n");
         rt_src.push_str("#include <stdbool.h>\n");
@@ -109,7 +109,9 @@ pub fn compute_runtime_cache_key(
         h2 = fnv1a_64(h2, bytes);
         h2 = fnv1a_64(h2, &[0x5a]);
     };
-    feed(b"ichor-c-rt-cache-v3");
+    feed(b"ichor-c-rt-cache-v4");
+    feed(std::env::consts::ARCH.as_bytes());
+    feed(std::env::consts::OS.as_bytes());
     feed(compiler.as_bytes());
     feed(&[opt_level]);
     let lto_tag: &[u8] = match lto {
@@ -149,14 +151,16 @@ pub fn build_runtime_compile_args(
 
     let mut args = vec!["-std=c11".to_string(), opt_flag.to_string()];
     if let Some(cpu) = &target.target_cpu {
-        args.push(format!("-march={}", cpu));
+        args.push(crate::host_target_cpu_flag(cpu));
     }
     for feat in &target.target_features {
         if let Ok((enabled, _, clang_name)) = parse_target_feature(feat) {
-            if enabled {
-                args.push(format!("-m{}", clang_name));
-            } else {
-                args.push(format!("-mno-{}", clang_name));
+            if !clang_name.is_empty() {
+                if enabled {
+                    args.push(format!("-m{}", clang_name));
+                } else {
+                    args.push(format!("-mno-{}", clang_name));
+                }
             }
         }
     }

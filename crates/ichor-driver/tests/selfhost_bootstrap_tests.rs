@@ -878,32 +878,34 @@ fn test_selfhost_assert_failure_diagnostics_and_wasm_trap_contract() {
     );
 
     // 2. Self-hosted ELF64 backend: stderr diagnostic + exit(101) (not silent exit 1)
-    let elf_build = Command::new(&stage1)
-        .args(["build", "--backend=native"])
-        .arg(&fail_src)
-        .args(["-o"])
-        .arg(&fail_elf_bin)
-        .output_retry()
-        .expect("stage1 build ELF assert_fail");
-    assert!(
-        elf_build.status.success(),
-        "Stage 1 ELF build failed:\n{}",
-        String::from_utf8_lossy(&elf_build.stderr)
-    );
-    let elf_run = Command::new(&fail_elf_bin)
-        .output_retry()
-        .expect("run assert_fail ELF");
-    assert_eq!(
-        elf_run.status.code(),
-        Some(101),
-        "self-hosted ELF assert should exit 101, got {:?}",
-        elf_run.status
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&elf_run.stderr),
-        "assertion failed\n",
-        "self-hosted ELF assert stderr mismatch"
-    );
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let elf_build = Command::new(&stage1)
+            .args(["build", "--backend=native"])
+            .arg(&fail_src)
+            .args(["-o"])
+            .arg(&fail_elf_bin)
+            .output_retry()
+            .expect("stage1 build ELF assert_fail");
+        assert!(
+            elf_build.status.success(),
+            "Stage 1 ELF build failed:\n{}",
+            String::from_utf8_lossy(&elf_build.stderr)
+        );
+        let elf_run = Command::new(&fail_elf_bin)
+            .output_retry()
+            .expect("run assert_fail ELF");
+        assert_eq!(
+            elf_run.status.code(),
+            Some(101),
+            "self-hosted ELF assert should exit 101, got {:?}",
+            elf_run.status
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&elf_run.stderr),
+            "assertion failed\n",
+            "self-hosted ELF assert stderr mismatch"
+        );
+    }
 
     // 3. Self-hosted WebAssembly backend: documented `unreachable` (0x00) trap contract
     let wasm_build = Command::new(&stage1)
