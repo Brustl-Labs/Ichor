@@ -1,0 +1,49 @@
+// category: data-race
+// description: spawn_scoped rejects transitive &mut self effect handlers via Sync forwarding handlers
+// expect-error: E0606
+// expect-substring: Outer -> Inner
+
+effect Inner {
+    fn inc() -> i64
+}
+
+effect Outer {
+    fn bump() -> i64
+}
+
+struct InnerMut {
+    n: i64,
+}
+
+impl Inner for InnerMut {
+    fn inc(&mut self) -> i64 {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+
+struct OuterFwd {}
+
+impl Outer for OuterFwd {
+    fn bump(&self) -> i64 needs Inner {
+        Inner::inc()
+    }
+}
+
+fn worker(x: i64) needs Outer {
+    let _ = x;
+    let _ = Outer::bump();
+}
+
+fn main() {
+    let mut inner = InnerMut { n: 0 };
+    let outer = OuterFwd {};
+    provide Inner = inner {
+        provide Outer = outer {
+            scope {
+                spawn_scoped(worker, 1);
+                spawn_scoped(worker, 2);
+            }
+        }
+    }
+}

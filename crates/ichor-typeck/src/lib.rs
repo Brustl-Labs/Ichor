@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use ichor_ast::*;
@@ -1608,6 +1608,28 @@ pub fn validate_and_record_effect_impl(
             }
             continue;
         };
+        if impl_sig.is_unsafe && !op_sig.is_unsafe && report {
+            errors.push(
+                Diagnostic::error(
+                    "E0501",
+                    format!(
+                        // SAFETY-REVIEW: diagnostic string enforcing E0501 effect handler safety contract.
+                        "effect operation `{}` in `impl {} for {}` is declared safe, so it cannot be implemented as an `unsafe fn`",
+                        op_name, effect_name, handler_type
+                    ),
+                    *mspan,
+                )
+                .with_secondary_span(
+                    op_sig.span,
+                    format!("effect operation `{}` is declared safe here", op_name),
+                )
+                .with_note(
+                    // SAFETY-REVIEW: diagnostic note explaining E0501 safe effect handler requirement.
+                    "remove `unsafe` from the handler method or declare the effect operation as `unsafe fn`",
+                    None,
+                ),
+            );
+        }
         let (has_self, self_by_ref, self_mutable, non_self_params) =
             if let Some((pname, _, pty)) = impl_sig.params.first() {
                 if pname == "self" {
@@ -3998,6 +4020,195 @@ impl<'a> FnChecker<'a> {
             )
             .with_primary_label(format!("unhandled `fails {}` error(s)", err_list)),
         );
+    }
+
+    fn check_spawn_scoped_effects(
+        &mut self,
+        fn_name: &str,
+        worker_needs: &[String],
+        arg_span: Span,
+    ) {
+        let mut initial_effects: Vec<String> = worker_needs.to_vec();
+        initial_effects.sort();
+        initial_effects.dedup();
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut worklist: VecDeque<(String, Vec<String>)> = VecDeque::new();
+        for eff in initial_effects {
+            if visited.insert(eff.clone()) {
+                worklist.push_back((eff.clone(), vec![eff]));
+            }
+        }
+
+        while let Some((eff, path)) = worklist.pop_front() {
+            let is_transitive = path.len() > 1;
+            let chain_str = path.join(" -> ");
+            let had_effect = self.active_effects.contains_key(&eff);
+            let missing_msg = if is_transitive {
+                format!(
+                    "worker function `{}` in `spawn_scoped` transitively requires effect `{}` (via `{}`) which is not provided or declared in `needs`",
+                    fn_name, eff, chain_str
+                )
+            } else {
+                format!(
+                    "worker function `{}` in `spawn_scoped` requires effect `{}` which is not provided or declared in `needs`",
+                    fn_name, eff
+                )
+            };
+            self.require_effect(&eff, missing_msg, arg_span);
+
+            if !had_effect {
+                continue;
+            }
+            let Some(binding) = self.active_effects.get(&eff).cloned() else {
+                continue;
+            };
+
+            if self.check_concurrency_bounds {
+                if let (false, Some(handler_ty), Some(handler_span)) = (
+                    binding.from_needs,
+                    binding.handler_type.as_ref(),
+                    binding.handler_span,
+                ) {
+                    if !handler_ty.is_error() {
+                        let empty_enums = HashMap::new();
+                        let empty_sg = HashMap::new();
+                        let cctx = ConcurrencyCtx {
+                            structs: self.structs,
+                            enums: self.env.map(|e| &e.enums).unwrap_or(&empty_enums),
+                            trait_impls: self.trait_impls,
+                            struct_generics: self
+                                .env
+                                .map(|e| &e.struct_generics)
+                                .unwrap_or(&empty_sg),
+                            type_param_bounds: &self.type_param_bounds,
+                        };
+                        if let Err(mut violation) = check_type_sync(handler_ty, &cctx) {
+                            if violation.field_span.is_none() {
+                                violation.field_span = Some(handler_span);
+                            }
+                            let mut diag = build_trait_violation_diagnostic(
+                                "spawn_scoped",
+                                handler_ty,
+                                &violation,
+                                arg_span,
+                            );
+                            if is_transitive {
+                                diag = diag.with_note(
+                                    format!(
+                                        "effect `{}` is transitively required via `{}`",
+                                        eff, chain_str
+                                    ),
+                                    None,
+                                );
+                            }
+                            self.errors.push(diag);
+                        }
+                        if let Some(ref hname) = binding.handler_name {
+                            if let Some(impl_info) = self
+                                .env
+                                .and_then(|e| e.effect_impls.get(&(hname.clone(), eff.clone())))
+                            {
+                                let mut mut_ops: Vec<&str> = impl_info
+                                    .methods
+                                    .iter()
+                                    .filter(|(_, m)| m.self_mutable)
+                                    .map(|(op, _)| op.as_str())
+                                    .collect();
+                                mut_ops.sort_unstable();
+                                if let Some(op_name) = mut_ops.first() {
+                                    let mut diag = Diagnostic::error(
+                                        "E0606",
+                                        format!(
+                                            "cannot share effect `{}` handler `{}` across `spawn_scoped` tasks: operation `{}` requires `&mut self`",
+                                            eff, hname, op_name
+                                        ),
+                                        arg_span,
+                                    )
+                                    .with_secondary_span(
+                                        handler_span,
+                                        format!(
+                                            "effect `{}` is provided by `{}` here",
+                                            eff, hname
+                                        ),
+                                    )
+                                    .with_note(
+                                        "use `&self` with interior synchronization (`Mutex`, `RwLock`, or `AtomicI64`) for effect handlers shared across `spawn_scoped` tasks",
+                                        None,
+                                    );
+                                    if is_transitive {
+                                        diag = diag.with_note(
+                                            format!(
+                                                "effect `{}` is transitively required via `{}`",
+                                                eff, chain_str
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                    self.errors.push(diag);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut diag = Diagnostic::error(
+                        "E0602",
+                        format!(
+                            "cannot share abstract effect `{}` across `spawn_scoped` tasks: concrete handler cannot be proven `Sync` and read-only (`&self`)",
+                            eff
+                        ),
+                        arg_span,
+                    )
+                    .with_note(
+                        "provide a concrete `Sync` read-only handler via `provide` before entering `scope`",
+                        None,
+                    );
+                    if is_transitive {
+                        diag = diag.with_note(
+                            format!(
+                                "effect `{}` is transitively required via `{}`",
+                                eff, chain_str
+                            ),
+                            None,
+                        );
+                    }
+                    self.errors.push(diag);
+                }
+            }
+
+            if let (Some(hname), Some(env)) = (binding.handler_name.as_ref(), self.env) {
+                if let Some(impl_info) = env.effect_impls.get(&(hname.clone(), eff.clone())) {
+                    let mut op_names: Vec<&String> = impl_info.methods.keys().collect();
+                    op_names.sort();
+                    let mut next_effects: Vec<String> = Vec::new();
+                    for op_name in op_names {
+                        let method_info = &impl_info.methods[op_name];
+                        if let Some(ns) = env.fn_needs.get(&method_info.mangled_name) {
+                            for n in ns {
+                                next_effects.push(n.clone());
+                            }
+                        }
+                        if let Some(ns) = env
+                            .impl_method_needs
+                            .get(&(hname.clone(), op_name.clone()))
+                        {
+                            for n in ns {
+                                next_effects.push(n.clone());
+                            }
+                        }
+                    }
+                    next_effects.sort();
+                    next_effects.dedup();
+                    for next_eff in next_effects {
+                        if visited.insert(next_eff.clone()) {
+                            let mut next_path = path.clone();
+                            next_path.push(next_eff.clone());
+                            worklist.push_back((next_eff, next_path));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn build_catch_error_type(&mut self, collected: &[Type], span: Span) -> Type {
@@ -8332,117 +8543,14 @@ impl<'a> FnChecker<'a> {
                             if let Some(worker_needs) =
                                 self.env.and_then(|e| e.fn_needs.get(fn_name)).cloned()
                             {
-                                for eff in &worker_needs {
-                                    if is_scoped {
-                                        let had_effect = self.active_effects.contains_key(eff);
-                                        self.require_effect(
-                                            eff,
-                                            format!(
-                                                "worker function `{}` in `spawn_scoped` requires effect `{}` which is not provided or declared in `needs`",
-                                                fn_name, eff
-                                            ),
-                                            args[0].span,
-                                        );
-                                        if had_effect && self.check_concurrency_bounds {
-                                            if let Some((handler_ty, handler_name, handler_span)) =
-                                                self.active_effects.get(eff).and_then(|b| {
-                                                    b.handler_type.as_ref().zip(b.handler_span).map(
-                                                        |(t, s)| {
-                                                            (t.clone(), b.handler_name.clone(), s)
-                                                        },
-                                                    )
-                                                })
-                                            {
-                                                if !handler_ty.is_error() {
-                                                    let empty_enums = HashMap::new();
-                                                    let empty_sg = HashMap::new();
-                                                    let cctx = ConcurrencyCtx {
-                                                        structs: self.structs,
-                                                        enums: self
-                                                            .env
-                                                            .map(|e| &e.enums)
-                                                            .unwrap_or(&empty_enums),
-                                                        trait_impls: self.trait_impls,
-                                                        struct_generics: self
-                                                            .env
-                                                            .map(|e| &e.struct_generics)
-                                                            .unwrap_or(&empty_sg),
-                                                        type_param_bounds: &self.type_param_bounds,
-                                                    };
-                                                    if let Err(mut violation) =
-                                                        check_type_sync(&handler_ty, &cctx)
-                                                    {
-                                                        if violation.field_span.is_none() {
-                                                            violation.field_span =
-                                                                Some(handler_span);
-                                                        }
-                                                        self.errors.push(
-                                                            build_trait_violation_diagnostic(
-                                                                "spawn_scoped",
-                                                                &handler_ty,
-                                                                &violation,
-                                                                args[0].span,
-                                                            ),
-                                                        );
-                                                    }
-                                                    if let Some(hname) = handler_name {
-                                                        if let Some(impl_info) = self.env.and_then(
-                                                            |e| {
-                                                                e.effect_impls
-                                                                    .get(&(hname.clone(), eff.clone()))
-                                                            },
-                                                        ) {
-                                                            let mut mut_ops: Vec<&str> = impl_info
-                                                                .methods
-                                                                .iter()
-                                                                .filter(|(_, m)| m.self_mutable)
-                                                                .map(|(op, _)| op.as_str())
-                                                                .collect();
-                                                            mut_ops.sort_unstable();
-                                                            if let Some(op_name) = mut_ops.first() {
-                                                                self.errors.push(
-                                                                    Diagnostic::error(
-                                                                        "E0606",
-                                                                        format!(
-                                                                            "cannot share effect `{}` handler `{}` across `spawn_scoped` tasks: operation `{}` requires `&mut self`",
-                                                                            eff, hname, op_name
-                                                                        ),
-                                                                        args[0].span,
-                                                                    )
-                                                                    .with_secondary_span(
-                                                                        handler_span,
-                                                                        format!(
-                                                                            "effect `{}` is provided by `{}` here",
-                                                                            eff, hname
-                                                                        ),
-                                                                    )
-                                                                    .with_note(
-                                                                        "use `&self` with interior synchronization (`Mutex`, `RwLock`, or `AtomicI64`) for effect handlers shared across `spawn_scoped` tasks",
-                                                                        None,
-                                                                    ),
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                self.errors.push(
-                                                    Diagnostic::error(
-                                                        "E0602",
-                                                        format!(
-                                                            "cannot share abstract effect `{}` across `spawn_scoped` tasks: concrete handler cannot be proven `Sync` and read-only (`&self`)",
-                                                            eff
-                                                        ),
-                                                        args[0].span,
-                                                    )
-                                                    .with_note(
-                                                        "provide a concrete `Sync` read-only handler via `provide` before entering `scope`",
-                                                        None,
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    } else {
+                                if is_scoped {
+                                    self.check_spawn_scoped_effects(
+                                        fn_name,
+                                        &worker_needs,
+                                        args[0].span,
+                                    );
+                                } else {
+                                    for eff in &worker_needs {
                                         self.errors.push(Diagnostic::error(
                                             "E0500",
                                             format!(
@@ -10740,6 +10848,427 @@ mod receiver_mutability_tests {
             Some(&ReceiverMode::SharedRef)
         );
         assert!(checker.errors.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod effect_safety_and_spawn_scoped_tests {
+    use super::*;
+
+    fn mk_sig(name: &str, is_unsafe: bool, params: Vec<(String, bool, Type)>, ret: Type) -> FnSig {
+        FnSig {
+            name: name.to_string(),
+            is_unsafe,
+            is_extern: false,
+            extern_abi: None,
+            is_async: false,
+            params,
+            return_type: ret,
+            multiversion: None,
+            fast_math: false,
+            span: Span::new(10, 20),
+        }
+    }
+
+    fn mk_handler_impl(
+        env: &mut TypeEnv,
+        handler_name: &str,
+        effect_name: &str,
+        op_name: &str,
+        self_mutable: bool,
+        needed_effects: Vec<String>,
+        record_via_impl_method_needs: bool,
+    ) {
+        let mangled = format!("{}__{}__{}", handler_name, effect_name, op_name);
+        let sig = mk_sig(
+            &mangled,
+            false,
+            vec![(
+                "self".to_string(),
+                false,
+                Type::Ref {
+                    mutable: self_mutable,
+                    inner: Box::new(Type::Struct(handler_name.to_string())),
+                },
+            )],
+            Type::I64,
+        );
+        let mut methods = HashMap::new();
+        methods.insert(
+            op_name.to_string(),
+            EffectImplMethod {
+                mangled_name: mangled.clone(),
+                sig,
+                has_self: true,
+                self_by_ref: true,
+                self_mutable,
+            },
+        );
+        env.effect_impls.insert(
+            (handler_name.to_string(), effect_name.to_string()),
+            EffectImplInfo {
+                effect_type_args: HashMap::new(),
+                methods,
+            },
+        );
+        if !needed_effects.is_empty() {
+            if record_via_impl_method_needs {
+                env.impl_method_needs.insert(
+                    (handler_name.to_string(), op_name.to_string()),
+                    needed_effects,
+                );
+            } else {
+                env.fn_needs.insert(mangled, needed_effects);
+            }
+        }
+    }
+
+    fn mk_concrete_binding(handler_name: &str, span: Span) -> ActiveEffectBinding {
+        ActiveEffectBinding {
+            effect_type_args: HashMap::new(),
+            handler_type: Some(Type::Struct(handler_name.to_string())),
+            handler_name: Some(handler_name.to_string()),
+            handler_span: Some(span),
+            from_needs: false,
+        }
+    }
+
+    fn mk_empty_struct(name: &str) -> StructInfo {
+        let mut field_spans = HashMap::new();
+        field_spans.insert("v".to_string(), Span::new(0, 1));
+        StructInfo {
+            name: name.to_string(),
+            fields: vec![("v".to_string(), Type::I64)],
+            field_spans,
+            attrs: StructAttrs::default(),
+            span: Span::new(0, 1),
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_impl_for_safe_effect_op_e0501() {
+        let mut env = TypeEnv::default();
+        let mut ops = HashMap::new();
+        ops.insert("read".to_string(), mk_sig("read", false, vec![], Type::I64));
+        env.effects.insert(
+            "Reader".to_string(),
+            EffectInfo {
+                name: "Reader".to_string(),
+                generics: vec![],
+                operations: ops,
+                span: Span::new(0, 10),
+            },
+        );
+        let impl_sig = mk_sig("RawReader__Reader__read", true, vec![], Type::I64);
+        let method_span = Span::new(40, 60);
+        let mut errors = Vec::new();
+        validate_and_record_effect_impl(
+            "RawReader",
+            "Reader",
+            &HashMap::new(),
+            &[(
+                "read".to_string(),
+                "RawReader__Reader__read".to_string(),
+                impl_sig,
+                method_span,
+            )],
+            Span::new(30, 70),
+            &mut env,
+            &mut errors,
+            true,
+        );
+        assert_eq!(errors.len(), 1, "expected 1 error, got {:?}", errors);
+        assert_eq!(errors[0].code, "E0501");
+        assert_eq!(errors[0].span, method_span);
+        assert!(errors[0].message.contains("safe"));
+    }
+
+    #[test]
+    fn allows_safe_impl_for_unsafe_effect_op_and_requires_unsafe_at_call_site() {
+        let mut env = TypeEnv::default();
+        let mut ops = HashMap::new();
+        ops.insert("poke".to_string(), mk_sig("poke", true, vec![], Type::I64));
+        env.effects.insert(
+            "LowLevel".to_string(),
+            EffectInfo {
+                name: "LowLevel".to_string(),
+                generics: vec![],
+                operations: ops,
+                span: Span::new(0, 10),
+            },
+        );
+        let impl_sig = mk_sig("SafeHandler__LowLevel__poke", false, vec![], Type::I64);
+        let mut errors = Vec::new();
+        validate_and_record_effect_impl(
+            "SafeHandler",
+            "LowLevel",
+            &HashMap::new(),
+            &[(
+                "poke".to_string(),
+                "SafeHandler__LowLevel__poke".to_string(),
+                impl_sig,
+                Span::new(40, 60),
+            )],
+            Span::new(30, 70),
+            &mut env,
+            &mut errors,
+            true,
+        );
+        assert!(
+            errors.is_empty(),
+            "safe handler for unsafe op should be accepted, got {:?}",
+            errors
+        );
+
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "caller", false);
+        checker.env = Some(&env);
+        checker.active_effects.insert(
+            "LowLevel".to_string(),
+            mk_concrete_binding("SafeHandler", Span::new(1, 2)),
+        );
+        let path = vec!["LowLevel".to_string(), "poke".to_string()];
+        let _ = checker.check_path_call(&path, &[], None, false, Span::new(100, 115));
+        assert!(
+            checker.errors.iter().any(|d| d.code == "E0402"),
+            "calling unsafe effect op outside unsafe block must emit E0402, got {:?}",
+            checker.errors
+        );
+    }
+
+    #[test]
+    fn spawn_scoped_rejects_transitive_mut_handler_e0606() {
+        let mut structs = HashMap::new();
+        structs.insert("OuterH".to_string(), mk_empty_struct("OuterH"));
+        structs.insert("InnerMutH".to_string(), mk_empty_struct("InnerMutH"));
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        mk_handler_impl(
+            &mut env,
+            "OuterH",
+            "Outer",
+            "run",
+            false,
+            vec!["Inner".to_string()],
+            false,
+        );
+        mk_handler_impl(&mut env, "InnerMutH", "Inner", "inc", true, vec![], false);
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "main", false);
+        checker.env = Some(&env);
+        checker.active_effects.insert(
+            "Outer".to_string(),
+            mk_concrete_binding("OuterH", Span::new(1, 5)),
+        );
+        checker.active_effects.insert(
+            "Inner".to_string(),
+            mk_concrete_binding("InnerMutH", Span::new(6, 10)),
+        );
+        checker.check_spawn_scoped_effects("worker", &["Outer".to_string()], Span::new(20, 30));
+        let e0606 = checker
+            .errors
+            .iter()
+            .find(|d| d.code == "E0606")
+            .unwrap_or_else(|| panic!("expected E0606, got {:?}", checker.errors));
+        assert!(
+            e0606.notes.iter().any(|n| n.message.contains("Outer -> Inner")),
+            "expected transitive chain note `Outer -> Inner`, got {:?}",
+            e0606.notes
+        );
+    }
+
+    #[test]
+    fn spawn_scoped_rejects_transitive_non_sync_handler_e0602() {
+        let mut structs = HashMap::new();
+        structs.insert("OuterH".to_string(), mk_empty_struct("OuterH"));
+        structs.insert("NonSyncH".to_string(), mk_empty_struct("NonSyncH"));
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let mut trait_impls = HashMap::new();
+        trait_impls.insert(
+            ("NonSyncH".to_string(), MarkerTrait::Sync),
+            TraitImplInfo {
+                is_unsafe: false,
+                is_negative: true,
+                span: Span::new(1, 2),
+            },
+        );
+        let mut env = TypeEnv::default();
+        mk_handler_impl(
+            &mut env,
+            "OuterH",
+            "Outer",
+            "run",
+            false,
+            vec!["Inner".to_string()],
+            true,
+        );
+        mk_handler_impl(&mut env, "NonSyncH", "Inner", "get", false, vec![], false);
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "main", false);
+        checker.env = Some(&env);
+        checker.active_effects.insert(
+            "Outer".to_string(),
+            mk_concrete_binding("OuterH", Span::new(1, 5)),
+        );
+        checker.active_effects.insert(
+            "Inner".to_string(),
+            mk_concrete_binding("NonSyncH", Span::new(6, 10)),
+        );
+        checker.check_spawn_scoped_effects("worker", &["Outer".to_string()], Span::new(20, 30));
+        let e0602 = checker
+            .errors
+            .iter()
+            .find(|d| d.code == "E0602")
+            .unwrap_or_else(|| panic!("expected E0602, got {:?}", checker.errors));
+        assert!(
+            e0602.notes.iter().any(|n| n.message.contains("Outer -> Inner")),
+            "expected transitive chain note `Outer -> Inner`, got {:?}",
+            e0602.notes
+        );
+    }
+
+    #[test]
+    fn spawn_scoped_rejects_transitive_abstract_effect_e0602() {
+        let mut structs = HashMap::new();
+        structs.insert("OuterH".to_string(), mk_empty_struct("OuterH"));
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        mk_handler_impl(
+            &mut env,
+            "OuterH",
+            "Outer",
+            "run",
+            false,
+            vec!["Inner".to_string()],
+            false,
+        );
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "main", false);
+        checker.env = Some(&env);
+        checker.active_effects.insert(
+            "Outer".to_string(),
+            mk_concrete_binding("OuterH", Span::new(1, 5)),
+        );
+        checker
+            .active_effects
+            .insert("Inner".to_string(), ActiveEffectBinding::from_needs());
+        checker.check_spawn_scoped_effects("worker", &["Outer".to_string()], Span::new(20, 30));
+        let e0602 = checker
+            .errors
+            .iter()
+            .find(|d| d.code == "E0602")
+            .unwrap_or_else(|| panic!("expected E0602, got {:?}", checker.errors));
+        assert!(
+            e0602.notes.iter().any(|n| n.message.contains("Outer -> Inner")),
+            "expected transitive chain note `Outer -> Inner`, got {:?}",
+            e0602.notes
+        );
+    }
+
+    #[test]
+    fn spawn_scoped_rejects_three_hop_forwarding_chain_to_mut_handler_e0606() {
+        let mut structs = HashMap::new();
+        for name in ["H1", "H2", "H3", "HLeaf"] {
+            structs.insert(name.to_string(), mk_empty_struct(name));
+        }
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        mk_handler_impl(&mut env, "H1", "Hop1", "f", false, vec!["Hop2".to_string()], false);
+        mk_handler_impl(&mut env, "H2", "Hop2", "f", false, vec!["Hop3".to_string()], true);
+        mk_handler_impl(&mut env, "H3", "Hop3", "f", false, vec!["Leaf".to_string()], false);
+        mk_handler_impl(&mut env, "HLeaf", "Leaf", "mutate", true, vec![], false);
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "main", false);
+        checker.env = Some(&env);
+        checker
+            .active_effects
+            .insert("Hop1".to_string(), mk_concrete_binding("H1", Span::new(1, 2)));
+        checker
+            .active_effects
+            .insert("Hop2".to_string(), mk_concrete_binding("H2", Span::new(3, 4)));
+        checker
+            .active_effects
+            .insert("Hop3".to_string(), mk_concrete_binding("H3", Span::new(5, 6)));
+        checker.active_effects.insert(
+            "Leaf".to_string(),
+            mk_concrete_binding("HLeaf", Span::new(7, 8)),
+        );
+        checker.check_spawn_scoped_effects("worker", &["Hop1".to_string()], Span::new(20, 30));
+        let e0606 = checker
+            .errors
+            .iter()
+            .find(|d| d.code == "E0606")
+            .unwrap_or_else(|| panic!("expected E0606, got {:?}", checker.errors));
+        assert!(
+            e0606
+                .notes
+                .iter()
+                .any(|n| n.message.contains("Hop1 -> Hop2 -> Hop3 -> Leaf")),
+            "expected full 3-hop chain note, got {:?}",
+            e0606.notes
+        );
+    }
+
+    #[test]
+    fn spawn_scoped_terminates_cleanly_on_cyclic_handler_needs() {
+        let mut structs = HashMap::new();
+        structs.insert("HA".to_string(), mk_empty_struct("HA"));
+        structs.insert("HB".to_string(), mk_empty_struct("HB"));
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        mk_handler_impl(
+            &mut env,
+            "HA",
+            "CycleA",
+            "step",
+            false,
+            vec!["CycleB".to_string()],
+            false,
+        );
+        mk_handler_impl(
+            &mut env,
+            "HB",
+            "CycleB",
+            "step",
+            false,
+            vec!["CycleA".to_string()],
+            false,
+        );
+
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "main", false);
+        checker.env = Some(&env);
+        checker.active_effects.insert(
+            "CycleA".to_string(),
+            mk_concrete_binding("HA", Span::new(1, 2)),
+        );
+        checker.active_effects.insert(
+            "CycleB".to_string(),
+            mk_concrete_binding("HB", Span::new(3, 4)),
+        );
+        checker.check_spawn_scoped_effects("worker", &["CycleA".to_string()], Span::new(20, 30));
+        assert!(
+            checker.errors.is_empty(),
+            "valid cyclic Sync &self handlers should terminate cleanly with no errors, got {:?}",
+            checker.errors
+        );
     }
 }
 

@@ -1,0 +1,25 @@
+// category: effect-safety
+// description: Implementing a safe effect operation with an unsafe fn handler must emit E0501
+// expect-error: E0501
+// expect-substring: unsafe fn
+
+effect MemRead {
+    fn load(ptr: *const i64) -> i64
+}
+
+struct RawMemReader {}
+
+impl MemRead for RawMemReader {
+    unsafe fn load(&self, ptr: *const i64) -> i64 {
+        *ptr
+    }
+}
+
+fn main() {
+    let x: i64 = 7;
+    let p: *const i64 = &x as *const i64;
+    let r = RawMemReader {};
+    provide MemRead = r {
+        let _ = MemRead::load(p);
+    }
+}
