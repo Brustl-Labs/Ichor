@@ -4,10 +4,11 @@ pub mod inspect;
 pub mod scaffold;
 pub mod test_runner;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 pub use fmt::{
@@ -56,8 +57,9 @@ pub use ichor_manifest::{
     ResolveOptions, ResolvedPackage, TargetSpec, LOCKFILE_FILENAME, MANIFEST_FILENAME,
 };
 pub use ichor_query::{
-    check_project_incremental, Fingerprint, FrontendCheckOptions, FrontendCheckOutput, Hasher128,
-    IncrementalFrontend, ModuleId, QueryKey, QueryStats,
+    check_project_incremental, fingerprint_bytes, Fingerprint, FrontendCheckOptions,
+    FrontendCheckOutput, Hasher128, IncrementalFrontend, LoweredModuleCodegen, ModuleId, QueryKey,
+    QueryStats,
 };
 pub use ichor_span::{
     collect_and_sort, render_diagnostics_with_format, ColorMode, Diagnostic, DiagnosticCollector,
@@ -864,19 +866,22 @@ fn resolve_import_path(
 ///
 /// When `include_tests` is `false`, `#[test]` functions and test-only imports (`#[cfg(test)]` /
 /// `#[test]`) are stripped before returning so standard builds carry zero test overhead.
+/// Loaded program, per-item source origins, and per-module content fingerprints.
+pub(crate) type LoadedProgram = (Program, Vec<ItemOrigin>, Vec<(String, Fingerprint)>);
+
 pub(crate) fn load_program_with_imports(
     entry_path: &Path,
     graph: Option<&PackageGraph>,
     include_tests: bool,
     timings: &mut PhaseTimings,
-) -> Result<(Program, Vec<ItemOrigin>, String), Vec<Diagnostic>> {
+) -> Result<LoadedProgram, Vec<Diagnostic>> {
     let trusted_std_root = locate_trusted_std_dir();
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut active_stack: HashSet<PathBuf> = HashSet::new();
     let mut merged_items: Vec<Item> = Vec::new();
     let mut merged_origins: Vec<ItemOrigin> = Vec::new();
     let mut next_module_id: u32 = 0;
-    let mut combined_source = String::new();
+    let mut module_fingerprints: Vec<(String, Fingerprint)> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn visit(
@@ -891,7 +896,7 @@ pub(crate) fn load_program_with_imports(
         merged_items: &mut Vec<Item>,
         merged_origins: &mut Vec<ItemOrigin>,
         next_module_id: &mut u32,
-        combined_source: &mut String,
+        module_fingerprints: &mut Vec<(String, Fingerprint)>,
         timings: &mut PhaseTimings,
     ) -> Result<(), Vec<Diagnostic>> {
         let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
@@ -913,8 +918,7 @@ pub(crate) fn load_program_with_imports(
         let source = load_source_file(file_path).map_err(|e| {
             vec![Diagnostic::error("E0123", e, Span::dummy()).with_file(&file_str)]
         })?;
-        combined_source.push_str(&source);
-        combined_source.push('\n');
+        let source_fp = fingerprint_bytes(source.as_bytes());
 
         let t = Instant::now();
         let tokens = ichor_lexer::lex(&source).map_err(|diags| {
@@ -959,7 +963,7 @@ pub(crate) fn load_program_with_imports(
                         merged_items,
                         merged_origins,
                         next_module_id,
-                        combined_source,
+                        module_fingerprints,
                         timings,
                     )?;
                 }
@@ -981,7 +985,7 @@ pub(crate) fn load_program_with_imports(
                             merged_items,
                             merged_origins,
                             next_module_id,
-                            combined_source,
+                            module_fingerprints,
                             timings,
                         )?;
                     }
@@ -1006,6 +1010,7 @@ pub(crate) fn load_program_with_imports(
             });
         }
         active_stack.remove(&canonical);
+        module_fingerprints.push((canonical.display().to_string(), source_fp));
         visited.insert(canonical);
         Ok(())
     }
@@ -1022,7 +1027,7 @@ pub(crate) fn load_program_with_imports(
         &mut merged_items,
         &mut merged_origins,
         &mut next_module_id,
-        &mut combined_source,
+        &mut module_fingerprints,
         timings,
     )?;
 
@@ -1030,7 +1035,7 @@ pub(crate) fn load_program_with_imports(
     inject_builtin_prelude(&mut program, Some(&mut merged_origins));
     check_module_visibility(&program, &merged_origins)?;
 
-    Ok((program, merged_origins, combined_source))
+    Ok((program, merged_origins, module_fingerprints))
 }
 
 /// Verifies manifest-level and AST-level capabilities for all loaded items against the
@@ -2437,8 +2442,9 @@ pub(crate) fn compile_file_with_graph(
                 && options.target.target_cpu.is_none()
                 && options.target.target_features.is_empty()));
 
+    let mut fallback_ast_and_key: Option<(Program, u64)> = None;
     if can_try_incremental_native || can_try_incremental_cranelift {
-        if let Some(res) = try_compile_incremental_dev(
+        match try_compile_incremental_dev(
             path,
             options,
             graph,
@@ -2447,42 +2453,59 @@ pub(crate) fn compile_file_with_graph(
             can_try_incremental_cranelift,
             total_start,
         )? {
-            return Ok(res);
-        }
-    }
-
-    let (ast, origins, combined_source) =
-        load_program_with_imports(path, graph, options.test_mode, &mut timings)?;
-
-    if let Some(g) = graph {
-        check_program_capabilities(&ast, &origins, g)?;
-    }
-
-    if options.emit == EmitKind::Binary {
-        if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(
-                &combined_source,
-                options.backend,
-                options.opt_level,
-                options.overflow_checks_enabled(),
-                &options.target,
-                effective_linker.as_deref(),
-                options.sanitizer,
-            );
-            let cached = cache_dir.join(format!("{:016x}.bin", key));
-            if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
-                touch_cache_file(&cached);
-                timings.cache_hit = true;
-                timings.total_us = total_start.elapsed().as_micros();
-                return Ok(CompileResult {
-                    emitted_text: None,
-                    output_binary: Some(out_path.clone()),
-                    backend_used: Some(options.backend),
-                    timings,
-                });
+            IncrementalDevOutcome::Compiled(res) => return Ok(*res),
+            IncrementalDevOutcome::FallbackWholeProgram {
+                ast,
+                full_bin_key,
+                frontend_timings,
+            } => {
+                timings = frontend_timings;
+                fallback_ast_and_key = Some((ast, full_bin_key));
             }
         }
     }
+
+    let (ast, full_bin_key) = if let Some((fallback_ast, key)) = fallback_ast_and_key {
+        (fallback_ast, key)
+    } else {
+        let (ast, origins, module_fingerprints) =
+            load_program_with_imports(path, graph, options.test_mode, &mut timings)?;
+
+        if let Some(g) = graph {
+            check_program_capabilities(&ast, &origins, g)?;
+        }
+
+        let compiler_version = format!("ichor-{}", env!("CARGO_PKG_VERSION"));
+        let key = compute_full_bin_cache_key(
+            &compiler_version,
+            &module_fingerprints,
+            options.backend,
+            options.opt_level,
+            options.overflow_checks_enabled(),
+            &options.target,
+            effective_linker.as_deref(),
+            options.sanitizer,
+        );
+
+        if options.emit == EmitKind::Binary {
+            if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
+                let cached = cache_dir.join(format!("{:016x}.bin", key));
+                if cached.exists() && link_or_copy_binary(&cached, out_path).is_ok() {
+                    touch_cache_file(&cached);
+                    timings.cache_hit = true;
+                    timings.total_us = total_start.elapsed().as_micros();
+                    return Ok(CompileResult {
+                        emitted_text: None,
+                        output_binary: Some(out_path.clone()),
+                        backend_used: Some(options.backend),
+                        timings,
+                    });
+                }
+            }
+        }
+
+        (ast, key)
+    };
 
     if options.emit == EmitKind::Ast {
         timings.total_us = total_start.elapsed().as_micros();
@@ -2606,17 +2629,8 @@ pub(crate) fn compile_file_with_graph(
 
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(
-                &combined_source,
-                options.backend,
-                options.opt_level,
-                options.overflow_checks_enabled(),
-                &options.target,
-                effective_linker.as_deref(),
-                options.sanitizer,
-            );
-            let cached = cache_dir.join(format!("{:016x}.bin", key));
-            let _ = std::fs::copy(&out_path, &cached);
+            let cached = cache_dir.join(format!("{:016x}.bin", full_bin_key));
+            let _ = link_or_copy_binary(&out_path, &cached);
             prune_cache_dir_with_env(cache_dir, &[cached]);
         }
     }
@@ -2873,36 +2887,73 @@ fn hash_backend_opt_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_incremental_full_bin_key(
-    frontend: &IncrementalFrontend,
-    topo_order: &[ModuleId],
+fn compute_full_bin_cache_key(
     compiler_version: &str,
+    modules: &[(String, Fingerprint)],
     backend: Backend,
     opt_level: u8,
     overflow_checks: bool,
     target: &TargetConfig,
     linker: Option<&str>,
+    sanitizer: SanitizerMode,
 ) -> u64 {
     let mut h = Hasher128::new();
-    h.write_str("ichor-full-bin-v1");
+    h.write_str("ichor-full-bin-v2");
     h.write_str(compiler_version);
-    h.write_usize(topo_order.len());
-    for &mid in topo_order {
-        if let Some(p) = frontend.module_path_str(mid) {
-            h.write_str(&p);
-        }
-        let fp = frontend
-            .module_source_fingerprint(mid)
-            .unwrap_or(Fingerprint::ZERO);
-        h.write_fingerprint(fp);
+    h.write_usize(modules.len());
+    for (p, fp) in modules {
+        h.write_str(p);
+        h.write_fingerprint(*fp);
     }
     hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
     h.write_bool(linker.is_some());
     if let Some(l) = linker {
         h.write_str(l);
     }
+    let s_tag = match sanitizer {
+        SanitizerMode::None => 0u64,
+        SanitizerMode::Address => 1u64,
+        SanitizerMode::Undefined => 2u64,
+        SanitizerMode::AddressAndUndefined => 3u64,
+        SanitizerMode::Thread => 4u64,
+    };
+    h.write_u64(s_tag);
     let fp = h.finish();
     fp.0 ^ fp.1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_specialization_object_key(
+    compiler_version: &str,
+    spec_fn_name: &str,
+    tmpl_fp: Fingerprint,
+    backend: Backend,
+    opt_level: u8,
+    overflow_checks: bool,
+    target: &TargetConfig,
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-spec-obj-v1");
+    h.write_str(compiler_version);
+    h.write_str(spec_fn_name);
+    h.write_fingerprint(tmpl_fp);
+    hash_backend_opt_target(&mut h, backend, opt_level, overflow_checks, target);
+    h.finish()
+}
+
+fn compute_specialization_native_key(
+    compiler_version: &str,
+    spec_fn_name: &str,
+    tmpl_fp: Fingerprint,
+    overflow_checks: bool,
+) -> Fingerprint {
+    let mut h = Hasher128::new();
+    h.write_str("ichor-spec-nat-v1");
+    h.write_str(compiler_version);
+    h.write_str(spec_fn_name);
+    h.write_fingerprint(tmpl_fp);
+    h.write_bool(overflow_checks);
+    h.finish()
 }
 
 fn collect_transitive_imports_topo(
@@ -3153,12 +3204,15 @@ fn check_incremental_capabilities(
 fn expr_needs_whole_program_mir_lowering(expr: &ichor_ast::Expr) -> bool {
     use ichor_ast::{EnumVariantInit, ExprKind};
     match &expr.kind {
-        ExprKind::Closure { .. }
-        | ExprKind::MethodCall { .. }
-        | ExprKind::PathCall { .. }
-        | ExprKind::TryCatch { .. }
-        | ExprKind::Provide { .. }
-        | ExprKind::TryOp(_) => true,
+        ExprKind::TryCatch { .. } | ExprKind::Provide { .. } | ExprKind::TryOp(_) => true,
+        ExprKind::Closure { body, .. } => expr_needs_whole_program_mir_lowering(body),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_needs_whole_program_mir_lowering(receiver)
+                || args.iter().any(expr_needs_whole_program_mir_lowering)
+        }
+        ExprKind::PathCall { args, .. } => {
+            args.iter().any(expr_needs_whole_program_mir_lowering)
+        }
         ExprKind::Call { args, .. }
         | ExprKind::SimdAssociatedCall { args, .. }
         | ExprKind::ArrayLit(args)
@@ -3295,15 +3349,23 @@ fn block_needs_whole_program_mir_lowering(block: &ichor_ast::Block) -> bool {
 fn module_needs_whole_program_mir_lowering(ast: &Program) -> bool {
     for item in &ast.items {
         match item {
-            Item::Impl(_) | Item::Trait(_) | Item::Effect(_) | Item::Const(_) => return true,
-            Item::Mod(m) if m.items.is_some() => return true,
+            Item::Effect(_) => return true,
             Item::Function(f)
                 if !f.fails.is_empty()
                     || !f.needs.is_empty()
-                    || !f.generics.is_empty()
                     || block_needs_whole_program_mir_lowering(&f.body) =>
             {
                 return true;
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if !m.fails.is_empty()
+                        || !m.needs.is_empty()
+                        || block_needs_whole_program_mir_lowering(&m.body)
+                    {
+                        return true;
+                    }
+                }
             }
             _ => {}
         }
@@ -3356,9 +3418,27 @@ fn module_has_aggregate_abi_boundary(
     false
 }
 
+enum ModuleObjectCompileResult {
+    Compiled(Option<Arc<LoweredModuleCodegen>>),
+    NeedsWholeProgram,
+}
+
+fn external_fn_sigs_from_typed(typed: &ichor_typeck::TypedProgram) -> Vec<ExternalFnSig> {
+    typed
+        .functions
+        .values()
+        .map(|sig| ExternalFnSig {
+            name: sig.name.clone(),
+            params: sig.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
+            return_type: sig.return_type.clone(),
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_single_module_object(
     frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
     mid: ModuleId,
     obj_path: &Path,
     typed_skeleton: &ichor_typeck::TypedProgram,
@@ -3369,55 +3449,79 @@ fn compile_single_module_object(
     hybrid_c_active: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
-) -> Result<bool, Diagnostic> {
+) -> Result<ModuleObjectCompileResult, Diagnostic> {
     let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) else {
-        return Ok(false);
+        return Ok(ModuleObjectCompileResult::NeedsWholeProgram);
     };
     if module_needs_whole_program_mir_lowering(&ast) {
-        return Ok(false);
+        return Ok(ModuleObjectCompileResult::NeedsWholeProgram);
     }
-    let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
-    let mod_typed = ichor_typeck::TypedProgram {
-        structs: typed_skeleton.structs.clone(),
-        enums: typed_skeleton.enums.clone(),
-        functions: typed_skeleton.functions.clone(),
-        statics: typed_skeleton.statics.clone(),
-        trait_impls: typed_skeleton.trait_impls.clone(),
-        expr_types,
-        pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
-        method_resolutions: typed_skeleton.method_resolutions.clone(),
-        method_receiver_modes: typed_skeleton.method_receiver_modes.clone(),
-        warnings: Vec::new(),
-        lowered_program: None,
-        effects: typed_skeleton.effects.clone(),
-        effect_impls: typed_skeleton.effect_impls.clone(),
-        fn_needs: typed_skeleton.fn_needs.clone(),
-        fn_fails: typed_skeleton.fn_fails.clone(),
-        fails_result_enums: typed_skeleton.fails_result_enums.clone(),
-        try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
+
+    let needs_lower =
+        frontend.module_needs_lowering(mid) || ichor_typeck::program_needs_lowering(&ast);
+
+    let (mir, lowered_opt, owned_ext_fns) = if needs_lower {
+        let Some(lowered) = frontend.lower_module_for_codegen(mid, topo_order) else {
+            return Ok(ModuleObjectCompileResult::NeedsWholeProgram);
+        };
+        let t_mir = Instant::now();
+        let mut mir = ichor_mir::lower_program(&lowered.module_program, &lowered.typed);
+        ichor_mir::optimize_mir_with_config(
+            &mut mir,
+            ichor_mir::MirOptConfig {
+                opt_level,
+                overflow_checks,
+            },
+        );
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let ext = external_fn_sigs_from_typed(&lowered.typed);
+        (mir, Some(lowered), Some(ext))
+    } else {
+        let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+        let mod_typed = ichor_typeck::TypedProgram {
+            structs: typed_skeleton.structs.clone(),
+            enums: typed_skeleton.enums.clone(),
+            functions: typed_skeleton.functions.clone(),
+            statics: typed_skeleton.statics.clone(),
+            trait_impls: typed_skeleton.trait_impls.clone(),
+            expr_types,
+            pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
+            method_resolutions: typed_skeleton.method_resolutions.clone(),
+            method_receiver_modes: typed_skeleton.method_receiver_modes.clone(),
+            warnings: Vec::new(),
+            lowered_program: None,
+            effects: typed_skeleton.effects.clone(),
+            effect_impls: typed_skeleton.effect_impls.clone(),
+            fn_needs: typed_skeleton.fn_needs.clone(),
+            fn_fails: typed_skeleton.fn_fails.clone(),
+            fails_result_enums: typed_skeleton.fails_result_enums.clone(),
+            try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
+        };
+
+        let t_mir = Instant::now();
+        let mut mir = ichor_mir::lower_program(&ast, &mod_typed);
+        ichor_mir::optimize_mir_with_config(
+            &mut mir,
+            ichor_mir::MirOptConfig {
+                opt_level,
+                overflow_checks,
+            },
+        );
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+        (mir, None, None)
     };
 
-    let t_mir = Instant::now();
-    let mut mir = ichor_mir::lower_program(&ast, &mod_typed);
-    ichor_mir::optimize_mir_with_config(
-        &mut mir,
-        ichor_mir::MirOptConfig {
-            opt_level,
-            overflow_checks,
-        },
-    );
-    mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
-
+    let ext_ref: &[ExternalFnSig] = owned_ext_fns.as_deref().unwrap_or(external_fns);
     let use_c_object = frontend.module_uses_normative(mid)
         || mir_uses_c_runtime_intrinsics(&mir)
         || !cranelift_supports_mir(&mir)
-        || (hybrid_c_active && module_has_aggregate_abi_boundary(&mir, external_fns));
+        || (hybrid_c_active && module_has_aggregate_abi_boundary(&mir, ext_ref));
 
     let t_cg = Instant::now();
     let obj_bytes = if use_c_object {
-        compile_module_to_object_via_c(&mir, external_fns, opt_level, overflow_checks, target)?
+        compile_module_to_object_via_c(&mir, ext_ref, opt_level, overflow_checks, target)?
     } else {
-        compile_module_to_object(&mir, external_fns, opt_level, overflow_checks)?
+        compile_module_to_object(&mir, ext_ref, opt_level, overflow_checks)?
     };
     write_file_atomic(obj_path, &obj_bytes).map_err(|e| {
         Diagnostic::error(
@@ -3428,12 +3532,13 @@ fn compile_single_module_object(
     })?;
     codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-    Ok(true)
+    Ok(ModuleObjectCompileResult::Compiled(lowered_opt))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_dirty_module_objects(
     frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
     dirty: &[(ModuleId, PathBuf)],
     typed_skeleton: &ichor_typeck::TypedProgram,
     external_fns: &[ExternalFnSig],
@@ -3443,14 +3548,15 @@ fn compile_dirty_module_objects(
     hybrid_c_active: bool,
     mir_us: &AtomicU64,
     codegen_us: &AtomicU64,
-) -> Result<bool, Vec<Diagnostic>> {
+) -> Result<Option<HashMap<ModuleId, Arc<LoweredModuleCodegen>>>, Vec<Diagnostic>> {
     if dirty.is_empty() {
-        return Ok(true);
+        return Ok(Some(HashMap::new()));
     }
     if dirty.len() == 1 {
         let (mid, ref obj_path) = dirty[0];
-        return compile_single_module_object(
+        return match compile_single_module_object(
             frontend,
+            topo_order,
             mid,
             obj_path,
             typed_skeleton,
@@ -3462,7 +3568,17 @@ fn compile_dirty_module_objects(
             mir_us,
             codegen_us,
         )
-        .map_err(|d| vec![d]);
+        .map_err(|d| vec![d])?
+        {
+            ModuleObjectCompileResult::Compiled(lowered_opt) => {
+                let mut map = HashMap::new();
+                if let Some(cg) = lowered_opt {
+                    map.insert(mid, cg);
+                }
+                Ok(Some(map))
+            }
+            ModuleObjectCompileResult::NeedsWholeProgram => Ok(None),
+        };
     }
 
     let num_threads = std::thread::available_parallelism()
@@ -3471,55 +3587,70 @@ fn compile_dirty_module_objects(
         .min(dirty.len());
     let chunk_size = dirty.len().div_ceil(num_threads);
 
-    let results: Vec<Result<bool, Diagnostic>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in dirty.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut chunk_res = Vec::with_capacity(chunk.len());
-                for (mid, obj_path) in chunk {
-                    chunk_res.push(compile_single_module_object(
-                        frontend,
-                        *mid,
-                        obj_path,
-                        typed_skeleton,
-                        external_fns,
-                        opt_level,
-                        overflow_checks,
-                        target,
-                        hybrid_c_active,
-                        mir_us,
-                        codegen_us,
-                    ));
-                }
-                chunk_res
-            }));
-        }
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+    let results: Vec<(ModuleId, Result<ModuleObjectCompileResult, Diagnostic>)> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in dirty.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut chunk_res = Vec::with_capacity(chunk.len());
+                    for (mid, obj_path) in chunk {
+                        chunk_res.push((
+                            *mid,
+                            compile_single_module_object(
+                                frontend,
+                                topo_order,
+                                *mid,
+                                obj_path,
+                                typed_skeleton,
+                                external_fns,
+                                opt_level,
+                                overflow_checks,
+                                target,
+                                hybrid_c_active,
+                                mir_us,
+                                codegen_us,
+                            ),
+                        ));
+                    }
+                    chunk_res
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
 
+    let mut lowered_map = HashMap::new();
     let mut all_supported = true;
-    for r in results {
+    for (mid, r) in results {
         match r {
-            Ok(true) => {}
-            Ok(false) => all_supported = false,
+            Ok(ModuleObjectCompileResult::Compiled(Some(cg))) => {
+                lowered_map.insert(mid, cg);
+            }
+            Ok(ModuleObjectCompileResult::Compiled(None)) => {}
+            Ok(ModuleObjectCompileResult::NeedsWholeProgram) => all_supported = false,
             Err(d) => return Err(vec![d]),
         }
     }
-    Ok(all_supported)
+    if all_supported {
+        Ok(Some(lowered_map))
+    } else {
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
 enum NativeModuleCompileResult {
-    Compiled(NativeModuleArtifact),
+    Compiled(NativeModuleArtifact, Option<Arc<LoweredModuleCodegen>>),
     UnsupportedByNative,
     NeedsWholeProgram,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_single_module_native(
     frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
     mid: ModuleId,
     art_path: &Path,
     typed_skeleton: &ichor_typeck::TypedProgram,
@@ -3530,35 +3661,50 @@ fn compile_single_module_native(
     let Some(ast) = frontend.ensure_parsed_ast_for_codegen(mid) else {
         return Ok(NativeModuleCompileResult::NeedsWholeProgram);
     };
-    let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
-    let mod_typed = ichor_typeck::TypedProgram {
-        structs: typed_skeleton.structs.clone(),
-        enums: typed_skeleton.enums.clone(),
-        functions: typed_skeleton.functions.clone(),
-        statics: typed_skeleton.statics.clone(),
-        trait_impls: typed_skeleton.trait_impls.clone(),
-        expr_types,
-        pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
-        method_resolutions: typed_skeleton.method_resolutions.clone(),
-        method_receiver_modes: typed_skeleton.method_receiver_modes.clone(),
-        warnings: Vec::new(),
-        lowered_program: None,
-        effects: typed_skeleton.effects.clone(),
-        effect_impls: typed_skeleton.effect_impls.clone(),
-        fn_needs: typed_skeleton.fn_needs.clone(),
-        fn_fails: typed_skeleton.fn_fails.clone(),
-        fails_result_enums: typed_skeleton.fails_result_enums.clone(),
-        try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
-    };
-
-    let t_mir = Instant::now();
-    let mir = ichor_mir::lower_program(&ast, &mod_typed);
-    mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
-
-    if mir_uses_c_runtime_intrinsics(&mir) {
+    if module_needs_whole_program_mir_lowering(&ast) {
         return Ok(NativeModuleCompileResult::NeedsWholeProgram);
     }
-    if !native_supports_mir(&mir) {
+
+    let needs_lower =
+        frontend.module_needs_lowering(mid) || ichor_typeck::program_needs_lowering(&ast);
+
+    let (mir, lowered_opt) = if needs_lower {
+        let Some(lowered) = frontend.lower_module_for_codegen(mid, topo_order) else {
+            return Ok(NativeModuleCompileResult::NeedsWholeProgram);
+        };
+        let t_mir = Instant::now();
+        let mir = ichor_mir::lower_program(&lowered.module_program, &lowered.typed);
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+        (mir, Some(lowered))
+    } else {
+        let expr_types = frontend.collect_module_expr_types(mid, typed_skeleton);
+        let mod_typed = ichor_typeck::TypedProgram {
+            structs: typed_skeleton.structs.clone(),
+            enums: typed_skeleton.enums.clone(),
+            functions: typed_skeleton.functions.clone(),
+            statics: typed_skeleton.statics.clone(),
+            trait_impls: typed_skeleton.trait_impls.clone(),
+            expr_types,
+            pattern_binding_types: typed_skeleton.pattern_binding_types.clone(),
+            method_resolutions: typed_skeleton.method_resolutions.clone(),
+            method_receiver_modes: typed_skeleton.method_receiver_modes.clone(),
+            warnings: Vec::new(),
+            lowered_program: None,
+            effects: typed_skeleton.effects.clone(),
+            effect_impls: typed_skeleton.effect_impls.clone(),
+            fn_needs: typed_skeleton.fn_needs.clone(),
+            fn_fails: typed_skeleton.fn_fails.clone(),
+            fails_result_enums: typed_skeleton.fails_result_enums.clone(),
+            try_catch_err_types: typed_skeleton.try_catch_err_types.clone(),
+        };
+
+        let t_mir = Instant::now();
+        let mir = ichor_mir::lower_program(&ast, &mod_typed);
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+        (mir, None)
+    };
+
+    if mir_uses_c_runtime_intrinsics(&mir) || !native_supports_mir(&mir) {
         return Ok(NativeModuleCompileResult::UnsupportedByNative);
     }
 
@@ -3574,18 +3720,23 @@ fn compile_single_module_native(
     })?;
     codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-    Ok(NativeModuleCompileResult::Compiled(artifact))
+    Ok(NativeModuleCompileResult::Compiled(artifact, lowered_opt))
 }
 
 #[derive(Debug)]
 enum NativeBatchOutcome {
-    Ready(Vec<(usize, NativeModuleArtifact)>),
+    Ready(
+        Vec<(usize, NativeModuleArtifact)>,
+        HashMap<ModuleId, Arc<LoweredModuleCodegen>>,
+    ),
     UnsupportedByNative,
     NeedsWholeProgram,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_dirty_module_native_artifacts(
     frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
     dirty: &[(usize, ModuleId, PathBuf)],
     typed_skeleton: &ichor_typeck::TypedProgram,
     overflow_checks: bool,
@@ -3593,12 +3744,13 @@ fn compile_dirty_module_native_artifacts(
     codegen_us: &AtomicU64,
 ) -> Result<NativeBatchOutcome, Vec<Diagnostic>> {
     if dirty.is_empty() {
-        return Ok(NativeBatchOutcome::Ready(Vec::new()));
+        return Ok(NativeBatchOutcome::Ready(Vec::new(), HashMap::new()));
     }
     if dirty.len() == 1 {
         let (slot, mid, ref art_path) = dirty[0];
         return match compile_single_module_native(
             frontend,
+            topo_order,
             mid,
             art_path,
             typed_skeleton,
@@ -3608,8 +3760,12 @@ fn compile_dirty_module_native_artifacts(
         )
         .map_err(|d| vec![d])?
         {
-            NativeModuleCompileResult::Compiled(art) => {
-                Ok(NativeBatchOutcome::Ready(vec![(slot, art)]))
+            NativeModuleCompileResult::Compiled(art, lowered_opt) => {
+                let mut map = HashMap::new();
+                if let Some(cg) = lowered_opt {
+                    map.insert(mid, cg);
+                }
+                Ok(NativeBatchOutcome::Ready(vec![(slot, art)], map))
             }
             NativeModuleCompileResult::UnsupportedByNative => {
                 Ok(NativeBatchOutcome::UnsupportedByNative)
@@ -3626,7 +3782,7 @@ fn compile_dirty_module_native_artifacts(
         .min(dirty.len());
     let chunk_size = dirty.len().div_ceil(num_threads);
 
-    let results: Vec<(usize, Result<NativeModuleCompileResult, Diagnostic>)> =
+    let results: Vec<(usize, ModuleId, Result<NativeModuleCompileResult, Diagnostic>)> =
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for chunk in dirty.chunks(chunk_size) {
@@ -3635,8 +3791,10 @@ fn compile_dirty_module_native_artifacts(
                     for (slot, mid, art_path) in chunk {
                         chunk_res.push((
                             *slot,
+                            *mid,
                             compile_single_module_native(
                                 frontend,
+                                topo_order,
                                 *mid,
                                 art_path,
                                 typed_skeleton,
@@ -3656,11 +3814,17 @@ fn compile_dirty_module_native_artifacts(
         });
 
     let mut compiled = Vec::with_capacity(dirty.len());
+    let mut lowered_map = HashMap::new();
     let mut unsupported_by_native = false;
     let mut needs_whole_program = false;
-    for (slot, r) in results {
+    for (slot, mid, r) in results {
         match r {
-            Ok(NativeModuleCompileResult::Compiled(art)) => compiled.push((slot, art)),
+            Ok(NativeModuleCompileResult::Compiled(art, lowered_opt)) => {
+                compiled.push((slot, art));
+                if let Some(cg) = lowered_opt {
+                    lowered_map.insert(mid, cg);
+                }
+            }
             Ok(NativeModuleCompileResult::UnsupportedByNative) => unsupported_by_native = true,
             Ok(NativeModuleCompileResult::NeedsWholeProgram) => needs_whole_program = true,
             Err(d) => return Err(vec![d]),
@@ -3672,7 +3836,7 @@ fn compile_dirty_module_native_artifacts(
     if unsupported_by_native {
         return Ok(NativeBatchOutcome::UnsupportedByNative);
     }
-    Ok(NativeBatchOutcome::Ready(compiled))
+    Ok(NativeBatchOutcome::Ready(compiled, lowered_map))
 }
 
 enum IncrementalNativeAttempt {
@@ -3737,21 +3901,24 @@ fn try_compile_incremental_native_with_frontend(
     let codegen_us = AtomicU64::new(0);
 
     let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
+    let mut lowered_by_mod: HashMap<ModuleId, Arc<LoweredModuleCodegen>> = HashMap::new();
 
     if !dirty_modules.is_empty() {
         let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
         match compile_dirty_module_native_artifacts(
             frontend,
+            &check_out.topo_order,
             &dirty_modules,
             &typed_skeleton,
             overflow_checks,
             &mir_us,
             &codegen_us,
         )? {
-            NativeBatchOutcome::Ready(compiled) => {
+            NativeBatchOutcome::Ready(compiled, lowered_map) => {
                 for (slot, art) in compiled {
                     artifacts[slot] = Some(art);
                 }
+                lowered_by_mod.extend(lowered_map);
             }
             NativeBatchOutcome::UnsupportedByNative => {
                 return Ok(IncrementalNativeAttempt::FallbackToCranelift);
@@ -3763,10 +3930,95 @@ fn try_compile_incremental_native_with_frontend(
         typed_skeleton_opt = Some(typed_skeleton);
     }
 
-    let final_artifacts: Vec<NativeModuleArtifact> = artifacts
+    // Deduplicate and load/compile cached native specialization artifacts (`native-objects/spec_*.nat`)
+    let mut spec_owners: BTreeMap<String, ModuleId> = BTreeMap::new();
+    for &mid in &check_out.topo_order {
+        for spec_name in frontend.module_spec_deps(mid) {
+            spec_owners.entry(spec_name).or_insert(mid);
+        }
+    }
+    let tmpl_fp = frontend.project_generic_templates_fingerprint(&check_out.topo_order);
+    let mut spec_artifacts: Vec<NativeModuleArtifact> = Vec::with_capacity(spec_owners.len());
+    let mut spec_art_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
+
+    for (spec_fn_name, owner_mid) in &spec_owners {
+        let spec_key = compute_specialization_native_key(
+            compiler_version,
+            spec_fn_name,
+            tmpl_fp,
+            overflow_checks,
+        );
+        let spec_path = native_dir.join(format!("spec_{:016x}{:016x}.nat", spec_key.0, spec_key.1));
+        if let Ok(bytes) = std::fs::read(&spec_path) {
+            if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
+                touch_cache_file(&spec_path);
+                spec_artifacts.push(art);
+                spec_art_paths.push(spec_path);
+                continue;
+            }
+            let _ = std::fs::remove_file(&spec_path);
+        }
+        let cg = match lowered_by_mod.get(owner_mid).cloned() {
+            Some(c) => c,
+            None => match frontend.lower_module_for_codegen(*owner_mid, &check_out.topo_order) {
+                Some(c) => {
+                    lowered_by_mod.insert(*owner_mid, Arc::clone(&c));
+                    c
+                }
+                None => return Ok(IncrementalNativeAttempt::FallbackToWholeProgram),
+            },
+        };
+        let Some(spec_fn) = cg.specializations.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == *spec_fn_name => Some(f),
+            _ => None,
+        }) else {
+            return Ok(IncrementalNativeAttempt::FallbackToCranelift);
+        };
+        let mut spec_typed = cg.typed.clone();
+        spec_typed.expr_types = cg
+            .spec_expr_types
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        spec_typed.pattern_binding_types = cg
+            .spec_pattern_binding_types
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        spec_typed.method_resolutions = cg
+            .spec_method_resolutions
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        let spec_prog = Program {
+            items: vec![Item::Function(spec_fn.clone())],
+        };
+        let t_mir = Instant::now();
+        let spec_mir = ichor_mir::lower_program(&spec_prog, &spec_typed);
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if mir_uses_c_runtime_intrinsics(&spec_mir) || !native_supports_mir(&spec_mir) {
+            return Ok(IncrementalNativeAttempt::FallbackToCranelift);
+        }
+        let t_cg = Instant::now();
+        let art = compile_module_artifact(&spec_mir, overflow_checks).map_err(|d| vec![d])?;
+        let bytes = art.to_bytes();
+        write_file_atomic(&spec_path, &bytes).map_err(|e| {
+            vec![Diagnostic::error(
+                "E0413",
+                format!("failed to write cached native specialization artifact: {}", e),
+                Span::dummy(),
+            )]
+        })?;
+        codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
+        spec_artifacts.push(art);
+        spec_art_paths.push(spec_path);
+    }
+
+    let mut final_artifacts: Vec<NativeModuleArtifact> = artifacts
         .into_iter()
         .map(|opt| opt.expect("every module slot populated"))
         .collect();
+    final_artifacts.extend(spec_artifacts);
 
     let t_link = Instant::now();
     match link_module_artifacts_to_file(&final_artifacts, out_path) {
@@ -3784,13 +4036,14 @@ fn try_compile_incremental_native_with_frontend(
             let mut rebuilt: Vec<Option<NativeModuleArtifact>> = vec![None; mod_count];
             match compile_dirty_module_native_artifacts(
                 frontend,
+                &check_out.topo_order,
                 &all_modules,
                 &typed_skeleton,
                 overflow_checks,
                 &mir_us,
                 &codegen_us,
             )? {
-                NativeBatchOutcome::Ready(compiled) => {
+                NativeBatchOutcome::Ready(compiled, _) => {
                     for (slot, art) in compiled {
                         rebuilt[slot] = Some(art);
                     }
@@ -3802,10 +4055,17 @@ fn try_compile_incremental_native_with_frontend(
                     return Ok(IncrementalNativeAttempt::FallbackToWholeProgram);
                 }
             }
-            let rebuilt_artifacts: Vec<NativeModuleArtifact> = rebuilt
+            let mut rebuilt_artifacts: Vec<NativeModuleArtifact> = rebuilt
                 .into_iter()
                 .map(|opt| opt.expect("every module slot populated"))
                 .collect();
+            for p in &spec_art_paths {
+                if let Ok(bytes) = std::fs::read(p) {
+                    if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
+                        rebuilt_artifacts.push(art);
+                    }
+                }
+            }
             modules_cached = 0;
             modules_recompiled = all_modules.len();
             let t_retry = Instant::now();
@@ -3820,11 +4080,13 @@ fn try_compile_incremental_native_with_frontend(
     if std::fs::create_dir_all(cache_dir).is_ok() {
         let _ = link_or_copy_binary(out_path, cached_bin);
         let _ = frontend.save_to_dir(cache_dir);
-        let mut protected: Vec<PathBuf> = Vec::with_capacity(all_modules.len() + 1);
+        let mut protected: Vec<PathBuf> =
+            Vec::with_capacity(all_modules.len() + spec_art_paths.len() + 1);
         protected.push(cached_bin.to_path_buf());
         for (_, _, p) in &all_modules {
             protected.push(p.clone());
         }
+        protected.extend(spec_art_paths.iter().cloned());
         prune_cache_dir_with_env(cache_dir, &protected);
     }
 
@@ -3851,10 +4113,20 @@ fn try_compile_incremental_native_with_frontend(
     })))
 }
 
+enum IncrementalDevOutcome {
+    Compiled(Box<CompileResult>),
+    FallbackWholeProgram {
+        ast: Program,
+        full_bin_key: u64,
+        frontend_timings: PhaseTimings,
+    },
+}
+
 /// Orchestrates module-level incremental `--dev --cache` compilation backed by `ichor-query`:
 /// runs the incremental frontend once, checks the full-binary cache, attempts incremental
 /// `native-elf64` (in-process linking) when eligible, and falls back cleanly to incremental
-/// Cranelift `.o` caching or the whole-program pipeline as needed.
+/// Cranelift `.o` caching or the whole-program pipeline as needed (reusing the checked
+/// frontend without re-running import discovery).
 fn try_compile_incremental_dev(
     path: &Path,
     options: &CompileOptions,
@@ -3863,7 +4135,7 @@ fn try_compile_incremental_dev(
     can_try_native: bool,
     can_try_cranelift: bool,
     total_start: Instant,
-) -> Result<Option<CompileResult>, Vec<Diagnostic>> {
+) -> Result<IncrementalDevOutcome, Vec<Diagnostic>> {
     let cache_dir = options.cache_dir.as_ref().expect("cache_dir checked");
     let out_path = options
         .output_path
@@ -3910,15 +4182,27 @@ fn try_compile_incremental_dev(
     let overflow_checks = options.overflow_checks_enabled();
 
     // Preserve zero-change full-binary cache fast path (hard_link with copy fallback)
-    let full_bin_key = compute_incremental_full_bin_key(
-        &frontend,
-        &check_out.topo_order,
+    let module_fingerprints: Vec<(String, Fingerprint)> = check_out
+        .topo_order
+        .iter()
+        .map(|&mid| {
+            (
+                frontend.module_path_str(mid).unwrap_or_default(),
+                frontend
+                    .module_source_fingerprint(mid)
+                    .unwrap_or(Fingerprint::ZERO),
+            )
+        })
+        .collect();
+    let full_bin_key = compute_full_bin_cache_key(
         &compiler_version,
+        &module_fingerprints,
         options.backend,
         options.opt_level,
         overflow_checks,
         &options.target,
         effective_linker,
+        options.sanitizer,
     );
     let cached_bin = cache_dir.join(format!("{:016x}.bin", full_bin_key));
     if cached_bin.exists() && link_or_copy_binary(&cached_bin, &out_path).is_ok() {
@@ -3934,27 +4218,39 @@ fn try_compile_incremental_dev(
         } else {
             Backend::Cranelift
         };
-        return Ok(Some(CompileResult {
+        return Ok(IncrementalDevOutcome::Compiled(Box::new(CompileResult {
             emitted_text: None,
             output_binary: Some(out_path),
             backend_used: Some(backend_used),
             timings,
-        }));
+        })));
     }
 
-    // Fall back cleanly to whole-program pipeline if any module declares externs, statics,
-    // async functions, or requires whole-program AST lowering (generics / inline `mod`),
-    // while ALWAYS persisting `query-cache.bin` so subsequent checks/builds stay warm.
-    if frontend.has_non_cranelift_signatures(&check_out.topo_order)
-        || frontend.any_module_needs_lowering(&check_out.topo_order)
-    {
+    let make_fallback = || {
         let _ = frontend.save_to_dir(cache_dir);
-        return Ok(None);
+        let ast = frontend.build_merged_program_for_fallback(&check_out.topo_order);
+        let frontend_timings = PhaseTimings {
+            lex_us: check_out.timings.lex_us,
+            parse_us: check_out.timings.parse_us,
+            typeck_us: check_out.timings.typeck_us,
+            borrowck_us: check_out.timings.borrowck_us,
+            ..Default::default()
+        };
+        IncrementalDevOutcome::FallbackWholeProgram {
+            ast,
+            full_bin_key,
+            frontend_timings,
+        }
+    };
+
+    // Safety net: fall back cleanly to whole-program pipeline ONLY if any module declares
+    // `extern` functions, `static` items, or `async fn` items, while ALWAYS persisting
+    // `query-cache.bin` and reusing the already-loaded frontend ASTs.
+    if frontend.has_non_cranelift_signatures(&check_out.topo_order) {
+        return Ok(make_fallback());
     }
 
-    let any_normative = frontend.any_module_uses_normative(&check_out.topo_order);
-
-    if can_try_native && !any_normative {
+    if can_try_native {
         match try_compile_incremental_native_with_frontend(
             &frontend,
             &check_out,
@@ -3965,22 +4261,22 @@ fn try_compile_incremental_dev(
             overflow_checks,
             total_start,
         )? {
-            IncrementalNativeAttempt::Compiled(res) => return Ok(Some(*res)),
+            IncrementalNativeAttempt::Compiled(res) => {
+                return Ok(IncrementalDevOutcome::Compiled(res));
+            }
             IncrementalNativeAttempt::FallbackToWholeProgram => {
-                let _ = frontend.save_to_dir(cache_dir);
-                return Ok(None);
+                return Ok(make_fallback());
             }
             IncrementalNativeAttempt::FallbackToCranelift => {
                 if !can_try_cranelift {
-                    let _ = frontend.save_to_dir(cache_dir);
-                    return Ok(None);
+                    return Ok(make_fallback());
                 }
             }
         }
     }
 
     if can_try_cranelift {
-        let res = try_compile_incremental_cranelift(
+        if let Some(res) = try_compile_incremental_cranelift(
             &frontend,
             &check_out,
             options,
@@ -3991,15 +4287,12 @@ fn try_compile_incremental_dev(
             &compiler_version,
             overflow_checks,
             total_start,
-        )?;
-        if res.is_none() {
-            let _ = frontend.save_to_dir(cache_dir);
+        )? {
+            return Ok(IncrementalDevOutcome::Compiled(Box::new(res)));
         }
-        return Ok(res);
     }
 
-    let _ = frontend.save_to_dir(cache_dir);
-    Ok(None)
+    Ok(make_fallback())
 }
 
 /// Attempts module-level incremental MIR lowering and per-module Cranelift `.o` caching
@@ -4061,7 +4354,8 @@ fn try_compile_incremental_cranelift(
     let mir_us = AtomicU64::new(0);
     let codegen_us = AtomicU64::new(0);
 
-    let hybrid_c_active = frontend.any_module_uses_normative(&check_out.topo_order);
+    let hybrid_c_active = frontend.any_module_uses_normative(&check_out.topo_order)
+        || frontend.any_module_needs_lowering(&check_out.topo_order);
 
     // Aggregate C runtime slice requirements from cached module summaries without parsing green modules.
     let mut rt_slices = ichor_codegen::c_runtime_cache::RuntimeSlices {
@@ -4082,21 +4376,15 @@ fn try_compile_incremental_cranelift(
 
     let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
     let mut external_fns_opt: Option<Vec<ExternalFnSig>> = None;
+    let mut lowered_by_mod: HashMap<ModuleId, Arc<LoweredModuleCodegen>> = HashMap::new();
 
     if !dirty_modules.is_empty() {
         let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
-        let external_fns: Vec<ExternalFnSig> = typed_skeleton
-            .functions
-            .values()
-            .map(|sig| ExternalFnSig {
-                name: sig.name.clone(),
-                params: sig.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
-                return_type: sig.return_type.clone(),
-            })
-            .collect();
+        let external_fns = external_fn_sigs_from_typed(&typed_skeleton);
 
-        let supported = compile_dirty_module_objects(
+        let Some(lowered_map) = compile_dirty_module_objects(
             frontend,
+            &check_out.topo_order,
             &dirty_modules,
             &typed_skeleton,
             &external_fns,
@@ -4106,13 +4394,115 @@ fn try_compile_incremental_cranelift(
             hybrid_c_active,
             &mir_us,
             &codegen_us,
-        )?;
-        if !supported {
+        )?
+        else {
             return Ok(None);
-        }
+        };
+        lowered_by_mod.extend(lowered_map);
 
         typed_skeleton_opt = Some(typed_skeleton);
         external_fns_opt = Some(external_fns);
+    }
+
+    // Deduplicate and load/compile cached specialization objects (`objects/spec_*.o`)
+    let mut spec_owners: BTreeMap<String, ModuleId> = BTreeMap::new();
+    for &mid in &check_out.topo_order {
+        for spec_name in frontend.module_spec_deps(mid) {
+            spec_owners.entry(spec_name).or_insert(mid);
+        }
+    }
+    let tmpl_fp = frontend.project_generic_templates_fingerprint(&check_out.topo_order);
+    let mut spec_obj_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
+
+    for (spec_fn_name, owner_mid) in &spec_owners {
+        let spec_key = compute_specialization_object_key(
+            compiler_version,
+            spec_fn_name,
+            tmpl_fp,
+            options.backend,
+            options.opt_level,
+            overflow_checks,
+            &options.target,
+        );
+        let spec_path = objects_dir.join(format!("spec_{:016x}{:016x}.o", spec_key.0, spec_key.1));
+        if is_valid_cached_object(&spec_path) {
+            touch_cache_file(&spec_path);
+            spec_obj_paths.push(spec_path);
+            continue;
+        }
+        let cg = match lowered_by_mod.get(owner_mid).cloned() {
+            Some(c) => c,
+            None => match frontend.lower_module_for_codegen(*owner_mid, &check_out.topo_order) {
+                Some(c) => {
+                    lowered_by_mod.insert(*owner_mid, Arc::clone(&c));
+                    c
+                }
+                None => return Ok(None),
+            },
+        };
+        let Some(spec_fn) = cg.specializations.iter().find_map(|item| match item {
+            Item::Function(f) if f.name == *spec_fn_name => Some(f),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let mut spec_typed = cg.typed.clone();
+        spec_typed.expr_types = cg
+            .spec_expr_types
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        spec_typed.pattern_binding_types = cg
+            .spec_pattern_binding_types
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        spec_typed.method_resolutions = cg
+            .spec_method_resolutions
+            .get(spec_fn_name)
+            .cloned()
+            .unwrap_or_default();
+        let spec_ext_fns = external_fn_sigs_from_typed(&spec_typed);
+        let spec_prog = Program {
+            items: vec![Item::Function(spec_fn.clone())],
+        };
+        let t_mir = Instant::now();
+        let mut spec_mir = ichor_mir::lower_program(&spec_prog, &spec_typed);
+        ichor_mir::optimize_mir_with_config(
+            &mut spec_mir,
+            ichor_mir::MirOptConfig {
+                opt_level: options.opt_level,
+                overflow_checks,
+            },
+        );
+        mir_us.fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
+
+        let use_c_spec = mir_uses_c_runtime_intrinsics(&spec_mir)
+            || !cranelift_supports_mir(&spec_mir)
+            || (hybrid_c_active && module_has_aggregate_abi_boundary(&spec_mir, &spec_ext_fns));
+        let t_cg = Instant::now();
+        let obj_bytes = if use_c_spec {
+            compile_module_to_object_via_c(
+                &spec_mir,
+                &spec_ext_fns,
+                options.opt_level,
+                overflow_checks,
+                &options.target,
+            )
+            .map_err(|d| vec![d])?
+        } else {
+            compile_module_to_object(&spec_mir, &spec_ext_fns, options.opt_level, overflow_checks)
+                .map_err(|d| vec![d])?
+        };
+        write_file_atomic(&spec_path, &obj_bytes).map_err(|e| {
+            vec![Diagnostic::error(
+                "E0433",
+                format!("failed to write cached specialization object file: {}", e),
+                Span::dummy(),
+            )]
+        })?;
+        codegen_us.fetch_add(t_cg.elapsed().as_micros() as u64, Ordering::Relaxed);
+        spec_obj_paths.push(spec_path);
     }
 
     // Prepare optional cached C runtime object / ecosystem static library for hybrid linking
@@ -4153,7 +4543,8 @@ fn try_compile_incremental_cranelift(
     // previously hard-linked `cached_bin` inode in place.
     let _ = std::fs::remove_file(out_path);
 
-    let all_obj_paths: Vec<PathBuf> = all_modules.iter().map(|(_, p)| p.clone()).collect();
+    let mut all_obj_paths: Vec<PathBuf> = all_modules.iter().map(|(_, p)| p.clone()).collect();
+    all_obj_paths.extend(spec_obj_paths.iter().cloned());
     let link_us = match link_objects_via_cranelift_with_runtimes(
         &all_obj_paths,
         out_path,
@@ -4173,19 +4564,11 @@ fn try_compile_incremental_cranelift(
             }
             let typed_skeleton = typed_skeleton_opt
                 .unwrap_or_else(|| frontend.build_resolved_symbols(&check_out.topo_order));
-            let external_fns = external_fns_opt.unwrap_or_else(|| {
-                typed_skeleton
-                    .functions
-                    .values()
-                    .map(|sig| ExternalFnSig {
-                        name: sig.name.clone(),
-                        params: sig.params.iter().map(|(_, _, ty)| ty.clone()).collect(),
-                        return_type: sig.return_type.clone(),
-                    })
-                    .collect()
-            });
-            let supported = compile_dirty_module_objects(
+            let external_fns =
+                external_fns_opt.unwrap_or_else(|| external_fn_sigs_from_typed(&typed_skeleton));
+            if compile_dirty_module_objects(
                 frontend,
+                &check_out.topo_order,
                 &all_modules,
                 &typed_skeleton,
                 &external_fns,
@@ -4195,8 +4578,9 @@ fn try_compile_incremental_cranelift(
                 hybrid_c_active,
                 &mir_us,
                 &codegen_us,
-            )?;
-            if !supported {
+            )?
+            .is_none()
+            {
                 return Ok(None);
             }
             modules_cached = 0;
@@ -4342,10 +4726,13 @@ pub fn compile_source(
     }
 
     // Check content-addressed incremental binary cache if configured
+    let source_modules = [("<source>".to_string(), fingerprint_bytes(source.as_bytes()))];
+    let compiler_version = format!("ichor-{}", env!("CARGO_PKG_VERSION"));
     if options.emit == EmitKind::Binary {
         if let (Some(cache_dir), Some(out_path)) = (&options.cache_dir, &options.output_path) {
-            let key = content_hash(
-                source,
+            let key = compute_full_bin_cache_key(
+                &compiler_version,
+                &source_modules,
                 options.backend,
                 options.opt_level,
                 options.overflow_checks_enabled(),
@@ -4354,7 +4741,7 @@ pub fn compile_source(
                 options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
-            if cached.exists() && std::fs::copy(&cached, out_path).is_ok() {
+            if cached.exists() && link_or_copy_binary(&cached, out_path).is_ok() {
                 touch_cache_file(&cached);
                 timings.cache_hit = true;
                 timings.total_us = total_start.elapsed().as_micros();
@@ -4515,8 +4902,9 @@ pub fn compile_source(
     // Populate incremental cache
     if let Some(cache_dir) = &options.cache_dir {
         if std::fs::create_dir_all(cache_dir).is_ok() {
-            let key = content_hash(
-                source,
+            let key = compute_full_bin_cache_key(
+                &compiler_version,
+                &source_modules,
                 options.backend,
                 options.opt_level,
                 options.overflow_checks_enabled(),
@@ -4525,7 +4913,7 @@ pub fn compile_source(
                 options.sanitizer,
             );
             let cached = cache_dir.join(format!("{:016x}.bin", key));
-            let _ = std::fs::copy(&out_path, &cached);
+            let _ = link_or_copy_binary(&out_path, &cached);
             prune_cache_dir_with_env(cache_dir, &[cached]);
         }
     }
@@ -4602,63 +4990,4 @@ fn resolve_effective_linker_override(
         }
     }
     None
-}
-
-fn content_hash(
-    source: &str,
-    backend: Backend,
-    opt_level: u8,
-    overflow_checks: bool,
-    target: &TargetConfig,
-    linker: Option<&str>,
-    sanitizer: SanitizerMode,
-) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in source.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= u64::from(overflow_checks);
-    h = h.wrapping_mul(0x100000001b3);
-    let b_tag = match backend {
-        Backend::Native => 1u64,
-        Backend::C => 2u64,
-        Backend::Auto => 3u64,
-        Backend::Cranelift => 4u64,
-        Backend::Llvm => 5u64,
-    };
-    h ^= b_tag;
-    h = h.wrapping_mul(0x100000001b3);
-    h ^= opt_level as u64;
-    h = h.wrapping_mul(0x100000001b3);
-    if let Some(cpu) = &target.target_cpu {
-        for &b in cpu.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    for feat in &target.target_features {
-        for &b in feat.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h ^= target.fast_math as u64;
-    h = h.wrapping_mul(0x100000001b3);
-    if let Some(l) = linker {
-        for &b in l.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    let s_tag = match sanitizer {
-        SanitizerMode::None => 0u64,
-        SanitizerMode::Address => 1u64,
-        SanitizerMode::Undefined => 2u64,
-        SanitizerMode::AddressAndUndefined => 3u64,
-        SanitizerMode::Thread => 4u64,
-    };
-    h ^= s_tag;
-    h = h.wrapping_mul(0x100000001b3);
-    h
 }

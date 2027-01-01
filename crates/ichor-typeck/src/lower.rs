@@ -370,6 +370,41 @@ pub fn lower_high_level_program(program: &Program) -> (Program, Vec<Diagnostic>)
     (lowered, errors)
 }
 
+/// Cross-module symbol and template environment used to lower a single dirty module
+/// without re-parsing or merging green modules.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalLoweringEnv {
+    pub user_defined_types: HashSet<String>,
+    pub traits: HashMap<String, TraitDef>,
+    pub effects: HashMap<String, EffectDef>,
+    pub type_aliases: HashMap<String, TypeAliasDef>,
+    pub concrete_structs: HashMap<String, StructDef>,
+    pub generic_structs: HashMap<String, StructDef>,
+    pub generic_enums: HashMap<String, EnumDef>,
+    pub generic_fns: HashMap<String, FnDef>,
+    pub generic_impls: Vec<ImplDef>,
+    pub implemented_traits: HashSet<(String, String)>,
+    pub enum_variants: HashMap<String, HashSet<String>>,
+    pub generic_enum_variants: HashMap<String, HashSet<String>>,
+    pub enum_variant_payloads: HashMap<(String, String), Vec<TypeExpr>>,
+    pub struct_field_defs: HashMap<String, Vec<(String, TypeExpr)>>,
+    pub fn_ret_types: HashMap<String, TypeExpr>,
+    pub fn_param_types: HashMap<String, Vec<TypeExpr>>,
+}
+
+/// Output of per-module high-level AST lowering.
+#[derive(Debug, Clone)]
+pub struct ModuleLoweringOutput {
+    /// Lowered concrete items owned by this module (including flattened inline `mod` items,
+    /// lowered concrete `impl` methods, and module-scoped lifted closures).
+    pub module_program: Program,
+    /// Monomorphized generic instantiations (structs, enums, functions, generic impl methods)
+    /// synthesized while lowering this module, separated for deduplicated specialization caching.
+    pub specializations: Vec<Item>,
+    pub lowered_effect_impls: Vec<LoweredEffectImpl>,
+    pub errors: Vec<Diagnostic>,
+}
+
 /// Same as `lower_high_level_program`, also returning lowered effect implementation metadata.
 pub fn lower_high_level_program_with_meta(
     program: &Program,
@@ -377,6 +412,59 @@ pub fn lower_high_level_program_with_meta(
     let mut ctx = LowerCtx::default();
     let (lowered, errors) = ctx.run(program);
     (lowered, ctx.lowered_effect_impls, errors)
+}
+
+/// Lowers a single dirty module against a pre-built cross-module `ExternalLoweringEnv`,
+/// separating module-owned items from monomorphized generic specializations.
+pub fn lower_module_with_env(
+    module_program: &Program,
+    module_id: ModuleId,
+    ext: &ExternalLoweringEnv,
+) -> ModuleLoweringOutput {
+    let mut ctx = LowerCtx {
+        traits: ext.traits.clone(),
+        effects: ext.effects.clone(),
+        type_aliases: ext.type_aliases.clone(),
+        user_defined_types: ext.user_defined_types.clone(),
+        concrete_structs: ext.concrete_structs.clone(),
+        generic_structs: ext.generic_structs.clone(),
+        generic_enums: ext.generic_enums.clone(),
+        generic_fns: ext.generic_fns.clone(),
+        generic_impls: ext.generic_impls.clone(),
+        implemented_traits: ext.implemented_traits.clone(),
+        enum_variants: ext.enum_variants.clone(),
+        generic_enum_variants: ext.generic_enum_variants.clone(),
+        enum_variant_payloads: ext.enum_variant_payloads.clone(),
+        struct_field_defs: ext.struct_field_defs.clone(),
+        fn_ret_types: ext.fn_ret_types.clone(),
+        fn_param_types: ext.fn_param_types.clone(),
+        closure_module_prefix: format!("m{}_", module_id.0),
+        ..LowerCtx::default()
+    };
+    let (lowered, errors) = ctx.run(module_program);
+    let mut module_items = Vec::with_capacity(lowered.items.len());
+    let mut specializations = Vec::new();
+    for item in lowered.items {
+        let is_spec = match &item {
+            Item::Struct(s) => ctx.specialized_struct_names.contains(&s.name),
+            Item::Enum(e) => ctx.specialized_enum_names.contains(&e.name),
+            Item::Function(f) => ctx.specialized_fn_names.contains(&f.name),
+            _ => false,
+        };
+        if is_spec {
+            specializations.push(item);
+        } else {
+            module_items.push(item);
+        }
+    }
+    ModuleLoweringOutput {
+        module_program: Program {
+            items: module_items,
+        },
+        specializations,
+        lowered_effect_impls: ctx.lowered_effect_impls,
+        errors,
+    }
 }
 
 #[derive(Default)]
@@ -410,6 +498,13 @@ struct LowerCtx {
     mono_structs: HashSet<String>,
     mono_enums: HashSet<String>,
     mono_fns: HashSet<String>,
+    /// Canonical names of items synthesized from generic templates (used to partition
+    /// specializations from module-owned items in `lower_module_with_env`).
+    specialized_struct_names: HashSet<String>,
+    specialized_enum_names: HashSet<String>,
+    specialized_fn_names: HashSet<String>,
+    /// Optional module prefix for lifted closures (empty in whole-program mode).
+    closure_module_prefix: String,
     /// Pending concrete items produced during lowering.
     out_items: Vec<Item>,
     next_closure_id: usize,
@@ -952,6 +1047,7 @@ impl LowerCtx {
                         .map(|f| (f.name.clone(), f.ty.clone()))
                         .collect(),
                 );
+                self.specialized_struct_names.insert(mangled.clone());
                 new_items.push(Item::Struct(concrete));
                 self.instantiate_generic_impls_for(name, &subst, &mangled, new_items);
             }
@@ -1005,6 +1101,7 @@ impl LowerCtx {
                     });
                 }
                 self.enum_variants.insert(mangled.clone(), vnames);
+                self.specialized_enum_names.insert(mangled.clone());
                 new_items.push(Item::Enum(EnumDef {
                     visibility: genum.visibility,
                     name: mangled.clone(),
@@ -1064,6 +1161,7 @@ impl LowerCtx {
                             .map(|f| (f.name.clone(), f.ty.clone()))
                             .collect(),
                     );
+                    self.specialized_struct_names.insert(mangled.clone());
                     new_items.push(Item::Struct(concrete));
                     self.instantiate_generic_impls_for(name, &subst, &mangled, new_items);
                 }
@@ -1106,6 +1204,7 @@ impl LowerCtx {
                     self.rewrite_type_expr(rt, new_items);
                     self.fn_ret_types.insert(f.name.clone(), rt.clone());
                 }
+                self.specialized_fn_names.insert(f.name.clone());
                 new_items.push(Item::Function(f));
             }
         }
@@ -1997,7 +2096,7 @@ impl LowerCtx {
                 let body_expr = body.as_ref().clone();
 
                 if free_vars.is_empty() {
-                    let fn_name = format!("__closure_{}", cid);
+                    let fn_name = format!("__closure_{}{}", self.closure_module_prefix, cid);
                     self.fn_ret_types.insert(fn_name.clone(), ret_ty.clone());
                     let fn_def = FnDef {
                         visibility: Visibility::Private,
@@ -2024,7 +2123,8 @@ impl LowerCtx {
                     expr.kind = ExprKind::Ident(fn_name);
                 } else {
                     // Capturing closure -> generate environment struct + `__call` method
-                    let env_struct_name = format!("__closure_env_{}", cid);
+                    let env_struct_name =
+                        format!("__closure_env_{}{}", self.closure_module_prefix, cid);
                     let mut struct_fields = Vec::new();
                     let mut lit_fields = Vec::new();
                     let mut capture_set = HashSet::new();
@@ -2303,6 +2403,7 @@ impl LowerCtx {
             if let Some(ref rt) = concrete.return_type {
                 self.fn_ret_types.insert(mangled.clone(), rt.clone());
             }
+            self.specialized_fn_names.insert(mangled.clone());
             new_items.push(Item::Function(concrete));
         }
         mangled

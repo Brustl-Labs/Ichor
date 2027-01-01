@@ -123,7 +123,8 @@ fn ten_module_single_fn_body_edit_rechecks_only_that_fn_and_zero_dependents() {
             | QueryKey::ModuleSignature(m)
             | QueryKey::FnBodyAst(m, _)
             | QueryKey::TypecheckFnBody(m, _)
-            | QueryKey::TypecheckModuleStatics(m) => {
+            | QueryKey::TypecheckModuleStatics(m)
+            | QueryKey::TypecheckLoweredModule(m) => {
                 assert_eq!(
                     *m, mod_0_id,
                     "dependent/unrelated module {:?} should not re-execute query {:?}",
@@ -1267,7 +1268,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
             found: 1,
         }
     );
-    assert_eq!(CACHE_FORMAT_VERSION, 6);
+    assert_eq!(CACHE_FORMAT_VERSION, 7);
 
     // Incremental check must fall back cleanly without panicking or stale hits
     let out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
@@ -2107,6 +2108,404 @@ fn incremental_dev_build_saves_query_cache_on_whole_program_fallback() {
         cache_dir.join(CACHE_FILENAME).exists(),
         "query-cache.bin must still be saved when try_compile_incremental_dev falls back"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ten_module_normative_impl_trait_generic_in_mod9_only_rebuilds_edited_mod0() {
+    let dir = make_temp_dir("ten_mod_normative_mod9");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_10m_norm");
+    let out_uncached = dir.join("app_10m_norm_uncached");
+
+    for i in 0..9 {
+        let p = dir.join(format!("mod_{}.ichor", i));
+        let body = format!(
+            "fn f_{}(x: i64) -> i64 {{\n\treturn x + {};\n}}\n",
+            i,
+            i + 1
+        );
+        std::fs::write(&p, body).unwrap();
+    }
+
+    // mod_9 contains a trait with a default method, an impl block, and a generic function
+    let mod_9 = dir.join("mod_9.ichor");
+    std::fs::write(
+        &mod_9,
+        "trait Scorer {\n\
+         \tfn base(&self) -> i64;\n\
+         \tfn score(&self) -> i64 { return self.base() + 10; }\n\
+         }\n\
+         struct Item { v: i64 }\n\
+         impl Scorer for Item {\n\
+         \tfn base(&self) -> i64 { return self.v; }\n\
+         }\n\
+         fn identity<T>(x: T) -> T { return x; }\n\
+         fn f_9(x: i64) -> i64 {\n\
+         \tlet it = Item { v: identity::<i64>(x) };\n\
+         \treturn it.score();\n\
+         }\n",
+    )
+    .unwrap();
+
+    let main_f = dir.join("main.ichor");
+    let mut main_src = String::new();
+    for i in 0..10 {
+        main_src.push_str(&format!("import mod_{};\n", i));
+    }
+    main_src.push_str("fn main() {\n\tlet mut acc: i64 = 0;\n");
+    for i in 0..10 {
+        main_src.push_str(&format!("\tacc = f_{}(acc);\n", i));
+    }
+    main_src.push_str("\tprintln_i64(acc);\n}\n");
+    std::fs::write(&main_f, &main_src).unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Cold build: 11 modules compiled, query-cache.bin saved
+    let res1 = compile_file(&main_f, &opts).expect("cold 10m normative dev build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(res1.timings.modules_recompiled, 11);
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+    // sum(1..=9) = 45, plus 10 from Item::score() = 55
+    assert_eq!(run_binary_stdout(&out_bin), "55");
+
+    // Unchanged rebuild: full binary cache hit
+    let res_hit = compile_file(&main_f, &opts).expect("unchanged rebuild should succeed");
+    assert!(res_hit.timings.cache_hit, "unchanged second build must hit full-bin cache");
+    assert_eq!(run_binary_stdout(&out_bin), "55");
+
+    // Edit ONLY mod_0 function body
+    let mod_0 = dir.join("mod_0.ichor");
+    std::fs::write(&mod_0, "fn f_0(x: i64) -> i64 {\n\treturn x + 101;\n}\n").unwrap();
+
+    // Verify frontend check only re-parses and re-checks mod_0 (NOT mod_9!)
+    let check_out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
+    assert!(check_out.diagnostics.is_empty(), "{:?}", check_out.diagnostics);
+    let mod_0_id = *check_out
+        .module_ids
+        .get(&std::fs::canonicalize(&mod_0).unwrap())
+        .unwrap();
+    assert_eq!(
+        check_out.stats.reexecuted_parses(),
+        vec![mod_0_id],
+        "only mod_0 should be re-parsed"
+    );
+    assert!(
+        check_out.stats.reexecuted_lowered_modules().is_empty(),
+        "mod_9 (green) must not be re-lowered or re-typechecked: {:?}",
+        check_out.stats.reexecuted_lowered_modules()
+    );
+    assert_eq!(
+        check_out.stats.reexecuted_typecheck_fns(),
+        vec![(mod_0_id, "f_0".to_string())],
+        "only f_0 in mod_0 should be re-typechecked"
+    );
+
+    // Warm dev build after mod_0 body edit: ONLY mod_0 recompiled, 10 modules cached!
+    let res2 = compile_file(&main_f, &opts).expect("warm 10m normative dev build should succeed");
+    assert!(!res2.timings.cache_hit);
+    assert_eq!(
+        res2.timings.modules_recompiled, 1,
+        "only mod_0 should be recompiled, got {}",
+        res2.timings.modules_recompiled
+    );
+    assert_eq!(
+        res2.timings.modules_cached, 10,
+        "all 10 unchanged modules (including mod_9) must be reused from cache, got {}",
+        res2.timings.modules_cached
+    );
+    let cached_stdout = run_binary_stdout(&out_bin);
+    assert_eq!(cached_stdout, "155");
+
+    // Verify semantic equivalence against uncached whole-program build
+    let uncached_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_uncached.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+    compile_file(&main_f, &uncached_opts).expect("uncached build should succeed");
+    assert_eq!(cached_stdout, run_binary_stdout(&out_uncached));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_module_generic_specializations_deduplicate_cache_and_invalidate_on_template_edit() {
+    let dir = make_temp_dir("cross_mod_generic_specs");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_specs");
+    let out_uncached = dir.join("app_specs_uncached");
+
+    let mod_gen = dir.join("mod_gen.ichor");
+    let mod_a = dir.join("mod_a.ichor");
+    let mod_b = dir.join("mod_b.ichor");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(
+        &mod_gen,
+        "fn id<T>(x: T) -> T {\n\treturn x;\n}\n\
+         struct Wrap<T> { val: T }\n\
+         impl<T> Wrap<T> {\n\
+         \tfn get(&self) -> T { return self.val; }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &mod_a,
+        "import mod_gen;\n\
+         fn use_a(x: i64) -> i64 {\n\
+         \tlet w = Wrap::<i64> { val: id::<i64>(x) };\n\
+         \treturn w.get() + 1;\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &mod_b,
+        "import mod_gen;\n\
+         fn use_b(x: i64) -> i64 {\n\
+         \tlet w = Wrap::<i64> { val: id::<i64>(x) };\n\
+         \treturn w.get() + 2;\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_f,
+        "import mod_a;\nimport mod_b;\n\
+         fn main() {\n\
+         \tlet r = use_a(10) + use_b(20);\n\
+         \tprintln_i64(r);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Cold build: both mod_a and mod_b instantiate id::<i64> and Wrap::<i64>::get without duplicate symbol errors!
+    let res1 = compile_file(&main_f, &opts).expect("cold cross-module generic build should succeed");
+    assert_eq!(res1.timings.modules_recompiled, 4);
+    assert_eq!(run_binary_stdout(&out_bin), "33");
+
+    // Verify deduplicated spec_*.o files were created in .ichor-cache/objects/
+    let spec_files: Vec<PathBuf> = std::fs::read_dir(cache_dir.join("objects"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("spec_") && n.ends_with(".o"))
+        })
+        .collect();
+    assert!(
+        !spec_files.is_empty(),
+        "expected cached specialization objects (spec_*.o) in .ichor-cache/objects/"
+    );
+
+    // Edit mod_a body only: mod_b, mod_gen, main stay cached (3 cached, 1 recompiled)
+    std::fs::write(
+        &mod_a,
+        "import mod_gen;\n\
+         fn use_a(x: i64) -> i64 {\n\
+         \tlet w = Wrap::<i64> { val: id::<i64>(x) };\n\
+         \treturn w.get() + 100;\n\
+         }\n",
+    )
+    .unwrap();
+    let res2 = compile_file(&main_f, &opts).expect("warm edit of mod_a should succeed");
+    assert_eq!(res2.timings.modules_recompiled, 1);
+    assert_eq!(res2.timings.modules_cached, 3);
+    assert_eq!(run_binary_stdout(&out_bin), "132");
+
+    // Edit generic template body in mod_gen: invalidates specialization cache key & dependents!
+    std::fs::write(
+        &mod_gen,
+        "fn id<T>(x: T) -> T {\n\treturn x;\n}\n\
+         struct Wrap<T> { val: T }\n\
+         impl<T> Wrap<T> {\n\
+         \tfn get(&self) -> T { let tmp = self.val; return tmp; }\n\
+         }\n",
+    )
+    .unwrap();
+    let res3 = compile_file(&main_f, &opts).expect("rebuild after generic template edit should succeed");
+    assert!(!res3.timings.cache_hit);
+    assert_eq!(run_binary_stdout(&out_bin), "132");
+
+    // Equivalence with uncached build
+    let uncached_opts = CompileOptions {
+        backend: Backend::Cranelift,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_uncached.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+    compile_file(&main_f, &uncached_opts).expect("uncached generic build should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), run_binary_stdout(&out_uncached));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forty_module_normative_const_enum_type_for_match_string_reuses_40_green_modules() {
+    let dir = make_temp_dir("forty_mod_normative_all");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_40m_norm");
+    let out_uncached = dir.join("app_40m_norm_uncached");
+
+    for i in 0..40 {
+        let p = dir.join(format!("mod_{}.ichor", i));
+        let src = if i == 1 {
+            // mod_1 exercises const, type alias, enum, for loop, match, and string literal
+            "const BONUS: i64 = 7;\n\
+             type Score = i64;\n\
+             enum Mode { Flat, Boost(i64) }\n\
+             fn m1_f0(x: Score) -> Score {\n\
+             \tlet label = \"normative\";\n\
+             \tlet _len = label.len();\n\
+             \tlet mut sum: i64 = x;\n\
+             \tfor k in 0..3 {\n\
+             \t\tsum = sum + k;\n\
+             \t}\n\
+             \tlet mode = Mode::Boost(5);\n\
+             \tlet extra: i64 = match mode {\n\
+             \t\tMode::Flat => 0,\n\
+             \t\tMode::Boost(b) => b,\n\
+             \t};\n\
+             \treturn sum + extra;\n\
+             }\n"
+            .to_string()
+        } else {
+            format!(
+                "fn m{}_f0(x: i64) -> i64 {{\n\treturn x + 1;\n}}\n",
+                i
+            )
+        };
+        std::fs::write(&p, src).unwrap();
+    }
+
+    let main_f = dir.join("main.ichor");
+    let mut main_src = String::new();
+    for i in 0..40 {
+        main_src.push_str(&format!("import mod_{};\n", i));
+    }
+    main_src.push_str("fn main() {\n\tlet mut acc: i64 = 0;\n");
+    for i in 0..40 {
+        main_src.push_str(&format!("\tacc = m{}_f0(acc);\n", i));
+    }
+    main_src.push_str("\tprintln_i64(acc);\n}\n");
+    std::fs::write(&main_f, &main_src).unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Cold build: 41 modules compiled, query-cache.bin created
+    let res1 = compile_file(&main_f, &opts).expect("cold 40m normative build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(res1.timings.modules_recompiled, 41);
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+    // 39 modules add 1 each = 39; mod_1 adds (0+1+2) + 5 = 8; total = 47
+    assert_eq!(run_binary_stdout(&out_bin), "47");
+
+    // Unchanged rebuild: full binary cache hit
+    let res_hit = compile_file(&main_f, &opts).expect("unchanged 40m rebuild should succeed");
+    assert!(res_hit.timings.cache_hit);
+
+    // Edit ONLY mod_0 body: 40 green modules (including mod_1!) reused from cache
+    std::fs::write(
+        dir.join("mod_0.ichor"),
+        "fn m0_f0(x: i64) -> i64 {\n\treturn x + 100;\n}\n",
+    )
+    .unwrap();
+    let res2 = compile_file(&main_f, &opts).expect("warm 40m normative build should succeed");
+    assert!(!res2.timings.cache_hit);
+    assert_eq!(
+        res2.timings.modules_recompiled, 1,
+        "only mod_0 should recompile"
+    );
+    assert_eq!(
+        res2.timings.modules_cached, 40,
+        "all 40 green modules (including mod_1) must be reused from cache"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "146");
+
+    // Verify equivalence with uncached build
+    let uncached_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_uncached.clone()),
+        cache_dir: None,
+        ..Default::default()
+    };
+    compile_file(&main_f, &uncached_opts).expect("uncached 40m normative build should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), run_binary_stdout(&out_uncached));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unified_full_bin_cache_key_hits_on_unchanged_whole_program_fallback_build() {
+    let dir = make_temp_dir("unified_fallback_bin_hit");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_static_fallback");
+    let main_f = dir.join("main.ichor");
+
+    // `static` triggers has_non_cranelift_signatures -> whole-program fallback
+    std::fs::write(
+        &main_f,
+        "static COUNTER: i64 = 42;\n\
+         fn main() {\n\
+         \tprintln_i64(COUNTER);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    // Build 1: falls back to whole-program, saves both query-cache.bin AND unified full-bin cache
+    let res1 = compile_file(&main_f, &opts).expect("cold static fallback build should succeed");
+    assert!(!res1.timings.cache_hit);
+    assert_eq!(run_binary_stdout(&out_bin), "42");
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+
+    // Build 2 (unchanged): MUST hit the unified full-binary cache (cache_hit == true)!
+    let res2 = compile_file(&main_f, &opts).expect("unchanged second static build should succeed");
+    assert!(
+        res2.timings.cache_hit,
+        "second unchanged build after whole-program fallback must return full binary cache hit"
+    );
+    assert_eq!(run_binary_stdout(&out_bin), "42");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
