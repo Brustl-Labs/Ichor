@@ -291,6 +291,68 @@ impl AnalysisDb {
         self.revision += 1;
     }
 
+    /// Invalidates cached document, parse, analysis, and manifest state in response to
+    /// `workspace/didChangeWatchedFiles` notifications for external disk changes.
+    pub fn handle_watched_file_change(&mut self, uri: &str, change_type: u32) -> bool {
+        let mut uris_to_invalidate = vec![uri.to_string()];
+        let path_opt = uri_to_path(uri);
+        let canon_uri_opt = path_opt.as_ref().map(|p| {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            path_to_uri(&canon)
+        });
+        if let Some(ref cu) = canon_uri_opt {
+            if cu != uri {
+                uris_to_invalidate.push(cu.clone());
+            }
+        }
+
+        // If `ichor.toml` changed, drop cached package graphs so dependencies re-resolve.
+        if let Some(ref path) = path_opt {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == ichor_manifest::MANIFEST_FILENAME)
+            {
+                self.package_graphs.clear();
+            }
+        }
+
+        // If the document is currently open in the editor, keep its in-memory text authoritative,
+        // but still invalidate analysis caches if needed.
+        let is_open = uris_to_invalidate
+            .iter()
+            .any(|u| self.documents.get(u).is_some_and(|d| d.is_open));
+
+        if !is_open {
+            for u in &uris_to_invalidate {
+                self.parse_cache.remove(u);
+                self.documents.remove(u);
+            }
+            if change_type != crate::protocol::FILE_CHANGE_TYPE_DELETED {
+                if let Some(ref path) = path_opt {
+                    let is_ichor = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e == SOURCE_EXTENSION);
+                    if is_ichor {
+                        if let Ok(disk_text) = std::fs::read_to_string(path) {
+                            let target_uri = canon_uri_opt.unwrap_or_else(|| uri.to_string());
+                            self.documents.insert(
+                                target_uri.clone(),
+                                DocumentState::new(target_uri, None, disk_text, false),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        self.analysis_cache.clear();
+        self.revision += 1;
+        self.frontend.next_revision();
+        true
+    }
+
     pub fn get_document(&self, uri: &str) -> Option<&DocumentState> {
         self.documents.get(uri)
     }
@@ -514,6 +576,7 @@ impl AnalysisDb {
         // keeping the root file's parsed AST & module-local expression IDs intact (ModuleId::ROOT).
         let mut merged_items: Vec<Item> = Vec::new();
         let mut item_mask: Vec<bool> = Vec::new();
+        let mut dep_fn_spans: HashMap<(String, Span), String> = HashMap::new();
 
         for (dep_idx, dep_uri) in dep_uris.iter().enumerate() {
             if token.is_cancelled() {
@@ -536,6 +599,10 @@ impl AnalysisDb {
                         Item::Import(_) => {}
                         Item::Mod(m) if m.items.is_none() => {}
                         other => {
+                            if let Item::Function(ref f) = other {
+                                dep_fn_spans
+                                    .insert((f.name.clone(), f.span), dep_uri.clone());
+                            }
                             merged_items.push(other);
                             item_mask.push(false);
                         }
@@ -544,11 +611,16 @@ impl AnalysisDb {
             }
         }
 
+        let mut root_fn_spans: std::collections::HashSet<(String, Span)> =
+            std::collections::HashSet::new();
         for it in &root_parsed.program.items {
             match it {
                 Item::Import(_) => {}
                 Item::Mod(m) if m.items.is_none() => {}
                 other => {
+                    if let Item::Function(ref f) = other {
+                        root_fn_spans.insert((f.name.clone(), f.span));
+                    }
                     merged_items.push(other.clone());
                     item_mask.push(true);
                 }
@@ -579,6 +651,27 @@ impl AnalysisDb {
         let borrow_diags =
             ichor_borrowck::check_borrows_filtered(&merged_program, &typed, &item_mask);
         diagnostics.extend(borrow_diags);
+
+        // Annotate cross-file secondary spans from imported functions when `file` was omitted.
+        if !dep_fn_spans.is_empty() {
+            for diag in &mut diagnostics {
+                for sec in &mut diag.secondary_spans {
+                    if sec.file.is_none() {
+                        if let Some(rest) = sec.label.strip_prefix("function `") {
+                            if let Some(end_bt) = rest.find('`') {
+                                let fname = &rest[..end_bt];
+                                let key = (fname.to_string(), sec.span);
+                                if !root_fn_spans.contains(&key) {
+                                    if let Some(dep_uri) = dep_fn_spans.get(&key) {
+                                        sec.file = Some(dep_uri.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let is_external = self.is_external_uri(uri);
         let index = build_file_index(
