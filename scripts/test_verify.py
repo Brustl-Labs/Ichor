@@ -15,6 +15,8 @@ VERIFY_SH = REPO_ROOT / "scripts" / "verify.sh"
 MAKEFILE = REPO_ROOT / "Makefile"
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 NIGHTLY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "nightly-qa.yml"
+FUZZ_NIGHTLY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "fuzz-nightly.yml"
+SANITIZERS_ENV = REPO_ROOT / "fuzz" / "profiles" / "sanitizers.env"
 RULESET_JSON = REPO_ROOT / ".github" / "rulesets" / "main-branch-protection.json"
 
 
@@ -177,6 +179,89 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
         )
         self.assertIn("build-and-test", required_contexts)
         self.assertIn("fuzz-smoke", required_contexts)
+
+    def test_fuzz_nightly_afl_asan_options(self) -> None:
+        self.assertTrue(FUZZ_NIGHTLY_WORKFLOW.is_file())
+        data = load_yaml_via_ruby(FUZZ_NIGHTLY_WORKFLOW)
+
+        afl_job = data["jobs"]["afl-nightly"]
+        afl_step = next(
+            step
+            for step in afl_job["steps"]
+            if step.get("name") == "Run AFL++ campaign and minimize crashes"
+        )
+        asan_opts = afl_step["env"]["ASAN_OPTIONS"]
+        self.assertIn("detect_leaks=0", asan_opts)
+        self.assertIn("abort_on_error=1", asan_opts)
+        self.assertIn("symbolize=0", asan_opts)
+        self.assertNotIn("symbolize=1", asan_opts)
+        self.assertIn(
+            'ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:symbolize=1"',
+            afl_step["run"],
+        )
+
+    def test_sanitizer_env_and_afl_asan_options_helper(self) -> None:
+        self.assertTrue(SANITIZERS_ENV.is_file())
+        env = {k: v for k, v in os.environ.items() if k != "ASAN_OPTIONS"}
+
+        # libfuzzer/replay profiles keep detect_leaks=1 and symbolize=1
+        for profile in ("asan", "asan+ubsan"):
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source "{SANITIZERS_ENV}" && ichor_configure_sanitizer "{profile}" && printf "%s" "${{ASAN_OPTIONS:-}}"',
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout, "detect_leaks=1:abort_on_error=1:symbolize=1")
+
+        # non-ASan profiles do not export ASAN_OPTIONS
+        for profile in ("ubsan", "msan", "none"):
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source "{SANITIZERS_ENV}" && ichor_configure_sanitizer "{profile}" && printf "%s" "${{ASAN_OPTIONS:-}}"',
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout, "")
+
+        # ichor_afl_asan_options normalizes empty, default, and custom ASAN_OPTIONS
+        cases = [
+            ("", "detect_leaks=0:abort_on_error=1:symbolize=0"),
+            (
+                "detect_leaks=1:abort_on_error=1:symbolize=1",
+                "detect_leaks=0:abort_on_error=1:symbolize=0",
+            ),
+            (
+                "verbosity=1:symbolize=1:detect_leaks=1:halt_on_error=1",
+                "verbosity=1:halt_on_error=1:detect_leaks=0:abort_on_error=1:symbolize=0",
+            ),
+        ]
+        for raw, expected in cases:
+            case_env = dict(env)
+            if raw:
+                case_env["ASAN_OPTIONS"] = raw
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'source "{SANITIZERS_ENV}" && ichor_afl_asan_options',
+                ],
+                env=case_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), expected)
 
 
 if __name__ == "__main__":
