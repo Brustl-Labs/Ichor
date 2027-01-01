@@ -421,6 +421,9 @@ ICHOR_RT_API int64_t ichor_sys_sockaddr_ipv4_loopback(uint64_t out_buf, int64_t 
 #ifndef IORING_SETUP_COOP_TASKRUN
 #define IORING_SETUP_COOP_TASKRUN (1U << 8)
 #endif
+#ifndef IORING_SETUP_TASKRUN_FLAG
+#define IORING_SETUP_TASKRUN_FLAG (1U << 9)
+#endif
 #ifndef IORING_SETUP_SINGLE_ISSUER
 #define IORING_SETUP_SINGLE_ISSUER (1U << 12)
 #endif
@@ -429,6 +432,12 @@ ICHOR_RT_API int64_t ichor_sys_sockaddr_ipv4_loopback(uint64_t out_buf, int64_t 
 #endif
 #ifndef IORING_SQ_NEED_WAKEUP
 #define IORING_SQ_NEED_WAKEUP (1U << 0)
+#endif
+#ifndef IORING_SQ_TASKRUN
+#define IORING_SQ_TASKRUN (1U << 2)
+#endif
+#ifndef IORING_CQE_F_MORE
+#define IORING_CQE_F_MORE (1U << 1)
 #endif
 #ifndef IORING_ENTER_SQ_WAKEUP
 #define IORING_ENTER_SQ_WAKEUP (1U << 1)
@@ -476,8 +485,96 @@ typedef struct ichor_uring_ctx {
 
     uint32_t pending_sqes;
     struct iovec* iov_pool;
+    uint32_t iov_pool_cap;
+    uint32_t iov_pool_in_use;
+    uint8_t* iov_slot_used;
+    uint64_t* iov_slot_user_data;
+
     struct __kernel_timespec* ts_pool;
+    uint32_t ts_pool_cap;
+    uint32_t ts_pool_in_use;
+    uint8_t* ts_slot_used;
+    uint64_t* ts_slot_user_data;
 } ichor_uring_ctx;
+
+static inline void ichor_uring_free_pools(ichor_uring_ctx* ctx) {
+    free(ctx->iov_pool);
+    free(ctx->iov_slot_used);
+    free(ctx->iov_slot_user_data);
+    free(ctx->ts_pool);
+    free(ctx->ts_slot_used);
+    free(ctx->ts_slot_user_data);
+    ctx->iov_pool = NULL;
+    ctx->iov_slot_used = NULL;
+    ctx->iov_slot_user_data = NULL;
+    ctx->ts_pool = NULL;
+    ctx->ts_slot_used = NULL;
+    ctx->ts_slot_user_data = NULL;
+}
+
+static inline int32_t ichor_uring_alloc_slot(
+    uint8_t* used,
+    uint64_t* owners,
+    uint32_t cap,
+    uint32_t* in_use,
+    uint64_t user_data
+) {
+    if (*in_use >= cap) return -1;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (!used[i]) {
+            used[i] = 1;
+            owners[i] = user_data;
+            *in_use += 1;
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static inline void ichor_uring_release_aux_slot(
+    ichor_uring_ctx* ctx,
+    uint64_t user_data,
+    uint32_t cqe_flags
+) {
+    if ((cqe_flags & IORING_CQE_F_MORE) != 0) {
+        return;
+    }
+    if (ctx->iov_pool_in_use > 0) {
+        for (uint32_t i = 0; i < ctx->iov_pool_cap; i++) {
+            if (ctx->iov_slot_used[i] && ctx->iov_slot_user_data[i] == user_data) {
+                ctx->iov_slot_used[i] = 0;
+                ctx->iov_slot_user_data[i] = 0;
+                ctx->iov_pool_in_use -= 1;
+                return;
+            }
+        }
+    }
+    if (ctx->ts_pool_in_use > 0) {
+        for (uint32_t i = 0; i < ctx->ts_pool_cap; i++) {
+            if (ctx->ts_slot_used[i] && ctx->ts_slot_user_data[i] == user_data) {
+                ctx->ts_slot_used[i] = 0;
+                ctx->ts_slot_user_data[i] = 0;
+                ctx->ts_pool_in_use -= 1;
+                return;
+            }
+        }
+    }
+}
+
+static inline int64_t ichor_uring_flush_taskrun(ichor_uring_ctx* ctx) {
+    if ((atomic_load_explicit(ctx->sq_flags, memory_order_acquire) & IORING_SQ_TASKRUN) == 0) {
+        return 0;
+    }
+    long r;
+    do {
+        r = syscall(__NR_io_uring_enter, ctx->ring_fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        ichor_rt_set_last_errno(errno);
+        return -errno;
+    }
+    return 0;
+}
 
 typedef struct ichor_uring_pbuf_ring {
     struct io_uring_buf_ring* br;
@@ -526,11 +623,12 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
         }
     }
     if (fd < 0 && !explicit_sqpoll) {
-        /* Default unprivileged high-throughput path: probe modern flags with graceful EINVAL fallback */
+        /* Default unprivileged high-throughput path: probe modern flags with graceful EINVAL fallback.
+         * Always pair COOP_TASKRUN / DEFER_TASKRUN with TASKRUN_FLAG so IORING_SQ_TASKRUN is reliable. */
         uint32_t candidates[4] = {
-            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN,
-            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
-            IORING_SETUP_COOP_TASKRUN,
+            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+            IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
+            IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
             0U
         };
         for (int ci = 0; ci < 4; ci++) {
@@ -559,11 +657,17 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
     ctx->sq_entries = p.sq_entries;
     ctx->is_sqpoll = (p.flags & IORING_SETUP_SQPOLL) != 0;
 
+    ctx->iov_pool_cap = p.sq_entries;
+    ctx->ts_pool_cap = p.sq_entries;
     ctx->iov_pool = (struct iovec*)calloc((size_t)p.sq_entries * 16, sizeof(struct iovec));
+    ctx->iov_slot_used = (uint8_t*)calloc((size_t)p.sq_entries, sizeof(uint8_t));
+    ctx->iov_slot_user_data = (uint64_t*)calloc((size_t)p.sq_entries, sizeof(uint64_t));
     ctx->ts_pool = (struct __kernel_timespec*)calloc((size_t)p.sq_entries, sizeof(struct __kernel_timespec));
-    if (!ctx->iov_pool || !ctx->ts_pool) {
-        free(ctx->iov_pool);
-        free(ctx->ts_pool);
+    ctx->ts_slot_used = (uint8_t*)calloc((size_t)p.sq_entries, sizeof(uint8_t));
+    ctx->ts_slot_user_data = (uint64_t*)calloc((size_t)p.sq_entries, sizeof(uint64_t));
+    if (!ctx->iov_pool || !ctx->iov_slot_used || !ctx->iov_slot_user_data ||
+        !ctx->ts_pool || !ctx->ts_slot_used || !ctx->ts_slot_user_data) {
+        ichor_uring_free_pools(ctx);
         close(ctx->ring_fd);
         free(ctx);
         ichor_rt_set_last_errno(ENOMEM);
@@ -581,8 +685,7 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
                             MAP_SHARED | MAP_POPULATE, ctx->ring_fd, IORING_OFF_SQ_RING);
     if (ctx->sq_ring_ptr == MAP_FAILED) {
         ichor_rt_set_last_errno(errno);
-        free(ctx->iov_pool);
-        free(ctx->ts_pool);
+        ichor_uring_free_pools(ctx);
         close(ctx->ring_fd);
         free(ctx);
         return 0;
@@ -595,8 +698,7 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
         if (ctx->cq_ring_ptr == MAP_FAILED) {
             ichor_rt_set_last_errno(errno);
             munmap(ctx->sq_ring_ptr, ctx->sq_ring_sz);
-            free(ctx->iov_pool);
-            free(ctx->ts_pool);
+            ichor_uring_free_pools(ctx);
             close(ctx->ring_fd);
             free(ctx);
             return 0;
@@ -609,8 +711,7 @@ ICHOR_RT_API uint64_t ichor_sys_uring_create_with_config(int64_t entries, int64_
         ichor_rt_set_last_errno(errno);
         if (!ctx->single_mmap) munmap(ctx->cq_ring_ptr, ctx->cq_ring_sz);
         munmap(ctx->sq_ring_ptr, ctx->sq_ring_sz);
-        free(ctx->iov_pool);
-        free(ctx->ts_pool);
+        ichor_uring_free_pools(ctx);
         close(ctx->ring_fd);
         free(ctx);
         return 0;
@@ -662,8 +763,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_destroy(uint64_t ring) {
     if (!ctx->single_mmap && ctx->cq_ring_ptr) munmap(ctx->cq_ring_ptr, ctx->cq_ring_sz);
     if (ctx->sq_ring_ptr) munmap(ctx->sq_ring_ptr, ctx->sq_ring_sz);
     if (ctx->ring_fd >= 0) close(ctx->ring_fd);
-    free(ctx->iov_pool);
-    free(ctx->ts_pool);
+    ichor_uring_free_pools(ctx);
     free(ctx);
     return 0;
 }
@@ -817,7 +917,7 @@ ICHOR_RT_API uint64_t ichor_sys_uring_pbuf_ring_create(uint64_t ring, int64_t ri
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_pbuf_ring_add(uint64_t pbuf_ring, uint64_t addr, int64_t len, int64_t bid) {
-    if (pbuf_ring == 0 || len < 0 || bid < 0 || bid > 65535) return -EINVAL;
+    if (pbuf_ring == 0 || len < 0 || len > (int64_t)UINT32_MAX || bid < 0 || bid > 65535) return -EINVAL;
     ichor_uring_pbuf_ring* pbr = (ichor_uring_pbuf_ring*)(uintptr_t)pbuf_ring;
     struct io_uring_buf* b = &pbr->br->bufs[pbr->tail & pbr->mask];
     b->addr = addr;
@@ -869,7 +969,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_nop(uint64_t ring, uint64_t user_data)
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_read(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
-    if (ring == 0 || len < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -885,7 +985,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_read(uint64_t ring, int64_t fd, uint64
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_write(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, uint64_t user_data) {
-    if (ring == 0 || len < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -903,11 +1003,18 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_write(uint64_t ring, int64_t fd, uint6
 ICHOR_RT_API int64_t ichor_sys_uring_prep_readv(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
     if (ring == 0 || count <= 0 || count > 16) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
+    if (ctx->iov_pool_in_use >= ctx->iov_pool_cap) {
+        ctx->next_sqe_flags = 0;
+        return -EAGAIN;
+    }
     uint32_t new_tail = 0;
-    uint32_t idx = 0;
-    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, &idx);
+    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
     if (!sqe) return -EAGAIN;
-    struct iovec* slot_iovs = &ctx->iov_pool[(size_t)idx * 16];
+    int32_t slot = ichor_uring_alloc_slot(
+        ctx->iov_slot_used, ctx->iov_slot_user_data,
+        ctx->iov_pool_cap, &ctx->iov_pool_in_use, user_data);
+    if (slot < 0) return -EAGAIN;
+    struct iovec* slot_iovs = &ctx->iov_pool[(size_t)slot * 16];
     const uint64_t* ptrs = (const uint64_t*)(uintptr_t)ptrs_arr;
     const int64_t* lens = (const int64_t*)(uintptr_t)lens_arr;
     for (int64_t i = 0; i < count; i++) {
@@ -927,11 +1034,18 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_readv(uint64_t ring, int64_t fd, uint6
 ICHOR_RT_API int64_t ichor_sys_uring_prep_writev(uint64_t ring, int64_t fd, uint64_t ptrs_arr, uint64_t lens_arr, int64_t count, int64_t offset, uint64_t user_data) {
     if (ring == 0 || count <= 0 || count > 16) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
+    if (ctx->iov_pool_in_use >= ctx->iov_pool_cap) {
+        ctx->next_sqe_flags = 0;
+        return -EAGAIN;
+    }
     uint32_t new_tail = 0;
-    uint32_t idx = 0;
-    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, &idx);
+    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
     if (!sqe) return -EAGAIN;
-    struct iovec* slot_iovs = &ctx->iov_pool[(size_t)idx * 16];
+    int32_t slot = ichor_uring_alloc_slot(
+        ctx->iov_slot_used, ctx->iov_slot_user_data,
+        ctx->iov_pool_cap, &ctx->iov_pool_in_use, user_data);
+    if (slot < 0) return -EAGAIN;
+    struct iovec* slot_iovs = &ctx->iov_pool[(size_t)slot * 16];
     const uint64_t* ptrs = (const uint64_t*)(uintptr_t)ptrs_arr;
     const int64_t* lens = (const int64_t*)(uintptr_t)lens_arr;
     for (int64_t i = 0; i < count; i++) {
@@ -949,7 +1063,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_writev(uint64_t ring, int64_t fd, uint
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_read_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
-    if (ring == 0 || len < 0 || buf_index < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX || buf_index < 0 || buf_index > 65535) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -966,7 +1080,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_read_fixed(uint64_t ring, int64_t fd, 
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_write_fixed(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t offset, int64_t buf_index, uint64_t user_data) {
-    if (ring == 0 || len < 0 || buf_index < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX || buf_index < 0 || buf_index > 65535) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1034,7 +1148,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_connect(uint64_t ring, int64_t fd, uin
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_recv(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t msg_flags, int64_t sqe_flags, uint64_t user_data) {
-    if (ring == 0 || len < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1051,7 +1165,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_recv(uint64_t ring, int64_t fd, uint64
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_recv_buf_select(uint64_t ring, int64_t fd, int64_t len, int64_t buf_group, int64_t msg_flags, int64_t sqe_flags, uint64_t user_data) {
-    if (ring == 0 || len < 0 || buf_group < 0 || buf_group > 65535) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX || buf_group < 0 || buf_group > 65535) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1088,7 +1202,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_recv_multishot(uint64_t ring, int64_t 
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_send(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t msg_flags, int64_t sqe_flags, uint64_t user_data) {
-    if (ring == 0 || len < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1105,7 +1219,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_send(uint64_t ring, int64_t fd, uint64
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_send_zc(uint64_t ring, int64_t fd, uint64_t buf_ptr, int64_t len, int64_t msg_flags, int64_t zc_flags, int64_t sqe_flags, uint64_t user_data) {
-    if (ring == 0 || len < 0) return -EINVAL;
+    if (ring == 0 || len < 0 || len > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1140,15 +1254,22 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_poll_add(uint64_t ring, int64_t fd, in
 ICHOR_RT_API int64_t ichor_sys_uring_prep_timeout(uint64_t ring, int64_t timeout_ns, int64_t count, int64_t flags, uint64_t user_data) {
     if (ring == 0 || timeout_ns < 0) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
+    if (ctx->ts_pool_in_use >= ctx->ts_pool_cap) {
+        ctx->next_sqe_flags = 0;
+        return -EAGAIN;
+    }
     uint32_t new_tail = 0;
-    uint32_t idx = 0;
-    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, &idx);
+    struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
     if (!sqe) return -EAGAIN;
-    ctx->ts_pool[idx].tv_sec = timeout_ns / 1000000000LL;
-    ctx->ts_pool[idx].tv_nsec = timeout_ns % 1000000000LL;
+    int32_t slot = ichor_uring_alloc_slot(
+        ctx->ts_slot_used, ctx->ts_slot_user_data,
+        ctx->ts_pool_cap, &ctx->ts_pool_in_use, user_data);
+    if (slot < 0) return -EAGAIN;
+    ctx->ts_pool[slot].tv_sec = timeout_ns / 1000000000LL;
+    ctx->ts_pool[slot].tv_nsec = timeout_ns % 1000000000LL;
     sqe->opcode = IORING_OP_TIMEOUT;
     sqe->fd = -1;
-    sqe->addr = (uint64_t)(uintptr_t)&ctx->ts_pool[idx];
+    sqe->addr = (uint64_t)(uintptr_t)&ctx->ts_pool[slot];
     sqe->len = 1;
     sqe->off = (uint64_t)(count > 0 ? count : 0);
     sqe->timeout_flags = (uint32_t)flags;
@@ -1158,7 +1279,7 @@ ICHOR_RT_API int64_t ichor_sys_uring_prep_timeout(uint64_t ring, int64_t timeout
 }
 
 ICHOR_RT_API int64_t ichor_sys_uring_prep_splice(uint64_t ring, int64_t fd_in, int64_t off_in, int64_t fd_out, int64_t off_out, int64_t nbytes, int64_t splice_flags, int64_t sqe_flags, uint64_t user_data) {
-    if (ring == 0 || nbytes < 0) return -EINVAL;
+    if (ring == 0 || nbytes < 0 || nbytes > (int64_t)UINT32_MAX) return -EINVAL;
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t new_tail = 0;
     struct io_uring_sqe* sqe = ichor_uring_next_sqe(ctx, &new_tail, NULL);
@@ -1238,7 +1359,8 @@ ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait
     uint32_t start_head = atomic_load_explicit(ctx->sq_head, memory_order_acquire);
     uint32_t initial_tail = atomic_load_explicit(ctx->sq_tail, memory_order_relaxed);
     uint32_t initial_rem = initial_tail - start_head;
-    if (initial_rem == 0 && min_complete == 0) {
+    bool initial_taskrun = (atomic_load_explicit(ctx->sq_flags, memory_order_acquire) & IORING_SQ_TASKRUN) != 0;
+    if (initial_rem == 0 && min_complete == 0 && !initial_taskrun) {
         ctx->pending_sqes = 0;
         return 0;
     }
@@ -1251,12 +1373,12 @@ ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait
         }
     }
 
-    unsigned int flags = (min_complete > 0) ? IORING_ENTER_GETEVENTS : 0;
     long r = 0;
     for (;;) {
         uint32_t cur_tail = atomic_load_explicit(ctx->sq_tail, memory_order_relaxed);
         uint32_t cur_head = atomic_load_explicit(ctx->sq_head, memory_order_acquire);
         uint32_t remaining = cur_tail - cur_head;
+        bool need_taskrun = (atomic_load_explicit(ctx->sq_flags, memory_order_acquire) & IORING_SQ_TASKRUN) != 0;
         if (remaining == 0 && min_complete > 0) {
             uint32_t cq_h = atomic_load_explicit(ctx->cq_head, memory_order_relaxed);
             uint32_t cq_t = atomic_load_explicit(ctx->cq_tail, memory_order_acquire);
@@ -1265,10 +1387,11 @@ ICHOR_RT_API int64_t ichor_sys_uring_submit_and_wait(uint64_t ring, int64_t wait
                 break;
             }
         }
-        if (remaining == 0 && min_complete == 0) {
+        if (remaining == 0 && min_complete == 0 && !need_taskrun) {
             r = 0;
             break;
         }
+        unsigned int flags = (min_complete > 0 || need_taskrun) ? IORING_ENTER_GETEVENTS : 0;
         r = syscall(__NR_io_uring_enter, ctx->ring_fd, remaining, min_complete, flags, NULL, 0);
         if (r < 0 && errno == EINTR) {
             continue;
@@ -1294,12 +1417,21 @@ ICHOR_RT_API int64_t ichor_sys_uring_peek_cqe(uint64_t ring, uint64_t out_buf) {
     ichor_uring_ctx* ctx = (ichor_uring_ctx*)(uintptr_t)ring;
     uint32_t head = atomic_load_explicit(ctx->cq_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(ctx->cq_tail, memory_order_acquire);
-    if (head == tail) return 0;
+    if (head == tail) {
+        int64_t flush_rc = ichor_uring_flush_taskrun(ctx);
+        if (flush_rc < 0) return flush_rc;
+        tail = atomic_load_explicit(ctx->cq_tail, memory_order_acquire);
+        if (head == tail) return 0;
+    }
     struct io_uring_cqe* cqe = &ctx->cqes[head & *ctx->cq_ring_mask];
+    uint64_t user_data = cqe->user_data;
+    int32_t res = cqe->res;
+    uint32_t flags = cqe->flags;
     int64_t* out = (int64_t*)(uintptr_t)out_buf;
-    out[0] = (int64_t)cqe->user_data;
-    out[1] = (int64_t)cqe->res;
-    out[2] = (int64_t)cqe->flags;
+    out[0] = (int64_t)user_data;
+    out[1] = (int64_t)res;
+    out[2] = (int64_t)flags;
+    ichor_uring_release_aux_slot(ctx, user_data, flags);
     atomic_store_explicit(ctx->cq_head, head + 1, memory_order_release);
     return 1;
 }
@@ -1310,15 +1442,25 @@ ICHOR_RT_API int64_t ichor_sys_uring_peek_batch_cqe(uint64_t ring, uint64_t out_
     uint32_t head = atomic_load_explicit(ctx->cq_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(ctx->cq_tail, memory_order_acquire);
     uint32_t avail = tail - head;
-    if (avail == 0) return 0;
+    if (avail == 0) {
+        int64_t flush_rc = ichor_uring_flush_taskrun(ctx);
+        if (flush_rc < 0) return flush_rc;
+        tail = atomic_load_explicit(ctx->cq_tail, memory_order_acquire);
+        avail = tail - head;
+        if (avail == 0) return 0;
+    }
     uint32_t count = (avail < (uint32_t)max_count) ? avail : (uint32_t)max_count;
     uint32_t mask = *ctx->cq_ring_mask;
     int64_t* out = (int64_t*)(uintptr_t)out_buf;
     for (uint32_t i = 0; i < count; i++) {
         struct io_uring_cqe* cqe = &ctx->cqes[(head + i) & mask];
-        out[(size_t)i * 3 + 0] = (int64_t)cqe->user_data;
-        out[(size_t)i * 3 + 1] = (int64_t)cqe->res;
-        out[(size_t)i * 3 + 2] = (int64_t)cqe->flags;
+        uint64_t user_data = cqe->user_data;
+        int32_t res = cqe->res;
+        uint32_t flags = cqe->flags;
+        out[(size_t)i * 3 + 0] = (int64_t)user_data;
+        out[(size_t)i * 3 + 1] = (int64_t)res;
+        out[(size_t)i * 3 + 2] = (int64_t)flags;
+        ichor_uring_release_aux_slot(ctx, user_data, flags);
     }
     atomic_store_explicit(ctx->cq_head, head + count, memory_order_release);
     return (int64_t)count;
