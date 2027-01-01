@@ -2837,8 +2837,9 @@ pub fn prune_cache_dir(
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // Skip temporary atomic-write files (`.*.tmp`), `query-index.bin`, and `query-cache.bin`
+            // Skip temporary atomic-write files (`.*.tmp`), `query-index.bin`, `query-cache.delta`, and `query-cache.bin`
             if file_name == ichor_query::CACHE_INDEX_FILENAME
+                || file_name == ichor_query::CACHE_DELTA_FILENAME
                 || file_name == ichor_query::LEGACY_CACHE_FILENAME
                 || (file_name.starts_with('.') && file_name.ends_with(".tmp"))
             {
@@ -4570,7 +4571,7 @@ fn try_compile_incremental_cranelift(
     let objects_dir = cache_dir.join("objects");
     let _ = std::fs::create_dir_all(&objects_dir);
 
-    // Aggregate C runtime slice requirements from cached module summaries without parsing green modules.
+    // Aggregate C runtime slice requirements from lightweight index intrinsic flags without loading green shards.
     let mut rt_slices = ichor_codegen::c_runtime_cache::RuntimeSlices {
         needs_sys: false,
         needs_sync: false,
@@ -4578,7 +4579,17 @@ fn try_compile_incremental_cranelift(
         needs_rt: false,
     };
     for &mid in &check_out.topo_order {
-        if let Some(sig) = frontend.module_signature(mid) {
+        if let Some(flags) = frontend.module_intrinsic_flags(mid) {
+            let uses_sys = (flags & ichor_query::CAP_FLAG_SYS_INTRINSICS) != 0;
+            let uses_sync = (flags & ichor_query::CAP_FLAG_SYNC_INTRINSICS) != 0;
+            let uses_mem = (flags & ichor_query::CAP_FLAG_MEM_INTRINSICS) != 0;
+            let uses_rt_bridge = (flags & ichor_query::CAP_FLAG_RT_BRIDGE) != 0;
+            let uses_eco = (flags & ichor_query::CAP_FLAG_ECO_INTRINSICS) != 0;
+            rt_slices.needs_sys |= uses_sys;
+            rt_slices.needs_sync |= uses_sync;
+            rt_slices.needs_eco |= uses_eco;
+            rt_slices.needs_rt |= uses_rt_bridge || uses_mem || uses_sys;
+        } else if let Some(sig) = frontend.module_signature(mid) {
             let cs = &sig.cap_summary;
             rt_slices.needs_sys |= cs.uses_sys_intrinsics;
             rt_slices.needs_sync |= cs.uses_sync_intrinsics;

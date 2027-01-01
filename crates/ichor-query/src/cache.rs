@@ -13,11 +13,25 @@ use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
 pub const MODULE_SHARD_MAGIC: &[u8; 8] = b"ICHORMOD";
-pub const CACHE_FORMAT_VERSION: u32 = 8;
+pub const CACHE_DELTA_MAGIC: &[u8; 8] = b"ICHORDLT";
+pub const CACHE_FORMAT_VERSION: u32 = 9;
 pub const CACHE_INDEX_FILENAME: &str = "query-index.bin";
+pub const CACHE_DELTA_FILENAME: &str = "query-cache.delta";
 pub const CACHE_MODULES_DIR: &str = "query-modules";
 pub const LEGACY_CACHE_FILENAME: &str = "query-cache.bin";
 pub const CACHE_FILENAME: &str = CACHE_INDEX_FILENAME;
+
+/// Compact `query-cache.delta` back into `query-index.bin` after this many delta revisions.
+pub const DELTA_COMPACT_MAX_REVISIONS: u32 = 8;
+/// Compact `query-cache.delta` when changed modules reach `NUM / DEN` (50%) of total modules.
+pub const DELTA_COMPACT_MODULE_RATIO_NUM: usize = 1;
+pub const DELTA_COMPACT_MODULE_RATIO_DEN: usize = 2;
+
+pub const CAP_FLAG_SYS_INTRINSICS: u8 = 1 << 0;
+pub const CAP_FLAG_SYNC_INTRINSICS: u8 = 1 << 1;
+pub const CAP_FLAG_MEM_INTRINSICS: u8 = 1 << 2;
+pub const CAP_FLAG_RT_BRIDGE: u8 = 1 << 3;
+pub const CAP_FLAG_ECO_INTRINSICS: u8 = 1 << 4;
 
 const PAYLOAD_KIND_MONOLITHIC: u8 = 0;
 const PAYLOAD_KIND_SHARDED_INDEX: u8 = 1;
@@ -106,6 +120,29 @@ pub struct CachedCapabilitySummary {
     pub uses_eco_intrinsics: bool,
 }
 
+impl CachedCapabilitySummary {
+    /// Packs the 5 boolean runtime-slice intrinsic hints into a compact `u8` bitmask.
+    pub fn intrinsic_flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.uses_sys_intrinsics {
+            flags |= CAP_FLAG_SYS_INTRINSICS;
+        }
+        if self.uses_sync_intrinsics {
+            flags |= CAP_FLAG_SYNC_INTRINSICS;
+        }
+        if self.uses_mem_intrinsics {
+            flags |= CAP_FLAG_MEM_INTRINSICS;
+        }
+        if self.uses_rt_bridge {
+            flags |= CAP_FLAG_RT_BRIDGE;
+        }
+        if self.uses_eco_intrinsics {
+            flags |= CAP_FLAG_ECO_INTRINSICS;
+        }
+        flags
+    }
+}
+
 /// Semantic signature interface of a single `.ichor` module (excludes function bodies and static/const inits).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CachedModuleSignature {
@@ -187,6 +224,28 @@ pub struct ModuleShardSummary {
     pub verified_at: Revision,
     pub has_diagnostics: bool,
     pub query_count: u32,
+    /// Packed `CAP_FLAG_*` runtime-slice intrinsic bits so link planning avoids loading green shards.
+    pub cap_intrinsic_flags: u8,
+}
+
+/// Compact incremental delta persisted to `query-cache.delta` on top of `query-index.bin`.
+/// Contains only dirty module metadata and changed index-level memos since `base_revision`.
+#[derive(Debug, Clone, Default)]
+pub struct QueryDeltaData {
+    pub compiler_version: String,
+    pub base_revision: Revision,
+    pub revision: Revision,
+    pub delta_count: u32,
+    pub modules: Vec<(ModuleId, String)>,
+    pub module_file_meta: HashMap<ModuleId, CachedFileMeta>,
+    pub module_imports: HashMap<ModuleId, Vec<ModuleId>>,
+    pub module_has_statics: HashMap<ModuleId, bool>,
+    pub module_uses_normative: HashMap<ModuleId, bool>,
+    pub module_needs_lowering: HashMap<ModuleId, bool>,
+    pub module_has_non_cranelift_sig: HashMap<ModuleId, bool>,
+    pub module_spec_deps: HashMap<ModuleId, Vec<String>>,
+    pub module_shard_summaries: HashMap<ModuleId, ModuleShardSummary>,
+    pub index_memos: HashMap<QueryKey, MemoMeta>,
 }
 
 /// Lightweight global query index persisted to `query-index.bin`.
@@ -675,7 +734,33 @@ impl BinWriter {
         self.write_span(f.span);
     }
 
-    fn write_module_signature(&mut self, sig: &CachedModuleSignature) {
+    fn write_capability_summary(&mut self, cs: &CachedCapabilitySummary) {
+        self.write_u32(cs.unsafe_uses.len() as u32);
+        for (action, span) in &cs.unsafe_uses {
+            self.write_str(action);
+            self.write_span(*span);
+        }
+        self.write_u32(cs.call_sites.len() as u32);
+        for (callee, span) in &cs.call_sites {
+            self.write_str(callee);
+            self.write_span(*span);
+        }
+        self.write_u32(cs.fn_call_edges.len() as u32);
+        for (fn_name, callees) in &cs.fn_call_edges {
+            self.write_str(fn_name);
+            self.write_u32(callees.len() as u32);
+            for callee in callees {
+                self.write_str(callee);
+            }
+        }
+        self.write_bool(cs.uses_sys_intrinsics);
+        self.write_bool(cs.uses_sync_intrinsics);
+        self.write_bool(cs.uses_mem_intrinsics);
+        self.write_bool(cs.uses_rt_bridge);
+        self.write_bool(cs.uses_eco_intrinsics);
+    }
+
+    fn write_module_signature_core(&mut self, sig: &CachedModuleSignature) {
         self.write_bool(sig.uses_normative);
         self.write_bool(sig.needs_lowering);
 
@@ -845,37 +930,17 @@ impl BinWriter {
             self.write_span(ti.span);
         }
 
-        let cs = &sig.cap_summary;
-        self.write_u32(cs.unsafe_uses.len() as u32);
-        for (action, span) in &cs.unsafe_uses {
-            self.write_str(action);
-            self.write_span(*span);
-        }
-        self.write_u32(cs.call_sites.len() as u32);
-        for (callee, span) in &cs.call_sites {
-            self.write_str(callee);
-            self.write_span(*span);
-        }
-        self.write_u32(cs.fn_call_edges.len() as u32);
-        for (fn_name, callees) in &cs.fn_call_edges {
-            self.write_str(fn_name);
-            self.write_u32(callees.len() as u32);
-            for callee in callees {
-                self.write_str(callee);
-            }
-        }
-        self.write_bool(cs.uses_sys_intrinsics);
-        self.write_bool(cs.uses_sync_intrinsics);
-        self.write_bool(cs.uses_mem_intrinsics);
-        self.write_bool(cs.uses_rt_bridge);
-        self.write_bool(cs.uses_eco_intrinsics);
-
         self.write_u32(sig.generic_template_sources.len() as u32);
         for src in &sig.generic_template_sources {
             self.write_str(src);
         }
         self.buf
             .extend_from_slice(&sig.generic_template_fingerprint.to_le_bytes());
+    }
+
+    fn write_module_signature(&mut self, sig: &CachedModuleSignature) {
+        self.write_module_signature_core(sig);
+        self.write_capability_summary(&sig.cap_summary);
     }
 }
 
@@ -1451,7 +1516,54 @@ impl<'a> BinReader<'a> {
         })
     }
 
-    fn read_module_signature(&mut self) -> Result<CachedModuleSignature, CacheLoadError> {
+    fn read_capability_summary(&mut self) -> Result<CachedCapabilitySummary, CacheLoadError> {
+        let unsafe_count = self.read_u32()? as usize;
+        let mut unsafe_uses = Vec::with_capacity(unsafe_count.min(4096));
+        for _ in 0..unsafe_count {
+            let action = self.read_str()?;
+            let span = self.read_span()?;
+            unsafe_uses.push((action, span));
+        }
+
+        let call_site_count = self.read_u32()? as usize;
+        let mut call_sites = Vec::with_capacity(call_site_count.min(8192));
+        for _ in 0..call_site_count {
+            let callee = self.read_str()?;
+            let span = self.read_span()?;
+            call_sites.push((callee, span));
+        }
+
+        let edge_count = self.read_u32()? as usize;
+        let mut fn_call_edges = Vec::with_capacity(edge_count.min(4096));
+        for _ in 0..edge_count {
+            let fn_name = self.read_str()?;
+            let ccount = self.read_u32()? as usize;
+            let mut callees = Vec::with_capacity(ccount.min(4096));
+            for _ in 0..ccount {
+                callees.push(self.read_str()?);
+            }
+            fn_call_edges.push((fn_name, callees));
+        }
+
+        let uses_sys_intrinsics = self.read_bool()?;
+        let uses_sync_intrinsics = self.read_bool()?;
+        let uses_mem_intrinsics = self.read_bool()?;
+        let uses_rt_bridge = self.read_bool()?;
+        let uses_eco_intrinsics = self.read_bool()?;
+
+        Ok(CachedCapabilitySummary {
+            unsafe_uses,
+            call_sites,
+            fn_call_edges,
+            uses_sys_intrinsics,
+            uses_sync_intrinsics,
+            uses_mem_intrinsics,
+            uses_rt_bridge,
+            uses_eco_intrinsics,
+        })
+    }
+
+    fn read_module_signature_core(&mut self) -> Result<CachedModuleSignature, CacheLoadError> {
         let uses_normative = self.read_bool()?;
         let needs_lowering = self.read_bool()?;
 
@@ -1739,51 +1851,6 @@ impl<'a> BinReader<'a> {
             });
         }
 
-        let unsafe_count = self.read_u32()? as usize;
-        let mut unsafe_uses = Vec::with_capacity(unsafe_count.min(4096));
-        for _ in 0..unsafe_count {
-            let action = self.read_str()?;
-            let span = self.read_span()?;
-            unsafe_uses.push((action, span));
-        }
-
-        let call_site_count = self.read_u32()? as usize;
-        let mut call_sites = Vec::with_capacity(call_site_count.min(8192));
-        for _ in 0..call_site_count {
-            let callee = self.read_str()?;
-            let span = self.read_span()?;
-            call_sites.push((callee, span));
-        }
-
-        let edge_count = self.read_u32()? as usize;
-        let mut fn_call_edges = Vec::with_capacity(edge_count.min(4096));
-        for _ in 0..edge_count {
-            let fn_name = self.read_str()?;
-            let ccount = self.read_u32()? as usize;
-            let mut callees = Vec::with_capacity(ccount.min(4096));
-            for _ in 0..ccount {
-                callees.push(self.read_str()?);
-            }
-            fn_call_edges.push((fn_name, callees));
-        }
-
-        let uses_sys_intrinsics = self.read_bool()?;
-        let uses_sync_intrinsics = self.read_bool()?;
-        let uses_mem_intrinsics = self.read_bool()?;
-        let uses_rt_bridge = self.read_bool()?;
-        let uses_eco_intrinsics = self.read_bool()?;
-
-        let cap_summary = CachedCapabilitySummary {
-            unsafe_uses,
-            call_sites,
-            fn_call_edges,
-            uses_sys_intrinsics,
-            uses_sync_intrinsics,
-            uses_mem_intrinsics,
-            uses_rt_bridge,
-            uses_eco_intrinsics,
-        };
-
         let tmpl_count = self.read_u32()? as usize;
         let mut generic_template_sources = Vec::with_capacity(tmpl_count.min(4096));
         for _ in 0..tmpl_count {
@@ -1806,10 +1873,16 @@ impl<'a> BinReader<'a> {
             extern_fns,
             statics,
             trait_impls,
-            cap_summary,
+            cap_summary: CachedCapabilitySummary::default(),
             generic_template_sources,
             generic_template_fingerprint,
         })
+    }
+
+    fn read_module_signature(&mut self) -> Result<CachedModuleSignature, CacheLoadError> {
+        let mut sig = self.read_module_signature_core()?;
+        sig.cap_summary = self.read_capability_summary()?;
+        Ok(sig)
     }
 }
 
@@ -1959,6 +2032,7 @@ pub fn save_query_index(path: &Path, data: &QueryIndexData) -> Result<(), String
         w.write_u64(s.verified_at.0);
         w.write_bool(s.has_diagnostics);
         w.write_u32(s.query_count);
+        w.write_u8(s.cap_intrinsic_flags);
     }
 
     // Module specialization dependencies
@@ -2063,12 +2137,14 @@ fn decode_query_index_body(
         let verified_at = Revision(r.read_u64()?);
         let has_diagnostics = r.read_bool()?;
         let query_count = r.read_u32()?;
+        let cap_intrinsic_flags = r.read_u8()?;
         module_shard_summaries.insert(
             id,
             ModuleShardSummary {
                 verified_at,
                 has_diagnostics,
                 query_count,
+                cap_intrinsic_flags,
             },
         );
     }
@@ -2153,56 +2229,78 @@ pub fn decode_query_index(
     decode_query_index_body(&mut r, compiler_version, payload_len)
 }
 
-/// Serializes a single module's shard (`query-modules/<id>.bin`) and writes it atomically.
+/// Serializes a single module's shard (`query-modules/<id>.bin`) with a section byte-offset table
+/// (`sig_core`, `cap_summary`, `fn_names + memos`) so green-module signature loading can skip
+/// deserializing `CachedCapabilitySummary` and memo payloads, and writes it atomically.
 pub fn save_module_shard(path: &Path, data: &ModuleShardData) -> Result<(), String> {
+    let mut sig_writer = BinWriter::new();
+    let mut cap_writer = BinWriter::new();
+    let has_sig = if let Some(sig) = &data.signature {
+        sig_writer.write_module_signature_core(sig);
+        cap_writer.write_capability_summary(&sig.cap_summary);
+        1u8
+    } else {
+        0u8
+    };
+
+    let mut memos_writer = BinWriter::new();
+    memos_writer.write_u32(data.fn_names.len() as u32);
+    for name in &data.fn_names {
+        memos_writer.write_str(name);
+    }
+    write_memos(&mut memos_writer, &data.memos);
+
     let mut w = BinWriter::new();
     w.buf.extend_from_slice(MODULE_SHARD_MAGIC);
     w.write_u32(CACHE_FORMAT_VERSION);
     w.write_str(&data.compiler_version);
     w.write_u32(data.module_id.0);
+    w.write_u8(has_sig);
 
-    match &data.signature {
-        Some(sig) => {
-            w.write_u8(1);
-            w.write_module_signature(sig);
-        }
-        None => w.write_u8(0),
-    }
+    // Reserve section offset table: (sig_offset, sig_len, cap_offset, cap_len, memos_offset, memos_len)
+    let table_start = w.buf.len();
+    let sections_start = table_start + 6 * 4;
+    let sig_offset = sections_start as u32;
+    let sig_len = sig_writer.buf.len() as u32;
+    let cap_offset = sig_offset.saturating_add(sig_len);
+    let cap_len = cap_writer.buf.len() as u32;
+    let memos_offset = cap_offset.saturating_add(cap_len);
+    let memos_len = memos_writer.buf.len() as u32;
 
-    w.write_u32(data.fn_names.len() as u32);
-    for name in &data.fn_names {
-        w.write_str(name);
-    }
+    w.write_u32(sig_offset);
+    w.write_u32(sig_len);
+    w.write_u32(cap_offset);
+    w.write_u32(cap_len);
+    w.write_u32(memos_offset);
+    w.write_u32(memos_len);
 
-    write_memos(&mut w, &data.memos);
+    w.buf.extend_from_slice(&sig_writer.buf);
+    w.buf.extend_from_slice(&cap_writer.buf);
+    w.buf.extend_from_slice(&memos_writer.buf);
 
     let checksum = fnv1a_64(&w.buf);
     w.write_u64(checksum);
     write_atomic_bytes(path, &w.buf)
 }
 
-/// Loads and validates a single module's shard (`query-modules/<id>.bin`).
-pub fn load_module_shard(
-    path: &Path,
-    expected_compiler_version: &str,
-    expected_module_id: ModuleId,
-) -> Result<ModuleShardData, CacheLoadError> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            CacheLoadError::NotFound
-        } else {
-            CacheLoadError::Io(e.to_string())
-        }
-    })?;
-    decode_module_shard(&bytes, expected_compiler_version, expected_module_id)
+struct ModuleShardHeader {
+    compiler_version: String,
+    module_id: ModuleId,
+    has_sig: bool,
+    sig_offset: usize,
+    sig_len: usize,
+    cap_offset: usize,
+    cap_len: usize,
+    memos_offset: usize,
+    memos_len: usize,
+    payload_len: usize,
 }
 
-/// Decodes and validates a single module shard payload in memory.
-pub fn decode_module_shard(
+fn parse_module_shard_header(
     bytes: &[u8],
     expected_compiler_version: &str,
     expected_module_id: ModuleId,
-) -> Result<ModuleShardData, CacheLoadError> {
+) -> Result<ModuleShardHeader, CacheLoadError> {
     if bytes.len() < MODULE_SHARD_MAGIC.len() + 4 + 8 {
         return Err(CacheLoadError::CorruptData("module shard too short".into()));
     }
@@ -2240,10 +2338,9 @@ pub fn decode_module_shard(
         )));
     }
 
-    let has_sig = r.read_u8()?;
-    let signature = match has_sig {
-        0 => None,
-        1 => Some(r.read_module_signature()?),
+    let has_sig = match r.read_u8()? {
+        0 => false,
+        1 => true,
         other => {
             return Err(CacheLoadError::CorruptData(format!(
                 "invalid shard signature tag {}",
@@ -2252,27 +2349,506 @@ pub fn decode_module_shard(
         }
     };
 
+    let sig_offset = r.read_u32()? as usize;
+    let sig_len = r.read_u32()? as usize;
+    let cap_offset = r.read_u32()? as usize;
+    let cap_len = r.read_u32()? as usize;
+    let memos_offset = r.read_u32()? as usize;
+    let memos_len = r.read_u32()? as usize;
+
+    let validate_range = |off: usize, len: usize, name: &str| -> Result<(), CacheLoadError> {
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| CacheLoadError::CorruptData(format!("{} offset overflow", name)))?;
+        if off < r.pos || end > payload_len {
+            return Err(CacheLoadError::CorruptData(format!(
+                "{} section out of bounds",
+                name
+            )));
+        }
+        Ok(())
+    };
+    validate_range(sig_offset, sig_len, "sig")?;
+    validate_range(cap_offset, cap_len, "cap_summary")?;
+    validate_range(memos_offset, memos_len, "memos")?;
+
+    Ok(ModuleShardHeader {
+        compiler_version,
+        module_id,
+        has_sig,
+        sig_offset,
+        sig_len,
+        cap_offset,
+        cap_len,
+        memos_offset,
+        memos_len,
+        payload_len,
+    })
+}
+
+/// Loads ONLY the core `CachedModuleSignature` (excluding `CachedCapabilitySummary`, `fn_names`,
+/// and `memos`) from a module shard using its byte-offset table.
+pub fn load_module_shard_signature_only(
+    path: &Path,
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<Option<CachedModuleSignature>, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_module_shard_signature_only(&bytes, expected_compiler_version, expected_module_id)
+}
+
+/// Decodes ONLY the core `CachedModuleSignature` from a module shard buffer via its byte-offset table.
+pub fn decode_module_shard_signature_only(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<Option<CachedModuleSignature>, CacheLoadError> {
+    let hdr = parse_module_shard_header(bytes, expected_compiler_version, expected_module_id)?;
+    if !hdr.has_sig {
+        return Ok(None);
+    }
+    let slice = &bytes[hdr.sig_offset..hdr.sig_offset + hdr.sig_len];
+    let mut r = BinReader::new(slice);
+    let sig = r.read_module_signature_core()?;
+    if r.pos != slice.len() {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in module shard signature section".into(),
+        ));
+    }
+    Ok(Some(sig))
+}
+
+/// Loads ONLY the `CachedCapabilitySummary` from a module shard using its byte-offset table.
+pub fn load_module_shard_cap_summary(
+    path: &Path,
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<Option<CachedCapabilitySummary>, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_module_shard_cap_summary(&bytes, expected_compiler_version, expected_module_id)
+}
+
+/// Decodes ONLY the `CachedCapabilitySummary` from a module shard buffer via its byte-offset table.
+pub fn decode_module_shard_cap_summary(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<Option<CachedCapabilitySummary>, CacheLoadError> {
+    let hdr = parse_module_shard_header(bytes, expected_compiler_version, expected_module_id)?;
+    if !hdr.has_sig {
+        return Ok(None);
+    }
+    let slice = &bytes[hdr.cap_offset..hdr.cap_offset + hdr.cap_len];
+    let mut r = BinReader::new(slice);
+    let cap = r.read_capability_summary()?;
+    if r.pos != slice.len() {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in module shard cap_summary section".into(),
+        ));
+    }
+    Ok(Some(cap))
+}
+
+/// Loads ONLY `fn_names` and `memos` from a module shard using its byte-offset table.
+pub fn load_module_shard_memos(
+    path: &Path,
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<(Vec<String>, HashMap<QueryKey, MemoMeta>), CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_module_shard_memos(&bytes, expected_compiler_version, expected_module_id)
+}
+
+/// Decodes ONLY `fn_names` and `memos` from a module shard buffer via its byte-offset table.
+pub fn decode_module_shard_memos(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<(Vec<String>, HashMap<QueryKey, MemoMeta>), CacheLoadError> {
+    let hdr = parse_module_shard_header(bytes, expected_compiler_version, expected_module_id)?;
+    let slice = &bytes[hdr.memos_offset..hdr.memos_offset + hdr.memos_len];
+    let mut r = BinReader::new(slice);
     let fn_count = r.read_u32()? as usize;
     let mut fn_names = Vec::with_capacity(fn_count.min(16384));
     for _ in 0..fn_count {
         fn_names.push(r.read_str()?);
     }
-
     let memos = read_memos(&mut r)?;
+    if r.pos != slice.len() {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in module shard memos section".into(),
+        ));
+    }
+    Ok((fn_names, memos))
+}
 
-    if r.pos != payload_len {
+/// Loads and validates a single module's complete shard (`query-modules/<id>.bin`).
+pub fn load_module_shard(
+    path: &Path,
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<ModuleShardData, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_module_shard(&bytes, expected_compiler_version, expected_module_id)
+}
+
+/// Decodes and validates a single module shard payload in memory.
+pub fn decode_module_shard(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<ModuleShardData, CacheLoadError> {
+    let hdr = parse_module_shard_header(bytes, expected_compiler_version, expected_module_id)?;
+    let signature = if hdr.has_sig {
+        let sig_slice = &bytes[hdr.sig_offset..hdr.sig_offset + hdr.sig_len];
+        let mut r_sig = BinReader::new(sig_slice);
+        let mut sig = r_sig.read_module_signature_core()?;
+        if r_sig.pos != sig_slice.len() {
+            return Err(CacheLoadError::CorruptData(
+                "trailing unconsumed bytes in module shard signature section".into(),
+            ));
+        }
+        let cap_slice = &bytes[hdr.cap_offset..hdr.cap_offset + hdr.cap_len];
+        let mut r_cap = BinReader::new(cap_slice);
+        sig.cap_summary = r_cap.read_capability_summary()?;
+        if r_cap.pos != cap_slice.len() {
+            return Err(CacheLoadError::CorruptData(
+                "trailing unconsumed bytes in module shard cap_summary section".into(),
+            ));
+        }
+        Some(sig)
+    } else {
+        None
+    };
+
+    let memos_slice = &bytes[hdr.memos_offset..hdr.memos_offset + hdr.memos_len];
+    let mut r_mem = BinReader::new(memos_slice);
+    let fn_count = r_mem.read_u32()? as usize;
+    let mut fn_names = Vec::with_capacity(fn_count.min(16384));
+    for _ in 0..fn_count {
+        fn_names.push(r_mem.read_str()?);
+    }
+    let memos = read_memos(&mut r_mem)?;
+    if r_mem.pos != memos_slice.len() {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in module shard memos section".into(),
+        ));
+    }
+    if hdr.memos_offset + hdr.memos_len != hdr.payload_len {
         return Err(CacheLoadError::CorruptData(
             "trailing unconsumed bytes in module shard payload".into(),
         ));
     }
 
     Ok(ModuleShardData {
-        compiler_version,
-        module_id,
+        compiler_version: hdr.compiler_version,
+        module_id: hdr.module_id,
         signature,
         fn_names,
         memos,
     })
+}
+
+/// Serializes incremental index updates and writes them atomically to `query-cache.delta`.
+pub fn save_query_delta(path: &Path, data: &QueryDeltaData) -> Result<(), String> {
+    let mut w = BinWriter::new();
+    w.buf.extend_from_slice(CACHE_DELTA_MAGIC);
+    w.write_u32(CACHE_FORMAT_VERSION);
+    w.write_str(&data.compiler_version);
+    w.write_u64(data.base_revision.0);
+    w.write_u64(data.revision.0);
+    w.write_u32(data.delta_count);
+
+    let mut mods = data.modules.clone();
+    mods.sort_by_key(|(id, _)| *id);
+    w.write_u32(mods.len() as u32);
+    for (id, p) in &mods {
+        w.write_u32(id.0);
+        w.write_str(p);
+    }
+
+    let mut metas: Vec<(&ModuleId, &CachedFileMeta)> = data.module_file_meta.iter().collect();
+    metas.sort_by_key(|(id, _)| **id);
+    w.write_u32(metas.len() as u32);
+    for (id, fm) in metas {
+        w.write_u32(id.0);
+        w.write_i64(fm.mtime_secs);
+        w.write_u32(fm.mtime_nanos);
+        w.write_u64(fm.size);
+    }
+
+    let mut imports: Vec<(&ModuleId, &Vec<ModuleId>)> = data.module_imports.iter().collect();
+    imports.sort_by_key(|(id, _)| **id);
+    w.write_u32(imports.len() as u32);
+    for (m, deps) in imports {
+        w.write_u32(m.0);
+        w.write_u32(deps.len() as u32);
+        for dep in deps {
+            w.write_u32(dep.0);
+        }
+    }
+
+    let write_bool_map = |w: &mut BinWriter, map: &HashMap<ModuleId, bool>| {
+        let mut entries: Vec<(&ModuleId, &bool)> = map.iter().collect();
+        entries.sort_by_key(|(id, _)| **id);
+        w.write_u32(entries.len() as u32);
+        for (m, flag) in entries {
+            w.write_u32(m.0);
+            w.write_bool(*flag);
+        }
+    };
+    write_bool_map(&mut w, &data.module_has_statics);
+    write_bool_map(&mut w, &data.module_uses_normative);
+    write_bool_map(&mut w, &data.module_needs_lowering);
+    write_bool_map(&mut w, &data.module_has_non_cranelift_sig);
+
+    let mut summaries: Vec<(&ModuleId, &ModuleShardSummary)> =
+        data.module_shard_summaries.iter().collect();
+    summaries.sort_by_key(|(id, _)| **id);
+    w.write_u32(summaries.len() as u32);
+    for (m, s) in summaries {
+        w.write_u32(m.0);
+        w.write_u64(s.verified_at.0);
+        w.write_bool(s.has_diagnostics);
+        w.write_u32(s.query_count);
+        w.write_u8(s.cap_intrinsic_flags);
+    }
+
+    let mut spec_deps: Vec<(&ModuleId, &Vec<String>)> = data.module_spec_deps.iter().collect();
+    spec_deps.sort_by_key(|(id, _)| **id);
+    w.write_u32(spec_deps.len() as u32);
+    for (m, specs) in spec_deps {
+        w.write_u32(m.0);
+        w.write_u32(specs.len() as u32);
+        for s in specs {
+            w.write_str(s);
+        }
+    }
+
+    write_memos(&mut w, &data.index_memos);
+
+    let checksum = fnv1a_64(&w.buf);
+    w.write_u64(checksum);
+    write_atomic_bytes(path, &w.buf)
+}
+
+/// Loads and validates `query-cache.delta`, returning a typed error (never panicking).
+pub fn load_query_delta(
+    path: &Path,
+    expected_compiler_version: &str,
+) -> Result<QueryDeltaData, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_query_delta(&bytes, expected_compiler_version)
+}
+
+/// Decodes and validates a `query-cache.delta` payload in memory.
+pub fn decode_query_delta(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+) -> Result<QueryDeltaData, CacheLoadError> {
+    if bytes.len() < CACHE_DELTA_MAGIC.len() + 4 + 8 {
+        return Err(CacheLoadError::CorruptData("delta cache file too short".into()));
+    }
+    let payload_len = bytes.len() - 8;
+    let expected_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    let actual_checksum = fnv1a_64(&bytes[..payload_len]);
+    if expected_checksum != actual_checksum {
+        return Err(CacheLoadError::ChecksumMismatch);
+    }
+
+    let mut r = BinReader::new(&bytes[..payload_len]);
+    let magic = r.read_exact(CACHE_DELTA_MAGIC.len())?;
+    if magic != CACHE_DELTA_MAGIC {
+        return Err(CacheLoadError::InvalidMagic);
+    }
+    let fmt_ver = r.read_u32()?;
+    if fmt_ver != CACHE_FORMAT_VERSION {
+        return Err(CacheLoadError::FormatVersionMismatch {
+            expected: CACHE_FORMAT_VERSION,
+            found: fmt_ver,
+        });
+    }
+    let compiler_version = r.read_str()?;
+    if compiler_version != expected_compiler_version {
+        return Err(CacheLoadError::CompilerVersionMismatch {
+            expected: expected_compiler_version.to_string(),
+            found: compiler_version,
+        });
+    }
+
+    let base_revision = Revision(r.read_u64()?);
+    let revision = Revision(r.read_u64()?);
+    let delta_count = r.read_u32()?;
+
+    let mod_count = r.read_u32()? as usize;
+    let mut modules = Vec::with_capacity(mod_count.min(4096));
+    for _ in 0..mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let p = r.read_str()?;
+        modules.push((id, p));
+    }
+
+    let meta_count = r.read_u32()? as usize;
+    let mut module_file_meta = HashMap::with_capacity(meta_count.min(4096));
+    for _ in 0..meta_count {
+        let id = ModuleId(r.read_u32()?);
+        let mtime_secs = r.read_i64()?;
+        let mtime_nanos = r.read_u32()?;
+        let size = r.read_u64()?;
+        module_file_meta.insert(
+            id,
+            CachedFileMeta {
+                mtime_secs,
+                mtime_nanos,
+                size,
+            },
+        );
+    }
+
+    let imp_count = r.read_u32()? as usize;
+    let mut module_imports = HashMap::with_capacity(imp_count.min(4096));
+    for _ in 0..imp_count {
+        let id = ModuleId(r.read_u32()?);
+        let dep_count = r.read_u32()? as usize;
+        let mut deps = Vec::with_capacity(dep_count.min(1024));
+        for _ in 0..dep_count {
+            deps.push(ModuleId(r.read_u32()?));
+        }
+        module_imports.insert(id, deps);
+    }
+
+    let read_bool_map = |r: &mut BinReader<'_>| -> Result<HashMap<ModuleId, bool>, CacheLoadError> {
+        let count = r.read_u32()? as usize;
+        let mut map = HashMap::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let id = ModuleId(r.read_u32()?);
+            let flag = r.read_bool()?;
+            map.insert(id, flag);
+        }
+        Ok(map)
+    };
+
+    let module_has_statics = read_bool_map(&mut r)?;
+    let module_uses_normative = read_bool_map(&mut r)?;
+    let module_needs_lowering = read_bool_map(&mut r)?;
+    let module_has_non_cranelift_sig = read_bool_map(&mut r)?;
+
+    let sum_count = r.read_u32()? as usize;
+    let mut module_shard_summaries = HashMap::with_capacity(sum_count.min(4096));
+    for _ in 0..sum_count {
+        let id = ModuleId(r.read_u32()?);
+        let verified_at = Revision(r.read_u64()?);
+        let has_diagnostics = r.read_bool()?;
+        let query_count = r.read_u32()?;
+        let cap_intrinsic_flags = r.read_u8()?;
+        module_shard_summaries.insert(
+            id,
+            ModuleShardSummary {
+                verified_at,
+                has_diagnostics,
+                query_count,
+                cap_intrinsic_flags,
+            },
+        );
+    }
+
+    let spec_mod_count = r.read_u32()? as usize;
+    let mut module_spec_deps = HashMap::with_capacity(spec_mod_count.min(4096));
+    for _ in 0..spec_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let scount = r.read_u32()? as usize;
+        let mut specs = Vec::with_capacity(scount.min(4096));
+        for _ in 0..scount {
+            specs.push(r.read_str()?);
+        }
+        module_spec_deps.insert(id, specs);
+    }
+
+    let index_memos = read_memos(&mut r)?;
+
+    if r.pos != payload_len {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in delta cache payload".into(),
+        ));
+    }
+
+    Ok(QueryDeltaData {
+        compiler_version,
+        base_revision,
+        revision,
+        delta_count,
+        modules,
+        module_file_meta,
+        module_imports,
+        module_has_statics,
+        module_uses_normative,
+        module_needs_lowering,
+        module_has_non_cranelift_sig,
+        module_spec_deps,
+        module_shard_summaries,
+        index_memos,
+    })
+}
+
+/// Replays a validated `QueryDeltaData` on top of a base `QueryIndexData`.
+pub fn apply_query_delta(index: &mut QueryIndexData, delta: QueryDeltaData) {
+    if delta.revision > index.revision {
+        index.revision = delta.revision;
+    }
+    if !delta.modules.is_empty() {
+        let mut by_id: HashMap<ModuleId, String> = index.modules.drain(..).collect();
+        for (id, p) in delta.modules {
+            by_id.insert(id, p);
+        }
+        index.modules = by_id.into_iter().collect();
+    }
+    index.module_file_meta.extend(delta.module_file_meta);
+    index.module_imports.extend(delta.module_imports);
+    index.module_has_statics.extend(delta.module_has_statics);
+    index
+        .module_uses_normative
+        .extend(delta.module_uses_normative);
+    index
+        .module_needs_lowering
+        .extend(delta.module_needs_lowering);
+    index
+        .module_has_non_cranelift_sig
+        .extend(delta.module_has_non_cranelift_sig);
+    index.module_spec_deps.extend(delta.module_spec_deps);
+    index
+        .module_shard_summaries
+        .extend(delta.module_shard_summaries);
+    index.index_memos.extend(delta.index_memos);
 }
 
 /// Serializes the query database and writes it atomically to `path`.
