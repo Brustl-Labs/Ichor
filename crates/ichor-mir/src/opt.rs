@@ -1556,6 +1556,40 @@ fn count_local_reads(func: &MirFunction) -> Vec<usize> {
     reads
 }
 
+fn place_references_local(place: &Place, target: LocalId) -> bool {
+    if place_root_local(place) == target {
+        return true;
+    }
+    match place {
+        Place::Local(_) | Place::Static(_) | Place::Deref(_) => false,
+        Place::Field { base, .. } => place_references_local(base, target),
+        Place::Index { base, index, .. } => {
+            place_references_local(base, target) || operand_references_local(index, target)
+        }
+    }
+}
+
+fn operand_references_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Copy(place) => place_references_local(place, target),
+        Operand::Move(lid) => *lid == target,
+        _ => false,
+    }
+}
+
+fn rvalue_reads_local(rval: &Rvalue, target: LocalId) -> bool {
+    match rval {
+        Rvalue::StructInit { fields, .. } => fields
+            .iter()
+            .any(|(_, op)| operand_references_local(op, target)),
+        Rvalue::ArrayInit { elems, .. } => {
+            elems.iter().any(|op| operand_references_local(op, target))
+        }
+        Rvalue::ArrayRepeat { value, .. } => operand_references_local(value, target),
+        _ => false,
+    }
+}
+
 fn coalesce_temps(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
     let reads = count_local_reads(func);
     let mut changed = false;
@@ -1573,18 +1607,27 @@ fn coalesce_temps(func: &mut MirFunction, addr_taken: &[bool]) -> bool {
                     && reads[*tmp] == 1
                     && func.locals[*tmp].ty == func.locals[*dst].ty
                     && (is_scalar_type(&func.locals[*dst].ty)
-                        || matches!(rval, Rvalue::ArrayRepeat { .. } | Rvalue::ArrayInit { .. } | Rvalue::StructInit { .. })) =>
+                        || (matches!(
+                            rval,
+                            Rvalue::ArrayRepeat { .. }
+                                | Rvalue::ArrayInit { .. }
+                                | Rvalue::StructInit { .. }
+                        ) && !addr_taken[*dst]
+                            && !rvalue_reads_local(rval, *dst))) =>
                 {
                     true
                 }
                 (
-                    MirStmt::Call { dest: Some(tmp), .. },
+                    MirStmt::Call { dest: Some(tmp), args, .. },
                     MirStmt::Assign(Place::Local(dst), Rvalue::Use(Operand::Copy(Place::Local(src)) | Operand::Move(src))),
                 ) if *tmp == *src
                     && *tmp != *dst
                     && !addr_taken[*tmp]
                     && reads[*tmp] == 1
-                    && func.locals[*tmp].ty == func.locals[*dst].ty =>
+                    && func.locals[*tmp].ty == func.locals[*dst].ty
+                    && (is_scalar_type(&func.locals[*dst].ty)
+                        || (!addr_taken[*dst]
+                            && !args.iter().any(|a| operand_references_local(a, *dst)))) =>
                 {
                     true
                 }
@@ -4326,6 +4369,314 @@ mod tests {
             1,
             "large_fn (>256 stmts) must not be inlined into or gain locals"
         );
+    }
+
+    #[test]
+    fn coalesce_temps_skips_address_taken_and_aliasing_aggregate_calls() {
+        let s_ty = Type::Struct("S".to_string());
+        let ref_s_ty = Type::Ref {
+            mutable: false,
+            inner: Box::new(s_ty.clone()),
+        };
+
+        // Case 1: Address-taken destination `x = rev(&x)` must NOT coalesce.
+        let mut f_ref = mk_simple_fn(
+            "caller_ref",
+            vec![0],
+            s_ty.clone(),
+            vec![
+                mk_local(0, "x", s_ty.clone()),
+                mk_local(1, "p", ref_s_ty),
+                mk_local(2, "_tmp", s_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Ref {
+                            mutable: false,
+                            place: Place::Local(0),
+                        },
+                    ),
+                    MirStmt::Call {
+                        dest: Some(2),
+                        callee: "rev".to_string(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    },
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(2))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_ref);
+        assert!(addr_taken[0]);
+        assert!(
+            !coalesce_temps(&mut f_ref, &addr_taken),
+            "must not coalesce aggregate call into address-taken destination"
+        );
+        assert_eq!(f_ref.blocks[0].stmts.len(), 3);
+
+        // Case 2: By-value self-argument `x = rev_val(x)` must NOT coalesce.
+        let mut f_val = mk_simple_fn(
+            "caller_val",
+            vec![0],
+            s_ty.clone(),
+            vec![
+                mk_local(0, "x", s_ty.clone()),
+                mk_local(1, "_tmp", s_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(1),
+                        callee: "rev_val".to_string(),
+                        args: vec![Operand::Move(0)],
+                    },
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(1))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_val);
+        assert!(
+            !coalesce_temps(&mut f_val, &addr_taken),
+            "must not coalesce aggregate call when destination appears in args"
+        );
+        assert_eq!(f_val.blocks[0].stmts.len(), 2);
+
+        // Case 3: Non-aliasing aggregate call `dst = make(other)` MUST still coalesce.
+        let mut f_ok = mk_simple_fn(
+            "caller_ok",
+            vec![0],
+            s_ty.clone(),
+            vec![
+                mk_local(0, "other", s_ty.clone()),
+                mk_local(1, "dst", s_ty.clone()),
+                mk_local(2, "_tmp", s_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(2),
+                        callee: "make".to_string(),
+                        args: vec![Operand::Copy(Place::Local(0))],
+                    },
+                    MirStmt::Assign(Place::Local(1), Rvalue::Use(Operand::Move(2))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(1))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_ok);
+        assert!(
+            coalesce_temps(&mut f_ok, &addr_taken),
+            "non-aliasing aggregate call should still coalesce"
+        );
+        assert_eq!(f_ok.blocks[0].stmts.len(), 1);
+        assert!(matches!(
+            f_ok.blocks[0].stmts[0],
+            MirStmt::Call { dest: Some(1), .. }
+        ));
+    }
+
+    #[test]
+    fn coalesce_temps_skips_self_referential_aggregate_initializers() {
+        let s_ty = Type::Struct("Pair".to_string());
+        let arr_ty = Type::Array {
+            elem: Box::new(Type::I64),
+            len: 3,
+        };
+
+        // Case 1: Self-referential StructInit `s = Pair { a: s.b, b: s.a }` must NOT coalesce.
+        let mut f_struct = mk_simple_fn(
+            "swap_pair",
+            vec![0],
+            s_ty.clone(),
+            vec![
+                mk_local(0, "s", s_ty.clone()),
+                mk_local(1, "_tmp", s_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::StructInit {
+                            name: "Pair".to_string(),
+                            fields: vec![
+                                (
+                                    "a".to_string(),
+                                    Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(0)),
+                                        struct_name: "Pair".to_string(),
+                                        field: "b".to_string(),
+                                        through_ptr: false,
+                                    }),
+                                ),
+                                (
+                                    "b".to_string(),
+                                    Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(0)),
+                                        struct_name: "Pair".to_string(),
+                                        field: "a".to_string(),
+                                        through_ptr: false,
+                                    }),
+                                ),
+                            ],
+                        },
+                    ),
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(1))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_struct);
+        assert!(
+            !coalesce_temps(&mut f_struct, &addr_taken),
+            "must not coalesce self-referential StructInit"
+        );
+        assert_eq!(f_struct.blocks[0].stmts.len(), 2);
+
+        // Case 2: Self-referential ArrayInit `a = [a[2], a[1], a[0]]` must NOT coalesce.
+        let mut f_arr = mk_simple_fn(
+            "rev_arr",
+            vec![0],
+            arr_ty.clone(),
+            vec![
+                mk_local(0, "a", arr_ty.clone()),
+                mk_local(1, "_tmp", arr_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::ArrayInit {
+                            elems: vec![
+                                Operand::Copy(Place::Index {
+                                    base: Box::new(Place::Local(0)),
+                                    index: Box::new(Operand::ConstInt(2, Type::I64)),
+                                    through_ptr: false,
+                                    array_len: Some(3),
+                                }),
+                                Operand::Copy(Place::Index {
+                                    base: Box::new(Place::Local(0)),
+                                    index: Box::new(Operand::ConstInt(1, Type::I64)),
+                                    through_ptr: false,
+                                    array_len: Some(3),
+                                }),
+                                Operand::Copy(Place::Index {
+                                    base: Box::new(Place::Local(0)),
+                                    index: Box::new(Operand::ConstInt(0, Type::I64)),
+                                    through_ptr: false,
+                                    array_len: Some(3),
+                                }),
+                            ],
+                            elem_ty: Type::I64,
+                        },
+                    ),
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(1))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_arr);
+        assert!(
+            !coalesce_temps(&mut f_arr, &addr_taken),
+            "must not coalesce self-referential ArrayInit"
+        );
+        assert_eq!(f_arr.blocks[0].stmts.len(), 2);
+
+        // Case 3: Self-referential ArrayRepeat `a = [a[1]; 3]` must NOT coalesce.
+        let mut f_rep = mk_simple_fn(
+            "rep_arr",
+            vec![0],
+            arr_ty.clone(),
+            vec![
+                mk_local(0, "a", arr_ty.clone()),
+                mk_local(1, "_tmp", arr_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::ArrayRepeat {
+                            value: Operand::Copy(Place::Index {
+                                base: Box::new(Place::Local(0)),
+                                index: Box::new(Operand::ConstInt(1, Type::I64)),
+                                through_ptr: false,
+                                array_len: Some(3),
+                            }),
+                            len: 3,
+                            elem_ty: Type::I64,
+                        },
+                    ),
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(1))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_rep);
+        assert!(
+            !coalesce_temps(&mut f_rep, &addr_taken),
+            "must not coalesce self-referential ArrayRepeat"
+        );
+        assert_eq!(f_rep.blocks[0].stmts.len(), 2);
+
+        // Case 4: Non-aliasing StructInit `dst = Pair { a: 1, b: 2 }` MUST still coalesce.
+        let mut f_ok = mk_simple_fn(
+            "init_pair",
+            vec![],
+            s_ty.clone(),
+            vec![
+                mk_local(0, "dst", s_ty.clone()),
+                mk_local(1, "_tmp", s_ty.clone()),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::StructInit {
+                            name: "Pair".to_string(),
+                            fields: vec![
+                                ("a".to_string(), Operand::ConstInt(1, Type::I64)),
+                                ("b".to_string(), Operand::ConstInt(2, Type::I64)),
+                            ],
+                        },
+                    ),
+                    MirStmt::Assign(Place::Local(0), Rvalue::Use(Operand::Move(1))),
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        );
+        let addr_taken = compute_addr_taken(&f_ok);
+        assert!(
+            coalesce_temps(&mut f_ok, &addr_taken),
+            "non-aliasing StructInit should still coalesce"
+        );
+        assert_eq!(f_ok.blocks[0].stmts.len(), 1);
+        assert!(matches!(
+            f_ok.blocks[0].stmts[0],
+            MirStmt::Assign(Place::Local(0), Rvalue::StructInit { .. })
+        ));
     }
 }
 

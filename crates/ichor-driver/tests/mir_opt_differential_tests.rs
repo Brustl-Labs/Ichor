@@ -438,3 +438,167 @@ fn o0_vs_o3_binary_float_constant_folding_and_narrow_scalars() {
         }
     }
 }
+
+#[test]
+fn o0_vs_o3_sret_aliasing_and_self_referential_aggregates() {
+    let src = r#"
+        struct Six {
+            a: i64,
+            b: i64,
+            c: i64,
+            d: i64,
+            e: i64,
+            f: i64,
+        }
+
+        struct RevErr {
+            code: i64,
+        }
+
+        enum RevRes {
+            Ok(Six),
+            Err(RevErr),
+        }
+
+        fn rev(s: &Six) -> Six {
+            return Six {
+                a: s.f,
+                b: s.e,
+                c: s.d,
+                d: s.c,
+                e: s.b,
+                f: s.a,
+            };
+        }
+
+        fn rev_val(s: Six) -> Six {
+            return Six {
+                a: s.f,
+                b: s.e,
+                c: s.d,
+                d: s.c,
+                e: s.b,
+                f: s.a,
+            };
+        }
+
+        fn rev_fallible(s: &Six, fail_flag: bool) -> Six fails RevErr {
+            if fail_flag {
+                let err_res = RevRes::Err(RevErr { code: 77 });
+                let _v = err_res?;
+            }
+            return Six {
+                a: s.f,
+                b: s.e,
+                c: s.d,
+                d: s.c,
+                e: s.b,
+                f: s.a,
+            };
+        }
+
+        fn print_six(s: &Six) {
+            println_i64(s.a);
+            println_i64(s.b);
+            println_i64(s.c);
+            println_i64(s.d);
+            println_i64(s.e);
+            println_i64(s.f);
+        }
+
+        fn main() {
+            // 1. Address-taken sret aliasing: x = rev(&x)
+            let mut x = Six { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 };
+            x = rev(&x);
+            assert_eq(x.a, 6);
+            assert_eq(x.f, 1);
+            print_six(&x);
+
+            // 2. By-value sret aliasing: y = rev_val(y)
+            let mut y = Six { a: 10, b: 20, c: 30, d: 40, e: 50, f: 60 };
+            y = rev_val(y);
+            assert_eq(y.a, 60);
+            assert_eq(y.f, 10);
+            print_six(&y);
+
+            // 3. `fails` function returning tagged Result struct into aliased destination
+            let mut z = Six { a: 11, b: 22, c: 33, d: 44, e: 55, f: 66 };
+            z = try {
+                rev_fallible(&z, false)?
+            } catch (_e) {
+                Six { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 }
+            };
+            assert_eq(z.a, 66);
+            assert_eq(z.f, 11);
+            print_six(&z);
+
+            // 4. Indirect aggregate calls through function pointers (by ref and by value)
+            let fp_ref: fn(&Six) -> Six = rev;
+            let mut r1 = Six { a: 2, b: 4, c: 6, d: 8, e: 10, f: 12 };
+            r1 = fp_ref(&r1);
+            assert_eq(r1.a, 12);
+            assert_eq(r1.f, 2);
+            print_six(&r1);
+
+            let fp_val: fn(Six) -> Six = rev_val;
+            let mut r2 = Six { a: 3, b: 6, c: 9, d: 12, e: 15, f: 18 };
+            r2 = fp_val(r2);
+            assert_eq(r2.a, 18);
+            assert_eq(r2.f, 3);
+            print_six(&r2);
+
+            // 5. Self-referential struct initializer
+            let mut s = Six { a: 101, b: 102, c: 103, d: 104, e: 105, f: 106 };
+            s = Six {
+                a: s.f,
+                b: s.e,
+                c: s.d,
+                d: s.c,
+                e: s.b,
+                f: s.a,
+            };
+            assert_eq(s.a, 106);
+            assert_eq(s.f, 101);
+            print_six(&s);
+
+            // 6. Self-referential array initializer and array repeat
+            let mut arr: [i64; 4] = [7, 8, 9, 10];
+            arr = [arr[3], arr[2], arr[1], arr[0]];
+            assert_eq(arr[0], 10);
+            assert_eq(arr[1], 9);
+            assert_eq(arr[2], 8);
+            assert_eq(arr[3], 7);
+            println_i64(arr[0]);
+            println_i64(arr[1]);
+            println_i64(arr[2]);
+            println_i64(arr[3]);
+
+            let mut rep: [i64; 4] = [100, 200, 300, 400];
+            rep = [rep[2]; 4];
+            assert_eq(rep[0], 300);
+            assert_eq(rep[1], 300);
+            assert_eq(rep[2], 300);
+            assert_eq(rep[3], 300);
+            println_i64(rep[0]);
+            println_i64(rep[3]);
+        }
+    "#;
+
+    let expected = [
+        "6", "5", "4", "3", "2", "1",
+        "60", "50", "40", "30", "20", "10",
+        "66", "55", "44", "33", "22", "11",
+        "12", "10", "8", "6", "4", "2",
+        "18", "15", "12", "9", "6", "3",
+        "106", "105", "104", "103", "102", "101",
+        "10", "9", "8", "7",
+        "300", "300",
+        "",
+    ]
+    .join("\n");
+
+    for backend in [Backend::Cranelift, Backend::Llvm, Backend::C] {
+        let out = assert_o0_vs_o3_equal(src, backend, Some(false));
+        assert_eq!(out, expected, "unexpected output on {:?}", backend);
+    }
+}
