@@ -107,6 +107,7 @@ struct IoUringCqe {
     flags: u32,
 }
 
+// SAFETY: Standard POSIX/Linux libc and syscall FFI declarations for zero-dependency I/O benchmark parity.
 extern "C" {
     fn open(pathname: *const i8, flags: i32, ...) -> i32;
     fn unlink(pathname: *const i8) -> i32;
@@ -134,6 +135,7 @@ extern "C" {
 }
 
 fn open_temp_file(tag: u32) -> i32 {
+    // SAFETY: `path` is NUL-terminated and lives across `open` and `unlink`; `getpid` has no preconditions.
     unsafe {
         let pid = getpid();
         let path = format!("/tmp/ichor_rs_uring_bench_{}_{}\0", pid, tag);
@@ -150,6 +152,7 @@ fn bench_uring_file_io(total_bytes: usize, block_size: usize) -> Option<i64> {
     if std::env::var("ICHOR_DISABLE_IO_URING").ok().as_deref() == Some("1") {
         return None;
     }
+    // SAFETY: Linux io_uring setup/enter syscalls, ring mmaps, and ring buffer pointer arithmetic are bounds-checked against kernel-populated `IoUringParams` offsets and cleaned up on every exit path.
     unsafe {
         let mut params = IoUringParams::default();
         let ring_fd = syscall(SYS_IO_URING_SETUP, 128u32, &mut params as *mut IoUringParams) as i32;
@@ -301,6 +304,7 @@ fn bench_uring_file_io(_total_bytes: usize, _block_size: usize) -> Option<i64> {
 }
 
 fn bench_poll_file_io(total_bytes: usize, block_size: usize) -> i64 {
+    // SAFETY: `fd` is checked non-negative, `wbuf`/`rbuf` are valid for `block_size` bytes across `pwrite`/`pread`, and `fd` is closed before returning.
     unsafe {
         let fd = open_temp_file(2);
         if fd < 0 {
@@ -334,6 +338,7 @@ fn bench_poll_file_io(total_bytes: usize, block_size: usize) -> i64 {
 }
 
 fn bench_socket_pingpong(iters: usize, msg_size: usize) -> i64 {
+    // SAFETY: `sv` is a valid 2-element array for `socketpair`, `send`/`recv` stay within `wbuf`/`rbuf` bounds (`sent`/`got < msg_size`), and both descriptors are closed before returning.
     unsafe {
         let mut sv = [0i32; 2];
         if socketpair(AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr()) != 0 {
@@ -381,6 +386,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn bench_splice_and_mmap(total_bytes: usize) -> Result<(i64, i64), i32> {
+    // SAFETY: File descriptors, pipes, `splice` offsets, and the `mmap` mapping of length `total_bytes` are validated before constructing the read-only slice and released on every exit path.
     unsafe {
         let src_fd = open_temp_file(3);
         let dst_fd = open_temp_file(4);

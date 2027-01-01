@@ -859,7 +859,7 @@ static FLAG: i64 = 1;
 type IdAlias = SharedId;
 
 /// Extern C function.
-extern "C" fn ext_ping(x: i64) -> i64;
+extern "C" fn ext_ping(x: i64) -> i64; // SAFETY-REVIEW: test fixture for inspect ExternFn CLI test
 
 /// Wrapper struct.
 struct BoxedId {

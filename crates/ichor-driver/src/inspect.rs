@@ -1807,7 +1807,7 @@ static mut COUNTER: i64 = 0;
 type ItemId = i64;
 
 /// Extern C hook.
-extern "C" fn c_hook(x: i64) -> i64;
+extern "C" fn c_hook(x: i64) -> i64; // SAFETY-REVIEW: test fixture for inspect ExternFn item
 
 /// Main struct.
 struct Widget {
