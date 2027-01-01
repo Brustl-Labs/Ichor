@@ -26,6 +26,108 @@ fn cg_uses_rt_bridge(ast: &Ast) -> bool {
     return false;
 }
 
+fn cg_is_stdlib_h_fn(pool: &ByteBuf, off: i64, len: i64) -> bool {
+    if bb_slice_eq_cstr(pool, off, len, "abs") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "labs") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "llabs") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "div") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "ldiv") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "lldiv") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "atoi") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "atol") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "atoll") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "atof") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtol") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtoll") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtoul") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtoull") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtod") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtof") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtold") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "malloc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "calloc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "realloc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "free") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "abort") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "exit") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "_Exit") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "quick_exit") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "atexit") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "getenv") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "system") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "rand") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "srand") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "qsort") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "bsearch") { return true; }
+    return false;
+}
+
+fn cg_is_string_h_fn(pool: &ByteBuf, off: i64, len: i64) -> bool {
+    if bb_slice_eq_cstr(pool, off, len, "memcpy") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "memmove") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "memset") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "memcmp") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "memchr") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strlen") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strcmp") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strncmp") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strcpy") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strncpy") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strcat") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strncat") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strchr") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strrchr") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strstr") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strspn") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strcspn") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strpbrk") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strtok") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "strerror") { return true; }
+    return false;
+}
+
+fn cg_is_stdio_h_fn(pool: &ByteBuf, off: i64, len: i64) -> bool {
+    if bb_slice_eq_cstr(pool, off, len, "printf") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fprintf") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "sprintf") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "snprintf") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "puts") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fputs") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "putchar") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fputc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "putc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "getchar") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fgetc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "getc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "ungetc") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fgets") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fopen") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "freopen") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fclose") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fflush") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fread") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fwrite") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "fseek") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "ftell") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "rewind") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "feof") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "ferror") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "clearerr") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "remove") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "rename") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "perror") { return true; }
+    return false;
+}
+
+// Returns true if the extern symbol is already declared by the standard C
+// headers (<stdio.h>, <stdlib.h>, <string.h>) unconditionally included above.
+fn cg_is_included_c_stdlib_fn(pool: &ByteBuf, off: i64, len: i64) -> bool {
+    if cg_is_stdlib_h_fn(pool, off, len) { return true; }
+    if cg_is_string_h_fn(pool, off, len) { return true; }
+    if cg_is_stdio_h_fn(pool, off, len) { return true; }
+    return false;
+}
+
 fn cg_emit_mangled_ty(out: &mut ByteBuf, ast: &Ast, ty_id: i64) {
     if ty_id < 0 {
         bb_push_cstr(&mut *out, "i64");
@@ -1011,12 +1113,16 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
         bb_push_cstr(&mut out, "\n");
     }
 
-    // Extern "C" declarations (skip ichor_rt_* already defined by bridge)
+    // Extern C declarations (skip ichor_rt_* already defined by bridge and
+    // C stdlib functions already declared by included <stdio.h>/<stdlib.h>/<string.h>)
     let mut e = 0;
+    let mut emitted_any_extern = false;
     while e < ast.extern_count {
         let noff = ib_get(&ast.externs, e * 5);
         let nlen = ib_get(&ast.externs, e * 5 + 1);
-        if !(needs_rt && bb_starts_with_cstr(&ast.pool, noff, nlen, "ichor_rt_")) {
+        let skip_rt = needs_rt && bb_starts_with_cstr(&ast.pool, noff, nlen, "ichor_rt_");
+        let skip_stdlib = cg_is_included_c_stdlib_fn(&ast.pool, noff, nlen);
+        if !skip_rt && !skip_stdlib {
             let p_start = ib_get(&ast.externs, e * 5 + 2);
             let p_count = ib_get(&ast.externs, e * 5 + 3);
             let ret_ty = ib_get(&ast.externs, e * 5 + 4);
@@ -1037,10 +1143,11 @@ fn codegen_emit_c(ast: &Ast) -> ByteBuf {
                 }
             }
             bb_push_cstr(&mut out, ");\n");
+            emitted_any_extern = true;
         }
         e += 1;
     }
-    if ast.extern_count > 0 {
+    if emitted_any_extern {
         bb_push_cstr(&mut out, "\n");
     }
 
