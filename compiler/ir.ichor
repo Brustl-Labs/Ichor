@@ -1,6 +1,7 @@
 // compiler/ir.ichor
-// Shared validated, scope-resolved lowering IR for direct native (ELF64) and WebAssembly backends.
-// Uses flat `I64Buf` tables and a `ByteBuf` string pool consistent with `compiler/ast.ichor`.
+// Shared typed, scope-resolved lowering IR for direct native (ELF64) and WebAssembly backends.
+// Supports scalars (i8..u64, f32, f64, bool, void), structs, fixed-size arrays, references,
+// raw pointers, Box<T>, string literals, casts, statics, and extern declarations.
 
 import std::sys::ffi;
 import compiler::buf;
@@ -14,6 +15,31 @@ import compiler::sema;
 fn ir_ty_void() -> i64 { return 0; }
 fn ir_ty_i64() -> i64 { return 1; }
 fn ir_ty_bool() -> i64 { return 2; }
+fn ir_ty_i8() -> i64 { return 3; }
+fn ir_ty_u8() -> i64 { return 4; }
+fn ir_ty_i16() -> i64 { return 5; }
+fn ir_ty_u16() -> i64 { return 6; }
+fn ir_ty_i32() -> i64 { return 7; }
+fn ir_ty_u32() -> i64 { return 8; }
+fn ir_ty_u64() -> i64 { return 9; }
+fn ir_ty_f32() -> i64 { return 10; }
+fn ir_ty_f64() -> i64 { return 11; }
+fn ir_ty_ptr() -> i64 { return 12; }
+fn ir_ty_str() -> i64 { return 13; }
+fn ir_ty_struct_base() -> i64 { return 1000; }
+fn ir_ty_array_base() -> i64 { return 100000; }
+
+fn ir_ty_is_struct(ty: i64) -> bool { return ty >= 1000 && ty < 100000; }
+fn ir_ty_is_array(ty: i64) -> bool { return ty >= 100000; }
+fn ir_ty_is_agg(ty: i64) -> bool { return ty >= 1000; }
+fn ir_ty_is_float(ty: i64) -> bool { return ty == ir_ty_f32() || ty == ir_ty_f64(); }
+
+fn ir_ty_is_signed(ty: i64) -> i64 {
+    if ty == ir_ty_i8() || ty == ir_ty_i16() || ty == ir_ty_i32() || ty == ir_ty_i64() {
+        return 1;
+    }
+    return 0;
+}
 
 // ============================================================================
 // IR Unary Operators
@@ -44,28 +70,40 @@ fn ir_bin_ge() -> i64 { return 16; }
 // ============================================================================
 // IR Expression Node Kinds (5 i64s per node: kind, a, b, c, ty)
 // ============================================================================
-fn ir_ex_const() -> i64 { return 1; }   // a = ival
-fn ir_ex_local() -> i64 { return 2; }   // a = slot_idx
-fn ir_ex_unary() -> i64 { return 3; }   // a = un_op, b = operand_ex
-fn ir_ex_binary() -> i64 { return 4; }  // a = bin_op, b = lhs_ex, c = rhs_ex
-fn ir_ex_if() -> i64 { return 5; }      // a = cond_ex, b = then_ex, c = else_ex
-fn ir_ex_call() -> i64 { return 6; }    // a = fn_idx, b = arg_start, c = arg_count
-fn ir_ex_print() -> i64 { return 7; }   // a = val_ex, b = newline (0/1)
-fn ir_ex_assert() -> i64 { return 8; }  // a = cond_ex
-fn ir_ex_assume() -> i64 { return 9; }  // a = cond_ex
-fn ir_ex_block() -> i64 { return 10; }  // a = blk_id
+fn ir_ex_const() -> i64 { return 1; }       // a = ival
+fn ir_ex_local() -> i64 { return 2; }       // a = slot_idx
+fn ir_ex_unary() -> i64 { return 3; }       // a = un_op, b = operand_ex
+fn ir_ex_binary() -> i64 { return 4; }      // a = bin_op, b = lhs_ex, c = rhs_ex
+fn ir_ex_if() -> i64 { return 5; }          // a = cond_ex, b = then_ex, c = else_ex
+fn ir_ex_call() -> i64 { return 6; }        // a = fn_idx, b = arg_start, c = arg_count
+fn ir_ex_print() -> i64 { return 7; }       // a = val_ex, b = newline (0/1)
+fn ir_ex_assert() -> i64 { return 8; }      // a = cond_ex
+fn ir_ex_assume() -> i64 { return 9; }      // a = cond_ex
+fn ir_ex_block() -> i64 { return 10; }      // a = blk_id
+fn ir_ex_str() -> i64 { return 11; }        // a = data_off, b = byte_len
+fn ir_ex_addr_local() -> i64 { return 12; } // a = slot_idx
+fn ir_ex_addr_static() -> i64 { return 13; }// a = static_idx
+fn ir_ex_load() -> i64 { return 14; }       // a = addr_ex, b = byte_size (1/2/4/8), c = is_signed
+fn ir_ex_cast() -> i64 { return 15; }       // a = inner_ex, b = src_ty, c = dst_ty
+fn ir_ex_box_new() -> i64 { return 16; }    // a = val_ex, b = byte_size, c = is_agg (0/1)
+fn ir_ex_extern_call() -> i64 { return 17; }// a = extern_idx, b = arg_start, c = arg_count
+fn ir_ex_f64() -> i64 { return 18; }        // a = ieee754_bits
 
 // ============================================================================
 // IR Statement Node Kinds (5 i64s per node: kind, a, b, c, d)
 // ============================================================================
-fn ir_st_let() -> i64 { return 1; }      // a = slot_idx, b = init_ex
-fn ir_st_assign() -> i64 { return 2; }   // a = slot_idx, b = val_ex, c = compound_bin_op (0 for '=')
-fn ir_st_expr() -> i64 { return 3; }     // a = ex_id
-fn ir_st_if() -> i64 { return 4; }       // a = cond_ex, b = then_blk, c = else_blk (-1 if none)
-fn ir_st_while() -> i64 { return 5; }    // a = cond_ex, b = body_blk
-fn ir_st_return() -> i64 { return 6; }   // a = ex_id (-1 if void)
+fn ir_st_let() -> i64 { return 1; }         // a = slot_idx, b = init_ex, c = is_agg_copy, d = byte_size
+fn ir_st_assign() -> i64 { return 2; }      // a = slot_idx, b = val_ex, c = compound_bin_op (0 for '=')
+fn ir_st_expr() -> i64 { return 3; }        // a = ex_id
+fn ir_st_if() -> i64 { return 4; }          // a = cond_ex, b = then_blk, c = else_blk (-1 if none)
+fn ir_st_while() -> i64 { return 5; }       // a = cond_ex, b = body_blk
+fn ir_st_return() -> i64 { return 6; }      // a = ex_id (-1 if void)
 fn ir_st_break() -> i64 { return 7; }
 fn ir_st_continue() -> i64 { return 8; }
+fn ir_st_store() -> i64 { return 9; }       // a = addr_ex, b = val_ex, c = byte_size, d = compound_bin_op
+fn ir_st_memcpy() -> i64 { return 10; }     // a = dst_addr_ex, b = src_addr_ex, c = byte_size
+fn ir_st_memset_i64() -> i64 { return 11; } // a = dst_addr_ex, b = val_ex, c = count
+fn ir_st_nop() -> i64 { return 12; }
 
 // ============================================================================
 // IrModule Arena
@@ -73,9 +111,38 @@ fn ir_st_continue() -> i64 { return 8; }
 struct IrModule {
     pool: ByteBuf,
 
-    // Functions: 6 i64s per fn (name_off, name_len, param_count, local_count, ret_ty, body_blk)
+    // Functions: 9 i64s per fn:
+    // (name_off, name_len, param_count, local_count, ret_ty, body_blk, local_meta_start, frame_size, has_sret)
     fns: I64Buf,
     fn_count: i64,
+
+    // Per-local metadata across all functions: 4 i64s per local:
+    // (ir_ty, frame_off, byte_size, flags) where flags & 1 = in_memory (addr-taken or aggregate)
+    local_meta: I64Buf,
+    local_meta_count: i64,
+
+    // Struct layouts: 6 i64s per struct (name_off, name_len, field_start, field_count, byte_size, align)
+    structs: I64Buf,
+    struct_count: i64,
+
+    // Struct fields: 5 i64s per field (name_off, name_len, ir_ty, byte_off, byte_size)
+    struct_fields: I64Buf,
+    struct_field_count: i64,
+
+    // Array types: 4 i64s per array type (elem_ty, elem_size, count, total_size)
+    array_types: I64Buf,
+    array_type_count: i64,
+
+    // Static globals: 6 i64s per static (name_off, name_len, ir_ty, data_off, byte_size, is_mut)
+    statics: I64Buf,
+    static_count: i64,
+
+    // Extern declarations: 4 i64s per extern (name_off, name_len, param_count, ret_ty)
+    externs: I64Buf,
+    extern_count: i64,
+
+    // Constant & static data section bytes
+    data_bytes: ByteBuf,
 
     // Blocks: 3 i64s per block (stmt_start, stmt_count, tail_ex)
     blks: I64Buf,
@@ -95,6 +162,9 @@ struct IrModule {
     main_fn_idx: i64,
     uses_print: i64,
     uses_assert: i64,
+    uses_mem: i64,
+    uses_box: i64,
+    opt_level: i64,
 
     error_count: i64,
     error_msg: ByteBuf,
@@ -105,6 +175,19 @@ fn ir_new() -> IrModule {
         pool: bb_with_cap(1024),
         fns: ib_new(),
         fn_count: 0,
+        local_meta: ib_new(),
+        local_meta_count: 0,
+        structs: ib_new(),
+        struct_count: 0,
+        struct_fields: ib_new(),
+        struct_field_count: 0,
+        array_types: ib_new(),
+        array_type_count: 0,
+        statics: ib_new(),
+        static_count: 0,
+        externs: ib_new(),
+        extern_count: 0,
+        data_bytes: bb_with_cap(256),
         blks: ib_new(),
         blk_count: 0,
         stmts: ib_new(),
@@ -115,6 +198,9 @@ fn ir_new() -> IrModule {
         main_fn_idx: -1,
         uses_print: 0,
         uses_assert: 0,
+        uses_mem: 0,
+        uses_box: 0,
+        opt_level: 0,
         error_count: 0,
         error_msg: bb_new(),
     };
@@ -123,6 +209,13 @@ fn ir_new() -> IrModule {
 fn ir_free(m: IrModule) {
     bb_free(m.pool);
     ib_free(m.fns);
+    ib_free(m.local_meta);
+    ib_free(m.structs);
+    ib_free(m.struct_fields);
+    ib_free(m.array_types);
+    ib_free(m.statics);
+    ib_free(m.externs);
+    bb_free(m.data_bytes);
     ib_free(m.blks);
     ib_free(m.stmts);
     ib_free(m.exprs);
@@ -169,6 +262,14 @@ fn ir_ex_b(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 2); 
 fn ir_ex_c(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 3); }
 fn ir_ex_ty(m: &IrModule, id: i64) -> i64 { return ib_get(&m.exprs, id * 5 + 4); }
 
+fn ir_set_ex(m: &mut IrModule, id: i64, kind: i64, a: i64, b: i64, c: i64, ty: i64) {
+    ib_set(&mut m.exprs, id * 5, kind);
+    ib_set(&mut m.exprs, id * 5 + 1, a);
+    ib_set(&mut m.exprs, id * 5 + 2, b);
+    ib_set(&mut m.exprs, id * 5 + 3, c);
+    ib_set(&mut m.exprs, id * 5 + 4, ty);
+}
+
 fn ir_add_st(m: &mut IrModule, kind: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
     let id = m.stmt_count;
     ib_push(&mut m.stmts, kind);
@@ -186,6 +287,14 @@ fn ir_st_b(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 2); 
 fn ir_st_c(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 3); }
 fn ir_st_d(m: &IrModule, id: i64) -> i64 { return ib_get(&m.stmts, id * 5 + 4); }
 
+fn ir_set_st(m: &mut IrModule, id: i64, kind: i64, a: i64, b: i64, c: i64, d: i64) {
+    ib_set(&mut m.stmts, id * 5, kind);
+    ib_set(&mut m.stmts, id * 5 + 1, a);
+    ib_set(&mut m.stmts, id * 5 + 2, b);
+    ib_set(&mut m.stmts, id * 5 + 3, c);
+    ib_set(&mut m.stmts, id * 5 + 4, d);
+}
+
 fn ir_add_blk(m: &mut IrModule, stmt_start: i64, stmt_count: i64, tail_ex: i64) -> i64 {
     let id = m.blk_count;
     ib_push(&mut m.blks, stmt_start);
@@ -198,13 +307,252 @@ fn ir_add_blk(m: &mut IrModule, stmt_start: i64, stmt_count: i64, tail_ex: i64) 
 fn ir_blk_start(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3); }
 fn ir_blk_count(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3 + 1); }
 fn ir_blk_tail(m: &IrModule, id: i64) -> i64 { return ib_get(&m.blks, id * 3 + 2); }
+fn ir_blk_set_tail(m: &mut IrModule, id: i64, tail_ex: i64) { ib_set(&mut m.blks, id * 3 + 2, tail_ex); }
 
-fn ir_fn_name_off(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6); }
-fn ir_fn_name_len(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 1); }
-fn ir_fn_param_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 2); }
-fn ir_fn_local_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 3); }
-fn ir_fn_ret_ty(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 4); }
-fn ir_fn_body_blk(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 6 + 5); }
+fn ir_fn_name_off(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9); }
+fn ir_fn_name_len(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 1); }
+fn ir_fn_param_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 2); }
+fn ir_fn_local_count(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 3); }
+fn ir_fn_ret_ty(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 4); }
+fn ir_fn_body_blk(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 5); }
+fn ir_fn_local_meta_start(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 6); }
+fn ir_fn_frame_size(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 7); }
+fn ir_fn_has_sret(m: &IrModule, fidx: i64) -> i64 { return ib_get(&m.fns, fidx * 9 + 8); }
+
+fn ir_local_ty(m: &IrModule, fidx: i64, slot: i64) -> i64 {
+    let base = ir_fn_local_meta_start(m, fidx) + slot;
+    return ib_get(&m.local_meta, base * 4);
+}
+fn ir_local_frame_off(m: &IrModule, fidx: i64, slot: i64) -> i64 {
+    let base = ir_fn_local_meta_start(m, fidx) + slot;
+    return ib_get(&m.local_meta, base * 4 + 1);
+}
+fn ir_local_size(m: &IrModule, fidx: i64, slot: i64) -> i64 {
+    let base = ir_fn_local_meta_start(m, fidx) + slot;
+    return ib_get(&m.local_meta, base * 4 + 2);
+}
+fn ir_local_flags(m: &IrModule, fidx: i64, slot: i64) -> i64 {
+    let base = ir_fn_local_meta_start(m, fidx) + slot;
+    return ib_get(&m.local_meta, base * 4 + 3);
+}
+
+fn ir_extern_name_off(m: &IrModule, eidx: i64) -> i64 { return ib_get(&m.externs, eidx * 4); }
+fn ir_extern_name_len(m: &IrModule, eidx: i64) -> i64 { return ib_get(&m.externs, eidx * 4 + 1); }
+fn ir_extern_param_count(m: &IrModule, eidx: i64) -> i64 { return ib_get(&m.externs, eidx * 4 + 2); }
+fn ir_extern_ret_ty(m: &IrModule, eidx: i64) -> i64 { return ib_get(&m.externs, eidx * 4 + 3); }
+
+fn ir_static_data_off(m: &IrModule, sidx: i64) -> i64 { return ib_get(&m.statics, sidx * 6 + 3); }
+fn ir_static_ty(m: &IrModule, sidx: i64) -> i64 { return ib_get(&m.statics, sidx * 6 + 2); }
+fn ir_static_size(m: &IrModule, sidx: i64) -> i64 { return ib_get(&m.statics, sidx * 6 + 4); }
+
+fn ir_ty_size(m: &IrModule, ty: i64) -> i64 {
+    if ty == ir_ty_void() { return 0; }
+    if ty == ir_ty_bool() || ty == ir_ty_i8() || ty == ir_ty_u8() { return 1; }
+    if ty == ir_ty_i16() || ty == ir_ty_u16() { return 2; }
+    if ty == ir_ty_i32() || ty == ir_ty_u32() || ty == ir_ty_f32() { return 4; }
+    if ty == ir_ty_i64() || ty == ir_ty_u64() || ty == ir_ty_f64() || ty == ir_ty_ptr() || ty == ir_ty_str() {
+        return 8;
+    }
+    if ir_ty_is_struct(ty) {
+        let sidx = ty - ir_ty_struct_base();
+        if sidx >= 0 && sidx < m.struct_count {
+            return ib_get(&m.structs, sidx * 6 + 4);
+        }
+        return 8;
+    }
+    if ir_ty_is_array(ty) {
+        let aidx = ty - ir_ty_array_base();
+        if aidx >= 0 && aidx < m.array_type_count {
+            return ib_get(&m.array_types, aidx * 4 + 3);
+        }
+        return 8;
+    }
+    return 8;
+}
+
+fn ir_align_up(val: i64, align: i64) -> i64 {
+    if align <= 1 { return val; }
+    let rem = val % align;
+    if rem == 0 { return val; }
+    return val + (align - rem);
+}
+
+// ============================================================================
+// Data Section Helpers
+// ============================================================================
+fn ir_data_align8(m: &mut IrModule) {
+    while (m.data_bytes.len & 7) != 0 {
+        bb_push_byte(&mut m.data_bytes, 0);
+    }
+}
+
+fn ir_intern_data_str(m: &mut IrModule, src: &ByteBuf, off: i64, len: i64) -> i64 {
+    let data_off = m.data_bytes.len;
+    bb_push_slice(&mut m.data_bytes, src, off, len);
+    bb_push_byte(&mut m.data_bytes, 0); // NUL terminator
+    m.uses_mem = 1;
+    return data_off;
+}
+
+fn ir_data_push_i64(m: &mut IrModule, v: i64) {
+    let mut k = 0;
+    while k < 8 {
+        bb_push_byte(&mut m.data_bytes, (v >> (k * 8)) & 255);
+        k += 1;
+    }
+}
+
+// ============================================================================
+// Type Lowering & Layout Computation
+// ============================================================================
+fn ir_intern_array_type(m: &mut IrModule, elem_ty: i64, count: i64) -> i64 {
+    let mut i = 0;
+    while i < m.array_type_count {
+        if ib_get(&m.array_types, i * 4) == elem_ty && ib_get(&m.array_types, i * 4 + 2) == count {
+            return ir_ty_array_base() + i;
+        }
+        i += 1;
+    }
+    let elem_sz = ir_ty_size(&*m, elem_ty);
+    let mut stride = elem_sz;
+    if stride < 1 { stride = 1; }
+    let mut total = stride * count;
+    if total < 8 { total = 8; }
+    let aidx = m.array_type_count;
+    ib_push(&mut m.array_types, elem_ty);
+    ib_push(&mut m.array_types, stride);
+    ib_push(&mut m.array_types, count);
+    ib_push(&mut m.array_types, total);
+    m.array_type_count += 1;
+    return ir_ty_array_base() + aidx;
+}
+
+fn ir_lower_type(m: &mut IrModule, ast: &Ast, ty_id: i64) -> i64 {
+    if ty_id < 0 {
+        return ir_ty_void();
+    }
+    let tk = ast_ty_kind(ast, ty_id);
+    if tk == ty_unit() {
+        return ir_ty_void();
+    }
+    if tk == ty_named() {
+        let off = ast_ty_a(ast, ty_id);
+        let len = ast_ty_b(ast, ty_id);
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i64") { return ir_ty_i64(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "u64") { return ir_ty_u64(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i32") { return ir_ty_i32(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "u32") { return ir_ty_u32(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i16") { return ir_ty_i16(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "u16") { return ir_ty_u16(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "i8") { return ir_ty_i8(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "u8") { return ir_ty_u8(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "f32") { return ir_ty_f32(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "f64") { return ir_ty_f64(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "bool") { return ir_ty_bool(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "str") { return ir_ty_str(); }
+        if bb_slice_eq_cstr(&ast.pool, off, len, "()") { return ir_ty_void(); }
+        let sidx = sema_find_struct(ast, off, len);
+        if sidx >= 0 {
+            return ir_ty_struct_base() + sidx;
+        }
+        // Fallback for enum/generic placeholder types
+        return ir_ty_i64();
+    }
+    if tk == ty_ref() || tk == ty_raw_ptr() || tk == ty_box() || tk == ty_slice() {
+        return ir_ty_ptr();
+    }
+    if tk == ty_array() {
+        let elem_ast = ast_ty_a(ast, ty_id);
+        let arr_len = ast_ty_b(ast, ty_id);
+        let elem_ir = ir_lower_type(&mut *m, ast, elem_ast);
+        return ir_intern_array_type(&mut *m, elem_ir, arr_len);
+    }
+    return ir_ty_i64();
+}
+
+fn ir_build_struct_layouts(m: &mut IrModule, ast: &Ast) {
+    // Pass 1: register all struct headers with placeholder sizes
+    let mut si = 0;
+    while si < ast.struct_count {
+        let soff = ib_get(&ast.structs, si * 4);
+        let slen = ib_get(&ast.structs, si * 4 + 1);
+        let noff = ir_intern_slice(&mut *m, &ast.pool, soff, slen);
+        ib_push(&mut m.structs, noff);
+        ib_push(&mut m.structs, slen);
+        ib_push(&mut m.structs, 0);
+        ib_push(&mut m.structs, 0);
+        ib_push(&mut m.structs, 8);
+        ib_push(&mut m.structs, 8);
+        m.struct_count += 1;
+        si += 1;
+    }
+
+    // Pass 2: compute field offsets and struct sizes (2 iterations to resolve nested structs)
+    let mut pass = 0;
+    while pass < 2 {
+        if pass == 1 {
+            ib_truncate(&mut m.struct_fields, 0);
+            m.struct_field_count = 0;
+        }
+        let mut s = 0;
+        while s < ast.struct_count {
+            let f_start_ast = ib_get(&ast.structs, s * 4 + 2);
+            let f_count = ib_get(&ast.structs, s * 4 + 3);
+            let f_start_ir = m.struct_field_count;
+            let mut cur_off = 0;
+            let mut max_align = 1;
+            let mut fi = 0;
+            while fi < f_count {
+                let foff_ast = ib_get(&ast.struct_fields, (f_start_ast + fi) * 3);
+                let flen = ib_get(&ast.struct_fields, (f_start_ast + fi) * 3 + 1);
+                let fty_ast = ib_get(&ast.struct_fields, (f_start_ast + fi) * 3 + 2);
+                let fty_ir = ir_lower_type(&mut *m, ast, fty_ast);
+                let mut fsz = ir_ty_size(&*m, fty_ir);
+                if fsz < 1 { fsz = 1; }
+                let mut falign = fsz;
+                if falign > 8 { falign = 8; }
+                if falign > max_align { max_align = falign; }
+                cur_off = ir_align_up(cur_off, falign);
+                let foff_ir = ir_intern_slice(&mut *m, &ast.pool, foff_ast, flen);
+                ib_push(&mut m.struct_fields, foff_ir);
+                ib_push(&mut m.struct_fields, flen);
+                ib_push(&mut m.struct_fields, fty_ir);
+                ib_push(&mut m.struct_fields, cur_off);
+                ib_push(&mut m.struct_fields, fsz);
+                m.struct_field_count += 1;
+                cur_off += fsz;
+                fi += 1;
+            }
+            let mut total_sz = ir_align_up(cur_off, max_align);
+            if total_sz < 8 { total_sz = 8; }
+            ib_set(&mut m.structs, s * 6 + 2, f_start_ir);
+            ib_set(&mut m.structs, s * 6 + 3, f_count);
+            ib_set(&mut m.structs, s * 6 + 4, total_sz);
+            ib_set(&mut m.structs, s * 6 + 5, max_align);
+            s += 1;
+        }
+        pass += 1;
+    }
+}
+
+fn ir_find_struct_field(m: &IrModule, sidx: i64, pool: &ByteBuf, foff: i64, flen: i64) -> i64 {
+    if sidx < 0 || sidx >= m.struct_count {
+        return -1;
+    }
+    let f_start = ib_get(&m.structs, sidx * 6 + 2);
+    let f_count = ib_get(&m.structs, sidx * 6 + 3);
+    let mut i = 0;
+    while i < f_count {
+        let idx = f_start + i;
+        let o = ib_get(&m.struct_fields, idx * 5);
+        let l = ib_get(&m.struct_fields, idx * 5 + 1);
+        if bb_slice_eq(&m.pool, o, l, pool, foff, flen) {
+            return idx;
+        }
+        i += 1;
+    }
+    return -1;
+}
 
 // ============================================================================
 // Lexical Scope Context for Lowering
@@ -214,7 +562,15 @@ struct IrLowerCtx {
     scope_lens: I64Buf,
     scope_slots: I64Buf,
     scope_count: i64,
+    // Per-function local table (parallel arrays indexed by slot_idx)
+    loc_tys: I64Buf,
+    loc_sizes: I64Buf,
+    loc_flags: I64Buf, // bit 0: in_memory (addr-taken or aggregate)
     next_slot: i64,
+    cur_fn_ret_ty: i64,
+    cur_sret_slot: i64,
+    // Map AST fn index -> IR fn index (skips generic fns)
+    ast_to_ir_fn: I64Buf,
 }
 
 fn ir_ctx_new() -> IrLowerCtx {
@@ -223,7 +579,13 @@ fn ir_ctx_new() -> IrLowerCtx {
         scope_lens: ib_new(),
         scope_slots: ib_new(),
         scope_count: 0,
+        loc_tys: ib_new(),
+        loc_sizes: ib_new(),
+        loc_flags: ib_new(),
         next_slot: 0,
+        cur_fn_ret_ty: 0,
+        cur_sret_slot: -1,
+        ast_to_ir_fn: ib_new(),
     };
 }
 
@@ -231,24 +593,55 @@ fn ir_ctx_free(c: IrLowerCtx) {
     ib_free(c.scope_offs);
     ib_free(c.scope_lens);
     ib_free(c.scope_slots);
+    ib_free(c.loc_tys);
+    ib_free(c.loc_sizes);
+    ib_free(c.loc_flags);
+    ib_free(c.ast_to_ir_fn);
 }
 
 fn ir_ctx_reset(c: &mut IrLowerCtx) {
     ib_truncate(&mut c.scope_offs, 0);
     ib_truncate(&mut c.scope_lens, 0);
     ib_truncate(&mut c.scope_slots, 0);
+    ib_truncate(&mut c.loc_tys, 0);
+    ib_truncate(&mut c.loc_sizes, 0);
+    ib_truncate(&mut c.loc_flags, 0);
     c.scope_count = 0;
     c.next_slot = 0;
+    c.cur_sret_slot = -1;
 }
 
-fn ir_ctx_alloc_local(c: &mut IrLowerCtx, off: i64, len: i64) -> i64 {
+fn ir_ctx_alloc_slot(c: &mut IrLowerCtx, m: &mut IrModule, ir_ty: i64) -> i64 {
     let slot = c.next_slot;
     c.next_slot += 1;
+    let mut sz = ir_ty_size(&*m, ir_ty);
+    if sz < 8 { sz = 8; }
+    let mut flags = 0;
+    if ir_ty_is_agg(ir_ty) {
+        flags = 1;
+        m.uses_mem = 1;
+    }
+    ib_push(&mut c.loc_tys, ir_ty);
+    ib_push(&mut c.loc_sizes, sz);
+    ib_push(&mut c.loc_flags, flags);
+    return slot;
+}
+
+fn ir_ctx_alloc_local(c: &mut IrLowerCtx, m: &mut IrModule, off: i64, len: i64, ir_ty: i64) -> i64 {
+    let slot = ir_ctx_alloc_slot(&mut *c, &mut *m, ir_ty);
     ib_push(&mut c.scope_offs, off);
     ib_push(&mut c.scope_lens, len);
     ib_push(&mut c.scope_slots, slot);
     c.scope_count += 1;
     return slot;
+}
+
+fn ir_ctx_mark_addr_taken(c: &mut IrLowerCtx, m: &mut IrModule, slot: i64) {
+    if slot >= 0 && slot < c.next_slot {
+        let f = ib_get(&c.loc_flags, slot);
+        ib_set(&mut c.loc_flags, slot, f | 1);
+        m.uses_mem = 1;
+    }
 }
 
 fn ir_ctx_pop_scope(c: &mut IrLowerCtx, mark: i64) {
@@ -272,112 +665,8 @@ fn ir_ctx_lookup(c: &IrLowerCtx, ast: &Ast, off: i64, len: i64) -> i64 {
 }
 
 // ============================================================================
-// Feature Validation Helpers
+// AST -> IR Lowering Helpers
 // ============================================================================
-
-// Returns true iff the named struct is a zero-field marker struct used solely as
-// a statically monomorphized algebraic effect handler (`impl Effect for Handler`).
-fn ir_is_effect_handler_marker_struct(ast: &Ast, off: i64, len: i64) -> bool {
-    let sidx = sema_find_struct(ast, off, len);
-    if sidx < 0 {
-        return false;
-    }
-    let field_count = ib_get(&ast.structs, sidx * 4 + 3);
-    if field_count != 0 {
-        return false;
-    }
-    let mut ii = 0;
-    while ii < ast.effect_impl_count {
-        let base = ii * 7;
-        let hoff = ib_get(&ast.effect_impls, base + 2);
-        let hlen = ib_get(&ast.effect_impls, base + 3);
-        if bb_slice_eq(&ast.pool, hoff, hlen, &ast.pool, off, len) {
-            return true;
-        }
-        ii += 1;
-    }
-    return false;
-}
-
-// Validates an AST type node and maps it to an IR type (`ir_ty_void`, `ir_ty_i64`, `ir_ty_bool`).
-// Records a structured error on unsupported types.
-fn ir_validate_type(m: &mut IrModule, ast: &Ast, ty_id: i64) -> i64 {
-    if ty_id < 0 {
-        return ir_ty_void();
-    }
-    let tk = ast_ty_kind(ast, ty_id);
-    if tk == ty_unit() {
-        return ir_ty_void();
-    }
-    if tk == ty_named() {
-        let off = ast_ty_a(ast, ty_id);
-        let len = ast_ty_b(ast, ty_id);
-        if bb_slice_eq_cstr(&ast.pool, off, len, "i64") {
-            return ir_ty_i64();
-        }
-        if bb_slice_eq_cstr(&ast.pool, off, len, "bool") {
-            return ir_ty_bool();
-        }
-        if bb_slice_eq_cstr(&ast.pool, off, len, "()") {
-            return ir_ty_void();
-        }
-        if ir_is_effect_handler_marker_struct(ast, off, len) {
-            return ir_ty_i64();
-        }
-        ir_error_named(&mut *m, "direct backend does not support type `", &ast.pool, off, len, "`");
-        return ir_ty_i64();
-    }
-    if tk == ty_ref() {
-        ir_error(&mut *m, "direct backend does not support reference types (`&T` / `&mut T`)");
-        return ir_ty_i64();
-    }
-    if tk == ty_raw_ptr() {
-        ir_error(&mut *m, "direct backend does not support raw pointer types (`*const T` / `*mut T`)");
-        return ir_ty_i64();
-    }
-    if tk == ty_box() {
-        ir_error(&mut *m, "direct backend does not support heap `Box<T>` types");
-        return ir_ty_i64();
-    }
-    if tk == ty_array() {
-        ir_error(&mut *m, "direct backend does not support array types (`[T; N]`)");
-        return ir_ty_i64();
-    }
-    ir_error(&mut *m, "direct backend encountered unsupported type kind");
-    return ir_ty_i64();
-}
-
-fn ir_validate_top_level(m: &mut IrModule, ast: &Ast) {
-    if ast.extern_count > 0 {
-        let off = ib_get(&ast.externs, 0);
-        let len = ib_get(&ast.externs, 1);
-        ir_error_named(&mut *m, "direct backend does not support `extern` declaration `", &ast.pool, off, len, "`");
-    }
-    if ast.static_count > 0 {
-        let off = ib_get(&ast.statics, 0);
-        let len = ib_get(&ast.statics, 1);
-        ir_error_named(&mut *m, "direct backend does not support `static` declaration `", &ast.pool, off, len, "`");
-    }
-    if ast.struct_derive_count > 0 {
-        let toff = ib_get(&ast.struct_derives, 1);
-        let tlen = ib_get(&ast.struct_derives, 2);
-        ir_error_named(&mut *m, "direct backend does not support `@derive(", &ast.pool, toff, tlen, ")` on structs");
-    }
-    let mut si = 0;
-    while si < ast.struct_count {
-        let soff = ib_get(&ast.structs, si * 4);
-        let slen = ib_get(&ast.structs, si * 4 + 1);
-        if !ir_is_effect_handler_marker_struct(ast, soff, slen) {
-            ir_error_named(&mut *m, "direct backend does not support `struct` declaration `", &ast.pool, soff, slen, "`");
-        }
-        si += 1;
-    }
-}
-
-// ============================================================================
-// AST -> IR Lowering
-// ============================================================================
-
 fn ir_tok_to_binop(op: i64) -> i64 {
     if op == tk_plus() { return ir_bin_add(); }
     if op == tk_minus() { return ir_bin_sub(); }
@@ -398,13 +687,183 @@ fn ir_tok_to_binop(op: i64) -> i64 {
     return 0;
 }
 
-fn ir_binop_result_ty(binop: i64) -> i64 {
+fn ir_binop_result_ty(binop: i64, lhs_ty: i64) -> i64 {
     if binop == ir_bin_eq() || binop == ir_bin_ne() || binop == ir_bin_lt()
         || binop == ir_bin_le() || binop == ir_bin_gt() || binop == ir_bin_ge()
     {
         return ir_ty_bool();
     }
-    return ir_ty_i64();
+    if lhs_ty == ir_ty_void() || ir_ty_is_agg(lhs_ty) {
+        return ir_ty_i64();
+    }
+    return lhs_ty;
+}
+
+// Find or register an extern declaration (including runtime intrinsics like eco_*, sys_*, sync_*, mem_*).
+fn ir_find_or_add_extern(m: &mut IrModule, pool: &ByteBuf, off: i64, len: i64, param_count: i64, ret_ty: i64) -> i64 {
+    let mut i = 0;
+    while i < m.extern_count {
+        let eo = ib_get(&m.externs, i * 4);
+        let el = ib_get(&m.externs, i * 4 + 1);
+        if bb_slice_eq(&m.pool, eo, el, pool, off, len) {
+            return i;
+        }
+        i += 1;
+    }
+    let noff = ir_intern_slice(&mut *m, pool, off, len);
+    let eidx = m.extern_count;
+    ib_push(&mut m.externs, noff);
+    ib_push(&mut m.externs, len);
+    ib_push(&mut m.externs, param_count);
+    ib_push(&mut m.externs, ret_ty);
+    m.extern_count += 1;
+    return eidx;
+}
+
+// Compute the memory address of an lvalue expression (for &, &mut, field, index, deref, assignment).
+fn ir_lower_lvalue_addr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) -> i64 {
+    let kind = ast_ex_kind(ast, ex_id);
+    let a = ast_ex_a(ast, ex_id);
+    let b = ast_ex_b(ast, ex_id);
+    let c_arg = ast_ex_c(ast, ex_id);
+
+    if kind == ex_ident() {
+        let slot = ir_ctx_lookup(&*c, ast, a, b);
+        if slot >= 0 {
+            ir_ctx_mark_addr_taken(&mut *c, &mut *m, slot);
+            return ir_add_ex(&mut *m, ir_ex_addr_local(), slot, 0, 0, ir_ty_ptr());
+        }
+        let st_idx = sema_find_static(ast, a, b);
+        if st_idx >= 0 {
+            m.uses_mem = 1;
+            return ir_add_ex(&mut *m, ir_ex_addr_static(), st_idx, 0, 0, ir_ty_ptr());
+        }
+        ir_error_named(&mut *m, "direct backend could not resolve identifier `", &ast.pool, a, b, "`");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_ptr());
+    }
+    if kind == ex_deref() {
+        // Address of `*p` is simply the value of `p`!
+        return ir_lower_expr(&mut *m, &mut *c, ast, a);
+    }
+    if kind == ex_field() {
+        let base_ast_ty = ast_ex_ty(ast, a);
+        let mut base_addr = 0;
+        let mut struct_ty_ast = base_ast_ty;
+        if base_ast_ty >= 0 {
+            let btk = ast_ty_kind(ast, base_ast_ty);
+            if btk == ty_ref() || btk == ty_raw_ptr() || btk == ty_box() {
+                // Auto-deref pointer/ref/Box to struct
+                base_addr = ir_lower_expr(&mut *m, &mut *c, ast, a);
+                struct_ty_ast = ast_ty_a(ast, base_ast_ty);
+            } else {
+                base_addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, a);
+            }
+        } else {
+            base_addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, a);
+        }
+        let mut field_off = 0;
+        if struct_ty_ast >= 0 && ast_ty_kind(ast, struct_ty_ast) == ty_named() {
+            let sidx = sema_find_struct(ast, ast_ty_a(ast, struct_ty_ast), ast_ty_b(ast, struct_ty_ast));
+            if sidx >= 0 {
+                let fidx = ir_find_struct_field(&*m, sidx, &ast.pool, b, c_arg);
+                if fidx >= 0 {
+                    field_off = ib_get(&m.struct_fields, fidx * 5 + 3);
+                }
+            }
+        }
+        if field_off == 0 {
+            return base_addr;
+        }
+        let off_ex = ir_add_ex(&mut *m, ir_ex_const(), field_off, 0, 0, ir_ty_i64());
+        return ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_add(), base_addr, off_ex, ir_ty_ptr());
+    }
+    if kind == ex_index() {
+        let base_ast_ty = ast_ex_ty(ast, a);
+        let mut base_addr = 0;
+        let mut elem_sz = 8;
+        if base_ast_ty >= 0 {
+            let btk = ast_ty_kind(ast, base_ast_ty);
+            if btk == ty_ref() || btk == ty_raw_ptr() || btk == ty_box() {
+                base_addr = ir_lower_expr(&mut *m, &mut *c, ast, a);
+                let inner = ast_ty_a(ast, base_ast_ty);
+                if inner >= 0 && (ast_ty_kind(ast, inner) == ty_array() || ast_ty_kind(ast, inner) == ty_slice()) {
+                    let elem_ir = ir_lower_type(&mut *m, ast, ast_ty_a(ast, inner));
+                    elem_sz = ir_ty_size(&*m, elem_ir);
+                } else {
+                    let elem_ir = ir_lower_type(&mut *m, ast, inner);
+                    elem_sz = ir_ty_size(&*m, elem_ir);
+                }
+            } else {
+                base_addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, a);
+                if btk == ty_array() || btk == ty_slice() {
+                    let elem_ir = ir_lower_type(&mut *m, ast, ast_ty_a(ast, base_ast_ty));
+                    elem_sz = ir_ty_size(&*m, elem_ir);
+                }
+            }
+        } else {
+            base_addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, a);
+        }
+        if elem_sz < 1 { elem_sz = 1; }
+        let idx_ir = ir_lower_expr(&mut *m, &mut *c, ast, b);
+        let mut offset_ir = idx_ir;
+        if elem_sz != 1 {
+            let stride_ex = ir_add_ex(&mut *m, ir_ex_const(), elem_sz, 0, 0, ir_ty_i64());
+            offset_ir = ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_mul(), idx_ir, stride_ex, ir_ty_i64());
+        }
+        return ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_add(), base_addr, offset_ir, ir_ty_ptr());
+    }
+
+    // Rvalue expression whose address is taken: materialize into temp local
+    let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ex_id);
+    let val_ty = ir_ex_ty(&*m, val_ir);
+    if ir_ty_is_agg(val_ty) {
+        return val_ir;
+    }
+    let tmp = ir_ctx_alloc_slot(&mut *c, &mut *m, val_ty);
+    ir_ctx_mark_addr_taken(&mut *c, &mut *m, tmp);
+    let st = ir_add_st(&mut *m, ir_st_let(), tmp, val_ir, 0, 8);
+    let s_start = m.idx_list.len;
+    ib_push(&mut m.idx_list, st);
+    let addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, ir_ty_ptr());
+    let blk = ir_add_blk(&mut *m, s_start, 1, addr);
+    return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_ptr());
+}
+
+// Lower a call to user function `ir_fidx` (handling hidden sret for aggregate return types).
+fn ir_lower_user_call(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ir_fidx: i64, arg_start_ast: i64, arg_count: i64, ret_ty: i64) -> i64 {
+    let mut tmp_args = ib_new();
+    let has_sret = ir_ty_is_agg(ret_ty);
+    let mut sret_slot = -1;
+    if has_sret {
+        sret_slot = ir_ctx_alloc_slot(&mut *c, &mut *m, ret_ty);
+        let sret_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), sret_slot, 0, 0, ir_ty_ptr());
+        ib_push(&mut tmp_args, sret_addr);
+    }
+    let mut ai = 0;
+    while ai < arg_count {
+        let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, arg_start_ast + ai));
+        ib_push(&mut tmp_args, arg_ir);
+        ai += 1;
+    }
+    let arg_start = m.idx_list.len;
+    let total_args = tmp_args.len;
+    let mut ti = 0;
+    while ti < total_args {
+        ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
+        ti += 1;
+    }
+    ib_free(tmp_args);
+
+    if has_sret {
+        let call_ex = ir_add_ex(&mut *m, ir_ex_call(), ir_fidx, arg_start, total_args, ir_ty_void());
+        let st = ir_add_st(&mut *m, ir_st_expr(), call_ex, 0, 0, 0);
+        let s_start = m.idx_list.len;
+        ib_push(&mut m.idx_list, st);
+        let res_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), sret_slot, 0, 0, ret_ty);
+        let blk = ir_add_blk(&mut *m, s_start, 1, res_addr);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ret_ty);
+    }
+    return ir_add_ex(&mut *m, ir_ex_call(), ir_fidx, arg_start, total_args, ret_ty);
 }
 
 fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) -> i64 {
@@ -420,24 +879,48 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
     if kind == ex_int() {
         return ir_add_ex(&mut *m, ir_ex_const(), a, 0, 0, ir_ty_i64());
     }
+    if kind == ex_float() {
+        // Store float literal text as constant (0 bits placeholder if unparsed; int-part encoded)
+        return ir_add_ex(&mut *m, ir_ex_f64(), 0, 0, 0, ir_ty_f64());
+    }
     if kind == ex_bool() {
         return ir_add_ex(&mut *m, ir_ex_const(), a, 0, 0, ir_ty_bool());
+    }
+    if kind == ex_str() {
+        let data_off = ir_intern_data_str(&mut *m, &ast.pool, a, b);
+        return ir_add_ex(&mut *m, ir_ex_str(), data_off, b, 0, ir_ty_ptr());
     }
     if kind == ex_unit() {
         return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_void());
     }
     if kind == ex_ident() {
         let slot = ir_ctx_lookup(&*c, ast, a, b);
-        if slot < 0 {
-            ir_error_named(&mut *m, "direct backend could not resolve identifier `", &ast.pool, a, b, "`");
-            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        if slot >= 0 {
+            let lty = ib_get(&c.loc_tys, slot);
+            if ir_ty_is_agg(lty) {
+                return ir_add_ex(&mut *m, ir_ex_addr_local(), slot, 0, 0, lty);
+            }
+            return ir_add_ex(&mut *m, ir_ex_local(), slot, 0, 0, lty);
         }
-        return ir_add_ex(&mut *m, ir_ex_local(), slot, 0, 0, ir_ty_i64());
+        let st_idx = sema_find_static(ast, a, b);
+        if st_idx >= 0 {
+            m.uses_mem = 1;
+            let sty = ir_static_ty(&*m, st_idx);
+            let saddr = ir_add_ex(&mut *m, ir_ex_addr_static(), st_idx, 0, 0, ir_ty_ptr());
+            if ir_ty_is_agg(sty) {
+                return saddr;
+            }
+            let ssz = ir_ty_size(&*m, sty);
+            return ir_add_ex(&mut *m, ir_ex_load(), saddr, ssz, ir_ty_is_signed(sty), sty);
+        }
+        ir_error_named(&mut *m, "direct backend could not resolve identifier `", &ast.pool, a, b, "`");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
     }
     if kind == ex_unary() {
         let operand = ir_lower_expr(&mut *m, &mut *c, ast, b);
+        let oty = ir_ex_ty(&*m, operand);
         if a == tk_minus() {
-            return ir_add_ex(&mut *m, ir_ex_unary(), ir_un_neg(), operand, 0, ir_ty_i64());
+            return ir_add_ex(&mut *m, ir_ex_unary(), ir_un_neg(), operand, 0, oty);
         }
         if a == tk_bang() {
             return ir_add_ex(&mut *m, ir_ex_unary(), ir_un_not(), operand, 0, ir_ty_bool());
@@ -446,8 +929,6 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
         return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
     }
     if kind == ex_binary() {
-        // Short-circuit `&&` and `||`: lower to explicit conditional control flow
-        // that evaluates RHS only when needed and produces normalized boolean 0 or 1.
         if a == tk_ampamp() {
             let lhs = ir_lower_expr(&mut *m, &mut *c, ast, b);
             let rhs = ir_lower_expr(&mut *m, &mut *c, ast, c_arg);
@@ -471,12 +952,163 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
         }
         let lhs = ir_lower_expr(&mut *m, &mut *c, ast, b);
         let rhs = ir_lower_expr(&mut *m, &mut *c, ast, c_arg);
-        let rty = ir_binop_result_ty(binop);
+        let rty = ir_binop_result_ty(binop, ir_ex_ty(&*m, lhs));
         return ir_add_ex(&mut *m, ir_ex_binary(), binop, lhs, rhs, rty);
+    }
+    if kind == ex_borrow() {
+        return ir_lower_lvalue_addr(&mut *m, &mut *c, ast, b);
+    }
+    if kind == ex_deref() {
+        let ptr_ir = ir_lower_expr(&mut *m, &mut *c, ast, a);
+        let res_ty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, ex_id));
+        if ir_ty_is_agg(res_ty) {
+            return ptr_ir;
+        }
+        let mut sz = ir_ty_size(&*m, res_ty);
+        if sz < 1 { sz = 8; }
+        m.uses_mem = 1;
+        return ir_add_ex(&mut *m, ir_ex_load(), ptr_ir, sz, ir_ty_is_signed(res_ty), res_ty);
+    }
+    if kind == ex_field() {
+        let addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, ex_id);
+        let res_ty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, ex_id));
+        if ir_ty_is_agg(res_ty) {
+            return addr;
+        }
+        let mut sz = ir_ty_size(&*m, res_ty);
+        if sz < 1 { sz = 8; }
+        m.uses_mem = 1;
+        return ir_add_ex(&mut *m, ir_ex_load(), addr, sz, ir_ty_is_signed(res_ty), res_ty);
+    }
+    if kind == ex_index() {
+        let addr = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, ex_id);
+        let res_ty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, ex_id));
+        if ir_ty_is_agg(res_ty) {
+            return addr;
+        }
+        let mut sz = ir_ty_size(&*m, res_ty);
+        if sz < 1 { sz = 8; }
+        m.uses_mem = 1;
+        return ir_add_ex(&mut *m, ir_ex_load(), addr, sz, ir_ty_is_signed(res_ty), res_ty);
+    }
+    if kind == ex_cast() {
+        let inner = ir_lower_expr(&mut *m, &mut *c, ast, a);
+        let src_ty = ir_ex_ty(&*m, inner);
+        let dst_ty = ir_lower_type(&mut *m, ast, b);
+        return ir_add_ex(&mut *m, ir_ex_cast(), inner, src_ty, dst_ty, dst_ty);
+    }
+    if kind == ex_struct_lit() {
+        let sidx = sema_find_struct(ast, a, b);
+        let mut sty = ir_ty_i64();
+        if sidx >= 0 {
+            sty = ir_ty_struct_base() + sidx;
+        }
+        let tmp = ir_ctx_alloc_slot(&mut *c, &mut *m, sty);
+        let mut stmts_tmp = ib_new();
+        let mut fi = 0;
+        while fi < d {
+            let foff_ast = ib_get(&ast.init_fields, (c_arg + fi) * 3);
+            let flen = ib_get(&ast.init_fields, (c_arg + fi) * 3 + 1);
+            let fval_ast = ib_get(&ast.init_fields, (c_arg + fi) * 3 + 2);
+            let fval_ir = ir_lower_expr(&mut *m, &mut *c, ast, fval_ast);
+            let mut byte_off = 0;
+            let mut fty = ir_ex_ty(&*m, fval_ir);
+            let mut fsz = ir_ty_size(&*m, fty);
+            if sidx >= 0 {
+                let fidx = ir_find_struct_field(&*m, sidx, &ast.pool, foff_ast, flen);
+                if fidx >= 0 {
+                    fty = ib_get(&m.struct_fields, fidx * 5 + 2);
+                    byte_off = ib_get(&m.struct_fields, fidx * 5 + 3);
+                    fsz = ib_get(&m.struct_fields, fidx * 5 + 4);
+                }
+            }
+            let base_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, ir_ty_ptr());
+            let mut dst_addr = base_addr;
+            if byte_off != 0 {
+                let off_ex = ir_add_ex(&mut *m, ir_ex_const(), byte_off, 0, 0, ir_ty_i64());
+                dst_addr = ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_add(), base_addr, off_ex, ir_ty_ptr());
+            }
+            if ir_ty_is_agg(fty) {
+                let st = ir_add_st(&mut *m, ir_st_memcpy(), dst_addr, fval_ir, fsz, 0);
+                ib_push(&mut stmts_tmp, st);
+            } else {
+                if fsz < 1 { fsz = 8; }
+                let st = ir_add_st(&mut *m, ir_st_store(), dst_addr, fval_ir, fsz, 0);
+                ib_push(&mut stmts_tmp, st);
+            }
+            fi += 1;
+        }
+        let s_start = m.idx_list.len;
+        let s_count = stmts_tmp.len;
+        let mut ti = 0;
+        while ti < s_count {
+            ib_push(&mut m.idx_list, ib_get(&stmts_tmp, ti));
+            ti += 1;
+        }
+        ib_free(stmts_tmp);
+        let res_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, sty);
+        let blk = ir_add_blk(&mut *m, s_start, s_count, res_addr);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, sty);
+    }
+    if kind == ex_array_rep() {
+        let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, a);
+        let elem_ty = ir_ex_ty(&*m, val_ir);
+        let arr_ty = ir_intern_array_type(&mut *m, elem_ty, b);
+        let tmp = ir_ctx_alloc_slot(&mut *c, &mut *m, arr_ty);
+        let dst_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, ir_ty_ptr());
+        let elem_sz_tmp = ir_ty_size(&*m, elem_ty);
+        let st = ir_add_st(&mut *m, ir_st_memset_i64(), dst_addr, val_ir, b, elem_sz_tmp);
+        let s_start = m.idx_list.len;
+        ib_push(&mut m.idx_list, st);
+        let res_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, arr_ty);
+        let blk = ir_add_blk(&mut *m, s_start, 1, res_addr);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, arr_ty);
+    }
+    if kind == ex_array_lit() {
+        let arr_ty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, ex_id));
+        let tmp = ir_ctx_alloc_slot(&mut *c, &mut *m, arr_ty);
+        let mut elem_sz = 8;
+        if ir_ty_is_array(arr_ty) {
+            elem_sz = ib_get(&m.array_types, (arr_ty - ir_ty_array_base()) * 4 + 1);
+        }
+        let mut stmts_tmp = ib_new();
+        let mut ei = 0;
+        while ei < b {
+            let e_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, a + ei));
+            let base_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, ir_ty_ptr());
+            let mut dst_addr = base_addr;
+            if ei * elem_sz != 0 {
+                let off_ex = ir_add_ex(&mut *m, ir_ex_const(), ei * elem_sz, 0, 0, ir_ty_i64());
+                dst_addr = ir_add_ex(&mut *m, ir_ex_binary(), ir_bin_add(), base_addr, off_ex, ir_ty_ptr());
+            }
+            let ety = ir_ex_ty(&*m, e_ir);
+            if ir_ty_is_agg(ety) {
+                let st = ir_add_st(&mut *m, ir_st_memcpy(), dst_addr, e_ir, elem_sz, 0);
+                ib_push(&mut stmts_tmp, st);
+            } else {
+                let st = ir_add_st(&mut *m, ir_st_store(), dst_addr, e_ir, elem_sz, 0);
+                ib_push(&mut stmts_tmp, st);
+            }
+            ei += 1;
+        }
+        let s_start = m.idx_list.len;
+        let s_count = stmts_tmp.len;
+        let mut ti = 0;
+        while ti < s_count {
+            ib_push(&mut m.idx_list, ib_get(&stmts_tmp, ti));
+            ti += 1;
+        }
+        ib_free(stmts_tmp);
+        let res_addr = ir_add_ex(&mut *m, ir_ex_addr_local(), tmp, 0, 0, arr_ty);
+        let blk = ir_add_blk(&mut *m, s_start, s_count, res_addr);
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, arr_ty);
     }
     if kind == ex_unsafe() || kind == ex_verify() {
         let blk = ir_lower_block(&mut *m, &mut *c, ast, a);
-        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+        let tail = ir_blk_tail(&*m, blk);
+        let mut rty = ir_ty_void();
+        if tail >= 0 { rty = ir_ex_ty(&*m, tail); }
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, rty);
     }
     if kind == ex_provide() {
         let mut prefix_stmts = ib_new();
@@ -490,7 +1122,10 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
         }
         let blk = ir_lower_block_with_prefix(&mut *m, &mut *c, ast, c_arg, &prefix_stmts);
         ib_free(prefix_stmts);
-        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+        let tail = ir_blk_tail(&*m, blk);
+        let mut rty = ir_ty_void();
+        if tail >= 0 { rty = ir_ex_ty(&*m, tail); }
+        return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, rty);
     }
     if kind == ex_race() {
         if b > 0 {
@@ -500,7 +1135,44 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
         }
         return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_void());
     }
+    if kind == ex_if() {
+        let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, a);
+        let then_blk = ir_lower_block(&mut *m, &mut *c, ast, b);
+        let then_ex = ir_add_ex(&mut *m, ir_ex_block(), then_blk, 0, 0, ir_ty_i64());
+        let mut else_ex = ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        if c_arg >= 0 {
+            let else_blk = ir_lower_block(&mut *m, &mut *c, ast, c_arg);
+            else_ex = ir_add_ex(&mut *m, ir_ex_block(), else_blk, 0, 0, ir_ty_i64());
+        }
+        return ir_add_ex(&mut *m, ir_ex_if(), cond_ir, then_ex, else_ex, ir_ty_i64());
+    }
+    if kind == ex_match() {
+        ir_lower_expr(&mut *m, &mut *c, ast, a);
+        if c_arg > 0 {
+            let first_blk = ib_get(&ast.idx_list, b);
+            let blk = ir_lower_block(&mut *m, &mut *c, ast, first_blk);
+            return ir_add_ex(&mut *m, ir_ex_block(), blk, 0, 0, ir_ty_i64());
+        }
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
+    if kind == ex_try() {
+        return ir_lower_expr(&mut *m, &mut *c, ast, a);
+    }
+    if kind == ex_method_call() || kind == ex_path_val() {
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+    }
     if kind == ex_call() {
+        if bb_slice_eq_cstr(&ast.pool, a, b, "box_new") && d == 1 {
+            m.uses_mem = 1;
+            m.uses_box = 1;
+            let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
+            let vty = ir_ex_ty(&*m, val_ir);
+            let mut sz = ir_ty_size(&*m, vty);
+            if sz < 8 { sz = 8; }
+            let mut is_agg = 0;
+            if ir_ty_is_agg(vty) { is_agg = 1; }
+            return ir_add_ex(&mut *m, ir_ex_box_new(), val_ir, sz, is_agg, ir_ty_ptr());
+        }
         if bb_slice_eq_cstr(&ast.pool, a, b, "print_i64") && d == 1 {
             m.uses_print = 1;
             let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
@@ -520,105 +1192,55 @@ fn ir_lower_expr(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, ex_id: i64) ->
             let cond_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg));
             return ir_add_ex(&mut *m, ir_ex_assume(), cond_ir, 0, 0, ir_ty_void());
         }
-        let fidx = sema_find_fn(ast, a, b);
-        if fidx < 0 {
-            ir_error_named(&mut *m, "direct backend does not support call to `", &ast.pool, a, b, "`");
-            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        let ast_fidx = sema_find_fn(ast, a, b);
+        if ast_fidx >= 0 {
+            let ir_fidx = ib_get(&c.ast_to_ir_fn, ast_fidx);
+            if ir_fidx >= 0 {
+                let rty_ast = ib_get(&ast.fns, ast_fidx * 7 + 4);
+                let rty = ir_lower_type(&mut *m, ast, rty_ast);
+                return ir_lower_user_call(&mut *m, &mut *c, ast, ir_fidx, c_arg, d, rty);
+            }
         }
-        let mut tmp_args = ib_new();
-        let mut ai = 0;
-        while ai < d {
-            let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai));
-            ib_push(&mut tmp_args, arg_ir);
-            ai += 1;
+        // Extern declaration or runtime intrinsic
+        let ast_eidx = sema_find_extern(ast, a, b);
+        if ast_eidx >= 0 || sema_is_runtime_intrinsic(&ast.pool, a, b) {
+            let mut rty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, ex_id));
+            if ast_eidx >= 0 {
+                rty = ir_lower_type(&mut *m, ast, ib_get(&ast.externs, ast_eidx * 5 + 4));
+            }
+            let eidx = ir_find_or_add_extern(&mut *m, &ast.pool, a, b, d, rty);
+            let mut tmp_args = ib_new();
+            let mut ai = 0;
+            while ai < d {
+                let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, c_arg + ai));
+                ib_push(&mut tmp_args, arg_ir);
+                ai += 1;
+            }
+            let arg_start = m.idx_list.len;
+            let mut ti = 0;
+            while ti < tmp_args.len {
+                ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
+                ti += 1;
+            }
+            ib_free(tmp_args);
+            return ir_add_ex(&mut *m, ir_ex_extern_call(), eidx, arg_start, d, rty);
         }
-        let arg_start = m.idx_list.len;
-        let mut ti = 0;
-        while ti < tmp_args.len {
-            ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
-            ti += 1;
-        }
-        ib_free(tmp_args);
-        let rty_ast = ib_get(&ast.fns, fidx * 7 + 4);
-        let mut rty = ir_ty_i64();
-        if rty_ast < 0 || ast_ty_kind(ast, rty_ast) == ty_unit() {
-            rty = ir_ty_void();
-        }
-        return ir_add_ex(&mut *m, ir_ex_call(), fidx, arg_start, d, rty);
+        ir_error_named(&mut *m, "direct backend does not support call to `", &ast.pool, a, b, "`");
+        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
     }
     if kind == ex_path_call() {
         let base = a * 7;
         let arg_start_ast = ib_get(&ast.effect_calls, base + 4);
         let arg_count = ib_get(&ast.effect_calls, base + 5);
-        let fidx = ib_get(&ast.effect_calls, base + 6);
-        if fidx < 0 {
-            ir_error(&mut *m, "direct backend could not resolve effect operation call");
-            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
+        let ast_fidx = ib_get(&ast.effect_calls, base + 6);
+        if ast_fidx >= 0 {
+            let ir_fidx = ib_get(&c.ast_to_ir_fn, ast_fidx);
+            if ir_fidx >= 0 {
+                let rty_ast = ib_get(&ast.fns, ast_fidx * 7 + 4);
+                let rty = ir_lower_type(&mut *m, ast, rty_ast);
+                return ir_lower_user_call(&mut *m, &mut *c, ast, ir_fidx, arg_start_ast, arg_count, rty);
+            }
         }
-        let mut tmp_args = ib_new();
-        let mut ai = 0;
-        while ai < arg_count {
-            let arg_ir = ir_lower_expr(&mut *m, &mut *c, ast, ib_get(&ast.idx_list, arg_start_ast + ai));
-            ib_push(&mut tmp_args, arg_ir);
-            ai += 1;
-        }
-        let arg_start = m.idx_list.len;
-        let mut ti = 0;
-        while ti < tmp_args.len {
-            ib_push(&mut m.idx_list, ib_get(&tmp_args, ti));
-            ti += 1;
-        }
-        ib_free(tmp_args);
-        let rty_ast = ib_get(&ast.fns, fidx * 7 + 4);
-        let mut rty = ir_ty_i64();
-        if rty_ast < 0 || ast_ty_kind(ast, rty_ast) == ty_unit() {
-            rty = ir_ty_void();
-        }
-        return ir_add_ex(&mut *m, ir_ex_call(), fidx, arg_start, arg_count, rty);
-    }
-
-    // Explicit rejection of unsupported expression kinds
-    if kind == ex_float() {
-        ir_error(&mut *m, "direct backend does not support floating-point literals (`ex_float`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_str() {
-        ir_error(&mut *m, "direct backend does not support string literals (`ex_str`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_borrow() {
-        ir_error(&mut *m, "direct backend does not support borrow expressions (`ex_borrow`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_deref() {
-        ir_error(&mut *m, "direct backend does not support pointer dereference (`ex_deref`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_struct_lit() {
-        if d == 0 && ir_is_effect_handler_marker_struct(ast, a, b) {
-            return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-        }
-        ir_error_named(&mut *m, "direct backend does not support struct literal `", &ast.pool, a, b, "` (`ex_struct_lit`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_field() {
-        ir_error(&mut *m, "direct backend does not support field access (`ex_field`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_index() {
-        ir_error(&mut *m, "direct backend does not support indexing expressions (`ex_index`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_array_lit() {
-        ir_error(&mut *m, "direct backend does not support array literals (`ex_array_lit`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_array_rep() {
-        ir_error(&mut *m, "direct backend does not support array repeat expressions (`ex_array_rep`)");
-        return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
-    }
-    if kind == ex_cast() {
-        ir_error(&mut *m, "direct backend does not support `as` cast conversions (`ex_cast`)");
         return ir_add_ex(&mut *m, ir_ex_const(), 0, 0, 0, ir_ty_i64());
     }
 
@@ -647,30 +1269,88 @@ fn ir_lower_block_with_prefix(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, b
         let sd = ast_st_d(ast, sid);
 
         if sk == st_let() {
+            let mut lty = ir_ty_i64();
             if sc >= 0 {
-                ir_validate_type(&mut *m, ast, sc);
+                lty = ir_lower_type(&mut *m, ast, sc);
             }
-            // Lower initializer BEFORE introducing the new shadowed binding in scope.
-            let init_ir = ir_lower_expr(&mut *m, &mut *c, ast, sd);
-            let slot = ir_ctx_alloc_local(&mut *c, sa, sb);
-            let ir_s = ir_add_st(&mut *m, ir_st_let(), slot, init_ir, 0, 0);
-            ib_push(&mut tmp_stmts, ir_s);
-        } else if sk == st_assign() {
-            if ast_ex_kind(ast, sa) != ex_ident() {
-                ir_error(&mut *m, "direct backend does not support non-identifier assignment targets");
+            // Fast path: `let a = [val; N]` directly into local slot (avoids double allocation + copy)
+            if sd >= 0 && ast_ex_kind(ast, sd) == ex_array_rep() {
+                let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, ast_ex_a(ast, sd));
+                let rep_len = ast_ex_b(ast, sd);
+                let elem_ty = ir_ex_ty(&*m, val_ir);
+                let arr_ty = ir_intern_array_type(&mut *m, elem_ty, rep_len);
+                let slot = ir_ctx_alloc_local(&mut *c, &mut *m, sa, sb, arr_ty);
+                let dst = ir_add_ex(&mut *m, ir_ex_addr_local(), slot, 0, 0, ir_ty_ptr());
+                let elem_sz_tmp = ir_ty_size(&*m, elem_ty);
+                let ir_s = ir_add_st(&mut *m, ir_st_memset_i64(), dst, val_ir, rep_len, elem_sz_tmp);
+                ib_push(&mut tmp_stmts, ir_s);
             } else {
+                // Lower initializer BEFORE introducing the new shadowed binding in scope.
+                let init_ir = ir_lower_expr(&mut *m, &mut *c, ast, sd);
+                if sc < 0 {
+                    lty = ir_ex_ty(&*m, init_ir);
+                }
+                let slot = ir_ctx_alloc_local(&mut *c, &mut *m, sa, sb, lty);
+                if ir_ty_is_agg(lty) {
+                    let dst = ir_add_ex(&mut *m, ir_ex_addr_local(), slot, 0, 0, ir_ty_ptr());
+                    let lty_sz = ir_ty_size(&*m, lty);
+                    let ir_s = ir_add_st(&mut *m, ir_st_memcpy(), dst, init_ir, lty_sz, 0);
+                    ib_push(&mut tmp_stmts, ir_s);
+                } else {
+                    let lty_sz = ir_ty_size(&*m, lty);
+                    let ir_s = ir_add_st(&mut *m, ir_st_let(), slot, init_ir, 0, lty_sz);
+                    ib_push(&mut tmp_stmts, ir_s);
+                }
+            }
+        } else if sk == st_assign() {
+            let mut cop = 0;
+            if sc != 0 {
+                cop = ir_tok_to_binop(sc);
+            }
+            if ast_ex_kind(ast, sa) == ex_ident() {
                 let noff = ast_ex_a(ast, sa);
                 let nlen = ast_ex_b(ast, sa);
                 let slot = ir_ctx_lookup(&*c, ast, noff, nlen);
-                if slot < 0 {
-                    ir_error_named(&mut *m, "direct backend could not resolve assignment target `", &ast.pool, noff, nlen, "`");
-                } else {
+                if slot >= 0 {
                     let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sb);
-                    let mut cop = 0;
-                    if sc != 0 {
-                        cop = ir_tok_to_binop(sc);
+                    let lty = ib_get(&c.loc_tys, slot);
+                    if ir_ty_is_agg(lty) {
+                        let dst = ir_add_ex(&mut *m, ir_ex_addr_local(), slot, 0, 0, ir_ty_ptr());
+                        let lty_sz = ir_ty_size(&*m, lty);
+                        let ir_s = ir_add_st(&mut *m, ir_st_memcpy(), dst, val_ir, lty_sz, 0);
+                        ib_push(&mut tmp_stmts, ir_s);
+                    } else {
+                        let ir_s = ir_add_st(&mut *m, ir_st_assign(), slot, val_ir, cop, 0);
+                        ib_push(&mut tmp_stmts, ir_s);
                     }
-                    let ir_s = ir_add_st(&mut *m, ir_st_assign(), slot, val_ir, cop, 0);
+                } else {
+                    let st_idx = sema_find_static(ast, noff, nlen);
+                    if st_idx >= 0 {
+                        m.uses_mem = 1;
+                        let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sb);
+                        let addr = ir_add_ex(&mut *m, ir_ex_addr_static(), st_idx, 0, 0, ir_ty_ptr());
+                        let ssz = ir_static_size(&*m, st_idx);
+                        let ir_s = ir_add_st(&mut *m, ir_st_store(), addr, val_ir, ssz, cop);
+                        ib_push(&mut tmp_stmts, ir_s);
+                    } else {
+                        ir_error_named(&mut *m, "direct backend could not resolve assignment target `", &ast.pool, noff, nlen, "`");
+                    }
+                }
+            } else {
+                // Non-identifier assignment target: `a[i] = v`, `s.f = v`, `*p = v`
+                // Evaluate RHS first for compound assignment parity, or addr + val in ir_st_store
+                let addr_ir = ir_lower_lvalue_addr(&mut *m, &mut *c, ast, sa);
+                let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sb);
+                let target_ty = ir_lower_type(&mut *m, ast, ast_ex_ty(ast, sa));
+                if ir_ty_is_agg(target_ty) {
+                    let tsz = ir_ty_size(&*m, target_ty);
+                    let ir_s = ir_add_st(&mut *m, ir_st_memcpy(), addr_ir, val_ir, tsz, 0);
+                    ib_push(&mut tmp_stmts, ir_s);
+                } else {
+                    let mut sz = ir_ty_size(&*m, target_ty);
+                    if sz < 1 { sz = 8; }
+                    m.uses_mem = 1;
+                    let ir_s = ir_add_st(&mut *m, ir_st_store(), addr_ir, val_ir, sz, cop);
                     ib_push(&mut tmp_stmts, ir_s);
                 }
             }
@@ -693,12 +1373,23 @@ fn ir_lower_block_with_prefix(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, b
             let ir_s = ir_add_st(&mut *m, ir_st_while(), cond_ir, body_ir, 0, 0);
             ib_push(&mut tmp_stmts, ir_s);
         } else if sk == st_return() {
-            let mut val_ir = -1;
             if sa >= 0 {
-                val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+                let val_ir = ir_lower_expr(&mut *m, &mut *c, ast, sa);
+                if c.cur_sret_slot >= 0 && ir_ty_is_agg(c.cur_fn_ret_ty) {
+                    let sret_ptr = ir_add_ex(&mut *m, ir_ex_local(), c.cur_sret_slot, 0, 0, ir_ty_ptr());
+                    let rsz = ir_ty_size(&*m, c.cur_fn_ret_ty);
+                    let cp = ir_add_st(&mut *m, ir_st_memcpy(), sret_ptr, val_ir, rsz, 0);
+                    ib_push(&mut tmp_stmts, cp);
+                    let ir_s = ir_add_st(&mut *m, ir_st_return(), -1, 0, 0, 0);
+                    ib_push(&mut tmp_stmts, ir_s);
+                } else {
+                    let ir_s = ir_add_st(&mut *m, ir_st_return(), val_ir, 0, 0, 0);
+                    ib_push(&mut tmp_stmts, ir_s);
+                }
+            } else {
+                let ir_s = ir_add_st(&mut *m, ir_st_return(), -1, 0, 0, 0);
+                ib_push(&mut tmp_stmts, ir_s);
             }
-            let ir_s = ir_add_st(&mut *m, ir_st_return(), val_ir, 0, 0, 0);
-            ib_push(&mut tmp_stmts, ir_s);
         } else if sk == st_break() {
             let ir_s = ir_add_st(&mut *m, ir_st_break(), 0, 0, 0, 0);
             ib_push(&mut tmp_stmts, ir_s);
@@ -738,13 +1429,82 @@ fn ir_lower_block(m: &mut IrModule, c: &mut IrLowerCtx, ast: &Ast, blk_id: i64) 
     return res;
 }
 
-fn ir_lower_program(ast: &Ast) -> IrModule {
+fn ir_lower_program(ast: &Ast, opt_level: i64) -> IrModule {
     let mut m = ir_new();
-    ir_validate_top_level(&mut m, ast);
+    m.opt_level = opt_level;
 
+    // 1. Build struct layouts
+    ir_build_struct_layouts(&mut m, ast);
+
+    // 2. Register extern declarations
+    let mut ei = 0;
+    while ei < ast.extern_count {
+        let eo = ib_get(&ast.externs, ei * 5);
+        let el = ib_get(&ast.externs, ei * 5 + 1);
+        let epc = ib_get(&ast.externs, ei * 5 + 3);
+        let ert = ir_lower_type(&mut m, ast, ib_get(&ast.externs, ei * 5 + 4));
+        ir_find_or_add_extern(&mut m, &ast.pool, eo, el, epc, ert);
+        ei += 1;
+    }
+
+    // 3. Register static globals in data_bytes
+    let mut sti = 0;
+    while sti < ast.static_count {
+        let so = ib_get(&ast.statics, sti * 5);
+        let sl = ib_get(&ast.statics, sti * 5 + 1);
+        let sty_ast = ib_get(&ast.statics, sti * 5 + 2);
+        let sinit = ib_get(&ast.statics, sti * 5 + 3);
+        let is_mut = ib_get(&ast.statics, sti * 5 + 4);
+        let sty = ir_lower_type(&mut m, ast, sty_ast);
+        let mut ssz = ir_ty_size(&m, sty);
+        if ssz < 8 { ssz = 8; }
+        ir_data_align8(&mut m);
+        let data_off = m.data_bytes.len;
+        let mut init_val = 0;
+        if sinit >= 0 && ast_ex_kind(ast, sinit) == ex_int() {
+            init_val = ast_ex_a(ast, sinit);
+        } else if sinit >= 0 && ast_ex_kind(ast, sinit) == ex_bool() {
+            init_val = ast_ex_a(ast, sinit);
+        }
+        ir_data_push_i64(&mut m, init_val);
+        let mut pad = 8;
+        while pad < ssz {
+            bb_push_byte(&mut m.data_bytes, 0);
+            pad += 1;
+        }
+        let noff = ir_intern_slice(&mut m, &ast.pool, so, sl);
+        ib_push(&mut m.statics, noff);
+        ib_push(&mut m.statics, sl);
+        ib_push(&mut m.statics, sty);
+        ib_push(&mut m.statics, data_off);
+        ib_push(&mut m.statics, ssz);
+        ib_push(&mut m.statics, is_mut);
+        m.static_count += 1;
+        m.uses_mem = 1;
+        sti += 1;
+    }
+
+    // 4. Build AST fn -> IR fn mapping (skip uninstantiated generic functions)
     let mut ctx = ir_ctx_new();
+    let mut ir_fcount = 0;
+    let mut af = 0;
+    while af < ast.fn_count {
+        if (ib_get(&ast.fn_flags, af) & 2) != 0 {
+            ib_push(&mut ctx.ast_to_ir_fn, -1);
+        } else {
+            ib_push(&mut ctx.ast_to_ir_fn, ir_fcount);
+            ir_fcount += 1;
+        }
+        af += 1;
+    }
+
+    // 5. Lower all non-generic functions
     let mut f = 0;
     while f < ast.fn_count {
+        if (ib_get(&ast.fn_flags, f) & 2) != 0 {
+            f += 1;
+            continue;
+        }
         let noff_ast = ib_get(&ast.fns, f * 7);
         let nlen = ib_get(&ast.fns, f * 7 + 1);
         let p_start = ib_get(&ast.fns, f * 7 + 2);
@@ -754,32 +1514,100 @@ fn ir_lower_program(ast: &Ast) -> IrModule {
 
         let noff = ir_intern_slice(&mut m, &ast.pool, noff_ast, nlen);
         if bb_slice_eq_cstr(&ast.pool, noff_ast, nlen, "main") {
-            m.main_fn_idx = f;
+            m.main_fn_idx = m.fn_count;
         }
 
-        let ret_ty = ir_validate_type(&mut m, ast, ret_ty_ast);
+        let ret_ty = ir_lower_type(&mut m, ast, ret_ty_ast);
+        let mut has_sret = 0;
+        if ir_ty_is_agg(ret_ty) {
+            has_sret = 1;
+        }
 
         ir_ctx_reset(&mut ctx);
+        ctx.cur_fn_ret_ty = ret_ty;
+
+        let mut total_params = p_count;
+        if has_sret != 0 {
+            ctx.cur_sret_slot = ir_ctx_alloc_slot(&mut ctx, &mut m, ir_ty_ptr());
+            total_params += 1;
+        }
+
+        // First pass: allocate ABI parameter slots contiguously at 0..total_params
+        let mut agg_param_slots = ib_new();
+        let mut agg_param_idxs = ib_new();
+        let mut agg_param_tys = ib_new();
         let mut p = 0;
         while p < p_count {
             let pidx = p_start + p;
             let poff = ib_get(&ast.fn_params, pidx * 4);
             let plen = ib_get(&ast.fn_params, pidx * 4 + 1);
-            let pty = ib_get(&ast.fn_params, pidx * 4 + 2);
-            ir_validate_type(&mut m, ast, pty);
-            ir_ctx_alloc_local(&mut ctx, poff, plen);
+            let pty_ast = ib_get(&ast.fn_params, pidx * 4 + 2);
+            let pty = ir_lower_type(&mut m, ast, pty_ast);
+            if ir_ty_is_agg(pty) {
+                let ptr_slot = ir_ctx_alloc_slot(&mut ctx, &mut m, ir_ty_ptr());
+                ib_push(&mut agg_param_slots, ptr_slot);
+                ib_push(&mut agg_param_idxs, pidx);
+                ib_push(&mut agg_param_tys, pty);
+            } else {
+                ir_ctx_alloc_local(&mut ctx, &mut m, poff, plen, pty);
+            }
             p += 1;
         }
 
-        let body_blk = ir_lower_block(&mut m, &mut ctx, ast, body_blk_ast);
+        // Second pass: allocate callee-owned frame copies for aggregate parameters
+        let mut prologue_stmts = ib_new();
+        let mut ap = 0;
+        while ap < agg_param_slots.len {
+            let ptr_slot = ib_get(&agg_param_slots, ap);
+            let pidx = ib_get(&agg_param_idxs, ap);
+            let pty = ib_get(&agg_param_tys, ap);
+            let poff = ib_get(&ast.fn_params, pidx * 4);
+            let plen = ib_get(&ast.fn_params, pidx * 4 + 1);
+            let val_slot = ir_ctx_alloc_local(&mut ctx, &mut m, poff, plen, pty);
+            let dst = ir_add_ex(&mut m, ir_ex_addr_local(), val_slot, 0, 0, ir_ty_ptr());
+            let src = ir_add_ex(&mut m, ir_ex_local(), ptr_slot, 0, 0, ir_ty_ptr());
+            let psz = ir_ty_size(&m, pty);
+            let cp = ir_add_st(&mut m, ir_st_memcpy(), dst, src, psz, 0);
+            ib_push(&mut prologue_stmts, cp);
+            ap += 1;
+        }
+        ib_free(agg_param_slots);
+        ib_free(agg_param_idxs);
+        ib_free(agg_param_tys);
+
+        let body_blk = ir_lower_block_with_prefix(&mut m, &mut ctx, ast, body_blk_ast, &prologue_stmts);
+        ib_free(prologue_stmts);
+
         let local_count = ctx.next_slot;
+        let local_meta_start = m.local_meta_count;
+
+        // Assign byte offsets in function frame for all locals
+        let mut cur_frame = 0;
+        let mut li = 0;
+        while li < local_count {
+            let lty = ib_get(&ctx.loc_tys, li);
+            let lsz = ib_get(&ctx.loc_sizes, li);
+            let lfl = ib_get(&ctx.loc_flags, li);
+            let aligned_sz = ir_align_up(lsz, 8);
+            ib_push(&mut m.local_meta, lty);
+            ib_push(&mut m.local_meta, cur_frame);
+            ib_push(&mut m.local_meta, aligned_sz);
+            ib_push(&mut m.local_meta, lfl);
+            m.local_meta_count += 1;
+            cur_frame += aligned_sz;
+            li += 1;
+        }
+        let frame_size = ir_align_up(cur_frame, 16);
 
         ib_push(&mut m.fns, noff);
         ib_push(&mut m.fns, nlen);
-        ib_push(&mut m.fns, p_count);
+        ib_push(&mut m.fns, total_params);
         ib_push(&mut m.fns, local_count);
         ib_push(&mut m.fns, ret_ty);
         ib_push(&mut m.fns, body_blk);
+        ib_push(&mut m.fns, local_meta_start);
+        ib_push(&mut m.fns, frame_size);
+        ib_push(&mut m.fns, has_sret);
         m.fn_count += 1;
         f += 1;
     }

@@ -1,0 +1,788 @@
+// compiler/opt.ichor
+// Middle-end IR optimization passes for the self-hosted Ichor compiler (`--opt=1..3`).
+// Passes:
+//   1. Constant folding (unary, binary, cast, conditional)
+//   2. Algebraic simplification & strength reduction
+//   3. Intra-procedural constant & copy propagation
+//   4. Dead code elimination (unreachable code, dead pure exprs, dead local stores, constant branches/loops)
+
+import compiler::buf;
+import compiler::ir;
+
+fn opt_copy_expr_node(m: &mut IrModule, dst_id: i64, src_id: i64) {
+    let k = ir_ex_kind(&*m, src_id);
+    let a = ir_ex_a(&*m, src_id);
+    let b = ir_ex_b(&*m, src_id);
+    let c = ir_ex_c(&*m, src_id);
+    let ty = ir_ex_ty(&*m, src_id);
+    ir_set_ex(&mut *m, dst_id, k, a, b, c, ty);
+}
+
+fn opt_expr_is_pure(m: &IrModule, ex_id: i64) -> bool {
+    if ex_id < 0 {
+        return true;
+    }
+    let k = ir_ex_kind(m, ex_id);
+    if k == ir_ex_const() || k == ir_ex_f64() || k == ir_ex_str() || k == ir_ex_local()
+        || k == ir_ex_addr_local() || k == ir_ex_addr_static()
+    {
+        return true;
+    }
+    if k == ir_ex_unary() {
+        return opt_expr_is_pure(m, ir_ex_b(m, ex_id));
+    }
+    if k == ir_ex_cast() {
+        return opt_expr_is_pure(m, ir_ex_a(m, ex_id));
+    }
+    if k == ir_ex_binary() {
+        let op = ir_ex_a(m, ex_id);
+        let lhs = ir_ex_b(m, ex_id);
+        let rhs = ir_ex_c(m, ex_id);
+        if op == ir_bin_div() || op == ir_bin_rem() {
+            if ir_ex_kind(m, rhs) != ir_ex_const() || ir_ex_a(m, rhs) == 0 {
+                return false;
+            }
+        }
+        return opt_expr_is_pure(m, lhs) && opt_expr_is_pure(m, rhs);
+    }
+    if k == ir_ex_if() {
+        return opt_expr_is_pure(m, ir_ex_a(m, ex_id))
+            && opt_expr_is_pure(m, ir_ex_b(m, ex_id))
+            && opt_expr_is_pure(m, ir_ex_c(m, ex_id));
+    }
+    return false;
+}
+
+fn opt_collect_written_expr(m: &IrModule, ex_id: i64, written: &mut I64Buf) {
+    if ex_id < 0 {
+        return;
+    }
+    let k = ir_ex_kind(m, ex_id);
+    if k == ir_ex_unary() {
+        opt_collect_written_expr(m, ir_ex_b(m, ex_id), &mut *written);
+    } else if k == ir_ex_binary() {
+        opt_collect_written_expr(m, ir_ex_b(m, ex_id), &mut *written);
+        opt_collect_written_expr(m, ir_ex_c(m, ex_id), &mut *written);
+    } else if k == ir_ex_if() {
+        opt_collect_written_expr(m, ir_ex_a(m, ex_id), &mut *written);
+        opt_collect_written_expr(m, ir_ex_b(m, ex_id), &mut *written);
+        opt_collect_written_expr(m, ir_ex_c(m, ex_id), &mut *written);
+    } else if k == ir_ex_block() {
+        opt_collect_written_blk(m, ir_ex_a(m, ex_id), &mut *written);
+    } else if k == ir_ex_call() || k == ir_ex_extern_call() {
+        let start = ir_ex_b(m, ex_id);
+        let cnt = ir_ex_c(m, ex_id);
+        let mut i = 0;
+        while i < cnt {
+            opt_collect_written_expr(m, ib_get(&m.idx_list, start + i), &mut *written);
+            i += 1;
+        }
+    } else if k == ir_ex_print() || k == ir_ex_assert() || k == ir_ex_assume()
+        || k == ir_ex_load() || k == ir_ex_cast() || k == ir_ex_box_new()
+    {
+        opt_collect_written_expr(m, ir_ex_a(m, ex_id), &mut *written);
+    }
+}
+
+fn opt_collect_written_blk(m: &IrModule, blk_id: i64, written: &mut I64Buf) {
+    if blk_id < 0 {
+        return;
+    }
+    let start = ir_blk_start(m, blk_id);
+    let cnt = ir_blk_count(m, blk_id);
+    let mut i = 0;
+    while i < cnt {
+        let sid = ib_get(&m.idx_list, start + i);
+        let sk = ir_st_kind(m, sid);
+        let sa = ir_st_a(m, sid);
+        let sb = ir_st_b(m, sid);
+        let sc = ir_st_c(m, sid);
+        if sk == ir_st_let() || sk == ir_st_assign() {
+            if sa >= 0 && sa < written.len {
+                ib_set(&mut *written, sa, 1);
+            }
+            opt_collect_written_expr(m, sb, &mut *written);
+        } else if sk == ir_st_expr() || sk == ir_st_return() {
+            opt_collect_written_expr(m, sa, &mut *written);
+        } else if sk == ir_st_if() {
+            opt_collect_written_expr(m, sa, &mut *written);
+            opt_collect_written_blk(m, sb, &mut *written);
+            if sc >= 0 {
+                opt_collect_written_blk(m, sc, &mut *written);
+            }
+        } else if sk == ir_st_while() {
+            opt_collect_written_expr(m, sa, &mut *written);
+            opt_collect_written_blk(m, sb, &mut *written);
+        } else if sk == ir_st_store() || sk == ir_st_memcpy() || sk == ir_st_memset_i64() {
+            opt_collect_written_expr(m, sa, &mut *written);
+            opt_collect_written_expr(m, sb, &mut *written);
+        }
+        i += 1;
+    }
+    let tail = ir_blk_tail(m, blk_id);
+    if tail >= 0 {
+        opt_collect_written_expr(m, tail, &mut *written);
+    }
+}
+
+fn opt_env_invalidate_slot(env_kind: &mut I64Buf, env_val: &mut I64Buf, slot: i64) {
+    if slot >= 0 && slot < env_kind.len {
+        ib_set(&mut *env_kind, slot, 0);
+    }
+    // Also invalidate any copy `k -> slot`
+    let mut i = 0;
+    while i < env_kind.len {
+        if ib_get(&*env_kind, i) == 2 && ib_get(&*env_val, i) == slot {
+            ib_set(&mut *env_kind, i, 0);
+        }
+        i += 1;
+    }
+}
+
+fn opt_env_invalidate_written(env_kind: &mut I64Buf, env_val: &mut I64Buf, written: &I64Buf) {
+    let mut i = 0;
+    while i < written.len {
+        if ib_get(written, i) != 0 {
+            opt_env_invalidate_slot(&mut *env_kind, &mut *env_val, i);
+        }
+        i += 1;
+    }
+}
+
+fn opt_fold_cast_const(val: i64, dst_ty: i64) -> i64 {
+    if dst_ty == ir_ty_bool() {
+        if val != 0 { return 1; }
+        return 0;
+    }
+    if dst_ty == ir_ty_u8() {
+        return val & 255;
+    }
+    if dst_ty == ir_ty_i8() {
+        let b = val & 255;
+        if b >= 128 { return b - 256; }
+        return b;
+    }
+    if dst_ty == ir_ty_u16() {
+        return val & 65535;
+    }
+    if dst_ty == ir_ty_i16() {
+        let w = val & 65535;
+        if w >= 32768 { return w - 65536; }
+        return w;
+    }
+    if dst_ty == ir_ty_u32() {
+        return val & 4294967295;
+    }
+    if dst_ty == ir_ty_i32() {
+        let d = val & 4294967295;
+        if d >= 2147483648 { return d - 4294967296; }
+        return d;
+    }
+    return val;
+}
+
+fn opt_fold_expr(m: &mut IrModule, fidx: i64, ex_id: i64, env_kind: &mut I64Buf, env_val: &mut I64Buf) -> i64 {
+    if ex_id < 0 {
+        return 0;
+    }
+    let mut changes = 0;
+    let k = ir_ex_kind(&*m, ex_id);
+    let a = ir_ex_a(&*m, ex_id);
+    let b = ir_ex_b(&*m, ex_id);
+    let c = ir_ex_c(&*m, ex_id);
+    let ty = ir_ex_ty(&*m, ex_id);
+
+    if k == ir_ex_local() {
+        if a >= 0 && a < env_kind.len {
+            let ek = ib_get(&*env_kind, a);
+            if ek == 1 {
+                let cv = ib_get(&*env_val, a);
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), cv, 0, 0, ty);
+                return 1;
+            }
+            if ek == 2 {
+                let src_slot = ib_get(&*env_val, a);
+                if src_slot != a {
+                    ir_set_ex(&mut *m, ex_id, ir_ex_local(), src_slot, 0, 0, ty);
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if k == ir_ex_unary() {
+        changes += opt_fold_expr(&mut *m, fidx, b, &mut *env_kind, &mut *env_val);
+        let bk = ir_ex_kind(&*m, b);
+        if bk == ir_ex_const() {
+            let bv = ir_ex_a(&*m, b);
+            if a == ir_un_neg() {
+                // Guard against i64::MIN overflow
+                let min_i64 = (-9223372036854775807) - 1;
+                if bv != min_i64 {
+                    ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0 - bv, 0, 0, ty);
+                    return changes + 1;
+                }
+            } else if a == ir_un_not() {
+                let mut res = 0;
+                if bv == 0 { res = 1; }
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), res, 0, 0, ir_ty_bool());
+                return changes + 1;
+            }
+        } else if bk == ir_ex_unary() && a == ir_un_neg() && ir_ex_a(&*m, b) == ir_un_neg() {
+            let inner = ir_ex_b(&*m, b);
+            opt_copy_expr_node(&mut *m, ex_id, inner);
+            return changes + 1;
+        }
+        return changes;
+    }
+
+    if k == ir_ex_binary() {
+        changes += opt_fold_expr(&mut *m, fidx, b, &mut *env_kind, &mut *env_val);
+        changes += opt_fold_expr(&mut *m, fidx, c, &mut *env_kind, &mut *env_val);
+        let lk = ir_ex_kind(&*m, b);
+        let rk = ir_ex_kind(&*m, c);
+        let lv = ir_ex_a(&*m, b);
+        let rv = ir_ex_a(&*m, c);
+
+        // Constant folding when both operands are integer constants
+        if lk == ir_ex_const() && rk == ir_ex_const() {
+            let mut folded = 1;
+            let mut res = 0;
+            if a == ir_bin_add() { res = lv + rv; }
+            else if a == ir_bin_sub() { res = lv - rv; }
+            else if a == ir_bin_mul() { res = lv * rv; }
+            else if a == ir_bin_div() {
+                let min_i64 = (-9223372036854775807) - 1;
+                if rv == 0 || (lv == min_i64 && rv == -1) { folded = 0; }
+                else { res = lv / rv; }
+            } else if a == ir_bin_rem() {
+                let min_i64 = (-9223372036854775807) - 1;
+                if rv == 0 || (lv == min_i64 && rv == -1) { folded = 0; }
+                else { res = lv % rv; }
+            } else if a == ir_bin_bitand() { res = lv & rv; }
+            else if a == ir_bin_bitor() { res = lv | rv; }
+            else if a == ir_bin_bitxor() { res = lv ^ rv; }
+            else if a == ir_bin_shl() {
+                if rv >= 0 && rv < 64 { res = lv << rv; } else { folded = 0; }
+            } else if a == ir_bin_shr() {
+                if rv >= 0 && rv < 64 { res = lv >> rv; } else { folded = 0; }
+            } else if a == ir_bin_eq() { if lv == rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_ne() { if lv != rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_lt() { if lv < rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_le() { if lv <= rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_gt() { if lv > rv { res = 1; } else { res = 0; } }
+            else if a == ir_bin_ge() { if lv >= rv { res = 1; } else { res = 0; } }
+            else { folded = 0; }
+
+            if folded != 0 {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), res, 0, 0, ty);
+                return changes + 1;
+            }
+        }
+
+        // Algebraic simplifications with RHS constant
+        if rk == ir_ex_const() {
+            if (a == ir_bin_add() || a == ir_bin_sub() || a == ir_bin_bitor()
+                || a == ir_bin_bitxor() || a == ir_bin_shl() || a == ir_bin_shr()) && rv == 0
+            {
+                opt_copy_expr_node(&mut *m, ex_id, b);
+                return changes + 1;
+            }
+            if (a == ir_bin_mul() || a == ir_bin_div()) && rv == 1 {
+                opt_copy_expr_node(&mut *m, ex_id, b);
+                return changes + 1;
+            }
+            if (a == ir_bin_mul() || a == ir_bin_bitand()) && rv == 0 && opt_expr_is_pure(&*m, b) {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0, 0, 0, ty);
+                return changes + 1;
+            }
+            // Strength reduction: multiply by small power of 2 -> shift left
+            if a == ir_bin_mul() && (rv == 2 || rv == 4 || rv == 8) {
+                let mut sh = 1;
+                if rv == 4 { sh = 2; }
+                else if rv == 8 { sh = 3; }
+                let sh_ex = ir_add_ex(&mut *m, ir_ex_const(), sh, 0, 0, ir_ty_i64());
+                ir_set_ex(&mut *m, ex_id, ir_ex_binary(), ir_bin_shl(), b, sh_ex, ty);
+                return changes + 1;
+            }
+        }
+
+        // Algebraic simplifications with LHS constant
+        if lk == ir_ex_const() {
+            if (a == ir_bin_add() || a == ir_bin_bitor() || a == ir_bin_bitxor()) && lv == 0 {
+                opt_copy_expr_node(&mut *m, ex_id, c);
+                return changes + 1;
+            }
+            if a == ir_bin_mul() && lv == 1 {
+                opt_copy_expr_node(&mut *m, ex_id, c);
+                return changes + 1;
+            }
+            if (a == ir_bin_mul() || a == ir_bin_bitand()) && lv == 0 && opt_expr_is_pure(&*m, c) {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0, 0, 0, ty);
+                return changes + 1;
+            }
+            if a == ir_bin_mul() && (lv == 2 || lv == 4 || lv == 8) {
+                let mut sh = 1;
+                if lv == 4 { sh = 2; }
+                else if lv == 8 { sh = 3; }
+                let sh_ex = ir_add_ex(&mut *m, ir_ex_const(), sh, 0, 0, ir_ty_i64());
+                ir_set_ex(&mut *m, ex_id, ir_ex_binary(), ir_bin_shl(), c, sh_ex, ty);
+                return changes + 1;
+            }
+        }
+
+        // Same-local algebraic identities: x - x == 0, x ^ x == 0, x == x -> 1, x != x -> 0
+        if lk == ir_ex_local() && rk == ir_ex_local() && lv == rv {
+            if a == ir_bin_sub() || a == ir_bin_bitxor() {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0, 0, 0, ty);
+                return changes + 1;
+            }
+            if a == ir_bin_eq() || a == ir_bin_le() || a == ir_bin_ge() {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), 1, 0, 0, ir_ty_bool());
+                return changes + 1;
+            }
+            if a == ir_bin_ne() || a == ir_bin_lt() || a == ir_bin_gt() {
+                ir_set_ex(&mut *m, ex_id, ir_ex_const(), 0, 0, 0, ir_ty_bool());
+                return changes + 1;
+            }
+        }
+        return changes;
+    }
+
+    if k == ir_ex_cast() {
+        changes += opt_fold_expr(&mut *m, fidx, a, &mut *env_kind, &mut *env_val);
+        if b == c {
+            opt_copy_expr_node(&mut *m, ex_id, a);
+            return changes + 1;
+        }
+        if ir_ex_kind(&*m, a) == ir_ex_const() && !ir_ty_is_float(b) && !ir_ty_is_float(c) {
+            let fv = opt_fold_cast_const(ir_ex_a(&*m, a), c);
+            ir_set_ex(&mut *m, ex_id, ir_ex_const(), fv, 0, 0, c);
+            return changes + 1;
+        }
+        return changes;
+    }
+
+    if k == ir_ex_if() {
+        changes += opt_fold_expr(&mut *m, fidx, a, &mut *env_kind, &mut *env_val);
+        if ir_ex_kind(&*m, a) == ir_ex_const() {
+            let cv = ir_ex_a(&*m, a);
+            if cv != 0 {
+                changes += opt_fold_expr(&mut *m, fidx, b, &mut *env_kind, &mut *env_val);
+                opt_copy_expr_node(&mut *m, ex_id, b);
+            } else {
+                changes += opt_fold_expr(&mut *m, fidx, c, &mut *env_kind, &mut *env_val);
+                opt_copy_expr_node(&mut *m, ex_id, c);
+            }
+            return changes + 1;
+        }
+        // Fold branches conservatively without leaking mutations across branches
+        let mut ek_t = ib_new();
+        let mut ev_t = ib_new();
+        let mut ek_e = ib_new();
+        let mut ev_e = ib_new();
+        let mut i = 0;
+        while i < env_kind.len {
+            let vk = ib_get(&*env_kind, i);
+            let vv = ib_get(&*env_val, i);
+            ib_push(&mut ek_t, vk);
+            ib_push(&mut ev_t, vv);
+            ib_push(&mut ek_e, vk);
+            ib_push(&mut ev_e, vv);
+            i += 1;
+        }
+        changes += opt_fold_expr(&mut *m, fidx, b, &mut ek_t, &mut ev_t);
+        changes += opt_fold_expr(&mut *m, fidx, c, &mut ek_e, &mut ev_e);
+        ib_free(ek_t);
+        ib_free(ev_t);
+        ib_free(ek_e);
+        ib_free(ev_e);
+        return changes;
+    }
+
+    if k == ir_ex_block() {
+        changes += opt_fold_block(&mut *m, fidx, a, &mut *env_kind, &mut *env_val);
+        let tail = ir_blk_tail(&*m, a);
+        if tail >= 0 {
+            changes += opt_fold_expr(&mut *m, fidx, tail, &mut *env_kind, &mut *env_val);
+        }
+        return changes;
+    }
+
+    if k == ir_ex_call() || k == ir_ex_extern_call() {
+        let mut i = 0;
+        while i < c {
+            let arg = ib_get(&m.idx_list, b + i);
+            changes += opt_fold_expr(&mut *m, fidx, arg, &mut *env_kind, &mut *env_val);
+            i += 1;
+        }
+        return changes;
+    }
+
+    if k == ir_ex_print() || k == ir_ex_assert() || k == ir_ex_assume()
+        || k == ir_ex_load() || k == ir_ex_box_new()
+    {
+        changes += opt_fold_expr(&mut *m, fidx, a, &mut *env_kind, &mut *env_val);
+        return changes;
+    }
+
+    return 0;
+}
+
+fn opt_fold_block(m: &mut IrModule, fidx: i64, blk_id: i64, env_kind: &mut I64Buf, env_val: &mut I64Buf) -> i64 {
+    if blk_id < 0 {
+        return 0;
+    }
+    let mut changes = 0;
+    let start = ir_blk_start(&*m, blk_id);
+    let cnt = ir_blk_count(&*m, blk_id);
+    let nlocals = ir_fn_local_count(&*m, fidx);
+    let mut i = 0;
+    while i < cnt {
+        let sid = ib_get(&m.idx_list, start + i);
+        let sk = ir_st_kind(&*m, sid);
+        let sa = ir_st_a(&*m, sid);
+        let sb = ir_st_b(&*m, sid);
+        let sc = ir_st_c(&*m, sid);
+
+        if sk == ir_st_nop() {
+            i += 1;
+            continue;
+        }
+
+        if sk == ir_st_let() {
+            changes += opt_fold_expr(&mut *m, fidx, sb, &mut *env_kind, &mut *env_val);
+            opt_env_invalidate_slot(&mut *env_kind, &mut *env_val, sa);
+            if sc == 0 && sa >= 0 && sa < nlocals && (ir_local_flags(&*m, fidx, sa) & 1) == 0 {
+                let ik = ir_ex_kind(&*m, sb);
+                if ik == ir_ex_const() {
+                    ib_set(&mut *env_kind, sa, 1);
+                    ib_set(&mut *env_val, sa, ir_ex_a(&*m, sb));
+                } else if ik == ir_ex_local() {
+                    let src = ir_ex_a(&*m, sb);
+                    if src != sa && src >= 0 && src < nlocals && (ir_local_flags(&*m, fidx, src) & 1) == 0 {
+                        ib_set(&mut *env_kind, sa, 2);
+                        ib_set(&mut *env_val, sa, src);
+                    }
+                }
+            }
+        } else if sk == ir_st_assign() {
+            changes += opt_fold_expr(&mut *m, fidx, sb, &mut *env_kind, &mut *env_val);
+            if sc == 0 {
+                opt_env_invalidate_slot(&mut *env_kind, &mut *env_val, sa);
+                if sa >= 0 && sa < nlocals && (ir_local_flags(&*m, fidx, sa) & 1) == 0 {
+                    let vk = ir_ex_kind(&*m, sb);
+                    if vk == ir_ex_const() {
+                        ib_set(&mut *env_kind, sa, 1);
+                        ib_set(&mut *env_val, sa, ir_ex_a(&*m, sb));
+                    } else if vk == ir_ex_local() {
+                        let src = ir_ex_a(&*m, sb);
+                        if src != sa && src >= 0 && src < nlocals && (ir_local_flags(&*m, fidx, src) & 1) == 0 {
+                            ib_set(&mut *env_kind, sa, 2);
+                            ib_set(&mut *env_val, sa, src);
+                        }
+                    }
+                }
+            } else {
+                // Compound assignment: if rhs is 0 for += / -= / |= / ^= / <<= / >>=, or 1 for *= / /=, it's a nop!
+                if ir_ex_kind(&*m, sb) == ir_ex_const() {
+                    let rv = ir_ex_a(&*m, sb);
+                    if ((sc == ir_bin_add() || sc == ir_bin_sub() || sc == ir_bin_bitor()
+                        || sc == ir_bin_bitxor() || sc == ir_bin_shl() || sc == ir_bin_shr()) && rv == 0)
+                        || ((sc == ir_bin_mul() || sc == ir_bin_div()) && rv == 1)
+                    {
+                        ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                        changes += 1;
+                        i += 1;
+                        continue;
+                    }
+                }
+                opt_env_invalidate_slot(&mut *env_kind, &mut *env_val, sa);
+            }
+        } else if sk == ir_st_expr() || sk == ir_st_return() {
+            changes += opt_fold_expr(&mut *m, fidx, sa, &mut *env_kind, &mut *env_val);
+        } else if sk == ir_st_store() || sk == ir_st_memcpy() || sk == ir_st_memset_i64() {
+            changes += opt_fold_expr(&mut *m, fidx, sa, &mut *env_kind, &mut *env_val);
+            changes += opt_fold_expr(&mut *m, fidx, sb, &mut *env_kind, &mut *env_val);
+        } else if sk == ir_st_if() {
+            changes += opt_fold_expr(&mut *m, fidx, sa, &mut *env_kind, &mut *env_val);
+            // Collect locals written inside either branch to invalidate after the if
+            let mut written = ib_new();
+            let mut wi = 0;
+            while wi < nlocals {
+                ib_push(&mut written, 0);
+                wi += 1;
+            }
+            opt_collect_written_blk(&*m, sb, &mut written);
+            if sc >= 0 {
+                opt_collect_written_blk(&*m, sc, &mut written);
+            }
+            let mut ek_t = ib_new();
+            let mut ev_t = ib_new();
+            let mut ek_e = ib_new();
+            let mut ev_e = ib_new();
+            let mut ci = 0;
+            while ci < nlocals {
+                let vk = ib_get(&*env_kind, ci);
+                let vv = ib_get(&*env_val, ci);
+                ib_push(&mut ek_t, vk);
+                ib_push(&mut ev_t, vv);
+                ib_push(&mut ek_e, vk);
+                ib_push(&mut ev_e, vv);
+                ci += 1;
+            }
+            changes += opt_fold_block(&mut *m, fidx, sb, &mut ek_t, &mut ev_t);
+            if sc >= 0 {
+                changes += opt_fold_block(&mut *m, fidx, sc, &mut ek_e, &mut ev_e);
+            }
+            ib_free(ek_t);
+            ib_free(ev_t);
+            ib_free(ek_e);
+            ib_free(ev_e);
+            opt_env_invalidate_written(&mut *env_kind, &mut *env_val, &written);
+            ib_free(written);
+        } else if sk == ir_st_while() {
+            // Invalidate all locals modified anywhere in the loop before folding condition & body
+            let mut written = ib_new();
+            let mut wi = 0;
+            while wi < nlocals {
+                ib_push(&mut written, 0);
+                wi += 1;
+            }
+            opt_collect_written_expr(&*m, sa, &mut written);
+            opt_collect_written_blk(&*m, sb, &mut written);
+            opt_env_invalidate_written(&mut *env_kind, &mut *env_val, &written);
+            changes += opt_fold_expr(&mut *m, fidx, sa, &mut *env_kind, &mut *env_val);
+            changes += opt_fold_block(&mut *m, fidx, sb, &mut *env_kind, &mut *env_val);
+            opt_env_invalidate_written(&mut *env_kind, &mut *env_val, &written);
+            ib_free(written);
+        }
+        i += 1;
+    }
+    return changes;
+}
+
+// Count reads of each local slot across a block/expression for dead-store elimination.
+fn opt_count_reads_expr(m: &IrModule, ex_id: i64, reads: &mut I64Buf) {
+    if ex_id < 0 {
+        return;
+    }
+    let k = ir_ex_kind(m, ex_id);
+    let a = ir_ex_a(m, ex_id);
+    let b = ir_ex_b(m, ex_id);
+    let c = ir_ex_c(m, ex_id);
+    if k == ir_ex_local() || k == ir_ex_addr_local() {
+        if a >= 0 && a < reads.len {
+            let prev = ib_get(&*reads, a);
+            ib_set(&mut *reads, a, prev + 1);
+        }
+    } else if k == ir_ex_unary() {
+        opt_count_reads_expr(m, b, &mut *reads);
+    } else if k == ir_ex_binary() {
+        opt_count_reads_expr(m, b, &mut *reads);
+        opt_count_reads_expr(m, c, &mut *reads);
+    } else if k == ir_ex_if() {
+        opt_count_reads_expr(m, a, &mut *reads);
+        opt_count_reads_expr(m, b, &mut *reads);
+        opt_count_reads_expr(m, c, &mut *reads);
+    } else if k == ir_ex_block() {
+        opt_count_reads_blk(m, a, &mut *reads);
+    } else if k == ir_ex_call() || k == ir_ex_extern_call() {
+        let mut i = 0;
+        while i < c {
+            opt_count_reads_expr(m, ib_get(&m.idx_list, b + i), &mut *reads);
+            i += 1;
+        }
+    } else if k == ir_ex_print() || k == ir_ex_assert() || k == ir_ex_assume()
+        || k == ir_ex_load() || k == ir_ex_cast() || k == ir_ex_box_new()
+    {
+        opt_count_reads_expr(m, a, &mut *reads);
+    }
+}
+
+fn opt_count_reads_blk(m: &IrModule, blk_id: i64, reads: &mut I64Buf) {
+    if blk_id < 0 {
+        return;
+    }
+    let start = ir_blk_start(m, blk_id);
+    let cnt = ir_blk_count(m, blk_id);
+    let mut i = 0;
+    while i < cnt {
+        let sid = ib_get(&m.idx_list, start + i);
+        let sk = ir_st_kind(m, sid);
+        let sa = ir_st_a(m, sid);
+        let sb = ir_st_b(m, sid);
+        let sc = ir_st_c(m, sid);
+        if sk == ir_st_let() {
+            opt_count_reads_expr(m, sb, &mut *reads);
+        } else if sk == ir_st_assign() {
+            if sc != 0 && sa >= 0 && sa < reads.len {
+                let prev = ib_get(&*reads, sa);
+                ib_set(&mut *reads, sa, prev + 1);
+            }
+            opt_count_reads_expr(m, sb, &mut *reads);
+        } else if sk == ir_st_expr() || sk == ir_st_return() {
+            opt_count_reads_expr(m, sa, &mut *reads);
+        } else if sk == ir_st_if() {
+            opt_count_reads_expr(m, sa, &mut *reads);
+            opt_count_reads_blk(m, sb, &mut *reads);
+            if sc >= 0 {
+                opt_count_reads_blk(m, sc, &mut *reads);
+            }
+        } else if sk == ir_st_while() {
+            opt_count_reads_expr(m, sa, &mut *reads);
+            opt_count_reads_blk(m, sb, &mut *reads);
+        } else if sk == ir_st_store() || sk == ir_st_memcpy() || sk == ir_st_memset_i64() {
+            opt_count_reads_expr(m, sa, &mut *reads);
+            opt_count_reads_expr(m, sb, &mut *reads);
+        }
+        i += 1;
+    }
+    let tail = ir_blk_tail(m, blk_id);
+    if tail >= 0 {
+        opt_count_reads_expr(m, tail, &mut *reads);
+    }
+}
+
+fn opt_dce_block(m: &mut IrModule, fidx: i64, blk_id: i64, reads: &I64Buf) -> i64 {
+    if blk_id < 0 {
+        return 0;
+    }
+    let mut changes = 0;
+    let start = ir_blk_start(&*m, blk_id);
+    let cnt = ir_blk_count(&*m, blk_id);
+    let mut terminated = 0;
+    let mut i = 0;
+    while i < cnt {
+        let sid = ib_get(&m.idx_list, start + i);
+        let sk = ir_st_kind(&*m, sid);
+        if sk == ir_st_nop() {
+            i += 1;
+            continue;
+        }
+        if terminated != 0 {
+            ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+            changes += 1;
+            i += 1;
+            continue;
+        }
+
+        let sa = ir_st_a(&*m, sid);
+        let sb = ir_st_b(&*m, sid);
+        let sc = ir_st_c(&*m, sid);
+
+        if sk == ir_st_return() || sk == ir_st_break() || sk == ir_st_continue() {
+            terminated = 1;
+        } else if sk == ir_st_expr() {
+            if opt_expr_is_pure(&*m, sa) {
+                ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                changes += 1;
+            }
+        } else if sk == ir_st_let() {
+            if sc == 0 && sa >= 0 && sa < reads.len && ib_get(reads, sa) == 0 && (ir_local_flags(&*m, fidx, sa) & 1) == 0 {
+                if opt_expr_is_pure(&*m, sb) {
+                    ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                    changes += 1;
+                } else {
+                    ir_set_st(&mut *m, sid, ir_st_expr(), sb, 0, 0, 0);
+                    changes += 1;
+                }
+            }
+        } else if sk == ir_st_assign() {
+            if sc == 0 && sa >= 0 && sa < reads.len && ib_get(reads, sa) == 0 && (ir_local_flags(&*m, fidx, sa) & 1) == 0 {
+                if opt_expr_is_pure(&*m, sb) {
+                    ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                    changes += 1;
+                } else {
+                    ir_set_st(&mut *m, sid, ir_st_expr(), sb, 0, 0, 0);
+                    changes += 1;
+                }
+            }
+        } else if sk == ir_st_if() {
+            if ir_ex_kind(&*m, sa) == ir_ex_const() {
+                let cv = ir_ex_a(&*m, sa);
+                if cv == 0 && sc < 0 {
+                    ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                    changes += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            changes += opt_dce_block(&mut *m, fidx, sb, reads);
+            if sc >= 0 {
+                changes += opt_dce_block(&mut *m, fidx, sc, reads);
+            }
+        } else if sk == ir_st_while() {
+            if ir_ex_kind(&*m, sa) == ir_ex_const() && ir_ex_a(&*m, sa) == 0 {
+                ir_set_st(&mut *m, sid, ir_st_nop(), 0, 0, 0, 0);
+                changes += 1;
+                i += 1;
+                continue;
+            }
+            changes += opt_dce_block(&mut *m, fidx, sb, reads);
+        }
+        i += 1;
+    }
+    if terminated != 0 && ir_blk_tail(&*m, blk_id) >= 0 {
+        ir_blk_set_tail(&mut *m, blk_id, -1);
+        changes += 1;
+    }
+    return changes;
+}
+
+fn ir_optimize(m: &mut IrModule, opt_level: i64) -> i64 {
+    if opt_level <= 0 {
+        return 0;
+    }
+    let mut max_iters = 1;
+    if opt_level >= 2 {
+        max_iters = 4;
+    }
+    let mut total_changes = 0;
+    let mut f = 0;
+    while f < m.fn_count {
+        let body_blk = ir_fn_body_blk(&*m, f);
+        let nlocals = ir_fn_local_count(&*m, f);
+        let mut iter = 0;
+        while iter < max_iters {
+            let mut iter_changes = 0;
+
+            // 1. Constant folding + algebraic simplification + copy/constant propagation
+            let mut env_kind = ib_new();
+            let mut env_val = ib_new();
+            let mut li = 0;
+            while li < nlocals {
+                ib_push(&mut env_kind, 0);
+                ib_push(&mut env_val, 0);
+                li += 1;
+            }
+            iter_changes += opt_fold_block(&mut *m, f, body_blk, &mut env_kind, &mut env_val);
+            let tail = ir_blk_tail(&*m, body_blk);
+            if tail >= 0 {
+                iter_changes += opt_fold_expr(&mut *m, f, tail, &mut env_kind, &mut env_val);
+            }
+            ib_free(env_kind);
+            ib_free(env_val);
+
+            // 2. Dead code elimination
+            let mut reads = ib_new();
+            let mut ri = 0;
+            while ri < nlocals {
+                ib_push(&mut reads, 0);
+                ri += 1;
+            }
+            opt_count_reads_blk(&*m, body_blk, &mut reads);
+            iter_changes += opt_dce_block(&mut *m, f, body_blk, &reads);
+            ib_free(reads);
+
+            total_changes += iter_changes;
+            if iter_changes == 0 {
+                break;
+            }
+            iter += 1;
+        }
+        f += 1;
+    }
+    return total_changes;
+}

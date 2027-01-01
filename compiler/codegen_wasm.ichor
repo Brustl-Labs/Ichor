@@ -54,18 +54,64 @@ struct WasmFnCtx {
     in_loop: i64,
     break_depth: i64,
     cont_depth: i64,
-    fn_idx_offset: i64,
-    tmp_local: i64,
+    user_fn_base: i64,
+    ext_fn_base: i64,
+    print_fn_idx: i64,
+    alloc_fn_idx: i64,
+    cur_fn: i64,
+    has_frame: i64,
+    frame_size: i64,
+    tmp_local: i64,    // i64
+    tmp2_local: i64,   // i64
+    fp_local: i64,     // i32
+    loop_i_local: i64, // i32
+    opt_level: i64,
 }
 
-fn wctx_new(fn_idx_offset: i64, tmp_local: i64) -> WasmFnCtx {
+fn wctx_new(
+    user_fn_base: i64,
+    ext_fn_base: i64,
+    print_fn_idx: i64,
+    alloc_fn_idx: i64,
+    cur_fn: i64,
+    has_frame: i64,
+    frame_size: i64,
+    tmp_local: i64,
+    opt_level: i64,
+) -> WasmFnCtx {
     return WasmFnCtx {
         in_loop: 0,
         break_depth: 0,
         cont_depth: 0,
-        fn_idx_offset: fn_idx_offset,
+        user_fn_base: user_fn_base,
+        ext_fn_base: ext_fn_base,
+        print_fn_idx: print_fn_idx,
+        alloc_fn_idx: alloc_fn_idx,
+        cur_fn: cur_fn,
+        has_frame: has_frame,
+        frame_size: frame_size,
         tmp_local: tmp_local,
+        tmp2_local: tmp_local + 1,
+        fp_local: tmp_local + 2,
+        loop_i_local: tmp_local + 3,
+        opt_level: opt_level,
     };
+}
+
+fn wasm_data_base() -> i64 { return 1024; }
+fn wasm_stack_top() -> i64 { return 524288; } // 512 KiB
+fn wasm_heap_base() -> i64 { return 524288; } // grows upward from 512 KiB
+
+fn wasm_fn_needs_frame(ir: &IrModule, fidx: i64) -> i64 {
+    let n = ir_fn_local_count(ir, fidx);
+    let mut i = 0;
+    while i < n {
+        if (ir_local_flags(ir, fidx, i) & 1) != 0 {
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
 }
 
 fn wasm_emit_binop(out: &mut ByteBuf, op: i64) {
@@ -88,6 +134,130 @@ fn wasm_emit_binop(out: &mut ByteBuf, op: i64) {
     else { bb_push_byte(&mut *out, 124); }
 }
 
+fn wasm_emit_load_op(out: &mut ByteBuf, sz: i64, is_signed: i64) {
+    if sz == 1 {
+        if is_signed != 0 { bb_push_byte(&mut *out, 48); } // 0x30 i64.load8_s
+        else { bb_push_byte(&mut *out, 49); }              // 0x31 i64.load8_u
+    } else if sz == 2 {
+        if is_signed != 0 { bb_push_byte(&mut *out, 50); } // 0x32 i64.load16_s
+        else { bb_push_byte(&mut *out, 51); }              // 0x33 i64.load16_u
+    } else if sz == 4 {
+        if is_signed != 0 { bb_push_byte(&mut *out, 52); } // 0x34 i64.load32_s
+        else { bb_push_byte(&mut *out, 53); }              // 0x35 i64.load32_u
+    } else {
+        bb_push_byte(&mut *out, 41); // 0x29 i64.load
+    }
+    wasm_push_uleb(&mut *out, 0); // align = 0
+    wasm_push_uleb(&mut *out, 0); // offset = 0
+}
+
+fn wasm_emit_store_op(out: &mut ByteBuf, sz: i64) {
+    if sz == 1 { bb_push_byte(&mut *out, 60); }      // 0x3C i64.store8
+    else if sz == 2 { bb_push_byte(&mut *out, 61); } // 0x3D i64.store16
+    else if sz == 4 { bb_push_byte(&mut *out, 62); } // 0x3E i64.store32
+    else { bb_push_byte(&mut *out, 55); }            // 0x37 i64.store
+    wasm_push_uleb(&mut *out, 0); // align = 0
+    wasm_push_uleb(&mut *out, 0); // offset = 0
+}
+
+// Emit byte-by-byte memcpy loop: dst_ptr in `c.tmp2_local` (i64), src_ptr in `c.tmp_local` (i64), `byte_size` bytes.
+fn wasm_emit_memcpy_loop(out: &mut ByteBuf, c: &WasmFnCtx, byte_size: i64) {
+    if byte_size <= 0 {
+        return;
+    }
+    // loop_i = 0
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 0); // i32.const 0
+    bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.loop_i_local); // local.set loop_i
+    bb_push_byte(&mut *out, 3); bb_push_byte(&mut *out, 64); // loop void
+    // dst_byte_addr = i32.wrap_i64(tmp2) + loop_i
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
+    bb_push_byte(&mut *out, 167); // i32.wrap_i64
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 106); // i32.add
+    // src_byte = i64.load8_u(i32.wrap_i64(tmp) + loop_i)
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
+    bb_push_byte(&mut *out, 167); // i32.wrap_i64
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 106); // i32.add
+    bb_push_byte(&mut *out, 49); wasm_push_uleb(&mut *out, 0); wasm_push_uleb(&mut *out, 0); // i64.load8_u
+    // i64.store8
+    bb_push_byte(&mut *out, 60); wasm_push_uleb(&mut *out, 0); wasm_push_uleb(&mut *out, 0); // i64.store8
+    // loop_i += 1; if loop_i < byte_size br 0
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 1);
+    bb_push_byte(&mut *out, 106); // i32.add
+    bb_push_byte(&mut *out, 34); wasm_push_uleb(&mut *out, c.loop_i_local); // local.tee loop_i
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, byte_size);
+    bb_push_byte(&mut *out, 72); // 0x48 i32.lt_s
+    bb_push_byte(&mut *out, 13); wasm_push_uleb(&mut *out, 0); // br_if 0
+    bb_push_byte(&mut *out, 11); // end loop
+}
+
+// Emit i64-element memset loop: dst_ptr in `c.tmp2_local` (i64), val in `c.tmp_local` (i64), `count` elements.
+fn wasm_emit_memset_i64_loop(out: &mut ByteBuf, c: &WasmFnCtx, count: i64) {
+    if count <= 0 {
+        return;
+    }
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 0);
+    bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 3); bb_push_byte(&mut *out, 64); // loop void
+    // addr = i32.wrap_i64(tmp2) + (loop_i << 3)
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
+    bb_push_byte(&mut *out, 167); // i32.wrap_i64
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 3);
+    bb_push_byte(&mut *out, 116); // 0x74 i32.shl
+    bb_push_byte(&mut *out, 106); // i32.add
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
+    bb_push_byte(&mut *out, 55); wasm_push_uleb(&mut *out, 0); wasm_push_uleb(&mut *out, 0); // i64.store
+    // loop_i += 1; if loop_i < count br 0
+    bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 1);
+    bb_push_byte(&mut *out, 106);
+    bb_push_byte(&mut *out, 34); wasm_push_uleb(&mut *out, c.loop_i_local);
+    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, count);
+    bb_push_byte(&mut *out, 72); // i32.lt_s
+    bb_push_byte(&mut *out, 13); wasm_push_uleb(&mut *out, 0);
+    bb_push_byte(&mut *out, 11); // end loop
+}
+
+fn wasm_emit_get_local_val(out: &mut ByteBuf, c: &WasmFnCtx, ir: &IrModule, slot: i64) {
+    if c.has_frame != 0 && (ir_local_flags(ir, c.cur_fn, slot) & 1) != 0 {
+        let foff = ir_local_frame_off(ir, c.cur_fn, slot);
+        bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.fp_local); // local.get fp
+        bb_push_byte(&mut *out, 41); // 0x29 i64.load
+        wasm_push_uleb(&mut *out, 0);
+        wasm_push_uleb(&mut *out, foff);
+    } else {
+        bb_push_byte(&mut *out, 32); // 0x20 local.get
+        wasm_push_uleb(&mut *out, slot);
+    }
+}
+
+fn wasm_emit_set_local_from_stack(out: &mut ByteBuf, c: &WasmFnCtx, ir: &IrModule, slot: i64) {
+    if c.has_frame != 0 && (ir_local_flags(ir, c.cur_fn, slot) & 1) != 0 {
+        let foff = ir_local_frame_off(ir, c.cur_fn, slot);
+        bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local); // local.set tmp
+        bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.fp_local);  // local.get fp
+        bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local); // local.get tmp
+        bb_push_byte(&mut *out, 55); // 0x37 i64.store
+        wasm_push_uleb(&mut *out, 0);
+        wasm_push_uleb(&mut *out, foff);
+    } else {
+        bb_push_byte(&mut *out, 33); // 0x21 local.set
+        wasm_push_uleb(&mut *out, slot);
+    }
+}
+
+fn wasm_emit_epilogue_restore_sp(out: &mut ByteBuf, c: &WasmFnCtx) {
+    if c.has_frame != 0 {
+        bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.fp_local);
+        bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, c.frame_size);
+        bb_push_byte(&mut *out, 106); // i32.add
+        bb_push_byte(&mut *out, 36); wasm_push_uleb(&mut *out, 0); // global.set 0 ($sp)
+    }
+}
+
 // Emits expression leaving 1 `i64` value on the Wasm operand stack (unless `need_val == 0`).
 fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i64, need_val: i64) {
     if ex_id < 0 {
@@ -102,15 +272,95 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i6
     let b = ir_ex_b(ir, ex_id);
     let c_arg = ir_ex_c(ir, ex_id);
 
-    if kind == ir_ex_const() {
+    if kind == ir_ex_const() || kind == ir_ex_f64() {
         if need_val != 0 {
             bb_push_byte(&mut *out, 66); // 0x42 i64.const
             wasm_push_sleb(&mut *out, a);
         }
+    } else if kind == ir_ex_str() {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, wasm_data_base() + a);
+        }
+    } else if kind == ir_ex_addr_static() {
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, wasm_data_base() + ir_static_data_off(ir, a));
+        }
+    } else if kind == ir_ex_addr_local() {
+        if need_val != 0 {
+            let foff = ir_local_frame_off(ir, c.cur_fn, a);
+            bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.fp_local);
+            if foff != 0 {
+                bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, foff);
+                bb_push_byte(&mut *out, 106); // i32.add
+            }
+            bb_push_byte(&mut *out, 173); // 0xAD i64.extend_i32_u
+        }
     } else if kind == ir_ex_local() {
         if need_val != 0 {
-            bb_push_byte(&mut *out, 32); // 0x20 local.get
-            wasm_push_uleb(&mut *out, a);
+            wasm_emit_get_local_val(&mut *out, &*c, ir, a);
+        }
+    } else if kind == ir_ex_load() {
+        wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
+        bb_push_byte(&mut *out, 167); // i32.wrap_i64
+        wasm_emit_load_op(&mut *out, b, c_arg);
+        if need_val == 0 {
+            bb_push_byte(&mut *out, 26); // drop
+        }
+    } else if kind == ir_ex_cast() {
+        wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
+        if c_arg == ir_ty_bool() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 0);
+            bb_push_byte(&mut *out, 82);  // i64.ne
+            bb_push_byte(&mut *out, 173); // i64.extend_i32_u
+        } else if c_arg == ir_ty_u8() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 255);
+            bb_push_byte(&mut *out, 131); // i64.and
+        } else if c_arg == ir_ty_i8() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 56);
+            bb_push_byte(&mut *out, 134); // i64.shl
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 56);
+            bb_push_byte(&mut *out, 135); // i64.shr_s
+        } else if c_arg == ir_ty_u16() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 65535);
+            bb_push_byte(&mut *out, 131);
+        } else if c_arg == ir_ty_i16() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 48);
+            bb_push_byte(&mut *out, 134);
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 48);
+            bb_push_byte(&mut *out, 135);
+        } else if c_arg == ir_ty_u32() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 4294967295);
+            bb_push_byte(&mut *out, 131);
+        } else if c_arg == ir_ty_i32() {
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 32);
+            bb_push_byte(&mut *out, 134);
+            bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, 32);
+            bb_push_byte(&mut *out, 135);
+        }
+        if need_val == 0 {
+            bb_push_byte(&mut *out, 26); // drop
+        }
+    } else if kind == ir_ex_box_new() {
+        // Evaluate value (or src ptr for aggregates) into tmp_local
+        wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
+        bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);
+        let mut alloc_sz = b;
+        if alloc_sz < 8 { alloc_sz = 8; }
+        bb_push_byte(&mut *out, 66); wasm_push_sleb(&mut *out, alloc_sz);
+        bb_push_byte(&mut *out, 16); wasm_push_uleb(&mut *out, c.alloc_fn_idx);
+        bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local);
+        if c_arg == 0 {
+            bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
+            bb_push_byte(&mut *out, 167); // i32.wrap_i64
+            bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
+            bb_push_byte(&mut *out, 55); wasm_push_uleb(&mut *out, 0); wasm_push_uleb(&mut *out, 0); // i64.store
+        } else {
+            wasm_emit_memcpy_loop(&mut *out, &*c, b);
+        }
+        if need_val != 0 {
+            bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
         }
     } else if kind == ir_ex_unary() {
         if a == ir_un_neg() {
@@ -134,7 +384,6 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i6
             bb_push_byte(&mut *out, 26); // drop
         }
     } else if kind == ir_ex_if() {
-        // Explicit short-circuit conditional expression
         wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
         bb_push_byte(&mut *out, 80); // 0x50 i64.eqz
         bb_push_byte(&mut *out, 69); // 0x45 i32.eqz
@@ -169,14 +418,13 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i6
         wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
         bb_push_byte(&mut *out, 66); // 0x42 i64.const (newline flag 0/1)
         wasm_push_sleb(&mut *out, b);
-        bb_push_byte(&mut *out, 16); // 0x10 call __ichor_print_i64 (func idx 1)
-        wasm_push_uleb(&mut *out, 1);
+        bb_push_byte(&mut *out, 16); // 0x10 call __ichor_print_i64
+        wasm_push_uleb(&mut *out, c.print_fn_idx);
         if need_val != 0 {
             bb_push_byte(&mut *out, 66);
             wasm_push_sleb(&mut *out, 0);
         }
     } else if kind == ir_ex_assert() {
-        // Trap contract (WebAssembly): core Wasm deterministically traps via `unreachable` (0x00).
         wasm_emit_expr(&mut *out, &mut *c, ir, a, 1);
         bb_push_byte(&mut *out, 80); // 0x50 i64.eqz -> i32
         bb_push_byte(&mut *out, 4);  // 0x04 if
@@ -203,8 +451,26 @@ fn wasm_emit_expr(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, ex_id: i6
             ai += 1;
         }
         bb_push_byte(&mut *out, 16); // 0x10 call
-        wasm_push_uleb(&mut *out, fidx + c.fn_idx_offset);
-        let is_v = ir_fn_ret_ty(ir, fidx) == ir_ty_void();
+        wasm_push_uleb(&mut *out, fidx + c.user_fn_base);
+        let is_v = ir_fn_ret_ty(ir, fidx) == ir_ty_void() || ir_fn_has_sret(ir, fidx) != 0;
+        if is_v && need_val != 0 {
+            bb_push_byte(&mut *out, 66);
+            wasm_push_sleb(&mut *out, 0);
+        } else if !is_v && need_val == 0 {
+            bb_push_byte(&mut *out, 26); // drop
+        }
+    } else if kind == ir_ex_extern_call() {
+        let eidx = a;
+        let arg_start = b;
+        let arg_count = c_arg;
+        let mut ai = 0;
+        while ai < arg_count {
+            wasm_emit_expr(&mut *out, &mut *c, ir, ib_get(&ir.idx_list, arg_start + ai), 1);
+            ai += 1;
+        }
+        bb_push_byte(&mut *out, 16); // 0x10 call
+        wasm_push_uleb(&mut *out, eidx + c.ext_fn_base);
+        let is_v = ir_extern_ret_ty(ir, eidx) == ir_ty_void();
         if is_v && need_val != 0 {
             bb_push_byte(&mut *out, 66);
             wasm_push_sleb(&mut *out, 0);
@@ -224,31 +490,81 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
         let sa = ir_st_a(ir, sid);
         let sb = ir_st_b(ir, sid);
         let sc = ir_st_c(ir, sid);
+        let sd = ir_st_d(ir, sid);
 
-        if sk == ir_st_let() {
-            wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
-            bb_push_byte(&mut *out, 33); // 0x21 local.set
-            wasm_push_uleb(&mut *out, sa);
+        if sk == ir_st_nop() {
+            // eliminated by optimizer
+        } else if sk == ir_st_let() {
+            if sc == 0 {
+                wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+                wasm_emit_set_local_from_stack(&mut *out, &*c, ir, sa);
+            } else {
+                // Aggregate initialization: copy `sd` bytes from `sb` (src addr) into local `sa`
+                wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+                bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);
+                let foff = ir_local_frame_off(ir, c.cur_fn, sa);
+                bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.fp_local);
+                if foff != 0 {
+                    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, foff);
+                    bb_push_byte(&mut *out, 106); // i32.add
+                }
+                bb_push_byte(&mut *out, 173); // i64.extend_i32_u
+                bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local);
+                wasm_emit_memcpy_loop(&mut *out, &*c, sd);
+            }
         } else if sk == ir_st_assign() {
             if sc == 0 {
                 wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
             } else {
                 wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
-                bb_push_byte(&mut *out, 33); // 0x21 local.set tmp
-                wasm_push_uleb(&mut *out, c.tmp_local);
-                bb_push_byte(&mut *out, 32); // 0x20 local.get sa
-                wasm_push_uleb(&mut *out, sa);
-                bb_push_byte(&mut *out, 32); // 0x20 local.get tmp
-                wasm_push_uleb(&mut *out, c.tmp_local);
+                bb_push_byte(&mut *out, 33); // 0x21 local.set tmp2
+                wasm_push_uleb(&mut *out, c.tmp2_local);
+                wasm_emit_get_local_val(&mut *out, &*c, ir, sa);
+                bb_push_byte(&mut *out, 32); // 0x20 local.get tmp2
+                wasm_push_uleb(&mut *out, c.tmp2_local);
                 wasm_emit_binop(&mut *out, sc);
             }
-            bb_push_byte(&mut *out, 33); // local.set
-            wasm_push_uleb(&mut *out, sa);
+            wasm_emit_set_local_from_stack(&mut *out, &*c, ir, sa);
+        } else if sk == ir_st_store() {
+            // sa = addr_ex, sb = val_ex, sc = byte_size, sd = compound_op
+            if sd == 0 {
+                // Keep addr on Wasm operand stack across sb evaluation so nested exprs (e.g. box_new) cannot clobber it
+                wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
+                bb_push_byte(&mut *out, 167); // i32.wrap_i64
+                wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+                wasm_emit_store_op(&mut *out, sc);
+            } else {
+                wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
+                wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+                bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local); // rhs
+                bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);  // addr
+                bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
+                bb_push_byte(&mut *out, 167); // i32.wrap_i64
+                wasm_emit_load_op(&mut *out, sc, 1);
+                bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
+                wasm_emit_binop(&mut *out, sd);
+                bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local);
+                bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
+                bb_push_byte(&mut *out, 167); // i32.wrap_i64
+                bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
+                wasm_emit_store_op(&mut *out, sc);
+            }
+        } else if sk == ir_st_memcpy() {
+            wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
+            wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+            bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);  // src
+            bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local); // dst
+            wasm_emit_memcpy_loop(&mut *out, &*c, sc);
+        } else if sk == ir_st_memset_i64() {
+            wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
+            wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
+            bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);  // val
+            bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local); // dst
+            wasm_emit_memset_i64_loop(&mut *out, &*c, sc);
         } else if sk == ir_st_expr() {
             wasm_emit_expr(&mut *out, &mut *c, ir, sa, 0);
         } else if sk == ir_st_if() {
             wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
-            // Full 64-bit truthiness test: `i64.eqz` (0x50) followed by `i32.eqz` (0x45)
             bb_push_byte(&mut *out, 80); // 0x50 i64.eqz
             bb_push_byte(&mut *out, 69); // 0x45 i32.eqz
             bb_push_byte(&mut *out, 4);  // 0x04 if
@@ -305,6 +621,7 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
             if sa >= 0 {
                 wasm_emit_expr(&mut *out, &mut *c, ir, sa, 1);
             }
+            wasm_emit_epilogue_restore_sp(&mut *out, &*c);
             bb_push_byte(&mut *out, 15); // 0x0F return
         }
         i += 1;
@@ -420,6 +737,36 @@ fn wasm_emit_print_helper_body() -> ByteBuf {
     return b;
 }
 
+// Emits body of `__ichor_alloc(local 0: byte_size i64) -> i64` bump-allocating from global 1 ($hp).
+fn wasm_emit_alloc_helper_body() -> ByteBuf {
+    let mut b = bb_with_cap(64);
+    // 1 local: i32 (local 1 = ptr)
+    wasm_push_uleb(&mut b, 1);
+    wasm_push_uleb(&mut b, 1);
+    bb_push_byte(&mut b, 127); // i32
+
+    // ptr = global.get 1 ($hp)
+    bb_push_byte(&mut b, 35); wasm_push_uleb(&mut b, 1);
+    bb_push_byte(&mut b, 33); wasm_push_uleb(&mut b, 1);
+
+    // $hp = ptr + ((i32.wrap_i64(size) + 7) & ~7)
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 1); // local.get ptr
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 0); // local.get size
+    bb_push_byte(&mut b, 167);                           // i32.wrap_i64
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, 7);
+    bb_push_byte(&mut b, 106);                           // i32.add
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, -8);
+    bb_push_byte(&mut b, 113);                           // 0x71 i32.and
+    bb_push_byte(&mut b, 106);                           // i32.add
+    bb_push_byte(&mut b, 36); wasm_push_uleb(&mut b, 1); // global.set 1 ($hp)
+
+    // return i64.extend_i32_u(ptr)
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 1);
+    bb_push_byte(&mut b, 173); // i64.extend_i32_u
+    bb_push_byte(&mut b, 11);  // end
+    return b;
+}
+
 fn wasm_has_user_start(ir: &IrModule) -> bool {
     let mut i = 0;
     while i < ir.fn_count {
@@ -431,7 +778,7 @@ fn wasm_has_user_start(ir: &IrModule) -> bool {
     return false;
 }
 
-fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
+fn codegen_emit_wasm(ir: &IrModule, opt_level: i64) -> ByteBuf {
     let mut out = bb_with_cap(4096);
 
     // WebAssembly 1.0 binary magic (`\0asm`) and version (1)
@@ -445,22 +792,51 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     bb_push_byte(&mut out, 0);
 
     let has_wasi = ir.uses_print != 0;
+    let has_alloc = ir.uses_box != 0;
+    let has_data = ir.data_bytes.len > 0;
+    let has_mem = has_wasi || ir.uses_mem != 0 || has_alloc || has_data;
     let emit_start = has_wasi && ir.main_fn_idx >= 0 && !wasm_has_user_start(ir);
-    let mut fn_idx_offset = 0;
+
+    // Function index layout:
+    //   [0 if has_wasi]: wasi_snapshot_preview1.fd_write
+    //   [ext_fn_base .. ext_fn_base + ir.extern_count): env.<extern>
+    //   [print_fn_idx if has_wasi]: __ichor_print_i64
+    //   [alloc_fn_idx if has_alloc]: __ichor_alloc
+    //   [user_fn_base .. user_fn_base + ir.fn_count): user fns
+    //   [user_fn_base + ir.fn_count if emit_start]: _start
+    let mut next_fn_idx = 0;
     if has_wasi {
-        fn_idx_offset = 2; // 0 = fd_write import, 1 = __ichor_print_i64
+        next_fn_idx += 1;
     }
+    let ext_fn_base = next_fn_idx;
+    next_fn_idx += ir.extern_count;
+    let mut print_fn_idx = -1;
+    if has_wasi {
+        print_fn_idx = next_fn_idx;
+        next_fn_idx += 1;
+    }
+    let mut alloc_fn_idx = -1;
+    if has_alloc {
+        alloc_fn_idx = next_fn_idx;
+        next_fn_idx += 1;
+    }
+    let user_fn_base = next_fn_idx;
 
     // ---- Section 1: Type section ----
-    let mut type_count = ir.fn_count;
+    let mut type_count = ir.fn_count + ir.extern_count;
     if has_wasi {
         type_count += 2; // fd_write + __ichor_print_i64
+    }
+    if has_alloc {
+        type_count += 1; // __ichor_alloc
     }
     if emit_start {
         type_count += 1; // _start () -> ()
     }
     let mut sec_type = bb_new();
     wasm_push_uleb(&mut sec_type, type_count);
+
+    // 0 .. ir.fn_count: user function types
     let mut f = 0;
     while f < ir.fn_count {
         let p_count = ir_fn_param_count(ir, f);
@@ -471,7 +847,7 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
             bb_push_byte(&mut sec_type, 126); // 0x7E i64
             p += 1;
         }
-        if ir_fn_ret_ty(ir, f) == ir_ty_void() {
+        if ir_fn_ret_ty(ir, f) == ir_ty_void() || ir_fn_has_sret(ir, f) != 0 {
             wasm_push_uleb(&mut sec_type, 0);
         } else {
             wasm_push_uleb(&mut sec_type, 1);
@@ -479,10 +855,34 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         }
         f += 1;
     }
-    let fd_write_type_idx = ir.fn_count;
-    let print_type_idx = ir.fn_count + 1;
-    let start_type_idx = ir.fn_count + 2;
+
+    // ir.fn_count .. ir.fn_count + ir.extern_count: extern function types
+    let ext_type_base = ir.fn_count;
+    let mut ei = 0;
+    while ei < ir.extern_count {
+        let epc = ir_extern_param_count(ir, ei);
+        bb_push_byte(&mut sec_type, 96);
+        wasm_push_uleb(&mut sec_type, epc);
+        let mut ep = 0;
+        while ep < epc {
+            bb_push_byte(&mut sec_type, 126); // i64
+            ep += 1;
+        }
+        if ir_extern_ret_ty(ir, ei) == ir_ty_void() {
+            wasm_push_uleb(&mut sec_type, 0);
+        } else {
+            wasm_push_uleb(&mut sec_type, 1);
+            bb_push_byte(&mut sec_type, 126);
+        }
+        ei += 1;
+    }
+
+    let mut next_type_idx = ir.fn_count + ir.extern_count;
+    let mut fd_write_type_idx = -1;
+    let mut print_type_idx = -1;
     if has_wasi {
+        fd_write_type_idx = next_type_idx;
+        next_type_idx += 1;
         // fd_write: (i32, i32, i32, i32) -> (i32)
         bb_push_byte(&mut sec_type, 96);
         wasm_push_uleb(&mut sec_type, 4);
@@ -493,6 +893,8 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         wasm_push_uleb(&mut sec_type, 1);
         bb_push_byte(&mut sec_type, 127);
 
+        print_type_idx = next_type_idx;
+        next_type_idx += 1;
         // __ichor_print_i64: (i64, i64) -> ()
         bb_push_byte(&mut sec_type, 96);
         wasm_push_uleb(&mut sec_type, 2);
@@ -500,7 +902,20 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         bb_push_byte(&mut sec_type, 126);
         wasm_push_uleb(&mut sec_type, 0);
     }
+    let mut alloc_type_idx = -1;
+    if has_alloc {
+        alloc_type_idx = next_type_idx;
+        next_type_idx += 1;
+        // __ichor_alloc: (i64) -> (i64)
+        bb_push_byte(&mut sec_type, 96);
+        wasm_push_uleb(&mut sec_type, 1);
+        bb_push_byte(&mut sec_type, 126);
+        wasm_push_uleb(&mut sec_type, 1);
+        bb_push_byte(&mut sec_type, 126);
+    }
+    let mut start_type_idx = -1;
     if emit_start {
+        start_type_idx = next_type_idx;
         // _start: () -> ()
         bb_push_byte(&mut sec_type, 96);
         wasm_push_uleb(&mut sec_type, 0);
@@ -509,14 +924,31 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     wasm_push_section(&mut out, 1, &sec_type);
     bb_free(sec_type);
 
-    // ---- Section 2: Import section (WASI fd_write) ----
+    // ---- Section 2: Import section (WASI fd_write + extern "C" env imports) ----
+    let mut import_count = ir.extern_count;
     if has_wasi {
+        import_count += 1;
+    }
+    if import_count > 0 {
         let mut sec_imp = bb_new();
-        wasm_push_uleb(&mut sec_imp, 1);
-        wasm_push_name_cstr(&mut sec_imp, "wasi_snapshot_preview1");
-        wasm_push_name_cstr(&mut sec_imp, "fd_write");
-        bb_push_byte(&mut sec_imp, 0); // import kind = func
-        wasm_push_uleb(&mut sec_imp, fd_write_type_idx);
+        wasm_push_uleb(&mut sec_imp, import_count);
+        if has_wasi {
+            wasm_push_name_cstr(&mut sec_imp, "wasi_snapshot_preview1");
+            wasm_push_name_cstr(&mut sec_imp, "fd_write");
+            bb_push_byte(&mut sec_imp, 0); // import kind = func
+            wasm_push_uleb(&mut sec_imp, fd_write_type_idx);
+        }
+        let mut ii = 0;
+        while ii < ir.extern_count {
+            wasm_push_name_cstr(&mut sec_imp, "env");
+            let eno = ir_extern_name_off(ir, ii);
+            let enl = ir_extern_name_len(ir, ii);
+            wasm_push_uleb(&mut sec_imp, enl);
+            bb_push_slice(&mut sec_imp, &ir.pool, eno, enl);
+            bb_push_byte(&mut sec_imp, 0); // import kind = func
+            wasm_push_uleb(&mut sec_imp, ext_type_base + ii);
+            ii += 1;
+        }
         wasm_push_section(&mut out, 2, &sec_imp);
         bb_free(sec_imp);
     }
@@ -524,15 +956,21 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     // ---- Section 3: Function section ----
     let mut def_fn_count = ir.fn_count;
     if has_wasi {
-        def_fn_count += 1; // __ichor_print_i64
+        def_fn_count += 1;
+    }
+    if has_alloc {
+        def_fn_count += 1;
     }
     if emit_start {
-        def_fn_count += 1; // _start
+        def_fn_count += 1;
     }
     let mut sec_fn = bb_new();
     wasm_push_uleb(&mut sec_fn, def_fn_count);
     if has_wasi {
         wasm_push_uleb(&mut sec_fn, print_type_idx);
+    }
+    if has_alloc {
+        wasm_push_uleb(&mut sec_fn, alloc_type_idx);
     }
     let mut fi = 0;
     while fi < ir.fn_count {
@@ -545,19 +983,41 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     wasm_push_section(&mut out, 3, &sec_fn);
     bb_free(sec_fn);
 
-    // ---- Section 5: Memory section (1 page = 64 KiB for WASI I/O) ----
-    if has_wasi {
+    // ---- Section 5: Memory section ----
+    if has_mem {
+        let mut min_pages = 1;
+        if ir.uses_mem != 0 || has_alloc || has_data {
+            min_pages = 16; // 1 MiB (512 KiB stack + 512 KiB heap)
+        }
         let mut sec_mem = bb_new();
         wasm_push_uleb(&mut sec_mem, 1); // 1 memory
         bb_push_byte(&mut sec_mem, 0);   // limits: min only
-        wasm_push_uleb(&mut sec_mem, 1); // min = 1 page
+        wasm_push_uleb(&mut sec_mem, min_pages);
         wasm_push_section(&mut out, 5, &sec_mem);
         bb_free(sec_mem);
     }
 
+    // ---- Section 6: Global section ($sp and $hp when linear memory is active) ----
+    if has_mem && (ir.uses_mem != 0 || has_alloc || has_data) {
+        let mut sec_glob = bb_new();
+        wasm_push_uleb(&mut sec_glob, 2); // 2 globals: $sp (0), $hp (1)
+        // Global 0: $sp (mutable i32)
+        bb_push_byte(&mut sec_glob, 127); // i32
+        bb_push_byte(&mut sec_glob, 1);   // mut
+        bb_push_byte(&mut sec_glob, 65); wasm_push_sleb(&mut sec_glob, wasm_stack_top());
+        bb_push_byte(&mut sec_glob, 11);  // end
+        // Global 1: $hp (mutable i32)
+        bb_push_byte(&mut sec_glob, 127); // i32
+        bb_push_byte(&mut sec_glob, 1);   // mut
+        bb_push_byte(&mut sec_glob, 65); wasm_push_sleb(&mut sec_glob, wasm_heap_base());
+        bb_push_byte(&mut sec_glob, 11);  // end
+        wasm_push_section(&mut out, 6, &sec_glob);
+        bb_free(sec_glob);
+    }
+
     // ---- Section 7: Export section ----
     let mut exp_count = ir.fn_count;
-    if has_wasi {
+    if has_mem {
         exp_count += 1; // "memory"
     }
     if emit_start {
@@ -565,25 +1025,25 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     }
     let mut sec_exp = bb_new();
     wasm_push_uleb(&mut sec_exp, exp_count);
-    if has_wasi {
+    if has_mem {
         wasm_push_name_cstr(&mut sec_exp, "memory");
         bb_push_byte(&mut sec_exp, 2); // export kind = memory
         wasm_push_uleb(&mut sec_exp, 0);
     }
-    let mut ei = 0;
-    while ei < ir.fn_count {
-        let noff = ir_fn_name_off(ir, ei);
-        let nlen = ir_fn_name_len(ir, ei);
+    let mut exi = 0;
+    while exi < ir.fn_count {
+        let noff = ir_fn_name_off(ir, exi);
+        let nlen = ir_fn_name_len(ir, exi);
         wasm_push_uleb(&mut sec_exp, nlen);
         bb_push_slice(&mut sec_exp, &ir.pool, noff, nlen);
         bb_push_byte(&mut sec_exp, 0); // export kind = func
-        wasm_push_uleb(&mut sec_exp, ei + fn_idx_offset);
-        ei += 1;
+        wasm_push_uleb(&mut sec_exp, exi + user_fn_base);
+        exi += 1;
     }
     if emit_start {
         wasm_push_name_cstr(&mut sec_exp, "_start");
         bb_push_byte(&mut sec_exp, 0); // export kind = func
-        wasm_push_uleb(&mut sec_exp, ir.fn_count + fn_idx_offset);
+        wasm_push_uleb(&mut sec_exp, ir.fn_count + user_fn_base);
     }
     wasm_push_section(&mut out, 7, &sec_exp);
     bb_free(sec_exp);
@@ -597,23 +1057,66 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         bb_push_buf(&mut sec_code, &print_body);
         bb_free(print_body);
     }
+    if has_alloc {
+        let alloc_body = wasm_emit_alloc_helper_body();
+        wasm_push_uleb(&mut sec_code, alloc_body.len);
+        bb_push_buf(&mut sec_code, &alloc_body);
+        bb_free(alloc_body);
+    }
     let mut ci = 0;
     while ci < ir.fn_count {
         let p_count = ir_fn_param_count(ir, ci);
         let local_count = ir_fn_local_count(ir, ci);
         let body_blk = ir_fn_body_blk(ir, ci);
-        let extra_locals = (local_count - p_count) + 1;
+        let has_frame = wasm_fn_needs_frame(ir, ci);
+        let mut frame_size = ir_fn_frame_size(ir, ci);
+        if frame_size < 16 { frame_size = 16; }
+
+        let extra_i64 = (local_count - p_count) + 2; // + tmp_local, tmp2_local
         let tmp_local = local_count;
 
-        let mut ctx = wctx_new(fn_idx_offset, tmp_local);
+        let mut ctx = wctx_new(
+            user_fn_base,
+            ext_fn_base,
+            print_fn_idx,
+            alloc_fn_idx,
+            ci,
+            has_frame,
+            frame_size,
+            tmp_local,
+            opt_level,
+        );
         let mut body = bb_new();
-        wasm_push_uleb(&mut body, 1);
-        wasm_push_uleb(&mut body, extra_locals);
+        // Local declarations: extra_i64 x i64, 2 x i32 (fp_local, loop_i_local)
+        wasm_push_uleb(&mut body, 2);
+        wasm_push_uleb(&mut body, extra_i64);
         bb_push_byte(&mut body, 126); // i64
+        wasm_push_uleb(&mut body, 2);
+        bb_push_byte(&mut body, 127); // i32
+
+        // Prologue: allocate linear-memory stack frame if any local is in memory
+        if has_frame != 0 {
+            bb_push_byte(&mut body, 35); wasm_push_uleb(&mut body, 0); // global.get 0 ($sp)
+            bb_push_byte(&mut body, 65); wasm_push_sleb(&mut body, frame_size);
+            bb_push_byte(&mut body, 107); // i32.sub
+            bb_push_byte(&mut body, 34); wasm_push_uleb(&mut body, ctx.fp_local); // local.tee fp
+            bb_push_byte(&mut body, 36); wasm_push_uleb(&mut body, 0); // global.set 0 ($sp)
+            // Spill any address-taken parameters into their frame slots
+            let mut pp = 0;
+            while pp < p_count {
+                if (ir_local_flags(ir, ci, pp) & 1) != 0 {
+                    let foff = ir_local_frame_off(ir, ci, pp);
+                    bb_push_byte(&mut body, 32); wasm_push_uleb(&mut body, ctx.fp_local);
+                    bb_push_byte(&mut body, 32); wasm_push_uleb(&mut body, pp);
+                    bb_push_byte(&mut body, 55); wasm_push_uleb(&mut body, 0); wasm_push_uleb(&mut body, foff); // i64.store
+                }
+                pp += 1;
+            }
+        }
 
         wasm_emit_block(&mut body, &mut ctx, ir, body_blk);
         let tail = ir_blk_tail(ir, body_blk);
-        let is_void = ir_fn_ret_ty(ir, ci) == ir_ty_void();
+        let is_void = ir_fn_ret_ty(ir, ci) == ir_ty_void() || ir_fn_has_sret(ir, ci) != 0;
         if !is_void {
             if tail >= 0 {
                 wasm_emit_expr(&mut body, &mut ctx, ir, tail, 1);
@@ -624,6 +1127,7 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         } else if tail >= 0 {
             wasm_emit_expr(&mut body, &mut ctx, ir, tail, 0);
         }
+        wasm_emit_epilogue_restore_sp(&mut body, &ctx);
         bb_push_byte(&mut body, 11); // 0x0B end
 
         wasm_push_uleb(&mut sec_code, body.len);
@@ -635,8 +1139,8 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
         let mut start_body = bb_new();
         wasm_push_uleb(&mut start_body, 0); // 0 locals
         bb_push_byte(&mut start_body, 16);  // 0x10 call main
-        wasm_push_uleb(&mut start_body, ir.main_fn_idx + fn_idx_offset);
-        if ir_fn_ret_ty(ir, ir.main_fn_idx) != ir_ty_void() {
+        wasm_push_uleb(&mut start_body, ir.main_fn_idx + user_fn_base);
+        if ir_fn_ret_ty(ir, ir.main_fn_idx) != ir_ty_void() && ir_fn_has_sret(ir, ir.main_fn_idx) == 0 {
             bb_push_byte(&mut start_body, 26); // 0x1A drop
         }
         bb_push_byte(&mut start_body, 11); // 0x0B end
@@ -647,19 +1151,32 @@ fn codegen_emit_wasm(ir: &IrModule) -> ByteBuf {
     wasm_push_section(&mut out, 10, &sec_code);
     bb_free(sec_code);
 
-    // ---- Section 11: Data section (WASI IOV scratch header at offset 0) ----
-    if has_wasi {
+    // ---- Section 11: Data section (WASI scratch at 0 + ir.data_bytes at 1024) ----
+    let mut seg_count = 0;
+    if has_wasi { seg_count += 1; }
+    if has_data { seg_count += 1; }
+    if seg_count > 0 {
         let mut sec_data = bb_new();
-        wasm_push_uleb(&mut sec_data, 1); // 1 active data segment
-        wasm_push_uleb(&mut sec_data, 0); // memory index 0
-        bb_push_byte(&mut sec_data, 65);  // 0x41 i32.const
-        wasm_push_sleb(&mut sec_data, 0); // offset 0
-        bb_push_byte(&mut sec_data, 11);  // 0x0B end expr
-        wasm_push_uleb(&mut sec_data, 16); // 16 zeroed bytes for iov + nwritten scratch
-        let mut zi = 0;
-        while zi < 16 {
-            bb_push_byte(&mut sec_data, 0);
-            zi += 1;
+        wasm_push_uleb(&mut sec_data, seg_count);
+        if has_wasi {
+            wasm_push_uleb(&mut sec_data, 0); // memory index 0
+            bb_push_byte(&mut sec_data, 65);  // 0x41 i32.const
+            wasm_push_sleb(&mut sec_data, 0); // offset 0
+            bb_push_byte(&mut sec_data, 11);  // 0x0B end expr
+            wasm_push_uleb(&mut sec_data, 16);
+            let mut zi = 0;
+            while zi < 16 {
+                bb_push_byte(&mut sec_data, 0);
+                zi += 1;
+            }
+        }
+        if has_data {
+            wasm_push_uleb(&mut sec_data, 0); // memory index 0
+            bb_push_byte(&mut sec_data, 65);  // 0x41 i32.const
+            wasm_push_sleb(&mut sec_data, wasm_data_base()); // offset 1024
+            bb_push_byte(&mut sec_data, 11);  // 0x0B end expr
+            wasm_push_uleb(&mut sec_data, ir.data_bytes.len);
+            bb_push_buf(&mut sec_data, &ir.data_bytes);
         }
         wasm_push_section(&mut out, 11, &sec_data);
         bb_free(sec_data);

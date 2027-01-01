@@ -14,6 +14,7 @@ fn ty_ref() -> i64 { return 2; }        // a = inner_ty, b = is_mut (0/1)
 fn ty_raw_ptr() -> i64 { return 3; }    // a = inner_ty, b = is_mut (0/1)
 fn ty_box() -> i64 { return 4; }        // a = inner_ty
 fn ty_array() -> i64 { return 5; }      // a = elem_ty, b = len
+fn ty_slice() -> i64 { return 6; }      // a = elem_ty
 
 // ============================================================================
 // Expression Node Kinds
@@ -40,6 +41,11 @@ fn ex_provide() -> i64 { return 19; }   // a = bind_start, b = bind_count, c = b
 fn ex_race() -> i64 { return 20; }      // a = arm_blk_list_start, b = arm_count
 fn ex_verify() -> i64 { return 21; }    // a = blk_id, b = name_off, c = name_len
 fn ex_path_call() -> i64 { return 22; } // a = effect_call_idx
+fn ex_if() -> i64 { return 23; }        // a = cond_ex, b = then_blk, c = else_blk (-1 if none)
+fn ex_match() -> i64 { return 24; }     // a = scrutinee_ex, b = arm_body_start, c = arm_count
+fn ex_try() -> i64 { return 25; }       // a = inner_ex
+fn ex_method_call() -> i64 { return 26; } // a = recv_ex, b = name_off, c = name_len, d = arg_start (count in next? or use effect_calls)
+fn ex_path_val() -> i64 { return 27; }  // a = lhs_off, b = lhs_len, c = rhs_off, d = rhs_len
 
 // ============================================================================
 // Statement Node Kinds

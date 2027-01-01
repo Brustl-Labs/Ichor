@@ -294,6 +294,70 @@ fn sema_find_static(ast: &Ast, off: i64, len: i64) -> i64 {
     return -1;
 }
 
+fn sema_is_runtime_intrinsic(pool: &ByteBuf, off: i64, len: i64) -> bool {
+    if bb_starts_with_cstr(pool, off, len, "eco_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "sys_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "sync_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "task_rt_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "mem_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "str_") { return true; }
+    if bb_starts_with_cstr(pool, off, len, "simd_") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "print_str") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "println_str") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "panic_str") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "rt_panic_str") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "size_of") { return true; }
+    if bb_slice_eq_cstr(pool, off, len, "align_of") { return true; }
+    return false;
+}
+
+fn sema_intrinsic_ret_ty(ast: &mut Ast, off: i64, len: i64) -> i64 {
+    if bb_slice_eq_cstr(&ast.pool, off, len, "eco_sqlite_open")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_sqlite_open_v2")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_sqlite_prepare")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_gpu_surface_create")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_tls_ctx_new")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_tls_conn_new")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_alloc")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_realloc")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_read_u64")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "sync_atomic_create")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "str_ptr")
+    {
+        return sema_mk_named(&mut *ast, "u64");
+    }
+    if bb_slice_eq_cstr(&ast.pool, off, len, "eco_sqlite_is_available")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "eco_tls_is_available")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "sync_atomic_cas")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "str_eq")
+    {
+        return sema_mk_named(&mut *ast, "bool");
+    }
+    if bb_slice_eq_cstr(&ast.pool, off, len, "eco_sqlite_col_f64") {
+        return sema_mk_named(&mut *ast, "f64");
+    }
+    if bb_slice_eq_cstr(&ast.pool, off, len, "str_from_raw") {
+        return sema_mk_named(&mut *ast, "str");
+    }
+    if bb_slice_eq_cstr(&ast.pool, off, len, "mem_dealloc")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_copy_bytes")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_zero_bytes")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_write_u8")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_write_i64")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "mem_write_u64")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "sync_atomic_store")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "sync_atomic_destroy")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "sync_atomic_fence")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "print_str")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "println_str")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "panic_str")
+        || bb_slice_eq_cstr(&ast.pool, off, len, "rt_panic_str")
+    {
+        return ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+    }
+    return sema_mk_named(&mut *ast, "i64");
+}
+
 fn sema_mk_named(ast: &mut Ast, name: *const u8) -> i64 {
     let off = ast_intern_cstr(&mut *ast, name);
     let len = cstr_len(name);
@@ -409,26 +473,68 @@ fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
             sema_check_expr(&mut *s, &mut *ast, aex);
             ai += 1;
         }
-        if !sema_has_effect(&*s, &*ast, eoff, elen) {
-            stderr_write_cstr("ichorc: error[E0701]: unhandled effect `");
-            stderr_write(ast.pool.ptr + (eoff as u64), elen);
-            stderr_write_cstr("::");
-            stderr_write(ast.pool.ptr + (ooff as u64), olen);
-            stderr_writeln_cstr("`");
-            s.errors += 1;
-        }
-        let fn_idx = sema_resolve_effect_impl_fn(&*s, &*ast, eoff, elen, ooff, olen);
-        if fn_idx >= 0 {
-            ib_set(&mut ast.effect_calls, base + 6, fn_idx);
-            res_ty = ib_get(&ast.fns, fn_idx * 7 + 4);
-        } else {
-            let op_ret = sema_find_effect_op_ret(&*ast, eoff, elen, ooff, olen);
-            if op_ret >= 0 {
-                res_ty = op_ret;
-            } else {
-                res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+        let mut is_effect = false;
+        let mut echk = 0;
+        while echk < ast.effect_count {
+            let e_no = ib_get(&ast.effects, echk * 4);
+            let e_nl = ib_get(&ast.effects, echk * 4 + 1);
+            if bb_slice_eq(&ast.pool, e_no, e_nl, &ast.pool, eoff, elen) {
+                is_effect = true;
+                break;
             }
+            echk += 1;
         }
+        if is_effect {
+            if !sema_has_effect(&*s, &*ast, eoff, elen) {
+                stderr_write_cstr("ichorc: error[E0701]: unhandled effect `");
+                stderr_write(ast.pool.ptr + (eoff as u64), elen);
+                stderr_write_cstr("::");
+                stderr_write(ast.pool.ptr + (ooff as u64), olen);
+                stderr_writeln_cstr("`");
+                s.errors += 1;
+            }
+            let fn_idx = sema_resolve_effect_impl_fn(&*s, &*ast, eoff, elen, ooff, olen);
+            if fn_idx >= 0 {
+                ib_set(&mut ast.effect_calls, base + 6, fn_idx);
+                res_ty = ib_get(&ast.fns, fn_idx * 7 + 4);
+            } else {
+                let op_ret = sema_find_effect_op_ret(&*ast, eoff, elen, ooff, olen);
+                if op_ret >= 0 {
+                    res_ty = op_ret;
+                } else {
+                    res_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+                }
+            }
+        } else {
+            // Enum variant constructor or static type method (e.g. Result::Ok, Simd::load)
+            res_ty = ast_add_ty(&mut *ast, ty_named(), eoff, elen);
+        }
+    } else if kind == ex_if() {
+        sema_check_expr(&mut *s, &mut *ast, a);
+        res_ty = sema_check_block(&mut *s, &mut *ast, b);
+        if c >= 0 {
+            sema_check_block(&mut *s, &mut *ast, c);
+        }
+    } else if kind == ex_match() {
+        sema_check_expr(&mut *s, &mut *ast, a);
+        let mut arm_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
+        let mut mi = 0;
+        while mi < c {
+            let ablk = ib_get(&ast.idx_list, b + mi);
+            let t = sema_check_block(&mut *s, &mut *ast, ablk);
+            if mi == 0 {
+                arm_ty = t;
+            }
+            mi += 1;
+        }
+        res_ty = arm_ty;
+    } else if kind == ex_try() {
+        res_ty = sema_check_expr(&mut *s, &mut *ast, a);
+    } else if kind == ex_method_call() {
+        sema_check_expr(&mut *s, &mut *ast, a);
+        res_ty = sema_mk_named(&mut *ast, "i64");
+    } else if kind == ex_path_val() {
+        res_ty = ast_add_ty(&mut *ast, ty_named(), a, b);
     } else if kind == ex_race() {
         let mut arm_ty = ast_add_ty(&mut *ast, ty_unit(), 0, 0);
         let mut ri = 0;
@@ -552,6 +658,8 @@ fn sema_check_expr(s: &mut Sema, ast: &mut Ast, ex_id: i64) -> i64 {
                             s.errors += 1;
                         }
                         res_ty = ib_get(&ast.externs, eidx * 5 + 4);
+                    } else if sema_is_runtime_intrinsic(&ast.pool, a, b) {
+                        res_ty = sema_intrinsic_ret_ty(&mut *ast, a, b);
                     } else {
                         stderr_write_cstr("ichorc: error[E0204]: undefined function `");
                         stderr_write(ast.pool.ptr + (a as u64), b);
@@ -641,9 +749,13 @@ fn sema_check_program(ast: &mut Ast) -> i64 {
         di += 1;
     }
 
-    // Check every function body
+    // Check every function body (skip uninstantiated generic functions)
     let mut i = 0;
     while i < ast.fn_count {
+        if (ib_get(&ast.fn_flags, i) & 2) != 0 {
+            i += 1;
+            continue;
+        }
         let p_start = ib_get(&ast.fns, i * 7 + 2);
         let p_count = ib_get(&ast.fns, i * 7 + 3);
         let body_blk = ib_get(&ast.fns, i * 7 + 5);

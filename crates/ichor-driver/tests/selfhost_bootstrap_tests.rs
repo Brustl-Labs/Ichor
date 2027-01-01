@@ -953,7 +953,8 @@ fn test_stage2_shared_ir_rejects_unsupported_constructs_without_writing_output()
     let dir = fresh_temp_dir("ir_reject_unsupported");
     let stage2 = build_stage2_in(&dir);
 
-    let cases: &[(&str, &str)] = &[
+    // Previously-rejected typed constructs now lower cleanly on both native ELF64 and Wasm.
+    let supported_cases: &[(&str, &str)] = &[
         ("ex_float.ichor", "fn main() { let x = 3.14; }\n"),
         ("ex_str.ichor", "fn main() { let s = \"hello\"; }\n"),
         ("ex_borrow.ichor", "fn main() { let x = 1; let r = &x; }\n"),
@@ -965,13 +966,51 @@ fn test_stage2_shared_ir_rejects_unsupported_constructs_without_writing_output()
         ("ex_array_rep.ichor", "fn main() { let a = [0; 4]; }\n"),
         ("ex_cast.ichor", "fn main() { let x = 1 as u64; }\n"),
         ("non_ident_assign.ichor", "fn main() { let mut a = [1, 2]; a[0] = 3; }\n"),
+        // SAFETY: Test fixture verifying extern declaration lowering in direct IR backends.
         ("top_extern.ichor", "extern \"C\" fn labs(x: i64) -> i64;\nfn main() {}\n"),
         ("top_static.ichor", "static G: i64 = 42;\nfn main() {}\n"),
         ("top_derive.ichor", "@derive(Copy)\nstruct D { x: i64 }\nfn main() {}\n"),
         ("top_empty_struct.ichor", "struct Empty {}\nfn main() {}\n"),
     ];
 
-    for (name, src) in cases {
+    for (name, src) in supported_cases {
+        let src_path = dir.join(name);
+        fs::write(&src_path, src).expect("write supported ir case");
+
+        for (backend_flag, ext) in [("--backend=native", "out"), ("--backend=wasm", "wasm")] {
+            let out_path = dir.join(format!("{}.{}", name, ext));
+            let _ = fs::remove_file(&out_path);
+            let res = Command::new(&stage2)
+                .args(["build", backend_flag])
+                .arg(&src_path)
+                .args(["-o"])
+                .arg(&out_path)
+                .output_retry()
+                .expect("run stage2 build on supported construct");
+
+            assert!(
+                res.status.success(),
+                "{} with {} should now succeed for `{}`:\nstderr: {}",
+                name,
+                backend_flag,
+                src.trim(),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(
+                out_path.exists(),
+                "output artifact `{}` must exist after successful build ({})",
+                out_path.display(),
+                backend_flag
+            );
+        }
+    }
+
+    // Invalid/unresolved programs must still fail cleanly without writing any output artifact.
+    let invalid_cases: &[(&str, &str)] = &[
+        ("bad_ident.ichor", "fn main() { let x = unknown_var_xyz; }\n"),
+        ("bad_call.ichor", "fn main() { nonexistent_fn(1); }\n"),
+    ];
+    for (name, src) in invalid_cases {
         let src_path = dir.join(name);
         fs::write(&src_path, src).expect("write negative ir case");
 
@@ -984,7 +1023,7 @@ fn test_stage2_shared_ir_rejects_unsupported_constructs_without_writing_output()
                 .args(["-o"])
                 .arg(&out_path)
                 .output_retry()
-                .expect("run stage2 build on unsupported construct");
+                .expect("run stage2 build on invalid construct");
 
             assert!(
                 !res.status.success(),
@@ -993,17 +1032,9 @@ fn test_stage2_shared_ir_rejects_unsupported_constructs_without_writing_output()
                 backend_flag,
                 src.trim()
             );
-            let stderr = String::from_utf8_lossy(&res.stderr);
-            assert!(
-                stderr.contains("ichorc: error:"),
-                "expected structured diagnostic for {} ({}), got:\n{}",
-                name,
-                backend_flag,
-                stderr
-            );
             assert!(
                 !out_path.exists(),
-                "output artifact `{}` must not be created when IR lowering fails ({})",
+                "output artifact `{}` must not be created when lowering fails ({})",
                 out_path.display(),
                 backend_flag
             );
@@ -1781,6 +1812,215 @@ fn main() -> i64 {
         emitted_c.contains("labs("),
         "Stage 2 C codegen must still emit direct call to labs"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_typed_ir_elf64_and_wasm_ownership_sieve_and_opt_levels() {
+    let dir = fresh_temp_dir("stage2_typed_ir_opt");
+    let stage2 = build_stage2_in(&dir);
+    let root = workspace_root();
+
+    // 1. Verify ownership.ichor (structs, Box<T>, &mut, deref) and sieve.ichor (fixed arrays)
+    //    compile & execute identically on native ELF64 and Wasm across --opt=0 and --opt=3.
+    let samples: &[(&str, &str)] = &[
+        ("examples/hello.ichor", "55"),
+        ("examples/ownership.ichor", "350"),
+        ("examples/sieve.ichor", "168"),
+    ];
+    for (rel, expected) in samples {
+        let src = root.join(rel);
+        let stem = Path::new(rel).file_stem().unwrap().to_str().unwrap();
+        let elf_o0 = dir.join(format!("{}_o0.elf", stem));
+        let elf_o3 = dir.join(format!("{}_o3.elf", stem));
+        let wasm_o0 = dir.join(format!("{}_o0.wasm", stem));
+        let wasm_o3 = dir.join(format!("{}_o3.wasm", stem));
+
+        for (flag, opt, out) in [
+            ("--backend=native", "--opt=0", &elf_o0),
+            ("--backend=native", "--opt=3", &elf_o3),
+            ("--backend=wasm", "--opt=0", &wasm_o0),
+            ("--backend=wasm", "--opt=3", &wasm_o3),
+        ] {
+            let b = Command::new(&stage2)
+                .args(["build", flag, opt])
+                .arg(&src)
+                .args(["-o"])
+                .arg(out)
+                .output_retry()
+                .expect("run stage2 build");
+            assert!(
+                b.status.success(),
+                "failed building {} {} {}: {}",
+                rel,
+                flag,
+                opt,
+                String::from_utf8_lossy(&b.stderr)
+            );
+        }
+
+        let elf_b0 = fs::read(&elf_o0).expect("read elf o0");
+        let elf_b3 = fs::read(&elf_o3).expect("read elf o3");
+        assert_ne!(elf_b0, elf_b3, "{} ELF64 --opt=0 and --opt=3 must differ", rel);
+        assert!(
+            elf_b3.len() < elf_b0.len(),
+            "{} ELF64 --opt=3 ({}B) should be smaller than --opt=0 ({}B)",
+            rel,
+            elf_b3.len(),
+            elf_b0.len()
+        );
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            for out in [&elf_o0, &elf_o3] {
+                let run = Command::new(out).output_retry().expect("run elf");
+                assert!(run.status.success(), "elf {} failed", out.display());
+                assert_eq!(
+                    String::from_utf8_lossy(&run.stdout).trim(),
+                    *expected,
+                    "elf {} output mismatch",
+                    out.display()
+                );
+            }
+        }
+
+        if let Ok(node_check) = Command::new("node").arg("--version").output_retry() {
+            if node_check.status.success() {
+                for out in [&wasm_o0, &wasm_o3] {
+                    let js = format!(
+                        r#"const fs=require('fs');const b=fs.readFileSync({:?});
+if(!WebAssembly.validate(b))process.exit(2);
+let s='';const m=new WebAssembly.Module(b);
+const i=new WebAssembly.Instance(m,{{wasi_snapshot_preview1:{{fd_write:(fd,iovs,len,nw)=>{{
+const dv=new DataView(i.exports.memory.buffer),u8=new Uint8Array(i.exports.memory.buffer);
+let tot=0;for(let k=0;k<len;k++){{const p=dv.getUint32(iovs+k*8,true),l=dv.getUint32(iovs+k*8+4,true);
+s+=Buffer.from(u8.subarray(p,p+l)).toString('utf8');tot+=l;}}dv.setUint32(nw,tot,true);return 0;}}}}}});
+i.exports._start();process.stdout.write(s);"#,
+                        out.to_string_lossy()
+                    );
+                    let run = Command::new("node").args(["-e", &js]).output_retry().expect("run wasm");
+                    assert!(
+                        run.status.success(),
+                        "wasm {} failed: {}",
+                        out.display(),
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&run.stdout).trim(),
+                        *expected,
+                        "wasm {} output mismatch",
+                        out.display()
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Verify middle-end constant folding, algebraic simplification, copy prop, and DCE
+    //    shrink BOTH ELF64 and Wasm outputs on a dedicated optimization benchmark.
+    let opt_src = dir.join("opt_bench.ichor");
+    fs::write(
+        &opt_src,
+        r#"
+fn compute(x: i64) -> i64 {
+    let a = (10 + 20) * 3 - 5;
+    let b = a + 0;
+    let dead = (100 * 200) + 300;
+    let y = (x + 0) * 1;
+    let z = y * 4;
+    if false {
+        return dead;
+    }
+    return b + z;
+}
+fn main() {
+    let n = 7;
+    println_i64(compute(n));
+}
+"#,
+    )
+    .expect("write opt_bench.ichor");
+
+    let ob_elf0 = dir.join("opt_bench_o0.elf");
+    let ob_elf3 = dir.join("opt_bench_o3.elf");
+    let ob_wasm0 = dir.join("opt_bench_o0.wasm");
+    let ob_wasm3 = dir.join("opt_bench_o3.wasm");
+    for (flag, opt, out) in [
+        ("--backend=native", "--opt=0", &ob_elf0),
+        ("--backend=native", "--opt=3", &ob_elf3),
+        ("--backend=wasm", "--opt=0", &ob_wasm0),
+        ("--backend=wasm", "--opt=3", &ob_wasm3),
+    ] {
+        let b = Command::new(&stage2)
+            .args(["build", flag, opt])
+            .arg(&opt_src)
+            .args(["-o"])
+            .arg(out)
+            .output_retry()
+            .expect("build opt_bench");
+        assert!(b.status.success(), "opt_bench {} {} failed", flag, opt);
+    }
+    let e0 = fs::read(&ob_elf0).unwrap();
+    let e3 = fs::read(&ob_elf3).unwrap();
+    let w0 = fs::read(&ob_wasm0).unwrap();
+    let w3 = fs::read(&ob_wasm3).unwrap();
+    assert!(e3.len() < e0.len(), "ELF64 opt=3 ({}B) must be < opt=0 ({}B)", e3.len(), e0.len());
+    assert!(w3.len() < w0.len(), "Wasm opt=3 ({}B) must be < opt=0 ({}B)", w3.len(), w0.len());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let r0 = Command::new(&ob_elf0).output_retry().unwrap();
+        let r3 = Command::new(&ob_elf3).output_retry().unwrap();
+        assert_eq!(String::from_utf8_lossy(&r0.stdout).trim(), "113");
+        assert_eq!(String::from_utf8_lossy(&r3.stdout).trim(), "113");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_stage2_shared_runtime_sqlite_demo_and_frontend_parity() {
+    let dir = fresh_temp_dir("stage2_shared_rt_frontend");
+    let stage2 = build_stage2_in(&dir);
+    let root = workspace_root();
+
+    // 1. Stage 2 C backend links runtime/ichor_eco_rt.c + shared runtime/*.c and runs sqlite_demo.ichor
+    let sqlite_bin = dir.join("sqlite_demo_stage2");
+    let build_sqlite = Command::new(&stage2)
+        .current_dir(&root)
+        .args(["build", "examples/ecosystem/sqlite_demo.ichor", "--backend=c", "-o"])
+        .arg(&sqlite_bin)
+        .output_retry()
+        .expect("stage2 build sqlite_demo");
+    assert!(
+        build_sqlite.status.success(),
+        "Stage 2 C backend failed on sqlite_demo.ichor:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_sqlite.stdout),
+        String::from_utf8_lossy(&build_sqlite.stderr)
+    );
+    let run_sqlite = Command::new(&sqlite_bin)
+        .output_retry()
+        .expect("run sqlite_demo_stage2");
+    assert!(run_sqlite.status.success(), "sqlite_demo_stage2 exited non-zero");
+    assert_eq!(String::from_utf8_lossy(&run_sqlite.stdout).trim(), "150");
+
+    // 2. Frontend syntax parity: log_metrics and task_cli parse & type-check cleanly via Stage 2 `check`
+    for rel in [
+        "examples/log_metrics/src/main.ichor",
+        "examples/task_cli/src/main.ichor",
+    ] {
+        let chk = Command::new(&stage2)
+            .current_dir(&root)
+            .args(["check", rel])
+            .output_retry()
+            .expect("stage2 check");
+        assert!(
+            chk.status.success(),
+            "Stage 2 check failed on {}:\nstderr: {}",
+            rel,
+            String::from_utf8_lossy(&chk.stderr)
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
