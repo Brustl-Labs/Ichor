@@ -193,23 +193,40 @@ fn wasm_emit_memcpy_loop(out: &mut ByteBuf, c: &WasmFnCtx, byte_size: i64) {
     bb_push_byte(&mut *out, 11); // end loop
 }
 
-// Emit i64-element memset loop: dst_ptr in `c.tmp2_local` (i64), val in `c.tmp_local` (i64), `count` elements.
-fn wasm_emit_memset_i64_loop(out: &mut ByteBuf, c: &WasmFnCtx, count: i64) {
+// Emit element-width memset loop: dst_ptr in `c.tmp2_local` (i64), val in `c.tmp_local` (i64), `count` elements of `elem_sz` bytes.
+fn wasm_emit_memset_i64_loop(out: &mut ByteBuf, c: &WasmFnCtx, count: i64, elem_sz: i64) {
     if count <= 0 {
         return;
+    }
+    let mut sz = elem_sz;
+    if sz <= 0 {
+        sz = 8;
     }
     bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 0);
     bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.loop_i_local);
     bb_push_byte(&mut *out, 3); bb_push_byte(&mut *out, 64); // loop void
-    // addr = i32.wrap_i64(tmp2) + (loop_i << 3)
+    // addr = i32.wrap_i64(tmp2) + (loop_i * sz)
     bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp2_local);
     bb_push_byte(&mut *out, 167); // i32.wrap_i64
     bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
-    bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 3);
-    bb_push_byte(&mut *out, 116); // 0x74 i32.shl
+    if sz == 1 {
+        // stride 1: no shift/mul needed
+    } else if sz == 2 {
+        bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 1);
+        bb_push_byte(&mut *out, 116); // 0x74 i32.shl
+    } else if sz == 4 {
+        bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 2);
+        bb_push_byte(&mut *out, 116); // 0x74 i32.shl
+    } else if sz == 8 {
+        bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 3);
+        bb_push_byte(&mut *out, 116); // 0x74 i32.shl
+    } else {
+        bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, sz);
+        bb_push_byte(&mut *out, 108); // 0x6C i32.mul
+    }
     bb_push_byte(&mut *out, 106); // i32.add
     bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.tmp_local);
-    bb_push_byte(&mut *out, 55); wasm_push_uleb(&mut *out, 0); wasm_push_uleb(&mut *out, 0); // i64.store
+    wasm_emit_store_op(&mut *out, sz);
     // loop_i += 1; if loop_i < count br 0
     bb_push_byte(&mut *out, 32); wasm_push_uleb(&mut *out, c.loop_i_local);
     bb_push_byte(&mut *out, 65); wasm_push_sleb(&mut *out, 1);
@@ -560,7 +577,7 @@ fn wasm_emit_block(out: &mut ByteBuf, c: &mut WasmFnCtx, ir: &IrModule, blk_id: 
             wasm_emit_expr(&mut *out, &mut *c, ir, sb, 1);
             bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp_local);  // val
             bb_push_byte(&mut *out, 33); wasm_push_uleb(&mut *out, c.tmp2_local); // dst
-            wasm_emit_memset_i64_loop(&mut *out, &*c, sc);
+            wasm_emit_memset_i64_loop(&mut *out, &*c, sc, sd);
         } else if sk == ir_st_expr() {
             wasm_emit_expr(&mut *out, &mut *c, ir, sa, 0);
         } else if sk == ir_st_if() {
@@ -737,19 +754,20 @@ fn wasm_emit_print_helper_body() -> ByteBuf {
     return b;
 }
 
-// Emits body of `__ichor_alloc(local 0: byte_size i64) -> i64` bump-allocating from global 1 ($hp).
+// Emits body of `__ichor_alloc(local 0: byte_size i64) -> i64` bump-allocating from global 1 ($hp)
+// and growing linear memory via `memory.grow` when the allocation exceeds `memory.size * 65536`.
 fn wasm_emit_alloc_helper_body() -> ByteBuf {
-    let mut b = bb_with_cap(64);
-    // 1 local: i32 (local 1 = ptr)
+    let mut b = bb_with_cap(128);
+    // 3 locals: i32 (local 1 = ptr, local 2 = next_hp, local 3 = cur_bytes)
     wasm_push_uleb(&mut b, 1);
-    wasm_push_uleb(&mut b, 1);
+    wasm_push_uleb(&mut b, 3);
     bb_push_byte(&mut b, 127); // i32
 
     // ptr = global.get 1 ($hp)
     bb_push_byte(&mut b, 35); wasm_push_uleb(&mut b, 1);
     bb_push_byte(&mut b, 33); wasm_push_uleb(&mut b, 1);
 
-    // $hp = ptr + ((i32.wrap_i64(size) + 7) & ~7)
+    // next_hp = ptr + ((i32.wrap_i64(size) + 7) & ~7)
     bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 1); // local.get ptr
     bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 0); // local.get size
     bb_push_byte(&mut b, 167);                           // i32.wrap_i64
@@ -758,6 +776,43 @@ fn wasm_emit_alloc_helper_body() -> ByteBuf {
     bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, -8);
     bb_push_byte(&mut b, 113);                           // 0x71 i32.and
     bb_push_byte(&mut b, 106);                           // i32.add
+    bb_push_byte(&mut b, 34); wasm_push_uleb(&mut b, 2); // local.tee next_hp
+
+    // Trap on 32-bit unsigned wraparound: if next_hp <u ptr { unreachable }
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 1); // local.get ptr
+    bb_push_byte(&mut b, 73);                            // 0x49 i32.lt_u
+    bb_push_byte(&mut b, 4); bb_push_byte(&mut b, 64);   // if void
+    bb_push_byte(&mut b, 0);                             // unreachable
+    bb_push_byte(&mut b, 11);                            // end
+
+    // cur_bytes = memory.size(0) << 16; if next_hp >u cur_bytes { grow }
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 2); // local.get next_hp
+    bb_push_byte(&mut b, 63); bb_push_byte(&mut b, 0);   // 0x3F 0x00 memory.size 0
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, 16);
+    bb_push_byte(&mut b, 116);                           // 0x74 i32.shl
+    bb_push_byte(&mut b, 34); wasm_push_uleb(&mut b, 3); // local.tee cur_bytes
+    bb_push_byte(&mut b, 75);                            // 0x4B i32.gt_u
+    bb_push_byte(&mut b, 4); bb_push_byte(&mut b, 64);   // if void
+    // delta_pages = (((next_hp - cur_bytes) - 1) >>> 16) + 1
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 2); // local.get next_hp
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 3); // local.get cur_bytes
+    bb_push_byte(&mut b, 107);                           // 0x6B i32.sub
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, 1);
+    bb_push_byte(&mut b, 107);                           // 0x6B i32.sub
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, 16);
+    bb_push_byte(&mut b, 118);                           // 0x76 i32.shr_u
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, 1);
+    bb_push_byte(&mut b, 106);                           // 0x6A i32.add
+    bb_push_byte(&mut b, 64); bb_push_byte(&mut b, 0);   // 0x40 0x00 memory.grow 0
+    bb_push_byte(&mut b, 65); wasm_push_sleb(&mut b, -1);
+    bb_push_byte(&mut b, 70);                            // 0x46 i32.eq
+    bb_push_byte(&mut b, 4); bb_push_byte(&mut b, 64);   // if void
+    bb_push_byte(&mut b, 0);                             // unreachable
+    bb_push_byte(&mut b, 11);                            // end inner if
+    bb_push_byte(&mut b, 11);                            // end outer if
+
+    // global.set 1 ($hp) = next_hp
+    bb_push_byte(&mut b, 32); wasm_push_uleb(&mut b, 2); // local.get next_hp
     bb_push_byte(&mut b, 36); wasm_push_uleb(&mut b, 1); // global.set 1 ($hp)
 
     // return i64.extend_i32_u(ptr)

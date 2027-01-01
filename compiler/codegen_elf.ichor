@@ -609,12 +609,13 @@ fn elf_emit_block(b: &mut ByteBuf, c: &mut ElfCtx, ir: &IrModule, blk_id: i64) {
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 4); bb_push_byte(&mut *b, 36);    // mov [rsp], rax
             elf_emit_expr(&mut *b, &mut *c, ir, sb);
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 20); bb_push_byte(&mut *b, 36);   // mov rdx, [rsp]
-            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 196); bb_push_byte(&mut *b, 16);  // add rsp, 16
             if sd != 0 {
                 bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 193); // mov rcx, rax (rhs)
                 elf_emit_load_from_reg(&mut *b, 1, sc, 1); // load [rdx] -> rax
                 elf_emit_binop(&mut *b, sd);
+                bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 139); bb_push_byte(&mut *b, 20); bb_push_byte(&mut *b, 36); // mov rdx, [rsp] (reload after cqo/idiv)
             }
+            bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 196); bb_push_byte(&mut *b, 16);  // add rsp, 16
             elf_emit_store_to_rdx(&mut *b, sc);
         } else if sk == ir_st_memcpy() {
             // sa = dst_addr_ex, sb = src_addr_ex, sc = byte_size
@@ -629,7 +630,7 @@ fn elf_emit_block(b: &mut ByteBuf, c: &mut ElfCtx, ir: &IrModule, blk_id: i64) {
             bb_push_byte(&mut *b, 252); // cld
             bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 164); // rep movsb
         } else if sk == ir_st_memset_i64() {
-            // sa = dst_addr_ex, sb = val_ex, sc = count (of i64 elements)
+            // sa = dst_addr_ex, sb = val_ex, sc = count, sd = elem_sz (1, 2, 4, or 8)
             elf_emit_expr(&mut *b, &mut *c, ir, sa);
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 236); bb_push_byte(&mut *b, 16); // sub rsp, 16
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 137); bb_push_byte(&mut *b, 4); bb_push_byte(&mut *b, 36);    // mov [rsp], rax
@@ -638,7 +639,15 @@ fn elf_emit_block(b: &mut ByteBuf, c: &mut ElfCtx, ir: &IrModule, blk_id: i64) {
             bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 131); bb_push_byte(&mut *b, 196); bb_push_byte(&mut *b, 16);  // add rsp, 16
             bb_push_byte(&mut *b, 185); elf_push_u32(&mut *b, sc); // mov ecx, count
             bb_push_byte(&mut *b, 252); // cld
-            bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 171); // rep stosq
+            if sd == 1 {
+                bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 170); // rep stosb
+            } else if sd == 2 {
+                bb_push_byte(&mut *b, 102); bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 171); // rep stosw
+            } else if sd == 4 {
+                bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 171); // rep stosd
+            } else {
+                bb_push_byte(&mut *b, 243); bb_push_byte(&mut *b, 72); bb_push_byte(&mut *b, 171); // rep stosq
+            }
         } else if sk == ir_st_expr() {
             elf_emit_expr(&mut *b, &mut *c, ir, sa);
         } else if sk == ir_st_if() {
