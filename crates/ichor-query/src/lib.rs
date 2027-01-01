@@ -1593,4 +1593,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn incremental_cache_invalidates_on_const_value_edit() {
+        let dir = temp_test_dir("incr_sig_const_init");
+        let helper = dir.join("helper.ichor");
+        let main_f = dir.join("main.ichor");
+        let cache_dir = dir.join(".ichor-cache");
+        let opts = FrontendCheckOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+
+        std::fs::write(&helper, "const MAGIC: i64 = 42;\n").unwrap();
+        std::fs::write(
+            &main_f,
+            "import helper;\nfn main() {\n    println_i64(MAGIC);\n}\n",
+        )
+        .unwrap();
+
+        let out1 = check_project_incremental(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        let helper_canon = std::fs::canonicalize(&helper).unwrap();
+        let helper_id = out1.module_ids[&helper_canon];
+        let frontend1 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+        let sig_fp1 = frontend1.module_signature_fingerprint(helper_id).unwrap();
+        let sig1 = frontend1.module_signature(helper_id).unwrap();
+        assert_eq!(sig1.consts.len(), 1);
+        let init_fp1 = sig1.consts[0].init_fingerprint;
+
+        // Change only the constant's value (keep name and type identical)
+        std::fs::write(&helper, "const MAGIC: i64 = 99;\n").unwrap();
+        let frontend2 = IncrementalFrontend::load_or_new(&cache_dir, &opts.compiler_version);
+        let out2 = frontend2.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out2.stats.disk_cache_loaded);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        let sig_fp2 = frontend2.module_signature_fingerprint(helper_id).unwrap();
+        let sig2 = frontend2.module_signature(helper_id).unwrap();
+        assert_eq!(sig2.consts.len(), 1);
+        let init_fp2 = sig2.consts[0].init_fingerprint;
+
+        assert_ne!(
+            init_fp1, init_fp2,
+            "const value edit must change CachedConstSig.init_fingerprint"
+        );
+        assert_ne!(
+            sig_fp1, sig_fp2,
+            "const value edit must change ModuleSignature fingerprint"
+        );
+        assert!(
+            out2.stats
+                .reexecuted_queries
+                .contains(&QueryKey::ModuleSignature(helper_id)),
+            "const value edit must re-execute ModuleSignature, got {:?}",
+            out2.stats.reexecuted_queries
+        );
+        assert!(
+            out2.stats
+                .reexecuted_queries
+                .contains(&QueryKey::ModuleNameResolution(out2.entry_id)),
+            "const value edit must invalidate dependent ModuleNameResolution, got {:?}",
+            out2.stats.reexecuted_queries
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
