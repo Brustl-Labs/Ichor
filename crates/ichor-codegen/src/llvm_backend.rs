@@ -755,6 +755,7 @@ fn generate_llvm_ir_for_cgu_target(
                     target,
                     overflow_checks,
                     next_reg: 0,
+                    addr_taken: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.baseline", func.name),
@@ -776,6 +777,7 @@ fn generate_llvm_ir_for_cgu_target(
                     target,
                     overflow_checks,
                     next_reg: 0,
+                    addr_taken: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.sse4_2", func.name),
@@ -797,6 +799,7 @@ fn generate_llvm_ir_for_cgu_target(
                     target,
                     overflow_checks,
                     next_reg: 0,
+                    addr_taken: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.avx2", func.name),
@@ -821,6 +824,7 @@ fn generate_llvm_ir_for_cgu_target(
                 target,
                 overflow_checks,
                 next_reg: 0,
+                addr_taken: Vec::new(),
             };
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
         }
@@ -840,6 +844,7 @@ fn generate_llvm_ir_for_cgu_target(
             target,
             overflow_checks,
             next_reg: 0,
+            addr_taken: Vec::new(),
         };
         emitter.emit_function_with_linkage(
             &format!("ichor_fn_{}", func.name),
@@ -1661,6 +1666,50 @@ fn bit_width(ty: &Type) -> u32 {
     }
 }
 
+fn mir_place_root_local(place: &Place) -> LocalId {
+    match place {
+        Place::Local(lid) | Place::Deref(lid) => *lid,
+        Place::Static(_) => usize::MAX,
+        Place::Field { base, .. } | Place::Index { base, .. } => mir_place_root_local(base),
+    }
+}
+
+fn mir_place_references_local(place: &Place, target: LocalId) -> bool {
+    if mir_place_root_local(place) == target {
+        return true;
+    }
+    match place {
+        Place::Local(_) | Place::Static(_) | Place::Deref(_) => false,
+        Place::Field { base, .. } => mir_place_references_local(base, target),
+        Place::Index { base, index, .. } => {
+            mir_place_references_local(base, target) || mir_operand_references_local(index, target)
+        }
+    }
+}
+
+fn mir_operand_references_local(op: &Operand, target: LocalId) -> bool {
+    match op {
+        Operand::Copy(place) => mir_place_references_local(place, target),
+        Operand::Move(lid) => *lid == target,
+        _ => false,
+    }
+}
+
+fn compute_addr_taken(func: &MirFunction) -> Vec<bool> {
+    let mut taken = vec![false; func.locals.len()];
+    for bb in &func.blocks {
+        for stmt in &bb.stmts {
+            if let MirStmt::Assign(_, Rvalue::Ref { place, .. }) = stmt {
+                let root = mir_place_root_local(place);
+                if root < taken.len() {
+                    taken[root] = true;
+                }
+            }
+        }
+    }
+    taken
+}
+
 struct FnEmitter<'a> {
     out: &'a mut String,
     mir: &'a MirProgram,
@@ -1674,6 +1723,7 @@ struct FnEmitter<'a> {
     target: &'a TargetConfig,
     overflow_checks: bool,
     next_reg: usize,
+    addr_taken: Vec<bool>,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -1714,6 +1764,7 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn emit_function_with_linkage(&mut self, sym_name: &str, attr_group: &str, linkage: &str) {
+        self.addr_taken = compute_addr_taken(self.func);
         let ret_is_agg = is_aggregate(&self.func.return_type);
         let ret_str = if self.func.return_type == Type::Unit || ret_is_agg {
             "void".to_string()
@@ -2707,11 +2758,27 @@ impl<'a> FnEmitter<'a> {
             _ => args.iter().map(|a| self.infer_operand_type(a)).collect(),
         };
         let ret_is_agg = is_aggregate(&ret_ty);
+        let mut sret_staging: Option<(String, LocalId)> = None;
         let mut call_args = Vec::new();
         if ret_is_agg {
             let l = self.layout(&ret_ty);
             let sret_ptr = if let Some(d) = dest {
-                format!("%_l{}", d)
+                let needs_staging = self.addr_taken.get(d).copied().unwrap_or(false)
+                    || args.iter().any(|a| mir_operand_references_local(a, d));
+                if needs_staging {
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = alloca {}, align {}",
+                        tmp,
+                        llvm_type(&ret_ty),
+                        l.align
+                    );
+                    sret_staging = Some((tmp.clone(), d));
+                    tmp
+                } else {
+                    format!("%_l{}", d)
+                }
             } else {
                 let tmp = self.fresh();
                 let _ = writeln!(
@@ -2737,6 +2804,29 @@ impl<'a> FnEmitter<'a> {
         }
         if ret_ty == Type::Unit || ret_is_agg {
             let _ = writeln!(self.out, "  call void {}({})", fp_val, call_args.join(", "));
+            if let Some((tmp_ptr, d)) = sret_staging {
+                let l = self.layout(&ret_ty);
+                if matches!(ret_ty, Type::Simd { .. }) {
+                    let v = self.fresh();
+                    let ll = llvm_type(&ret_ty);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = load {}, ptr {}, align {}",
+                        v, ll, tmp_ptr, l.align
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr %_l{}, align {}",
+                        ll, v, d, l.align
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr align {} %_l{}, ptr align {} {}, i64 {}, i1 false)",
+                        l.align, d, l.align, tmp_ptr, l.size
+                    );
+                }
+            }
         } else {
             let r = self.fresh();
             let ll_ret = llvm_type(&ret_ty);
@@ -4084,12 +4174,28 @@ impl<'a> FnEmitter<'a> {
             .cloned()
             .expect("callee signature exists");
         let ret_is_agg = is_aggregate(ret_ty);
+        let mut sret_staging: Option<(String, LocalId)> = None;
 
         let mut call_args = Vec::new();
         if ret_is_agg {
             let l = self.layout(ret_ty);
             let sret_ptr = if let Some(d) = dest {
-                format!("%_l{}", d)
+                let needs_staging = self.addr_taken.get(d).copied().unwrap_or(false)
+                    || args.iter().any(|a| mir_operand_references_local(a, d));
+                if needs_staging {
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = alloca {}, align {}",
+                        tmp,
+                        llvm_type(ret_ty),
+                        l.align
+                    );
+                    sret_staging = Some((tmp.clone(), d));
+                    tmp
+                } else {
+                    format!("%_l{}", d)
+                }
             } else {
                 let tmp = self.fresh();
                 let _ = writeln!(
@@ -4122,6 +4228,29 @@ impl<'a> FnEmitter<'a> {
                 callee,
                 call_args.join(", ")
             );
+            if let Some((tmp_ptr, d)) = sret_staging {
+                let l = self.layout(ret_ty);
+                if matches!(ret_ty, Type::Simd { .. }) {
+                    let v = self.fresh();
+                    let ll = llvm_type(ret_ty);
+                    let _ = writeln!(
+                        self.out,
+                        "  {} = load {}, ptr {}, align {}",
+                        v, ll, tmp_ptr, l.align
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr %_l{}, align {}",
+                        ll, v, d, l.align
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr align {} %_l{}, ptr align {} {}, i64 {}, i1 false)",
+                        l.align, d, l.align, tmp_ptr, l.size
+                    );
+                }
+            }
         } else {
             let r = self.fresh();
             let ll_ret = llvm_type(ret_ty);
@@ -5648,5 +5777,266 @@ mod tests {
         assert!(!ir_macos_arm64.contains("asm \"xgetbv\""));
         assert!(!ir_macos_arm64.contains("\"target-cpu\"=\"x86-64\""));
         assert!(ir_macos_arm64.contains("store ptr @ichor_fn_mv_kernel.baseline, ptr @ichor_mv_ptr_mv_kernel"));
+    }
+
+    #[test]
+    fn llvm_ir_stages_sret_for_aliased_direct_and_indirect_calls_only() {
+        let s_ty = Type::Struct("Pair".to_string());
+        let ref_s_ty = Type::Ref {
+            mutable: false,
+            inner: Box::new(s_ty.clone()),
+        };
+        let fn_val_ty = Type::FnPtr {
+            params: vec![s_ty.clone()],
+            ret: Box::new(s_ty.clone()),
+            effects: Vec::new(),
+            is_unsafe: false,
+            is_extern: false,
+        };
+
+        let mut layouts = HashMap::new();
+        layouts.insert(
+            "Pair".to_string(),
+            StructLayout {
+                name: "Pair".to_string(),
+                repr: ichor_ast::ReprKind::default(),
+                explicit_align: None,
+                layout_soa: false,
+                size: 16,
+                align: 8,
+                padding_bytes: 0,
+                fields: vec![
+                    FieldLayout {
+                        name: "a".to_string(),
+                        ty: Type::I64,
+                        offset: 0,
+                        size: 8,
+                        align: 8,
+                    },
+                    FieldLayout {
+                        name: "b".to_string(),
+                        ty: Type::I64,
+                        offset: 8,
+                        size: 8,
+                        align: 8,
+                    },
+                ],
+            },
+        );
+        let structs = vec![StructInfo {
+            name: "Pair".to_string(),
+            attrs: Default::default(),
+            fields: vec![
+                ("a".to_string(), Type::I64),
+                ("b".to_string(), Type::I64),
+            ],
+            field_spans: HashMap::new(),
+            span: Default::default(),
+        }];
+
+        let mk_local = |id: usize, name: &str, ty: Type| LocalDecl {
+            id,
+            name: name.to_string(),
+            ty,
+            alias: AliasMeta::default(),
+        };
+
+        let callee_ref = MirFunction {
+            name: "rev_ref".to_string(),
+            params: vec![0],
+            return_type: s_ty.clone(),
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                mk_local(0, "p", ref_s_ty.clone()),
+                mk_local(1, "out", s_ty.clone()),
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: Vec::new(),
+                terminator: Terminator::Return(Some(Operand::Move(1))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        let callee_val = MirFunction {
+            name: "rev_val".to_string(),
+            params: vec![0],
+            return_type: s_ty.clone(),
+            multiversion: None,
+            fast_math: false,
+            locals: vec![mk_local(0, "s", s_ty.clone())],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: Vec::new(),
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        // 1. Address-taken direct call: x = rev_ref(&x)
+        let caller_addr_taken = MirFunction {
+            name: "caller_addr_taken".to_string(),
+            params: vec![0],
+            return_type: s_ty.clone(),
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                mk_local(0, "x", s_ty.clone()),
+                mk_local(1, "p", ref_s_ty),
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Assign(
+                        Place::Local(1),
+                        Rvalue::Ref {
+                            mutable: false,
+                            place: Place::Local(0),
+                        },
+                    ),
+                    MirStmt::Call {
+                        dest: Some(0),
+                        callee: "rev_ref".to_string(),
+                        args: vec![Operand::Copy(Place::Local(1))],
+                    },
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        // 2. By-value self-argument direct & indirect calls
+        let caller_self_val = MirFunction {
+            name: "caller_self_val".to_string(),
+            params: vec![0, 1],
+            return_type: s_ty.clone(),
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                mk_local(0, "x", s_ty.clone()),
+                mk_local(1, "fp", fn_val_ty),
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![
+                    MirStmt::Call {
+                        dest: Some(0),
+                        callee: "rev_val".to_string(),
+                        args: vec![Operand::Move(0)],
+                    },
+                    MirStmt::CallIndirect {
+                        dest: Some(0),
+                        callee: Operand::Copy(Place::Local(1)),
+                        args: vec![Operand::Move(0)],
+                    },
+                ],
+                terminator: Terminator::Return(Some(Operand::Move(0))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        // 3. Non-aliasing direct call: dst = rev_val(src)
+        let caller_non_aliasing = MirFunction {
+            name: "caller_non_aliasing".to_string(),
+            params: vec![0],
+            return_type: s_ty.clone(),
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                mk_local(0, "src", s_ty.clone()),
+                mk_local(1, "dst", s_ty.clone()),
+            ],
+            blocks: vec![BasicBlock {
+                id: 0,
+                stmts: vec![MirStmt::Call {
+                    dest: Some(1),
+                    callee: "rev_val".to_string(),
+                    args: vec![Operand::Copy(Place::Local(0))],
+                }],
+                terminator: Terminator::Return(Some(Operand::Move(1))),
+                is_loop_header: false,
+                loop_latch_target: None,
+            }],
+        };
+
+        let mir = MirProgram {
+            structs,
+            layouts,
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![
+                callee_ref,
+                callee_val,
+                caller_addr_taken,
+                caller_self_val,
+                caller_non_aliasing,
+            ],
+        };
+
+        let ir = generate_llvm_ir(&mir);
+
+        // `%_sret` must retain `noalias` on aggregate-returning function definitions.
+        assert!(
+            ir.contains("define void @ichor_fn_rev_ref(ptr noalias noundef nonnull align 8 dereferenceable(16) %_sret"),
+            "expected noalias on %_sret in rev_ref definition"
+        );
+
+        let fn_body = |name: &str| -> &str {
+            let marker = format!("define void @ichor_fn_{}(", name);
+            let start = ir.find(&marker).expect("function definition present");
+            let rest = &ir[start..];
+            let end = rest.find("\n}\n").expect("function end present");
+            &rest[..end]
+        };
+
+        // Address-taken direct call must NOT pass %_l0 directly as sret and must memcpy from staging alloca.
+        let body_addr = fn_body("caller_addr_taken");
+        assert!(
+            !body_addr.contains("call void @ichor_fn_rev_ref(ptr noundef nonnull align 8 %_l0"),
+            "aliased addr-taken call must stage sret:\n{}",
+            body_addr
+        );
+        assert!(
+            body_addr.contains("call void @llvm.memcpy.p0.p0.i64(ptr align 8 %_l0, ptr align 8 %r"),
+            "aliased addr-taken call must memcpy staged sret into %_l0:\n{}",
+            body_addr
+        );
+
+        // By-value direct and indirect calls must both stage sret and memcpy into %_l0.
+        let body_val = fn_body("caller_self_val");
+        assert!(
+            !body_val.contains("call void @ichor_fn_rev_val(ptr noundef nonnull align 8 %_l0"),
+            "aliased by-value direct call must stage sret:\n{}",
+            body_val
+        );
+        assert!(
+            !body_val.contains("call void %r")
+                || !body_val.contains("(ptr noundef nonnull align 8 %_l0, ptr noundef nonnull align 8 %_l0)"),
+            "aliased by-value indirect call must stage sret:\n{}",
+            body_val
+        );
+        assert_eq!(
+            body_val
+                .matches("call void @llvm.memcpy.p0.p0.i64(ptr align 8 %_l0, ptr align 8 %r")
+                .count(),
+            2,
+            "expected two staged sret memcpys (direct + indirect) in caller_self_val:\n{}",
+            body_val
+        );
+
+        // Non-aliasing direct call must keep zero-copy %_l1 sret without extra memcpy.
+        let body_ok = fn_body("caller_non_aliasing");
+        assert!(
+            body_ok.contains(
+                "call void @ichor_fn_rev_val(ptr noundef nonnull align 8 %_l1, ptr noundef nonnull align 8 %_l0)"
+            ),
+            "non-aliasing call should pass %_l1 directly as sret:\n{}",
+            body_ok
+        );
     }
 }

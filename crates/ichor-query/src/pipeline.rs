@@ -4930,6 +4930,7 @@ impl IncrementalFrontend {
     /// Returns `Ok(None)` if green, or `Ok(Some(fn_span_start))` if RED and needs typechecking.
     fn probe_typecheck_fn_body(
         &self,
+        entry_id: ModuleId,
         mod_id: ModuleId,
         fn_name: &str,
         lex_us: &AtomicU64,
@@ -4940,13 +4941,19 @@ impl IncrementalFrontend {
 
         // If the previous memo had non-empty diagnostics and the function's byte offset shifted,
         // force re-execution so diagnostic spans remain byte-exact.
-        let span_invalidated = self
+        // Also require the memo to depend on whole-program `NameResolution(entry_id)`.
+        let (span_invalidated, deps_match) = self
             .runtime
             .get_memo(&key)
-            .map(|m| !m.diagnostics.is_empty() && m.extra_span_start != fn_span_start)
-            .unwrap_or(false);
+            .map(|m| {
+                (
+                    !m.diagnostics.is_empty() && m.extra_span_start != fn_span_start,
+                    m.dependencies.contains(&QueryKey::NameResolution(entry_id)),
+                )
+            })
+            .unwrap_or((false, false));
 
-        if !span_invalidated {
+        if !span_invalidated && deps_match {
             let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
                 Ok(self
                     .runtime
@@ -4965,6 +4972,7 @@ impl IncrementalFrontend {
     #[allow(clippy::too_many_arguments)]
     fn execute_typecheck_fn_body(
         &self,
+        entry_id: ModuleId,
         mod_id: ModuleId,
         fn_name: &str,
         fn_span_start: usize,
@@ -4997,7 +5005,7 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let (diags, deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
+            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
             QueryRuntime::record_dependency(QueryKey::FnBodyAst(mod_id, fn_name.to_string()));
 
             let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
@@ -5068,8 +5076,10 @@ impl IncrementalFrontend {
     }
 
     /// Executes or verifies `TypecheckModuleStatics(mod_id)` (statics and consts).
+    #[allow(clippy::too_many_arguments)]
     fn query_typecheck_statics(
         &self,
+        entry_id: ModuleId,
         mod_id: ModuleId,
         topo_order: &[ModuleId],
         shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
@@ -5085,7 +5095,12 @@ impl IncrementalFrontend {
                 .map(|m| m.changed_at)
                 .unwrap_or(self.runtime.current_revision()))
         };
-        if self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
+        let deps_match = self
+            .runtime
+            .get_memo(&key)
+            .map(|m| m.dependencies.contains(&QueryKey::NameResolution(entry_id)))
+            .unwrap_or(false);
+        if deps_match && self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
             return Ok(());
         }
 
@@ -5108,7 +5123,7 @@ impl IncrementalFrontend {
 
         let file_str = self.module_path(mod_id);
         let ((fp, diags), deps) = QueryRuntime::with_query_frame(key.clone(), || {
-            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
+            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
 
             let Some(prog) = self.ensure_parsed_ast(mod_id, Some(lex_us), Some(parse_us)) else {
@@ -5165,6 +5180,7 @@ impl IncrementalFrontend {
     #[allow(clippy::too_many_arguments)]
     fn query_typecheck_lowered_module(
         &self,
+        entry_id: ModuleId,
         mod_id: ModuleId,
         topo_order: &[ModuleId],
         shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
@@ -5181,7 +5197,12 @@ impl IncrementalFrontend {
                 .map(|m| m.changed_at)
                 .unwrap_or(self.runtime.current_revision()))
         };
-        if self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
+        let deps_match = self
+            .runtime
+            .get_memo(&key)
+            .map(|m| m.dependencies.contains(&QueryKey::NameResolution(entry_id)))
+            .unwrap_or(false);
+        if deps_match && self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
             return Ok(());
         }
 
@@ -5205,7 +5226,7 @@ impl IncrementalFrontend {
         let file_str = self.module_path(mod_id);
         let (diags, deps) = QueryRuntime::with_query_frame(key.clone(), || {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
-            QueryRuntime::record_dependency(QueryKey::ModuleNameResolution(mod_id));
+            QueryRuntime::record_dependency(QueryKey::NameResolution(entry_id));
 
             let (codegen_opt, diags) = self.lower_and_check_module(
                 mod_id,
@@ -5436,10 +5457,10 @@ impl IncrementalFrontend {
             }
         }
 
-        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + adaptive per-module
-        // scoped ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics /
-        // TypecheckLoweredModule deps).
-        let (_nr_changed_at, initial_symbols) = self
+        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243 and flat-namespace
+        // TypecheckFnBody / TypecheckModuleStatics / TypecheckLoweredModule deps) + per-module
+        // ModuleNameResolution.
+        let (nr_changed_at, initial_symbols) = self
             .query_name_resolution(entry_id, &topo_order)
             .unwrap_or((self.runtime.current_revision(), None));
         let initial_symbols_present = initial_symbols.is_some();
@@ -5492,12 +5513,6 @@ impl IncrementalFrontend {
                 .get_memo(&QueryKey::ParseModule(mid))
                 .map(|m| m.changed_at)
                 .unwrap_or(self.runtime.current_revision());
-            let mnr_changed = self
-                .runtime
-                .get_memo(&QueryKey::ModuleNameResolution(mid))
-                .map(|m| m.changed_at)
-                .unwrap_or(self.runtime.current_revision());
-
             let module_shortcut_green = !self.dirty_shards.contains_key(mid)
                 && self
                     .module_shard_summaries
@@ -5506,7 +5521,7 @@ impl IncrementalFrontend {
                         s.verified_at > Revision::ZERO
                             && !s.has_diagnostics
                             && parse_changed <= s.verified_at
-                            && mnr_changed <= s.verified_at
+                            && nr_changed_at <= s.verified_at
                     })
                     .unwrap_or(false);
 
@@ -5589,7 +5604,7 @@ impl IncrementalFrontend {
                 if let Some(names) = self.module_fn_names.get_cloned(mid) {
                     for name in names {
                         if let Ok(Some(span_start)) =
-                            self.probe_typecheck_fn_body(mid, &name, &lex_us, &parse_us)
+                            self.probe_typecheck_fn_body(entry_id, mid, &name, &lex_us, &parse_us)
                         {
                             dirty_fn_work.push((mid, name.clone(), span_start));
                         }
@@ -5620,7 +5635,8 @@ impl IncrementalFrontend {
                     handles.push(scope.spawn(move || {
                         for &mid in chunk {
                             let _ = self.query_typecheck_lowered_module(
-                                mid, topo_ref, sym_ref, lex_ref, parse_ref, tc_ref, bc_ref,
+                                entry_id, mid, topo_ref, sym_ref, lex_ref, parse_ref, tc_ref,
+                                bc_ref,
                             );
                         }
                     }));
@@ -5632,6 +5648,7 @@ impl IncrementalFrontend {
         } else {
             for &mid in &lowered_work {
                 let _ = self.query_typecheck_lowered_module(
+                    entry_id,
                     mid,
                     &topo_order,
                     &shared_symbols,
@@ -5643,32 +5660,19 @@ impl IncrementalFrontend {
             }
         }
 
-        // Compute the minimal module scope needed if Phase 4 has to build `ResolvedSymbols`
-        // lazily (i.e. when whole-program `NameResolution` was green). Only dirty modules and
-        // their transitive imports need their shards loaded.
+        // Under Ichor's flat global namespace, any dirty module may reference symbols from
+        // sibling modules in `topo_order`, so lazy `ResolvedSymbols` construction covers
+        // the full `topo_order` whenever Phase 4 has dirty work.
         let phase4_symbol_topo: Vec<ModuleId> =
-            if initial_symbols_present || !lowered_work.is_empty() {
+            if initial_symbols_present
+                || !lowered_work.is_empty()
+                || !dirty_fn_work.is_empty()
+                || !static_work.is_empty()
+            {
                 topo_order.clone()
-            } else if dirty_fn_work.is_empty() && static_work.is_empty() {
-            Vec::new()
-        } else {
-            let mut needed: HashSet<ModuleId> = HashSet::new();
-            for &(mid, _, _) in &dirty_fn_work {
-                for dep in self.transitive_imports_topo(mid) {
-                    needed.insert(dep);
-                }
-            }
-            for &mid in &static_work {
-                for dep in self.transitive_imports_topo(mid) {
-                    needed.insert(dep);
-                }
-            }
-            topo_order
-                .iter()
-                .copied()
-                .filter(|mid| needed.contains(mid))
-                .collect()
-        };
+            } else {
+                Vec::new()
+            };
 
         if opts.parallel && dirty_fn_work.len() > 1 {
             let num_threads = std::thread::available_parallelism()
@@ -5688,6 +5692,7 @@ impl IncrementalFrontend {
                     handles.push(scope.spawn(move || {
                         for (mid, fname, span_start) in chunk {
                             let _ = self.execute_typecheck_fn_body(
+                                entry_id,
                                 *mid,
                                 fname,
                                 *span_start,
@@ -5708,6 +5713,7 @@ impl IncrementalFrontend {
         } else {
             for (mid, fname, span_start) in &dirty_fn_work {
                 let _ = self.execute_typecheck_fn_body(
+                    entry_id,
                     *mid,
                     fname,
                     *span_start,
@@ -5723,6 +5729,7 @@ impl IncrementalFrontend {
 
         for mid in &static_work {
             let _ = self.query_typecheck_statics(
+                entry_id,
                 *mid,
                 &phase4_symbol_topo,
                 &shared_symbols,
