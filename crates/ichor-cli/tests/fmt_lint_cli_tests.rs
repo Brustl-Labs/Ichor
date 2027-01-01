@@ -53,7 +53,7 @@ fn   main(){
     let stdout1 = String::from_utf8_lossy(&check1.stdout);
     assert!(stdout1.contains("sample.ichor"), "stdout: {}", stdout1);
 
-    // 2. `--check --format json` emits structured JSON diagnostic
+    // 2. `--check --format json` emits structured v1 JSON diagnostic
     let check_json = Command::new(ichor_bin())
         .args(["fmt", "--check", "--format", "json", file.to_str().unwrap()])
         .output()
@@ -61,10 +61,14 @@ fn   main(){
     assert!(!check_json.status.success());
     let parsed: serde_json::Value =
         serde_json::from_slice(&check_json.stdout).expect("valid JSON");
+    assert_eq!(parsed["schema_version"], "1.0.0");
     assert_eq!(parsed["ok"], false);
     assert_eq!(parsed["diagnostics"][0]["code"], "W0790");
-    assert!(parsed["diagnostics"][0]["span"]["start_line"].is_number());
-    assert!(parsed["diagnostics"][0]["fix"]["replacement"].is_string());
+    assert_eq!(parsed["diagnostics"][0]["code_name"], "unformatted_file");
+    assert_eq!(parsed["diagnostics"][0]["code_id"], 790);
+    assert_eq!(parsed["diagnostics"][0]["category"], "lint");
+    assert!(parsed["diagnostics"][0]["spans"][0]["start_line"].is_number());
+    assert!(parsed["diagnostics"][0]["fixes"][0]["replacement"].is_string());
 
     // 3. `--diff` prints unified diff without modifying the file
     let diff_out = Command::new(ichor_bin())
@@ -198,6 +202,7 @@ fn main() {
             "lint",
             "--format",
             "json",
+            "--verbose",
             "--cache-dir",
             cache_dir.to_str().unwrap(),
             dir.to_str().unwrap(),
@@ -206,21 +211,38 @@ fn main() {
         .unwrap();
     assert!(run1.status.success(), "stderr: {}", String::from_utf8_lossy(&run1.stderr));
     let j1: serde_json::Value = serde_json::from_slice(&run1.stdout).expect("valid JSON");
+    assert_eq!(j1["schema_version"], "1.0.0");
+    assert_eq!(j1["ok"], true);
     let diags1 = j1["diagnostics"].as_array().unwrap();
     // Ignored file must not appear
-    assert!(!diags1.iter().any(|d| d["file"].as_str().unwrap().contains("skip.ichor")));
+    assert!(!diags1
+        .iter()
+        .any(|d| d["spans"][0]["file"].as_str().unwrap().contains("skip.ichor")));
     // W0714 lexicon rule must fire on `get` calling `.clone()`
     assert!(diags1.iter().any(|d| d["code"] == "W0714"));
     // W0701 disabled via config
     assert!(!diags1.iter().any(|d| d["code"] == "W0701"));
-    // Structured fields present
+    // Structured v1 fields present
     let w730 = diags1.iter().find(|d| d["code"] == "W0730").unwrap();
+    assert_eq!(w730["code_name"], "unused_variable");
+    assert_eq!(w730["code_id"], 730);
+    assert_eq!(w730["category"], "lint");
     assert_eq!(w730["severity"], "warning");
-    assert!(w730["span"]["start_line"].is_number());
+    assert!(w730["spans"][0]["start_line"].is_number());
     assert!(w730["message"].is_string());
-    assert_eq!(w730["fix"]["replacement"], "_unused");
-    assert_eq!(j1["cache_stats"]["cache_hits"], 0);
-    assert!(j1["cache_stats"]["cache_misses"].as_u64().unwrap() >= 2);
+    assert!(w730["notes"].is_array());
+    assert_eq!(w730["fixes"][0]["replacement"], "_unused");
+    let stderr1 = String::from_utf8_lossy(&run1.stderr);
+    assert!(
+        stderr1.contains("cache_hits=0"),
+        "expected cache_hits=0 in verbose stderr, got: {}",
+        stderr1
+    );
+    assert!(
+        !stderr1.contains("cache_misses=0"),
+        "expected cache_misses >= 1 in verbose stderr, got: {}",
+        stderr1
+    );
 
     // 2. Repeat run hits per-definition disk cache
     let run2 = Command::new(ichor_bin())
@@ -228,6 +250,7 @@ fn main() {
             "lint",
             "--format",
             "json",
+            "--verbose",
             "--cache-dir",
             cache_dir.to_str().unwrap(),
             dir.to_str().unwrap(),
@@ -235,9 +258,18 @@ fn main() {
         .output()
         .unwrap();
     assert!(run2.status.success());
-    let j2: serde_json::Value = serde_json::from_slice(&run2.stdout).expect("valid JSON");
-    assert!(j2["cache_stats"]["cache_hits"].as_u64().unwrap() >= 2);
-    assert_eq!(j2["cache_stats"]["cache_misses"], 0);
+    let _j2: serde_json::Value = serde_json::from_slice(&run2.stdout).expect("valid JSON");
+    let stderr2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(
+        stderr2.contains("cache_misses=0"),
+        "expected cache_misses=0 in verbose stderr on warm run, got: {}",
+        stderr2
+    );
+    assert!(
+        !stderr2.contains("cache_hits=0"),
+        "expected cache_hits >= 1 in verbose stderr on warm run, got: {}",
+        stderr2
+    );
 
     // 3. `--fix --dry-run` prints proposed diff without modifying file
     let dry = Command::new(ichor_bin())
@@ -426,4 +458,158 @@ fn cli_fmt_check_passes_cleanly_on_examples_and_std() {
         String::from_utf8_lossy(&std_check.stdout),
         String::from_utf8_lossy(&std_check.stderr)
     );
+}
+
+fn assert_valid_v1_report(val: &serde_json::Value, schema: &serde_json::Value, label: &str) {
+    let allowed_categories: Vec<&str> = schema["$defs"]["Diagnostic"]["properties"]["category"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let allowed_severities: Vec<&str> = schema["$defs"]["Diagnostic"]["properties"]["severity"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let allowed_applicabilities: Vec<&str> = schema["$defs"]["Fix"]["properties"]["applicability"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+
+    let obj = val.as_object().unwrap_or_else(|| panic!("{label}: root must be object"));
+    assert_eq!(
+        obj.len(),
+        3,
+        "{label}: root must have exactly 3 keys (additionalProperties: false), got {:?}",
+        obj.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(obj.get("schema_version").and_then(|v| v.as_str()), Some("1.0.0"), "{label}");
+    assert!(obj.get("ok").and_then(|v| v.as_bool()).is_some(), "{label}");
+    let diags = obj.get("diagnostics").and_then(|v| v.as_array()).expect("diagnostics array");
+
+    for (i, d) in diags.iter().enumerate() {
+        let dobj = d.as_object().unwrap_or_else(|| panic!("{label}: diag[{i}] not object"));
+        assert_eq!(
+            dobj.len(),
+            9,
+            "{label}: diag[{i}] must have exactly 9 keys, got {:?}",
+            dobj.keys().collect::<Vec<_>>()
+        );
+        let code = dobj["code"].as_str().unwrap();
+        assert_eq!(code.len(), 5, "{label}: diag[{i}] bad code {code}");
+        assert!(code.starts_with('E') || code.starts_with('W'), "{label}: diag[{i}] bad code {code}");
+        assert!(code[1..].chars().all(|c| c.is_ascii_digit()), "{label}: diag[{i}] bad code {code}");
+        let code_name = dobj["code_name"].as_str().unwrap();
+        assert!(!code_name.is_empty(), "{label}: diag[{i}] empty code_name");
+        assert!(dobj["code_id"].as_u64().unwrap() >= 1, "{label}: diag[{i}] code_id must be >= 1");
+        let cat = dobj["category"].as_str().unwrap();
+        assert!(
+            allowed_categories.contains(&cat),
+            "{label}: diag[{i}] category `{cat}` not in schema enum {:?}",
+            allowed_categories
+        );
+        let sev = dobj["severity"].as_str().unwrap();
+        assert!(allowed_severities.contains(&sev), "{label}: diag[{i}] invalid severity `{sev}`");
+        assert!(dobj["message"].as_str().is_some(), "{label}: diag[{i}] missing message");
+
+        let spans = dobj["spans"].as_array().unwrap();
+        assert!(!spans.is_empty(), "{label}: diag[{i}] spans must have minItems 1");
+        for sp in spans {
+            let sobj = sp.as_object().unwrap();
+            assert_eq!(sobj.len(), 9, "{label}: diag[{i}] span keys: {:?}", sobj.keys().collect::<Vec<_>>());
+            assert!(sobj["file"].as_str().is_some());
+            assert!(sobj["start_byte"].as_u64().is_some());
+            assert!(sobj["end_byte"].as_u64().is_some());
+            assert!(sobj["start_line"].as_u64().unwrap() >= 1);
+            assert!(sobj["start_col"].as_u64().unwrap() >= 1);
+            assert!(sobj["end_line"].as_u64().unwrap() >= 1);
+            assert!(sobj["end_col"].as_u64().unwrap() >= 1);
+            assert!(sobj["is_primary"].as_bool().is_some());
+            assert!(sobj["label"].is_string() || sobj["label"].is_null());
+        }
+
+        let notes = dobj["notes"].as_array().unwrap();
+        for note in notes {
+            let nobj = note.as_object().unwrap();
+            assert_eq!(nobj.len(), 2, "{label}: diag[{i}] note keys");
+            assert!(nobj["message"].as_str().is_some());
+            assert!(nobj["span"].is_object() || nobj["span"].is_null());
+        }
+
+        let fixes = dobj["fixes"].as_array().unwrap();
+        for fix in fixes {
+            let fobj = fix.as_object().unwrap();
+            assert_eq!(fobj.len(), 10, "{label}: diag[{i}] fix keys: {:?}", fobj.keys().collect::<Vec<_>>());
+            assert!(fobj["message"].as_str().is_some());
+            assert!(fobj["file"].as_str().is_some());
+            assert!(fobj["start_byte"].as_u64().is_some());
+            assert!(fobj["end_byte"].as_u64().is_some());
+            assert!(fobj["start_line"].as_u64().unwrap() >= 1);
+            assert!(fobj["start_col"].as_u64().unwrap() >= 1);
+            assert!(fobj["end_line"].as_u64().unwrap() >= 1);
+            assert!(fobj["end_col"].as_u64().unwrap() >= 1);
+            assert!(fobj["replacement"].as_str().is_some());
+            let app = fobj["applicability"].as_str().unwrap();
+            assert!(allowed_applicabilities.contains(&app));
+        }
+    }
+}
+
+#[test]
+fn cli_check_lint_and_fmt_json_all_conform_to_diagnostics_schema_v1() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let schema_text =
+        std::fs::read_to_string(repo_root.join("docs/diagnostics-schema-v1.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_str(&schema_text).unwrap();
+
+    let dir = temp_dir("schema_v1");
+
+    // 1. `ichor check --format json` on a file with a type error
+    let bad_type = dir.join("bad_type.ichor");
+    std::fs::write(&bad_type, "fn main() {\n    let x: i64 = true;\n}\n").unwrap();
+    let check_out = Command::new(ichor_bin())
+        .args(["check", "--format", "json", bad_type.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!check_out.status.success());
+    let check_json: serde_json::Value =
+        serde_json::from_slice(&check_out.stdout).expect("check valid JSON");
+    assert_valid_v1_report(&check_json, &schema, "ichor check --format json");
+
+    // 2. `ichor lint --format json` on a file with lint warnings + autofixes
+    let lint_file = dir.join("lint_me.ichor");
+    std::fs::write(&lint_file, "fn main() {\n    let unused = 1;\n    let mut y = 2;\n    let _ = y;\n}\n").unwrap();
+    let lint_out = Command::new(ichor_bin())
+        .args(["lint", "--no-cache", "--format", "json", lint_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(lint_out.status.success(), "stderr: {}", String::from_utf8_lossy(&lint_out.stderr));
+    let lint_json: serde_json::Value =
+        serde_json::from_slice(&lint_out.stdout).expect("lint valid JSON");
+    assert!(!lint_json["diagnostics"].as_array().unwrap().is_empty());
+    assert_valid_v1_report(&lint_json, &schema, "ichor lint --format json");
+
+    // 3. `ichor fmt --check --format json` on an unformatted file
+    let fmt_file = dir.join("unformatted.ichor");
+    std::fs::write(&fmt_file, "fn main(){\nlet x=1;\n}\n").unwrap();
+    let fmt_out = Command::new(ichor_bin())
+        .args(["fmt", "--check", "--format", "json", fmt_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!fmt_out.status.success());
+    let fmt_json: serde_json::Value =
+        serde_json::from_slice(&fmt_out.stdout).expect("fmt valid JSON");
+    assert!(!fmt_json["diagnostics"].as_array().unwrap().is_empty());
+    assert_valid_v1_report(&fmt_json, &schema, "ichor fmt --check --format json");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -290,14 +290,36 @@ pub fn format_cst_with_config(cst: &CstNode, config: &FormatConfig) -> String {
         // Determine if current token is a unary operator (depends ONLY on previous token kind).
         let curr_is_unary = is_unary_op(&tok.kind, prev_tok.map(|t| &t.kind));
 
-        // Update closure parameter tracking `{ |a, b| ... }`.
-        if tok.kind == TokenKind::ClosureOpen {
+        // Update closure parameter tracking (`{ |a, b| ... }`, multiline `{\n |a|\n ... }`, and `|a| ...`).
+        if matches!(
+            tok.kind,
+            TokenKind::ClosureOpen | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi
+        ) {
             in_closure_params = false;
         } else if tok.kind == TokenKind::Pipe {
-            if prev_tok.map(|t| t.kind == TokenKind::ClosureOpen).unwrap_or(false) {
-                in_closure_params = true;
-            } else if in_closure_params {
+            if in_closure_params {
                 in_closure_params = false;
+            } else if prev_tok
+                .map(|t| {
+                    matches!(
+                        t.kind,
+                        TokenKind::ClosureOpen
+                            | TokenKind::LBrace
+                            | TokenKind::LParen
+                            | TokenKind::LBracket
+                            | TokenKind::Comma
+                            | TokenKind::Eq
+                            | TokenKind::Return
+                            | TokenKind::FatArrow
+                            | TokenKind::Arrow
+                            | TokenKind::Semi
+                            | TokenKind::Colon
+                            | TokenKind::Move
+                    )
+                })
+                .unwrap_or(true)
+            {
+                in_closure_params = true;
             }
         }
 
@@ -481,6 +503,9 @@ fn compute_generic_angles(tokens: &[&CstToken]) -> Vec<bool> {
                     } else if tokens[j].kind == TokenKind::Gt && depth > 1 {
                         depth -= 1;
                         flags[j] = true;
+                    } else if tokens[j].kind == TokenKind::Shr && depth > 1 {
+                        depth = depth.saturating_sub(2);
+                        flags[j] = true;
                     }
                 }
                 i = close + 1;
@@ -516,11 +541,12 @@ fn looks_like_generic_open(tokens: &[&CstToken], lt_idx: usize) -> bool {
             {
                 return true;
             }
-            // PascalCase type name like `Vec<T>`, `Box<i64>`, `Option<User>`, `Simd<f32, 8>`
-            name.chars()
-                .next()
-                .map(|c| c.is_ascii_uppercase())
-                .unwrap_or(false)
+            // PascalCase type name like `Vec<T>`, `Box<i64>`, `Option<User>`, `Simd<f32, 8>`.
+            // Reject SCREAMING_SNAKE_CASE / all-uppercase constant identifiers (e.g. `MAX_SIZE < 10`).
+            let mut chars = name.chars();
+            let starts_upper = chars.next().map(|c| c.is_ascii_uppercase()).unwrap_or(false);
+            let has_lower = chars.any(|c| c.is_ascii_lowercase());
+            starts_upper && has_lower
         }
         _ => false,
     }
@@ -625,6 +651,7 @@ fn is_unary_op(curr: &TokenKind, prev: Option<&TokenKind>) -> bool {
                 | TokenKind::Match
                 | TokenKind::Let
                 | TokenKind::Mut
+                | TokenKind::Const
                 | TokenKind::Move
                 | TokenKind::View
                 | TokenKind::As

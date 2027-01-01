@@ -5434,7 +5434,7 @@ impl<'a> FnChecker<'a> {
                             for (fname, fexpr) in fields {
                                 if !seen.insert(fname.clone()) {
                                     self.errors.push(Diagnostic::error(
-                                        "E0218",
+                                        "E0229",
                                         format!("duplicate field `{}` in variant `{}`", fname, name),
                                         fexpr.span,
                                     ));
@@ -5445,7 +5445,7 @@ impl<'a> FnChecker<'a> {
                                     let actual = self.check_expr(fexpr, Some(expected_fty));
                                     if !types_compatible(expected_fty, &actual) {
                                         self.errors.push(Diagnostic::error(
-                                            "E0219",
+                                            "E0218",
                                             format!(
                                                 "field `{}` of variant `{}` expects `{}`, found `{}`",
                                                 fname, name, expected_fty, actual
@@ -5456,7 +5456,7 @@ impl<'a> FnChecker<'a> {
                                 } else {
                                     self.check_expr(fexpr, None);
                                     self.errors.push(Diagnostic::error(
-                                        "E0220",
+                                        "E0219",
                                         format!("unknown field `{}` on variant `{}`", fname, name),
                                         fexpr.span,
                                     ));
@@ -10740,6 +10740,81 @@ mod receiver_mutability_tests {
             Some(&ReceiverMode::SharedRef)
         );
         assert!(checker.errors.is_empty());
+    }
+
+    #[test]
+    fn enum_struct_variant_literal_emits_aligned_field_error_codes() {
+        let structs = HashMap::new();
+        let functions = HashMap::new();
+        let statics = HashMap::new();
+        let trait_impls = HashMap::new();
+        let mut env = TypeEnv::default();
+        env.enums.insert(
+            "Msg".into(),
+            EnumInfo {
+                name: "Msg".into(),
+                generics: vec![],
+                variants: vec![EnumVariantInfo {
+                    name: "Move".into(),
+                    tag: 0,
+                    fields: vec![("x".into(), Type::I64), ("y".into(), Type::I64)],
+                    tuple_fields: vec![],
+                    struct_fields: vec![("x".into(), Type::I64), ("y".into(), Type::I64)],
+                    is_struct: true,
+                    is_tuple: false,
+                }],
+                span: Span::dummy(),
+            },
+        );
+        let mut checker =
+            FnChecker::new(&structs, &functions, &statics, &trait_impls, "test", false);
+        checker.env = Some(&env);
+
+        let expr = Expr {
+            module_id: ModuleId::ROOT,
+            id: LocalExprId(10),
+            kind: ExprKind::StructLit {
+                name: "Msg::Move".into(),
+                type_args: vec![],
+                fields: vec![
+                    (
+                        "x".into(),
+                        Expr {
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(11),
+                            kind: ExprKind::BoolLit(true),
+                            span: Span::new(0, 4),
+                        },
+                    ),
+                    (
+                        "x".into(),
+                        Expr {
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(12),
+                            kind: ExprKind::IntLit(1),
+                            span: Span::new(5, 6),
+                        },
+                    ),
+                    (
+                        "z".into(),
+                        Expr {
+                            module_id: ModuleId::ROOT,
+                            id: LocalExprId(13),
+                            kind: ExprKind::IntLit(2),
+                            span: Span::new(7, 8),
+                        },
+                    ),
+                ],
+            },
+            span: Span::new(0, 10),
+        };
+
+        let _ = checker.check_expr(&expr, None);
+        let codes: Vec<&str> = checker.errors.iter().map(|d| d.code).collect();
+        assert!(codes.contains(&"E0218"), "expected E0218 for field type mismatch, got {:?}", codes);
+        assert!(codes.contains(&"E0219"), "expected E0219 for unknown field, got {:?}", codes);
+        assert!(codes.contains(&"E0229"), "expected E0229 for duplicate field, got {:?}", codes);
+        assert!(!codes.contains(&"E0220"), "must not emit E0220 for enum struct-variant literal, got {:?}", codes);
     }
 }
 

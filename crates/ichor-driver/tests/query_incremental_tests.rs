@@ -568,8 +568,8 @@ fn incremental_dev_build_preserves_manifest_capability_enforcement() {
     );
     let diags = res.unwrap_err();
     assert!(
-        diags.iter().any(|d| d.code == "E0501"),
-        "expected capability diagnostic E0501, got {:?}",
+        diags.iter().any(|d| d.code == "E0506"),
+        "expected capability diagnostic E0506, got {:?}",
         diags
     );
 
@@ -1370,24 +1370,24 @@ fn manifest_and_external_mod_projects_route_through_query_frontend_with_caps_and
         vis_err_2
     );
 
-    // Manifest PackageGraph import + capability violation (ungranted FFI in dependency) must emit E0502
+    // Manifest PackageGraph import + capability violation (ungranted FFI in dependency) must emit E0507
     std::fs::write(
         &main_f,
         "import ffi_dep;\nmod helper;\nfn main() -> i64 { get_abs(-5) + public_add(1, 2) }\n",
     )
     .unwrap();
     let cap_err_1 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
-        .expect_err("ungranted FFI capability in dependency must fail with E0502");
+        .expect_err("ungranted FFI capability in dependency must fail with E0507");
     assert!(
-        cap_err_1.iter().any(|d| d.code == "E0502"),
-        "expected capability diagnostic E0502, got {:?}",
+        cap_err_1.iter().any(|d| d.code == "E0507"),
+        "expected capability diagnostic E0507, got {:?}",
         cap_err_1
     );
     let cap_err_2 = check_file_with_cache(&main_f, Some(&cache_dir), &CheckOptions::default())
         .expect_err("warm check must still enforce capability rules");
     assert!(
-        cap_err_2.iter().any(|d| d.code == "E0502"),
-        "expected capability diagnostic E0502 on warm run, got {:?}",
+        cap_err_2.iter().any(|d| d.code == "E0507"),
+        "expected capability diagnostic E0507 on warm run, got {:?}",
         cap_err_2
     );
 
@@ -2061,8 +2061,8 @@ fn manifest_capability_check_uses_cached_summaries_without_parsing_green_modules
     let mut clean_codes: Vec<String> = clean_errs.iter().map(|d| d.code.to_string()).collect();
     clean_codes.sort();
     assert!(
-        clean_codes.iter().any(|c| c == "E0501" || c == "E0502"),
-        "expected capability diagnostics E0501/E0502, got {:?}",
+        clean_codes.iter().any(|c| c == "E0506" || c == "E0507"),
+        "expected capability diagnostics E0506/E0507, got {:?}",
         clean_errs
     );
 

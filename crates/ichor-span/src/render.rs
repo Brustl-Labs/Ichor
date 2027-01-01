@@ -464,6 +464,16 @@ pub fn render_json(
     diags: &[Diagnostic],
 ) -> String {
     let ok = !diags.iter().any(|d| d.severity == Severity::Error);
+    render_json_with_ok(sources, default_file, diags, ok)
+}
+
+/// Renders diagnostics in the versioned JSON schema (`--format json`) with an explicit `ok` status.
+pub fn render_json_with_ok(
+    sources: &HashMap<String, String>,
+    default_file: &str,
+    diags: &[Diagnostic],
+    ok: bool,
+) -> String {
     let diagnostics = diags
         .iter()
         .map(|d| {

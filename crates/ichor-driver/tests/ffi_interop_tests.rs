@@ -353,8 +353,8 @@ fn ffi_native_backend_rejects_external_link_flags_with_clear_error() {
     };
     let diags = compile_source(src, &opts).expect_err("native backend must reject -l");
     assert!(
-        diags.iter().any(|d| d.code == "E0405"),
-        "expected E0405, got {:?}",
+        diags.iter().any(|d| d.code == "E0415"),
+        "expected E0415, got {:?}",
         diags
     );
     let _ = std::fs::remove_dir_all(&dir);

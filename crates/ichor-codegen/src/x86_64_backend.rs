@@ -517,7 +517,7 @@ pub fn emit_elf64_bytes_with_options(
     validate_program_for_target(mir, std::env::consts::ARCH, std::env::consts::OS)?;
     let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") else {
         return Err(Diagnostic::error(
-            "E0411",
+            "E0416",
             "no `main` function found",
             Span::dummy(),
         ));
@@ -602,7 +602,7 @@ pub fn emit_elf64_bytes_with_options(
     for (fixup_pos, callee) in call_fixups {
         let Some(&target_off) = fn_offsets.get(&callee) else {
             return Err(Diagnostic::error(
-                "E0412",
+                "E0417",
                 format!("unresolved function `{}` in x86_64 codegen", callee),
                 Span::dummy(),
             ));
@@ -723,7 +723,7 @@ pub fn emit_elf64_relocatable_with_eco(
     validate_program_for_target(mir, std::env::consts::ARCH, std::env::consts::OS)?;
     let Some(main_fn) = mir.functions.iter().find(|f| f.name == "main") else {
         return Err(Diagnostic::error(
-            "E0411",
+            "E0416",
             "no `main` function found",
             Span::dummy(),
         ));
@@ -804,7 +804,7 @@ pub fn emit_elf64_relocatable_with_eco(
             ext_relocs.push((fixup_pos, "free".to_string()));
         } else {
             return Err(Diagnostic::error(
-                "E0412",
+                "E0417",
                 format!("unresolved function `{}` in x86_64 codegen", callee),
                 Span::dummy(),
             ));
@@ -1130,7 +1130,7 @@ pub fn compile_module_artifact(
 pub fn link_module_artifacts(artifacts: &[NativeModuleArtifact]) -> Result<Vec<u8>, Diagnostic> {
     let Some(main_returns_unit) = artifacts.iter().find_map(|a| a.main_returns_unit) else {
         return Err(Diagnostic::error(
-            "E0411",
+            "E0416",
             "no `main` function found",
             Span::dummy(),
         ));
@@ -1212,7 +1212,7 @@ pub fn link_module_artifacts(artifacts: &[NativeModuleArtifact]) -> Result<Vec<u
     for (fixup_pos, callee) in call_fixups {
         let Some(&target_off) = fn_offsets.get(&callee) else {
             return Err(Diagnostic::error(
-                "E0412",
+                "E0417",
                 format!("unresolved function `{}` in x86_64 codegen", callee),
                 Span::dummy(),
             ));

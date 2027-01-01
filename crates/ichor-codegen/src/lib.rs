@@ -446,7 +446,7 @@ pub fn select_backend_for_target(
             x86_64_backend::validate_target_for_arch_os(arch, os)?;
             if options.sanitizer.is_enabled() {
                 return Err(Diagnostic::error(
-                    "E0405",
+                    "E0414",
                     format!(
                         "native backend does not support sanitizer `{}`; use `--backend=c` or `--backend=auto`",
                         options.sanitizer.as_str()
@@ -456,7 +456,7 @@ pub fn select_backend_for_target(
             }
             if !options.link_options.is_empty() {
                 return Err(Diagnostic::error(
-                    "E0405",
+                    "E0415",
                     "native backend emits standalone ELF64 binaries without external linking; use `--backend=auto`, `--backend=c`, `--backend=cranelift`, or `--backend=llvm` when passing `-l`/`-L`/`--link-arg`",
                     Span::dummy(),
                 ));
@@ -940,5 +940,33 @@ mod tests {
                 os
             );
         }
+    }
+
+    #[test]
+    fn native_backend_option_and_x86_64_errors_use_dedicated_codes() {
+        let mir = simple_i64_mir();
+        let san_opts = CodegenOptions {
+            backend: Backend::Native,
+            sanitizer: SanitizerMode::Address,
+            ..CodegenOptions::default()
+        };
+        let san_err = select_backend_for_target(&mir, &san_opts, "x86_64", "linux")
+            .expect_err("native backend must reject sanitizer");
+        assert_eq!(san_err.code, "E0414");
+
+        let mut link_opts = CodegenOptions {
+            backend: Backend::Native,
+            ..CodegenOptions::default()
+        };
+        link_opts.link_options.libs.push("m".into());
+        let link_err = select_backend_for_target(&mir, &link_opts, "x86_64", "linux")
+            .expect_err("native backend must reject external link flags");
+        assert_eq!(link_err.code, "E0415");
+
+        let mut no_main = simple_i64_mir();
+        no_main.functions.clear();
+        let missing_main_err = x86_64_backend::emit_elf64_bytes(&no_main)
+            .expect_err("missing main must fail");
+        assert_eq!(missing_main_err.code, "E0416");
     }
 }
