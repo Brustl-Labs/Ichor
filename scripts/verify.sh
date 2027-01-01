@@ -175,8 +175,10 @@ cmd_sanitize() {
                 --workspace --exclude ichor-proptest --target "$host_triple" \
                 2>&1 | tee "$artifact_dir/rust-asan.log"
 
-            echo "==> [verify:sanitize] Running compiled .ichor stdlib, ecosystem, and FFI tests under ASan+UBSan and TSan"
+            echo "==> [verify:sanitize] Running compiled .ichor stdlib, ecosystem, differential, runtime safety, and FFI tests under ASan+UBSan and TSan"
             cargo test -p ichor-driver \
+                --test differential_matrix_tests \
+                --test runtime_safety_sanitizer_tests \
                 --test std_collections_tests \
                 --test std_io_tests \
                 --test std_concurrency_tests \

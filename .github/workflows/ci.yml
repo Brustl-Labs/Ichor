@@ -52,6 +52,9 @@ jobs:
       - name: Run CI pipeline & verification harness tests
         run: python3 -m unittest -v scripts/test_verify.py
 
+      - name: Run release packaging, checksum, and install-script verification tests
+        run: python3 -m unittest -v scripts/test_release.py
+
       - name: Verify normative EBNF grammar & full corpus conformance
         run: python3 tools/spec_check.py
 

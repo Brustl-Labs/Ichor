@@ -1357,12 +1357,12 @@ fn operand_type(
     }
 }
 
-fn is_i32_operand(
+fn is_32bit_operand(
     op: &Operand,
     func: &MirFunction,
     layouts: &HashMap<String, StructLayout>,
 ) -> bool {
-    matches!(operand_type(op, func, layouts), Some(Type::I32))
+    matches!(operand_type(op, func, layouts), Some(Type::I32 | Type::U32))
 }
 
 // ============================================================================
@@ -1651,7 +1651,8 @@ fn analyze_and_allocate(func: &MirFunction, ctx: &BackendCtx) -> FnLayout {
                         }
                         Rvalue::Binary(op, l, r) => {
                             if matches!(op, BinaryOp::Div | BinaryOp::Rem)
-                                || (matches!(op, BinaryOp::Mul) && is_unsigned_operand(l, func))
+                                || (matches!(op, BinaryOp::Mul)
+                                    && is_unsigned_operand(l, func, ctx.layouts))
                             {
                                 uses_div = true;
                             }
@@ -2029,16 +2030,16 @@ fn try_emit_shrink_wrapped_entry(
     }
 
     // Emit fast early-return guard BEFORE prologue!
-    let is_unsigned = is_unsigned_operand(lhs, func);
-    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
+    let is_unsigned = is_unsigned_operand(lhs, func, ctx.layouts);
+    let is_32bit = is_32bit_operand(lhs, func, ctx.layouts);
     if let Some(imm) = rhs_imm {
-        if is_i32 {
+        if is_32bit {
             asm.emit_alu_ri32(7, lhs_reg, imm);
         } else {
             asm.emit_alu_ri(7, lhs_reg, imm as i64);
         }
     } else if let Some(rr) = rhs_reg {
-        if is_i32 {
+        if is_32bit {
             asm.emit_alu_rr32(0x39, lhs_reg, rr);
         } else {
             asm.emit_alu_rr(0x39, lhs_reg, rr);
@@ -2050,8 +2051,8 @@ fn try_emit_shrink_wrapped_entry(
     // Fast early return: 0 pushes, 0 pops!
     match ret_op {
         None => asm.emit_xor_r32_r32(Reg::Rax, Reg::Rax),
-        Some(Operand::ConstInt(v, Type::I32)) => {
-            asm.emit_mov_r_imm64(Reg::Rax, (*v as i32 as u32) as u64)
+        Some(Operand::ConstInt(v, Type::I32 | Type::U32)) => {
+            asm.emit_mov_r_imm64(Reg::Rax, (*v as u32) as u64)
         }
         Some(Operand::ConstInt(v, _)) => asm.emit_mov_r_imm64(Reg::Rax, *v as u64),
         Some(Operand::ConstBool(b)) => asm.emit_mov_r_imm64(Reg::Rax, if *b { 1 } else { 0 }),
@@ -2140,7 +2141,7 @@ fn emit_function(
                     )) = bb.stmts.last()
                     {
                         if dst == cid && is_comparison_op(*op) {
-                            let is_unsigned = is_unsigned_operand(lhs, func);
+                            let is_unsigned = is_unsigned_operand(lhs, func, ctx.layouts);
                             Some((*op, lhs, rhs, is_unsigned))
                         } else {
                             None
@@ -2281,14 +2282,12 @@ fn cmp_op_to_jcc(op: BinaryOp, unsigned: bool) -> u8 {
     }
 }
 
-fn is_unsigned_operand(op: &Operand, func: &MirFunction) -> bool {
-    match op {
-        Operand::ConstInt(_, ty) => ty.is_unsigned(),
-        Operand::Copy(Place::Local(lid)) | Operand::Move(lid) => {
-            func.locals.get(*lid).is_some_and(|l| l.ty.is_unsigned())
-        }
-        _ => false,
-    }
+fn is_unsigned_operand(
+    op: &Operand,
+    func: &MirFunction,
+    layouts: &HashMap<String, StructLayout>,
+) -> bool {
+    operand_type(op, func, layouts).is_some_and(|ty| ty.is_unsigned())
 }
 
 fn emit_cmp_operands(
@@ -2299,17 +2298,17 @@ fn emit_cmp_operands(
     layout: &FnLayout,
     ctx: &BackendCtx,
 ) {
-    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
+    let is_32bit = is_32bit_operand(lhs, func, ctx.layouts);
     let lhs_reg = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, func, layout, ctx);
     if let Some(imm) = operand_imm32(rhs) {
-        if is_i32 {
+        if is_32bit {
             asm.emit_alu_ri32(7, lhs_reg, imm); // cmp lhs_reg32, imm32
         } else {
             asm.emit_alu_ri(7, lhs_reg, imm as i64); // cmp lhs_reg64, imm32
         }
     } else {
         let rhs_reg = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
-        if is_i32 {
+        if is_32bit {
             asm.emit_alu_rr32(0x39, lhs_reg, rhs_reg); // cmp lhs_reg32, rhs_reg32
         } else {
             asm.emit_alu_rr(0x39, lhs_reg, rhs_reg); // cmp lhs_reg64, rhs_reg64
@@ -2809,17 +2808,17 @@ fn emit_rvalue_into(
             }
         }
         Rvalue::Unary(op, inner) => {
-            let is_i32 = is_i32_operand(inner, func, ctx.layouts);
+            let is_32bit = is_32bit_operand(inner, func, ctx.layouts);
             emit_load_operand_into(asm, inner, dst, func, layout, ctx);
             match op {
                 UnaryOp::Neg => {
-                    if is_i32 {
+                    if is_32bit {
                         asm.emit_neg_r32(dst);
                     } else {
                         asm.emit_neg_r(dst);
                     }
                     if overflow_checks {
-                        let jcc = if is_unsigned_operand(inner, func) {
+                        let jcc = if is_unsigned_operand(inner, func, ctx.layouts) {
                             0x82 // jc (CF=1 iff operand != 0)
                         } else {
                             0x80 // jo (OF=1 iff operand == i32::MIN or i64::MIN)
@@ -2829,7 +2828,7 @@ fn emit_rvalue_into(
                 }
                 UnaryOp::Not => asm.emit_alu_ri32(6, dst, 1), // xor dst32, 1
                 UnaryOp::BitNot => {
-                    if is_i32 {
+                    if is_32bit {
                         asm.emit_alu_ri32(6, dst, -1); // xor dst32, -1
                     } else {
                         asm.emit_alu_ri(6, dst, -1); // xor dst64, -1
@@ -2877,16 +2876,23 @@ fn emit_binary_into(
     trap_fixups: &mut Vec<usize>,
     overflow_checks: bool,
 ) {
-    let is_unsigned = is_unsigned_operand(lhs, func);
-    let is_i32 = is_i32_operand(lhs, func, ctx.layouts);
+    let is_unsigned = is_unsigned_operand(lhs, func, ctx.layouts);
+    let is_32bit = is_32bit_operand(lhs, func, ctx.layouts);
 
-    // Special case: unsigned Mul with overflow checks uses one-operand `mul r64` (rdx:rax = rax * r64, sets CF/OF if rdx != 0)
+    // Special case: unsigned Mul with overflow checks uses one-operand `mul r32`/`mul r64`
+    // (edx:eax = eax * r32 or rdx:rax = rax * r64, sets CF/OF if high half != 0)
     if overflow_checks && is_unsigned && matches!(op, BinaryOp::Mul) {
         emit_load_operand_into(asm, rhs, Reg::R11, func, layout, ctx);
         emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
-        asm.emit_mul_r(Reg::R11);
-        trap_fixups.push(asm.emit_jcc_placeholder(0x82)); // jc trap_ud2
-        asm.emit_mov_rr(dst, Reg::Rax);
+        if is_32bit {
+            asm.emit_mul_r32(Reg::R11);
+            trap_fixups.push(asm.emit_jcc_placeholder(0x82)); // jc trap_ud2
+            asm.emit_mov_rr32(dst, Reg::Rax);
+        } else {
+            asm.emit_mul_r(Reg::R11);
+            trap_fixups.push(asm.emit_jcc_placeholder(0x82)); // jc trap_ud2
+            asm.emit_mov_rr(dst, Reg::Rax);
+        }
         return;
     }
 
@@ -2895,7 +2901,7 @@ fn emit_binary_into(
         if let Some(imm) = operand_imm32(rhs) {
             if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
                 emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
-                if is_i32 {
+                if is_32bit {
                     asm.emit_shift_ri32(4, dst, imm.trailing_zeros() as u8);
                 } else {
                     asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
@@ -2903,7 +2909,7 @@ fn emit_binary_into(
                 return;
             }
             let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::Rax, func, layout, ctx);
-            if is_i32 {
+            if is_32bit {
                 asm.emit_imul_rri32(dst, lhs_r, imm);
             } else {
                 asm.emit_imul_rri(dst, lhs_r, imm as i64);
@@ -2916,7 +2922,7 @@ fn emit_binary_into(
         if let Some(imm) = operand_imm32(lhs) {
             if !overflow_checks && imm > 1 && (imm as u32).is_power_of_two() {
                 emit_load_operand_into(asm, rhs, dst, func, layout, ctx);
-                if is_i32 {
+                if is_32bit {
                     asm.emit_shift_ri32(4, dst, imm.trailing_zeros() as u8);
                 } else {
                     asm.emit_shift_ri(4, dst, imm.trailing_zeros() as u8);
@@ -2924,7 +2930,7 @@ fn emit_binary_into(
                 return;
             }
             let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::Rax, func, layout, ctx);
-            if is_i32 {
+            if is_32bit {
                 asm.emit_imul_rri32(dst, rhs_r, imm);
             } else {
                 asm.emit_imul_rri(dst, rhs_r, imm as i64);
@@ -2949,11 +2955,32 @@ fn emit_binary_into(
         // Strength reduction for unsigned power-of-two div/rem
         if is_unsigned {
             if let Operand::ConstInt(v, _) = rhs {
-                let u = *v as u64;
+                let u = if is_32bit {
+                    (*v as u32) as u64
+                } else {
+                    *v as u64
+                };
                 if u > 0 && u.is_power_of_two() {
                     emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
                     if matches!(op, BinaryOp::Div) {
-                        asm.emit_shift_ri(5, dst, u.trailing_zeros() as u8); // shr
+                        if is_32bit {
+                            let shift = u.trailing_zeros() as u8;
+                            if shift != 0 {
+                                asm.emit_shift_ri32(5, dst, shift); // shr dst32, shift
+                            } else {
+                                asm.emit_mov_rr32(dst, dst);
+                            }
+                        } else {
+                            asm.emit_shift_ri(5, dst, u.trailing_zeros() as u8); // shr
+                        }
+                    } else if is_32bit {
+                        let mask = (u - 1) as u32;
+                        if mask <= i32::MAX as u32 {
+                            asm.emit_alu_ri32(4, dst, mask as i32); // and dst32, mask
+                        } else {
+                            asm.emit_mov_r_imm64(Reg::R11, mask as u64);
+                            asm.emit_alu_rr32(0x21, dst, Reg::R11);
+                        }
                     } else if (u - 1) <= i32::MAX as u64 {
                         asm.emit_alu_ri(4, dst, (u - 1) as i64); // and
                     } else {
@@ -2967,9 +2994,14 @@ fn emit_binary_into(
         // Load divisor into R11 first (before clobbering rax/rdx), then dividend into Rax
         emit_load_operand_into(asm, rhs, Reg::R11, func, layout, ctx);
         emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
-        if is_i32 {
-            asm.emit_cdq();
-            asm.emit_idiv_r32(Reg::R11);
+        if is_32bit {
+            if is_unsigned {
+                asm.emit_xor_r32_r32(Reg::Rdx, Reg::Rdx);
+                asm.emit_div_r32(Reg::R11);
+            } else {
+                asm.emit_cdq();
+                asm.emit_idiv_r32(Reg::R11);
+            }
             let res_reg = if matches!(op, BinaryOp::Div) {
                 Reg::Rax
             } else {
@@ -2996,10 +3028,6 @@ fn emit_binary_into(
 
     // Special case: Shifts
     if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
-        let is_32bit = matches!(
-            operand_type(lhs, func, ctx.layouts),
-            Some(Type::I32 | Type::U32)
-        );
         let ext = match (op, is_unsigned) {
             (BinaryOp::Shl, _) => 4,       // shl
             (BinaryOp::Shr, true) => 5,    // shr
@@ -3060,7 +3088,7 @@ fn emit_binary_into(
         if let Some(imm) = operand_imm32(rhs) {
             // Fast 1-instruction `lea dst, [lhs + imm]` when lhs != dst and op is 64-bit Add/Sub!
             // Disabled when overflow_checks is enabled because `lea` does not update OF/CF.
-            if !overflow_checks && !is_i32 && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            if !overflow_checks && !is_32bit && matches!(op, BinaryOp::Add | BinaryOp::Sub) {
                 if let Operand::Copy(Place::Local(l)) | Operand::Move(l) = lhs {
                     if let Loc::Reg(lr) = layout.locs[*l] {
                         if lr != dst {
@@ -3078,7 +3106,7 @@ fn emit_binary_into(
                 }
             }
             emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
-            if is_i32 {
+            if is_32bit {
                 asm.emit_alu_ri32(ext, dst, imm);
             } else {
                 asm.emit_alu_ri(ext, dst, imm as i64);
@@ -3098,7 +3126,7 @@ fn emit_binary_into(
         ) {
             if let Some(imm) = operand_imm32(lhs) {
                 emit_load_operand_into(asm, rhs, dst, func, layout, ctx);
-                if is_i32 {
+                if is_32bit {
                     asm.emit_alu_ri32(ext, dst, imm);
                 } else {
                     asm.emit_alu_ri(ext, dst, imm as i64);
@@ -3122,7 +3150,7 @@ fn emit_binary_into(
             ) {
                 // Commutative! Just apply lhs onto dst!
                 let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, func, layout, ctx);
-                if is_i32 {
+                if is_32bit {
                     asm.emit_alu_rr32(rr_op, dst, lhs_r);
                 } else {
                     asm.emit_alu_rr(rr_op, dst, lhs_r);
@@ -3132,7 +3160,7 @@ fn emit_binary_into(
             } else {
                 // Non-commutative (Sub): compute in Rax then move to dst
                 emit_load_operand_into(asm, lhs, Reg::Rax, func, layout, ctx);
-                if is_i32 {
+                if is_32bit {
                     asm.emit_alu_rr32(rr_op, Reg::Rax, dst);
                     check_add_sub_ovf(asm, trap_fixups);
                     asm.emit_mov_rr32(dst, Reg::Rax);
@@ -3148,7 +3176,7 @@ fn emit_binary_into(
         // Otherwise load lhs into dst, then op with rhs (in its reg or R11)
         emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
         let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
-        if is_i32 {
+        if is_32bit {
             asm.emit_alu_rr32(rr_op, dst, rhs_r);
         } else {
             asm.emit_alu_rr(rr_op, dst, rhs_r);
@@ -3161,7 +3189,7 @@ fn emit_binary_into(
     if matches!(op, BinaryOp::Mul) {
         if operand_is_reg(rhs, dst, layout) && !operand_is_reg(lhs, dst, layout) {
             let lhs_r = eval_operand_to_reg_or_scratch(asm, lhs, Reg::R11, func, layout, ctx);
-            if is_i32 {
+            if is_32bit {
                 asm.emit_imul_rr32(dst, lhs_r);
             } else {
                 asm.emit_imul_rr(dst, lhs_r);
@@ -3169,7 +3197,7 @@ fn emit_binary_into(
         } else {
             emit_load_operand_into(asm, lhs, dst, func, layout, ctx);
             let rhs_r = eval_operand_to_reg_or_scratch(asm, rhs, Reg::R11, func, layout, ctx);
-            if is_i32 {
+            if is_32bit {
                 asm.emit_imul_rr32(dst, rhs_r);
             } else {
                 asm.emit_imul_rr(dst, rhs_r);
@@ -3424,8 +3452,8 @@ fn emit_load_operand_into(
     ctx: &BackendCtx,
 ) {
     match op {
-        Operand::ConstInt(v, Type::I32) => {
-            asm.emit_mov_r_imm64(dst, (*v as i32 as u32) as u64);
+        Operand::ConstInt(v, Type::I32 | Type::U32) => {
+            asm.emit_mov_r_imm64(dst, (*v as u32) as u64);
         }
         Operand::ConstInt(v, _) => asm.emit_mov_r_imm64(dst, *v as u64),
         Operand::ConstBool(b) => asm.emit_mov_r_imm64(dst, if *b { 1 } else { 0 }),
@@ -4112,8 +4140,22 @@ impl X64Emitter {
         self.emit(&[rex(true, 0, 0, divisor.hi()), 0xF7, 0xF0 | divisor.lo()]);
     }
 
+    fn emit_div_r32(&mut self, divisor: Reg) {
+        if divisor.hi() != 0 {
+            self.code.push(rex(false, 0, 0, divisor.hi()));
+        }
+        self.emit(&[0xF7, 0xF0 | divisor.lo()]);
+    }
+
     fn emit_mul_r(&mut self, factor: Reg) {
         self.emit(&[rex(true, 0, 0, factor.hi()), 0xF7, 0xE0 | factor.lo()]);
+    }
+
+    fn emit_mul_r32(&mut self, factor: Reg) {
+        if factor.hi() != 0 {
+            self.code.push(rex(false, 0, 0, factor.hi()));
+        }
+        self.emit(&[0xF7, 0xE0 | factor.lo()]);
     }
 
     fn emit_ud2(&mut self) {
@@ -5907,6 +5949,556 @@ mod tests {
             "analyze_and_allocate took {:?} for {} calls (expected linear time)",
             elapsed,
             n_calls
+        );
+    }
+
+    #[test]
+    fn u32_width_signedness_and_emitter_encodings() {
+        let structs = vec![StructInfo {
+            name: "U32Box".into(),
+            fields: vec![("hi".into(), Type::U32), ("si".into(), Type::I32)],
+            field_spans: HashMap::new(),
+            span: Span::dummy(),
+            attrs: ichor_ast::StructAttrs {
+                repr: ichor_ast::ReprKind::C,
+                align: None,
+                layout_soa: false,
+                derives: Vec::new(),
+            },
+        }];
+        let layouts = compute_struct_layouts(&structs);
+        let func = make_main(
+            Type::Unit,
+            vec![
+                make_local(0, "s", Type::Struct("U32Box".into())),
+                make_local(
+                    1,
+                    "arr",
+                    Type::Array {
+                        elem: Box::new(Type::U32),
+                        len: 2,
+                    },
+                ),
+                make_local(
+                    2,
+                    "ptr",
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::U32),
+                    },
+                ),
+                make_local(3, "wide_u", Type::U64),
+                make_local(4, "wide_s", Type::I64),
+            ],
+            vec![make_bb(0, vec![], Terminator::Return(None))],
+        );
+
+        let field_u32 = Operand::Copy(Place::Field {
+            base: Box::new(Place::Local(0)),
+            struct_name: "U32Box".into(),
+            field: "hi".into(),
+            through_ptr: false,
+        });
+        let field_i32 = Operand::Copy(Place::Field {
+            base: Box::new(Place::Local(0)),
+            struct_name: "U32Box".into(),
+            field: "si".into(),
+            through_ptr: false,
+        });
+        let index_u32 = Operand::Copy(Place::Index {
+            base: Box::new(Place::Local(1)),
+            index: Box::new(Operand::ConstInt(0, Type::I64)),
+            through_ptr: false,
+            array_len: Some(2),
+        });
+        let deref_u32 = Operand::Copy(Place::Deref(2));
+        let local_u64 = Operand::Copy(Place::Local(3));
+        let local_i64 = Operand::Copy(Place::Local(4));
+
+        assert!(is_32bit_operand(&field_u32, &func, &layouts));
+        assert!(is_32bit_operand(&field_i32, &func, &layouts));
+        assert!(is_32bit_operand(&index_u32, &func, &layouts));
+        assert!(is_32bit_operand(&deref_u32, &func, &layouts));
+        assert!(!is_32bit_operand(&local_u64, &func, &layouts));
+        assert!(!is_32bit_operand(&local_i64, &func, &layouts));
+
+        assert!(is_unsigned_operand(&field_u32, &func, &layouts));
+        assert!(!is_unsigned_operand(&field_i32, &func, &layouts));
+        assert!(is_unsigned_operand(&index_u32, &func, &layouts));
+        assert!(is_unsigned_operand(&deref_u32, &func, &layouts));
+        assert!(is_unsigned_operand(&local_u64, &func, &layouts));
+        assert!(!is_unsigned_operand(&local_i64, &func, &layouts));
+
+        // Verify 32-bit unsigned mul/div encodings omit REX.W (0x48)
+        let mut asm = X64Emitter::new();
+        asm.emit_mul_r32(Reg::Rcx); // F7 E1
+        asm.emit_mul_r32(Reg::R11); // 41 F7 E3
+        asm.emit_div_r32(Reg::Rcx); // F7 F1
+        asm.emit_div_r32(Reg::R11); // 41 F7 F3
+        assert_eq!(
+            asm.code,
+            vec![0xF7, 0xE1, 0x41, 0xF7, 0xE3, 0xF7, 0xF1, 0x41, 0xF7, 0xF3]
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn u32_bitnot_wrapping_div_rem_and_overflow_traps() {
+        let build_bin = |op: BinaryOp, a: u32, b: u32| {
+            make_program(
+                vec![],
+                vec![make_main(
+                    Type::Unit,
+                    vec![
+                        make_local(0, "a", Type::U32),
+                        make_local(1, "b", Type::U32),
+                        make_local(2, "r", Type::U32),
+                        make_local(3, "r64", Type::I64),
+                    ],
+                    vec![make_bb(
+                        0,
+                        vec![
+                            MirStmt::Assign(
+                                Place::Local(0),
+                                Rvalue::Use(Operand::ConstInt(a as i64, Type::U32)),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(1),
+                                Rvalue::Use(Operand::ConstInt(b as i64, Type::U32)),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(2),
+                                Rvalue::Binary(
+                                    op,
+                                    Operand::Copy(Place::Local(0)),
+                                    Operand::Copy(Place::Local(1)),
+                                ),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(3),
+                                Rvalue::Cast(Operand::Copy(Place::Local(2)), Type::I64),
+                            ),
+                            MirStmt::Call {
+                                dest: None,
+                                callee: "println_i64".into(),
+                                args: vec![Operand::Copy(Place::Local(3))],
+                            },
+                        ],
+                        Terminator::Return(None),
+                    )],
+                )],
+            )
+        };
+
+        // Checked u32::MAX + 1 traps; wrapped produces 0
+        let add_mir = build_bin(BinaryOp::Add, u32::MAX, 1);
+        assert!(
+            !compile_and_run(&add_mir, true).status.success(),
+            "u32::MAX + 1 must trap"
+        );
+        let add_wrap = compile_and_run(&add_mir, false);
+        assert!(add_wrap.status.success());
+        assert_eq!(String::from_utf8_lossy(&add_wrap.stdout), "0\n");
+
+        // Checked 0u32 - 1 traps; wrapped produces u32::MAX
+        let sub_mir = build_bin(BinaryOp::Sub, 0, 1);
+        assert!(
+            !compile_and_run(&sub_mir, true).status.success(),
+            "0u32 - 1 must trap"
+        );
+        let sub_wrap = compile_and_run(&sub_mir, false);
+        assert!(sub_wrap.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&sub_wrap.stdout),
+            format!("{}\n", u32::MAX)
+        );
+
+        // Checked 70_000u32 * 70_000u32 traps; wrapped produces 70_000u32.wrapping_mul(70_000)
+        let mul_mir = build_bin(BinaryOp::Mul, 70_000, 70_000);
+        assert!(
+            !compile_and_run(&mul_mir, true).status.success(),
+            "70_000u32 * 70_000u32 must trap"
+        );
+        let mul_wrap = compile_and_run(&mul_mir, false);
+        assert!(mul_wrap.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&mul_wrap.stdout),
+            format!("{}\n", 70_000u32.wrapping_mul(70_000))
+        );
+
+        // Comprehensive wrapped + BitNot + immediate Add/Sub + Div/Rem (both general and power-of-two)
+        let mir = make_program(
+            vec![],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "zero", Type::U32),
+                    make_local(1, "not_zero", Type::U32),
+                    make_local(2, "eq_max", Type::Bool),
+                    make_local(3, "wrap_add_imm", Type::U32),
+                    make_local(4, "wrap_sub_imm", Type::U32),
+                    make_local(5, "div3", Type::U32),
+                    make_local(6, "rem3", Type::U32),
+                    make_local(7, "div2", Type::U32),
+                    make_local(8, "rem4", Type::U32),
+                    make_local(9, "div1", Type::U32),
+                    make_local(10, "three", Type::U32),
+                    make_local(11, "tmp64", Type::I64),
+                ],
+                vec![make_bb(
+                    0,
+                    vec![
+                        MirStmt::Assign(
+                            Place::Local(0),
+                            Rvalue::Use(Operand::ConstInt(0, Type::U32)),
+                        ),
+                        // ~0u32 == 4294967295
+                        MirStmt::Assign(
+                            Place::Local(1),
+                            Rvalue::Unary(UnaryOp::BitNot, Operand::Copy(Place::Local(0))),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Eq,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(u32::MAX as i64, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_bool".into(),
+                            args: vec![Operand::Copy(Place::Local(2))],
+                        },
+                        // Immediate add/sub must not use 64-bit lea fast path
+                        MirStmt::Assign(
+                            Place::Local(3),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(1, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(3)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Binary(
+                                BinaryOp::Sub,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::ConstInt(1, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(4)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        // General u32 div/rem above i32::MAX: 4294967294 / 3, 4294967294 % 3
+                        MirStmt::Assign(
+                            Place::Local(10),
+                            Rvalue::Use(Operand::ConstInt(3, Type::U32)),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Binary(
+                                BinaryOp::Div,
+                                Operand::ConstInt((u32::MAX - 1) as i64, Type::U32),
+                                Operand::Copy(Place::Local(10)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(5)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(6),
+                            Rvalue::Binary(
+                                BinaryOp::Rem,
+                                Operand::ConstInt((u32::MAX - 1) as i64, Type::U32),
+                                Operand::Copy(Place::Local(10)),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(6)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        // Power-of-two u32 div/rem strength reduction
+                        MirStmt::Assign(
+                            Place::Local(7),
+                            Rvalue::Binary(
+                                BinaryOp::Div,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(2, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(7)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(8),
+                            Rvalue::Binary(
+                                BinaryOp::Rem,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(4, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(8)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                        MirStmt::Assign(
+                            Place::Local(9),
+                            Rvalue::Binary(
+                                BinaryOp::Div,
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(1, Type::U32),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(11),
+                            Rvalue::Cast(Operand::Copy(Place::Local(9)), Type::I64),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::Copy(Place::Local(11))],
+                        },
+                    ],
+                    Terminator::Return(None),
+                )],
+            )],
+        );
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "true\n0\n{}\n{}\n{}\n{}\n3\n{}\n",
+                u32::MAX,
+                (u32::MAX - 1) / 3,
+                (u32::MAX - 1) % 3,
+                u32::MAX / 2,
+                u32::MAX
+            )
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn u32_projected_places_use_unsigned_comparisons() {
+        // Test unsigned comparisons on Place::Field, Place::Index, and Place::Deref
+        // with values above i32::MAX (which would compare negative if treated as signed).
+        let mir = make_program(
+            vec![StructInfo {
+                name: "PairU32".into(),
+                fields: vec![("a".into(), Type::U32), ("b".into(), Type::U32)],
+                field_spans: HashMap::new(),
+                span: Span::dummy(),
+                attrs: ichor_ast::StructAttrs {
+                    repr: ichor_ast::ReprKind::C,
+                    align: None,
+                    layout_soa: false,
+                    derives: Vec::new(),
+                },
+            }],
+            vec![make_main(
+                Type::Unit,
+                vec![
+                    make_local(0, "p", Type::Struct("PairU32".into())),
+                    make_local(
+                        1,
+                        "arr",
+                        Type::Array {
+                            elem: Box::new(Type::U32),
+                            len: 2,
+                        },
+                    ),
+                    make_local(2, "hi", Type::U32),
+                    make_local(
+                        3,
+                        "hi_ref",
+                        Type::Ref {
+                            mutable: false,
+                            inner: Box::new(Type::U32),
+                        },
+                    ),
+                    make_local(4, "c1", Type::Bool),
+                    make_local(5, "c2", Type::Bool),
+                    make_local(6, "c3", Type::Bool),
+                    make_local(7, "branch_cond", Type::Bool),
+                ],
+                vec![
+                    make_bb(
+                        0,
+                        vec![
+                            MirStmt::Assign(
+                                Place::Local(0),
+                                Rvalue::StructInit {
+                                    name: "PairU32".into(),
+                                    fields: vec![
+                                        (
+                                            "a".into(),
+                                            Operand::ConstInt(u32::MAX as i64, Type::U32),
+                                        ),
+                                        ("b".into(), Operand::ConstInt(1, Type::U32)),
+                                    ],
+                                },
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(1),
+                                Rvalue::ArrayInit {
+                                    elems: vec![
+                                        Operand::ConstInt(5, Type::U32),
+                                        Operand::ConstInt(0x8000_0000u32 as i64, Type::U32),
+                                    ],
+                                    elem_ty: Type::U32,
+                                },
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(2),
+                                Rvalue::Use(Operand::ConstInt(u32::MAX as i64, Type::U32)),
+                            ),
+                            MirStmt::Assign(
+                                Place::Local(3),
+                                Rvalue::Ref {
+                                    place: Place::Local(2),
+                                    mutable: false,
+                                },
+                            ),
+                            // Materialized comparison on Place::Field: p.a > 1u32 => true
+                            MirStmt::Assign(
+                                Place::Local(4),
+                                Rvalue::Binary(
+                                    BinaryOp::Gt,
+                                    Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(0)),
+                                        struct_name: "PairU32".into(),
+                                        field: "a".into(),
+                                        through_ptr: false,
+                                    }),
+                                    Operand::ConstInt(1, Type::U32),
+                                ),
+                            ),
+                            MirStmt::Call {
+                                dest: None,
+                                callee: "println_bool".into(),
+                                args: vec![Operand::Copy(Place::Local(4))],
+                            },
+                            // Materialized comparison on Place::Index: arr[1] > 10u32 => true
+                            MirStmt::Assign(
+                                Place::Local(5),
+                                Rvalue::Binary(
+                                    BinaryOp::Gt,
+                                    Operand::Copy(Place::Index {
+                                        base: Box::new(Place::Local(1)),
+                                        index: Box::new(Operand::ConstInt(1, Type::I64)),
+                                        through_ptr: false,
+                                        array_len: Some(2),
+                                    }),
+                                    Operand::ConstInt(10, Type::U32),
+                                ),
+                            ),
+                            MirStmt::Call {
+                                dest: None,
+                                callee: "println_bool".into(),
+                                args: vec![Operand::Copy(Place::Local(5))],
+                            },
+                            // Materialized comparison on Place::Deref: *hi_ref > 1u32 => true
+                            MirStmt::Assign(
+                                Place::Local(6),
+                                Rvalue::Binary(
+                                    BinaryOp::Gt,
+                                    Operand::Copy(Place::Deref(3)),
+                                    Operand::ConstInt(1, Type::U32),
+                                ),
+                            ),
+                            MirStmt::Call {
+                                dest: None,
+                                callee: "println_bool".into(),
+                                args: vec![Operand::Copy(Place::Local(6))],
+                            },
+                            // Fused comparison + branch on Place::Field: p.a > 1u32
+                            MirStmt::Assign(
+                                Place::Local(7),
+                                Rvalue::Binary(
+                                    BinaryOp::Gt,
+                                    Operand::Copy(Place::Field {
+                                        base: Box::new(Place::Local(0)),
+                                        struct_name: "PairU32".into(),
+                                        field: "a".into(),
+                                        through_ptr: false,
+                                    }),
+                                    Operand::ConstInt(1, Type::U32),
+                                ),
+                            ),
+                        ],
+                        Terminator::Branch {
+                            cond: Operand::Copy(Place::Local(7)),
+                            then_bb: 1,
+                            else_bb: 2,
+                        },
+                    ),
+                    make_bb(
+                        1,
+                        vec![MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::ConstInt(1, Type::I64)],
+                        }],
+                        Terminator::Return(None),
+                    ),
+                    make_bb(
+                        2,
+                        vec![MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".into(),
+                            args: vec![Operand::ConstInt(0, Type::I64)],
+                        }],
+                        Terminator::Return(None),
+                    ),
+                ],
+            )],
+        );
+
+        let out = compile_and_run(&mir, false);
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "true\ntrue\ntrue\n1\n"
         );
     }
 }
