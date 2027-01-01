@@ -10,15 +10,17 @@ fn compile_and_run(source: &str, backend: Backend) -> (i32, String) {
     common::compile_and_run(source, backend, 0)
 }
 
-fn assert_check_fails_with(source: &str, expected_code: &str, label: &str) {
+fn assert_check_fails_with(source: &str, expected_code: &str, label: &str) -> String {
     let err = check_source(source).expect_err(&format!("{}: expected failure", label));
+    let rendered = render_diagnostics("test.ichor", source, &err);
     assert!(
         err.iter().any(|d| d.code == expected_code),
         "{}: expected diagnostic {}, got:\n{}",
         label,
         expected_code,
-        render_diagnostics("test.ichor", source, &err)
+        rendered
     );
+    rendered
 }
 
 fn assert_check_ok(source: &str, label: &str) {
@@ -1056,6 +1058,375 @@ fn main() {
     assert_check_ok(
         awaited_inside_provide,
         "async fn needing Logger awaited inside provide is valid",
+    );
+}
+
+#[test]
+fn b1_b2_effect_impl_unsafe_handler_for_safe_op_rejected_e0501() {
+    // B1: unsafe fn handler for safe effect op
+    let b1 = r#"
+effect Reader {
+    fn read(x: i64) -> i64
+}
+struct BadReader {}
+impl Reader for BadReader {
+    // SAFETY-REVIEW: negative test fixture verifying E0501 rejects unsafe fn for safe op.
+    unsafe fn read(&self, x: i64) -> i64 {
+        x + 1
+    }
+}
+fn main() {
+    let r = BadReader {};
+    provide Reader = r {
+        let _ = Reader::read(1);
+    }
+}
+"#;
+    assert_check_fails_with(
+        b1,
+        "E0501",
+        // SAFETY-REVIEW: test assertion label referencing E0501 rejection of unsafe fn handler.
+        "B1 unsafe fn handler implementing safe effect op must emit E0501",
+    );
+
+    // B2: unsafe fn handler performing raw pointer dereference for safe effect op
+    let b2 = r#"
+effect MemRead {
+    fn load(ptr: *const i64) -> i64
+}
+struct RawMemReader {}
+impl MemRead for RawMemReader {
+    // SAFETY-REVIEW: negative test fixture verifying E0501 rejects unsafe raw deref handler for safe op.
+    unsafe fn load(&self, ptr: *const i64) -> i64 {
+        *ptr
+    }
+}
+fn main() {
+    let x: i64 = 7;
+    let p: *const i64 = &x as *const i64;
+    let r = RawMemReader {};
+    provide MemRead = r {
+        let _ = MemRead::load(p);
+    }
+}
+"#;
+    assert_check_fails_with(
+        b2,
+        "E0501",
+        // SAFETY-REVIEW: test assertion label referencing E0501 rejection of unsafe fn handler.
+        "B2 unsafe fn handler dereferencing raw pointer for safe op must emit E0501",
+    );
+
+    // Safe fn handler implementing an unsafe fn effect op is accepted,
+    // while calling the unsafe effect op outside an unsafe block still emits E0402.
+    let safe_impl_for_unsafe_op_safe_call = r#"
+effect LowLevel {
+    // SAFETY-REVIEW: test fixture for safe-for-unsafe effect handler subtyping.
+    unsafe fn poke(x: i64) -> i64
+}
+struct SafeHandler {}
+impl LowLevel for SafeHandler {
+    fn poke(&self, x: i64) -> i64 {
+        x + 1
+    }
+}
+fn main() {
+    let h = SafeHandler {};
+    provide LowLevel = h {
+        let _ = LowLevel::poke(41);
+    }
+}
+"#;
+    assert_check_fails_with(
+        safe_impl_for_unsafe_op_safe_call,
+        "E0402",
+        "safe call to unsafe effect op backed by safe handler must still emit E0402",
+    );
+
+    let safe_impl_for_unsafe_op_unsafe_call = r#"
+effect LowLevel {
+    // SAFETY-REVIEW: test fixture for safe-for-unsafe effect handler subtyping.
+    unsafe fn poke(x: i64) -> i64
+}
+struct SafeHandler {}
+impl LowLevel for SafeHandler {
+    fn poke(&self, x: i64) -> i64 {
+        x + 1
+    }
+}
+fn main() {
+    let h = SafeHandler {};
+    provide LowLevel = h {
+        // SAFETY-REVIEW: test fixture verifying safe handler satisfies unsafe effect op contract.
+        let _ = unsafe { LowLevel::poke(41) };
+    }
+}
+"#;
+    assert_check_ok(
+        safe_impl_for_unsafe_op_unsafe_call,
+        "safe fn handler for unsafe effect op is valid when called inside unsafe",
+    );
+}
+
+#[test]
+fn b4_b5_b6_spawn_scoped_transitive_closure_and_cycles() {
+    // B4: Sync &self Outer forwards to &mut self Inner -> E0606 with Outer -> Inner note
+    let b4 = r#"
+effect Inner {
+    fn inc() -> i64
+}
+effect Outer {
+    fn bump() -> i64
+}
+struct InnerMut {
+    n: i64,
+}
+impl Inner for InnerMut {
+    fn inc(&mut self) -> i64 {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+struct OuterFwd {}
+impl Outer for OuterFwd {
+    fn bump(&self) -> i64 needs Inner {
+        Inner::inc()
+    }
+}
+fn worker(x: i64) needs Outer {
+    let _ = x;
+    let _ = Outer::bump();
+}
+fn main() {
+    let mut inner = InnerMut { n: 0 };
+    let outer = OuterFwd {};
+    provide Inner = inner {
+        provide Outer = outer {
+            scope {
+                spawn_scoped(worker, 1);
+                spawn_scoped(worker, 2);
+            }
+        }
+    }
+}
+"#;
+    let b4_stderr = assert_check_fails_with(
+        b4,
+        "E0606",
+        "B4 spawn_scoped transitive &mut self handler must emit E0606",
+    );
+    assert!(
+        b4_stderr.contains("Outer -> Inner"),
+        "expected `Outer -> Inner` in B4 diagnostic, got:\n{}",
+        b4_stderr
+    );
+
+    // B5: Sync &self Outer forwards to !Sync Inner -> E0602 with Outer -> Inner note
+    let b5 = r#"
+effect Inner {
+    fn get() -> i64
+}
+effect Outer {
+    fn read() -> i64
+}
+struct NonSyncInner {
+    v: i64,
+}
+impl !Sync for NonSyncInner {}
+impl Inner for NonSyncInner {
+    fn get(&self) -> i64 {
+        self.v
+    }
+}
+struct OuterFwd {}
+impl Outer for OuterFwd {
+    fn read(&self) -> i64 needs Inner {
+        Inner::get()
+    }
+}
+fn worker(x: i64) needs Outer {
+    let _ = x;
+    let _ = Outer::read();
+}
+fn main() {
+    let inner = NonSyncInner { v: 10 };
+    let outer = OuterFwd {};
+    provide Inner = inner {
+        provide Outer = outer {
+            scope {
+                spawn_scoped(worker, 1);
+            }
+        }
+    }
+}
+"#;
+    let b5_stderr = assert_check_fails_with(
+        b5,
+        "E0602",
+        "B5 spawn_scoped transitive !Sync handler must emit E0602",
+    );
+    assert!(
+        b5_stderr.contains("Outer -> Inner"),
+        "expected `Outer -> Inner` in B5 diagnostic, got:\n{}",
+        b5_stderr
+    );
+
+    // B6: Sync &self Outer forwards to abstract (from_needs) Inner -> E0602 with Outer -> Inner note
+    let b6 = r#"
+effect Inner {
+    fn get() -> i64
+}
+effect Outer {
+    fn read() -> i64
+}
+struct OuterFwd {}
+impl Outer for OuterFwd {
+    fn read(&self) -> i64 needs Inner {
+        Inner::get()
+    }
+}
+fn worker(x: i64) needs Outer {
+    let _ = x;
+    let _ = Outer::read();
+}
+fn run_scoped() needs Inner {
+    let outer = OuterFwd {};
+    provide Outer = outer {
+        scope {
+            spawn_scoped(worker, 1);
+        }
+    }
+}
+fn main() {
+    let _ = 0;
+}
+"#;
+    let b6_stderr = assert_check_fails_with(
+        b6,
+        "E0602",
+        "B6 spawn_scoped transitive abstract needs effect must emit E0602",
+    );
+    assert!(
+        b6_stderr.contains("Outer -> Inner"),
+        "expected `Outer -> Inner` in B6 diagnostic, got:\n{}",
+        b6_stderr
+    );
+
+    // 3-hop forwarding chain ending in &mut self handler -> E0606
+    let three_hop = r#"
+effect Leaf {
+    fn inc() -> i64
+}
+effect Hop3 {
+    fn f() -> i64
+}
+effect Hop2 {
+    fn f() -> i64
+}
+effect Hop1 {
+    fn f() -> i64
+}
+struct LeafMut {
+    n: i64,
+}
+impl Leaf for LeafMut {
+    fn inc(&mut self) -> i64 {
+        self.n = self.n + 1;
+        self.n
+    }
+}
+struct H3 {}
+impl Hop3 for H3 {
+    fn f(&self) -> i64 needs Leaf { Leaf::inc() }
+}
+struct H2 {}
+impl Hop2 for H2 {
+    fn f(&self) -> i64 needs Hop3 { Hop3::f() }
+}
+struct H1 {}
+impl Hop1 for H1 {
+    fn f(&self) -> i64 needs Hop2 { Hop2::f() }
+}
+fn worker(x: i64) needs Hop1 {
+    let _ = x;
+    let _ = Hop1::f();
+}
+fn main() {
+    let mut leaf = LeafMut { n: 0 };
+    let h3 = H3 {};
+    let h2 = H2 {};
+    let h1 = H1 {};
+    provide Leaf = leaf {
+        provide Hop3 = h3 {
+            provide Hop2 = h2 {
+                provide Hop1 = h1 {
+                    scope {
+                        spawn_scoped(worker, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let hop_stderr = assert_check_fails_with(
+        three_hop,
+        "E0606",
+        "3-hop forwarding chain ending in &mut self handler must emit E0606",
+    );
+    assert!(
+        hop_stderr.contains("Hop1 -> Hop2 -> Hop3 -> Leaf"),
+        "expected `Hop1 -> Hop2 -> Hop3 -> Leaf` in diagnostic, got:\n{}",
+        hop_stderr
+    );
+
+    // Mutually recursive handler needs graph (CycleA <-> CycleB) terminates cleanly
+    let cyclic_valid = r#"
+effect CycleA {
+    fn step(n: i64) -> i64
+}
+effect CycleB {
+    fn step(n: i64) -> i64
+}
+struct BaseB {}
+impl CycleB for BaseB {
+    fn step(&self, n: i64) -> i64 {
+        n
+    }
+}
+struct HA {}
+impl CycleA for HA {
+    fn step(&self, n: i64) -> i64 needs CycleB {
+        if n <= 0 { 0 } else { CycleB::step(n - 1) }
+    }
+}
+struct HB {}
+impl CycleB for HB {
+    fn step(&self, n: i64) -> i64 needs CycleA {
+        if n <= 0 { 0 } else { CycleA::step(n - 1) }
+    }
+}
+fn worker(x: i64) needs CycleA {
+    let _ = CycleA::step(x);
+}
+fn main() {
+    let base_b = BaseB {};
+    let ha = HA {};
+    let hb = HB {};
+    provide CycleB = base_b {
+        provide CycleA = ha {
+            provide CycleB = hb {
+                scope {
+                    spawn_scoped(worker, 1);
+                }
+            }
+        }
+    }
+}
+"#;
+    assert_check_ok(
+        cyclic_valid,
+        "mutually recursive Sync &self handler needs graph terminates cleanly",
     );
 }
 

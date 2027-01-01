@@ -1,0 +1,49 @@
+// category: data-race
+// description: spawn_scoped rejects transitive !Sync effect handlers via Sync forwarding handlers
+// expect-error: E0602
+// expect-substring: Outer -> Inner
+
+effect Inner {
+    fn get() -> i64
+}
+
+effect Outer {
+    fn read() -> i64
+}
+
+struct NonSyncInner {
+    v: i64,
+}
+
+impl !Sync for NonSyncInner {}
+
+impl Inner for NonSyncInner {
+    fn get(&self) -> i64 {
+        self.v
+    }
+}
+
+struct OuterFwd {}
+
+impl Outer for OuterFwd {
+    fn read(&self) -> i64 needs Inner {
+        Inner::get()
+    }
+}
+
+fn worker(x: i64) needs Outer {
+    let _ = x;
+    let _ = Outer::read();
+}
+
+fn main() {
+    let inner = NonSyncInner { v: 10 };
+    let outer = OuterFwd {};
+    provide Inner = inner {
+        provide Outer = outer {
+            scope {
+                spawn_scoped(worker, 1);
+            }
+        }
+    }
+}
