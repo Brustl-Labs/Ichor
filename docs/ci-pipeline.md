@@ -35,6 +35,11 @@ All CI workflows invoke standard repository commands exposed by both `Makefile` 
   - `fuzz-afl`: Matrix across all 9 fuzz targets running time-bounded AFL++ under ASan.
 - **Crash & log artifacts**: On failure, every job uploads minimized crash inputs and sanitizer/fuzzer logs (`actions/upload-artifact@v4`, 30-day retention).
 
+### 3. Release Pipeline (`.github/workflows/release.yml`)
+- **Triggers**: Version tag pushes (`v*`) and manual `workflow_dispatch` dry-runs.
+- **Permissions**: Least-privilege top-level `contents: read`; job-scoped `contents: write` on `publish-release` only.
+- **Verification**: Builds and packages all 4 targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin` on `macos-latest`), runs binary smoke tests, aggregates and verifies `SHA256SUMS.txt`, smoke-tests `scripts/install.sh`, and verifies all 9 GitHub Release assets after publishing. See [docs/releasing.md](releasing.md) for full installation and release cutting instructions.
+
 ## Branch Ruleset for `main`
 
 The repository ruleset definition is version-controlled in `.github/rulesets/main-branch-protection.json`. It protects `refs/heads/main` against deletion and non-fast-forward pushes, requires pull requests, and gates merging on the `.github/workflows/ci.yml` status checks (`build-and-test` and `fuzz-smoke`).
