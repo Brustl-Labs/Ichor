@@ -1,0 +1,14 @@
+// category: use-after-free
+// description: Returning a reference to an inner loop-local variable via break value from a loop expression
+// expect-error: E0310
+// expect-substring: inner
+
+fn main() {
+    let outer = 1;
+    let mut r: view i64 = &outer;
+    r = loop {
+        let inner = 42;
+        break &inner;
+    };
+    println_i64(*r);
+}

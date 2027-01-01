@@ -1,0 +1,17 @@
+// category: data-race
+// description: Mutating a struct field through &mut T (r.x = 3) while a shared borrow &r.x is still live
+// expect-error: E0307
+// expect-substring: r
+
+struct Pair {
+    x: i64,
+    y: i64,
+}
+
+fn main() {
+    let mut v = Pair { x: 1, y: 2 };
+    let r = &mut v;
+    let s = &r.x;
+    r.x = 3;
+    println_i64(*s);
+}
