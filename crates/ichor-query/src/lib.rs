@@ -16,7 +16,8 @@ pub use fingerprint::{
 };
 pub use pipeline::{
     check_project_incremental, default_resolve_import, FrontendCheckOptions, FrontendCheckOutput,
-    FrontendTimings, ImportResolver, IncrementalFrontend, ModuleGraphDiscovery, SOURCE_EXTENSION,
+    FrontendTimings, ImportResolver, IncrementalFrontend, LoweredModuleCodegen,
+    ModuleGraphDiscovery, SOURCE_EXTENSION,
 };
 
 #[cfg(test)]

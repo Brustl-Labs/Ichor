@@ -57,6 +57,9 @@ pub enum QueryKey {
     TypecheckFnBody(ModuleId, String),
     /// Type-checks all `static` initializers in a module.
     TypecheckModuleStatics(ModuleId),
+    /// Lowers, type-checks, and borrow-checks a single module containing generics or inline `mod`
+    /// against `ModuleNameResolution(ModuleId)` without re-parsing green modules.
+    TypecheckLoweredModule(ModuleId),
 }
 
 /// Memoized metadata for a single query in the red-green dependency graph.
@@ -107,6 +110,17 @@ impl QueryStats {
             .iter()
             .filter_map(|k| match k {
                 QueryKey::ParseModule(m) => Some(*m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns all `TypecheckLoweredModule` queries that actually re-executed during this session.
+    pub fn reexecuted_lowered_modules(&self) -> Vec<ModuleId> {
+        self.reexecuted_queries
+            .iter()
+            .filter_map(|k| match k {
+                QueryKey::TypecheckLoweredModule(m) => Some(*m),
                 _ => None,
             })
             .collect()
