@@ -2260,7 +2260,6 @@ pub(crate) fn check_file_incremental_with_graph(
         resolve_import_path_flexible(cur, mod_path, span, graph)
     };
     let mut out = frontend.check_project(path, &resolver, &query_opts);
-    frontend.ensure_mod_loaded_populated(&out.topo_order);
 
     let mut extra_diags = Vec::new();
     if let Some(g) = graph {
@@ -2272,52 +2271,8 @@ pub(crate) fn check_file_incremental_with_graph(
         }
     }
 
-    if frontend.has_mod_loaded() {
-        let trusted_std_root = locate_trusted_std_dir();
-        let mut merged_items: Vec<Item> = Vec::new();
-        let mut merged_origins: Vec<ItemOrigin> = Vec::new();
-        for &mid in &out.topo_order {
-            let Some(prog) = frontend.ensure_parsed_ast_for_codegen(mid) else {
-                continue;
-            };
-            let file_path = frontend.module_path_str(mid).unwrap_or_default();
-            let is_std = is_trusted_std_file(Path::new(&file_path), trusted_std_root.as_deref());
-            let mod_name = frontend.mod_loaded_name(mid);
-            let loaded_via_mod = mod_name.is_some();
-            for item in &prog.items {
-                match item {
-                    Item::Import(_) => {}
-                    Item::Mod(m) => {
-                        if let Some(inline_items) = &m.items {
-                            for inline in inline_items {
-                                merged_items.push(inline.clone());
-                                merged_origins.push(ItemOrigin {
-                                    file_path: file_path.clone(),
-                                    is_std,
-                                    loaded_via_mod,
-                                    mod_name: mod_name.clone(),
-                                });
-                            }
-                        }
-                    }
-                    other => {
-                        merged_items.push(other.clone());
-                        merged_origins.push(ItemOrigin {
-                            file_path: file_path.clone(),
-                            is_std,
-                            loaded_via_mod,
-                            mod_name: mod_name.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        let ast = Program {
-            items: merged_items,
-        };
-        if let Err(vis_diags) = check_module_visibility(&ast, &merged_origins) {
-            extra_diags.extend(vis_diags);
-        }
+    if let Err(vis_diags) = check_incremental_module_visibility(&frontend, &out.topo_order) {
+        extra_diags.extend(vis_diags);
     }
 
     if !extra_diags.is_empty() {
@@ -3220,6 +3175,59 @@ pub fn compute_native_module_key(
     h.write_fingerprint(source_fp);
     h.write_fingerprint(module_sig_fp);
     h.finish()
+}
+
+fn check_incremental_module_visibility(
+    frontend: &IncrementalFrontend,
+    topo_order: &[ModuleId],
+) -> Result<(), Vec<Diagnostic>> {
+    frontend.ensure_mod_loaded_populated(topo_order);
+    if !frontend.has_mod_loaded() {
+        return Ok(());
+    }
+    let trusted_std_root = locate_trusted_std_dir();
+    let mut merged_items: Vec<Item> = Vec::new();
+    let mut merged_origins: Vec<ItemOrigin> = Vec::new();
+    for &mid in topo_order {
+        let Some(prog) = frontend.ensure_parsed_ast_for_codegen(mid) else {
+            continue;
+        };
+        let file_path = frontend.module_path_str(mid).unwrap_or_default();
+        let is_std = is_trusted_std_file(Path::new(&file_path), trusted_std_root.as_deref());
+        let mod_name = frontend.mod_loaded_name(mid);
+        let loaded_via_mod = mod_name.is_some();
+        for item in &prog.items {
+            match item {
+                Item::Import(_) => {}
+                Item::Mod(m) => {
+                    if let Some(inline_items) = &m.items {
+                        for inline in inline_items {
+                            merged_items.push(inline.clone());
+                            merged_origins.push(ItemOrigin {
+                                file_path: file_path.clone(),
+                                is_std,
+                                loaded_via_mod,
+                                mod_name: mod_name.clone(),
+                            });
+                        }
+                    }
+                }
+                other => {
+                    merged_items.push(other.clone());
+                    merged_origins.push(ItemOrigin {
+                        file_path: file_path.clone(),
+                        is_std,
+                        loaded_via_mod,
+                        mod_name: mod_name.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let ast = Program {
+        items: merged_items,
+    };
+    check_module_visibility(&ast, &merged_origins)
 }
 
 fn check_incremental_capabilities(
@@ -4437,6 +4445,10 @@ fn try_compile_incremental_dev(
     if !check_out.diagnostics.is_empty() {
         let _ = frontend.save_to_dir(cache_dir);
         return Err(check_out.diagnostics);
+    }
+    if let Err(vis_diags) = check_incremental_module_visibility(&frontend, &check_out.topo_order) {
+        let _ = frontend.save_to_dir(cache_dir);
+        return Err(vis_diags);
     }
 
     let overflow_checks = options.overflow_checks_enabled();

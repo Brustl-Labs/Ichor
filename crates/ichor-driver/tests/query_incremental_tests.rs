@@ -1395,6 +1395,124 @@ fn manifest_and_external_mod_projects_route_through_query_frontend_with_caps_and
 }
 
 #[test]
+fn incremental_dev_build_enforces_module_visibility_on_cold_warm_and_fallback() {
+    // 1. Cold cached build must reject private submodule call with E0265
+    let dir_cold = make_temp_dir("inc_dev_vis_cold");
+    let cache_cold = dir_cold.join(".ichor-cache");
+    let out_cold = dir_cold.join("app_cold");
+    let helper_cold = dir_cold.join("helper.ichor");
+    let main_cold = dir_cold.join("main.ichor");
+    std::fs::write(&helper_cold, "fn secret_fn() -> i64 { 42 }\n").unwrap();
+    std::fs::write(
+        &main_cold,
+        "mod helper;\nfn main() -> i64 { secret_fn() }\n",
+    )
+    .unwrap();
+
+    let cold_auto_opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_cold.clone()),
+        cache_dir: Some(cache_cold.clone()),
+        ..Default::default()
+    };
+    let cold_err = compile_file(&main_cold, &cold_auto_opts)
+        .expect_err("cold cached dev build must reject private mod item with E0265");
+    assert!(
+        cold_err.iter().any(|d| d.code == "E0265"),
+        "expected E0265 on cold cached build, got {:?}",
+        cold_err
+    );
+    assert!(
+        !out_cold.exists(),
+        "output binary must not be emitted on E0265 failure"
+    );
+
+    // Repeating on warm cache must still reject with E0265
+    let cold_err_warm = compile_file(&main_cold, &cold_auto_opts)
+        .expect_err("warm cached dev build must still reject private mod item with E0265");
+    assert!(
+        cold_err_warm.iter().any(|d| d.code == "E0265"),
+        "expected E0265 on repeated warm cached build, got {:?}",
+        cold_err_warm
+    );
+    let _ = std::fs::remove_dir_all(&dir_cold);
+
+    // 2. Warm cached build after removing `pub` must reject with E0265 instead of reusing cache
+    let dir_warm = make_temp_dir("inc_dev_vis_warm");
+    let cache_warm = dir_warm.join(".ichor-cache");
+    let out_warm = dir_warm.join("app_warm");
+    let helper_warm = dir_warm.join("helper.ichor");
+    let main_warm = dir_warm.join("main.ichor");
+    std::fs::write(&helper_warm, "pub fn secret_fn() -> i64 { 42 }\n").unwrap();
+    std::fs::write(
+        &main_warm,
+        "mod helper;\nfn main() -> i64 { secret_fn() }\n",
+    )
+    .unwrap();
+
+    let warm_opts = dev_cached_opts(out_warm.clone(), cache_warm.clone());
+    compile_file(&main_warm, &warm_opts)
+        .expect("initial cached dev build with pub fn should succeed");
+    assert!(out_warm.exists());
+    let _ = std::fs::remove_file(&out_warm);
+
+    // Remove `pub` from helper.ichor and rebuild with warm cache
+    std::fs::write(&helper_warm, "fn secret_fn() -> i64 { 42 }\n").unwrap();
+    let warm_err = compile_file(&main_warm, &warm_opts)
+        .expect_err("warm cached dev build must reject private mod item after removing pub");
+    assert!(
+        warm_err.iter().any(|d| d.code == "E0265"),
+        "expected E0265 after removing pub on warm cache, got {:?}",
+        warm_err
+    );
+    assert!(
+        !out_warm.exists(),
+        "stale cached binary must not be served after removing pub"
+    );
+    let _ = std::fs::remove_dir_all(&dir_warm);
+
+    // 3. Whole-program fallback cached build (triggered by `static` item) must also reject E0265
+    let dir_fb = make_temp_dir("inc_dev_vis_fallback");
+    let cache_fb = dir_fb.join(".ichor-cache");
+    let out_fb = dir_fb.join("app_fb");
+    let helper_fb = dir_fb.join("helper.ichor");
+    let main_fb = dir_fb.join("main.ichor");
+    std::fs::write(
+        &helper_fb,
+        "pub static BASE: i64 = 10;\nfn secret_fn() -> i64 { BASE + 32 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_fb,
+        "mod helper;\nfn main() -> i64 { secret_fn() }\n",
+    )
+    .unwrap();
+
+    let fb_opts = dev_cached_opts(out_fb.clone(), cache_fb.clone());
+    let fb_err_cold = compile_file(&main_fb, &fb_opts)
+        .expect_err("cold whole-program fallback cached build must reject private mod item");
+    assert!(
+        fb_err_cold.iter().any(|d| d.code == "E0265"),
+        "expected E0265 on cold fallback cached build, got {:?}",
+        fb_err_cold
+    );
+    let fb_err_warm = compile_file(&main_fb, &fb_opts)
+        .expect_err("warm whole-program fallback cached build must reject private mod item");
+    assert!(
+        fb_err_warm.iter().any(|d| d.code == "E0265"),
+        "expected E0265 on warm fallback cached build, got {:?}",
+        fb_err_warm
+    );
+    assert!(
+        !out_fb.exists(),
+        "output binary must not be emitted on fallback E0265 failure"
+    );
+    let _ = std::fs::remove_dir_all(&dir_fb);
+}
+
+#[test]
 fn parallel_impl_method_typechecking_is_deterministic_across_100_methods() {
     let mut src = String::from("struct Counter { val: i64 }\nimpl Counter {\n");
     for i in 0..100 {
