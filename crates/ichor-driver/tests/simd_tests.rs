@@ -1324,3 +1324,117 @@ fn main() {
     let _ = std::fs::remove_file(&src_file);
 }
 
+#[test]
+fn test_simd_async_splat_reduce_and_live_across_await_both_backends() {
+    let src = r#"
+async fn async_splat_reduce(x: f64) -> f64 {
+    let v = Simd<f64, 4>::splat(x);
+    yield_now().await;
+    let w = v + Simd<f64, 4>::splat(1.5);
+    yield_now().await;
+    return simd_reduce_add(w);
+}
+
+fn main() {
+    let res = block_on(async_splat_reduce(2.5));
+    // (2.5 + 1.5) * 4 = 16.0
+    println_i64(res as i64);
+}
+"#;
+    for (label, backend) in [("llvm", Backend::Llvm), ("c", Backend::C)] {
+        let (code, stdout) = build_and_run(
+            src,
+            &format!("async_simd_splat_reduce_{}", label),
+            CompileOptions {
+                backend,
+                opt_level: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "async SIMD splat/reduce failed on backend {}", label);
+        assert_eq!(
+            stdout, "16\n",
+            "unexpected async SIMD splat/reduce output on backend {}",
+            label
+        );
+    }
+}
+
+#[test]
+fn test_simd_async_load_store_masked_and_ops_across_await_both_backends() {
+    let src = r#"
+async fn async_simd_pipeline(scale: f32) -> i64 {
+    let src: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let mut dst: [f32; 8] = [0.0; 8];
+    let mut masked_dst: [f32; 8] = [50.0; 8];
+
+    let va = Simd<f32, 8>::load(&src, 0);
+    let vb = Simd<f32, 8>::splat(scale);
+    let vc = Simd<f32, 8>::splat(1.0);
+    let fma_v = simd_fma(va, vb, vc);
+
+    // Keep SIMD values live across suspension point
+    yield_now().await;
+
+    simd_store(&mut dst, 0, fma_v);
+    let reloaded = Simd<f32, 8>::load(&dst, 0);
+
+    // Masked load and masked store with mask & vector live across await
+    let idx = Simd<i32, 8>::from_array([0, 1, 2, 3, 4, 5, 6, 7]);
+    let mask = simd_lt(idx, Simd<i32, 8>::splat(4));
+    let mloaded = Simd<f32, 8>::load_masked(&src, 0, mask, Simd<f32, 8>::splat(10.0));
+
+    yield_now().await;
+
+    simd_store_masked(&mut masked_dst, 0, mask, mloaded + Simd<f32, 8>::splat(1.0));
+
+    let rev = simd_shuffle(va, reloaded, [7, 6, 5, 4, 3, 2, 1, 0]);
+    let lane0 = simd_extract(rev, 0);
+    let upd = simd_insert(rev, 0, lane0 + 2.0);
+    let selected = simd_select(mask, mloaded, Simd<f32, 8>::splat(0.0));
+    let arr = simd_to_array(upd);
+
+    let mut bonus = 0 as i64;
+    if simd_any(mask) && !simd_all(mask) {
+        bonus = simd_bitmask(mask) as i64;
+    }
+
+    // reloaded = [3, 5, 7, 9, 11, 13, 15, 17] => sum = 80
+    // selected = [1, 2, 3, 4, 0, 0, 0, 0] => sum = 10
+    // arr[0] = 8 + 2 = 10
+    // masked_dst[0] = 2, masked_dst[4] = 50
+    // bonus = 0b00001111 = 15
+    // total = 80 + 10 + 10 + 2 + 50 + 15 = 167
+    return (simd_reduce_add(reloaded) as i64)
+        + (simd_reduce_add(selected) as i64)
+        + (arr[0] as i64)
+        + (masked_dst[0] as i64)
+        + (masked_dst[4] as i64)
+        + bonus;
+}
+
+fn main() {
+    let total = block_on(async_simd_pipeline(2.0));
+    println_i64(total);
+}
+"#;
+    for (label, backend) in [("llvm", Backend::Llvm), ("c", Backend::C)] {
+        let (code, stdout) = build_and_run(
+            src,
+            &format!("async_simd_pipeline_{}", label),
+            CompileOptions {
+                backend,
+                opt_level: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(code, 0, "async SIMD pipeline failed on backend {}", label);
+        assert_eq!(
+            stdout, "167\n",
+            "unexpected async SIMD pipeline output on backend {}",
+            label
+        );
+    }
+}
+
+
