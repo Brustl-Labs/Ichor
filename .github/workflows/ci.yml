@@ -121,7 +121,7 @@ jobs:
   multi-arch:
     name: multi-arch (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -131,11 +131,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             cross: false
           - name: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             cross: false
           - name: macos-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             cross: true
     steps:

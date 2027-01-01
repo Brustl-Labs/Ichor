@@ -16,6 +16,14 @@ set -euo pipefail
 REPO="${ICHOR_REPO:-Brustl-Labs/Ichor}"
 VERSION="${ICHOR_VERSION:-latest}"
 INSTALL_DIR="${ICHOR_INSTALL_DIR:-$HOME/.local/bin}"
+TMP_DIR=""
+
+cleanup() {
+    if [[ -n "${TMP_DIR:-}" ]]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
 
 detect_target() {
     local os arch
@@ -85,21 +93,19 @@ main() {
     local archive="${stem}.tar.gz"
     local base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 
-    local tmp_dir
-    tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "$tmp_dir"' EXIT
+    TMP_DIR="$(mktemp -d)"
 
     echo "==> Downloading Ichor ${VERSION} (${target})"
-    curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
-    curl -fsSL "${base_url}/${archive}.sha256" -o "${tmp_dir}/${archive}.sha256"
+    curl -fsSL "${base_url}/${archive}" -o "${TMP_DIR}/${archive}"
+    curl -fsSL "${base_url}/${archive}.sha256" -o "${TMP_DIR}/${archive}.sha256"
 
     echo "==> Verifying SHA-256 checksum"
-    verify_sha256 "${tmp_dir}/${archive}" "${tmp_dir}/${archive}.sha256"
+    verify_sha256 "${TMP_DIR}/${archive}" "${TMP_DIR}/${archive}.sha256"
 
     echo "==> Extracting to ${INSTALL_DIR}"
-    tar -C "$tmp_dir" -xzf "${tmp_dir}/${archive}"
+    tar -C "$TMP_DIR" -xzf "${TMP_DIR}/${archive}"
     mkdir -p "$INSTALL_DIR"
-    cp "${tmp_dir}/${stem}/bin/ichor" "${INSTALL_DIR}/ichor"
+    cp "${TMP_DIR}/${stem}/bin/ichor" "${INSTALL_DIR}/ichor"
     chmod 755 "${INSTALL_DIR}/ichor"
 
     echo "==> Installed ichor to ${INSTALL_DIR}/ichor"

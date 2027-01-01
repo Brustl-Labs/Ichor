@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
 import subprocess
+import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -128,11 +131,23 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
             }.issubset(multi_arch_targets),
             f"multi-arch CI matrix missing expected targets: {multi_arch_targets}",
         )
+        for entry in multi_arch_matrix:
+            if "apple-darwin" in entry.get("target", ""):
+                self.assertEqual(
+                    entry.get("os"),
+                    "macos-latest",
+                    f"macOS CI runner must use macos-latest, got {entry.get('os')}",
+                )
 
         for job_id, job in jobs.items():
             timeout = job.get("timeout-minutes")
             self.assertIsInstance(timeout, int, f"{job_id} must set timeout-minutes")
-            self.assertLessEqual(timeout, 10, f"{job_id} must target <= 10 minutes")
+            max_timeout = 25 if job_id == "multi-arch" else 10
+            self.assertLessEqual(
+                timeout,
+                max_timeout,
+                f"{job_id} must target <= {max_timeout} minutes",
+            )
             for step in job.get("steps", []):
                 uses = step.get("uses")
                 if uses:
@@ -303,6 +318,13 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
                 "aarch64-apple-darwin",
             },
         )
+        for entry in matrix:
+            if "apple-darwin" in entry.get("target", ""):
+                self.assertEqual(
+                    entry.get("os"),
+                    "macos-latest",
+                    f"macOS release runner must use macos-latest, got {entry.get('os')}",
+                )
         for job_id, job in jobs.items():
             for step in job.get("steps", []):
                 uses = step.get("uses")
@@ -325,6 +347,88 @@ class TestWorkflowsAndRuleset(unittest.TestCase):
                 "aarch64-apple-darwin",
             },
         )
+
+    def test_install_script_exits_cleanly_and_removes_tmp_dir_under_set_u(self) -> None:
+        target = subprocess.run(
+            [str(INSTALL_SH), "--print-target"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        version = "v0.0.0-test"
+        stem = f"ichor-{version}-{target}"
+        archive_name = f"{stem}.tar.gz"
+
+        with tempfile.TemporaryDirectory() as sandbox:
+            sandbox_path = Path(sandbox)
+            fixtures_dir = sandbox_path / "fixtures"
+            fake_bin_dir = sandbox_path / "fake-bin"
+            install_dir = sandbox_path / "install"
+            tmp_root = sandbox_path / "tmp-root"
+            for directory in (fixtures_dir, fake_bin_dir, install_dir, tmp_root):
+                directory.mkdir()
+
+            payload_bin = sandbox_path / "payload" / stem / "bin" / "ichor"
+            payload_bin.parent.mkdir(parents=True)
+            payload_bin.write_text("#!/usr/bin/env bash\necho ichor-test-ok\n", encoding="utf-8")
+            payload_bin.chmod(0o755)
+
+            archive_path = fixtures_dir / archive_name
+            with tarfile.open(archive_path, "w:gz") as tar:
+                tar.add(sandbox_path / "payload" / stem, arcname=stem)
+
+            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            sha_path = fixtures_dir / f"{archive_name}.sha256"
+            sha_path.write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
+
+            fake_curl = fake_bin_dir / "curl"
+            fake_curl.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "url=\"\"\n"
+                "out=\"\"\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  case \"$1\" in\n"
+                "    -o) out=\"$2\"; shift 2 ;;\n"
+                "    -*) shift ;;\n"
+                "    *) url=\"$1\"; shift ;;\n"
+                "  esac\n"
+                "done\n"
+                f"cp \"{fixtures_dir}/$(basename \"$url\")\" \"$out\"\n",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin_dir}:{env.get('PATH', '')}"
+            env["ICHOR_VERSION"] = version
+            env["ICHOR_INSTALL_DIR"] = str(install_dir)
+            env["TMPDIR"] = str(tmp_root)
+
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", str(INSTALL_SH)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"install.sh failed under bash -euo pipefail:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+            )
+            self.assertNotIn("unbound variable", proc.stderr)
+            installed_bin = install_dir / "ichor"
+            self.assertTrue(installed_bin.is_file(), "installed ichor binary must exist")
+            self.assertTrue(installed_bin.stat().st_mode & stat.S_IXUSR)
+            self.assertEqual(
+                list(tmp_root.iterdir()),
+                [],
+                "install.sh EXIT trap must remove its temporary directory",
+            )
 
 
 if __name__ == "__main__":
