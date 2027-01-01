@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -1832,6 +1834,32 @@ pub fn publish_to_registry_with_http_policy(
         )
     })?;
 
+    let mut non_registry_deps: Vec<String> = Vec::new();
+    for (dep_name, dep_spec) in &manifest.dependencies {
+        match &dep_spec.source {
+            DependencySource::Registry { .. } => {}
+            DependencySource::Path(p) => {
+                non_registry_deps.push(format!("`{}` (path = `{}`)", dep_name, p.display()));
+            }
+            DependencySource::Git { url, .. } => {
+                non_registry_deps.push(format!("`{}` (git = `{}`)", dep_name, url));
+            }
+        }
+    }
+    if !non_registry_deps.is_empty() {
+        return Err(reg_err(
+            &file_str,
+            format!(
+                "cannot publish `{}` v{} with non-registry dependencies: {}",
+                pkg.name,
+                pkg.version,
+                non_registry_deps.join(", ")
+            ),
+            "replace `path` and `git` entries in `[dependencies]` with published registry version requirements before publishing",
+            Span::dummy(),
+        ));
+    }
+
     let target_dir = out_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| manifest.root_dir.join("target").join("package"));
@@ -2061,6 +2089,160 @@ pub fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     fetch_url_bytes_with_auth(url, token.as_deref(), env_allow_insecure_http())
 }
 
+static TEMP_BODY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Escapes a header value for inclusion inside double quotes in a `curl -K -` config stream.
+/// Rejects CR, LF, and any control characters to prevent config directive or header injection.
+fn escape_curl_config_value(val: &str) -> Result<String, String> {
+    if val.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+        return Err(
+            "curl config header value contains forbidden control or CRLF characters".to_string(),
+        );
+    }
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// Formats a validated `Authorization: Bearer <token>` header directive for `curl -K -` stdin.
+fn format_curl_auth_config(token: &str) -> Result<String, String> {
+    let clean = validate_auth_token(token)?;
+    let escaped = escape_curl_config_value(clean)?;
+    Ok(format!("header = \"Authorization: Bearer {}\"\n", escaped))
+}
+
+/// RAII temporary file for HTTPS PUT request bodies (created with `0o600` on Unix and
+/// guaranteed to be unlinked on drop, including error and panic paths).
+struct TempBodyFile {
+    path: PathBuf,
+}
+
+impl TempBodyFile {
+    fn create(body: &[u8]) -> Result<Self, String> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..64 {
+            let seq = TEMP_BODY_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("ichor_put_body_{}_{}.bin", pid, seq));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let guard = Self { path };
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                            .map_err(|e| {
+                                format!(
+                                    "failed to set 0600 permissions on temporary request body file `{}`: {}",
+                                    guard.path.display(),
+                                    e
+                                )
+                            })?;
+                    }
+                    file.write_all(body).map_err(|e| {
+                        format!(
+                            "failed to write temporary request body file `{}`: {}",
+                            guard.path.display(),
+                            e
+                        )
+                    })?;
+                    file.flush().map_err(|e| {
+                        format!(
+                            "failed to flush temporary request body file `{}`: {}",
+                            guard.path.display(),
+                            e
+                        )
+                    })?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create temporary request body file `{}`: {}",
+                        path.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "failed to allocate unique temporary request body file in `{}`: {}",
+            dir.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "exhausted retries".to_string())
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempBodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn run_curl_with_optional_config(
+    mut cmd: Command,
+    curl_config: Option<&str>,
+    context: &str,
+    bearer_token: Option<&str>,
+) -> Result<std::process::Output, String> {
+    if let Some(config) = curl_config {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| redact_token(&format!("failed to invoke `curl` {}: {}", context, e), bearer_token))?;
+        let mut write_err: Option<std::io::Error> = None;
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(config.as_bytes()) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    write_err = Some(e);
+                }
+            }
+        }
+        let out = child.wait_with_output().map_err(|e| {
+            redact_token(
+                &format!("failed waiting for `curl` {}: {}", context, e),
+                bearer_token,
+            )
+        })?;
+        if let Some(e) = write_err {
+            return Err(redact_token(
+                &format!("failed to write auth config to `curl` stdin {}: {}", context, e),
+                bearer_token,
+            ));
+        }
+        Ok(out)
+    } else {
+        cmd.stdin(Stdio::null())
+            .output()
+            .map_err(|e| redact_token(&format!("failed to invoke `curl` {}: {}", context, e), bearer_token))
+    }
+}
+
 /// Fetches raw bytes from `file://`, `http://`, or `https://` with explicit Bearer token and HTTP auth policy.
 /// By default (`allow_insecure_http = false`), Bearer tokens are ONLY sent over `https://`.
 pub fn fetch_url_bytes_with_auth(
@@ -2068,26 +2250,40 @@ pub fn fetch_url_bytes_with_auth(
     bearer_token: Option<&str>,
     allow_insecure_http: bool,
 ) -> Result<Vec<u8>, String> {
+    fetch_url_bytes_with_auth_via_curl(url, bearer_token, allow_insecure_http, OsStr::new("curl"))
+}
+
+fn fetch_url_bytes_with_auth_via_curl(
+    url: &str,
+    bearer_token: Option<&str>,
+    allow_insecure_http: bool,
+    curl_bin: &OsStr,
+) -> Result<Vec<u8>, String> {
     if url.chars().any(|c| c.is_control()) {
         return Err(format!("URL `{}` contains forbidden control characters", url));
     }
-    if let Some(tok) = bearer_token {
-        validate_auth_token(tok)?;
-    }
+    let clean_token = match bearer_token {
+        Some(tok) => Some(validate_auth_token(tok)?),
+        None => None,
+    };
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read(path)
             .map_err(|e| format!("failed to read `{}`: {}", path, e));
     }
     if let Some(rest) = url.strip_prefix("http://") {
         let http_token = if allow_insecure_http {
-            bearer_token
+            clean_token
         } else {
             None
         };
         return http_get_bytes(rest, http_token);
     }
     if url.starts_with("https://") {
-        let mut cmd = Command::new("curl");
+        let curl_config = match clean_token {
+            Some(tok) => Some(format_curl_auth_config(tok)?),
+            None => None,
+        };
+        let mut cmd = Command::new(curl_bin);
         cmd.arg("-fsSL")
             .arg("--proto")
             .arg("=https")
@@ -2099,19 +2295,21 @@ pub fn fetch_url_bytes_with_auth(
             .arg(CURL_CONNECT_TIMEOUT_SECS)
             .arg("--max-time")
             .arg(CURL_MAX_TIME_SECS);
-        if let Some(tok) = bearer_token {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+        if curl_config.is_some() {
+            cmd.arg("-K").arg("-");
         }
-        let out = cmd
-            .arg("--")
-            .arg(url)
-            .output()
-            .map_err(|e| redact_token(&format!("failed to invoke `curl` for `{}`: {}", url, e), bearer_token))?;
+        cmd.arg("--").arg(url);
+        let out = run_curl_with_optional_config(
+            cmd,
+            curl_config.as_deref(),
+            &format!("for `{}`", url),
+            clean_token,
+        )?;
         if !out.status.success() {
             let err_text = String::from_utf8_lossy(&out.stderr);
             return Err(redact_token(
                 &format!("curl failed for `{}`: {}", url, err_text.trim()),
-                bearer_token,
+                clean_token,
             ));
         }
         if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
@@ -2131,6 +2329,16 @@ fn https_put_bytes(
     metadata_header: &str,
     bearer_token: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    https_put_bytes_via_curl(url, body, metadata_header, bearer_token, OsStr::new("curl"))
+}
+
+fn https_put_bytes_via_curl(
+    url: &str,
+    body: &[u8],
+    metadata_header: &str,
+    bearer_token: Option<&str>,
+    curl_bin: &OsStr,
+) -> Result<Vec<u8>, String> {
     if !url.starts_with("https://") {
         return Err(format!("expected https:// URL, got `{}`", url));
     }
@@ -2143,10 +2351,20 @@ fn https_put_bytes(
     if metadata_header.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
         return Err("HTTP metadata header contains forbidden control/CRLF characters".to_string());
     }
-    if let Some(tok) = bearer_token {
-        validate_auth_token(tok)?;
-    }
-    let mut cmd = Command::new("curl");
+    let clean_token = match bearer_token {
+        Some(tok) => Some(validate_auth_token(tok)?),
+        None => None,
+    };
+    let curl_config = match clean_token {
+        Some(tok) => Some(format_curl_auth_config(tok)?),
+        None => None,
+    };
+
+    let temp_body = TempBodyFile::create(body)?;
+    let mut data_arg = OsString::from("@");
+    data_arg.push(temp_body.path().as_os_str());
+
+    let mut cmd = Command::new(curl_bin);
     cmd.arg("-fsS")
         .arg("-X")
         .arg("PUT")
@@ -2164,43 +2382,25 @@ fn https_put_bytes(
         .arg("Content-Type: application/gzip")
         .arg("-H")
         .arg(format!("X-Ichor-Metadata: {}", metadata_header));
-    if let Some(tok) = bearer_token {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+    if curl_config.is_some() {
+        cmd.arg("-K").arg("-");
     }
-    let mut child = cmd
-        .arg("--data-binary")
-        .arg("@-")
+    cmd.arg("--data-binary")
+        .arg(&data_arg)
         .arg("--")
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            redact_token(
-                &format!("failed to invoke `curl` for HTTPS PUT `{}`: {}", url, e),
-                bearer_token,
-            )
-        })?;
+        .arg(url);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body)
-            .map_err(|e| format!("failed to write request body to `curl`: {}", e))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| {
-            redact_token(
-                &format!("failed waiting for `curl` HTTPS PUT `{}`: {}", url, e),
-                bearer_token,
-            )
-        })?;
+    let out = run_curl_with_optional_config(
+        cmd,
+        curl_config.as_deref(),
+        &format!("for HTTPS PUT `{}`", url),
+        clean_token,
+    )?;
     if !out.status.success() {
         let err_text = String::from_utf8_lossy(&out.stderr);
         return Err(redact_token(
             &format!("curl HTTPS PUT failed for `{}`: {}", url, err_text.trim()),
-            bearer_token,
+            clean_token,
         ));
     }
     if out.stdout.len() > MAX_HTTP_RESPONSE_BYTES {
@@ -3267,6 +3467,7 @@ srv.handle_request()
                     thread::sleep(Duration::from_millis(50));
                 }
                 let https_port = https_port.expect("https server should bind port");
+                let _ca_lock = CURL_CA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let prev_ca = std::env::var_os("CURL_CA_BUNDLE");
                 std::env::set_var("CURL_CA_BUNDLE", &cert_path);
                 let pub_res = publish_to_registry(
@@ -3279,6 +3480,7 @@ srv.handle_request()
                     Some(v) => std::env::set_var("CURL_CA_BUNDLE", v),
                     None => std::env::remove_var("CURL_CA_BUNDLE"),
                 }
+                drop(_ca_lock);
                 let _ = py.wait();
                 let ok_https = pub_res.expect("https:// publish via hardened curl should succeed");
                 assert!(ok_https.contains("Published `demo_pkg` v0.1.0"));
@@ -3483,5 +3685,427 @@ srv.handle_request()
         assert_eq!(solved[&("a".into(), "https://reg.test".into())].vers, "1.0.0");
         assert_eq!(solved[&("b".into(), "https://reg.test".into())].vers, "1.0.0");
         assert_eq!(solved[&("c".into(), "https://reg.test".into())].vers, "1.3.0");
+    }
+
+    static CURL_CA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn curl_auth_config_validates_and_escapes_header_values() {
+        assert_eq!(
+            format_curl_auth_config("tok_abc123").unwrap(),
+            "header = \"Authorization: Bearer tok_abc123\"\n"
+        );
+        assert_eq!(
+            format_curl_auth_config("  tok_trimmed  ").unwrap(),
+            "header = \"Authorization: Bearer tok_trimmed\"\n"
+        );
+        assert_eq!(
+            format_curl_auth_config("tok\"quote\\slash").unwrap(),
+            "header = \"Authorization: Bearer tok\\\"quote\\\\slash\"\n"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "tok with space",
+            "tok\r\nX-Evil: 1",
+            "tok\nurl = https://evil.example",
+            "tok\x00null",
+            "tok\x1besc",
+            "tok\ttab",
+        ] {
+            assert!(
+                format_curl_auth_config(bad).is_err(),
+                "expected invalid token {:?} to be rejected",
+                bad
+            );
+        }
+
+        assert!(escape_curl_config_value("ok\"\\val").is_ok());
+        assert!(escape_curl_config_value("bad\nline").is_err());
+        assert!(escape_curl_config_value("bad\rline").is_err());
+        assert!(escape_curl_config_value("bad\x07bell").is_err());
+    }
+
+    #[test]
+    fn temp_body_file_sets_0600_and_cleans_up_on_drop_and_panic() {
+        let payload = b"archive\x00binary\xffpayload";
+        let path_normal = {
+            let tmp = TempBodyFile::create(payload).expect("create temp body file");
+            let p = tmp.path().to_path_buf();
+            assert!(p.is_file());
+            assert_eq!(std::fs::read(&p).unwrap(), payload);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "temp body file must have 0600 permissions");
+            }
+            p
+        };
+        assert!(
+            !path_normal.exists(),
+            "temp body file must be removed on normal drop"
+        );
+
+        let leaked_path = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let leaked_clone = std::sync::Arc::clone(&leaked_path);
+        let res = std::panic::catch_unwind(move || {
+            let tmp = TempBodyFile::create(b"panic-body").expect("create temp body file");
+            *leaked_clone.lock().unwrap() = Some(tmp.path().to_path_buf());
+            panic!("simulated panic while temp body file is alive");
+        });
+        assert!(res.is_err());
+        let p = leaked_path.lock().unwrap().clone().expect("path recorded");
+        assert!(
+            !p.exists(),
+            "temp body file must be removed even on panic unwind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_https_get_and_put_never_pass_auth_token_in_argv_and_cleanup_temp_body() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("curl_argv_audit");
+        let argv_file = root.join("argv.txt");
+        let stdin_file = root.join("stdin.txt");
+        let body_copy = root.join("body.bin");
+        let body_meta = root.join("body_meta.txt");
+        let fake_curl = root.join("fake_curl.py");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, sys
+
+argv_path = {argv:?}
+stdin_path = {stdin:?}
+body_copy_path = {body_copy:?}
+body_meta_path = {body_meta:?}
+
+args = sys.argv[1:]
+with open(argv_path, "w") as f:
+    for a in args:
+        f.write(a + "\n")
+
+stdin_data = sys.stdin.read()
+with open(stdin_path, "w") as f:
+    f.write(stdin_data)
+
+for i, a in enumerate(args):
+    if a == "--data-binary" and i + 1 < len(args) and args[i + 1].startswith("@"):
+        bp = args[i + 1][1:]
+        mode = os.stat(bp).st_mode & 0o777
+        with open(body_meta_path, "w") as f:
+            f.write(f"{{bp}}\n{{mode:04o}}\n")
+        with open(bp, "rb") as src, open(body_copy_path, "wb") as dst:
+            dst.write(src.read())
+
+if any("fail-now" in a for a in args):
+    sys.stderr.write("simulated failure leaking " + stdin_data)
+    sys.exit(22)
+
+sys.stdout.buffer.write(b"ok-response")
+"#,
+            argv = argv_file.to_str().unwrap(),
+            stdin = stdin_file.to_str().unwrap(),
+            body_copy = body_copy.to_str().unwrap(),
+            body_meta = body_meta.to_str().unwrap(),
+        );
+        std::fs::write(&fake_curl, script).unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. HTTPS GET with Bearer token containing quotes and backslash
+        let get_token = "secret_get_tok_\"q\"\\b";
+        let get_out = fetch_url_bytes_with_auth_via_curl(
+            "https://registry.example.com/index/a",
+            Some(get_token),
+            false,
+            fake_curl.as_os_str(),
+        )
+        .expect("fake curl GET should succeed");
+        assert_eq!(get_out, b"ok-response");
+
+        let get_argv = std::fs::read_to_string(&argv_file).unwrap();
+        let get_stdin = std::fs::read_to_string(&stdin_file).unwrap();
+        assert!(
+            !get_argv.contains("Authorization") && !get_argv.contains("secret_get_tok"),
+            "GET argv must never contain Authorization or raw token:\n{}",
+            get_argv
+        );
+        assert!(get_argv.contains("-K\n-\n"), "GET must pass `-K -`:\n{}", get_argv);
+        assert_eq!(
+            get_stdin,
+            "header = \"Authorization: Bearer secret_get_tok_\\\"q\\\"\\\\b\"\n"
+        );
+
+        // 2. HTTPS PUT with Bearer token + binary payload
+        let put_token = "secret_put_tok_98765";
+        let payload = b"gzip\x00body\xffbytes";
+        let put_out = https_put_bytes_via_curl(
+            "https://registry.example.com/api/v1/packages/demo/0.1.0/publish",
+            payload,
+            "{\"name\":\"demo\"}",
+            Some(put_token),
+            fake_curl.as_os_str(),
+        )
+        .expect("fake curl PUT should succeed");
+        assert_eq!(put_out, b"ok-response");
+
+        let put_argv = std::fs::read_to_string(&argv_file).unwrap();
+        let put_stdin = std::fs::read_to_string(&stdin_file).unwrap();
+        let meta = std::fs::read_to_string(&body_meta).unwrap();
+        let mut meta_lines = meta.lines();
+        let temp_body_path = PathBuf::from(meta_lines.next().unwrap());
+        let temp_body_mode = meta_lines.next().unwrap();
+
+        assert!(
+            !put_argv.contains("Authorization") && !put_argv.contains(put_token),
+            "PUT argv must never contain Authorization or raw token:\n{}",
+            put_argv
+        );
+        assert!(put_argv.contains("-K\n-\n"), "PUT must pass `-K -`:\n{}", put_argv);
+        assert!(
+            put_argv.contains(&format!("--data-binary\n@{}\n", temp_body_path.display())),
+            "PUT must pass `--data-binary @<temp_path>`:\n{}",
+            put_argv
+        );
+        assert_eq!(
+            put_stdin,
+            format!("header = \"Authorization: Bearer {}\"\n", put_token)
+        );
+        assert_eq!(temp_body_mode, "0600", "temp body file must have mode 0600");
+        assert_eq!(std::fs::read(&body_copy).unwrap(), payload);
+        assert!(
+            !String::from_utf8_lossy(&std::fs::read(&body_copy).unwrap()).contains(put_token),
+            "temp body file must never contain auth token"
+        );
+        assert!(
+            !temp_body_path.exists(),
+            "temp body file must be deleted after PUT returns"
+        );
+
+        // 3. HTTPS PUT failure path still redacts token and deletes temp body file
+        let err = https_put_bytes_via_curl(
+            "https://registry.example.com/fail-now",
+            b"err-body",
+            "{\"name\":\"demo\"}",
+            Some(put_token),
+            fake_curl.as_os_str(),
+        )
+        .expect_err("fake curl PUT failure should return Err");
+        assert!(!err.contains(put_token), "error must redact token: {}", err);
+        assert!(err.contains("[REDACTED]"), "error must contain [REDACTED]: {}", err);
+        let err_meta = std::fs::read_to_string(&body_meta).unwrap();
+        let err_temp_path = PathBuf::from(err_meta.lines().next().unwrap());
+        assert!(
+            !err_temp_path.exists(),
+            "temp body file must be deleted even when curl fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn https_get_and_put_deliver_bearer_token_over_real_curl_k_stdin() {
+        let root = temp_dir("real_curl_k_auth");
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        let gen = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+            ])
+            .output();
+        if let Ok(g) = gen {
+            if g.status.success() {
+                let port_file = root.join("port.txt");
+                let token = "real_curl_bearer_tok_42";
+                let py_script = format!(
+                    r#"
+import http.server, ssl
+EXPECTED = "Bearer {tok}"
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get('Authorization') == EXPECTED:
+            self.send_response(200)
+            self.send_header('Content-Length', '6')
+            self.end_headers()
+            self.wfile.write(b'get-ok')
+        else:
+            self.send_response(401)
+            self.end_headers()
+    def do_PUT(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        body = self.rfile.read(length)
+        if self.headers.get('Authorization') == EXPECTED and body == b'put-payload':
+            self.send_response(200)
+            self.send_header('Content-Length', '6')
+            self.end_headers()
+            self.wfile.write(b'put-ok')
+        else:
+            self.send_response(401)
+            self.end_headers()
+    def log_message(self, *args):
+        pass
+srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile={cert:?}, keyfile={key:?})
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open({port_file:?}, 'w') as f:
+    f.write(str(srv.server_address[1]))
+srv.handle_request()
+srv.handle_request()
+"#,
+                    tok = token,
+                    cert = cert_path.to_str().unwrap(),
+                    key = key_path.to_str().unwrap(),
+                    port_file = port_file.to_str().unwrap(),
+                );
+                let mut py = Command::new("python3")
+                    .arg("-c")
+                    .arg(&py_script)
+                    .spawn()
+                    .expect("spawn python3 https mock server");
+                let mut https_port = None;
+                for _ in 0..50 {
+                    if let Ok(s) = std::fs::read_to_string(&port_file) {
+                        if let Ok(p) = s.trim().parse::<u16>() {
+                            https_port = Some(p);
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let https_port = https_port.expect("https server should bind port");
+                let _ca_lock = CURL_CA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_ca = std::env::var_os("CURL_CA_BUNDLE");
+                std::env::set_var("CURL_CA_BUNDLE", &cert_path);
+                let get_res = fetch_url_bytes_with_auth(
+                    &format!("https://127.0.0.1:{}/index", https_port),
+                    Some(token),
+                    false,
+                );
+                let put_res = https_put_bytes(
+                    &format!("https://127.0.0.1:{}/publish", https_port),
+                    b"put-payload",
+                    "{\"name\":\"demo\"}",
+                    Some(token),
+                );
+                match prev_ca {
+                    Some(v) => std::env::set_var("CURL_CA_BUNDLE", v),
+                    None => std::env::remove_var("CURL_CA_BUNDLE"),
+                }
+                drop(_ca_lock);
+                let _ = py.wait();
+                assert_eq!(get_res.expect("HTTPS GET with -K - auth must succeed"), b"get-ok");
+                assert_eq!(put_res.expect("HTTPS PUT with -K - auth must succeed"), b"put-ok");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_rejects_path_and_git_dependencies_in_normal_and_dry_run_modes() {
+        let root = temp_dir("publish_non_reg_deps");
+        let pkg_dir = root.join("app_pkg");
+        std::fs::create_dir_all(pkg_dir.join("src")).unwrap();
+        std::fs::write(pkg_dir.join("src/lib.ichor"), "fn ok() -> i64 { return 0; }\n").unwrap();
+        let manifest_path = pkg_dir.join(MANIFEST_FILENAME);
+        std::fs::write(
+            &manifest_path,
+            r#"
+[package]
+name = "app_pkg"
+version = "0.2.0"
+entry = "src/lib.ichor"
+
+[dependencies]
+reg_dep = "^1.0"
+local_dep = { path = "../local_dep" }
+git_dep = { git = "https://github.com/example/git_dep.git", tag = "v1.0.0" }
+"#,
+        )
+        .unwrap();
+        let manifest = Manifest::from_path(&manifest_path).unwrap();
+
+        let out_dry = root.join("out_dry");
+        let err_dry = publish_to_registry_with_http_policy(&manifest, None, true, Some(&out_dry), false)
+            .expect_err("dry-run publish must reject Path and Git dependencies");
+        assert_eq!(err_dry.code, "E0504");
+        assert!(
+            err_dry.message.contains("local_dep") && err_dry.message.contains("git_dep"),
+            "error must list offending non-registry dependencies: {}",
+            err_dry.message
+        );
+        assert!(
+            !err_dry.message.contains("reg_dep"),
+            "error must not blame valid registry dependency: {}",
+            err_dry.message
+        );
+        assert!(
+            !out_dry.join("app_pkg-0.2.0.tar.gz").exists(),
+            "archive must not be created when publish validation fails"
+        );
+
+        let local_reg = root.join("local_reg");
+        std::fs::create_dir_all(&local_reg).unwrap();
+        let reg_url = format!("file://{}", local_reg.display());
+        let out_normal = root.join("out_normal");
+        let err_normal = publish_to_registry_with_http_policy(
+            &manifest,
+            Some(&reg_url),
+            false,
+            Some(&out_normal),
+            false,
+        )
+        .expect_err("normal publish must reject Path and Git dependencies");
+        assert_eq!(err_normal.code, "E0504");
+        assert!(
+            err_normal.message.contains("local_dep") && err_normal.message.contains("git_dep"),
+            "error must list offending non-registry dependencies: {}",
+            err_normal.message
+        );
+        assert!(
+            !out_normal.join("app_pkg-0.2.0.tar.gz").exists(),
+            "archive must not be created when publish validation fails"
+        );
+
+        // Verify a manifest with ONLY registry dependencies passes dry-run
+        std::fs::write(
+            &manifest_path,
+            r#"
+[package]
+name = "app_pkg"
+version = "0.2.0"
+entry = "src/lib.ichor"
+
+[dependencies]
+reg_dep = "^1.0"
+"#,
+        )
+        .unwrap();
+        let clean_manifest = Manifest::from_path(&manifest_path).unwrap();
+        let out_ok = root.join("out_ok");
+        let ok = publish_to_registry_with_http_policy(&clean_manifest, None, true, Some(&out_ok), false)
+            .expect("publish with only registry dependencies must succeed in dry-run");
+        assert!(ok.contains("Dry run: packaged `app_pkg` v0.2.0"));
+        assert!(out_ok.join("app_pkg-0.2.0.tar.gz").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
