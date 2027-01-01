@@ -12,7 +12,11 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-release:
@@ -39,16 +43,49 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ -n "${{ github.event.inputs.version }}" ]]; then
-            VER="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
-            VER="${{ github.ref_name }}"
+          set -euo pipefail
+          if [[ -n "$INPUT_VERSION" ]]; then
+            VER="$INPUT_VERSION"
+          elif [[ "$REF_TYPE" == "tag" ]]; then
+            VER="$REF_NAME"
           else
             VER="dev-${GITHUB_SHA::8}"
           fi
+
+          if [[ ! "$VER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "error: invalid release version '${VER}'" >&2
+            exit 1
+          fi
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            if [[ ! "$VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9._-]+)?$ ]]; then
+              echo "error: release tag '${VER}' must follow vX.Y.Z semver format" >&2
+              exit 1
+            fi
+            CARGO_VER="$(awk '
+              /^\[workspace\.package\]/ { in_section=1; next }
+              /^\[/ { in_section=0 }
+              in_section && /^version[[:space:]]*=/ {
+                gsub(/"/, "", $3)
+                print $3
+                exit
+              }
+            ' Cargo.toml)"
+            TAG_VER="${VER#v}"
+            TAG_BASE="${TAG_VER%%-*}"
+            if [[ -n "$CARGO_VER" && "$CARGO_VER" != "$TAG_VER" && "$CARGO_VER" != "$TAG_BASE" ]]; then
+              echo "error: release tag '${VER}' does not match Cargo.toml workspace version '${CARGO_VER}'" >&2
+              exit 1
+            fi
+          fi
+
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
@@ -64,19 +101,30 @@ jobs:
       - name: Build ichor release binary (${{ matrix.target }})
         run: cargo build --release -p ichor-cli --target ${{ matrix.target }}
 
-      - name: Package archive and SHA-256 checksum
+      - name: Package archive, run smoke test, and generate SHA-256 checksum
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          IS_CROSS: ${{ matrix.cross }}
         run: |
+          set -euo pipefail
+          SMOKE_FLAG="--smoke-test"
+          if [[ "$IS_CROSS" == "true" ]]; then
+            SMOKE_FLAG="--skip-smoke-test"
+          fi
           ./scripts/package-release.sh \
-            --version "${{ steps.meta.outputs.version }}" \
-            --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/release/ichor" \
-            --out-dir dist
+            --version "$RELEASE_VERSION" \
+            --target "$TARGET" \
+            --binary "target/${TARGET}/release/ichor" \
+            --out-dir dist \
+            "$SMOKE_FLAG"
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
           name: ichor-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
   publish-release:
     name: publish-release
@@ -84,23 +132,79 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all platform archives
         uses: actions/download-artifact@v4
         with:
           path: dist-all
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt
+      - name: Generate and verify combined SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
-          cd dist-all
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          set -euo pipefail
+          ./scripts/package-release.sh \
+            --aggregate-checksums dist-all \
+            --version "$RELEASE_VERSION" \
+            --require-all-targets
+
+      - name: Smoke-test Linux x86_64 archive via install.sh
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          INSTALL_TEST_DIR="${RUNNER_TEMP}/ichor-release-verify"
+          ./scripts/install.sh \
+            --archive "dist-all/ichor-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            --checksums dist-all/SHA256SUMS.txt \
+            --install-dir "$INSTALL_TEST_DIR"
+          "${INSTALL_TEST_DIR}/ichor" --version
+          rm -rf "$INSTALL_TEST_DIR"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist-all/* \
-            --title "Ichor ${GITHUB_REF_NAME}" \
-            --generate-notes
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "$RELEASE_VERSION" dist-all/* \
+            --verify-tag \
+            --title "Ichor ${RELEASE_VERSION}" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Verify published GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ASSETS="$(gh release view "$RELEASE_VERSION" --json assets --jq '.assets[].name')"
+          echo "Published assets:"
+          printf '%s\n' "$ASSETS"
+          for expected in \
+            "SHA256SUMS.txt" \
+            "ichor-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            "ichor-${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz.sha256" \
+            "ichor-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.tar.gz" \
+            "ichor-${RELEASE_VERSION}-aarch64-unknown-linux-gnu.tar.gz.sha256" \
+            "ichor-${RELEASE_VERSION}-x86_64-apple-darwin.tar.gz" \
+            "ichor-${RELEASE_VERSION}-x86_64-apple-darwin.tar.gz.sha256" \
+            "ichor-${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz" \
+            "ichor-${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz.sha256"
+          do
+            if ! printf '%s\n' "$ASSETS" | grep -Fxq "$expected"; then
+              echo "error: expected release asset '${expected}' not found on GitHub Release ${RELEASE_VERSION}" >&2
+              exit 1
+            fi
+          done
