@@ -1,5 +1,7 @@
-//! Standard library container state-machine and differential property test suites
-//! targeting the real `ichor_std::collections` crate (`IchorVec`, `IchorRingBuf`, `IchorMap`).
+//! Host-side reference-oracle container state-machine and differential property test
+//! suites targeting the internal `ichor_std::collections` test oracle (`IchorVec`,
+//! `IchorRingBuf`, `IchorMap`). Compiled `.ichor` stdlib containers under
+//! `std/collections/*.ichor` are tested separately in `compiled_stdlib_properties.rs`.
 //!
 //! All tests run with deterministic PRNG seeding, automatic shrinking, and
 //! tracked regression seed replay in `tests/property_seeds/`.

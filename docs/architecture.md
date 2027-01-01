@@ -51,7 +51,7 @@ The root `Cargo.toml` defines 18 workspace members:
 | `ichor-lint` | `crates/ichor-lint` | Static analysis linter with configurable rule groups, validated auto-fixes, caching, and JSON output. | `serde`, `serde_json` |
 | `ichor-lsp` | `crates/ichor-lsp` | LSP 3.17 language server over stdio backed by the incremental analysis database. | `serde`, `serde_json` |
 | `ichor-cli` | `crates/ichor-cli` | User-facing `ichor` CLI (`new`, `guide`, `map`, `show`, `build`, `run`, `check`, `test`, `bench`, `doc`, `fmt`, `lint`, `pkg`, `toolchain`, `audit`, `lsp`). | None (`serde_json` dev-only) |
-| `ichor-std` | `crates/ichor-std` | Memory-safe core standard library routines (UTF-8 validation/decoding, numeric parsing, formatting, bounded collections). | **None (zero dependencies)** |
+| `ichor-std` | `crates/ichor-std` | Internal host-side Rust reference oracle for `ichor-proptest`, Miri, and differential fuzzing (the authoritative Ichor standard library lives in `std/*.ichor`). | **None (zero dependencies)** |
 | `ichor-proptest` | `crates/ichor-proptest` | In-house host-language property-based testing harness, generators, shrinking engine, and deterministic seed persistence. | None (workspace-only) |
 | `ichor-bench-runner` | `benchmarks/runner` | Self-contained Rust runtime benchmark runner with JSON reports and CI regression gating for Ichor vs Rust and Blood. | **None (zero dependencies)** |
 

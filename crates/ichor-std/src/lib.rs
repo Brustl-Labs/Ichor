@@ -1,7 +1,9 @@
-//! Core standard library routines for the Ichor programming language.
+//! Host-side Rust reference oracle for Ichor property tests (`ichor-proptest`),
+//! Miri checks, and differential fuzzing (`fuzz/`).
 //!
-//! Provides memory-safe, zero-dependency implementations of UTF-8 validation and
-//! decoding, numeric parsing, safe string formatting, and bounded collections.
+//! **Note**: This crate is **not** the production Ichor standard library and is not
+//! linked into compiled `.ichor` binaries. The single authoritative Ichor standard
+//! library lives in pure `.ichor` sources under `std/`.
 
 pub mod collections;
 pub mod fmt;

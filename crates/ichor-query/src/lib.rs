@@ -737,11 +737,11 @@ mod tests {
             .to_path_buf();
 
         // Pick real compiler/ and std/ modules that use normative syntax (const/enum/type/for/loop/match/strings)
-        // without requiring whole-program lowering.
+        // without requiring whole-program lowering (e.g., no generic instantiations like Result<T, E>).
         let candidates = [
             workspace_root.join("compiler/buf.ichor"),
             workspace_root.join("compiler/lexer.ichor"),
-            workspace_root.join("std/num.ichor"),
+            workspace_root.join("std/test.ichor"),
         ];
 
         let opts = FrontendCheckOptions::default();

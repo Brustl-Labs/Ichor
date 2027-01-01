@@ -3,5 +3,7 @@ name = "ichor-std"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
+description = "Internal host-side Rust reference oracle for ichor-proptest, Miri, and fuzzing (not the production Ichor stdlib; see std/*.ichor)"
 
 [dependencies]

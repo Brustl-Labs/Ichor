@@ -1,6 +1,7 @@
 /// Owned, growable UTF-8 string (`String`) and string slice (`str`) utilities.
 import std::option;
 import std::result;
+import std::num;
 
 pub struct String {
     pub ptr: u64,
@@ -12,12 +13,48 @@ pub fn string_new() -> String {
     String { ptr: 0 as u64, len: 0, cap: 0 }
 }
 
+/// Error code returned when a string allocation fails due to out-of-memory (`-ENOMEM`).
+pub fn string_err_out_of_memory() -> i64 {
+    -12
+}
+
+/// Error code returned when a string capacity computation overflows `i64` (`-EOVERFLOW`).
+pub fn string_err_overflow() -> i64 {
+    -75
+}
+
+/// Error code returned when a negative capacity or additional length is requested (`-EINVAL`).
+pub fn string_err_invalid_capacity() -> i64 {
+    -22
+}
+
+/// Allocates an empty `String` with at least `cap` bytes of capacity, returning an error
+/// code instead of panicking on invalid capacity or allocation failure.
+pub fn string_try_with_capacity(cap: i64) -> Result<String, i64> {
+    if cap < 0 {
+        return Result::Err(string_err_invalid_capacity());
+    }
+    if cap == 0 {
+        return Result::Ok(string_new());
+    }
+    let p = mem_alloc(cap, 1);
+    if p == (0 as u64) {
+        return Result::Err(string_err_out_of_memory());
+    }
+    Result::Ok(String { ptr: p, len: 0, cap: cap })
+}
+
 pub fn string_with_capacity(cap: i64) -> String {
     if cap <= 0 {
         return string_new();
     }
-    let p = mem_alloc(cap, 1);
-    String { ptr: p, len: 0, cap: cap }
+    match string_try_with_capacity(cap) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            rt_panic_str("string_with_capacity: allocation failed");
+            string_new()
+        }
+    }
 }
 
 pub fn string_from(s: str) -> String {
@@ -27,6 +64,10 @@ pub fn string_from(s: str) -> String {
     }
     let cap = if n < 16 { 16 } else { n };
     let p = mem_alloc(cap, 1);
+    if p == (0 as u64) {
+        rt_panic_str("string_from: allocation failed");
+        return string_new();
+    }
     mem_copy_bytes(p, str_ptr(s), n);
     String { ptr: p, len: n, cap: cap }
 }
@@ -47,13 +88,39 @@ pub fn string_is_empty(s: &String) -> bool {
     s.len == 0
 }
 
-pub fn string_reserve(s: &mut String, additional: i64) {
+/// Attempts to reserve capacity for at least `additional` more bytes in `s`.
+/// On invalid input, `i64` overflow, or allocation failure, leaves `s.ptr` and `s.cap`
+/// unchanged and returns `Result::Err(err_code)`.
+pub fn string_try_reserve(s: &mut String, additional: i64) -> Result<i64, i64> {
+    if additional < 0 {
+        return Result::Err(string_err_invalid_capacity());
+    }
+    if s.len < 0 || s.cap < 0 {
+        return Result::Err(string_err_invalid_capacity());
+    }
+    if additional == 0 {
+        return Result::Ok(s.cap);
+    }
+    let max_cap = i64_max();
+    if additional > max_cap - s.len {
+        return Result::Err(string_err_overflow());
+    }
     let needed = s.len + additional;
     if needed <= s.cap {
-        return;
+        return Result::Ok(s.cap);
     }
-    let mut new_cap = if s.cap == 0 { 16 } else { s.cap * 2 };
+    let half_max = max_cap / 2;
+    let mut new_cap = 16;
+    if s.cap > 0 {
+        if s.cap > half_max {
+            return Result::Err(string_err_overflow());
+        }
+        new_cap = s.cap * 2;
+    }
     while new_cap < needed {
+        if new_cap > half_max {
+            return Result::Err(string_err_overflow());
+        }
         new_cap = new_cap * 2;
     }
     let new_ptr = if s.ptr == (0 as u64) {
@@ -61,8 +128,27 @@ pub fn string_reserve(s: &mut String, additional: i64) {
     } else {
         mem_realloc(s.ptr, s.cap, new_cap, 1)
     };
+    if new_ptr == (0 as u64) {
+        return Result::Err(string_err_out_of_memory());
+    }
     s.ptr = new_ptr;
     s.cap = new_cap;
+    Result::Ok(new_cap)
+}
+
+pub fn string_reserve(s: &mut String, additional: i64) {
+    match string_try_reserve(&mut *s, additional) {
+        Result::Ok(_) => {}
+        Result::Err(code) => {
+            if code == string_err_invalid_capacity() {
+                rt_panic_str("string_reserve: invalid additional capacity");
+            } else if code == string_err_overflow() {
+                rt_panic_str("string_reserve: capacity overflow");
+            } else {
+                rt_panic_str("string_reserve: allocation failed");
+            }
+        }
+    }
 }
 
 pub fn string_push_byte(s: &mut String, byte: i64) {
@@ -308,56 +394,10 @@ pub struct ParseI64Result {
 
 /// Parses a base-10 signed integer from `s`, returning `ParseI64Result { ok, value }`.
 pub fn str_parse_i64(raw: str) -> ParseI64Result {
-    let s = str_trim_ascii(raw);
-    let len = str_len(s);
-    if len == 0 {
-        return ParseI64Result { ok: false, value: 0 };
+    match parse_i64_radix(raw, 10) {
+        Result::Ok(v) => ParseI64Result { ok: true, value: v },
+        Result::Err(_) => ParseI64Result { ok: false, value: 0 },
     }
-    let mut idx = 0;
-    let mut neg = false;
-    let first = str_byte_at(s, 0);
-    if first == 45 {
-        neg = true;
-        idx = 1;
-    } else if first == 43 {
-        idx = 1;
-    }
-    if idx >= len {
-        return ParseI64Result { ok: false, value: 0 };
-    }
-    let max_div_10 = 922337203685477580;
-    let min_div_10 = 0 - max_div_10;
-    let mut acc = 0;
-    while idx < len {
-        let b = str_byte_at(s, idx);
-        if b < 48 || b > 57 {
-            return ParseI64Result { ok: false, value: 0 };
-        }
-        let d = b - 48;
-        if neg {
-            if acc < min_div_10 {
-                return ParseI64Result { ok: false, value: 0 };
-            }
-            if acc == min_div_10 {
-                if d > 8 {
-                    return ParseI64Result { ok: false, value: 0 };
-                }
-            }
-            acc = acc * 10 - d;
-        } else {
-            if acc > max_div_10 {
-                return ParseI64Result { ok: false, value: 0 };
-            }
-            if acc == max_div_10 {
-                if d > 7 {
-                    return ParseI64Result { ok: false, value: 0 };
-                }
-            }
-            acc = acc * 10 + d;
-        }
-        idx = idx + 1;
-    }
-    ParseI64Result { ok: true, value: acc }
 }
 
 /// Returns a new owned `String` with ASCII uppercase letters converted to lowercase.
