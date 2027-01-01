@@ -89,6 +89,187 @@ pub struct CCguOutput {
     pub cgu_sources: Vec<String>,
 }
 
+/// Returns `true` if `name` is a standard C library function already declared by
+/// the C standard headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<math.h>`)
+/// unconditionally `#include`d at the top of generated C units.
+///
+/// Re-emitting `extern <c_type> <name>(...);` for these symbols causes hard C
+/// compilation errors when Ichor's fixed-width integer/pointer C types differ
+/// in C type identity from the platform header's typedefs (for example, on
+/// macOS/Darwin `int64_t` is `long long` while `<stdlib.h>` declares
+/// `long labs(long)`, and on Linux LP64 `int64_t` is `long` while `<stdlib.h>`
+/// declares `long long llabs(long long)`).
+fn is_included_c_stdlib_fn(name: &str) -> bool {
+    matches!(
+        name,
+        // <stdlib.h>
+        "abs"
+            | "labs"
+            | "llabs"
+            | "div"
+            | "ldiv"
+            | "lldiv"
+            | "atoi"
+            | "atol"
+            | "atoll"
+            | "atof"
+            | "strtol"
+            | "strtoll"
+            | "strtoul"
+            | "strtoull"
+            | "strtod"
+            | "strtof"
+            | "strtold"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "abort"
+            | "exit"
+            | "_Exit"
+            | "quick_exit"
+            | "atexit"
+            | "getenv"
+            | "system"
+            | "rand"
+            | "srand"
+            | "qsort"
+            | "bsearch"
+            // <string.h>
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "memchr"
+            | "strlen"
+            | "strcmp"
+            | "strncmp"
+            | "strcpy"
+            | "strncpy"
+            | "strcat"
+            | "strncat"
+            | "strchr"
+            | "strrchr"
+            | "strstr"
+            | "strspn"
+            | "strcspn"
+            | "strpbrk"
+            | "strtok"
+            | "strerror"
+            // <stdio.h>
+            | "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "puts"
+            | "fputs"
+            | "putchar"
+            | "fputc"
+            | "putc"
+            | "getchar"
+            | "fgetc"
+            | "getc"
+            | "ungetc"
+            | "fgets"
+            | "fopen"
+            | "freopen"
+            | "fclose"
+            | "fflush"
+            | "fread"
+            | "fwrite"
+            | "fseek"
+            | "ftell"
+            | "rewind"
+            | "feof"
+            | "ferror"
+            | "clearerr"
+            | "remove"
+            | "rename"
+            | "perror"
+            // <math.h>
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "exp"
+            | "exp2"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "sqrt"
+            | "cbrt"
+            | "hypot"
+            | "ceil"
+            | "floor"
+            | "trunc"
+            | "round"
+            | "fabs"
+            | "fmod"
+            | "fma"
+            | "fmin"
+            | "fmax"
+            | "sinf"
+            | "cosf"
+            | "tanf"
+            | "asinf"
+            | "acosf"
+            | "atanf"
+            | "atan2f"
+            | "expf"
+            | "exp2f"
+            | "logf"
+            | "log2f"
+            | "log10f"
+            | "powf"
+            | "sqrtf"
+            | "cbrtf"
+            | "hypotf"
+            | "ceilf"
+            | "floorf"
+            | "truncf"
+            | "roundf"
+            | "fabsf"
+            | "fmodf"
+            | "fmaf"
+            | "fminf"
+            | "fmaxf"
+    )
+}
+
+fn emit_extern_fn_decls(out: &mut String, extern_fns: &[MirExternFn], skip_ichor_rt: bool) {
+    let mut emitted_any = false;
+    for ef in extern_fns {
+        if skip_ichor_rt && ef.name.starts_with("ichor_rt_") {
+            continue;
+        }
+        if is_included_c_stdlib_fn(&ef.name) {
+            continue;
+        }
+        let ret = if ef.return_type == Type::Unit {
+            "void".to_string()
+        } else {
+            c_type(&ef.return_type)
+        };
+        let params = if ef.params.is_empty() {
+            "void".to_string()
+        } else {
+            ef.params.iter().map(c_type).collect::<Vec<_>>().join(", ")
+        };
+        let _ = writeln!(out, "extern {} {}({});", ret, ef.name, params);
+        emitted_any = true;
+    }
+    if emitted_any {
+        out.push('\n');
+    }
+}
+
 fn emit_runtime_extern_decls(
     slices: RuntimeSlices,
     out: &mut String,
@@ -341,22 +522,7 @@ pub fn generate_module_c(
 
     emit_runtime_extern_decls(slices, &mut out, &extern_names);
 
-    for ef in &mir.extern_fns {
-        let ret = if ef.return_type == Type::Unit {
-            "void".to_string()
-        } else {
-            c_type(&ef.return_type)
-        };
-        let params = if ef.params.is_empty() {
-            "void".to_string()
-        } else {
-            ef.params.iter().map(c_type).collect::<Vec<_>>().join(", ")
-        };
-        let _ = writeln!(out, "extern {} {}({});", ret, ef.name, params);
-    }
-    if !mir.extern_fns.is_empty() {
-        out.push('\n');
-    }
+    emit_extern_fn_decls(&mut out, &mir.extern_fns, false);
 
     // Extern declarations for cross-module Ichor functions defined in other `.o` files
     let mut emitted_ext_fns: HashSet<&str> = HashSet::new();
@@ -577,26 +743,7 @@ pub fn generate_c_cgus(
     }
 
     // Emit extern FFI declarations (including `ichor_rt_*` since RT_BRIDGE_C is in the cached runtime)
-    for ef in &mir.extern_fns {
-        let ret = if ef.return_type == Type::Unit {
-            "void".to_string()
-        } else {
-            c_type(&ef.return_type)
-        };
-        let params = if ef.params.is_empty() {
-            "void".to_string()
-        } else {
-            ef.params
-                .iter()
-                .map(c_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let _ = writeln!(hdr, "extern {} {}({});", ret, ef.name, params);
-    }
-    if !mir.extern_fns.is_empty() {
-        hdr.push('\n');
-    }
+    emit_extern_fn_decls(&mut hdr, &mir.extern_fns, false);
 
     // Forward declare all user functions
     for func in &mir.functions {
@@ -963,29 +1110,7 @@ pub fn generate_c_with_options(mir: &MirProgram, overflow_checks: bool) -> Strin
     // Emit extern FFI declarations
     let extern_names: std::collections::HashSet<String> =
         mir.extern_fns.iter().map(|e| e.name.clone()).collect();
-    for ef in &mir.extern_fns {
-        if needs_rt && ef.name.starts_with("ichor_rt_") {
-            continue;
-        }
-        let ret = if ef.return_type == Type::Unit {
-            "void".to_string()
-        } else {
-            c_type(&ef.return_type)
-        };
-        let params = if ef.params.is_empty() {
-            "void".to_string()
-        } else {
-            ef.params
-                .iter()
-                .map(c_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let _ = writeln!(out, "extern {} {}({});", ret, ef.name, params);
-    }
-    if !mir.extern_fns.is_empty() {
-        out.push('\n');
-    }
+    emit_extern_fn_decls(&mut out, &mir.extern_fns, needs_rt);
 
     // Forward declare all user functions
     for func in &mir.functions {
@@ -3129,6 +3254,127 @@ mod tests {
                 idx
             );
         }
+    }
+
+    #[test]
+    fn c_codegen_omits_conflicting_stdlib_extern_prototypes_across_all_modes() {
+        let mir = MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: vec![
+                MirExternFn {
+                    abi: "C".to_string(),
+                    name: "labs".to_string(),
+                    params: vec![Type::I64],
+                    return_type: Type::I64,
+                },
+                MirExternFn {
+                    abi: "C".to_string(),
+                    name: "llabs".to_string(),
+                    params: vec![Type::I64],
+                    return_type: Type::I64,
+                },
+                MirExternFn {
+                    abi: "C".to_string(),
+                    name: "custom_ffi_add".to_string(),
+                    params: vec![Type::I64, Type::I64],
+                    return_type: Type::I64,
+                },
+            ],
+            statics: Vec::new(),
+            functions: vec![MirFunction {
+                name: "main".to_string(),
+                params: Vec::new(),
+                return_type: Type::I64,
+                fast_math: false,
+                multiversion: None,
+                locals: vec![
+                    LocalDecl {
+                        id: 0,
+                        name: "_ret".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                    LocalDecl {
+                        id: 1,
+                        name: "a".to_string(),
+                        ty: Type::I64,
+                        alias: AliasMeta::default(),
+                    },
+                ],
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Call {
+                            dest: Some(1),
+                            callee: "labs".to_string(),
+                            args: vec![Operand::ConstInt(-42, Type::I64)],
+                        },
+                        MirStmt::Call {
+                            dest: Some(0),
+                            callee: "custom_ffi_add".to_string(),
+                            args: vec![
+                                Operand::Copy(Place::Local(1)),
+                                Operand::ConstInt(1, Type::I64),
+                            ],
+                        },
+                    ],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(0)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                }],
+            }],
+        };
+
+        // 1. Single-file C backend
+        let single_c = generate_c(&mir);
+        assert!(
+            !single_c.contains("extern int64_t labs(int64_t);"),
+            "single-file C codegen must not redeclare <stdlib.h> labs"
+        );
+        assert!(
+            !single_c.contains("extern int64_t llabs(int64_t);"),
+            "single-file C codegen must not redeclare <stdlib.h> llabs"
+        );
+        assert!(
+            single_c.contains("extern int64_t custom_ffi_add(int64_t, int64_t);"),
+            "single-file C codegen must emit prototype for non-stdlib extern FFI"
+        );
+        assert!(
+            single_c.contains("labs("),
+            "single-file C codegen must still emit direct call to labs"
+        );
+
+        // 2. Multi-CGU C backend (.common.h)
+        let cgus = generate_c_cgus(&mir, false, Some(2), "common.h");
+        assert!(
+            !cgus.common_header.contains("extern int64_t labs(int64_t);"),
+            "multi-CGU common header must not redeclare <stdlib.h> labs"
+        );
+        assert!(
+            !cgus.common_header.contains("extern int64_t llabs(int64_t);"),
+            "multi-CGU common header must not redeclare <stdlib.h> llabs"
+        );
+        assert!(
+            cgus.common_header
+                .contains("extern int64_t custom_ffi_add(int64_t, int64_t);"),
+            "multi-CGU common header must emit prototype for non-stdlib extern FFI"
+        );
+
+        // 3. Single-module hybrid-link C backend
+        let hybrid_c = generate_module_c(&mir, &[], false);
+        assert!(
+            !hybrid_c.contains("extern int64_t labs(int64_t);"),
+            "hybrid-link C codegen must not redeclare <stdlib.h> labs"
+        );
+        assert!(
+            !hybrid_c.contains("extern int64_t llabs(int64_t);"),
+            "hybrid-link C codegen must not redeclare <stdlib.h> llabs"
+        );
+        assert!(
+            hybrid_c.contains("extern int64_t custom_ffi_add(int64_t, int64_t);"),
+            "hybrid-link C codegen must emit prototype for non-stdlib extern FFI"
+        );
     }
 
     #[test]
