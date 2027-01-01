@@ -78,6 +78,7 @@ jobs:
           fetch-depth: 0
 
       - name: Finalize Release Drafter notes for current release
+        id: drafter
         uses: release-drafter/release-drafter@v6
         with:
           config-name: release-drafter.yml
@@ -89,6 +90,23 @@ jobs:
           commitish: ${{ github.sha }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Summarize finalized Release Drafter notes
+        if: steps.drafter.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ steps.drafter.outputs.id }}
+          DRAFT_BODY: ${{ steps.drafter.outputs.body }}
+        run: |
+          set -euo pipefail
+          RAW_NOTES_FILE="${RUNNER_TEMP}/release_drafter_raw.md"
+          SUMMARY_NOTES_FILE="${RUNNER_TEMP}/release_drafter_summary.md"
+          printf '%s\n' "$DRAFT_BODY" > "$RAW_NOTES_FILE"
+          python3 scripts/release_drafter_helper.py summarize-notes \
+            --notes-file "$RAW_NOTES_FILE" \
+            --output "$SUMMARY_NOTES_FILE"
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+            -F "body=@${SUMMARY_NOTES_FILE}" >/dev/null
 
       - name: Create and push release tag
         env:
@@ -152,10 +170,12 @@ jobs:
       - name: Create or update open Release PR
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
+          RELEASE_GH_TOKEN: ${{ github.token }}
           NEXT_VERSION: ${{ needs.detect-release.outputs.next_version }}
           NEXT_TAG: ${{ needs.detect-release.outputs.next_tag }}
           NEXT_BRANCH: ${{ needs.detect-release.outputs.next_branch }}
           NEXT_TITLE: ${{ needs.detect-release.outputs.next_title }}
+          DRAFT_ID: ${{ steps.drafter.outputs.id }}
           DRAFT_BODY: ${{ steps.drafter.outputs.body }}
         run: |
           set -euo pipefail
@@ -189,9 +209,20 @@ jobs:
             --color "0e8a16" \
             --force || true
 
+          RAW_NOTES_FILE="${RUNNER_TEMP}/release_drafter_raw.md"
           NOTES_FILE="${RUNNER_TEMP}/release_drafter_notes.md"
           BODY_FILE="${RUNNER_TEMP}/release_pr_body.md"
-          printf '%s\n' "$DRAFT_BODY" > "$NOTES_FILE"
+          printf '%s\n' "$DRAFT_BODY" > "$RAW_NOTES_FILE"
+
+          python3 scripts/release_drafter_helper.py summarize-notes \
+            --notes-file "$RAW_NOTES_FILE" \
+            --output "$NOTES_FILE"
+
+          if [[ -n "${DRAFT_ID:-}" ]]; then
+            GH_TOKEN="$RELEASE_GH_TOKEN" gh api --method PATCH \
+              "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}" \
+              -F "body=@${NOTES_FILE}" >/dev/null
+          fi
 
           python3 scripts/release_drafter_helper.py render-pr-body \
             --version "$NEXT_VERSION" \

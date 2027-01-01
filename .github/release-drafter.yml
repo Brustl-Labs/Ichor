@@ -32,7 +32,7 @@ categories:
       - "ci"
       - "dependencies"
 
-change-template: "- $TITLE (#$NUMBER) @$AUTHOR"
+change-template: "- $TITLE (#$NUMBER)"
 change-title-escapes: '\<*_&'
 
 exclude-labels:

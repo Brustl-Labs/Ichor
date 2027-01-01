@@ -200,24 +200,42 @@ jobs:
             EXTRA_ARGS+=(--prerelease)
           fi
 
+          RAW_NOTES_FILE="${RUNNER_TEMP}/release_notes_raw.md"
+          NOTES_FILE="${RUNNER_TEMP}/release_notes_summary.md"
+
           IS_DRAFT=""
           if IS_DRAFT="$(gh release view "$RELEASE_VERSION" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [[ "$IS_DRAFT" == "true" ]]; then
               git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_VERSION}" >/dev/null
+              gh release view "$RELEASE_VERSION" --json body --jq '.body' > "$RAW_NOTES_FILE"
+              python3 scripts/release_drafter_helper.py summarize-notes \
+                --notes-file "$RAW_NOTES_FILE" \
+                --output "$NOTES_FILE"
               gh release upload "$RELEASE_VERSION" dist-all/* --clobber
               gh release edit "$RELEASE_VERSION" \
                 --draft=false \
                 --title "Ichor ${RELEASE_VERSION}" \
+                --notes-file "$NOTES_FILE" \
                 "${EXTRA_ARGS[@]}"
             else
               echo "error: GitHub Release '${RELEASE_VERSION}' is already published" >&2
               exit 1
             fi
           else
+            if gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$RELEASE_VERSION" \
+              --jq '.body' > "$RAW_NOTES_FILE" 2>/dev/null; then
+              python3 scripts/release_drafter_helper.py summarize-notes \
+                --notes-file "$RAW_NOTES_FILE" \
+                --output "$NOTES_FILE"
+            else
+              python3 scripts/release_drafter_helper.py summarize-notes \
+                --output "$NOTES_FILE"
+            fi
             gh release create "$RELEASE_VERSION" dist-all/* \
               --verify-tag \
               --title "Ichor ${RELEASE_VERSION}" \
-              --generate-notes \
+              --notes-file "$NOTES_FILE" \
               "${EXTRA_ARGS[@]}"
           fi
 
