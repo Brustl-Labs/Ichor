@@ -2675,6 +2675,15 @@ pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 512;
 /// Environment variable overriding `DEFAULT_CACHE_MAX_BYTES`.
 pub const CACHE_MAX_BYTES_ENV_VAR: &str = "ICHOR_CACHE_MAX_BYTES";
 
+/// Default build interval between periodic cache pruning scans under default limits.
+pub const DEFAULT_CACHE_PRUNE_INTERVAL: u64 = 32;
+
+/// Environment variable overriding `DEFAULT_CACHE_PRUNE_INTERVAL`.
+pub const CACHE_PRUNE_INTERVAL_ENV_VAR: &str = "ICHOR_CACHE_PRUNE_INTERVAL";
+
+/// Minimum age before `touch_cache_file` updates a cached artifact's `mtime` (`utimensat`).
+const CACHE_TOUCH_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn configured_cache_limits() -> (u64, usize) {
     let max_bytes = std::env::var(CACHE_MAX_BYTES_ENV_VAR)
         .ok()
@@ -2683,10 +2692,30 @@ fn configured_cache_limits() -> (u64, usize) {
     (max_bytes, DEFAULT_CACHE_MAX_ENTRIES)
 }
 
-/// Updates the modification time of a cached artifact on a cache hit so recently reused
-/// `.bin`, `.o`, and `.nat` files stay warm for LRU eviction. All errors are benignly ignored.
+fn configured_prune_interval() -> u64 {
+    std::env::var(CACHE_PRUNE_INTERVAL_ENV_VAR)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(DEFAULT_CACHE_PRUNE_INTERVAL)
+}
+
+/// Updates the modification time of a cached artifact on a cache hit only when its existing
+/// `mtime` is older than 60 seconds, keeping LRU ordering fresh while avoiding `utimensat`
+/// syscalls on warm hits. All errors are benignly ignored.
 fn touch_cache_file(path: &Path) {
     let now = SystemTime::now();
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(mtime) = meta.modified() {
+            if now
+                .duration_since(mtime)
+                .map(|age| age < CACHE_TOUCH_MIN_AGE)
+                .unwrap_or(true)
+            {
+                return;
+            }
+        }
+    }
     if let Ok(file) = std::fs::File::open(path) {
         if file.set_modified(now).is_ok() {
             return;
@@ -2697,24 +2726,76 @@ fn touch_cache_file(path: &Path) {
     }
 }
 
+/// Updates `mtime` on an already-opened cached file handle only if its `mtime` is older than 60s.
+fn touch_open_cache_file_with_meta_if_stale(
+    file: &std::fs::File,
+    meta: &std::fs::Metadata,
+    path: &Path,
+) {
+    let now = SystemTime::now();
+    if let Ok(mtime) = meta.modified() {
+        if now
+            .duration_since(mtime)
+            .map(|age| age < CACHE_TOUCH_MIN_AGE)
+            .unwrap_or(true)
+        {
+            return;
+        }
+    }
+    if file.set_modified(now).is_ok() {
+        return;
+    }
+    if let Ok(wfile) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = wfile.set_modified(now);
+    }
+}
+
+/// Purely lexical path normalization (resolves `.` and `..` without touching the filesystem).
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Normalizes `path` relative to `cache_dir` using purely lexical operations (zero `readlink`
+/// syscalls) so protected-path matching in `prune_cache_dir` never invokes `canonicalize`.
+fn normalize_cache_rel_path(norm_cache_dir: &Path, path: &Path) -> PathBuf {
+    let norm = normalize_lexical_path(path);
+    if let Ok(rel) = norm.strip_prefix(norm_cache_dir) {
+        rel.to_path_buf()
+    } else {
+        norm
+    }
+}
+
 /// Prunes old `.bin`, `objects/*.o`, and `native-objects/*.nat` cache artifacts from `cache_dir`
 /// in ascending modification-time order (LRU) until total size and entry count stay within
 /// `max_bytes` and `max_entries`.
 ///
-/// Always skips `query-cache.bin`, any path in `protected_paths`, and temporary `.*.tmp` files.
-/// Treats `ErrorKind::NotFound` and other I/O errors as benign so pruning never fails a compile.
+/// Always skips `query-index.bin`, `query-cache.bin`, any path in `protected_paths`, and temporary
+/// `.*.tmp` files. Treats `ErrorKind::NotFound` and other I/O errors as benign so pruning never
+/// fails a compile.
 pub fn prune_cache_dir(
     cache_dir: &Path,
     protected_paths: &[PathBuf],
     max_bytes: u64,
     max_entries: usize,
 ) {
-    let mut protected_set: HashSet<PathBuf> = HashSet::with_capacity(protected_paths.len() * 2);
+    let norm_cache_dir = normalize_lexical_path(cache_dir);
+    let mut protected_set: HashSet<PathBuf> = HashSet::with_capacity(protected_paths.len());
     for p in protected_paths {
-        protected_set.insert(p.clone());
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            protected_set.insert(canon);
-        }
+        protected_set.insert(normalize_cache_rel_path(&norm_cache_dir, p));
     }
 
     struct CacheEntry {
@@ -2743,8 +2824,9 @@ pub fn prune_cache_dir(
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // Skip temporary atomic-write files (`.*.tmp`) and `query-cache.bin`
-            if file_name == ichor_query::CACHE_FILENAME
+            // Skip temporary atomic-write files (`.*.tmp`), `query-index.bin`, and `query-cache.bin`
+            if file_name == ichor_query::CACHE_INDEX_FILENAME
+                || file_name == ichor_query::LEGACY_CACHE_FILENAME
                 || (file_name.starts_with('.') && file_name.ends_with(".tmp"))
             {
                 continue;
@@ -2763,11 +2845,8 @@ pub fn prune_cache_dir(
             total_bytes = total_bytes.saturating_add(size);
             total_entries = total_entries.saturating_add(1);
 
-            let is_protected = protected_set.contains(&path)
-                || std::fs::canonicalize(&path)
-                    .map(|c| protected_set.contains(&c))
-                    .unwrap_or(false);
-            if is_protected {
+            let norm_rel = normalize_cache_rel_path(&norm_cache_dir, &path);
+            if protected_set.contains(&norm_rel) {
                 continue;
             }
 
@@ -2803,6 +2882,31 @@ pub fn prune_cache_dir(
 fn prune_cache_dir_with_env(cache_dir: &Path, protected_paths: &[PathBuf]) {
     let (max_bytes, max_entries) = configured_cache_limits();
     prune_cache_dir(cache_dir, protected_paths, max_bytes, max_entries);
+}
+
+/// Budgeted cache pruning for warm incremental builds: only scans `cache_dir` when new files were
+/// written AND either `ICHOR_CACHE_MAX_BYTES` is explicitly configured, the configurable build
+/// interval (`ICHOR_CACHE_PRUNE_INTERVAL`, default 32) is reached, or the active artifact count
+/// approaches `DEFAULT_CACHE_MAX_ENTRIES`.
+fn prune_cache_dir_budgeted(
+    cache_dir: &Path,
+    protected_paths: &[PathBuf],
+    wrote_new_files: bool,
+    revision: u64,
+) {
+    if !wrote_new_files {
+        return;
+    }
+    if std::env::var(CACHE_MAX_BYTES_ENV_VAR).is_ok() {
+        prune_cache_dir_with_env(cache_dir, protected_paths);
+        return;
+    }
+    let interval = configured_prune_interval();
+    if revision.is_multiple_of(interval)
+        || protected_paths.len().saturating_mul(2) >= DEFAULT_CACHE_MAX_ENTRIES
+    {
+        prune_cache_dir_with_env(cache_dir, protected_paths);
+    }
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -3879,15 +3983,23 @@ fn try_compile_incremental_native_with_frontend(
             overflow_checks,
         );
         let art_path = native_dir.join(format!("{:016x}{:016x}.nat", art_key.0, art_key.1));
-        if let Ok(bytes) = std::fs::read(&art_path) {
-            if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
-                touch_cache_file(&art_path);
-                artifacts[slot] = Some(art);
-                cached_art_paths.push(art_path.clone());
-                all_modules.push((slot, mid, art_path));
-                continue;
+        if let Ok(mut file) = std::fs::File::open(&art_path) {
+            use std::io::Read;
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len() as usize;
+                let mut bytes = vec![0u8; len];
+                if file.read_exact(&mut bytes).is_ok() {
+                    if let Ok(art) = NativeModuleArtifact::from_bytes(&bytes) {
+                        touch_open_cache_file_with_meta_if_stale(&file, &meta, &art_path);
+                        artifacts[slot] = Some(art);
+                        cached_art_paths.push(art_path.clone());
+                        all_modules.push((slot, mid, art_path));
+                        continue;
+                    }
+                }
             }
             // Corrupted or truncated cached blob: remove and recompile transparently.
+            drop(file);
             let _ = std::fs::remove_file(&art_path);
         }
         dirty_modules.push((slot, mid, art_path.clone()));
@@ -3900,16 +4012,25 @@ fn try_compile_incremental_native_with_frontend(
     let mir_us = AtomicU64::new(0);
     let codegen_us = AtomicU64::new(0);
 
-    let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
+    let mut fallback_typed_skeleton: Option<ichor_typeck::TypedProgram> = None;
     let mut lowered_by_mod: HashMap<ModuleId, Arc<LoweredModuleCodegen>> = HashMap::new();
 
     if !dirty_modules.is_empty() {
-        let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
+        let symbols_cover_dirty = check_out.resolved_symbols.is_some()
+            && dirty_modules
+                .iter()
+                .all(|(_, mid, _)| check_out.resolved_symbols_modules.contains(mid));
+        let typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_dirty {
+            &check_out.resolved_symbols.as_ref().unwrap().typed
+        } else {
+            fallback_typed_skeleton = Some(frontend.build_resolved_symbols(&check_out.topo_order));
+            fallback_typed_skeleton.as_ref().unwrap()
+        };
         match compile_dirty_module_native_artifacts(
             frontend,
             &check_out.topo_order,
             &dirty_modules,
-            &typed_skeleton,
+            typed_skeleton,
             overflow_checks,
             &mir_us,
             &codegen_us,
@@ -3927,7 +4048,6 @@ fn try_compile_incremental_native_with_frontend(
                 return Ok(IncrementalNativeAttempt::FallbackToWholeProgram);
             }
         }
-        typed_skeleton_opt = Some(typed_skeleton);
     }
 
     // Deduplicate and load/compile cached native specialization artifacts (`native-objects/spec_*.nat`)
@@ -3937,7 +4057,11 @@ fn try_compile_incremental_native_with_frontend(
             spec_owners.entry(spec_name).or_insert(mid);
         }
     }
-    let tmpl_fp = frontend.project_generic_templates_fingerprint(&check_out.topo_order);
+    let tmpl_fp = if spec_owners.is_empty() {
+        Fingerprint::ZERO
+    } else {
+        frontend.project_generic_templates_fingerprint(&check_out.topo_order)
+    };
     let mut spec_artifacts: Vec<NativeModuleArtifact> = Vec::with_capacity(spec_owners.len());
     let mut spec_art_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
@@ -4031,14 +4155,20 @@ fn try_compile_incremental_native_with_frontend(
             for p in &cached_art_paths {
                 let _ = std::fs::remove_file(p);
             }
-            let typed_skeleton = typed_skeleton_opt
-                .unwrap_or_else(|| frontend.build_resolved_symbols(&check_out.topo_order));
+            let symbols_cover_all = check_out.resolved_symbols.is_some()
+                && check_out.resolved_symbols_modules.len() == check_out.topo_order.len();
+            let typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_all {
+                &check_out.resolved_symbols.as_ref().unwrap().typed
+            } else {
+                fallback_typed_skeleton
+                    .get_or_insert_with(|| frontend.build_resolved_symbols(&check_out.topo_order))
+            };
             let mut rebuilt: Vec<Option<NativeModuleArtifact>> = vec![None; mod_count];
             match compile_dirty_module_native_artifacts(
                 frontend,
                 &check_out.topo_order,
                 &all_modules,
-                &typed_skeleton,
+                typed_skeleton,
                 overflow_checks,
                 &mir_us,
                 &codegen_us,
@@ -4076,9 +4206,9 @@ fn try_compile_incremental_native_with_frontend(
         Err(e) => return Err(vec![e]),
     }
 
-    // Persist full-binary cache via hard_link (fallback to copy) and save query-cache.bin if dirty
+    // Persist full-binary cache via hard_link (fallback to copy) and save dirty query shards
     if std::fs::create_dir_all(cache_dir).is_ok() {
-        let _ = link_or_copy_binary(out_path, cached_bin);
+        let wrote_bin = link_or_copy_binary(out_path, cached_bin).is_ok();
         let _ = frontend.save_to_dir(cache_dir);
         let mut protected: Vec<PathBuf> =
             Vec::with_capacity(all_modules.len() + spec_art_paths.len() + 1);
@@ -4087,7 +4217,12 @@ fn try_compile_incremental_native_with_frontend(
             protected.push(p.clone());
         }
         protected.extend(spec_art_paths.iter().cloned());
-        prune_cache_dir_with_env(cache_dir, &protected);
+        prune_cache_dir_budgeted(
+            cache_dir,
+            &protected,
+            modules_recompiled > 0 || wrote_bin,
+            frontend.current_revision().0,
+        );
     }
 
     let timings = PhaseTimings {
@@ -4374,19 +4509,28 @@ fn try_compile_incremental_cranelift(
         }
     }
 
-    let mut typed_skeleton_opt: Option<ichor_typeck::TypedProgram> = None;
+    let mut fallback_typed_skeleton: Option<ichor_typeck::TypedProgram> = None;
     let mut external_fns_opt: Option<Vec<ExternalFnSig>> = None;
     let mut lowered_by_mod: HashMap<ModuleId, Arc<LoweredModuleCodegen>> = HashMap::new();
 
     if !dirty_modules.is_empty() {
-        let typed_skeleton = frontend.build_resolved_symbols(&check_out.topo_order);
-        let external_fns = external_fn_sigs_from_typed(&typed_skeleton);
+        let symbols_cover_dirty = check_out.resolved_symbols.is_some()
+            && dirty_modules
+                .iter()
+                .all(|(mid, _)| check_out.resolved_symbols_modules.contains(mid));
+        let typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_dirty {
+            &check_out.resolved_symbols.as_ref().unwrap().typed
+        } else {
+            fallback_typed_skeleton = Some(frontend.build_resolved_symbols(&check_out.topo_order));
+            fallback_typed_skeleton.as_ref().unwrap()
+        };
+        let external_fns = external_fn_sigs_from_typed(typed_skeleton);
 
         let Some(lowered_map) = compile_dirty_module_objects(
             frontend,
             &check_out.topo_order,
             &dirty_modules,
-            &typed_skeleton,
+            typed_skeleton,
             &external_fns,
             options.opt_level,
             overflow_checks,
@@ -4400,7 +4544,6 @@ fn try_compile_incremental_cranelift(
         };
         lowered_by_mod.extend(lowered_map);
 
-        typed_skeleton_opt = Some(typed_skeleton);
         external_fns_opt = Some(external_fns);
     }
 
@@ -4411,7 +4554,11 @@ fn try_compile_incremental_cranelift(
             spec_owners.entry(spec_name).or_insert(mid);
         }
     }
-    let tmpl_fp = frontend.project_generic_templates_fingerprint(&check_out.topo_order);
+    let tmpl_fp = if spec_owners.is_empty() {
+        Fingerprint::ZERO
+    } else {
+        frontend.project_generic_templates_fingerprint(&check_out.topo_order)
+    };
     let mut spec_obj_paths: Vec<PathBuf> = Vec::with_capacity(spec_owners.len());
 
     for (spec_fn_name, owner_mid) in &spec_owners {
@@ -4562,15 +4709,21 @@ fn try_compile_incremental_cranelift(
             for p in &cached_obj_paths {
                 let _ = std::fs::remove_file(p);
             }
-            let typed_skeleton = typed_skeleton_opt
-                .unwrap_or_else(|| frontend.build_resolved_symbols(&check_out.topo_order));
+            let symbols_cover_all = check_out.resolved_symbols.is_some()
+                && check_out.resolved_symbols_modules.len() == check_out.topo_order.len();
+            let typed_skeleton: &ichor_typeck::TypedProgram = if symbols_cover_all {
+                &check_out.resolved_symbols.as_ref().unwrap().typed
+            } else {
+                fallback_typed_skeleton
+                    .get_or_insert_with(|| frontend.build_resolved_symbols(&check_out.topo_order))
+            };
             let external_fns =
-                external_fns_opt.unwrap_or_else(|| external_fn_sigs_from_typed(&typed_skeleton));
+                external_fns_opt.unwrap_or_else(|| external_fn_sigs_from_typed(typed_skeleton));
             if compile_dirty_module_objects(
                 frontend,
                 &check_out.topo_order,
                 &all_modules,
-                &typed_skeleton,
+                typed_skeleton,
                 &external_fns,
                 options.opt_level,
                 overflow_checks,
@@ -4601,14 +4754,19 @@ fn try_compile_incremental_cranelift(
         Err(e) => return Err(vec![e]),
     };
 
-    // Persist full-binary cache via hard_link (fallback to copy) and save query-cache.bin if dirty
+    // Persist full-binary cache via hard_link (fallback to copy) and save dirty query shards
     if std::fs::create_dir_all(cache_dir).is_ok() {
-        let _ = link_or_copy_binary(out_path, cached_bin);
+        let wrote_bin = link_or_copy_binary(out_path, cached_bin).is_ok();
         let _ = frontend.save_to_dir(cache_dir);
         let mut protected: Vec<PathBuf> = Vec::with_capacity(all_obj_paths.len() + 1);
         protected.push(cached_bin.to_path_buf());
         protected.extend(all_obj_paths.iter().cloned());
-        prune_cache_dir_with_env(cache_dir, &protected);
+        prune_cache_dir_budgeted(
+            cache_dir,
+            &protected,
+            modules_recompiled > 0 || wrote_bin,
+            frontend.current_revision().0,
+        );
     }
 
     let timings = PhaseTimings {
@@ -4990,4 +5148,62 @@ fn resolve_effective_linker_override(
         }
     }
     None
+}
+#[cfg(test)]
+mod cache_unit_tests {
+    use super::*;
+
+    #[test]
+    fn touch_cache_file_skips_fresh_and_updates_stale_mtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "ichor_touch_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fresh_file = dir.join("fresh.nat");
+        let stale_file = dir.join("stale.nat");
+        std::fs::write(&fresh_file, b"fresh").unwrap();
+        std::fs::write(&stale_file, b"stale").unwrap();
+
+        let now = SystemTime::now();
+        // Set fresh_file mtime to 10s ago (< 60s threshold)
+        let fresh_target = now - std::time::Duration::from_secs(10);
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fresh_file)
+                .unwrap();
+            f.set_modified(fresh_target).unwrap();
+        }
+        let fresh_before = std::fs::metadata(&fresh_file).unwrap().modified().unwrap();
+        touch_cache_file(&fresh_file);
+        let fresh_after = std::fs::metadata(&fresh_file).unwrap().modified().unwrap();
+        assert_eq!(
+            fresh_before, fresh_after,
+            "fresh cache file (< 60s old) must not have its mtime updated"
+        );
+
+        // Set stale_file mtime to 120s ago (> 60s threshold)
+        let stale_target = now - std::time::Duration::from_secs(120);
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&stale_file)
+                .unwrap();
+            f.set_modified(stale_target).unwrap();
+        }
+        let stale_before = std::fs::metadata(&stale_file).unwrap().modified().unwrap();
+        touch_cache_file(&stale_file);
+        let stale_after = std::fs::metadata(&stale_file).unwrap().modified().unwrap();
+        assert!(
+            stale_after > stale_before,
+            "stale cache file (> 60s old) must have its mtime refreshed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

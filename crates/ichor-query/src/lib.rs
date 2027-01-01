@@ -4,10 +4,13 @@ pub mod fingerprint;
 pub mod pipeline;
 
 pub use cache::{
-    decode_disk_cache, load_disk_cache, save_disk_cache, CacheLoadError, CachedCapabilitySummary,
-    CachedConstSig, CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig,
-    CachedTraitMethodSig, CachedTraitSig, DiskCacheData, CACHE_FILENAME, CACHE_FORMAT_VERSION,
-    CACHE_MAGIC,
+    decode_disk_cache, decode_module_shard, decode_query_index, load_disk_cache,
+    load_module_shard, load_query_index, module_shard_path, save_disk_cache, save_module_shard,
+    save_query_index, CacheLoadError, CachedCapabilitySummary, CachedConstSig, CachedFileMeta,
+    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
+    CachedTraitSig, DiskCacheData, ModuleShardData, ModuleShardSummary, QueryIndexData,
+    CACHE_FILENAME, CACHE_FORMAT_VERSION, CACHE_INDEX_FILENAME, CACHE_MAGIC, CACHE_MODULES_DIR,
+    LEGACY_CACHE_FILENAME, MODULE_SHARD_MAGIC,
 };
 pub use engine::{MemoMeta, ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 pub use fingerprint::{
@@ -17,7 +20,7 @@ pub use fingerprint::{
 pub use pipeline::{
     check_project_incremental, default_resolve_import, FrontendCheckOptions, FrontendCheckOutput,
     FrontendTimings, ImportResolver, IncrementalFrontend, LoweredModuleCodegen,
-    ModuleGraphDiscovery, SOURCE_EXTENSION,
+    ModuleGraphDiscovery, ResolvedSymbols, SOURCE_EXTENSION,
 };
 
 #[cfg(test)]
@@ -1168,5 +1171,215 @@ mod tests {
         );
         assert_ne!(sv1, sv2);
         assert_ne!(sv1, sv3);
+    }
+
+    #[test]
+    fn sharded_single_fn_body_edit_writes_only_one_shard_and_resolves_symbols_at_most_once() {
+        let dir = temp_test_dir("sharded_single_write");
+        let cache_dir = dir.join(".ichor-cache");
+        let mod_a = dir.join("mod_a.ichor");
+        let mod_b = dir.join("mod_b.ichor");
+        let mod_c = dir.join("mod_c.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 1; }\n").unwrap();
+        std::fs::write(&mod_b, "fn fb(x: i64) -> i64 { return x + 2; }\n").unwrap();
+        std::fs::write(&mod_c, "fn fc(x: i64) -> i64 { return x + 3; }\n").unwrap();
+        std::fs::write(
+            &main_f,
+            "import mod_a;\nimport mod_b;\nimport mod_c;\nfn main() { let _ = fa(1) + fb(2) + fc(3); }\n",
+        )
+        .unwrap();
+
+        let opts = FrontendCheckOptions::default();
+
+        // Cold run: creates query-index.bin and one shard per module
+        let fe1 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out1 = fe1.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+        fe1.save_to_dir(&cache_dir).unwrap();
+
+        assert!(cache_dir.join(CACHE_INDEX_FILENAME).is_file());
+        let mod_a_id = out1.module_ids[&std::fs::canonicalize(&mod_a).unwrap()];
+        let mod_b_id = out1.module_ids[&std::fs::canonicalize(&mod_b).unwrap()];
+        let mod_c_id = out1.module_ids[&std::fs::canonicalize(&mod_c).unwrap()];
+        let main_id = out1.module_ids[&std::fs::canonicalize(&main_f).unwrap()];
+
+        // Set all shard mtimes back by 10s so we can detect which shard is rewritten
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        for mid in [mod_a_id, mod_b_id, mod_c_id, main_id] {
+            let sp = module_shard_path(&cache_dir, mid);
+            assert!(sp.is_file(), "shard for {:?} must exist", mid);
+            let f = std::fs::OpenOptions::new().write(true).open(&sp).unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        // Body-only edit to mod_a
+        std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 42; }\n").unwrap();
+
+        // Warm run from disk
+        let fe2 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out2 = fe2.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(!out2.stats.disk_cache_fallback);
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(
+            fe2.resolve_symbols_calls() <= 1,
+            "body-only edit must invoke resolve_symbols_from_signatures at most once, got {}",
+            fe2.resolve_symbols_calls()
+        );
+        fe2.save_to_dir(&cache_dir).unwrap();
+
+        // Only mod_a's shard should have been rewritten (newer mtime); others untouched
+        let mod_a_mtime = std::fs::metadata(module_shard_path(&cache_dir, mod_a_id))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            mod_a_mtime > old_time,
+            "edited module shard must be rewritten"
+        );
+        for untouched in [mod_b_id, mod_c_id, main_id] {
+            let mtime = std::fs::metadata(module_shard_path(&cache_dir, untouched))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert_eq!(
+                mtime, old_time,
+                "untouched module shard {:?} must not be rewritten on single-fn edit",
+                untouched
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_module_shard_recovers_cleanly_while_siblings_stay_green() {
+        let dir = temp_test_dir("corrupt_shard_recover");
+        let cache_dir = dir.join(".ichor-cache");
+        let mod_a = dir.join("mod_a.ichor");
+        let mod_b = dir.join("mod_b.ichor");
+        let main_f = dir.join("main.ichor");
+
+        std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 1; }\n").unwrap();
+        std::fs::write(&mod_b, "fn fb(x: i64) -> i64 { return x + 2; }\n").unwrap();
+        std::fs::write(
+            &main_f,
+            "import mod_a;\nimport mod_b;\nfn main() { let _ = fa(1) + fb(2); }\n",
+        )
+        .unwrap();
+
+        let opts = FrontendCheckOptions::default();
+        let fe1 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out1 = fe1.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty());
+        fe1.save_to_dir(&cache_dir).unwrap();
+
+        let mod_a_id = out1.module_ids[&std::fs::canonicalize(&mod_a).unwrap()];
+        let mod_b_id = out1.module_ids[&std::fs::canonicalize(&mod_b).unwrap()];
+
+        // Corrupt mod_a's shard and also edit mod_a so its shard is loaded
+        let shard_a = module_shard_path(&cache_dir, mod_a_id);
+        std::fs::write(&shard_a, b"CORRUPTED_SHARD_PAYLOAD_12345").unwrap();
+        std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 99; }\n").unwrap();
+
+        // Warm run must recover cleanly without panicking and repair shard_a
+        let fe2 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out2 = fe2.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(!out2.stats.disk_cache_fallback, "index itself is valid");
+        assert!(out2.diagnostics.is_empty(), "{:?}", out2.diagnostics);
+        assert!(
+            fe2.ensure_parsed_ast_calls() <= 1,
+            "only the corrupt/edited module should be parsed, got {}",
+            fe2.ensure_parsed_ast_calls()
+        );
+        fe2.save_to_dir(&cache_dir).unwrap();
+
+        // Verify repaired shard_a and untouched shard_b both decode cleanly
+        assert!(load_module_shard(&shard_a, "0.1.0", mod_a_id).is_ok());
+        assert!(
+            load_module_shard(&module_shard_path(&cache_dir, mod_b_id), "0.1.0", mod_b_id).is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_query_cache_bin_without_index_falls_back_cleanly() {
+        let dir = temp_test_dir("legacy_cache_fallback");
+        let cache_dir = dir.join(".ichor-cache");
+        let main_f = dir.join("main.ichor");
+        std::fs::write(&main_f, "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Write a legacy monolithic query-cache.bin with no query-index.bin
+        std::fs::write(cache_dir.join(LEGACY_CACHE_FILENAME), b"ICHRQC01legacy_bytes").unwrap();
+
+        let opts = FrontendCheckOptions::default();
+        let fe = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out = fe.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            out.stats.disk_cache_fallback,
+            "missing query-index.bin with legacy query-cache.bin must trigger clean fallback"
+        );
+
+        // Also test an index with an outdated format version (v6)
+        let mut stale_index = Vec::new();
+        stale_index.extend_from_slice(b"ICHRQC01");
+        stale_index.extend_from_slice(&6u32.to_le_bytes());
+        stale_index.extend_from_slice(&[0u8; 32]);
+        std::fs::write(cache_dir.join(CACHE_INDEX_FILENAME), &stale_index).unwrap();
+
+        let fe2 = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out2 = fe2.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            out2.stats.disk_cache_fallback,
+            "old CACHE_FORMAT_VERSION in query-index.bin must trigger clean fallback"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_overlay_bypasses_mtime_size_fast_path() {
+        let dir = temp_test_dir("overlay_bypasses_mtime");
+        let cache_dir = dir.join(".ichor-cache");
+        let main_f = dir.join("main.ichor");
+        std::fs::write(&main_f, "fn main() { let x: i64 = 1; }\n").unwrap();
+
+        // Backdate disk file mtime by 5s so the >= 1s age guard for (mtime, size) fast path is active
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&main_f)
+                .unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+
+        let opts = FrontendCheckOptions::default();
+        let fe = IncrementalFrontend::load_or_new(&cache_dir, "0.1.0");
+        let out1 = fe.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(out1.diagnostics.is_empty(), "{:?}", out1.diagnostics);
+
+        // Set an in-memory overlay with a type error while disk file's (mtime, size) is unchanged
+        fe.set_source_overlay(&main_f, "fn main() { let x: i64 = true; }\n".to_string());
+        fe.next_revision();
+        let out2 = fe.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            !out2.diagnostics.is_empty(),
+            "source overlay must bypass (mtime, size) fast path and surface diagnostics"
+        );
+
+        // Removing the overlay must restore clean diagnostics from disk
+        fe.remove_source_overlay(&main_f);
+        fe.next_revision();
+        let out3 = fe.check_project(&main_f, &default_resolve_import, &opts);
+        assert!(
+            out3.diagnostics.is_empty(),
+            "removing overlay must restore clean disk check, got {:?}",
+            out3.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

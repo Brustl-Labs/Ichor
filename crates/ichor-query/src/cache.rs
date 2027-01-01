@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ichor_ast::*;
 use ichor_span::{
@@ -11,8 +12,15 @@ use crate::engine::{MemoMeta, ModuleId, QueryKey, Revision};
 use crate::fingerprint::Fingerprint;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"ICHORQRY";
-pub const CACHE_FORMAT_VERSION: u32 = 7;
-pub const CACHE_FILENAME: &str = "query-cache.bin";
+pub const MODULE_SHARD_MAGIC: &[u8; 8] = b"ICHORMOD";
+pub const CACHE_FORMAT_VERSION: u32 = 8;
+pub const CACHE_INDEX_FILENAME: &str = "query-index.bin";
+pub const CACHE_MODULES_DIR: &str = "query-modules";
+pub const LEGACY_CACHE_FILENAME: &str = "query-cache.bin";
+pub const CACHE_FILENAME: &str = CACHE_INDEX_FILENAME;
+
+const PAYLOAD_KIND_MONOLITHIC: u8 = 0;
+const PAYLOAD_KIND_SHARDED_INDEX: u8 = 1;
 
 /// Exported function signature (without body) cached per module.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +131,96 @@ pub struct CachedModuleSignature {
     /// invalidating dependent modules when template implementations change while keeping
     /// early cutoff on whitespace/comment edits.
     pub generic_template_fingerprint: Fingerprint,
+}
+
+/// Nanosecond-precision `(mtime, size)` metadata cached per source file for fast-path
+/// unchanged detection without reading or hashing disk bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedFileMeta {
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub size: u64,
+}
+
+impl CachedFileMeta {
+    /// Extracts nanosecond-precision `(mtime, size)` from filesystem metadata.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let (mtime_secs, mtime_nanos) = match modified.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                let secs = d.as_secs() as i64;
+                let nanos = d.subsec_nanos();
+                if nanos == 0 {
+                    (-secs, 0)
+                } else {
+                    (-secs - 1, 1_000_000_000 - nanos)
+                }
+            }
+        };
+        Some(Self {
+            mtime_secs,
+            mtime_nanos,
+            size: meta.len(),
+        })
+    }
+
+    /// Reconstructs the `SystemTime` corresponding to the recorded `mtime`.
+    pub fn modified_system_time(&self) -> Option<SystemTime> {
+        if self.mtime_secs >= 0 {
+            UNIX_EPOCH.checked_add(Duration::new(self.mtime_secs as u64, self.mtime_nanos))
+        } else if self.mtime_nanos == 0 {
+            UNIX_EPOCH.checked_sub(Duration::new(self.mtime_secs.unsigned_abs(), 0))
+        } else {
+            let secs_before = (-(self.mtime_secs + 1)) as u64;
+            let nanos_before = 1_000_000_000 - self.mtime_nanos;
+            UNIX_EPOCH.checked_sub(Duration::new(secs_before, nanos_before))
+        }
+    }
+}
+
+/// Lightweight summary of a module's shard (`query-modules/<id>.bin`) stored in `query-index.bin`
+/// so green modules can skip loading their shard unless full signatures are needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModuleShardSummary {
+    pub verified_at: Revision,
+    pub has_diagnostics: bool,
+    pub query_count: u32,
+}
+
+/// Lightweight global query index persisted to `query-index.bin`.
+#[derive(Debug, Clone)]
+pub struct QueryIndexData {
+    pub compiler_version: String,
+    pub revision: Revision,
+    pub modules: Vec<(ModuleId, String)>,
+    pub module_file_meta: HashMap<ModuleId, CachedFileMeta>,
+    pub module_imports: HashMap<ModuleId, Vec<ModuleId>>,
+    pub module_has_statics: HashMap<ModuleId, bool>,
+    pub module_uses_normative: HashMap<ModuleId, bool>,
+    pub module_needs_lowering: HashMap<ModuleId, bool>,
+    pub module_has_non_cranelift_sig: HashMap<ModuleId, bool>,
+    pub module_spec_deps: HashMap<ModuleId, Vec<String>>,
+    pub module_shard_summaries: HashMap<ModuleId, ModuleShardSummary>,
+    pub index_memos: HashMap<QueryKey, MemoMeta>,
+}
+
+/// Per-module query cache shard persisted to `query-modules/<module_id>.bin`.
+#[derive(Debug, Clone)]
+pub struct ModuleShardData {
+    pub compiler_version: String,
+    pub module_id: ModuleId,
+    pub signature: Option<CachedModuleSignature>,
+    pub fn_names: Vec<String>,
+    pub memos: HashMap<QueryKey, MemoMeta>,
+}
+
+/// Returns the on-disk path for a module's shard file (`<cache_dir>/query-modules/<id>.bin`).
+pub fn module_shard_path(cache_dir: &Path, mod_id: ModuleId) -> PathBuf {
+    cache_dir
+        .join(CACHE_MODULES_DIR)
+        .join(format!("{}.bin", mod_id.0))
 }
 
 /// Complete serialized snapshot of the incremental query database on disk.
@@ -1715,30 +1813,8 @@ impl<'a> BinReader<'a> {
     }
 }
 
-/// Serializes the query database and writes it atomically to `path`.
-pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create cache dir `{}`: {}", parent.display(), e))?;
-    }
-
-    let mut w = BinWriter::new();
-    w.buf.extend_from_slice(CACHE_MAGIC);
-    w.write_u32(CACHE_FORMAT_VERSION);
-    w.write_str(&data.compiler_version);
-    w.write_u64(data.revision.0);
-
-    // Modules table (sorted by ModuleId for deterministic cache output)
-    let mut mods = data.modules.clone();
-    mods.sort_by_key(|(id, _)| *id);
-    w.write_u32(mods.len() as u32);
-    for (id, p) in &mods {
-        w.write_u32(id.0);
-        w.write_str(p);
-    }
-
-    // Memos (sorted by QueryKey)
-    let mut memos: Vec<(&QueryKey, &MemoMeta)> = data.memos.iter().collect();
+fn write_memos(w: &mut BinWriter, memos_map: &HashMap<QueryKey, MemoMeta>) {
+    let mut memos: Vec<(&QueryKey, &MemoMeta)> = memos_map.iter().collect();
     memos.sort_by_key(|(a, _)| *a);
     w.write_u32(memos.len() as u32);
     for (k, m) in memos {
@@ -1756,6 +1832,469 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
         }
         w.write_usize(m.extra_span_start);
     }
+}
+
+fn read_memos(r: &mut BinReader<'_>) -> Result<HashMap<QueryKey, MemoMeta>, CacheLoadError> {
+    let memo_count = r.read_u32()? as usize;
+    let mut memos = HashMap::with_capacity(memo_count.min(65536));
+    for _ in 0..memo_count {
+        let key = r.read_query_key()?;
+        let fp_bytes: [u8; 16] = r.read_exact(16)?.try_into().unwrap();
+        let value_fingerprint = Fingerprint::from_le_bytes(fp_bytes);
+        let verified_at = Revision(r.read_u64()?);
+        let changed_at = Revision(r.read_u64()?);
+        let dep_count = r.read_u32()? as usize;
+        let mut dependencies = Vec::with_capacity(dep_count.min(4096));
+        for _ in 0..dep_count {
+            dependencies.push(r.read_query_key()?);
+        }
+        let diag_count = r.read_u32()? as usize;
+        let mut diagnostics = Vec::with_capacity(diag_count.min(4096));
+        for _ in 0..diag_count {
+            diagnostics.push(r.read_diagnostic()?);
+        }
+        let extra_span_start = r.read_usize()?;
+        memos.insert(
+            key,
+            MemoMeta {
+                value_fingerprint,
+                verified_at,
+                changed_at,
+                dependencies,
+                diagnostics,
+                extra_span_start,
+            },
+        );
+    }
+    Ok(memos)
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create cache dir `{}`: {}", parent.display(), e))?;
+    }
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.bin");
+    let tmp_path = path.with_file_name(format!(".{}.{}.{}.tmp", file_name, pid, tid));
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("failed to write temp cache `{}`: {}", tmp_path.display(), e))?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to commit cache `{}`: {}", path.display(), e));
+    }
+    Ok(())
+}
+
+/// Serializes the lightweight global query index and writes it atomically to `path` (`query-index.bin`).
+pub fn save_query_index(path: &Path, data: &QueryIndexData) -> Result<(), String> {
+    let mut w = BinWriter::new();
+    w.buf.extend_from_slice(CACHE_MAGIC);
+    w.write_u32(CACHE_FORMAT_VERSION);
+    w.write_str(&data.compiler_version);
+    w.write_u8(PAYLOAD_KIND_SHARDED_INDEX);
+    w.write_u64(data.revision.0);
+
+    // Modules table (sorted by ModuleId for deterministic output)
+    let mut mods = data.modules.clone();
+    mods.sort_by_key(|(id, _)| *id);
+    w.write_u32(mods.len() as u32);
+    for (id, p) in &mods {
+        w.write_u32(id.0);
+        w.write_str(p);
+    }
+
+    // Per-module (mtime, size) metadata
+    let mut metas: Vec<(&ModuleId, &CachedFileMeta)> = data.module_file_meta.iter().collect();
+    metas.sort_by_key(|(id, _)| **id);
+    w.write_u32(metas.len() as u32);
+    for (id, fm) in metas {
+        w.write_u32(id.0);
+        w.write_i64(fm.mtime_secs);
+        w.write_u32(fm.mtime_nanos);
+        w.write_u64(fm.size);
+    }
+
+    // Module imports
+    let mut imports: Vec<(&ModuleId, &Vec<ModuleId>)> = data.module_imports.iter().collect();
+    imports.sort_by_key(|(id, _)| **id);
+    w.write_u32(imports.len() as u32);
+    for (m, deps) in imports {
+        w.write_u32(m.0);
+        w.write_u32(deps.len() as u32);
+        for dep in deps {
+            w.write_u32(dep.0);
+        }
+    }
+
+    // Per-module boolean flags
+    let write_bool_map = |w: &mut BinWriter, map: &HashMap<ModuleId, bool>| {
+        let mut entries: Vec<(&ModuleId, &bool)> = map.iter().collect();
+        entries.sort_by_key(|(id, _)| **id);
+        w.write_u32(entries.len() as u32);
+        for (m, flag) in entries {
+            w.write_u32(m.0);
+            w.write_bool(*flag);
+        }
+    };
+    write_bool_map(&mut w, &data.module_has_statics);
+    write_bool_map(&mut w, &data.module_uses_normative);
+    write_bool_map(&mut w, &data.module_needs_lowering);
+    write_bool_map(&mut w, &data.module_has_non_cranelift_sig);
+
+    // Per-module shard summaries
+    let mut summaries: Vec<(&ModuleId, &ModuleShardSummary)> =
+        data.module_shard_summaries.iter().collect();
+    summaries.sort_by_key(|(id, _)| **id);
+    w.write_u32(summaries.len() as u32);
+    for (m, s) in summaries {
+        w.write_u32(m.0);
+        w.write_u64(s.verified_at.0);
+        w.write_bool(s.has_diagnostics);
+        w.write_u32(s.query_count);
+    }
+
+    // Module specialization dependencies
+    let mut spec_deps: Vec<(&ModuleId, &Vec<String>)> = data.module_spec_deps.iter().collect();
+    spec_deps.sort_by_key(|(id, _)| **id);
+    w.write_u32(spec_deps.len() as u32);
+    for (m, specs) in spec_deps {
+        w.write_u32(m.0);
+        w.write_u32(specs.len() as u32);
+        for s in specs {
+            w.write_str(s);
+        }
+    }
+
+    // Index-level memos (non-shard memos)
+    write_memos(&mut w, &data.index_memos);
+
+    let checksum = fnv1a_64(&w.buf);
+    w.write_u64(checksum);
+    write_atomic_bytes(path, &w.buf)
+}
+
+/// Loads and validates `query-index.bin`, returning a typed error (never panicking).
+pub fn load_query_index(
+    path: &Path,
+    expected_compiler_version: &str,
+) -> Result<QueryIndexData, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_query_index(&bytes, expected_compiler_version)
+}
+
+fn decode_query_index_body(
+    r: &mut BinReader<'_>,
+    compiler_version: String,
+    payload_len: usize,
+) -> Result<QueryIndexData, CacheLoadError> {
+    let revision = Revision(r.read_u64()?);
+
+    let mod_count = r.read_u32()? as usize;
+    let mut modules = Vec::with_capacity(mod_count.min(4096));
+    for _ in 0..mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let p = r.read_str()?;
+        modules.push((id, p));
+    }
+
+    let meta_count = r.read_u32()? as usize;
+    let mut module_file_meta = HashMap::with_capacity(meta_count.min(4096));
+    for _ in 0..meta_count {
+        let id = ModuleId(r.read_u32()?);
+        let mtime_secs = r.read_i64()?;
+        let mtime_nanos = r.read_u32()?;
+        let size = r.read_u64()?;
+        module_file_meta.insert(
+            id,
+            CachedFileMeta {
+                mtime_secs,
+                mtime_nanos,
+                size,
+            },
+        );
+    }
+
+    let imp_count = r.read_u32()? as usize;
+    let mut module_imports = HashMap::with_capacity(imp_count.min(4096));
+    for _ in 0..imp_count {
+        let id = ModuleId(r.read_u32()?);
+        let dep_count = r.read_u32()? as usize;
+        let mut deps = Vec::with_capacity(dep_count.min(1024));
+        for _ in 0..dep_count {
+            deps.push(ModuleId(r.read_u32()?));
+        }
+        module_imports.insert(id, deps);
+    }
+
+    let read_bool_map = |r: &mut BinReader<'_>| -> Result<HashMap<ModuleId, bool>, CacheLoadError> {
+        let count = r.read_u32()? as usize;
+        let mut map = HashMap::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let id = ModuleId(r.read_u32()?);
+            let flag = r.read_bool()?;
+            map.insert(id, flag);
+        }
+        Ok(map)
+    };
+
+    let module_has_statics = read_bool_map(r)?;
+    let module_uses_normative = read_bool_map(r)?;
+    let module_needs_lowering = read_bool_map(r)?;
+    let module_has_non_cranelift_sig = read_bool_map(r)?;
+
+    let sum_count = r.read_u32()? as usize;
+    let mut module_shard_summaries = HashMap::with_capacity(sum_count.min(4096));
+    for _ in 0..sum_count {
+        let id = ModuleId(r.read_u32()?);
+        let verified_at = Revision(r.read_u64()?);
+        let has_diagnostics = r.read_bool()?;
+        let query_count = r.read_u32()?;
+        module_shard_summaries.insert(
+            id,
+            ModuleShardSummary {
+                verified_at,
+                has_diagnostics,
+                query_count,
+            },
+        );
+    }
+
+    let spec_mod_count = r.read_u32()? as usize;
+    let mut module_spec_deps = HashMap::with_capacity(spec_mod_count.min(4096));
+    for _ in 0..spec_mod_count {
+        let id = ModuleId(r.read_u32()?);
+        let scount = r.read_u32()? as usize;
+        let mut specs = Vec::with_capacity(scount.min(4096));
+        for _ in 0..scount {
+            specs.push(r.read_str()?);
+        }
+        module_spec_deps.insert(id, specs);
+    }
+
+    let index_memos = read_memos(r)?;
+
+    if r.pos != payload_len {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in query index payload".into(),
+        ));
+    }
+
+    Ok(QueryIndexData {
+        compiler_version,
+        revision,
+        modules,
+        module_file_meta,
+        module_imports,
+        module_has_statics,
+        module_uses_normative,
+        module_needs_lowering,
+        module_has_non_cranelift_sig,
+        module_spec_deps,
+        module_shard_summaries,
+        index_memos,
+    })
+}
+
+/// Decodes and validates a `query-index.bin` payload in memory.
+pub fn decode_query_index(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+) -> Result<QueryIndexData, CacheLoadError> {
+    if bytes.len() < CACHE_MAGIC.len() + 4 + 8 {
+        return Err(CacheLoadError::CorruptData("cache file too short".into()));
+    }
+    let payload_len = bytes.len() - 8;
+    let expected_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    let actual_checksum = fnv1a_64(&bytes[..payload_len]);
+    if expected_checksum != actual_checksum {
+        return Err(CacheLoadError::ChecksumMismatch);
+    }
+
+    let mut r = BinReader::new(&bytes[..payload_len]);
+    let magic = r.read_exact(CACHE_MAGIC.len())?;
+    if magic != CACHE_MAGIC {
+        return Err(CacheLoadError::InvalidMagic);
+    }
+    let fmt_ver = r.read_u32()?;
+    if fmt_ver != CACHE_FORMAT_VERSION {
+        return Err(CacheLoadError::FormatVersionMismatch {
+            expected: CACHE_FORMAT_VERSION,
+            found: fmt_ver,
+        });
+    }
+    let compiler_version = r.read_str()?;
+    if compiler_version != expected_compiler_version {
+        return Err(CacheLoadError::CompilerVersionMismatch {
+            expected: expected_compiler_version.to_string(),
+            found: compiler_version,
+        });
+    }
+    let kind = r.read_u8()?;
+    if kind != PAYLOAD_KIND_SHARDED_INDEX {
+        return Err(CacheLoadError::CorruptData(format!(
+            "expected sharded index payload kind {}, found {}",
+            PAYLOAD_KIND_SHARDED_INDEX, kind
+        )));
+    }
+    decode_query_index_body(&mut r, compiler_version, payload_len)
+}
+
+/// Serializes a single module's shard (`query-modules/<id>.bin`) and writes it atomically.
+pub fn save_module_shard(path: &Path, data: &ModuleShardData) -> Result<(), String> {
+    let mut w = BinWriter::new();
+    w.buf.extend_from_slice(MODULE_SHARD_MAGIC);
+    w.write_u32(CACHE_FORMAT_VERSION);
+    w.write_str(&data.compiler_version);
+    w.write_u32(data.module_id.0);
+
+    match &data.signature {
+        Some(sig) => {
+            w.write_u8(1);
+            w.write_module_signature(sig);
+        }
+        None => w.write_u8(0),
+    }
+
+    w.write_u32(data.fn_names.len() as u32);
+    for name in &data.fn_names {
+        w.write_str(name);
+    }
+
+    write_memos(&mut w, &data.memos);
+
+    let checksum = fnv1a_64(&w.buf);
+    w.write_u64(checksum);
+    write_atomic_bytes(path, &w.buf)
+}
+
+/// Loads and validates a single module's shard (`query-modules/<id>.bin`).
+pub fn load_module_shard(
+    path: &Path,
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<ModuleShardData, CacheLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    decode_module_shard(&bytes, expected_compiler_version, expected_module_id)
+}
+
+/// Decodes and validates a single module shard payload in memory.
+pub fn decode_module_shard(
+    bytes: &[u8],
+    expected_compiler_version: &str,
+    expected_module_id: ModuleId,
+) -> Result<ModuleShardData, CacheLoadError> {
+    if bytes.len() < MODULE_SHARD_MAGIC.len() + 4 + 8 {
+        return Err(CacheLoadError::CorruptData("module shard too short".into()));
+    }
+    let payload_len = bytes.len() - 8;
+    let expected_checksum = u64::from_le_bytes(bytes[payload_len..].try_into().unwrap());
+    let actual_checksum = fnv1a_64(&bytes[..payload_len]);
+    if expected_checksum != actual_checksum {
+        return Err(CacheLoadError::ChecksumMismatch);
+    }
+
+    let mut r = BinReader::new(&bytes[..payload_len]);
+    let magic = r.read_exact(MODULE_SHARD_MAGIC.len())?;
+    if magic != MODULE_SHARD_MAGIC {
+        return Err(CacheLoadError::InvalidMagic);
+    }
+    let fmt_ver = r.read_u32()?;
+    if fmt_ver != CACHE_FORMAT_VERSION {
+        return Err(CacheLoadError::FormatVersionMismatch {
+            expected: CACHE_FORMAT_VERSION,
+            found: fmt_ver,
+        });
+    }
+    let compiler_version = r.read_str()?;
+    if compiler_version != expected_compiler_version {
+        return Err(CacheLoadError::CompilerVersionMismatch {
+            expected: expected_compiler_version.to_string(),
+            found: compiler_version,
+        });
+    }
+    let module_id = ModuleId(r.read_u32()?);
+    if module_id != expected_module_id {
+        return Err(CacheLoadError::CorruptData(format!(
+            "module shard id mismatch: expected {}, found {}",
+            expected_module_id.0, module_id.0
+        )));
+    }
+
+    let has_sig = r.read_u8()?;
+    let signature = match has_sig {
+        0 => None,
+        1 => Some(r.read_module_signature()?),
+        other => {
+            return Err(CacheLoadError::CorruptData(format!(
+                "invalid shard signature tag {}",
+                other
+            )))
+        }
+    };
+
+    let fn_count = r.read_u32()? as usize;
+    let mut fn_names = Vec::with_capacity(fn_count.min(16384));
+    for _ in 0..fn_count {
+        fn_names.push(r.read_str()?);
+    }
+
+    let memos = read_memos(&mut r)?;
+
+    if r.pos != payload_len {
+        return Err(CacheLoadError::CorruptData(
+            "trailing unconsumed bytes in module shard payload".into(),
+        ));
+    }
+
+    Ok(ModuleShardData {
+        compiler_version,
+        module_id,
+        signature,
+        fn_names,
+        memos,
+    })
+}
+
+/// Serializes the query database and writes it atomically to `path`.
+pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> {
+    let mut w = BinWriter::new();
+    w.buf.extend_from_slice(CACHE_MAGIC);
+    w.write_u32(CACHE_FORMAT_VERSION);
+    w.write_str(&data.compiler_version);
+    w.write_u8(PAYLOAD_KIND_MONOLITHIC);
+    w.write_u64(data.revision.0);
+
+    // Modules table (sorted by ModuleId for deterministic cache output)
+    let mut mods = data.modules.clone();
+    mods.sort_by_key(|(id, _)| *id);
+    w.write_u32(mods.len() as u32);
+    for (id, p) in &mods {
+        w.write_u32(id.0);
+        w.write_str(p);
+    }
+
+    // Memos (sorted by QueryKey)
+    write_memos(&mut w, &data.memos);
 
     // Module imports
     let mut imports: Vec<(&ModuleId, &Vec<ModuleId>)> = data.module_imports.iter().collect();
@@ -1824,26 +2363,41 @@ pub fn save_disk_cache(path: &Path, data: &DiskCacheData) -> Result<(), String> 
     let checksum = fnv1a_64(&w.buf);
     w.write_u64(checksum);
 
-    // Atomic write via temp file + rename
-    let tmp_path = path.with_extension(format!("bin.tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, &w.buf)
-        .map_err(|e| format!("failed to write temp cache `{}`: {}", tmp_path.display(), e))?;
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to commit cache `{}`: {}", path.display(), e))?;
-    Ok(())
+    write_atomic_bytes(path, &w.buf)
 }
 
-/// Loads and validates a disk query cache, returning a typed error (never panicking)
+/// Loads and validates a disk query cache (either sharded `query-index.bin` + `query-modules/`
+/// or standalone monolithic snapshot), returning a typed error (never panicking)
 /// if the cache is missing, corrupt, truncated, or from a different compiler version.
 pub fn load_disk_cache(
     path: &Path,
     expected_compiler_version: &str,
 ) -> Result<DiskCacheData, CacheLoadError> {
-    if !path.is_file() {
-        return Err(CacheLoadError::NotFound);
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CacheLoadError::NotFound
+        } else {
+            CacheLoadError::Io(e.to_string())
+        }
+    })?;
+    let mut data = decode_disk_cache(&bytes, expected_compiler_version)?;
+    // If this was a sharded query-index.bin, hydrate module shards from sibling `query-modules/`.
+    if let Some(cache_dir) = path.parent() {
+        let modules_dir = cache_dir.join(CACHE_MODULES_DIR);
+        if modules_dir.is_dir() && data.module_signatures.is_empty() && !data.modules.is_empty() {
+            for &(mid, _) in &data.modules {
+                let sp = module_shard_path(cache_dir, mid);
+                if let Ok(shard) = load_module_shard(&sp, expected_compiler_version, mid) {
+                    if let Some(sig) = shard.signature {
+                        data.module_signatures.insert(mid, sig);
+                    }
+                    data.module_fn_names.insert(mid, shard.fn_names);
+                    data.memos.extend(shard.memos);
+                }
+            }
+        }
     }
-    let bytes = std::fs::read(path).map_err(|e| CacheLoadError::Io(e.to_string()))?;
-    decode_disk_cache(&bytes, expected_compiler_version)
+    Ok(data)
 }
 
 /// Decodes and validates a binary query cache payload in memory without touching the filesystem.
@@ -1884,6 +2438,29 @@ pub fn decode_disk_cache(
         });
     }
 
+    let kind = r.read_u8()?;
+    if kind == PAYLOAD_KIND_SHARDED_INDEX {
+        let idx = decode_query_index_body(&mut r, compiler_version, payload_len)?;
+        return Ok(DiskCacheData {
+            compiler_version: idx.compiler_version,
+            revision: idx.revision,
+            modules: idx.modules,
+            memos: idx.index_memos,
+            module_imports: idx.module_imports,
+            module_signatures: HashMap::new(),
+            module_fn_names: HashMap::new(),
+            module_has_statics: idx.module_has_statics,
+            module_uses_normative: idx.module_uses_normative,
+            module_spec_deps: idx.module_spec_deps,
+        });
+    }
+    if kind != PAYLOAD_KIND_MONOLITHIC {
+        return Err(CacheLoadError::CorruptData(format!(
+            "invalid cache payload kind {}",
+            kind
+        )));
+    }
+
     let revision = Revision(r.read_u64()?);
 
     let mod_count = r.read_u32()? as usize;
@@ -1894,37 +2471,7 @@ pub fn decode_disk_cache(
         modules.push((id, p));
     }
 
-    let memo_count = r.read_u32()? as usize;
-    let mut memos = HashMap::with_capacity(memo_count.min(65536));
-    for _ in 0..memo_count {
-        let key = r.read_query_key()?;
-        let fp_bytes: [u8; 16] = r.read_exact(16)?.try_into().unwrap();
-        let value_fingerprint = Fingerprint::from_le_bytes(fp_bytes);
-        let verified_at = Revision(r.read_u64()?);
-        let changed_at = Revision(r.read_u64()?);
-        let dep_count = r.read_u32()? as usize;
-        let mut dependencies = Vec::with_capacity(dep_count.min(4096));
-        for _ in 0..dep_count {
-            dependencies.push(r.read_query_key()?);
-        }
-        let diag_count = r.read_u32()? as usize;
-        let mut diagnostics = Vec::with_capacity(diag_count.min(4096));
-        for _ in 0..diag_count {
-            diagnostics.push(r.read_diagnostic()?);
-        }
-        let extra_span_start = r.read_usize()?;
-        memos.insert(
-            key,
-            MemoMeta {
-                value_fingerprint,
-                verified_at,
-                changed_at,
-                dependencies,
-                diagnostics,
-                extra_span_start,
-            },
-        );
-    }
+    let memos = read_memos(&mut r)?;
 
     let imp_count = r.read_u32()? as usize;
     let mut module_imports = HashMap::with_capacity(imp_count.min(4096));

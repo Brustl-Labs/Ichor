@@ -62,6 +62,39 @@ pub enum QueryKey {
     TypecheckLoweredModule(ModuleId),
 }
 
+impl QueryKey {
+    /// Returns the `ModuleId` associated with this query key.
+    #[inline]
+    pub fn module_id(&self) -> ModuleId {
+        match *self {
+            QueryKey::FileSource(m)
+            | QueryKey::LexModule(m)
+            | QueryKey::ParseModule(m)
+            | QueryKey::ModuleImports(m)
+            | QueryKey::ModuleSignature(m)
+            | QueryKey::NameResolution(m)
+            | QueryKey::ModuleNameResolution(m)
+            | QueryKey::FnBodyAst(m, _)
+            | QueryKey::TypecheckFnBody(m, _)
+            | QueryKey::TypecheckModuleStatics(m)
+            | QueryKey::TypecheckLoweredModule(m) => m,
+        }
+    }
+
+    /// Returns `true` if this query memo is persisted inside per-module shard files
+    /// (`query-modules/<id>.bin`) rather than the global `query-index.bin`.
+    #[inline]
+    pub fn is_shard_query(&self) -> bool {
+        matches!(
+            self,
+            QueryKey::FnBodyAst(_, _)
+                | QueryKey::TypecheckFnBody(_, _)
+                | QueryKey::TypecheckModuleStatics(_)
+                | QueryKey::TypecheckLoweredModule(_)
+        )
+    }
+}
+
 /// Memoized metadata for a single query in the red-green dependency graph.
 #[derive(Debug, Clone)]
 pub struct MemoMeta {
@@ -286,6 +319,57 @@ impl QueryRuntime {
             all.extend(guard.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         all
+    }
+
+    /// Snapshots only index-level (non-shard) query memos for `query-index.bin`.
+    pub fn snapshot_index_memos(&self) -> HashMap<QueryKey, MemoMeta> {
+        let mut out = HashMap::new();
+        for shard in &self.memos {
+            let guard = shard.read().unwrap();
+            for (k, v) in guard.iter() {
+                if !k.is_shard_query() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshots only shard-level query memos belonging to `mod_id` for `query-modules/<id>.bin`.
+    pub fn snapshot_module_shard_memos(&self, mod_id: ModuleId) -> HashMap<QueryKey, MemoMeta> {
+        let mut out = HashMap::new();
+        for shard in &self.memos {
+            let guard = shard.read().unwrap();
+            for (k, v) in guard.iter() {
+                if k.is_shard_query() && k.module_id() == mod_id {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Inserts memos hydrated from a lazily loaded module shard without marking the runtime dirty.
+    pub fn insert_loaded_memos(&self, memos: HashMap<QueryKey, MemoMeta>) {
+        for (k, v) in memos {
+            let h = query_key_hash(&k);
+            self.memo_shard(h).write().unwrap().entry(k).or_insert(v);
+        }
+    }
+
+    /// Removes all shard-level memos for `mod_id` (used when recovering from a corrupt shard).
+    pub fn remove_module_shard_memos(&self, mod_id: ModuleId) {
+        for shard in &self.memos {
+            let mut guard = shard.write().unwrap();
+            guard.retain(|k, _| !(k.is_shard_query() && k.module_id() == mod_id));
+        }
+    }
+
+    /// Records `count` additional green query hits (used by module-level green shortcuts).
+    pub fn add_green_hits(&self, count: usize) {
+        if count > 0 {
+            self.stats.green_hits.fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     pub fn snapshot_stats(&self) -> QueryStats {

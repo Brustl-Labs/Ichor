@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use ichor_ast::*;
 use ichor_span::{Diagnostic, DiagnosticCollector, Span, DEFAULT_MAX_ERRORS_PER_FILE};
@@ -13,9 +13,11 @@ use ichor_typeck::{
 };
 
 use crate::cache::{
-    load_disk_cache, save_disk_cache, CacheLoadError, CachedCapabilitySummary, CachedConstSig,
-    CachedFnSig, CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig,
-    CachedTraitSig, DiskCacheData, CACHE_FILENAME,
+    load_module_shard, load_query_index, module_shard_path, save_module_shard, save_query_index,
+    CacheLoadError, CachedCapabilitySummary, CachedConstSig, CachedFileMeta, CachedFnSig,
+    CachedImplSig, CachedModuleSignature, CachedStaticSig, CachedTraitMethodSig, CachedTraitSig,
+    ModuleShardData, ModuleShardSummary, QueryIndexData, CACHE_INDEX_FILENAME,
+    LEGACY_CACHE_FILENAME,
 };
 use crate::engine::{ModuleId, QueryCycleError, QueryKey, QueryRuntime, QueryStats, Revision};
 use crate::fingerprint::{
@@ -73,6 +75,11 @@ pub struct FrontendCheckOutput {
     pub topo_order: Vec<ModuleId>,
     pub module_files: Vec<PathBuf>,
     pub module_ids: HashMap<PathBuf, ModuleId>,
+    /// Resolved cross-module symbol table built during `check_project`, if any.
+    /// Downstream drivers can reuse this directly to avoid re-running symbol resolution.
+    pub resolved_symbols: Option<Arc<ResolvedSymbols>>,
+    /// Modules included in `resolved_symbols` (closed under transitive imports).
+    pub resolved_symbols_modules: Vec<ModuleId>,
 }
 
 /// Output of incremental module graph discovery (used by LSP and frontend pipelines).
@@ -1365,10 +1372,11 @@ fn fingerprint_module_signature(sig: &CachedModuleSignature) -> Fingerprint {
 }
 
 /// Complete resolved cross-module symbol table, normative `TypeEnv`, and borrowck parameter modes.
-struct ResolvedSymbols {
-    typed: TypedProgram,
-    env: TypeEnv,
-    param_modes: HashMap<String, Vec<ParamMode>>,
+#[derive(Debug, Clone)]
+pub struct ResolvedSymbols {
+    pub typed: TypedProgram,
+    pub env: TypeEnv,
+    pub param_modes: HashMap<String, Vec<ParamMode>>,
 }
 
 fn hash_fn_sig_resolved(h: &mut Hasher128, f: &FnSig) {
@@ -2629,6 +2637,10 @@ impl<V> ShardedModuleMap<V> {
         self.shard(id).write().unwrap().insert(id, val);
     }
 
+    fn remove(&self, id: ModuleId) {
+        self.shard(id).write().unwrap().remove(&id);
+    }
+
     fn contains_key(&self, id: ModuleId) -> bool {
         self.shard(id).read().unwrap().contains_key(&id)
     }
@@ -2789,20 +2801,30 @@ fn base_type_name_for_lowering(ty: &TypeExpr) -> String {
 
 /// Stateful incremental frontend session backed by the red-green `QueryRuntime`.
 ///
-/// Can be reused in-memory across revisions OR hydrated from / persisted to a local disk cache.
+/// Can be reused in-memory across revisions OR hydrated from / persisted to a local sharded
+/// disk cache (`query-index.bin` + `query-modules/<id>.bin`).
 pub struct IncrementalFrontend {
     runtime: QueryRuntime,
     compiler_version: String,
+    cache_dir: RwLock<Option<PathBuf>>,
     path_to_id: ShardedMap<String, ModuleId>,
     id_to_path: ShardedModuleMap<String>,
     next_module_id: AtomicU64,
     // Persistent across revisions / disk cache (64-way module-ID sharded):
+    module_file_meta: ShardedModuleMap<CachedFileMeta>,
     module_imports: ShardedModuleMap<Vec<ModuleId>>,
     module_signatures: ShardedModuleMap<CachedModuleSignature>,
     module_fn_names: ShardedModuleMap<Vec<String>>,
     module_has_statics: ShardedModuleMap<bool>,
     module_uses_normative: ShardedModuleMap<bool>,
+    module_needs_lowering: ShardedModuleMap<bool>,
+    module_has_non_cranelift_sig: ShardedModuleMap<bool>,
     module_spec_deps: ShardedModuleMap<Vec<String>>,
+    module_shard_summaries: ShardedModuleMap<ModuleShardSummary>,
+    // Sharded persistence tracking:
+    loaded_shards: ShardedModuleMap<bool>,
+    dirty_shards: ShardedModuleMap<bool>,
+    index_dirty: AtomicBool,
     // External `mod name;` tracking (`target_mod_id -> mod_name`):
     mod_loaded: ShardedModuleMap<String>,
     // Ephemeral per-session parsed ASTs, lowered modules, and typechecked expression maps
@@ -2813,6 +2835,7 @@ pub struct IncrementalFrontend {
     // In-memory source overlays (e.g., unsaved editor buffers in ichor-lsp) consulted before disk:
     source_overlays: RwLock<HashMap<String, String>>,
     ensure_parsed_ast_calls: AtomicU64,
+    resolve_symbols_calls: AtomicU64,
 }
 
 impl IncrementalFrontend {
@@ -2821,30 +2844,40 @@ impl IncrementalFrontend {
         Self {
             runtime: QueryRuntime::new(Revision(1)),
             compiler_version: compiler_version.into(),
+            cache_dir: RwLock::new(None),
             path_to_id: ShardedMap::new(),
             id_to_path: ShardedModuleMap::new(),
             next_module_id: AtomicU64::new(1),
+            module_file_meta: ShardedModuleMap::new(),
             module_imports: ShardedModuleMap::new(),
             module_signatures: ShardedModuleMap::new(),
             module_fn_names: ShardedModuleMap::new(),
             module_has_statics: ShardedModuleMap::new(),
             module_uses_normative: ShardedModuleMap::new(),
+            module_needs_lowering: ShardedModuleMap::new(),
+            module_has_non_cranelift_sig: ShardedModuleMap::new(),
             module_spec_deps: ShardedModuleMap::new(),
+            module_shard_summaries: ShardedModuleMap::new(),
+            loaded_shards: ShardedModuleMap::new(),
+            dirty_shards: ShardedModuleMap::new(),
+            index_dirty: AtomicBool::new(true),
             mod_loaded: ShardedModuleMap::new(),
             parsed_asts: ShardedModuleMap::new(),
             lowered_modules: ShardedModuleMap::new(),
             fn_expr_types: ShardedMap::new(),
             source_overlays: RwLock::new(HashMap::new()),
             ensure_parsed_ast_calls: AtomicU64::new(0),
+            resolve_symbols_calls: AtomicU64::new(0),
         }
     }
 
-    /// Loads an incremental frontend session from `cache_dir/query-cache.bin`.
-    /// If the cache is missing, corrupt, or from a different compiler version, safely falls back
-    /// to a clean session without panicking.
+    /// Loads an incremental frontend session from `cache_dir/query-index.bin`.
+    /// Per-module shards (`query-modules/<id>.bin`) are loaded lazily on demand.
+    /// If the index is missing, corrupt, or from an older format/compiler version, safely falls
+    /// back to a clean session without panicking.
     pub fn load_or_new(cache_dir: &Path, compiler_version: &str) -> Self {
-        let cache_path = cache_dir.join(CACHE_FILENAME);
-        match load_disk_cache(&cache_path, compiler_version) {
+        let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        match load_query_index(&index_path, compiler_version) {
             Ok(data) => {
                 let mut path_to_id = HashMap::new();
                 let mut id_to_path = HashMap::new();
@@ -2856,32 +2889,73 @@ impl IncrementalFrontend {
                 }
                 let next_rev = data.revision.next();
                 Self {
-                    runtime: QueryRuntime::from_loaded_memos(next_rev, data.memos, true, false),
+                    runtime: QueryRuntime::from_loaded_memos(next_rev, data.index_memos, true, false),
                     compiler_version: compiler_version.to_string(),
+                    cache_dir: RwLock::new(Some(cache_dir.to_path_buf())),
                     path_to_id: ShardedMap::from_map(path_to_id),
                     id_to_path: ShardedModuleMap::from_map(id_to_path),
                     next_module_id: AtomicU64::new(max_id + 1),
+                    module_file_meta: ShardedModuleMap::from_map(data.module_file_meta),
                     module_imports: ShardedModuleMap::from_map(data.module_imports),
-                    module_signatures: ShardedModuleMap::from_map(data.module_signatures),
-                    module_fn_names: ShardedModuleMap::from_map(data.module_fn_names),
+                    module_signatures: ShardedModuleMap::new(),
+                    module_fn_names: ShardedModuleMap::new(),
                     module_has_statics: ShardedModuleMap::from_map(data.module_has_statics),
                     module_uses_normative: ShardedModuleMap::from_map(data.module_uses_normative),
+                    module_needs_lowering: ShardedModuleMap::from_map(data.module_needs_lowering),
+                    module_has_non_cranelift_sig: ShardedModuleMap::from_map(
+                        data.module_has_non_cranelift_sig,
+                    ),
                     module_spec_deps: ShardedModuleMap::from_map(data.module_spec_deps),
+                    module_shard_summaries: ShardedModuleMap::from_map(data.module_shard_summaries),
+                    loaded_shards: ShardedModuleMap::new(),
+                    dirty_shards: ShardedModuleMap::new(),
+                    index_dirty: AtomicBool::new(false),
                     mod_loaded: ShardedModuleMap::new(),
                     parsed_asts: ShardedModuleMap::new(),
                     lowered_modules: ShardedModuleMap::new(),
                     fn_expr_types: ShardedMap::new(),
                     source_overlays: RwLock::new(HashMap::new()),
                     ensure_parsed_ast_calls: AtomicU64::new(0),
+                    resolve_symbols_calls: AtomicU64::new(0),
                 }
             }
-            Err(CacheLoadError::NotFound) => Self::new(compiler_version),
+            Err(CacheLoadError::NotFound) => {
+                let fresh = Self::new(compiler_version);
+                if cache_dir.join(LEGACY_CACHE_FILENAME).is_file() {
+                    fresh.runtime.mark_disk_cache_fallback();
+                }
+                fresh
+            }
             Err(_) => {
                 let fresh = Self::new(compiler_version);
                 fresh.runtime.mark_disk_cache_fallback();
                 fresh
             }
         }
+    }
+
+    /// Returns the current query revision number.
+    pub fn current_revision(&self) -> Revision {
+        self.runtime.current_revision()
+    }
+
+    /// Returns how many times `resolve_symbols_from_signatures` was invoked in this session.
+    pub fn resolve_symbols_calls(&self) -> u64 {
+        self.resolve_symbols_calls.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if `path` currently has an in-memory source overlay registered.
+    fn has_source_overlay(&self, path: &Path) -> bool {
+        let overlays = self.source_overlays.read().unwrap();
+        if overlays.is_empty() {
+            return false;
+        }
+        let raw = path.to_string_lossy();
+        if overlays.contains_key(raw.as_ref()) {
+            return true;
+        }
+        let (_, key) = canonical_path_str(path);
+        overlays.contains_key(&key)
     }
 
     /// Registers or updates an in-memory source overlay for `path`.
@@ -2916,39 +2990,130 @@ impl IncrementalFrontend {
 
     /// Reads the source text for `path`, checking in-memory overlays before falling back to disk.
     pub fn read_source(&self, path: &Path) -> Result<String, String> {
-        let (_, key) = canonical_path_str(path);
-        let raw = path.to_string_lossy();
         {
             let overlays = self.source_overlays.read().unwrap();
-            if let Some(src) = overlays.get(&key).or_else(|| overlays.get(raw.as_ref())) {
-                return Ok(src.clone());
+            if !overlays.is_empty() {
+                let raw = path.to_string_lossy();
+                if let Some(src) = overlays.get(raw.as_ref()) {
+                    return Ok(src.clone());
+                }
+                let (_, key) = canonical_path_str(path);
+                if let Some(src) = overlays.get(&key) {
+                    return Ok(src.clone());
+                }
             }
         }
         std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read `{}`: {}", path.display(), e))
     }
 
-    /// Persists the current query dependency graph and fingerprints to `cache_dir/query-cache.bin`.
-    /// Skips writing when no query memos changed since the cache was loaded and the file already exists.
+    /// Lazily loads a module's shard (`query-modules/<id>.bin`) into memory if it has not yet
+    /// been hydrated. If the shard is missing or corrupt, transparently falls back to parsing the
+    /// module and extracting its signature, marking the shard dirty for repair on `save_to_dir`.
+    fn ensure_module_shard_loaded(&self, mod_id: ModuleId) {
+        if self.loaded_shards.contains_key(mod_id) {
+            return;
+        }
+        if self.module_signatures.contains_key(mod_id) {
+            self.loaded_shards.insert(mod_id, true);
+            return;
+        }
+        let cache_dir_opt = self.cache_dir.read().unwrap().clone();
+        if let Some(ref cache_dir) = cache_dir_opt {
+            if self.module_shard_summaries.contains_key(mod_id) {
+                let sp = module_shard_path(cache_dir, mod_id);
+                match load_module_shard(&sp, &self.compiler_version, mod_id) {
+                    Ok(shard) => {
+                        if let Some(sig) = shard.signature {
+                            self.module_signatures.insert(mod_id, sig);
+                        }
+                        self.module_fn_names.insert(mod_id, shard.fn_names);
+                        self.runtime.insert_loaded_memos(shard.memos);
+                        self.loaded_shards.insert(mod_id, true);
+                        return;
+                    }
+                    Err(_) => {
+                        // Missing or corrupt module shard: recover this module cleanly without
+                        // panicking or invalidating clean sibling modules.
+                        self.runtime.remove_module_shard_memos(mod_id);
+                        self.module_shard_summaries
+                            .insert(mod_id, ModuleShardSummary::default());
+                        if let Some(prog) = self.ensure_parsed_ast(mod_id, None, None) {
+                            let src = self
+                                .id_to_path
+                                .get_cloned(mod_id)
+                                .and_then(|p| self.read_source(Path::new(&p)).ok());
+                            let (sig, fn_names, has_statics) =
+                                extract_module_signature(&prog, src.as_deref());
+                            let non_clif = !sig.extern_fns.is_empty()
+                                || !sig.statics.is_empty()
+                                || sig.fn_sigs.iter().any(|f| f.is_async);
+                            self.module_needs_lowering
+                                .insert(mod_id, sig.needs_lowering);
+                            self.module_has_non_cranelift_sig.insert(mod_id, non_clif);
+                            self.module_uses_normative
+                                .insert(mod_id, sig.uses_normative);
+                            self.module_signatures.insert(mod_id, sig);
+                            self.module_fn_names.insert(mod_id, fn_names);
+                            self.module_has_statics.insert(mod_id, has_statics);
+                        }
+                        self.dirty_shards.insert(mod_id, true);
+                        self.index_dirty.store(true, Ordering::Relaxed);
+                        self.loaded_shards.insert(mod_id, true);
+                        return;
+                    }
+                }
+            }
+        }
+        self.loaded_shards.insert(mod_id, true);
+    }
+
+    /// Persists only dirty module shards (`query-modules/<id>.bin`) and the lightweight global
+    /// index (`query-index.bin`) atomically. Skips all disk writes when nothing changed.
     pub fn save_to_dir(&self, cache_dir: &Path) -> Result<(), String> {
-        let cache_path = cache_dir.join(CACHE_FILENAME);
-        if !self.runtime.is_dirty() && cache_path.is_file() {
+        let index_path = cache_dir.join(CACHE_INDEX_FILENAME);
+        let dirty_mod_ids = self.dirty_shards.keys();
+        if !self.runtime.is_dirty()
+            && !self.index_dirty.load(Ordering::Relaxed)
+            && dirty_mod_ids.is_empty()
+            && index_path.is_file()
+        {
             return Ok(());
         }
+
+        // Write ONLY dirty module shards; never touch or re-hash clean module shards.
+        for &mid in &dirty_mod_ids {
+            let shard_memos = self.runtime.snapshot_module_shard_memos(mid);
+            let shard = ModuleShardData {
+                compiler_version: self.compiler_version.clone(),
+                module_id: mid,
+                signature: self.module_signatures.get_cloned(mid),
+                fn_names: self.module_fn_names.get_cloned(mid).unwrap_or_default(),
+                memos: shard_memos,
+            };
+            let sp = module_shard_path(cache_dir, mid);
+            save_module_shard(&sp, &shard)?;
+        }
+
         let modules: Vec<(ModuleId, String)> = self.id_to_path.to_map().into_iter().collect();
-        let data = DiskCacheData {
+        let idx = QueryIndexData {
             compiler_version: self.compiler_version.clone(),
             revision: self.runtime.current_revision(),
             modules,
-            memos: self.runtime.snapshot_memos(),
+            module_file_meta: self.module_file_meta.to_map(),
             module_imports: self.module_imports.to_map(),
-            module_signatures: self.module_signatures.to_map(),
-            module_fn_names: self.module_fn_names.to_map(),
             module_has_statics: self.module_has_statics.to_map(),
             module_uses_normative: self.module_uses_normative.to_map(),
+            module_needs_lowering: self.module_needs_lowering.to_map(),
+            module_has_non_cranelift_sig: self.module_has_non_cranelift_sig.to_map(),
             module_spec_deps: self.module_spec_deps.to_map(),
+            module_shard_summaries: self.module_shard_summaries.to_map(),
+            index_memos: self.runtime.snapshot_index_memos(),
         };
-        save_disk_cache(&cache_path, &data)?;
+        save_query_index(&index_path, &idx)?;
+        *self.cache_dir.write().unwrap() = Some(cache_dir.to_path_buf());
+        self.dirty_shards.clear();
+        self.index_dirty.store(false, Ordering::Relaxed);
         self.runtime.clear_dirty();
         Ok(())
     }
@@ -2960,6 +3125,7 @@ impl IncrementalFrontend {
         self.lowered_modules.clear();
         self.fn_expr_types.clear();
         self.ensure_parsed_ast_calls.store(0, Ordering::Relaxed);
+        self.resolve_symbols_calls.store(0, Ordering::Relaxed);
     }
 
     /// Returns the number of `ensure_parsed_ast` calls made in the current revision.
@@ -3113,8 +3279,9 @@ impl IncrementalFrontend {
     /// Returns `true` if `mod_id` requires per-module AST lowering
     /// (generic definitions/instantiations, inline `mod`, closures, or `PathCall`).
     pub fn module_needs_lowering(&self, mod_id: ModuleId) -> bool {
-        self.module_signatures
-            .with_val(mod_id, |s| s.needs_lowering)
+        self.module_needs_lowering
+            .get_cloned(mod_id)
+            .or_else(|| self.module_signatures.with_val(mod_id, |s| s.needs_lowering))
             .unwrap_or(false)
     }
 
@@ -3131,6 +3298,7 @@ impl IncrementalFrontend {
     /// Records the mangled specialization function names used by `mod_id`.
     pub fn set_module_spec_deps(&self, mod_id: ModuleId, specs: Vec<String>) {
         self.module_spec_deps.insert(mod_id, specs);
+        self.index_dirty.store(true, Ordering::Relaxed);
     }
 
     /// Computes a deterministic fingerprint over all generic template bodies and
@@ -3138,6 +3306,7 @@ impl IncrementalFrontend {
     pub fn project_generic_templates_fingerprint(&self, topo_order: &[ModuleId]) -> Fingerprint {
         let mut h = Hasher128::new();
         for &mid in topo_order {
+            self.ensure_module_shard_loaded(mid);
             if let Some(sig) = self.module_signatures.get_cloned(mid) {
                 h.write_fingerprint(sig.generic_template_fingerprint);
                 for s in &sig.structs {
@@ -3182,6 +3351,7 @@ impl IncrementalFrontend {
 
         // 1. Populate from cached module signatures
         for &mid in topo_order {
+            self.ensure_module_shard_loaded(mid);
             let Some(sig) = self.module_signatures.get_cloned(mid) else {
                 continue;
             };
@@ -3961,6 +4131,7 @@ impl IncrementalFrontend {
                 })
                 .collect();
             self.module_spec_deps.insert(mod_id, spec_names);
+            self.index_dirty.store(true, Ordering::Relaxed);
             self.lowered_modules.insert(mod_id, Arc::clone(cg));
         }
         codegen
@@ -3989,8 +4160,9 @@ impl IncrementalFrontend {
     }
 
     /// Returns the cached `CachedModuleSignature` (including `CachedCapabilitySummary`) for `mod_id`,
-    /// without parsing the module from disk.
+    /// without parsing the module from disk (lazily loading the module shard if needed).
     pub fn module_signature(&self, mod_id: ModuleId) -> Option<CachedModuleSignature> {
+        self.ensure_module_shard_loaded(mod_id);
         self.module_signatures.get_cloned(mod_id)
     }
 
@@ -4001,6 +4173,7 @@ impl IncrementalFrontend {
         let mut paths = HashMap::with_capacity(topo_order.len());
         let mut sigs = HashMap::with_capacity(topo_order.len());
         for &mid in topo_order {
+            self.ensure_module_shard_loaded(mid);
             if let Some(p) = self.id_to_path.get_cloned(mid) {
                 paths.insert(mid, p);
             }
@@ -4015,6 +4188,7 @@ impl IncrementalFrontend {
     /// signatures, statics, trait impls) from cached module signatures without re-parsing files.
     pub fn build_resolved_symbols(&self, topo_order: &[ModuleId]) -> TypedProgram {
         let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+        self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
         let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
         resolved.typed
     }
@@ -4085,11 +4259,14 @@ impl IncrementalFrontend {
     pub fn has_non_cranelift_signatures(&self, topo_order: &[ModuleId]) -> bool {
         for &mid in topo_order {
             let is_non_clif = self
-                .module_signatures
-                .with_val(mid, |sig| {
-                    !sig.extern_fns.is_empty()
-                        || !sig.statics.is_empty()
-                        || sig.fn_sigs.iter().any(|f| f.is_async)
+                .module_has_non_cranelift_sig
+                .get_cloned(mid)
+                .or_else(|| {
+                    self.module_signatures.with_val(mid, |sig| {
+                        !sig.extern_fns.is_empty()
+                            || !sig.statics.is_empty()
+                            || sig.fn_sigs.iter().any(|f| f.is_async)
+                    })
                 })
                 .unwrap_or(false);
             if is_non_clif {
@@ -4119,35 +4296,99 @@ impl IncrementalFrontend {
         self.id_to_path.get_cloned(id).unwrap_or_default()
     }
 
-    /// Executes `FileSource`, `LexModule`, `ParseModule`, and `ModuleImports` for a single module
-    /// using the red-green algorithm. Returns resolved imported `ModuleId`s.
-    fn process_module_parse_and_imports(
+    /// Probes `FileSource(mod_id)` (using the nanosecond `(mtime, size)` fast path when no
+    /// overlay is active and `mtime` is at least 1s older than `build_start`) and attempts to
+    /// mark `ModuleImports(mod_id)` green without lexing or parsing.
+    ///
+    /// Returns `Ok(Ok(imports))` on a green hit, or `Ok(Err((source_opt, src_fp)))` when the
+    /// module is red and needs `execute_module_parse_and_imports`.
+    #[allow(clippy::type_complexity)]
+    fn probe_module_source_and_try_green(
         &self,
         mod_id: ModuleId,
-        resolver: &ImportResolver<'_>,
-        lex_us: &AtomicU64,
-        parse_us: &AtomicU64,
-    ) -> Result<Vec<ModuleId>, QueryCycleError> {
+        build_start: SystemTime,
+    ) -> Result<Result<Vec<ModuleId>, (Option<String>, Fingerprint)>, QueryCycleError> {
         let file_str = self.module_path(mod_id);
         let file_path = PathBuf::from(&file_str);
 
         // 1. Input query: FileSource(mod_id)
-        let (source_opt, src_fp, _src_changed_at) = match validate_ichor_extension(&file_path)
-            .and_then(|()| self.read_source(&file_path)) {
-            Ok(src) => {
-                let fp = fingerprint_bytes(src.as_bytes());
-                let (changed_at, _unchanged) =
-                    self.runtime.set_file_source_fingerprint(mod_id, fp, Vec::new());
-                (Some(src), fp, changed_at)
-            }
-            Err(err_msg) => {
-                let diag =
-                    Diagnostic::error("E0123", err_msg, Span::dummy()).with_file(file_str.clone());
-                let fp = fingerprint_diagnostics(std::slice::from_ref(&diag));
-                let (changed_at, _) =
+        let has_overlay = self.has_source_overlay(&file_path);
+        let (source_opt, src_fp) = if !has_overlay && validate_ichor_extension(&file_path).is_ok() {
+            // Fast path: check nanosecond-precision (mtime, size) before reading or hashing disk bytes.
+            // Guard against same-second races by requiring mtime to be >= 1s older than build_start.
+            let disk_meta_opt = std::fs::metadata(&file_path)
+                .ok()
+                .and_then(|m| CachedFileMeta::from_metadata(&m));
+            let fast_hit_fp = disk_meta_opt.and_then(|cur_meta| {
+                let cached_meta = self.module_file_meta.get_cloned(mod_id)?;
+                if cached_meta != cur_meta {
+                    return None;
+                }
+                let mtime = cur_meta.modified_system_time()?;
+                let age = build_start.duration_since(mtime).ok()?;
+                if age < Duration::from_secs(1) {
+                    return None;
+                }
+                let prev_memo = self.runtime.get_memo(&QueryKey::FileSource(mod_id))?;
+                if !prev_memo.diagnostics.is_empty() {
+                    return None;
+                }
+                Some(prev_memo.value_fingerprint)
+            });
+
+            if let Some(prev_fp) = fast_hit_fp {
+                let (_changed_at, _unchanged) =
                     self.runtime
-                        .set_file_source_fingerprint(mod_id, fp, vec![diag]);
-                (None, fp, changed_at)
+                        .set_file_source_fingerprint(mod_id, prev_fp, Vec::new());
+                (None, prev_fp)
+            } else {
+                match self.read_source(&file_path) {
+                    Ok(src) => {
+                        let fp = fingerprint_bytes(src.as_bytes());
+                        let (_changed_at, _unchanged) =
+                            self.runtime
+                                .set_file_source_fingerprint(mod_id, fp, Vec::new());
+                        if let Some(cur_meta) = disk_meta_opt {
+                            if self.module_file_meta.get_cloned(mod_id) != Some(cur_meta) {
+                                self.module_file_meta.insert(mod_id, cur_meta);
+                                self.index_dirty.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        (Some(src), fp)
+                    }
+                    Err(err_msg) => {
+                        self.module_file_meta.remove(mod_id);
+                        let diag = Diagnostic::error("E0123", err_msg, Span::dummy())
+                            .with_file(file_str.clone());
+                        let fp = fingerprint_diagnostics(std::slice::from_ref(&diag));
+                        let (_changed_at, _) =
+                            self.runtime
+                                .set_file_source_fingerprint(mod_id, fp, vec![diag]);
+                        (None, fp)
+                    }
+                }
+            }
+        } else {
+            if has_overlay {
+                self.module_file_meta.remove(mod_id);
+            }
+            match validate_ichor_extension(&file_path).and_then(|()| self.read_source(&file_path)) {
+                Ok(src) => {
+                    let fp = fingerprint_bytes(src.as_bytes());
+                    let (_changed_at, _unchanged) =
+                        self.runtime
+                            .set_file_source_fingerprint(mod_id, fp, Vec::new());
+                    (Some(src), fp)
+                }
+                Err(err_msg) => {
+                    let diag = Diagnostic::error("E0123", err_msg, Span::dummy())
+                        .with_file(file_str.clone());
+                    let fp = fingerprint_diagnostics(std::slice::from_ref(&diag));
+                    let (_changed_at, _) =
+                        self.runtime
+                            .set_file_source_fingerprint(mod_id, fp, vec![diag]);
+                    (None, fp)
+                }
             }
         };
 
@@ -4205,9 +4446,33 @@ impl IncrementalFrontend {
             .is_some()
         {
             if let Some(cached_imps) = self.module_imports.get_cloned(mod_id) {
-                return Ok(cached_imps);
+                return Ok(Ok(cached_imps));
             }
         }
+
+        // If the fast path skipped reading source text, read it now since ModuleImports is RED.
+        let source_opt = match source_opt {
+            Some(s) => Some(s),
+            None if validate_ichor_extension(&file_path).is_ok() => {
+                self.read_source(&file_path).ok()
+            }
+            None => None,
+        };
+        Ok(Err((source_opt, src_fp)))
+    }
+
+    /// Executes RED `LexModule`, `ParseModule`, and `ModuleImports` for a single module.
+    fn execute_module_parse_and_imports(
+        &self,
+        mod_id: ModuleId,
+        source_opt: Option<String>,
+        src_fp: Fingerprint,
+        resolver: &ImportResolver<'_>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
+    ) -> Result<Vec<ModuleId>, QueryCycleError> {
+        let file_str = self.module_path(mod_id);
+        let file_path = PathBuf::from(&file_str);
 
         // Otherwise RED: execute LexModule -> ParseModule -> ModuleImports
         let Some(src) = source_opt else {
@@ -4235,6 +4500,7 @@ impl IncrementalFrontend {
             );
             self.module_imports.insert(mod_id, Vec::new());
             self.module_uses_normative.insert(mod_id, false);
+            self.index_dirty.store(true, Ordering::Relaxed);
             return Ok(Vec::new());
         };
 
@@ -4355,6 +4621,7 @@ impl IncrementalFrontend {
             h.finish()
         };
         self.module_imports.insert(mod_id, resolved_imports.clone());
+        self.index_dirty.store(true, Ordering::Relaxed);
         self.runtime.record_execution(
             QueryKey::ModuleImports(mod_id),
             imports_fp,
@@ -4364,6 +4631,38 @@ impl IncrementalFrontend {
         );
 
         Ok(resolved_imports)
+    }
+
+    /// Executes `FileSource`, `LexModule`, `ParseModule`, and `ModuleImports` for a single module
+    /// using the red-green algorithm. Returns resolved imported `ModuleId`s.
+    fn process_module_parse_and_imports(
+        &self,
+        mod_id: ModuleId,
+        resolver: &ImportResolver<'_>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
+    ) -> Result<Vec<ModuleId>, QueryCycleError> {
+        match self.probe_module_source_and_try_green(mod_id, SystemTime::now())? {
+            Ok(imps) => Ok(imps),
+            Err((source_opt, src_fp)) => self.execute_module_parse_and_imports(
+                mod_id, source_opt, src_fp, resolver, lex_us, parse_us,
+            ),
+        }
+    }
+
+    /// Fast green check for `ModuleSignature(mod_id)`. Returns `Ok(true)` if green.
+    fn try_mark_module_signature_green(&self, mod_id: ModuleId) -> Result<bool, QueryCycleError> {
+        let key = QueryKey::ModuleSignature(mod_id);
+        let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
+            Ok(self
+                .runtime
+                .get_memo(dep)
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision()))
+        };
+        Ok(self.runtime.try_mark_green(&key, &verify_dep)?.is_some()
+            && (self.module_signatures.contains_key(mod_id)
+                || self.module_shard_summaries.contains_key(mod_id)))
     }
 
     /// Executes or verifies `ModuleSignature(mod_id)` with early cutoff on body-only edits.
@@ -4378,10 +4677,16 @@ impl IncrementalFrontend {
         };
 
         if let Some(ch) = self.runtime.try_mark_green(&key, &verify_dep)? {
-            if self.module_signatures.contains_key(mod_id) {
+            if self.module_signatures.contains_key(mod_id)
+                || self.module_shard_summaries.contains_key(mod_id)
+            {
                 return Ok(ch);
             }
         }
+
+        // Hydrate existing shard memos before overwriting signature so unchanged functions retain
+        // their cached FnBodyAst / TypecheckFnBody memos for function-level early cutoff.
+        self.ensure_module_shard_loaded(mod_id);
 
         let ((sig, fn_names, has_statics), deps) = QueryRuntime::with_query_frame(key.clone(), || {
             QueryRuntime::record_dependency(QueryKey::ParseModule(mod_id));
@@ -4400,9 +4705,17 @@ impl IncrementalFrontend {
         })?;
 
         let sig_fp = fingerprint_module_signature(&sig);
+        let non_clif = !sig.extern_fns.is_empty()
+            || !sig.statics.is_empty()
+            || sig.fn_sigs.iter().any(|f| f.is_async);
+        self.module_needs_lowering.insert(mod_id, sig.needs_lowering);
+        self.module_has_non_cranelift_sig.insert(mod_id, non_clif);
         self.module_signatures.insert(mod_id, sig);
         self.module_fn_names.insert(mod_id, fn_names);
         self.module_has_statics.insert(mod_id, has_statics);
+        self.loaded_shards.insert(mod_id, true);
+        self.dirty_shards.insert(mod_id, true);
+        self.index_dirty.store(true, Ordering::Relaxed);
 
         let (changed_at, _early_cutoff) =
             self.runtime
@@ -4447,6 +4760,7 @@ impl IncrementalFrontend {
                 QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
             }
             let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+            self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
             Ok(resolve_symbols_from_signatures(topo_order, &paths, &sigs))
         })?;
 
@@ -4454,6 +4768,33 @@ impl IncrementalFrontend {
         let (changed_at, _early_cutoff) =
             self.runtime.record_execution(key, fp, deps, diags, 0);
         Ok((changed_at, Some(Arc::new(resolved))))
+    }
+
+    /// Fast green check for `ModuleNameResolution(mod_id)`. Returns `Ok(true)` if green.
+    fn try_mark_module_name_resolution_green(&self, mod_id: ModuleId) -> Result<bool, QueryCycleError> {
+        let key = QueryKey::ModuleNameResolution(mod_id);
+        let scoped_topo = self.transitive_imports_topo(mod_id);
+        let verify_dep = |dep: &QueryKey| -> Result<Revision, QueryCycleError> {
+            Ok(self
+                .runtime
+                .get_memo(dep)
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision()))
+        };
+
+        let mut expected_deps: Vec<QueryKey> = Vec::with_capacity(scoped_topo.len() * 2);
+        for &m in &scoped_topo {
+            expected_deps.push(QueryKey::ModuleImports(m));
+            expected_deps.push(QueryKey::ModuleSignature(m));
+        }
+
+        let deps_match = self
+            .runtime
+            .get_memo(&key)
+            .map(|m| m.dependencies == expected_deps)
+            .unwrap_or(false);
+
+        Ok(deps_match && self.runtime.try_mark_green(&key, &verify_dep)?.is_some())
     }
 
     /// Executes or verifies `ModuleNameResolution(mod_id)` scoped only to `mod_id` and its
@@ -4494,6 +4835,7 @@ impl IncrementalFrontend {
                 QueryRuntime::record_dependency(QueryKey::ModuleSignature(m));
             }
             let (paths, sigs) = self.snapshot_paths_and_sigs(&scoped_topo);
+            self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
             Ok(resolve_symbols_from_signatures(&scoped_topo, &paths, &sigs))
         })?;
 
@@ -4580,22 +4922,19 @@ impl IncrementalFrontend {
         let (changed_at, _) =
             self.runtime
                 .record_execution(key, fp, deps, Vec::new(), span_start);
+        self.dirty_shards.insert(mod_id, true);
         Ok((changed_at, span_start))
     }
 
-    /// Executes or verifies `TypecheckFnBody(mod_id, fn_name)` (typeck + borrowck).
-    #[allow(clippy::too_many_arguments)]
-    fn query_typecheck_fn_body(
+    /// Probes `FnBodyAst` and `TypecheckFnBody` for a single function.
+    /// Returns `Ok(None)` if green, or `Ok(Some(fn_span_start))` if RED and needs typechecking.
+    fn probe_typecheck_fn_body(
         &self,
         mod_id: ModuleId,
         fn_name: &str,
-        topo_order: &[ModuleId],
-        shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
         lex_us: &AtomicU64,
         parse_us: &AtomicU64,
-        typeck_us: &AtomicU64,
-        borrowck_us: &AtomicU64,
-    ) -> Result<(), QueryCycleError> {
+    ) -> Result<Option<usize>, QueryCycleError> {
         let (_, fn_span_start) = self.query_fn_body_ast(mod_id, fn_name, lex_us, parse_us)?;
         let key = QueryKey::TypecheckFnBody(mod_id, fn_name.to_string());
 
@@ -4616,9 +4955,27 @@ impl IncrementalFrontend {
                     .unwrap_or(self.runtime.current_revision()))
             };
             if self.runtime.try_mark_green(&key, &verify_dep)?.is_some() {
-                return Ok(());
+                return Ok(None);
             }
         }
+        Ok(Some(fn_span_start))
+    }
+
+    /// Executes RED `TypecheckFnBody(mod_id, fn_name)` (typeck + borrowck).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_typecheck_fn_body(
+        &self,
+        mod_id: ModuleId,
+        fn_name: &str,
+        fn_span_start: usize,
+        topo_order: &[ModuleId],
+        shared_symbols: &RwLock<Option<Arc<ResolvedSymbols>>>,
+        lex_us: &AtomicU64,
+        parse_us: &AtomicU64,
+        typeck_us: &AtomicU64,
+        borrowck_us: &AtomicU64,
+    ) -> Result<(), QueryCycleError> {
+        let key = QueryKey::TypecheckFnBody(mod_id, fn_name.to_string());
 
         // RED: lazily ensure resolved TypedProgram + TypeEnv skeleton is built in memory
         let existing_symbols = shared_symbols.read().unwrap().clone();
@@ -4630,6 +4987,7 @@ impl IncrementalFrontend {
                 s
             } else {
                 let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+                self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
                 let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
                 let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
@@ -4705,6 +5063,7 @@ impl IncrementalFrontend {
         let fp = fingerprint_diagnostics(&diags);
         self.runtime
             .record_execution(key, fp, deps, diags, fn_span_start);
+        self.dirty_shards.insert(mod_id, true);
         Ok(())
     }
 
@@ -4739,6 +5098,7 @@ impl IncrementalFrontend {
                 s
             } else {
                 let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+                self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
                 let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
                 let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
@@ -4796,6 +5156,7 @@ impl IncrementalFrontend {
         })?;
 
         self.runtime.record_execution(key, fp, deps, diags, 0);
+        self.dirty_shards.insert(mod_id, true);
         Ok(())
     }
 
@@ -4833,6 +5194,7 @@ impl IncrementalFrontend {
                 s
             } else {
                 let (paths, sigs) = self.snapshot_paths_and_sigs(topo_order);
+                self.resolve_symbols_calls.fetch_add(1, Ordering::Relaxed);
                 let (resolved, _) = resolve_symbols_from_signatures(topo_order, &paths, &sigs);
                 let arc = Arc::new(resolved);
                 *guard = Some(Arc::clone(&arc));
@@ -4865,6 +5227,7 @@ impl IncrementalFrontend {
                     })
                     .collect();
                 self.module_spec_deps.insert(mod_id, spec_names);
+                self.index_dirty.store(true, Ordering::Relaxed);
                 self.lowered_modules.insert(mod_id, cg);
             }
             Ok(diags)
@@ -4872,6 +5235,7 @@ impl IncrementalFrontend {
 
         let fp = fingerprint_diagnostics(&diags);
         self.runtime.record_execution(key, fp, deps, diags, 0);
+        self.dirty_shards.insert(mod_id, true);
         Ok(())
     }
 
@@ -4883,6 +5247,7 @@ impl IncrementalFrontend {
         opts: &FrontendCheckOptions,
     ) -> FrontendCheckOutput {
         let total_start = Instant::now();
+        let build_start_time = SystemTime::now();
         let lex_us = AtomicU64::new(0);
         let parse_us = AtomicU64::new(0);
         let typeck_us = AtomicU64::new(0);
@@ -4890,57 +5255,71 @@ impl IncrementalFrontend {
 
         let (entry_id, _) = self.intern_module(entry_path);
 
-        // Phase 1: Parallel BFS module discovery + FileSource / Lex / Parse / ModuleImports
+        // Phase 1: Adaptive BFS module discovery + FileSource / Lex / Parse / ModuleImports.
+        // Fast sequential probe checks (mtime, size) + green ModuleImports; spawns worker threads
+        // only when more than 1 module in the frontier is RED and actually requires lex/parse.
         let mut discovered: HashSet<ModuleId> = HashSet::new();
         discovered.insert(entry_id);
         let mut frontier: Vec<ModuleId> = vec![entry_id];
 
         while !frontier.is_empty() {
-            let next_imports: Vec<(ModuleId, Vec<ModuleId>)> =
-                if opts.parallel && frontier.len() > 1 {
-                    let num_threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1)
-                        .min(frontier.len());
-                    let chunk_size = frontier.len().div_ceil(num_threads);
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = frontier
-                            .chunks(chunk_size)
-                            .map(|chunk| {
-                                let lex_ref = &lex_us;
-                                let parse_ref = &parse_us;
-                                scope.spawn(move || {
-                                    let mut out = Vec::with_capacity(chunk.len());
-                                    for &mid in chunk {
-                                        let imps = self
-                                            .process_module_parse_and_imports(
-                                                mid, resolver, lex_ref, parse_ref,
-                                            )
-                                            .unwrap_or_default();
-                                        out.push((mid, imps));
-                                    }
-                                    out
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .flat_map(|h| h.join().unwrap())
-                            .collect()
-                    })
-                } else {
-                    frontier
-                        .iter()
-                        .map(|&mid| {
-                            let imps = self
-                                .process_module_parse_and_imports(
-                                    mid, resolver, &lex_us, &parse_us,
-                                )
-                                .unwrap_or_default();
-                            (mid, imps)
-                        })
+            let mut next_imports: Vec<(ModuleId, Vec<ModuleId>)> =
+                Vec::with_capacity(frontier.len());
+            let mut red_frontier: Vec<(ModuleId, Option<String>, Fingerprint)> = Vec::new();
+
+            for &mid in &frontier {
+                match self.probe_module_source_and_try_green(mid, build_start_time) {
+                    Ok(Ok(imps)) => next_imports.push((mid, imps)),
+                    Ok(Err((source_opt, src_fp))) => red_frontier.push((mid, source_opt, src_fp)),
+                    Err(_) => next_imports.push((mid, Vec::new())),
+                }
+            }
+
+            if opts.parallel && red_frontier.len() > 1 {
+                let num_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(red_frontier.len());
+                let chunk_size = red_frontier.len().div_ceil(num_threads);
+                let red_results: Vec<(ModuleId, Vec<ModuleId>)> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut iter = red_frontier.into_iter();
+                    loop {
+                        let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let lex_ref = &lex_us;
+                        let parse_ref = &parse_us;
+                        handles.push(scope.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for (mid, source_opt, src_fp) in chunk {
+                                let imps = self
+                                    .execute_module_parse_and_imports(
+                                        mid, source_opt, src_fp, resolver, lex_ref, parse_ref,
+                                    )
+                                    .unwrap_or_default();
+                                out.push((mid, imps));
+                            }
+                            out
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap())
                         .collect()
-                };
+                });
+                next_imports.extend(red_results);
+            } else {
+                for (mid, source_opt, src_fp) in red_frontier {
+                    let imps = self
+                        .execute_module_parse_and_imports(
+                            mid, source_opt, src_fp, resolver, &lex_us, &parse_us,
+                        )
+                        .unwrap_or_default();
+                    next_imports.push((mid, imps));
+                }
+            }
 
             let mut next_frontier = Vec::new();
             for (_mid, imps) in next_imports {
@@ -5023,15 +5402,21 @@ impl IncrementalFrontend {
             );
         }
 
-        // Phase 2: Parallel ModuleSignature extraction (early cutoff on body-only edits)
-        if opts.parallel && topo_order.len() > 1 {
+        // Phase 2: Adaptive ModuleSignature extraction (early cutoff on body-only edits).
+        let mut dirty_sig_mods: Vec<ModuleId> = Vec::new();
+        for &mid in &topo_order {
+            if !self.try_mark_module_signature_green(mid).unwrap_or(false) {
+                dirty_sig_mods.push(mid);
+            }
+        }
+        if opts.parallel && dirty_sig_mods.len() > 1 {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .min(topo_order.len());
-            let chunk_size = topo_order.len().div_ceil(num_threads);
+                .min(dirty_sig_mods.len());
+            let chunk_size = dirty_sig_mods.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
-                let handles: Vec<_> = topo_order
+                let handles: Vec<_> = dirty_sig_mods
                     .chunks(chunk_size)
                     .map(|chunk| {
                         scope.spawn(move || {
@@ -5046,27 +5431,37 @@ impl IncrementalFrontend {
                 }
             });
         } else {
-            for &mid in &topo_order {
+            for &mid in &dirty_sig_mods {
                 let _ = self.query_module_signature(mid);
             }
         }
 
-        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + per-module scoped
-        // ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics /
-        // TypecheckLoweredModule deps)
+        // Phase 3: Whole-program NameResolution (for E0200/E0201/E0243) + adaptive per-module
+        // scoped ModuleNameResolution (for fine-grained TypecheckFnBody / TypecheckModuleStatics /
+        // TypecheckLoweredModule deps).
         let (_nr_changed_at, initial_symbols) = self
             .query_name_resolution(entry_id, &topo_order)
             .unwrap_or((self.runtime.current_revision(), None));
+        let initial_symbols_present = initial_symbols.is_some();
         let shared_symbols = RwLock::new(initial_symbols);
 
-        if opts.parallel && topo_order.len() > 1 {
+        let mut dirty_nr_mods: Vec<ModuleId> = Vec::new();
+        for &mid in &topo_order {
+            if !self
+                .try_mark_module_name_resolution_green(mid)
+                .unwrap_or(false)
+            {
+                dirty_nr_mods.push(mid);
+            }
+        }
+        if opts.parallel && dirty_nr_mods.len() > 1 {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .min(topo_order.len());
-            let chunk_size = topo_order.len().div_ceil(num_threads);
+                .min(dirty_nr_mods.len());
+            let chunk_size = dirty_nr_mods.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
-                let handles: Vec<_> = topo_order
+                let handles: Vec<_> = dirty_nr_mods
                     .chunks(chunk_size)
                     .map(|chunk| {
                         scope.spawn(move || {
@@ -5081,67 +5476,124 @@ impl IncrementalFrontend {
                 }
             });
         } else {
-            for &mid in &topo_order {
+            for &mid in &dirty_nr_mods {
                 let _ = self.query_module_name_resolution(mid);
             }
         }
 
-        // Phase 4: Parallel per-function TypecheckFnBody (+ borrowck), static/const checks,
+        // Phase 4: Adaptive per-function TypecheckFnBody (+ borrowck), static/const checks,
         // and per-module TypecheckLoweredModule for modules requiring normative lowering.
+        // Green modules whose shard summary proves all functions/statics/lowered checks are
+        // up-to-date with zero diagnostics are skipped without loading their shard from disk.
+        let mut active_candidates: Vec<ModuleId> = Vec::new();
+        for &mid in &topo_order {
+            let parse_changed = self
+                .runtime
+                .get_memo(&QueryKey::ParseModule(mid))
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision());
+            let mnr_changed = self
+                .runtime
+                .get_memo(&QueryKey::ModuleNameResolution(mid))
+                .map(|m| m.changed_at)
+                .unwrap_or(self.runtime.current_revision());
+
+            let module_shortcut_green = !self.dirty_shards.contains_key(mid)
+                && self
+                    .module_shard_summaries
+                    .get_cloned(mid)
+                    .map(|s| {
+                        s.verified_at > Revision::ZERO
+                            && !s.has_diagnostics
+                            && parse_changed <= s.verified_at
+                            && mnr_changed <= s.verified_at
+                    })
+                    .unwrap_or(false);
+
+            if module_shortcut_green {
+                if let Some(s) = self.module_shard_summaries.get_cloned(mid) {
+                    self.runtime.add_green_hits(s.query_count as usize);
+                }
+                continue;
+            }
+            active_candidates.push(mid);
+        }
+
         let mut generic_fn_names: HashSet<String> = HashSet::new();
         let mut traits_with_defaults: HashSet<String> = HashSet::new();
-        for &mid in &topo_order {
-            if let Some(sig) = self.module_signatures.get_cloned(mid) {
-                for f in &sig.fn_sigs {
-                    if !f.generics.is_empty() {
-                        generic_fn_names.insert(f.name.clone());
-                    }
+        let any_normative = self.any_module_uses_normative(&topo_order)
+            || self.any_module_needs_lowering(&topo_order);
+        if any_normative && !active_candidates.is_empty() {
+            for &mid in &topo_order {
+                if !(self.module_uses_normative(mid) || self.module_needs_lowering(mid)) {
+                    continue;
                 }
-                for t in &sig.traits {
-                    if t.methods.iter().any(|m| m.has_default_body) {
-                        traits_with_defaults.insert(t.name.clone());
+                self.ensure_module_shard_loaded(mid);
+                if let Some(sig) = self.module_signatures.get_cloned(mid) {
+                    for f in &sig.fn_sigs {
+                        if !f.generics.is_empty() {
+                            generic_fn_names.insert(f.name.clone());
+                        }
+                    }
+                    for t in &sig.traits {
+                        if t.methods.iter().any(|m| m.has_default_body) {
+                            traits_with_defaults.insert(t.name.clone());
+                        }
                     }
                 }
             }
         }
 
-        let mut fn_work: Vec<(ModuleId, String)> = Vec::new();
+        let mut active_phase4_mods: Vec<ModuleId> = Vec::new();
+        let mut fn_work_all: Vec<(ModuleId, String)> = Vec::new();
+        let mut dirty_fn_work: Vec<(ModuleId, String, usize)> = Vec::new();
         let mut static_work: Vec<ModuleId> = Vec::new();
         let mut lowered_work: Vec<ModuleId> = Vec::new();
-        for &mid in &topo_order {
-            let mod_needs_lowering = self
-                .module_signatures
-                .with_val(mid, |s| {
-                    if s.needs_lowering {
-                        return true;
-                    }
-                    if !traits_with_defaults.is_empty()
-                        && s.impls.iter().any(|imp| {
-                            imp.trait_ref.as_ref().is_some_and(|tr| {
-                                traits_with_defaults.contains(&base_type_name_for_lowering(tr))
+        for &mid in &active_candidates {
+            self.ensure_module_shard_loaded(mid);
+            active_phase4_mods.push(mid);
+
+            let mod_needs_lowering = if any_normative {
+                self.module_signatures
+                    .with_val(mid, |s| {
+                        if s.needs_lowering {
+                            return true;
+                        }
+                        if !traits_with_defaults.is_empty()
+                            && s.impls.iter().any(|imp| {
+                                imp.trait_ref.as_ref().is_some_and(|tr| {
+                                    traits_with_defaults.contains(&base_type_name_for_lowering(tr))
+                                })
                             })
-                        })
-                    {
-                        return true;
-                    }
-                    if !generic_fn_names.is_empty()
-                        && s.cap_summary
-                            .call_sites
-                            .iter()
-                            .any(|(callee, _)| generic_fn_names.contains(callee))
-                    {
-                        return true;
-                    }
-                    false
-                })
-                .unwrap_or(false);
+                        {
+                            return true;
+                        }
+                        if !generic_fn_names.is_empty()
+                            && s.cap_summary
+                                .call_sites
+                                .iter()
+                                .any(|(callee, _)| generic_fn_names.contains(callee))
+                        {
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
 
             if mod_needs_lowering {
                 lowered_work.push(mid);
             } else {
                 if let Some(names) = self.module_fn_names.get_cloned(mid) {
                     for name in names {
-                        fn_work.push((mid, name));
+                        if let Ok(Some(span_start)) =
+                            self.probe_typecheck_fn_body(mid, &name, &lex_us, &parse_us)
+                        {
+                            dirty_fn_work.push((mid, name.clone(), span_start));
+                        }
+                        fn_work_all.push((mid, name));
                     }
                 }
                 if self.module_has_statics.get_cloned(mid).unwrap_or(false) {
@@ -5191,25 +5643,60 @@ impl IncrementalFrontend {
             }
         }
 
-        if opts.parallel && fn_work.len() > 1 {
+        // Compute the minimal module scope needed if Phase 4 has to build `ResolvedSymbols`
+        // lazily (i.e. when whole-program `NameResolution` was green). Only dirty modules and
+        // their transitive imports need their shards loaded.
+        let phase4_symbol_topo: Vec<ModuleId> =
+            if initial_symbols_present || !lowered_work.is_empty() {
+                topo_order.clone()
+            } else if dirty_fn_work.is_empty() && static_work.is_empty() {
+            Vec::new()
+        } else {
+            let mut needed: HashSet<ModuleId> = HashSet::new();
+            for &(mid, _, _) in &dirty_fn_work {
+                for dep in self.transitive_imports_topo(mid) {
+                    needed.insert(dep);
+                }
+            }
+            for &mid in &static_work {
+                for dep in self.transitive_imports_topo(mid) {
+                    needed.insert(dep);
+                }
+            }
+            topo_order
+                .iter()
+                .copied()
+                .filter(|mid| needed.contains(mid))
+                .collect()
+        };
+
+        if opts.parallel && dirty_fn_work.len() > 1 {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .min(fn_work.len());
-            let chunk_size = fn_work.len().div_ceil(num_threads);
+                .min(dirty_fn_work.len());
+            let chunk_size = dirty_fn_work.len().div_ceil(num_threads);
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
-                for chunk in fn_work.chunks(chunk_size) {
-                    let topo_ref = &topo_order;
+                for chunk in dirty_fn_work.chunks(chunk_size) {
+                    let topo_ref = &phase4_symbol_topo;
                     let sym_ref = &shared_symbols;
                     let lex_ref = &lex_us;
                     let parse_ref = &parse_us;
                     let tc_ref = &typeck_us;
                     let bc_ref = &borrowck_us;
                     handles.push(scope.spawn(move || {
-                        for (mid, fname) in chunk {
-                            let _ = self.query_typecheck_fn_body(
-                                *mid, fname, topo_ref, sym_ref, lex_ref, parse_ref, tc_ref, bc_ref,
+                        for (mid, fname, span_start) in chunk {
+                            let _ = self.execute_typecheck_fn_body(
+                                *mid,
+                                fname,
+                                *span_start,
+                                topo_ref,
+                                sym_ref,
+                                lex_ref,
+                                parse_ref,
+                                tc_ref,
+                                bc_ref,
                             );
                         }
                     }));
@@ -5219,11 +5706,12 @@ impl IncrementalFrontend {
                 }
             });
         } else {
-            for (mid, fname) in &fn_work {
-                let _ = self.query_typecheck_fn_body(
+            for (mid, fname, span_start) in &dirty_fn_work {
+                let _ = self.execute_typecheck_fn_body(
                     *mid,
                     fname,
-                    &topo_order,
+                    *span_start,
+                    &phase4_symbol_topo,
                     &shared_symbols,
                     &lex_us,
                     &parse_us,
@@ -5236,12 +5724,37 @@ impl IncrementalFrontend {
         for mid in &static_work {
             let _ = self.query_typecheck_statics(
                 *mid,
-                &topo_order,
+                &phase4_symbol_topo,
                 &shared_symbols,
                 &lex_us,
                 &parse_us,
                 &typeck_us,
             );
+        }
+
+        // Update shard summaries for all modules that participated in Phase 4.
+        let cur_rev = self.runtime.current_revision();
+        for &mid in &active_phase4_mods {
+            let shard_memos = self.runtime.snapshot_module_shard_memos(mid);
+            let mut min_verified = cur_rev;
+            let mut has_diagnostics = false;
+            for m in shard_memos.values() {
+                if m.verified_at < min_verified {
+                    min_verified = m.verified_at;
+                }
+                if !m.diagnostics.is_empty() {
+                    has_diagnostics = true;
+                }
+            }
+            let summary = ModuleShardSummary {
+                verified_at: min_verified,
+                has_diagnostics,
+                query_count: shard_memos.len() as u32,
+            };
+            if self.module_shard_summaries.get_cloned(mid) != Some(summary) {
+                self.module_shard_summaries.insert(mid, summary);
+                self.index_dirty.store(true, Ordering::Relaxed);
+            }
         }
 
         // Phase 5: Deterministic diagnostic collection & sorting
@@ -5271,7 +5784,7 @@ impl IncrementalFrontend {
                 collector.extend(memo.diagnostics);
             }
         }
-        for (mid, fname) in &fn_work {
+        for (mid, fname) in &fn_work_all {
             if let Some(memo) = self
                 .runtime
                 .get_memo(&QueryKey::TypecheckFnBody(*mid, fname.clone()))
@@ -5309,6 +5822,13 @@ impl IncrementalFrontend {
             total_us: total_start.elapsed().as_micros(),
         };
 
+        let resolved_symbols = shared_symbols.into_inner().unwrap();
+        let resolved_symbols_modules = if resolved_symbols.is_some() {
+            phase4_symbol_topo
+        } else {
+            Vec::new()
+        };
+
         FrontendCheckOutput {
             diagnostics,
             timings,
@@ -5317,6 +5837,8 @@ impl IncrementalFrontend {
             topo_order,
             module_files,
             module_ids,
+            resolved_symbols,
+            resolved_symbols_modules,
         }
     }
 
