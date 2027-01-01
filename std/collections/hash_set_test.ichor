@@ -1,0 +1,232 @@
+// std/collections/hash_set_test.ichor
+// Unit tests for std/collections/hash_set.ichor (i64 HashSet & generic HashSet<T>)
+// and std/hash.ichor (SipHasher streaming API & Hash trait).
+
+import std::alloc::allocator;
+import std::collections::hash_map;
+import std::collections::hash_set;
+import std::hash;
+
+fn test_hash_set_secure_default_hasher() -> i64 {
+    let hs_default = hash_set_new();
+    if hs_default.inner.hasher.kind != 0 {
+        hash_set_free(hs_default);
+        return 1;
+    }
+    hash_set_free(hs_default);
+
+    let hs_cap = hash_set_with_capacity(16);
+    if hs_cap.inner.hasher.kind != 0 {
+        hash_set_free(hs_cap);
+        return 2;
+    }
+    if hash_set_len(&hs_cap) != 0 || !hash_set_is_empty(&hs_cap) {
+        hash_set_free(hs_cap);
+        return 3;
+    }
+    hash_set_free(hs_cap);
+
+    let hs_fast = hash_set_fast();
+    if hs_fast.inner.hasher.kind != 1 {
+        hash_set_free(hs_fast);
+        return 4;
+    }
+    hash_set_free(hs_fast);
+
+    let hs_fast_cap = hash_set_fast_with_capacity(16);
+    if hs_fast_cap.inner.hasher.kind != 1 {
+        hash_set_free(hs_fast_cap);
+        return 5;
+    }
+    hash_set_free(hs_fast_cap);
+    return 0;
+}
+
+fn test_hash_set_i64_operations() -> i64 {
+    let mut s = hash_set_with_capacity(16);
+    let mut i = 0;
+    while i < 100 {
+        if !hash_set_insert(&mut s, i * 3) {
+            hash_set_free(s);
+            return 10;
+        }
+        i = i + 1;
+    }
+    // Duplicate insert returns false
+    if hash_set_insert(&mut s, 30) {
+        hash_set_free(s);
+        return 11;
+    }
+    if hash_set_len(&s) != 100 {
+        hash_set_free(s);
+        return 12;
+    }
+    if !hash_set_contains(&s, 99) || hash_set_contains(&s, 100) {
+        hash_set_free(s);
+        return 13;
+    }
+    if !hash_set_remove(&mut s, 99) || hash_set_remove(&mut s, 99) {
+        hash_set_free(s);
+        return 14;
+    }
+    if hash_set_len(&s) != 99 {
+        hash_set_free(s);
+        return 15;
+    }
+
+    // Set algebra: subset & intersection
+    let mut sub = hash_set_new();
+    let _ = hash_set_insert(&mut sub, 0);
+    let _ = hash_set_insert(&mut sub, 6);
+    let _ = hash_set_insert(&mut sub, 12);
+    if !hash_set_is_subset(&sub, &s) {
+        hash_set_free(sub);
+        hash_set_free(s);
+        return 16;
+    }
+    if hash_set_intersection_count(&sub, &s) != 3 {
+        hash_set_free(sub);
+        hash_set_free(s);
+        return 17;
+    }
+
+    hash_set_clear(&mut s);
+    if !hash_set_is_empty(&s) || hash_set_len(&s) != 0 {
+        hash_set_free(sub);
+        hash_set_free(s);
+        return 18;
+    }
+    hash_set_free(sub);
+    hash_set_free(s);
+    return 0;
+}
+
+fn test_generic_hash_set_crud_and_leaks() -> i64 {
+    let mut s: Set<i64> = Set::new_in(allocator_tracking());
+    if s.inner.hasher.kind != 0 {
+        s.free();
+        return 20;
+    }
+    if !s.is_empty() || s.len() != 0 {
+        s.free();
+        return 21;
+    }
+
+    let mut i = 0;
+    while i < 200 {
+        if !s.insert(i * 11 - 500) {
+            s.free();
+            return 22;
+        }
+        i = i + 1;
+    }
+    if s.insert(10 * 11 - 500) {
+        s.free();
+        return 23;
+    }
+    if s.len() != 200 {
+        s.free();
+        return 24;
+    }
+
+    i = 0;
+    while i < 200 {
+        if !s.contains(i * 11 - 500) {
+            s.free();
+            return 25;
+        }
+        i = i + 1;
+    }
+    if s.contains(999999) {
+        s.free();
+        return 26;
+    }
+
+    let iter_count = s.iter().count();
+    if iter_count != 200 {
+        s.free();
+        return 27;
+    }
+
+    i = 0;
+    while i < 50 {
+        if !s.remove(i * 11 - 500) {
+            s.free();
+            return 28;
+        }
+        i = i + 1;
+    }
+    if s.len() != 150 || s.remove(0 * 11 - 500) {
+        s.free();
+        return 29;
+    }
+
+    s.clear();
+    if !s.is_empty() {
+        s.free();
+        return 30;
+    }
+
+    let alloc = s.free_into_alloc();
+    if allocator_has_leaks(&alloc) {
+        return 31;
+    }
+
+    let mut s_cap: Set<i64> = Set::with_capacity(32);
+    if s_cap.inner.hasher.kind != 0 || s_cap.capacity() < 32 {
+        s_cap.free();
+        return 32;
+    }
+    s_cap.free();
+    return 0;
+}
+
+fn test_sip_hasher_and_hash_trait() -> i64 {
+    // Keyed independence: same input with different keys produces different digests
+    let mut h1 = SipHasher::new(0x0706050403020100 as u64, 0x0f0e0d0c0b0a0908 as u64);
+    let mut h2 = SipHasher::new(0x1111111111111111 as u64, 0x2222222222222222 as u64);
+    let key_str: str = "ichor-swisstable";
+    str::hash(&key_str, &mut h1);
+    str::hash(&key_str, &mut h2);
+    if h1.finish() == h2.finish() {
+        return 40;
+    }
+
+    // Determinism for same key and primitive Hash impls
+    let mut a = SipHasher::new(0x123456789abcdef0 as u64, 0xfedcba9876543210 as u64);
+    let mut b = SipHasher::new(0x123456789abcdef0 as u64, 0xfedcba9876543210 as u64);
+    let v_i64: i64 = 42;
+    let v_u64: u64 = 99 as u64;
+    let v_bool: bool = true;
+    i64::hash(&v_i64, &mut a);
+    u64::hash(&v_u64, &mut a);
+    bool::hash(&v_bool, &mut a);
+    i64::hash(&v_i64, &mut b);
+    u64::hash(&v_u64, &mut b);
+    bool::hash(&v_bool, &mut b);
+    if a.finish() != b.finish() {
+        return 41;
+    }
+    return 0;
+}
+
+fn main() -> i64 {
+    let c1 = test_hash_set_secure_default_hasher();
+    if c1 != 0 {
+        return c1;
+    }
+    let c2 = test_hash_set_i64_operations();
+    if c2 != 0 {
+        return c2;
+    }
+    let c3 = test_generic_hash_set_crud_and_leaks();
+    if c3 != 0 {
+        return c3;
+    }
+    let c4 = test_sip_hasher_and_hash_trait();
+    if c4 != 0 {
+        return c4;
+    }
+    println_i64(0);
+    return 0;
+}

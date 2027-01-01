@@ -132,6 +132,9 @@ fn main() {
     test_vec_reserve_overflow_and_edge_cases();
     test_map_reserve_overflow_and_edge_cases();
     test_map_reserve_partial_alloc_failure();
+    test_map_swisstable_10k_keys();
+    test_into_iter_early_exit_free();
+    test_zst_collection_contract();
 }
 
 fn test_vec_reserve_overflow_and_edge_cases() {
@@ -147,8 +150,11 @@ fn test_vec_reserve_overflow_and_edge_cases() {
         panic();
     }
 
-    // Large additional hitting doubling clamp (new_cap > max_i64 / 2) and layout_array byte overflow.
+    // Large additional hitting overflow checks (max_i64, 5e18, doubling clamp).
     if v.reserve(max_i64) || v.capacity() != 0 {
+        panic();
+    }
+    if v.reserve(5_000_000_000_000_000_000) || v.capacity() != 0 {
         panic();
     }
     if v.reserve(max_i64 - 1) || v.capacity() != 0 {
@@ -164,6 +170,9 @@ fn test_vec_reserve_overflow_and_edge_cases() {
     }
     let cap_before = v.capacity();
     if v.reserve(max_i64) || v.capacity() != cap_before || v.len() != 1 {
+        panic();
+    }
+    if v.reserve(5_000_000_000_000_000_000) || v.capacity() != cap_before || v.len() != 1 {
         panic();
     }
     if v.reserve(max_i64 - 1) || v.capacity() != cap_before || v.len() != 1 {
@@ -195,7 +204,7 @@ fn test_vec_reserve_overflow_and_edge_cases() {
         panic();
     }
 
-    // Large struct element type: byte-size overflow rejected by layout_array::<Item>.
+    // Large struct element type: byte-size overflow rejected by max_elems / layout_array::<Item>.
     let mut items: Vec<Item> = Vec::new();
     if items.reserve(max_i64 / 8) || items.capacity() != 0 {
         panic();
@@ -208,6 +217,9 @@ fn test_map_reserve_overflow_and_edge_cases() {
 
     let mut m: Map<i64, i64> = Map::new();
     m.alloc = allocator_tracking();
+    if m.hasher.kind != 0 {
+        panic();
+    }
     if !m.reserve(0) || m.cap != 0 || allocator_alloc_count(&m.alloc) != 0 {
         panic();
     }
@@ -215,6 +227,9 @@ fn test_map_reserve_overflow_and_edge_cases() {
         panic();
     }
     if m.reserve(max_i64) || m.cap != 0 {
+        panic();
+    }
+    if m.reserve(5_000_000_000_000_000_000) || m.cap != 0 {
         panic();
     }
     if m.reserve(4_611_686_018_427_387_905) || m.cap != 0 {
@@ -225,6 +240,9 @@ fn test_map_reserve_overflow_and_edge_cases() {
     m.insert(7, 700);
     let cap_before = m.cap;
     if m.reserve(max_i64) || m.cap != cap_before || m.len() != 1 {
+        panic();
+    }
+    if m.reserve(5_000_000_000_000_000_000) || m.cap != cap_before || m.len() != 1 {
         panic();
     }
     if m.reserve(max_i64 - 1) || m.cap != cap_before || m.len() != 1 {
@@ -258,37 +276,53 @@ fn test_map_reserve_overflow_and_edge_cases() {
 }
 
 fn test_map_reserve_partial_alloc_failure() {
-    // 1. Empty state: cap=4 needs 32B keys + 32B vals = 64B.
-    // Budget of 32B lets keys allocation succeed and forces vals allocation to fail.
-    let mut empty_map: Map<i64, i64> = Map::new();
-    empty_map.alloc = allocator_budget(32);
-    if empty_map.reserve(1) {
+    // SwissTable Map<i64, i64> with cap=8 needs 8B ctrl + 64B keys + 64B vals = 136B.
+    // 1a. Budget of 16B lets ctrl (8B) succeed and forces keys (64B) to fail.
+    let mut empty_map_a: Map<i64, i64> = Map::new_in(allocator_budget(16));
+    if empty_map_a.reserve(1) {
         panic();
     }
-    if empty_map.len() != 0 || empty_map.cap != 0 {
+    if empty_map_a.len() != 0 || empty_map_a.cap != 0 {
         panic();
     }
-    if empty_map.keys_ptr != (0 as u64) || empty_map.vals_ptr != (0 as u64) {
+    if empty_map_a.ctrl != (0 as u64) || empty_map_a.keys_ptr != (0 as u64) || empty_map_a.vals_ptr != (0 as u64) {
         panic();
     }
-    if allocator_has_leaks(&empty_map.alloc) {
+    let alloc_a = empty_map_a.free_into_alloc();
+    if allocator_has_leaks(&alloc_a) {
         panic();
     }
-    empty_map.free();
 
-    // 2. Non-empty state (verified via into_iter + allocator_has_leaks):
-    // Initial cap=4 uses 64B (32B keys + 32B vals).
-    // Growth to cap=8 needs 64B new keys + 64B new vals = 128B additional (192B peak).
-    // Budget of 160B allows 64B old + 64B new keys (128B), then fails on 64B new vals (192B > 160B).
-    let mut m: Map<i64, i64> = Map::new();
-    m.alloc = allocator_budget(160);
-    m.insert(1, 10);
-    m.insert(2, 20);
-    m.insert(3, 30);
-    m.insert(4, 40);
-    if m.len() != 4 || m.cap != 4 {
+    // 1b. Budget of 80B lets ctrl (8B) + keys (64B) = 72B succeed and forces vals (64B) to fail.
+    let mut empty_map_b: Map<i64, i64> = Map::new_in(allocator_budget(80));
+    if empty_map_b.reserve(1) {
         panic();
     }
+    if empty_map_b.len() != 0 || empty_map_b.cap != 0 {
+        panic();
+    }
+    if empty_map_b.ctrl != (0 as u64) || empty_map_b.keys_ptr != (0 as u64) || empty_map_b.vals_ptr != (0 as u64) {
+        panic();
+    }
+    let alloc_b = empty_map_b.free_into_alloc();
+    if allocator_has_leaks(&alloc_b) {
+        panic();
+    }
+
+    // 2. Non-empty state:
+    // Initial cap=8 uses 136B (8B ctrl + 64B keys + 64B vals), holding up to 7 entries.
+    // Growth to cap=16 needs 16B ctrl + 128B keys + 128B vals = 272B additional (408B peak).
+    // Budget of 300B allows 136B old + 16B new ctrl + 128B new keys (280B), then fails on 128B new vals (408B > 300B).
+    let mut m: Map<i64, i64> = Map::new_in(allocator_budget(300));
+    let mut k = 1;
+    while k <= 7 {
+        m.insert(k, k * 10);
+        k = k + 1;
+    }
+    if m.len() != 7 || m.cap != 8 {
+        panic();
+    }
+    let old_ctrl = m.ctrl;
     let old_k_ptr = m.keys_ptr;
     let old_v_ptr = m.vals_ptr;
 
@@ -296,17 +330,17 @@ fn test_map_reserve_partial_alloc_failure() {
         panic();
     }
     // Map pointers, len, cap, live_bytes, and entries must all remain intact.
-    if m.len() != 4 || m.cap != 4 {
+    if m.len() != 7 || m.cap != 8 {
         panic();
     }
-    if m.keys_ptr != old_k_ptr || m.vals_ptr != old_v_ptr {
+    if m.ctrl != old_ctrl || m.keys_ptr != old_k_ptr || m.vals_ptr != old_v_ptr {
         panic();
     }
-    if allocator_live_bytes(&m.alloc) != 64 {
+    if allocator_live_bytes(&m.alloc) != 136 {
         panic();
     }
-    let mut k = 1;
-    while k <= 4 {
+    k = 1;
+    while k <= 7 {
         match m.get(k) {
             Option::Some(v) => {
                 if *v != k * 10 {
@@ -320,41 +354,28 @@ fn test_map_reserve_partial_alloc_failure() {
         k = k + 1;
     }
 
-    // Drain via into_iter and confirm zero allocator leaks.
-    let mut it = m.into_iter();
-    let mut drained = 0;
-    while true {
-        match it.next() {
-            Option::Some(_) => {
-                drained = drained + 1;
-            }
-            Option::None => {
-                break;
-            }
-        }
-    }
-    if drained != 4 || allocator_has_leaks(&it.alloc) {
+    let alloc_m = m.free_into_alloc();
+    if allocator_has_leaks(&alloc_m) {
         panic();
     }
 
     // 3. Non-empty state followed by Map::free() (verified under ASan+LSan).
-    let mut m2: Map<i64, i64> = Map::new();
-    m2.alloc = allocator_budget(160);
-    m2.insert(10, 100);
-    m2.insert(20, 200);
-    m2.insert(30, 300);
-    m2.insert(40, 400);
-    if m2.reserve(1) || m2.len() != 4 || m2.cap != 4 {
+    let mut m2: Map<i64, i64> = Map::new_in(allocator_budget(300));
+    k = 1;
+    while k <= 7 {
+        m2.insert(k * 10, k * 100);
+        k = k + 1;
+    }
+    if m2.reserve(1) || m2.len() != 7 || m2.cap != 8 {
         panic();
     }
-    if allocator_live_bytes(&m2.alloc) != 64 {
+    if allocator_live_bytes(&m2.alloc) != 136 {
         panic();
     }
     m2.free();
 
-    // 4. Successful multi-doubling growth (0 -> 4 -> 8 -> 16) preserves all entries with zero leaks.
-    let mut m3: Map<i64, i64> = Map::new();
-    m3.alloc = allocator_tracking();
+    // 4. Successful multi-doubling growth (0 -> 8 -> 16) preserves all entries with zero leaks.
+    let mut m3: Map<i64, i64> = Map::new_in(allocator_tracking());
     let mut i = 0;
     while i < 12 {
         m3.insert(i, i * 100 + 7);
@@ -363,7 +384,7 @@ fn test_map_reserve_partial_alloc_failure() {
     if m3.len() != 12 || m3.cap != 16 {
         panic();
     }
-    if allocator_live_bytes(&m3.alloc) != 256 {
+    if allocator_live_bytes(&m3.alloc) != 272 {
         panic();
     }
     i = 0;
@@ -393,6 +414,222 @@ fn test_map_reserve_partial_alloc_failure() {
         }
     }
     if count3 != 12 || allocator_has_leaks(&it3.alloc) {
+        panic();
+    }
+}
+
+fn test_map_swisstable_10k_keys() {
+    let mut m: Map<i64, i64> = Map::new_in(allocator_tracking());
+    let n = 10_000;
+    let mut i = 0;
+    while i < n {
+        if m.insert(i * 31 - 50_000, i * 7 + 3) {
+            panic();
+        }
+        i = i + 1;
+    }
+    if m.len() != n {
+        panic();
+    }
+
+    // Lookup all 10,000 keys in O(1) average time
+    i = 0;
+    while i < n {
+        match m.get(i * 31 - 50_000) {
+            Option::Some(v) => {
+                if *v != i * 7 + 3 {
+                    panic();
+                }
+            }
+            Option::None => {
+                panic();
+            }
+        }
+        i = i + 1;
+    }
+
+    // Remove half of the keys to exercise tombstones
+    i = 0;
+    while i < n / 2 {
+        match m.remove(i * 31 - 50_000) {
+            Option::Some(v) => {
+                if v != i * 7 + 3 {
+                    panic();
+                }
+            }
+            Option::None => {
+                panic();
+            }
+        }
+        i = i + 1;
+    }
+    if m.len() != n / 2 {
+        panic();
+    }
+    if m.contains_key(0 * 31 - 50_000) || !m.contains_key((n - 1) * 31 - 50_000) {
+        panic();
+    }
+
+    let alloc = m.free_into_alloc();
+    if allocator_has_leaks(&alloc) {
+        panic();
+    }
+}
+
+fn test_into_iter_early_exit_free() {
+    // 1. IntoIter<i64> early exit + free_into_alloc() -> zero leaks
+    let mut v: Vec<i64> = Vec::new();
+    v.alloc = allocator_tracking();
+    let mut i = 0;
+    while i < 32 {
+        v.push(i);
+        i = i + 1;
+    }
+    let mut vit = v.into_iter();
+    let mut found = -1;
+    while true {
+        match vit.next() {
+            Option::Some(x) => {
+                if x == 5 {
+                    found = x;
+                    break;
+                }
+            }
+            Option::None => {
+                break;
+            }
+        }
+    }
+    if found != 5 {
+        panic();
+    }
+    let v_alloc = vit.free_into_alloc();
+    if allocator_has_leaks(&v_alloc) {
+        panic();
+    }
+
+    // Also exercise IntoIter::free() directly (verified under ASan+LSan)
+    let mut v2: Vec<i64> = Vec::new();
+    v2.push(1);
+    v2.push(2);
+    v2.push(3);
+    let mut vit2 = v2.into_iter();
+    let _ = vit2.next();
+    vit2.free();
+
+    // 2. MapIntoIter<i64, i64> early exit + free_into_alloc() -> zero leaks
+    let mut m: Map<i64, i64> = Map::new_in(allocator_tracking());
+    i = 0;
+    while i < 32 {
+        m.insert(i, i * 10);
+        i = i + 1;
+    }
+    let mut mit = m.into_iter();
+    let mut seen = 0;
+    while true {
+        match mit.next() {
+            Option::Some(_) => {
+                seen = seen + 1;
+                if seen == 3 {
+                    break;
+                }
+            }
+            Option::None => {
+                break;
+            }
+        }
+    }
+    if seen != 3 {
+        panic();
+    }
+    let m_alloc = mit.free_into_alloc();
+    if allocator_has_leaks(&m_alloc) {
+        panic();
+    }
+
+    // Also exercise MapIntoIter::free() directly (verified under ASan+LSan)
+    let mut m2: Map<i64, i64> = Map::new();
+    m2.insert(1, 10);
+    m2.insert(2, 20);
+    m2.insert(3, 30);
+    let mut mit2 = m2.into_iter();
+    let _ = mit2.next();
+    mit2.free();
+}
+
+struct EmptyUnit {}
+
+fn test_zst_collection_contract() {
+    // Verify Vec<EmptyUnit> and Map<i64, EmptyUnit> accessors and iterators
+    // work without spurious Option::None.
+    let mut zv: Vec<EmptyUnit> = Vec::new();
+    zv.alloc = allocator_tracking();
+    zv.push(EmptyUnit {});
+    zv.push(EmptyUnit {});
+    zv.push(EmptyUnit {});
+    if zv.len() != 3 {
+        panic();
+    }
+    match zv.get(0) {
+        Option::Some(_) => {}
+        Option::None => {
+            panic();
+        }
+    }
+    match zv.get_mut(1) {
+        Option::Some(_) => {}
+        Option::None => {
+            panic();
+        }
+    }
+    match zv.get_cloned(2) {
+        Option::Some(_) => {}
+        Option::None => {
+            panic();
+        }
+    }
+    if zv.iter().count() != 3 || zv.iter_mut().count() != 3 {
+        panic();
+    }
+    let mut zit = zv.into_iter();
+    let mut zcount = 0;
+    while true {
+        match zit.next() {
+            Option::Some(_) => {
+                zcount = zcount + 1;
+            }
+            Option::None => {
+                break;
+            }
+        }
+    }
+    if zcount != 3 || allocator_has_leaks(&zit.alloc) {
+        panic();
+    }
+
+    let mut zm: Map<i64, EmptyUnit> = Map::new_in(allocator_tracking());
+    zm.insert(1, EmptyUnit {});
+    zm.insert(2, EmptyUnit {});
+    if zm.len() != 2 {
+        panic();
+    }
+    match zm.get(1) {
+        Option::Some(_) => {}
+        Option::None => {
+            panic();
+        }
+    }
+    match zm.get_mut(2) {
+        Option::Some(_) => {}
+        Option::None => {
+            panic();
+        }
+    }
+    if zm.iter().count() != 2 || zm.keys().count() != 2 || zm.values().count() != 2 {
+        panic();
+    }
+    let zm_alloc = zm.free_into_alloc();
+    if allocator_has_leaks(&zm_alloc) {
         panic();
     }
 }

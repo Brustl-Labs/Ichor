@@ -91,6 +91,13 @@ fn test_std_collections_hash_map() {
 }
 
 #[test]
+fn test_std_collections_hash_set() {
+    let (code, stdout) = run_ichor_test_file("std/collections/hash_set_test.ichor");
+    assert_eq!(code, 0, "hash_set_test.ichor failed with exit code {}", code);
+    assert_eq!(stdout.trim(), "0");
+}
+
+#[test]
 fn test_std_collections_btree_map() {
     let (code, stdout) = run_ichor_test_file("std/collections/btree_map_test.ichor");
     assert_eq!(code, 0, "btree_map_test.ichor failed with exit code {}", code);

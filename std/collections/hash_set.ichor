@@ -1,6 +1,8 @@
-/// Open-addressing `HashSet` backed by `std::collections::hash_map::HashMap`.
+/// Open-addressing `HashSet` (i64) backed by `std::collections::hash_map::HashMap`
+/// and generic `Set<T>` backed by `std::collections::map::Map<T, u8>`.
 import std::alloc::allocator;
 import std::collections::hash_map;
+import std::collections::map;
 
 /// A hash set of unique 64-bit keys with O(1) average insert, lookup, and removal.
 pub struct HashSet {
@@ -21,8 +23,16 @@ pub fn hash_set_fast() -> HashSet {
     }
 }
 
-/// Creates an empty `HashSet` with preallocated capacity for at least `cap` elements.
+/// Creates an empty `HashSet` with preallocated capacity for at least `cap` elements
+/// using the default DoS-resistant keyed hasher.
 pub fn hash_set_with_capacity(cap: i64) -> HashSet {
+    let created = hash_map_try_with_capacity_in(cap, hasher_default_secure(), allocator_system());
+    HashSet { inner: created.map }
+}
+
+/// Creates an empty `HashSet` with preallocated capacity for at least `cap` elements
+/// using the fast SplitMix64 hasher for trusted keys.
+pub fn hash_set_fast_with_capacity(cap: i64) -> HashSet {
     let created = hash_map_try_with_capacity_in(cap, hasher_fast(), allocator_system());
     HashSet { inner: created.map }
 }
@@ -96,4 +106,95 @@ pub fn hash_set_intersection_count(a: &HashSet, b: &HashSet) -> i64 {
 /// Frees the backing storage of `s`.
 pub fn hash_set_free(s: HashSet) {
     let _ = hash_map_free(s.inner);
+}
+
+// ============================================================================
+// Generic Set<T> (generic HashSet) backed by SwissTable Map<T, u8>
+// ============================================================================
+
+/// Generic open-addressing hash set backed by `Map<T, u8>` with default DoS-resistant
+/// keyed SipHash-2-4 hashing.
+pub struct Set<T> {
+    pub inner: Map<T, u8>,
+}
+
+impl<T> Set<T> {
+    /// Creates an empty `Set<T>` using the default DoS-resistant keyed hasher.
+    pub fn new() -> Set<T> {
+        let m: Map<T, u8> = Map::new();
+        return Set { inner: m };
+    }
+
+    /// Creates an empty `Set<T>` with an explicit allocator and default secure hasher.
+    pub fn new_in(alloc: Allocator) -> Set<T> {
+        let m: Map<T, u8> = Map::new_in(alloc);
+        return Set { inner: m };
+    }
+
+    /// Creates an empty `Set<T>` preallocated for at least `cap` elements
+    /// using the default DoS-resistant keyed hasher.
+    pub fn with_capacity(cap: i64) -> Set<T> {
+        let m: Map<T, u8> = Map::with_capacity(cap);
+        return Set { inner: m };
+    }
+
+    pub fn len(self: &Set<T>) -> i64 {
+        return self.inner.len();
+    }
+
+    pub fn capacity(self: &Set<T>) -> i64 {
+        return self.inner.capacity();
+    }
+
+    pub fn is_empty(self: &Set<T>) -> bool {
+        return self.inner.is_empty();
+    }
+
+    pub fn reserve(self: &mut Set<T>, additional: i64) -> bool {
+        return self.inner.reserve(additional);
+    }
+
+    /// Inserts `value` into the set. Returns `true` if `value` was newly inserted.
+    pub fn insert(self: &mut Set<T>, value: T) -> bool {
+        let before = self.inner.len();
+        let _ = self.inner.insert(value, 1 as u8);
+        return self.inner.len() > before;
+    }
+
+    /// Returns `true` if `value` is contained in the set.
+    pub fn contains(self: &Set<T>, value: T) -> bool {
+        return self.inner.contains_key(value);
+    }
+
+    /// Removes `value` from the set. Returns `true` if it was present.
+    pub fn remove(self: &mut Set<T>, value: T) -> bool {
+        match self.inner.remove(value) {
+            Option::Some(_) => {
+                return true;
+            }
+            Option::None => {
+                return false;
+            }
+        }
+    }
+
+    /// Removes all elements from the set while retaining allocated capacity.
+    pub fn clear(self: &mut Set<T>) {
+        self.inner.clear();
+    }
+
+    /// Lazy borrowing iterator yielding `view T`.
+    pub fn iter(self: &Set<T>) -> MapKeysIter<T> {
+        return self.inner.keys();
+    }
+
+    /// Explicitly frees the backing heap buffers.
+    pub fn free(move self: Set<T>) {
+        self.inner.free();
+    }
+
+    /// Explicitly frees the backing heap buffers and returns the allocator for leak verification.
+    pub fn free_into_alloc(move self: Set<T>) -> Allocator {
+        return self.inner.free_into_alloc();
+    }
 }

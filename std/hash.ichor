@@ -1,5 +1,8 @@
-/// Streaming non-cryptographic hashing utilities (64-bit FNV-1a).
+/// Streaming non-cryptographic hashing utilities (64-bit FNV-1a and keyed SipHash-2-4)
+/// and the `Hash` trait for primitive types and `str`.
+import std::alloc::allocator;
 import std::num;
+import std::sys::random;
 
 /// Streaming 64-bit FNV-1a hasher for strings, byte spans, and integers.
 pub struct FnvHasher {
@@ -58,4 +61,296 @@ pub fn hash_i64_fnv1a(val: i64) -> u64 {
     let mut h = fnv_new();
     fnv_write_i64(&mut h, val);
     fnv_finish(&h)
+}
+
+// ============================================================================
+// Streaming Keyed SipHash-2-4 Hasher (DoS-resistant)
+// ============================================================================
+
+fn sip_rotl64(x: u64, r: u64) -> u64 {
+    return (x << r) | (x >> ((64 as u64) - r));
+}
+
+/// Streaming keyed SipHash-2-4 hasher.
+pub struct SipHasher {
+    pub v0: u64,
+    pub v1: u64,
+    pub v2: u64,
+    pub v3: u64,
+    pub tail: u64,
+    pub tail_len: i64,
+    pub total_len: i64,
+}
+
+fn sip_round(h: &mut SipHasher) {
+    h.v0 = wrapping_add_u64(h.v0, h.v1);
+    h.v1 = sip_rotl64(h.v1, 13 as u64);
+    h.v1 = h.v1 ^ h.v0;
+    h.v0 = sip_rotl64(h.v0, 32 as u64);
+    h.v2 = wrapping_add_u64(h.v2, h.v3);
+    h.v3 = sip_rotl64(h.v3, 16 as u64);
+    h.v3 = h.v3 ^ h.v2;
+    h.v0 = wrapping_add_u64(h.v0, h.v3);
+    h.v3 = sip_rotl64(h.v3, 21 as u64);
+    h.v3 = h.v3 ^ h.v0;
+    h.v2 = wrapping_add_u64(h.v2, h.v1);
+    h.v1 = sip_rotl64(h.v1, 17 as u64);
+    h.v1 = h.v1 ^ h.v2;
+    h.v2 = sip_rotl64(h.v2, 32 as u64);
+}
+
+fn sip_compress(h: &mut SipHasher, m: u64) {
+    h.v3 = h.v3 ^ m;
+    sip_round(&mut *h);
+    sip_round(&mut *h);
+    h.v0 = h.v0 ^ m;
+}
+
+/// Creates a new keyed SipHash-2-4 hasher with explicit 128-bit key `(k0, k1)`.
+pub fn sip_hasher_new(k0: u64, k1: u64) -> SipHasher {
+    return SipHasher {
+        v0: (0x736f6d6570736575 as u64) ^ k0,
+        v1: (0x646f72616e646f6d as u64) ^ k1,
+        v2: (0x6c7967656e657261 as u64) ^ k0,
+        v3: (0x7465646279746573 as u64) ^ k1,
+        tail: 0 as u64,
+        tail_len: 0,
+        total_len: 0,
+    };
+}
+
+/// Creates a new keyed SipHash-2-4 hasher seeded from the OS CSPRNG.
+pub fn sip_hasher_default_secure() -> SipHasher {
+    return sip_hasher_new(os_random_u64(), os_random_u64());
+}
+
+/// Feeds a single byte (low 8 bits) into the SipHash-2-4 state.
+pub fn sip_write_byte(h: &mut SipHasher, byte: i64) {
+    let b = (byte & 255) as u64;
+    let shift = (h.tail_len * 8) as u64;
+    h.tail = h.tail | (b << shift);
+    h.tail_len = h.tail_len + 1;
+    h.total_len = h.total_len + 1;
+    if h.tail_len == 8 {
+        let block = h.tail;
+        h.tail = 0 as u64;
+        h.tail_len = 0;
+        sip_compress(&mut *h, block);
+    }
+}
+
+/// Feeds a `u8` value into the SipHash-2-4 state.
+pub fn sip_write_u8(h: &mut SipHasher, val: u8) {
+    sip_write_byte(&mut *h, val as i64);
+}
+
+/// Feeds an `i8` value into the SipHash-2-4 state.
+pub fn sip_write_i8(h: &mut SipHasher, val: i8) {
+    sip_write_byte(&mut *h, val as i64);
+}
+
+/// Feeds a 16-bit unsigned integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_u16(h: &mut SipHasher, val: u16) {
+    let u = val as u64;
+    sip_write_byte(&mut *h, (u & (0xff as u64)) as i64);
+    sip_write_byte(&mut *h, ((u >> (8 as u64)) & (0xff as u64)) as i64);
+}
+
+/// Feeds a 16-bit signed integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_i16(h: &mut SipHasher, val: i16) {
+    sip_write_u16(&mut *h, val as u16);
+}
+
+/// Feeds a 32-bit unsigned integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_u32(h: &mut SipHasher, val: u32) {
+    let mut u = val as u64;
+    let mut i = 0;
+    while i < 4 {
+        sip_write_byte(&mut *h, (u & (0xff as u64)) as i64);
+        u = u >> (8 as u64);
+        i = i + 1;
+    }
+}
+
+/// Feeds a 32-bit signed integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_i32(h: &mut SipHasher, val: i32) {
+    sip_write_u32(&mut *h, val as u32);
+}
+
+/// Feeds a 64-bit unsigned integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_u64(h: &mut SipHasher, val: u64) {
+    if h.tail_len == 0 {
+        h.total_len = h.total_len + 8;
+        sip_compress(&mut *h, val);
+        return;
+    }
+    let mut u = val;
+    let mut i = 0;
+    while i < 8 {
+        sip_write_byte(&mut *h, (u & (0xff as u64)) as i64);
+        u = u >> (8 as u64);
+        i = i + 1;
+    }
+}
+
+/// Feeds a 64-bit signed integer (little-endian) into the SipHash-2-4 state.
+pub fn sip_write_i64(h: &mut SipHasher, val: i64) {
+    sip_write_u64(&mut *h, val as u64);
+}
+
+/// Feeds a boolean value into the SipHash-2-4 state.
+pub fn sip_write_bool(h: &mut SipHasher, val: bool) {
+    if val {
+        sip_write_byte(&mut *h, 1);
+    } else {
+        sip_write_byte(&mut *h, 0);
+    }
+}
+
+/// Feeds all UTF-8 bytes of `s` (plus length delimiter) into the SipHash-2-4 state.
+pub fn sip_write_str(h: &mut SipHasher, s: str) {
+    let n = str_len(s);
+    let mut i = 0;
+    while i < n {
+        sip_write_byte(&mut *h, str_byte_at(s, i));
+        i = i + 1;
+    }
+    sip_write_byte(&mut *h, 255);
+}
+
+/// Feeds `len` bytes starting at `ptr` into the SipHash-2-4 state.
+pub fn sip_write_bytes(h: &mut SipHasher, ptr: u64, len: i64) {
+    if ptr == (0 as u64) || len <= 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < len {
+        sip_write_byte(&mut *h, buf_read_u8(ptr, i));
+        i = i + 1;
+    }
+}
+
+/// Finalizes and returns the 64-bit SipHash-2-4 digest without mutating `h`.
+pub fn sip_finish(h: &SipHasher) -> u64 {
+    let mut tmp = SipHasher {
+        v0: h.v0,
+        v1: h.v1,
+        v2: h.v2,
+        v3: h.v3,
+        tail: h.tail,
+        tail_len: h.tail_len,
+        total_len: h.total_len,
+    };
+    let len_byte = ((tmp.total_len & 255) as u64) << (56 as u64);
+    let last_block = tmp.tail | len_byte;
+    sip_compress(&mut tmp, last_block);
+    tmp.v2 = tmp.v2 ^ (0xff as u64);
+    sip_round(&mut tmp);
+    sip_round(&mut tmp);
+    sip_round(&mut tmp);
+    sip_round(&mut tmp);
+    return tmp.v0 ^ tmp.v1 ^ tmp.v2 ^ tmp.v3;
+}
+
+impl SipHasher {
+    pub fn new(k0: u64, k1: u64) -> SipHasher {
+        return sip_hasher_new(k0, k1);
+    }
+
+    pub fn default_secure() -> SipHasher {
+        return sip_hasher_default_secure();
+    }
+
+    pub fn write_byte(self: &mut SipHasher, byte: i64) {
+        sip_write_byte(&mut *self, byte);
+    }
+
+    pub fn write_u64(self: &mut SipHasher, val: u64) {
+        sip_write_u64(&mut *self, val);
+    }
+
+    pub fn write_i64(self: &mut SipHasher, val: i64) {
+        sip_write_i64(&mut *self, val);
+    }
+
+    pub fn write_str(self: &mut SipHasher, s: str) {
+        sip_write_str(&mut *self, s);
+    }
+
+    pub fn write_bytes(self: &mut SipHasher, ptr: u64, len: i64) {
+        sip_write_bytes(&mut *self, ptr, len);
+    }
+
+    pub fn finish(self: &SipHasher) -> u64 {
+        return sip_finish(self);
+    }
+}
+
+// ============================================================================
+// Hash Trait and Implementations for Primitive Types and `str`
+// ============================================================================
+
+/// Trait for hashable types that feed their state into a streaming `SipHasher`.
+pub trait Hash {
+    fn hash(self: &Self, state: &mut SipHasher);
+}
+
+impl Hash for i64 {
+    fn hash(self: &i64, state: &mut SipHasher) {
+        sip_write_i64(state, *self);
+    }
+}
+
+impl Hash for u64 {
+    fn hash(self: &u64, state: &mut SipHasher) {
+        sip_write_u64(state, *self);
+    }
+}
+
+impl Hash for i32 {
+    fn hash(self: &i32, state: &mut SipHasher) {
+        sip_write_i32(state, *self);
+    }
+}
+
+impl Hash for u32 {
+    fn hash(self: &u32, state: &mut SipHasher) {
+        sip_write_u32(state, *self);
+    }
+}
+
+impl Hash for i16 {
+    fn hash(self: &i16, state: &mut SipHasher) {
+        sip_write_i16(state, *self);
+    }
+}
+
+impl Hash for u16 {
+    fn hash(self: &u16, state: &mut SipHasher) {
+        sip_write_u16(state, *self);
+    }
+}
+
+impl Hash for i8 {
+    fn hash(self: &i8, state: &mut SipHasher) {
+        sip_write_i8(state, *self);
+    }
+}
+
+impl Hash for u8 {
+    fn hash(self: &u8, state: &mut SipHasher) {
+        sip_write_u8(state, *self);
+    }
+}
+
+impl Hash for bool {
+    fn hash(self: &bool, state: &mut SipHasher) {
+        sip_write_bool(state, *self);
+    }
+}
+
+impl Hash for str {
+    fn hash(self: &str, state: &mut SipHasher) {
+        sip_write_str(state, *self);
+    }
 }

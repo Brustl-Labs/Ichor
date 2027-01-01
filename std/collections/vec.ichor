@@ -274,7 +274,7 @@ pub struct VecIntoIter<T> {
 
 impl<T> Iter<T> {
     pub fn next(self: &mut Iter<T>) -> Option<view T> {
-        if self.index >= self.len || self.ptr == (0 as u64) {
+        if self.index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
         let idx = self.index;
@@ -293,7 +293,7 @@ impl<T> Iter<T> {
 
     pub fn count(mut self: Iter<T>) -> i64 {
         let mut n = 0;
-        while self.index < self.len && self.ptr != (0 as u64) {
+        while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
             self.index = self.index + 1;
             n = n + 1;
         }
@@ -304,7 +304,7 @@ impl<T> Iter<T> {
 impl<T> FilterIter<T> {
     pub fn next(self: &mut FilterIter<T>) -> Option<view T> {
         let f = self.pred;
-        while self.index < self.len && self.ptr != (0 as u64) {
+        while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
             let idx = self.index;
             self.index = idx + 1;
             let elem = buf_ref::<T>(self.ptr, idx);
@@ -318,7 +318,7 @@ impl<T> FilterIter<T> {
     pub fn count(mut self: FilterIter<T>) -> i64 {
         let f = self.pred;
         let mut n = 0;
-        while self.index < self.len && self.ptr != (0 as u64) {
+        while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
             let elem = buf_ref::<T>(self.ptr, self.index);
             self.index = self.index + 1;
             if f(elem) {
@@ -331,7 +331,7 @@ impl<T> FilterIter<T> {
 
 impl<T> IterMut<T> {
     pub fn next(self: &mut IterMut<T>) -> Option<mut view T> {
-        if self.index >= self.len || self.ptr == (0 as u64) {
+        if self.index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
         let idx = self.index;
@@ -341,7 +341,7 @@ impl<T> IterMut<T> {
 
     pub fn count(mut self: IterMut<T>) -> i64 {
         let mut n = 0;
-        while self.index < self.len && self.ptr != (0 as u64) {
+        while self.index < self.len && (size_of::<T>() == 0 || self.ptr != (0 as u64)) {
             self.index = self.index + 1;
             n = n + 1;
         }
@@ -351,7 +351,7 @@ impl<T> IterMut<T> {
 
 impl<T> IntoIter<T> {
     pub fn next(self: &mut IntoIter<T>) -> Option<T> {
-        if self.index >= self.len || self.ptr == (0 as u64) {
+        if self.index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             if self.ptr != (0 as u64) && self.cap > 0 {
                 let old_ptr = self.ptr;
                 let old_cap = self.cap;
@@ -380,6 +380,23 @@ impl<T> IntoIter<T> {
             return 0;
         }
         return rem;
+    }
+
+    /// Explicitly frees the backing heap buffer (safe for early loop exit).
+    pub fn free(move self: IntoIter<T>) {
+        if self.ptr != (0 as u64) && self.cap > 0 {
+            let mut a = self.alloc;
+            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+        }
+    }
+
+    /// Explicitly frees the backing heap buffer and returns the allocator for leak verification.
+    pub fn free_into_alloc(move self: IntoIter<T>) -> Allocator {
+        let mut a = self.alloc;
+        if self.ptr != (0 as u64) && self.cap > 0 {
+            alloc_deallocate(&mut a, self.ptr, layout_array::<T>(self.cap));
+        }
+        return a;
     }
 }
 
@@ -420,7 +437,12 @@ impl<T> Vec<T> {
             return additional == 0;
         }
         let max_i64 = 9_223_372_036_854_775_807;
-        if additional > max_i64 - self.len {
+        let elem_size = size_of::<T>();
+        let mut max_elems = max_i64;
+        if elem_size > 0 {
+            max_elems = max_i64 / elem_size;
+        }
+        if additional > max_elems - self.len {
             return false;
         }
         let needed = self.len + additional;
@@ -432,7 +454,7 @@ impl<T> Vec<T> {
             new_cap = 4;
         }
         while new_cap < needed {
-            if new_cap > max_i64 / 2 {
+            if new_cap > max_elems / 2 {
                 new_cap = needed;
                 break;
             }
@@ -478,7 +500,7 @@ impl<T> Vec<T> {
 
     /// Borrows the element at `index` without cloning.
     pub fn get(self: &Vec<T>, index: i64) -> Option<view T> {
-        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+        if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
         return Option::Some(buf_ref::<T>(self.ptr, index));
@@ -486,7 +508,7 @@ impl<T> Vec<T> {
 
     /// Exclusively borrows the element at `index` mutably without cloning.
     pub fn get_mut(self: &mut Vec<T>, index: i64) -> Option<mut view T> {
-        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+        if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
         return Option::Some(buf_ref_mut::<T>(self.ptr, index));
@@ -494,7 +516,7 @@ impl<T> Vec<T> {
 
     /// Explicit opt-in clone of the element at `index`.
     pub fn get_cloned(self: &Vec<T>, index: i64) -> Option<T> {
-        if index < 0 || index >= self.len || self.ptr == (0 as u64) {
+        if index < 0 || index >= self.len || (size_of::<T>() > 0 && self.ptr == (0 as u64)) {
             return Option::None;
         }
         return Option::Some(buf_read::<T>(self.ptr, index));
