@@ -192,8 +192,29 @@ fn parse_type(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
         return ast_add_ty(&mut *ast, ty_array(), elem, arr_len);
     }
 
-    // Named type, path type (mod::Type), Box<T>, or generic Type<T, ...>
+    // mut view T (mutable reference type alias)
+    if k == tk_mut() && p_kind_at(&*p, ts, 1) == tk_ident() {
+        let voff = p_tok_off(ts, p.pos + 1);
+        let vlen = p_tok_len(ts, p.pos + 1);
+        if bytes_eq_cstr(ts.str_pool.ptr + (voff as u64), vlen, "view") {
+            p.pos += 2;
+            let inner = parse_type(&mut *p, ts, &mut *ast);
+            return ast_add_ty(&mut *ast, ty_ref(), inner, 1);
+        }
+    }
+
+    // Named type, path type (mod::Type), view T, Box<T>, or generic Type<T, ...>
     if k == tk_ident() {
+        let voff = p_tok_off(ts, p.pos);
+        let vlen = p_tok_len(ts, p.pos);
+        let nk = p_kind_at(&*p, ts, 1);
+        if bytes_eq_cstr(ts.str_pool.ptr + (voff as u64), vlen, "view")
+            && (nk == tk_ident() || nk == tk_amp() || nk == tk_star() || nk == tk_lbracket() || nk == tk_lparen() || nk == tk_mut())
+        {
+            p.pos += 1;
+            let inner = parse_type(&mut *p, ts, &mut *ast);
+            return ast_add_ty(&mut *ast, ty_ref(), inner, 0);
+        }
         let mut idx = p.pos;
         p.pos += 1;
         while p_eat(&mut *p, ts, tk_coloncolon()) {
@@ -858,6 +879,16 @@ fn parse_param_list(p: &mut Parser, ts: &TokStream, ast: &mut Ast) -> i64 {
     let mut p_muts = ib_new();
 
     while p_kind(&*p, ts) != tk_rparen() && p_kind(&*p, ts) != tk_eof() && p.err == 0 {
+        if p_kind(&*p, ts) == tk_ident() {
+            let moff = p_tok_off(ts, p.pos);
+            let mlen = p_tok_len(ts, p.pos);
+            let nk = p_kind_at(&*p, ts, 1);
+            if bytes_eq_cstr(ts.str_pool.ptr + (moff as u64), mlen, "move")
+                && (nk == tk_ident() || nk == tk_mut() || nk == tk_amp())
+            {
+                p.pos += 1;
+            }
+        }
         let mut is_mut = 0;
         let mut is_ref_self = 0;
         if p_eat(&mut *p, ts, tk_amp()) {
