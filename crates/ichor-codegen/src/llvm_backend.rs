@@ -365,6 +365,7 @@ fn generate_llvm_ir_for_cgu_target(
     let mut out = String::with_capacity(if is_multi_cgu { 8192 } else { 24576 });
     let mut fn_buf = String::with_capacity(if is_multi_cgu { 8192 } else { 16384 });
     let mut intrinsics: BTreeSet<String> = BTreeSet::new();
+    let mut used_helpers: BTreeSet<&'static str> = BTreeSet::new();
     let mut str_globals: Vec<String> = Vec::new();
     let mut next_str_id: usize = 0;
 
@@ -536,22 +537,6 @@ fn generate_llvm_ir_for_cgu_target(
         out.push('\n');
     }
 
-    // Constant format strings for built-in print intrinsics
-    out.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\", align 1\n");
-    out.push_str("@.fmt_i64_ln = private unnamed_addr constant [6 x i8] c\"%lld\\0A\\00\", align 1\n");
-    out.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6f\\00\", align 1\n");
-    out.push_str("@.fmt_f64_ln = private unnamed_addr constant [6 x i8] c\"%.6f\\0A\\00\", align 1\n");
-    out.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1\n");
-    out.push_str("@.fmt_str_ln = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1\n");
-    out.push_str("@.fmt_str_n = private unnamed_addr constant [5 x i8] c\"%.*s\\00\", align 1\n");
-    out.push_str("@.fmt_str_n_ln = private unnamed_addr constant [6 x i8] c\"%.*s\\0A\\00\", align 1\n");
-    out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
-    out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
-    out.push_str("@.msg_assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\0A\", align 1\n");
-    out.push_str("@.fmt_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: %lld != %lld\\0A\\00\", align 1\n");
-    out.push_str("@.msg_panic = private unnamed_addr constant [15 x i8] c\"explicit panic\\0A\", align 1\n");
-    out.push_str("@.msg_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \", align 1\n");
-    out.push_str("@.msg_newline = private unnamed_addr constant [1 x i8] c\"\\0A\", align 1\n");
     if need_cpu_init {
         if is_primary_cgu {
             out.push_str(
@@ -588,9 +573,6 @@ fn generate_llvm_ir_for_cgu_target(
         }
     }
     out.push('\n');
-
-    // Built-in print helper definitions (kept internal per CGU for zero-overhead inlining)
-    emit_print_helpers(&mut fn_buf);
 
     let struct_map: HashMap<String, StructInfo> = mir
         .structs
@@ -750,12 +732,15 @@ fn generate_llvm_ir_for_cgu_target(
                     fn_sigs: &fn_sigs,
                     extern_sigs: &extern_sigs,
                     intrinsics: &mut intrinsics,
+                    used_helpers: &mut used_helpers,
                     str_globals: &mut str_globals,
                     next_str_id: &mut next_str_id,
                     target,
                     overflow_checks,
                     next_reg: 0,
                     addr_taken: Vec::new(),
+                    local_storage: Vec::new(),
+                    ssa_vals: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.baseline", func.name),
@@ -772,12 +757,15 @@ fn generate_llvm_ir_for_cgu_target(
                     fn_sigs: &fn_sigs,
                     extern_sigs: &extern_sigs,
                     intrinsics: &mut intrinsics,
+                    used_helpers: &mut used_helpers,
                     str_globals: &mut str_globals,
                     next_str_id: &mut next_str_id,
                     target,
                     overflow_checks,
                     next_reg: 0,
                     addr_taken: Vec::new(),
+                    local_storage: Vec::new(),
+                    ssa_vals: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.sse4_2", func.name),
@@ -794,12 +782,15 @@ fn generate_llvm_ir_for_cgu_target(
                     fn_sigs: &fn_sigs,
                     extern_sigs: &extern_sigs,
                     intrinsics: &mut intrinsics,
+                    used_helpers: &mut used_helpers,
                     str_globals: &mut str_globals,
                     next_str_id: &mut next_str_id,
                     target,
                     overflow_checks,
                     next_reg: 0,
                     addr_taken: Vec::new(),
+                    local_storage: Vec::new(),
+                    ssa_vals: Vec::new(),
                 };
                 emitter.emit_function_named(
                     &format!("ichor_fn_{}.avx2", func.name),
@@ -819,12 +810,15 @@ fn generate_llvm_ir_for_cgu_target(
                 fn_sigs: &fn_sigs,
                 extern_sigs: &extern_sigs,
                 intrinsics: &mut intrinsics,
+                used_helpers: &mut used_helpers,
                 str_globals: &mut str_globals,
                 next_str_id: &mut next_str_id,
                 target,
                 overflow_checks,
                 next_reg: 0,
                 addr_taken: Vec::new(),
+                local_storage: Vec::new(),
+                ssa_vals: Vec::new(),
             };
             emitter.emit_function_named(&format!("ichor_fn_{}", func.name), "#0", false);
         }
@@ -839,12 +833,15 @@ fn generate_llvm_ir_for_cgu_target(
             fn_sigs: &fn_sigs,
             extern_sigs: &extern_sigs,
             intrinsics: &mut intrinsics,
+            used_helpers: &mut used_helpers,
             str_globals: &mut str_globals,
             next_str_id: &mut next_str_id,
             target,
             overflow_checks,
             next_reg: 0,
             addr_taken: Vec::new(),
+            local_storage: Vec::new(),
+            ssa_vals: Vec::new(),
         };
         emitter.emit_function_with_linkage(
             &format!("ichor_fn_{}", func.name),
@@ -919,6 +916,9 @@ fn generate_llvm_ir_for_cgu_target(
     if !intrinsics.is_empty() {
         out.push('\n');
     }
+    // Emit only the built-in print/assert/panic format globals and helpers used by this CGU
+    emit_print_helper_globals(&mut out, &used_helpers);
+    emit_print_helpers(&mut out, &used_helpers);
     out.push_str(&fn_buf);
 
     // Emit attribute groups
@@ -1182,134 +1182,238 @@ store_features:\n\
     out.push_str("  ret void\n}\n\n");
 }
 
-fn emit_print_helpers(out: &mut String) {
-    out.push_str(
-        "define internal void @ichor_print_i64(i64 noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_i64, i64 noundef %v)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_println_i64(i64 noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_i64_ln, i64 noundef %v)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_print_f64(double noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64, double noundef %v)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_println_f64(double noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %v)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_print_f32(float noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%d = fpext float %v to double\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64, double noundef %d)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_println_f32(float noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%d = fpext float %v to double\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %d)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_assert(i8 noundef %cond) nounwind {\n\
-         entry:\n\
-         \x20\x20%ok = icmp ne i8 %cond, 0\n\
-         \x20\x20br i1 %ok, label %pass, label %fail\n\
-         pass:\n\
-         \x20\x20ret void\n\
-         fail:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert, i64 noundef 17)\n\
-         \x20\x20call void @exit(i32 noundef 101)\n\
-         \x20\x20unreachable\n\
-         }\n\n\
-         define internal void @ichor_assert_eq(i64 noundef %a, i64 noundef %b) nounwind {\n\
-         entry:\n\
-         \x20\x20%ok = icmp eq i64 %a, %b\n\
-         \x20\x20br i1 %ok, label %pass, label %fail\n\
-         pass:\n\
-         \x20\x20ret void\n\
-         fail:\n\
-         \x20\x20%buf = alloca [96 x i8], align 1\n\
-         \x20\x20%n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr noundef %buf, i64 noundef 96, ptr noundef @.fmt_assert_eq, i64 noundef %a, i64 noundef %b)\n\
-         \x20\x20%n64 = sext i32 %n to i64\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef %buf, i64 noundef %n64)\n\
-         \x20\x20call void @exit(i32 noundef 101)\n\
-         \x20\x20unreachable\n\
-         }\n\n\
-         define internal void @ichor_panic() nounwind {\n\
-         entry:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic, i64 noundef 15)\n\
-         \x20\x20call void @exit(i32 noundef 101)\n\
-         \x20\x20unreachable\n\
-         }\n\n\
-         define internal void @ichor_print_bool(i8 noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%c = icmp ne i8 %v, 0\n\
-         \x20\x20%s = select i1 %c, ptr @.str_true, ptr @.str_false\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str, ptr noundef %s)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_println_bool(i8 noundef %v) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%c = icmp ne i8 %v, 0\n\
-         \x20\x20%s = select i1 %c, ptr @.str_true, ptr @.str_false\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_ln, ptr noundef %s)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_print_str({ ptr, i64 } %s) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
-         \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
-         \x20\x20%p_ok = icmp ne ptr %p, null\n\
-         \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
-         \x20\x20%ok = and i1 %p_ok, %len_ok\n\
-         \x20\x20br i1 %ok, label %do_print, label %done\n\
-         do_print:\n\
-         \x20\x20%len32 = trunc i64 %len to i32\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n, i32 noundef %len32, ptr noundef %p)\n\
-         \x20\x20br label %done\n\
-         done:\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_println_str({ ptr, i64 } %s) nounwind inlinehint {\n\
-         entry:\n\
-         \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
-         \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
-         \x20\x20%p_ok = icmp ne ptr %p, null\n\
-         \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
-         \x20\x20%ok = and i1 %p_ok, %len_ok\n\
-         \x20\x20br i1 %ok, label %do_print, label %empty\n\
-         do_print:\n\
-         \x20\x20%len32 = trunc i64 %len to i32\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n_ln, i32 noundef %len32, ptr noundef %p)\n\
-         \x20\x20ret void\n\
-         empty:\n\
-         \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n_ln, i32 noundef 0, ptr noundef @.msg_newline)\n\
-         \x20\x20ret void\n\
-         }\n\n\
-         define internal void @ichor_rt_panic_str({ ptr, i64 } %s) nounwind {\n\
-         entry:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic_prefix, i64 noundef 7)\n\
-         \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
-         \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
-         \x20\x20%p_ok = icmp ne ptr %p, null\n\
-         \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
-         \x20\x20%ok = and i1 %p_ok, %len_ok\n\
-         \x20\x20br i1 %ok, label %do_write, label %finish\n\
-         do_write:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef %p, i64 noundef %len)\n\
-         \x20\x20br label %finish\n\
-         finish:\n\
-         \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_newline, i64 noundef 1)\n\
-         \x20\x20call void @exit(i32 noundef 101)\n\
-         \x20\x20unreachable\n\
-         }\n\n",
-    );
+fn emit_print_helper_globals(out: &mut String, used_helpers: &BTreeSet<&'static str>) {
+    if used_helpers.is_empty() {
+        return;
+    }
+    if used_helpers.contains("ichor_print_i64") {
+        out.push_str("@.fmt_i64 = private unnamed_addr constant [5 x i8] c\"%lld\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_println_i64") {
+        out.push_str("@.fmt_i64_ln = private unnamed_addr constant [6 x i8] c\"%lld\\0A\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_print_f64") || used_helpers.contains("ichor_print_f32") {
+        out.push_str("@.fmt_f64 = private unnamed_addr constant [5 x i8] c\"%.6f\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_println_f64") || used_helpers.contains("ichor_println_f32") {
+        out.push_str("@.fmt_f64_ln = private unnamed_addr constant [6 x i8] c\"%.6f\\0A\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_print_bool") {
+        out.push_str("@.fmt_str = private unnamed_addr constant [3 x i8] c\"%s\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_println_bool") {
+        out.push_str("@.fmt_str_ln = private unnamed_addr constant [4 x i8] c\"%s\\0A\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_print_str") {
+        out.push_str("@.fmt_str_n = private unnamed_addr constant [5 x i8] c\"%.*s\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_println_str") {
+        out.push_str("@.fmt_str_n_ln = private unnamed_addr constant [6 x i8] c\"%.*s\\0A\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_print_bool") || used_helpers.contains("ichor_println_bool") {
+        out.push_str("@.str_true = private unnamed_addr constant [5 x i8] c\"true\\00\", align 1\n");
+        out.push_str("@.str_false = private unnamed_addr constant [6 x i8] c\"false\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_assert") {
+        out.push_str("@.msg_assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\0A\", align 1\n");
+    }
+    if used_helpers.contains("ichor_assert_eq") {
+        out.push_str("@.fmt_assert_eq = private unnamed_addr constant [32 x i8] c\"assertion failed: %lld != %lld\\0A\\00\", align 1\n");
+    }
+    if used_helpers.contains("ichor_panic") {
+        out.push_str("@.msg_panic = private unnamed_addr constant [15 x i8] c\"explicit panic\\0A\", align 1\n");
+    }
+    if used_helpers.contains("ichor_rt_panic_str") {
+        out.push_str("@.msg_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \", align 1\n");
+    }
+    if used_helpers.contains("ichor_println_str") || used_helpers.contains("ichor_rt_panic_str") {
+        out.push_str("@.msg_newline = private unnamed_addr constant [1 x i8] c\"\\0A\", align 1\n");
+    }
+    out.push('\n');
+}
+
+fn emit_print_helpers(out: &mut String, used_helpers: &BTreeSet<&'static str>) {
+    if used_helpers.contains("ichor_print_i64") {
+        out.push_str(
+            "define internal void @ichor_print_i64(i64 noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_i64, i64 noundef %v)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_println_i64") {
+        out.push_str(
+            "define internal void @ichor_println_i64(i64 noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_i64_ln, i64 noundef %v)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_print_f64") {
+        out.push_str(
+            "define internal void @ichor_print_f64(double noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64, double noundef %v)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_println_f64") {
+        out.push_str(
+            "define internal void @ichor_println_f64(double noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %v)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_print_f32") {
+        out.push_str(
+            "define internal void @ichor_print_f32(float noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%d = fpext float %v to double\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64, double noundef %d)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_println_f32") {
+        out.push_str(
+            "define internal void @ichor_println_f32(float noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%d = fpext float %v to double\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_f64_ln, double noundef %d)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_assert") {
+        out.push_str(
+            "define internal void @ichor_assert(i8 noundef %cond) nounwind {\n\
+             entry:\n\
+             \x20\x20%ok = icmp ne i8 %cond, 0\n\
+             \x20\x20br i1 %ok, label %pass, label %fail\n\
+             pass:\n\
+             \x20\x20ret void\n\
+             fail:\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_assert, i64 noundef 17)\n\
+             \x20\x20call void @exit(i32 noundef 101)\n\
+             \x20\x20unreachable\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_assert_eq") {
+        out.push_str(
+            "define internal void @ichor_assert_eq(i64 noundef %a, i64 noundef %b) nounwind {\n\
+             entry:\n\
+             \x20\x20%ok = icmp eq i64 %a, %b\n\
+             \x20\x20br i1 %ok, label %pass, label %fail\n\
+             pass:\n\
+             \x20\x20ret void\n\
+             fail:\n\
+             \x20\x20%buf = alloca [96 x i8], align 1\n\
+             \x20\x20%n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr noundef %buf, i64 noundef 96, ptr noundef @.fmt_assert_eq, i64 noundef %a, i64 noundef %b)\n\
+             \x20\x20%n64 = sext i32 %n to i64\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef %buf, i64 noundef %n64)\n\
+             \x20\x20call void @exit(i32 noundef 101)\n\
+             \x20\x20unreachable\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_panic") {
+        out.push_str(
+            "define internal void @ichor_panic() nounwind {\n\
+             entry:\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic, i64 noundef 15)\n\
+             \x20\x20call void @exit(i32 noundef 101)\n\
+             \x20\x20unreachable\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_print_bool") {
+        out.push_str(
+            "define internal void @ichor_print_bool(i8 noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%c = icmp ne i8 %v, 0\n\
+             \x20\x20%s = select i1 %c, ptr @.str_true, ptr @.str_false\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str, ptr noundef %s)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_println_bool") {
+        out.push_str(
+            "define internal void @ichor_println_bool(i8 noundef %v) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%c = icmp ne i8 %v, 0\n\
+             \x20\x20%s = select i1 %c, ptr @.str_true, ptr @.str_false\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_ln, ptr noundef %s)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_print_str") {
+        out.push_str(
+            "define internal void @ichor_print_str({ ptr, i64 } %s) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
+             \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
+             \x20\x20%p_ok = icmp ne ptr %p, null\n\
+             \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
+             \x20\x20%ok = and i1 %p_ok, %len_ok\n\
+             \x20\x20br i1 %ok, label %do_print, label %done\n\
+             do_print:\n\
+             \x20\x20%len32 = trunc i64 %len to i32\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n, i32 noundef %len32, ptr noundef %p)\n\
+             \x20\x20br label %done\n\
+             done:\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_println_str") {
+        out.push_str(
+            "define internal void @ichor_println_str({ ptr, i64 } %s) nounwind inlinehint {\n\
+             entry:\n\
+             \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
+             \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
+             \x20\x20%p_ok = icmp ne ptr %p, null\n\
+             \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
+             \x20\x20%ok = and i1 %p_ok, %len_ok\n\
+             \x20\x20br i1 %ok, label %do_print, label %empty\n\
+             do_print:\n\
+             \x20\x20%len32 = trunc i64 %len to i32\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n_ln, i32 noundef %len32, ptr noundef %p)\n\
+             \x20\x20ret void\n\
+             empty:\n\
+             \x20\x20call i32 (ptr, ...) @printf(ptr noundef @.fmt_str_n_ln, i32 noundef 0, ptr noundef @.msg_newline)\n\
+             \x20\x20ret void\n\
+             }\n\n",
+        );
+    }
+    if used_helpers.contains("ichor_rt_panic_str") {
+        out.push_str(
+            "define internal void @ichor_rt_panic_str({ ptr, i64 } %s) nounwind {\n\
+             entry:\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_panic_prefix, i64 noundef 7)\n\
+             \x20\x20%p = extractvalue { ptr, i64 } %s, 0\n\
+             \x20\x20%len = extractvalue { ptr, i64 } %s, 1\n\
+             \x20\x20%p_ok = icmp ne ptr %p, null\n\
+             \x20\x20%len_ok = icmp sgt i64 %len, 0\n\
+             \x20\x20%ok = and i1 %p_ok, %len_ok\n\
+             \x20\x20br i1 %ok, label %do_write, label %finish\n\
+             do_write:\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef %p, i64 noundef %len)\n\
+             \x20\x20br label %finish\n\
+             finish:\n\
+             \x20\x20call i64 @write(i32 noundef 2, ptr noundef @.msg_newline, i64 noundef 1)\n\
+             \x20\x20call void @exit(i32 noundef 101)\n\
+             \x20\x20unreachable\n\
+             }\n\n",
+        );
+    }
 }
 
 fn llvm_c_abi_ret(ty: &Type) -> String {
@@ -1710,6 +1814,679 @@ fn compute_addr_taken(func: &MirFunction) -> Vec<bool> {
     taken
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalStorage {
+    Unused,
+    Ssa,
+    Stack,
+}
+
+fn compute_block_dominators(func: &MirFunction, entry_pos: usize) -> Vec<Vec<bool>> {
+    let n = func.blocks.len();
+    let mut id_to_pos: HashMap<usize, usize> = HashMap::with_capacity(n);
+    for (pos, bb) in func.blocks.iter().enumerate() {
+        id_to_pos.insert(bb.id, pos);
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (pos, bb) in func.blocks.iter().enumerate() {
+        match bb.terminator {
+            Terminator::Goto(t) => {
+                if let Some(&tp) = id_to_pos.get(&t) {
+                    preds[tp].push(pos);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&tp) = id_to_pos.get(&then_bb) {
+                    preds[tp].push(pos);
+                }
+                if let Some(&ep) = id_to_pos.get(&else_bb) {
+                    preds[ep].push(pos);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap => {}
+        }
+    }
+
+    // BFS reachability from entry_pos
+    let mut reachable = vec![false; n];
+    let mut stack = vec![entry_pos];
+    reachable[entry_pos] = true;
+    while let Some(u) = stack.pop() {
+        match func.blocks[u].terminator {
+            Terminator::Goto(t) => {
+                if let Some(&tp) = id_to_pos.get(&t) {
+                    if !reachable[tp] {
+                        reachable[tp] = true;
+                        stack.push(tp);
+                    }
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                for t in [then_bb, else_bb] {
+                    if let Some(&tp) = id_to_pos.get(&t) {
+                        if !reachable[tp] {
+                            reachable[tp] = true;
+                            stack.push(tp);
+                        }
+                    }
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable | Terminator::Trap => {}
+        }
+    }
+
+    let mut dom = vec![vec![true; n]; n];
+    dom[entry_pos].fill(false);
+    dom[entry_pos][entry_pos] = true;
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            if b == entry_pos || !reachable[b] {
+                continue;
+            }
+            let mut new_dom = vec![true; n];
+            let mut any_pred = false;
+            for &p in &preds[b] {
+                if !reachable[p] {
+                    continue;
+                }
+                any_pred = true;
+                for i in 0..n {
+                    new_dom[i] &= dom[p][i];
+                }
+            }
+            if !any_pred {
+                continue;
+            }
+            new_dom[b] = true;
+            if new_dom != dom[b] {
+                dom[b] = new_dom;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn classify_locals(func: &MirFunction, addr_taken: &[bool]) -> Vec<LocalStorage> {
+    let n = func.locals.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut is_param = vec![false; n];
+    for &pid in &func.params {
+        if pid < n {
+            is_param[pid] = true;
+        }
+    }
+
+    let mut force_stack = vec![false; n];
+    for (lid, decl) in func.locals.iter().enumerate() {
+        if is_aggregate(&decl.ty) || addr_taken.get(lid).copied().unwrap_or(false) {
+            force_stack[lid] = true;
+        }
+    }
+
+    let mut write_count = vec![0usize; n];
+    let mut read_count = vec![0usize; n];
+    let mut first_write_block: Vec<Option<usize>> = vec![None; n];
+    let mut all_writes_same_block = vec![true; n];
+    let mut read_blocks: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut read_before_write_blocks: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut written_in_cur_block = vec![0usize; n];
+
+    fn visit_place_reads(
+        place: &Place,
+        pos: usize,
+        force_stack: &mut [bool],
+        read_count: &mut [usize],
+        read_blocks: &mut [Vec<usize>],
+        read_before_write_blocks: &mut [Vec<usize>],
+        written_in_cur_block: &[usize],
+    ) {
+        match place {
+            Place::Local(lid) | Place::Deref(lid) => {
+                if *lid < read_count.len() {
+                    read_count[*lid] += 1;
+                    if read_blocks[*lid].last().copied() != Some(pos) {
+                        read_blocks[*lid].push(pos);
+                    }
+                    if written_in_cur_block[*lid] != pos + 1
+                        && read_before_write_blocks[*lid].last().copied() != Some(pos)
+                    {
+                        read_before_write_blocks[*lid].push(pos);
+                    }
+                }
+            }
+            Place::Static(_) => {}
+            Place::Field {
+                base, through_ptr, ..
+            } => {
+                if !*through_ptr {
+                    let root = mir_place_root_local(base);
+                    if root < force_stack.len() {
+                        force_stack[root] = true;
+                    }
+                }
+                visit_place_reads(
+                    base,
+                    pos,
+                    force_stack,
+                    read_count,
+                    read_blocks,
+                    read_before_write_blocks,
+                    written_in_cur_block,
+                );
+            }
+            Place::Index {
+                base,
+                index,
+                through_ptr,
+                ..
+            } => {
+                if !*through_ptr {
+                    let root = mir_place_root_local(base);
+                    if root < force_stack.len() {
+                        force_stack[root] = true;
+                    }
+                }
+                visit_place_reads(
+                    base,
+                    pos,
+                    force_stack,
+                    read_count,
+                    read_blocks,
+                    read_before_write_blocks,
+                    written_in_cur_block,
+                );
+                visit_operand_reads(
+                    index,
+                    pos,
+                    force_stack,
+                    read_count,
+                    read_blocks,
+                    read_before_write_blocks,
+                    written_in_cur_block,
+                );
+            }
+        }
+    }
+
+    fn visit_operand_reads(
+        op: &Operand,
+        pos: usize,
+        force_stack: &mut [bool],
+        read_count: &mut [usize],
+        read_blocks: &mut [Vec<usize>],
+        read_before_write_blocks: &mut [Vec<usize>],
+        written_in_cur_block: &[usize],
+    ) {
+        match op {
+            Operand::Copy(place) => visit_place_reads(
+                place,
+                pos,
+                force_stack,
+                read_count,
+                read_blocks,
+                read_before_write_blocks,
+                written_in_cur_block,
+            ),
+            Operand::Move(lid) if *lid < read_count.len() => {
+                read_count[*lid] += 1;
+                if read_blocks[*lid].last().copied() != Some(pos) {
+                    read_blocks[*lid].push(pos);
+                }
+                if written_in_cur_block[*lid] != pos + 1
+                    && read_before_write_blocks[*lid].last().copied() != Some(pos)
+                {
+                    read_before_write_blocks[*lid].push(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_simd_reads(
+        sop: &SimdOp,
+        pos: usize,
+        force_stack: &mut [bool],
+        read_count: &mut [usize],
+        read_blocks: &mut [Vec<usize>],
+        read_before_write_blocks: &mut [Vec<usize>],
+        written_in_cur_block: &[usize],
+    ) {
+        let mut ops: Vec<&Operand> = Vec::new();
+        match sop {
+            SimdOp::Splat { value, .. } => ops.push(value),
+            SimdOp::FromArray { array, .. } => ops.push(array),
+            SimdOp::ToArray { vector, .. } | SimdOp::Reduce { vector, .. } => ops.push(vector),
+            SimdOp::Extract { vector, lane, .. } => {
+                ops.push(vector);
+                ops.push(lane);
+            }
+            SimdOp::Insert {
+                vector,
+                lane,
+                value,
+                ..
+            } => {
+                ops.push(vector);
+                ops.push(lane);
+                ops.push(value);
+            }
+            SimdOp::Fma { a, b, c, .. } => {
+                ops.push(a);
+                ops.push(b);
+                ops.push(c);
+            }
+            SimdOp::Cmp { lhs, rhs, .. } => {
+                ops.push(lhs);
+                ops.push(rhs);
+            }
+            SimdOp::Select {
+                mask,
+                on_true,
+                on_false,
+                ..
+            } => {
+                ops.push(mask);
+                ops.push(on_true);
+                ops.push(on_false);
+            }
+            SimdOp::MaskAny { mask, .. }
+            | SimdOp::MaskAll { mask, .. }
+            | SimdOp::MaskBitmask { mask, .. } => ops.push(mask),
+            SimdOp::Shuffle { a, b, .. } => {
+                ops.push(a);
+                ops.push(b);
+            }
+            SimdOp::Load {
+                base_ptr, offset, ..
+            } => {
+                ops.push(base_ptr);
+                ops.push(offset);
+            }
+            SimdOp::MaskedLoad {
+                base_ptr,
+                offset,
+                mask,
+                default,
+                ..
+            } => {
+                ops.push(base_ptr);
+                ops.push(offset);
+                ops.push(mask);
+                ops.push(default);
+            }
+            SimdOp::CpuFeature(_) => {}
+        }
+        for op in ops {
+            visit_operand_reads(
+                op,
+                pos,
+                force_stack,
+                read_count,
+                read_blocks,
+                read_before_write_blocks,
+                written_in_cur_block,
+            );
+        }
+    }
+
+    let record_write = |lid: LocalId,
+                        pos: usize,
+                        write_count: &mut [usize],
+                        first_write_block: &mut [Option<usize>],
+                        all_writes_same_block: &mut [bool],
+                        written_in_cur_block: &mut [usize]| {
+        if lid >= n {
+            return;
+        }
+        write_count[lid] += 1;
+        match first_write_block[lid] {
+            None => first_write_block[lid] = Some(pos),
+            Some(prev) if prev != pos => all_writes_same_block[lid] = false,
+            Some(_) => {}
+        }
+        written_in_cur_block[lid] = pos + 1;
+    };
+
+    for (pos, bb) in func.blocks.iter().enumerate() {
+        for stmt in &bb.stmts {
+            match stmt {
+                MirStmt::Assign(place, rval) => {
+                    match rval {
+                        Rvalue::Use(op)
+                        | Rvalue::Unary(_, op)
+                        | Rvalue::Cast(op, _)
+                        | Rvalue::BoxNew { value: op, .. }
+                        | Rvalue::ArrayRepeat { value: op, .. } => {
+                            visit_operand_reads(
+                                op,
+                                pos,
+                                &mut force_stack,
+                                &mut read_count,
+                                &mut read_blocks,
+                                &mut read_before_write_blocks,
+                                &written_in_cur_block,
+                            );
+                        }
+                        Rvalue::Binary(_, l, r) => {
+                            visit_operand_reads(
+                                l,
+                                pos,
+                                &mut force_stack,
+                                &mut read_count,
+                                &mut read_blocks,
+                                &mut read_before_write_blocks,
+                                &written_in_cur_block,
+                            );
+                            visit_operand_reads(
+                                r,
+                                pos,
+                                &mut force_stack,
+                                &mut read_count,
+                                &mut read_blocks,
+                                &mut read_before_write_blocks,
+                                &written_in_cur_block,
+                            );
+                        }
+                        Rvalue::Ref { place: rplace, .. } => {
+                            visit_place_reads(
+                                rplace,
+                                pos,
+                                &mut force_stack,
+                                &mut read_count,
+                                &mut read_blocks,
+                                &mut read_before_write_blocks,
+                                &written_in_cur_block,
+                            );
+                        }
+                        Rvalue::StructInit { fields, .. } => {
+                            for (_, op) in fields {
+                                visit_operand_reads(
+                                    op,
+                                    pos,
+                                    &mut force_stack,
+                                    &mut read_count,
+                                    &mut read_blocks,
+                                    &mut read_before_write_blocks,
+                                    &written_in_cur_block,
+                                );
+                            }
+                        }
+                        Rvalue::ArrayInit { elems, .. } => {
+                            for op in elems {
+                                visit_operand_reads(
+                                    op,
+                                    pos,
+                                    &mut force_stack,
+                                    &mut read_count,
+                                    &mut read_blocks,
+                                    &mut read_before_write_blocks,
+                                    &written_in_cur_block,
+                                );
+                            }
+                        }
+                        Rvalue::SimdOp(sop) => {
+                            visit_simd_reads(
+                                sop,
+                                pos,
+                                &mut force_stack,
+                                &mut read_count,
+                                &mut read_blocks,
+                                &mut read_before_write_blocks,
+                                &written_in_cur_block,
+                            );
+                        }
+                    }
+
+                    if let Place::Local(lid) = place {
+                        if matches!(rval, Rvalue::SimdOp(_)) && *lid < n {
+                            force_stack[*lid] = true;
+                        }
+                        record_write(
+                            *lid,
+                            pos,
+                            &mut write_count,
+                            &mut first_write_block,
+                            &mut all_writes_same_block,
+                            &mut written_in_cur_block,
+                        );
+                    } else {
+                        visit_place_reads(
+                            place,
+                            pos,
+                            &mut force_stack,
+                            &mut read_count,
+                            &mut read_blocks,
+                            &mut read_before_write_blocks,
+                            &written_in_cur_block,
+                        );
+                    }
+                }
+                MirStmt::Call { dest, args, .. } => {
+                    for arg in args {
+                        visit_operand_reads(
+                            arg,
+                            pos,
+                            &mut force_stack,
+                            &mut read_count,
+                            &mut read_blocks,
+                            &mut read_before_write_blocks,
+                            &written_in_cur_block,
+                        );
+                    }
+                    if let Some(lid) = dest {
+                        record_write(
+                            *lid,
+                            pos,
+                            &mut write_count,
+                            &mut first_write_block,
+                            &mut all_writes_same_block,
+                            &mut written_in_cur_block,
+                        );
+                    }
+                }
+                MirStmt::CallIndirect { dest, callee, args } => {
+                    visit_operand_reads(
+                        callee,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                    for arg in args {
+                        visit_operand_reads(
+                            arg,
+                            pos,
+                            &mut force_stack,
+                            &mut read_count,
+                            &mut read_blocks,
+                            &mut read_before_write_blocks,
+                            &written_in_cur_block,
+                        );
+                    }
+                    if let Some(lid) = dest {
+                        record_write(
+                            *lid,
+                            pos,
+                            &mut write_count,
+                            &mut first_write_block,
+                            &mut all_writes_same_block,
+                            &mut written_in_cur_block,
+                        );
+                    }
+                }
+                MirStmt::SimdStore {
+                    base_ptr,
+                    offset,
+                    mask,
+                    value,
+                    ..
+                } => {
+                    visit_operand_reads(
+                        base_ptr,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                    visit_operand_reads(
+                        offset,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                    if let Some(m) = mask {
+                        visit_operand_reads(
+                            m,
+                            pos,
+                            &mut force_stack,
+                            &mut read_count,
+                            &mut read_blocks,
+                            &mut read_before_write_blocks,
+                            &written_in_cur_block,
+                        );
+                    }
+                    visit_operand_reads(
+                        value,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                }
+                MirStmt::BoundsCheck { index, .. } => {
+                    visit_operand_reads(
+                        index,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                }
+                MirStmt::Drop { place, .. } => {
+                    let root = mir_place_root_local(place);
+                    if root < n {
+                        force_stack[root] = true;
+                    }
+                    visit_place_reads(
+                        place,
+                        pos,
+                        &mut force_stack,
+                        &mut read_count,
+                        &mut read_blocks,
+                        &mut read_before_write_blocks,
+                        &written_in_cur_block,
+                    );
+                }
+            }
+        }
+        match &bb.terminator {
+            Terminator::Branch { cond, .. } => {
+                visit_operand_reads(
+                    cond,
+                    pos,
+                    &mut force_stack,
+                    &mut read_count,
+                    &mut read_blocks,
+                    &mut read_before_write_blocks,
+                    &written_in_cur_block,
+                );
+            }
+            Terminator::Return(Some(op)) => {
+                visit_operand_reads(
+                    op,
+                    pos,
+                    &mut force_stack,
+                    &mut read_count,
+                    &mut read_blocks,
+                    &mut read_before_write_blocks,
+                    &written_in_cur_block,
+                );
+            }
+            Terminator::Goto(_)
+            | Terminator::Return(None)
+            | Terminator::Unreachable
+            | Terminator::Trap => {}
+        }
+    }
+    let entry_pos = func.blocks.iter().position(|b| b.id == 0);
+    let mut dom_cache: Option<Vec<Vec<bool>>> = None;
+
+    let mut storage = vec![LocalStorage::Stack; n];
+    for lid in 0..n {
+        if write_count[lid] == 0 && read_count[lid] == 0 {
+            storage[lid] = LocalStorage::Unused;
+            continue;
+        }
+        if force_stack[lid] {
+            storage[lid] = LocalStorage::Stack;
+            continue;
+        }
+        if is_param[lid] {
+            storage[lid] = if write_count[lid] == 0 {
+                LocalStorage::Ssa
+            } else {
+                LocalStorage::Stack
+            };
+            continue;
+        }
+        if write_count[lid] == 0 {
+            storage[lid] = LocalStorage::Stack;
+            continue;
+        }
+        let def_pos = first_write_block[lid].unwrap();
+        let read_before_write_in_def = read_before_write_blocks[lid].contains(&def_pos);
+        if read_before_write_in_def {
+            storage[lid] = LocalStorage::Stack;
+            continue;
+        }
+        // Single-block scalar local (all writes and reads in def_pos)
+        if all_writes_same_block[lid] && read_blocks[lid].iter().all(|&b| b == def_pos) {
+            storage[lid] = LocalStorage::Ssa;
+            continue;
+        }
+        // Single-definition scalar local whose defining block dominates all reading blocks
+        // and precedes them in emission order.
+        if write_count[lid] == 1 && read_blocks[lid].iter().all(|&use_pos| use_pos >= def_pos) {
+            if Some(def_pos) == entry_pos {
+                storage[lid] = LocalStorage::Ssa;
+                continue;
+            }
+            if let Some(ep) = entry_pos {
+                let dom = dom_cache.get_or_insert_with(|| compute_block_dominators(func, ep));
+                if read_blocks[lid].iter().all(|&use_pos| dom[use_pos][def_pos]) {
+                    storage[lid] = LocalStorage::Ssa;
+                    continue;
+                }
+            }
+        }
+        storage[lid] = LocalStorage::Stack;
+    }
+
+    storage
+}
+
 struct FnEmitter<'a> {
     out: &'a mut String,
     mir: &'a MirProgram,
@@ -1718,15 +2495,44 @@ struct FnEmitter<'a> {
     fn_sigs: &'a HashMap<String, (&'a [LocalId], &'a Type, Vec<Type>)>,
     extern_sigs: &'a HashMap<String, (&'a [Type], &'a Type)>,
     intrinsics: &'a mut BTreeSet<String>,
+    used_helpers: &'a mut BTreeSet<&'static str>,
     str_globals: &'a mut Vec<String>,
     next_str_id: &'a mut usize,
     target: &'a TargetConfig,
     overflow_checks: bool,
     next_reg: usize,
     addr_taken: Vec<bool>,
+    local_storage: Vec<LocalStorage>,
+    ssa_vals: Vec<Option<String>>,
 }
 
 impl<'a> FnEmitter<'a> {
+    fn is_ssa_local(&self, lid: LocalId) -> bool {
+        self.local_storage.get(lid).copied() == Some(LocalStorage::Ssa)
+    }
+
+    fn read_ssa_local(&self, lid: LocalId) -> String {
+        if self.func.locals[lid].ty == Type::Unit {
+            return "0".to_string();
+        }
+        self.ssa_vals[lid]
+            .clone()
+            .unwrap_or_else(|| "zeroinitializer".to_string())
+    }
+
+    fn emit_store_local(&mut self, lid: LocalId, ll_ty: &str, val: &str, align: usize) {
+        if self.is_ssa_local(lid) {
+            if self.func.locals[lid].ty != Type::Unit {
+                self.ssa_vals[lid] = Some(val.to_string());
+            }
+        } else if self.local_storage.get(lid).copied() == Some(LocalStorage::Stack) {
+            let _ = writeln!(
+                self.out,
+                "  store {} {}, ptr %_l{}, align {}",
+                ll_ty, val, lid, align
+            );
+        }
+    }
     fn fresh(&mut self) -> String {
         let id = self.next_reg;
         self.next_reg += 1;
@@ -1765,6 +2571,8 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_function_with_linkage(&mut self, sym_name: &str, attr_group: &str, linkage: &str) {
         self.addr_taken = compute_addr_taken(self.func);
+        self.local_storage = classify_locals(self.func, &self.addr_taken);
+        self.ssa_vals = vec![None; self.func.locals.len()];
         let ret_is_agg = is_aggregate(&self.func.return_type);
         let ret_str = if self.func.return_type == Type::Unit || ret_is_agg {
             "void".to_string()
@@ -1792,8 +2600,11 @@ impl<'a> FnEmitter<'a> {
         self.out.push_str(&param_parts.join(", "));
         let _ = writeln!(self.out, ") {} {{\nentry:", attr_group);
 
-        // Allocate stack slots for all locals
+        // Allocate stack slots only for live locals that require stack storage
         for decl in &self.func.locals {
+            if self.local_storage[decl.id] != LocalStorage::Stack {
+                continue;
+            }
             let align = self.alloca_align(&decl.ty);
             let ll_ty = llvm_type(&decl.ty);
             let _ = writeln!(
@@ -1803,9 +2614,17 @@ impl<'a> FnEmitter<'a> {
             );
         }
 
-        // Copy incoming parameters into local stack slots
+        // Bind incoming parameters to SSA values or copy into local stack slots
         for &pid in &self.func.params {
             let decl = &self.func.locals[pid];
+            match self.local_storage[pid] {
+                LocalStorage::Unused => continue,
+                LocalStorage::Ssa => {
+                    self.ssa_vals[pid] = Some(format!("%_p{}", decl.id));
+                    continue;
+                }
+                LocalStorage::Stack => {}
+            }
             let l = self.layout(&decl.ty);
             if matches!(decl.ty, Type::Simd { .. }) {
                 let v = self.fresh();
@@ -2002,6 +2821,15 @@ impl<'a> FnEmitter<'a> {
                 self.emit_index_bounds_check(&idx_i64, *len);
             }
             MirStmt::Assign(place, rval) => {
+                if let Place::Local(lid) = place {
+                    if self.is_ssa_local(*lid) {
+                        let dst_ty = self.func.locals[*lid].ty.clone();
+                        if let Some(val) = self.emit_scalar_rvalue(&dst_ty, rval) {
+                            self.ssa_vals[*lid] = Some(val);
+                        }
+                        return;
+                    }
+                }
                 let (dst_ptr, dst_ty) = self.emit_place_ptr(place);
                 self.emit_rvalue_into(&dst_ptr, &dst_ty, rval);
             }
@@ -2840,11 +3668,7 @@ impl<'a> FnEmitter<'a> {
             );
             if let Some(d) = dest {
                 let l = self.layout(&ret_ty);
-                let _ = writeln!(
-                    self.out,
-                    "  store {} {}, ptr %_l{}, align {}",
-                    ll_ret, r, d, l.align
-                );
+                self.emit_store_local(d, &ll_ret, &r, l.align);
             }
         }
     }
@@ -2937,7 +3761,7 @@ impl<'a> FnEmitter<'a> {
             if let Some(d) = dest {
                 let b8 = self.fresh();
                 let _ = writeln!(self.out, "  {} = zext i1 {} to i8", b8, raw);
-                let _ = writeln!(self.out, "  store i8 {}, ptr %_l{}, align 1", b8, d);
+                self.emit_store_local(d, "i8", &b8, 1);
             }
         } else {
             let r = self.fresh();
@@ -2952,11 +3776,7 @@ impl<'a> FnEmitter<'a> {
             );
             if let Some(d) = dest {
                 let l = self.layout(ret_ty);
-                let _ = writeln!(
-                    self.out,
-                    "  store {} {}, ptr %_l{}, align {}",
-                    ll_ret, r, d, l.align
-                );
+                self.emit_store_local(d, &ll_ret, &r, l.align);
             }
         }
     }
@@ -2989,7 +3809,7 @@ impl<'a> FnEmitter<'a> {
                     res, addr, ok_bb, zero_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
                 true
             }
@@ -3026,7 +3846,7 @@ impl<'a> FnEmitter<'a> {
                     res, addr, ok_bb, zero_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
                 true
             }
@@ -3061,7 +3881,7 @@ impl<'a> FnEmitter<'a> {
                 );
                 let _ = writeln!(self.out, "  {} = load i64, ptr {}, align 8", val, gep);
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", val, d);
+                    self.emit_store_local(d, "i64", &val, 8);
                 }
                 true
             }
@@ -3095,11 +3915,11 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = load i8, ptr {}, align 1", b, gep);
                 if let Some(d) = dest {
                     if matches!(self.func.locals[d].ty, Type::I8 | Type::U8) {
-                        let _ = writeln!(self.out, "  store i8 {}, ptr %_l{}, align 1", b, d);
+                        self.emit_store_local(d, "i8", &b, 1);
                     } else {
                         let ext = self.fresh();
                         let _ = writeln!(self.out, "  {} = zext i8 {} to i64", ext, b);
-                        let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", ext, d);
+                        self.emit_store_local(d, "i64", &ext, 8);
                     }
                 }
                 true
@@ -3144,11 +3964,7 @@ impl<'a> FnEmitter<'a> {
                     s2, s1, len_v
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(
-                        self.out,
-                        "  store {{ ptr, i64 }} {}, ptr %_l{}, align 8",
-                        s2, d
-                    );
+                    self.emit_store_local(d, "{ ptr, i64 }", &s2, 8);
                 }
                 true
             }
@@ -3178,11 +3994,7 @@ impl<'a> FnEmitter<'a> {
                         let ll_ty = llvm_type(&dst_ty);
                         let val = self.fresh();
                         let _ = writeln!(self.out, "  {} = load {}, ptr {}, align 1", val, ll_ty, gep);
-                        let _ = writeln!(
-                            self.out,
-                            "  store {} {}, ptr %_l{}, align {}",
-                            ll_ty, val, d, elem_l.align
-                        );
+                        self.emit_store_local(d, &ll_ty, &val, elem_l.align);
                     }
                 }
                 true
@@ -3236,7 +4048,7 @@ impl<'a> FnEmitter<'a> {
                         "  {} = getelementptr i8, ptr {}, i64 {}",
                         gep, base, byte_off
                     );
-                    let _ = writeln!(self.out, "  store ptr {}, ptr %_l{}, align 8", gep, d);
+                    self.emit_store_local(d, "ptr", &gep, 8);
                 }
                 true
             }
@@ -3301,16 +4113,19 @@ impl<'a> FnEmitter<'a> {
     fn emit_str_intrinsic(&mut self, dest: Option<LocalId>, callee: &str, args: &[Operand]) -> bool {
         match callee {
             "print_str" => {
+                self.used_helpers.insert("ichor_print_str");
                 let (v, _) = self.emit_scalar_operand(&args[0]);
                 let _ = writeln!(self.out, "  call void @ichor_print_str({{ ptr, i64 }} {})", v);
                 true
             }
             "println_str" => {
+                self.used_helpers.insert("ichor_println_str");
                 let (v, _) = self.emit_scalar_operand(&args[0]);
                 let _ = writeln!(self.out, "  call void @ichor_println_str({{ ptr, i64 }} {})", v);
                 true
             }
             "rt_panic_str" => {
+                self.used_helpers.insert("ichor_rt_panic_str");
                 let (v, _) = self.emit_scalar_operand(&args[0]);
                 let _ = writeln!(self.out, "  call void @ichor_rt_panic_str({{ ptr, i64 }} {})", v);
                 true
@@ -3320,7 +4135,7 @@ impl<'a> FnEmitter<'a> {
                 let len = self.fresh();
                 let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 1", len, s);
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", len, d);
+                    self.emit_store_local(d, "i64", &len, 8);
                 }
                 true
             }
@@ -3331,7 +4146,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = extractvalue {{ ptr, i64 }} {}, 0", p, s);
                 let _ = writeln!(self.out, "  {} = ptrtoint ptr {} to i64", addr, p);
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", addr, d);
+                    self.emit_store_local(d, "i64", &addr, 8);
                 }
                 true
             }
@@ -3345,7 +4160,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.out, "  {} = insertvalue {{ ptr, i64 }} poison, ptr {}, 0", s0, p);
                 let _ = writeln!(self.out, "  {} = insertvalue {{ ptr, i64 }} {}, i64 {}, 1", s1, s0, len_v);
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store {{ ptr, i64 }} {}, ptr %_l{}, align 8", s1, d);
+                    self.emit_store_local(d, "{ ptr, i64 }", &s1, 8);
                 }
                 true
             }
@@ -3390,7 +4205,7 @@ impl<'a> FnEmitter<'a> {
                     res, ext, ok_bb, bad_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
                 true
             }
@@ -3443,7 +4258,7 @@ impl<'a> FnEmitter<'a> {
                     res, eq8, do_cmp, true_bb, false_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i8 {}, ptr %_l{}, align 1", res, d);
+                    self.emit_store_local(d, "i8", &res, 1);
                 }
                 true
             }
@@ -3615,7 +4430,7 @@ impl<'a> FnEmitter<'a> {
                     res, v, ok_bb, null_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
                 true
             }
@@ -3704,7 +4519,7 @@ impl<'a> FnEmitter<'a> {
                     res, prev, ok_bb, null_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
                 true
             }
@@ -3753,7 +4568,7 @@ impl<'a> FnEmitter<'a> {
                     res, ok8, ok_bb, null_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i8 {}, ptr %_l{}, align 1", res, d);
+                    self.emit_store_local(d, "i8", &res, 1);
                 }
                 true
             }
@@ -3770,7 +4585,7 @@ impl<'a> FnEmitter<'a> {
                     "  {} = ptrtoint ptr @ichor_fn_{} to i64",
                     addr, target_fn
                 );
-                let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", addr, d);
+                self.emit_store_local(d, "i64", &addr, 8);
             }
             return;
         }
@@ -4065,7 +4880,7 @@ impl<'a> FnEmitter<'a> {
                     res, oom_bb, send_rc, send_bb, send_rc, free_bb
                 );
                 if let Some(d) = dest {
-                    let _ = writeln!(self.out, "  store i64 {}, ptr %_l{}, align 8", res, d);
+                    self.emit_store_local(d, "i64", &res, 8);
                 }
             }
             return;
@@ -4080,11 +4895,13 @@ impl<'a> FnEmitter<'a> {
         }
 
         if callee == "assert" {
+            self.used_helpers.insert("ichor_assert");
             let (v, _) = self.emit_scalar_operand(&args[0]);
             let _ = writeln!(self.out, "  call void @ichor_assert(i8 noundef {})", v);
             return;
         }
         if callee == "assert_eq" {
+            self.used_helpers.insert("ichor_assert_eq");
             let (a, _) = self.emit_scalar_operand(&args[0]);
             let (b, _) = self.emit_scalar_operand(&args[1]);
             let _ = writeln!(
@@ -4095,25 +4912,27 @@ impl<'a> FnEmitter<'a> {
             return;
         }
         if callee == "panic" {
+            self.used_helpers.insert("ichor_panic");
             let _ = writeln!(self.out, "  call void @ichor_panic()");
             return;
         }
 
         // Built-in print intrinsics
         let builtin = match callee {
-            "print_i64" => Some(("@ichor_print_i64", "i64")),
-            "println_i64" => Some(("@ichor_println_i64", "i64")),
-            "print_f64" => Some(("@ichor_print_f64", "double")),
-            "println_f64" => Some(("@ichor_println_f64", "double")),
-            "print_f32" => Some(("@ichor_print_f32", "float")),
-            "println_f32" => Some(("@ichor_println_f32", "float")),
-            "print_bool" => Some(("@ichor_print_bool", "i8")),
-            "println_bool" => Some(("@ichor_println_bool", "i8")),
+            "print_i64" => Some(("ichor_print_i64", "i64")),
+            "println_i64" => Some(("ichor_println_i64", "i64")),
+            "print_f64" => Some(("ichor_print_f64", "double")),
+            "println_f64" => Some(("ichor_println_f64", "double")),
+            "print_f32" => Some(("ichor_print_f32", "float")),
+            "println_f32" => Some(("ichor_println_f32", "float")),
+            "print_bool" => Some(("ichor_print_bool", "i8")),
+            "println_bool" => Some(("ichor_println_bool", "i8")),
             _ => None,
         };
         if let Some((sym, arg_ll_ty)) = builtin {
+            self.used_helpers.insert(sym);
             let (v, _) = self.emit_scalar_operand(&args[0]);
-            let _ = writeln!(self.out, "  call void {}({} noundef {})", sym, arg_ll_ty, v);
+            let _ = writeln!(self.out, "  call void @{}({} noundef {})", sym, arg_ll_ty, v);
             return;
         }
 
@@ -4264,12 +5083,133 @@ impl<'a> FnEmitter<'a> {
             );
             if let Some(d) = dest {
                 let l = self.layout(ret_ty);
+                self.emit_store_local(d, &ll_ret, &r, l.align);
+            }
+        }
+    }
+
+    fn emit_scalar_rvalue(&mut self, dst_ty: &Type, rval: &Rvalue) -> Option<String> {
+        match rval {
+            Rvalue::Use(op) => {
+                if *dst_ty == Type::Unit {
+                    return Some("0".to_string());
+                }
+                let (val, _) = self.emit_scalar_operand(op);
+                let ll_dst = llvm_type(dst_ty);
+                if ll_dst == "ptr" && val == "0" {
+                    Some("null".to_string())
+                } else {
+                    Some(val)
+                }
+            }
+            Rvalue::Unary(op, inner) => {
+                let (v, ty) = self.emit_value_operand(inner);
+                let ll = llvm_type(&ty);
+                let fmf = self.fmf();
+                let res = match op {
+                    UnaryOp::Neg => {
+                        if ty.is_float()
+                            || matches!(&ty, Type::Simd { elem, .. } if elem.is_float())
+                        {
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = fneg {}{} {}", r, fmf, ll, v);
+                            r
+                        } else if matches!(&ty, Type::Simd { .. }) {
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} zeroinitializer, {}", r, ll, v);
+                            r
+                        } else if self.overflow_checks && ty.is_integer() {
+                            let prefix = if ty.is_unsigned() { "usub" } else { "ssub" };
+                            self.emit_checked_int_op(prefix, &ty, "0", &v)
+                        } else {
+                            let r = self.fresh();
+                            let _ = writeln!(self.out, "  {} = sub {} 0, {}", r, ll, v);
+                            r
+                        }
+                    }
+                    UnaryOp::Not => {
+                        let r = self.fresh();
+                        if ty == Type::Bool {
+                            let _ = writeln!(self.out, "  {} = xor i8 {}, 1", r, v);
+                        } else if let Type::Simd { elem, lanes } = &ty {
+                            let c = if **elem == Type::Bool { "1" } else { "-1" };
+                            let elem_ll = llvm_type(elem);
+                            let items: Vec<String> =
+                                (0..*lanes).map(|_| format!("{} {}", elem_ll, c)).collect();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = xor {} {}, <{}>",
+                                r,
+                                ll,
+                                v,
+                                items.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        }
+                        r
+                    }
+                    UnaryOp::BitNot => {
+                        let r = self.fresh();
+                        let _ = writeln!(self.out, "  {} = xor {} {}, -1", r, ll, v);
+                        r
+                    }
+                };
+                Some(res)
+            }
+            Rvalue::Binary(op, lhs, rhs) => {
+                let (lv, lty) = self.emit_value_operand(lhs);
+                let (rv, _) = self.emit_value_operand(rhs);
+                Some(self.emit_binary_op(*op, &lty, &lv, &rv))
+            }
+            Rvalue::Ref { place, .. } => {
+                let (p, _) = self.emit_place_ptr(place);
+                Some(p)
+            }
+            Rvalue::Cast(op, target_ty) => {
+                let (v, src_ty) = self.emit_scalar_operand(op);
+                Some(self.emit_cast(&v, &src_ty, target_ty))
+            }
+            Rvalue::BoxNew { value, inner_ty } => {
+                let l = self.layout(inner_ty);
+                let heap_ptr = self.fresh();
                 let _ = writeln!(
                     self.out,
-                    "  store {} {}, ptr %_l{}, align {}",
-                    ll_ret, r, d, l.align
+                    "  {} = call noalias ptr @malloc(i64 noundef {})",
+                    heap_ptr,
+                    l.size.max(1)
                 );
+                if matches!(inner_ty, Type::Simd { .. }) {
+                    let (v, _) = self.emit_value_operand(value);
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr {}, align {}",
+                        llvm_type(inner_ty),
+                        v,
+                        heap_ptr,
+                        l.align
+                    );
+                } else if is_aggregate(inner_ty) {
+                    let (src_ptr, _) = self.emit_aggregate_ptr(value);
+                    let _ = writeln!(
+                        self.out,
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {}, i64 {}, i1 false)",
+                        l.align, heap_ptr, l.align, src_ptr, l.size
+                    );
+                } else {
+                    let (v, _) = self.emit_scalar_operand(value);
+                    let _ = writeln!(
+                        self.out,
+                        "  store {} {}, ptr {}, align {}",
+                        llvm_type(inner_ty),
+                        v,
+                        heap_ptr,
+                        l.align
+                    );
+                }
+                Some(heap_ptr)
             }
+            _ => None,
         }
     }
 
@@ -4814,9 +5754,13 @@ impl<'a> FnEmitter<'a> {
                     }
                     other => other,
                 };
-                let p = self.fresh();
-                let _ = writeln!(self.out, "  {} = load ptr, ptr %_l{}, align 8", p, lid);
-                (p, inner_ty)
+                if self.is_ssa_local(*lid) {
+                    (self.read_ssa_local(*lid), inner_ty)
+                } else {
+                    let p = self.fresh();
+                    let _ = writeln!(self.out, "  {} = load ptr, ptr %_l{}, align 8", p, lid);
+                    (p, inner_ty)
+                }
             }
             Place::Field {
                 base,
@@ -4824,16 +5768,33 @@ impl<'a> FnEmitter<'a> {
                 field,
                 through_ptr,
             } => {
-                let (mut base_ptr, _) = self.emit_place_ptr(base);
-                if *through_ptr {
-                    let deref = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = load ptr, ptr {}, align 8",
-                        deref, base_ptr
-                    );
-                    base_ptr = deref;
-                }
+                let base_ptr = if *through_ptr {
+                    if let Place::Local(lid) = base.as_ref() {
+                        if self.is_ssa_local(*lid) {
+                            self.read_ssa_local(*lid)
+                        } else {
+                            let (bp, _) = self.emit_place_ptr(base);
+                            let deref = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = load ptr, ptr {}, align 8",
+                                deref, bp
+                            );
+                            deref
+                        }
+                    } else {
+                        let (bp, _) = self.emit_place_ptr(base);
+                        let deref = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = load ptr, ptr {}, align 8",
+                            deref, bp
+                        );
+                        deref
+                    }
+                } else {
+                    self.emit_place_ptr(base).0
+                };
                 let sl = &self.mir.layouts[struct_name];
                 let (idx, fl) = sl
                     .fields
@@ -4855,16 +5816,36 @@ impl<'a> FnEmitter<'a> {
                 through_ptr,
                 array_len,
             } => {
-                let (mut base_ptr, base_ty) = self.emit_place_ptr(base);
-                if *through_ptr {
-                    let deref = self.fresh();
-                    let _ = writeln!(
-                        self.out,
-                        "  {} = load ptr, ptr {}, align 8",
-                        deref, base_ptr
-                    );
-                    base_ptr = deref;
-                }
+                let (base_ptr, base_ty) = if *through_ptr {
+                    if let Place::Local(lid) = base.as_ref() {
+                        if self.is_ssa_local(*lid) {
+                            (
+                                self.read_ssa_local(*lid),
+                                self.func.locals[*lid].ty.clone(),
+                            )
+                        } else {
+                            let (bp, bty) = self.emit_place_ptr(base);
+                            let deref = self.fresh();
+                            let _ = writeln!(
+                                self.out,
+                                "  {} = load ptr, ptr {}, align 8",
+                                deref, bp
+                            );
+                            (deref, bty)
+                        }
+                    } else {
+                        let (bp, bty) = self.emit_place_ptr(base);
+                        let deref = self.fresh();
+                        let _ = writeln!(
+                            self.out,
+                            "  {} = load ptr, ptr {}, align 8",
+                            deref, bp
+                        );
+                        (deref, bty)
+                    }
+                } else {
+                    self.emit_place_ptr(base)
+                };
                 let arr_ty = match base_ty {
                     Type::Ref { inner, .. } | Type::Box(inner) => *inner,
                     other => other,
@@ -4993,6 +5974,12 @@ impl<'a> FnEmitter<'a> {
             ),
             Operand::Unit => ("0".to_string(), Type::Unit),
             Operand::Copy(place) => {
+                if let Place::Local(lid) = place {
+                    if self.is_ssa_local(*lid) {
+                        let ty = self.func.locals[*lid].ty.clone();
+                        return (self.read_ssa_local(*lid), ty);
+                    }
+                }
                 let (ptr, ty) = self.emit_place_ptr(place);
                 let align = self.place_align(place, &ty);
                 let r = self.fresh();
@@ -5008,6 +5995,9 @@ impl<'a> FnEmitter<'a> {
             }
             Operand::Move(lid) => {
                 let ty = self.func.locals[*lid].ty.clone();
+                if self.is_ssa_local(*lid) {
+                    return (self.read_ssa_local(*lid), ty);
+                }
                 let l = self.layout(&ty);
                 let r = self.fresh();
                 let _ = writeln!(
@@ -6038,5 +7028,160 @@ mod tests {
             "non-aliasing call should pass %_l1 directly as sret:\n{}",
             body_ok
         );
+    }
+
+    #[test]
+    fn llvm_ir_emits_ssa_for_scalars_and_prunes_unused_helpers_and_allocas() {
+        let func = MirFunction {
+            name: "compute".to_string(),
+            params: vec![0],
+            return_type: Type::I64,
+            multiversion: None,
+            fast_math: false,
+            locals: vec![
+                LocalDecl {
+                    id: 0,
+                    name: "x".to_string(),
+                    ty: Type::I64,
+                    alias: Default::default(),
+                },
+                LocalDecl {
+                    id: 1,
+                    name: "dead_local".to_string(),
+                    ty: Type::I64,
+                    alias: Default::default(),
+                },
+                LocalDecl {
+                    id: 2,
+                    name: "y".to_string(),
+                    ty: Type::I64,
+                    alias: Default::default(),
+                },
+                LocalDecl {
+                    id: 3,
+                    name: "acc".to_string(),
+                    ty: Type::I64,
+                    alias: Default::default(),
+                },
+                LocalDecl {
+                    id: 4,
+                    name: "cond".to_string(),
+                    ty: Type::Bool,
+                    alias: Default::default(),
+                },
+                LocalDecl {
+                    id: 5,
+                    name: "z".to_string(),
+                    ty: Type::I64,
+                    alias: Default::default(),
+                },
+            ],
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(2),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(0)),
+                                Operand::ConstInt(10, Type::I64),
+                            ),
+                        ),
+                        MirStmt::Assign(
+                            Place::Local(4),
+                            Rvalue::Binary(
+                                BinaryOp::Gt,
+                                Operand::Copy(Place::Local(2)),
+                                Operand::ConstInt(50, Type::I64),
+                            ),
+                        ),
+                    ],
+                    terminator: Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(4)),
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 1,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(3),
+                        Rvalue::Binary(
+                            BinaryOp::Sub,
+                            Operand::Copy(Place::Local(2)),
+                            Operand::ConstInt(1, Type::I64),
+                        ),
+                    )],
+                    terminator: Terminator::Goto(3),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 2,
+                    stmts: vec![MirStmt::Assign(
+                        Place::Local(3),
+                        Rvalue::Binary(
+                            BinaryOp::Add,
+                            Operand::Copy(Place::Local(2)),
+                            Operand::ConstInt(1, Type::I64),
+                        ),
+                    )],
+                    terminator: Terminator::Goto(3),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+                BasicBlock {
+                    id: 3,
+                    stmts: vec![
+                        MirStmt::Assign(
+                            Place::Local(5),
+                            Rvalue::Binary(
+                                BinaryOp::Add,
+                                Operand::Copy(Place::Local(3)),
+                                Operand::ConstInt(2, Type::I64),
+                            ),
+                        ),
+                        MirStmt::Call {
+                            dest: None,
+                            callee: "println_i64".to_string(),
+                            args: vec![Operand::Copy(Place::Local(5))],
+                        },
+                    ],
+                    terminator: Terminator::Return(Some(Operand::Copy(Place::Local(5)))),
+                    is_loop_header: false,
+                    loop_latch_target: None,
+                },
+            ],
+        };
+
+        let mir = MirProgram {
+            structs: Vec::new(),
+            layouts: HashMap::new(),
+            extern_fns: Vec::new(),
+            statics: Vec::new(),
+            functions: vec![func],
+        };
+
+        let ir = generate_llvm_ir(&mir);
+
+        // Only multi-block mutable `acc` (%_l3) should have an alloca; x (param), dead_local,
+        // y (single-def dominating), cond (single-block), and z (single-block) must NOT alloca.
+        assert!(ir.contains("%_l3 = alloca i64"), "multi-block acc must alloca:\n{}", ir);
+        assert!(!ir.contains("%_l0 = alloca"), "read-only param x must use SSA %_p0:\n{}", ir);
+        assert!(!ir.contains("%_l1 = alloca"), "dead_local must not alloca:\n{}", ir);
+        assert!(!ir.contains("%_l2 = alloca"), "single-def y must use SSA:\n{}", ir);
+        assert!(!ir.contains("%_l4 = alloca"), "single-block cond must use SSA:\n{}", ir);
+        assert!(!ir.contains("%_l5 = alloca"), "single-block z must use SSA:\n{}", ir);
+        assert!(ir.contains("add i64 %_p0, 10"), "x must be used directly as %_p0:\n{}", ir);
+
+        // Only @ichor_println_i64 and its format global @.fmt_i64_ln should be emitted.
+        assert!(ir.contains("define internal void @ichor_println_i64("), "used helper missing:\n{}", ir);
+        assert!(ir.contains("@.fmt_i64_ln ="), "used format global missing:\n{}", ir);
+        assert!(!ir.contains("define internal void @ichor_print_i64("), "unused helper emitted:\n{}", ir);
+        assert!(!ir.contains("define internal void @ichor_assert("), "unused helper emitted:\n{}", ir);
+        assert!(!ir.contains("@.fmt_f64 ="), "unused format global emitted:\n{}", ir);
     }
 }
