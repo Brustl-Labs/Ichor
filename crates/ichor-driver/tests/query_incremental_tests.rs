@@ -1267,7 +1267,7 @@ fn legacy_v1_query_cache_falls_back_cleanly_without_panics_or_stale_hits() {
             found: 1,
         }
     );
-    assert_eq!(CACHE_FORMAT_VERSION, 6);
+    assert_eq!(CACHE_FORMAT_VERSION, 7);
 
     // Incremental check must fall back cleanly without panicking or stale hits
     let out = check_file_incremental(&main_f, Some(&cache_dir), &CheckOptions::default());
@@ -2106,6 +2106,111 @@ fn incremental_dev_build_saves_query_cache_on_whole_program_fallback() {
     assert!(
         cache_dir.join(CACHE_FILENAME).exists(),
         "query-cache.bin must still be saved when try_compile_incremental_dev falls back"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn low_ichor_cache_max_bytes_triggers_immediate_eviction_on_incremental_build() {
+    let dir = make_temp_dir("low_max_bytes_prune");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_low_cap");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    // Seed old unreferenced cache artifacts that exceed a tiny byte budget
+    let stale1 = cache_dir.join("stale_old_1.bin");
+    let stale2 = cache_dir.join("stale_old_2.bin");
+    std::fs::write(&stale1, vec![0xAAu8; 4096]).unwrap();
+    std::fs::write(&stale2, vec![0xBBu8; 4096]).unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    for p in [&stale1, &stale2] {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(old_time).unwrap();
+    }
+
+    std::fs::write(
+        &main_f,
+        "fn helper(x: i64) -> i64 { return x + 1; }\n\
+         fn main() { println_i64(helper(9)); }\n",
+    )
+    .unwrap();
+
+    // Verify budgeted pruning evicts stale artifacts immediately when max_bytes is tiny
+    let protected = vec![cache_dir.join(CACHE_FILENAME)];
+    prune_cache_dir(&cache_dir, &protected, 64, 1024);
+    assert!(
+        !stale1.exists() && !stale2.exists(),
+        "stale cache files must be evicted immediately when total exceeds low max_bytes"
+    );
+
+    // Also verify end-to-end compile succeeds and preserves query-index.bin
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    let _res = compile_file(&main_f, &opts).expect("incremental build should succeed");
+    assert_eq!(run_binary_stdout(&out_bin), "10");
+    assert!(cache_dir.join(CACHE_FILENAME).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incremental_native_recovers_from_corrupt_module_shard() {
+    let dir = make_temp_dir("native_corrupt_shard");
+    let cache_dir = dir.join(".ichor-cache");
+    let out_bin = dir.join("app_shard_recover");
+    let mod_a = dir.join("mod_a.ichor");
+    let mod_b = dir.join("mod_b.ichor");
+    let main_f = dir.join("main.ichor");
+
+    std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 10; }\n").unwrap();
+    std::fs::write(&mod_b, "fn fb(x: i64) -> i64 { return x + 20; }\n").unwrap();
+    std::fs::write(
+        &main_f,
+        "import mod_a;\nimport mod_b;\nfn main() { println_i64(fa(1) + fb(2)); }\n",
+    )
+    .unwrap();
+
+    let opts = CompileOptions {
+        backend: Backend::Auto,
+        opt_level: 0,
+        emit: EmitKind::Binary,
+        output_path: Some(out_bin.clone()),
+        cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+
+    let res1 = compile_file(&main_f, &opts).expect("cold build should succeed");
+    assert_eq!(res1.timings.modules_recompiled, 3);
+    assert_eq!(run_binary_stdout(&out_bin), "33");
+
+    // Corrupt every shard file in query-modules/
+    let shards_dir = cache_dir.join("query-modules");
+    assert!(shards_dir.is_dir(), "query-modules dir must exist");
+    let mut corrupted = 0usize;
+    for entry in std::fs::read_dir(&shards_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+            std::fs::write(&p, b"BAD_SHARD_DATA").unwrap();
+            corrupted += 1;
+        }
+    }
+    assert_eq!(corrupted, 3);
+
+    // Edit mod_a and rebuild — must recover cleanly and produce updated binary
+    std::fs::write(&mod_a, "fn fa(x: i64) -> i64 { return x + 100; }\n").unwrap();
+    let res2 = compile_file(&main_f, &opts).expect("warm build after shard corruption must recover");
+    assert_eq!(run_binary_stdout(&out_bin), "123");
+    assert!(
+        res2.timings.modules_cached >= 2,
+        "unchanged .nat modules should still be reused"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
