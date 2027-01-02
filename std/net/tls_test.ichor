@@ -353,6 +353,163 @@ async fn tls_eof_client_task(arg: &TlsTestArg) -> i64 {
     return 1;
 }
 
+fn fill_large_tls_payload(total_bytes: i64) -> BytesMutCreateResult {
+    let mut chunk = bytes_mut_with_capacity(4096);
+    if chunk.err != 0 {
+        return chunk;
+    }
+    let mut i = 0;
+    while i < 4096 {
+        let _ = bytes_mut_put_u8(&mut chunk.buf, (i * 31 + 17) & 255);
+        i += 1;
+    }
+    let chunk_s = bytes_mut_as_slice(&chunk.buf);
+    let mut out = bytes_mut_with_capacity(total_bytes);
+    if out.err != 0 {
+        bytes_mut_free(chunk.buf);
+        return out;
+    }
+    let mut written = 0;
+    while written + 4096 <= total_bytes {
+        let _ = bytes_mut_put_slice(&mut out.buf, &chunk_s);
+        written += 4096;
+    }
+    while written < total_bytes {
+        let _ = bytes_mut_put_u8(&mut out.buf, (written * 31 + 17) & 255);
+        written += 1;
+    }
+    bytes_mut_free(chunk.buf);
+    return out;
+}
+
+async fn tls_large_payload_server_task(arg: &TlsTestArg) -> i64 {
+    let l = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let srv_cfg = TlsConfig { handle: arg.cfg_handle, is_server: true, err: 0 };
+    let tcp = await tcp_accept_async(&l);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -70, ordering_release());
+        return -70;
+    }
+    let tls = await tls_accept_async(tcp, &srv_cfg);
+    if !tls_stream_is_ok(&tls) {
+        let mut t = tls;
+        tls_stream_close(&mut t);
+        sync_atomic_store(arg.out_atom, -71, ordering_release());
+        return -71;
+    }
+    let mut ns = net_stream_from_tls(tls);
+    let total_bytes = arg.flag;
+    let payload = fill_large_tls_payload(total_bytes);
+    if payload.err != 0 {
+        await net_stream_close_async(&mut ns);
+        sync_atomic_store(arg.out_atom, -72, ordering_release());
+        return -72;
+    }
+    let payload_s = bytes_mut_as_slice(&payload.buf);
+    let nw = await net_stream_write_all_async(&ns, &payload_s);
+    bytes_mut_free(payload.buf);
+    await net_stream_close_async(&mut ns);
+    if nw != total_bytes {
+        sync_atomic_store(arg.out_atom, -73, ordering_release());
+        return -73;
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+async fn tls_large_payload_client_task(arg: &TlsTestArg) -> i64 {
+    let cli_cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+    let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -74, ordering_release());
+        return -74;
+    }
+    let tls = await tls_connect_async(tcp, &cli_cfg, &sni);
+    if !tls_stream_is_ok(&tls) {
+        let mut t = tls;
+        tls_stream_close(&mut t);
+        sync_atomic_store(arg.out_atom, -75, ordering_release());
+        return -75;
+    }
+    let mut ns = net_stream_from_tls(tls);
+    let total_bytes = arg.flag;
+    let mut rx = bytes_mut_with_capacity(total_bytes);
+    if rx.err != 0 {
+        await net_stream_close_async(&mut ns);
+        sync_atomic_store(arg.out_atom, -76, ordering_release());
+        return -76;
+    }
+    let z = await net_stream_read_exact_async(&ns, &mut rx.buf, 0);
+    if z != 0 {
+        bytes_mut_free(rx.buf);
+        await net_stream_close_async(&mut ns);
+        sync_atomic_store(arg.out_atom, -77, ordering_release());
+        return -77;
+    }
+    let nr = await net_stream_read_exact_async(&ns, &mut rx.buf, total_bytes);
+    await net_stream_close_async(&mut ns);
+    if nr != total_bytes {
+        bytes_mut_free(rx.buf);
+        sync_atomic_store(arg.out_atom, -78, ordering_release());
+        return -78;
+    }
+    let expected = fill_large_tls_payload(total_bytes);
+    if expected.err != 0 {
+        bytes_mut_free(rx.buf);
+        sync_atomic_store(arg.out_atom, -79, ordering_release());
+        return -79;
+    }
+    let rx_s = bytes_mut_as_slice(&rx.buf);
+    let exp_s = bytes_mut_as_slice(&expected.buf);
+    let eq = slice_eq(&rx_s, &exp_s);
+    bytes_mut_free(rx.buf);
+    bytes_mut_free(expected.buf);
+    if !eq {
+        sync_atomic_store(arg.out_atom, -80, ordering_release());
+        return -80;
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
+// flag == 0: abrupt TCP EOF without close_notify -> net_stream_read_exact_async must return -104
+// flag == 1: clean TLS close_notify -> net_stream_read_exact_async must return -1
+async fn tls_read_exact_eof_client_task(arg: &TlsTestArg) -> i64 {
+    let cli_cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+    let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -81, ordering_release());
+        return -81;
+    }
+    let tls = await tls_connect_async(tcp, &cli_cfg, &sni);
+    if !tls_stream_is_ok(&tls) {
+        let mut t = tls;
+        tls_stream_close(&mut t);
+        sync_atomic_store(arg.out_atom, -82, ordering_release());
+        return -82;
+    }
+    let mut ns = net_stream_from_tls(tls);
+    let mut rx = bytes_mut_with_capacity(64);
+    let nr = await net_stream_read_exact_async(&ns, &mut rx.buf, 16);
+    bytes_mut_free(rx.buf);
+    net_stream_close(&mut ns);
+    if arg.flag == 0 {
+        if nr != -104 {
+            sync_atomic_store(arg.out_atom, -83, ordering_release());
+            return -83;
+        }
+    } else {
+        if nr != -1 {
+            sync_atomic_store(arg.out_atom, -84, ordering_release());
+            return -84;
+        }
+    }
+    sync_atomic_store(arg.out_atom, 1, ordering_release());
+    return 1;
+}
+
 fn test_tls_suite() -> i64 {
     if !tls_is_available() {
         return 1;
@@ -634,7 +791,78 @@ fn test_tls_suite() -> i64 {
         return 317;
     }
 
-    // 8. Stale TlsConfig handle reuse after tls_config_free must return error
+    // 8. Large (> 4 MiB) multi-chunk async NetStream TLS transfer via net_stream_write_all_async
+    // and net_stream_read_exact_async (regression for fixed guard limit).
+    let large_len = 4259841; // 4 MiB + 65537 bytes
+    let large_srv_res = sync_atomic_create(0);
+    let large_cli_res = sync_atomic_create(0);
+    let large_srv_arg = TlsTestArg {
+        fd: listener.fd,
+        port: port,
+        cfg_handle: srv_cfg.handle,
+        flag: large_len,
+        out_atom: large_srv_res,
+    };
+    let large_cli_arg = TlsTestArg {
+        fd: -1,
+        port: port,
+        cfg_handle: cli_cfg.handle,
+        flag: large_len,
+        out_atom: large_cli_res,
+    };
+    scope {
+        spawn_scoped(tls_large_payload_server_task, &large_srv_arg);
+        spawn_scoped(tls_large_payload_client_task, &large_cli_arg);
+    }
+    let lsr = sync_atomic_load(large_srv_res, ordering_acquire());
+    let lcr = sync_atomic_load(large_cli_res, ordering_acquire());
+    sync_atomic_destroy(large_srv_res);
+    sync_atomic_destroy(large_cli_res);
+    if lsr != 1 || lcr != 1 {
+        tcp_listener_close(&mut listener);
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        return 318;
+    }
+
+    // 9. net_stream_read_exact_async exact EOF semantics:
+    // abrupt TCP close without close_notify -> -104; clean close_notify -> -1.
+    let mut exact_eof_mode = 0;
+    while exact_eof_mode < 2 {
+        let ex_srv_res = sync_atomic_create(0);
+        let ex_cli_res = sync_atomic_create(0);
+        let ex_srv_arg = TlsTestArg {
+            fd: listener.fd,
+            port: port,
+            cfg_handle: srv_cfg.handle,
+            flag: exact_eof_mode,
+            out_atom: ex_srv_res,
+        };
+        let ex_cli_arg = TlsTestArg {
+            fd: -1,
+            port: port,
+            cfg_handle: cli_cfg.handle,
+            flag: exact_eof_mode,
+            out_atom: ex_cli_res,
+        };
+        scope {
+            spawn_scoped(tls_eof_server_task, &ex_srv_arg);
+            spawn_scoped(tls_read_exact_eof_client_task, &ex_cli_arg);
+        }
+        let ex_sr = sync_atomic_load(ex_srv_res, ordering_acquire());
+        let ex_cr = sync_atomic_load(ex_cli_res, ordering_acquire());
+        sync_atomic_destroy(ex_srv_res);
+        sync_atomic_destroy(ex_cli_res);
+        if ex_sr != 1 || ex_cr != 1 {
+            tcp_listener_close(&mut listener);
+            tls_config_free(&mut cli_cfg);
+            tls_config_free(&mut srv_cfg);
+            return 330 + exact_eof_mode;
+        }
+        exact_eof_mode += 1;
+    }
+
+    // 10. Stale TlsConfig handle reuse after tls_config_free must return error
     let stale_handle = srv_cfg.handle;
     if tls_config_free(&mut srv_cfg) != 0 {
         tcp_listener_close(&mut listener);
