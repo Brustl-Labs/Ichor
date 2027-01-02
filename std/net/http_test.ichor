@@ -905,6 +905,194 @@ fn test_http_and_https_async() -> i64 {
     return 0;
 }
 
+fn test_http_chunked_incremental_linear_scan() -> i64 {
+    // Build 2000 small chunks ("4\r\nabcd\r\n" x 2000) + "0\r\nX-Tr: 1\r\n\r\n"
+    let mut raw = bytes_mut_with_capacity(20000);
+    let mut i = 0;
+    while i < 2000 {
+        buf_put_ascii4(&mut raw.buf, 52, 13, 10, 97); // 4\r\na
+        buf_put_ascii4(&mut raw.buf, 98, 99, 100, 13); // bcd\r
+        bytes_mut_put_u8(&mut raw.buf, 10); // \n
+        i += 1;
+    }
+    buf_put_ascii4(&mut raw.buf, 48, 13, 10, 88); // 0\r\nX
+    buf_put_ascii4(&mut raw.buf, 45, 84, 114, 58); // -Tr:
+    buf_put_ascii4(&mut raw.buf, 32, 49, 13, 10); //  1\r\n
+    buf_put_crlf(&mut raw.buf);
+    let full = bytes_mut_as_slice(&raw.buf);
+
+    // Feed incrementally in 29-byte steps (600+ steps) and verify O(N) bytes_scanned
+    let mut st = http_chunk_scan_state_new();
+    let mut pos = 0;
+    let mut final_rc = 0;
+    while pos < full.len {
+        let mut next_pos = pos + 29;
+        if next_pos > full.len {
+            next_pos = full.len;
+        }
+        let prefix = slice_subslice(&full, 0, next_pos);
+        final_rc = http_chunk_scan_step(&mut st, &prefix, 16384);
+        if next_pos < full.len && final_rc != 0 {
+            bytes_mut_free(raw.buf);
+            return 801;
+        }
+        pos = next_pos;
+    }
+    if final_rc != full.len || st.decoded_total != 8000 {
+        bytes_mut_free(raw.buf);
+        return 802;
+    }
+    // Linear scan bound: bytes_scanned must be <= full.len * 2 (O(N^2) would be > 5,000,000)
+    if st.bytes_scanned > full.len * 2 {
+        bytes_mut_free(raw.buf);
+        return 803;
+    }
+
+    // Verify max_body_bytes cap enforcement
+    let mut st_cap = http_chunk_scan_state_new();
+    let cap_rc = http_chunk_scan_step(&mut st_cap, &full, 4000);
+    bytes_mut_free(raw.buf);
+    if cap_rc != -1 {
+        return 804;
+    }
+    return 0;
+}
+
+struct HttpTimeoutAsyncArg {
+    fd: i64,
+    port: i64,
+    out_atom: u64,
+}
+
+async fn http_timeout_silent_server_task(arg: &HttpTimeoutAsyncArg) -> i64 {
+    let listener = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let mut stream = await tcp_accept_async(&listener);
+    if !tcp_stream_is_ok(&stream) {
+        return -1;
+    }
+    // Hold connection open without sending bytes longer than client's 80ms timeout
+    await sleep_async(250000000);
+    tcp_stream_close(&mut stream);
+    return 1;
+}
+
+async fn http_timeout_async_client_task(arg: &HttpTimeoutAsyncArg) -> i64 {
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -1, ordering_release());
+        return -1;
+    }
+    let mut stream = net_stream_from_tcp(tcp);
+    let mut conn = http_conn_new();
+    http_conn_set_read_timeout_ms(&mut conn, 80);
+    let mut out = bytes_mut_with_capacity(256);
+    let rc = await http_conn_read_response_async(
+        &mut conn,
+        &stream,
+        http_method_get(),
+        &mut out.buf
+    );
+    bytes_mut_free(out.buf);
+    http_conn_free(conn);
+    await net_stream_close_async(&mut stream);
+    sync_atomic_store(arg.out_atom, rc, ordering_release());
+    return rc;
+}
+
+async fn http_tls_silent_server_task(arg: &HttpAsyncArg) -> i64 {
+    let listener = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let tcp = await tcp_accept_async(&listener);
+    if !tcp_stream_is_ok(&tcp) {
+        return -1;
+    }
+    let cfg = TlsConfig { handle: arg.cfg_handle, is_server: true, err: 0 };
+    let tls = await tls_accept_async(tcp, &cfg);
+    let mut stream = net_stream_from_tls(tls);
+    if !net_stream_is_ok(&stream) {
+        await net_stream_close_async(&mut stream);
+        return -2;
+    }
+    // Handshake succeeded; stay silent so sync TLS reader times out with -110
+    await sleep_async(250000000);
+    await net_stream_close_async(&mut stream);
+    return 1;
+}
+
+fn http_tls_sync_timeout_client_task(arg: &HttpAsyncArg) -> i64 {
+    let tcp = tcp_connect_loopback(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        return -1;
+    }
+    let _ = tcp_set_timeout_ms(&tcp, 2000);
+    let cfg = TlsConfig { handle: arg.cfg_handle, is_server: false, err: 0 };
+    let sni = slice_from_raw(cstr_ptr_u64("localhost"), cstr_len("localhost"));
+    let tls = tls_connect(tcp, &cfg, &sni);
+    let mut stream = net_stream_from_tls(tls);
+    if !net_stream_is_ok(&stream) {
+        net_stream_close(&mut stream);
+        return -2;
+    }
+    let mut rx = bytes_mut_with_capacity(256);
+    let rc = http_read_message_timeout_net(&stream, &mut rx.buf, 80);
+    bytes_mut_free(rx.buf);
+    net_stream_close(&mut stream);
+    return rc;
+}
+
+fn test_http_tls_sync_and_async_read_timeouts() -> i64 {
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        return 810;
+    }
+    let port = tcp_listener_port(&listener);
+
+    // 1. Async HTTP/1.1 HttpConn read_timeout_ms -> -110 on idle connection
+    let c_atom = sync_atomic_create(0);
+    let s_arg = HttpTimeoutAsyncArg { fd: listener.fd, port: port, out_atom: 0 as u64 };
+    let c_arg = HttpTimeoutAsyncArg { fd: -1, port: port, out_atom: c_atom };
+    scope {
+        spawn_scoped(http_timeout_silent_server_task, &s_arg);
+        spawn_scoped(http_timeout_async_client_task, &c_arg);
+    }
+    let async_rc = sync_atomic_load(c_atom, ordering_acquire());
+    sync_atomic_destroy(c_atom);
+    if async_rc != -110 {
+        tcp_listener_close(&mut listener);
+        return 811;
+    }
+
+    // 2. Sync TLS http_read_message_timeout_net -> -110 on idle connection
+    if tls_is_available() {
+        let cert_pem = http_test_cert_pem();
+        let key_pem = http_test_key_pem();
+        let mut srv_cfg = tls_config_server();
+        let mut cli_cfg = tls_config_client();
+        if !tls_config_is_ok(&srv_cfg) || !tls_config_is_ok(&cli_cfg) {
+            tcp_listener_close(&mut listener);
+            return 812;
+        }
+        if tls_config_load_cert_key_pem(&mut srv_cfg, &cert_pem, &key_pem) != 0 { return 813; }
+        if tls_config_load_ca_pem(&mut cli_cfg, &cert_pem) != 0 { return 814; }
+
+        let mut tls_rc = 0;
+        let ts_arg = HttpAsyncArg { fd: listener.fd, port: port, use_tls: true, cfg_handle: srv_cfg.handle, out_atom: 0 as u64 };
+        let tc_arg = HttpAsyncArg { fd: -1, port: port, use_tls: true, cfg_handle: cli_cfg.handle, out_atom: 0 as u64 };
+        scope {
+            spawn_scoped(http_tls_silent_server_task, &ts_arg);
+            tls_rc = http_tls_sync_timeout_client_task(&tc_arg);
+        }
+        tls_config_free(&mut cli_cfg);
+        tls_config_free(&mut srv_cfg);
+        if tls_rc != -110 {
+            tcp_listener_close(&mut listener);
+            return 815;
+        }
+    }
+
+    tcp_listener_close(&mut listener);
+    return 0;
+}
+
 fn main() {
     let r1 = test_http_loopback_roundtrip();
     if r1 != 0 { println_i64(r1); return; }
@@ -919,5 +1107,9 @@ fn main() {
     let r6 = test_http_bodyless_and_eof_responses();
     if r6 != 0 { println_i64(r6); return; }
     let r7 = test_http_and_https_async();
-    println_i64(r7);
+    if r7 != 0 { println_i64(r7); return; }
+    let r8 = test_http_chunked_incremental_linear_scan();
+    if r8 != 0 { println_i64(r8); return; }
+    let r9 = test_http_tls_sync_and_async_read_timeouts();
+    println_i64(r9);
 }

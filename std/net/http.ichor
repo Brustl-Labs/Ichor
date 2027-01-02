@@ -557,63 +557,142 @@ fn http_parse_hex_size(line: &Slice) -> OptionI64 {
     return some_i64(acc);
 }
 
+// Incremental RFC 9112 chunked body scanner state (O(N) total work across incremental reads).
+// phase: 0 = reading chunk size line, 1 = reading chunk data + CRLF, 2 = reading trailers, 3 = done, -1 = error.
+struct HttpChunkScanState {
+    pos: i64,
+    scan_pos: i64,
+    decoded_total: i64,
+    phase: i64,
+    cur_chunk_size: i64,
+    total_raw_len: i64,
+    bytes_scanned: i64,
+}
+
+fn http_chunk_scan_state_new() -> HttpChunkScanState {
+    return HttpChunkScanState {
+        pos: 0,
+        scan_pos: 0,
+        decoded_total: 0,
+        phase: 0,
+        cur_chunk_size: 0,
+        total_raw_len: 0,
+        bytes_scanned: 0,
+    };
+}
+
+// Advances incremental chunked body scanning on `raw_body`.
+// Returns:
+//   > 0  : total raw byte length of the complete chunked body (including trailers & final CRLF)
+//   0    : incomplete (need more bytes from network)
+//   -1   : malformed chunked encoding or exceeds max_body_bytes
+fn http_chunk_scan_step(st: &mut HttpChunkScanState, raw_body: &Slice, max_body_bytes: i64) -> i64 {
+    if st.phase == 3 {
+        return st.total_raw_len;
+    }
+    if st.phase < 0 {
+        return -1;
+    }
+    while true {
+        if st.phase == 0 {
+            if st.scan_pos >= raw_body.len {
+                return 0;
+            }
+            let search = slice_subslice(raw_body, st.scan_pos, raw_body.len);
+            let crlf = slice_find_crlf(&search);
+            if !crlf.found {
+                st.bytes_scanned += search.len;
+                if raw_body.len - st.pos > 1024 {
+                    st.phase = -1;
+                    return -1;
+                }
+                if raw_body.len > st.pos {
+                    st.scan_pos = raw_body.len - 1;
+                }
+                return 0;
+            }
+            st.bytes_scanned += crlf.value + 2;
+            let crlf_abs = st.scan_pos + crlf.value;
+            let size_line = slice_subslice(raw_body, st.pos, crlf_abs);
+            let sz_opt = http_parse_hex_size(&size_line);
+            if !sz_opt.found {
+                st.phase = -1;
+                return -1;
+            }
+            let chunk_sz = sz_opt.value;
+            st.pos = crlf_abs + 2;
+            st.scan_pos = st.pos;
+            if chunk_sz == 0 {
+                st.phase = 2;
+            } else {
+                if max_body_bytes >= 0 && (st.decoded_total + chunk_sz > max_body_bytes) {
+                    st.phase = -1;
+                    return -1;
+                }
+                st.cur_chunk_size = chunk_sz;
+                st.phase = 1;
+            }
+        } else if st.phase == 1 {
+            if st.pos + st.cur_chunk_size + 2 > raw_body.len {
+                return 0;
+            }
+            // SAFETY: Reads an initialized byte within validated container bounds.
+            if (unsafe { buf_read_u8(raw_body.ptr, st.pos + st.cur_chunk_size) }) != 13
+            // SAFETY: Reads an initialized byte within validated container bounds.
+                || (unsafe { buf_read_u8(raw_body.ptr, st.pos + st.cur_chunk_size + 1) }) != 10
+            {
+                st.phase = -1;
+                return -1;
+            }
+            st.bytes_scanned += 2;
+            st.decoded_total += st.cur_chunk_size;
+            st.pos = st.pos + st.cur_chunk_size + 2;
+            st.scan_pos = st.pos;
+            st.cur_chunk_size = 0;
+            st.phase = 0;
+        } else if st.phase == 2 {
+            if st.scan_pos >= raw_body.len {
+                return 0;
+            }
+            let tsearch = slice_subslice(raw_body, st.scan_pos, raw_body.len);
+            let tcrlf = slice_find_crlf(&tsearch);
+            if !tcrlf.found {
+                st.bytes_scanned += tsearch.len;
+                if raw_body.len - st.pos > 8192 {
+                    st.phase = -1;
+                    return -1;
+                }
+                if raw_body.len > st.pos {
+                    st.scan_pos = raw_body.len - 1;
+                }
+                return 0;
+            }
+            st.bytes_scanned += tcrlf.value + 2;
+            let tcrlf_abs = st.scan_pos + tcrlf.value;
+            let line_len = tcrlf_abs - st.pos;
+            st.pos = tcrlf_abs + 2;
+            st.scan_pos = st.pos;
+            if line_len == 0 {
+                st.phase = 3;
+                st.total_raw_len = st.pos;
+                return st.total_raw_len;
+            }
+        } else {
+            st.phase = -1;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // Scans a chunked body in `raw_body`.
 // Returns:
 //   > 0  : total raw byte length of the complete chunked body (including trailers & final CRLF)
 //   0    : incomplete (need more bytes from network)
 //   -1   : malformed chunked encoding or exceeds max_body_bytes
 fn http_scan_chunked_body(raw_body: &Slice, max_body_bytes: i64) -> i64 {
-    let mut pos = 0;
-    let mut decoded_total = 0;
-    while pos < raw_body.len {
-        let rem = slice_subslice(raw_body, pos, raw_body.len);
-        let crlf = slice_find_crlf(&rem);
-        if !crlf.found {
-            if rem.len > 1024 {
-                return -1;
-            }
-            return 0;
-        }
-        let size_line = slice_subslice(&rem, 0, crlf.value);
-        let sz_opt = http_parse_hex_size(&size_line);
-        if !sz_opt.found {
-            return -1;
-        }
-        let chunk_sz = sz_opt.value;
-        pos = pos + crlf.value + 2;
-        if chunk_sz == 0 {
-            // Skip optional trailer lines until empty CRLF line
-            while pos < raw_body.len {
-                let trem = slice_subslice(raw_body, pos, raw_body.len);
-                let tcrlf = slice_find_crlf(&trem);
-                if !tcrlf.found {
-                    return 0;
-                }
-                pos = pos + tcrlf.value + 2;
-                if tcrlf.value == 0 {
-                    return pos;
-                }
-            }
-            return 0;
-        }
-        if max_body_bytes >= 0 && (decoded_total + chunk_sz > max_body_bytes) {
-            return -1;
-        }
-        // Need chunk_sz bytes + "\r\n"
-        if pos + chunk_sz + 2 > raw_body.len {
-            return 0;
-        }
-        // SAFETY: Reads an initialized byte within validated container bounds.
-        if (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz) }) != 13
-        // SAFETY: Reads an initialized byte within validated container bounds.
-            || (unsafe { buf_read_u8(raw_body.ptr, pos + chunk_sz + 1) }) != 10
-        {
-            return -1;
-        }
-        decoded_total += chunk_sz;
-        pos = pos + chunk_sz + 2;
-    }
-    return 0;
+    let mut st = http_chunk_scan_state_new();
+    return http_chunk_scan_step(&mut st, raw_body, max_body_bytes);
 }
 
 // Decodes a complete RFC 9112 chunked body into `dst`. Returns decoded byte count or -1 on error.
@@ -1498,6 +1577,7 @@ fn http_read_message_core(
     let mut is_chunked = false;
     let mut read_until_eof = false;
     let mut total_target = -1;
+    let mut chunk_scan = http_chunk_scan_state_new();
 
     while true {
         let cur_slice = bytes_mut_as_slice(&*dst);
@@ -1619,7 +1699,7 @@ fn http_read_message_core(
             } else {
                 let body_start = hdr_end + 4;
                 let rem_body = slice_subslice(&cur_slice, body_start, cur_slice.len);
-                let ch_len = http_scan_chunked_body(&rem_body, max_body_bytes);
+                let ch_len = http_chunk_scan_step(&mut chunk_scan, &rem_body, max_body_bytes);
                 if ch_len < 0 {
                     return -1;
                 }
@@ -1650,6 +1730,7 @@ fn http_read_message_core(
                 if duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos })) >= timeout_ms {
                     return -110;
                 }
+                continue;
             }
             return n;
         }
@@ -1938,15 +2019,22 @@ fn http_read_message_core_net(
     req_method: i64,
     max_header_bytes: i64,
     max_body_bytes: i64,
+    timeout_ms: i64,
 ) -> i64 {
-    if max_header_bytes <= 0 || max_body_bytes < 0 {
+    if max_header_bytes <= 0 || max_body_bytes < 0 || timeout_ms < 0 {
         return -22;
     }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let mut hdr_end = -1;
     let mut scan_pos = 0;
     let mut is_chunked = false;
     let mut read_until_eof = false;
     let mut total_target = -1;
+    let mut chunk_scan = http_chunk_scan_state_new();
 
     while true {
         let cur_slice = bytes_mut_as_slice(&*dst);
@@ -2065,7 +2153,7 @@ fn http_read_message_core_net(
             } else {
                 let body_start = hdr_end + 4;
                 let rem_body = slice_subslice(&cur_slice, body_start, cur_slice.len);
-                let ch_len = http_scan_chunked_body(&rem_body, max_body_bytes);
+                let ch_len = http_chunk_scan_step(&mut chunk_scan, &rem_body, max_body_bytes);
                 if ch_len < 0 {
                     return -1;
                 }
@@ -2078,8 +2166,26 @@ fn http_read_message_core_net(
             }
         }
 
+        if has_deadline {
+            let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+            let rem_ms = timeout_ms - elapsed_ms;
+            if rem_ms <= 0 {
+                return -110;
+            }
+            let trc = net_stream_set_timeout_ms(stream, rem_ms);
+            if trc < 0 {
+                return trc;
+            }
+        }
+
         let n = net_stream_read_chunk(stream, &mut *dst, 4096);
         if n < 0 {
+            if has_deadline && tcp_is_timeout_err(n) {
+                if duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos })) >= timeout_ms {
+                    return -110;
+                }
+                continue;
+            }
             return n;
         }
         if n == 0 {
@@ -2096,6 +2202,33 @@ fn http_read_message_core_net(
     return -1;
 }
 
+fn http_read_message_limited_timeout_net(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    return http_read_message_core_net(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        max_header_bytes,
+        max_body_bytes,
+        timeout_ms,
+    );
+}
+
+fn http_read_message_timeout_net(stream: &NetStream, dst: &mut BytesMut, timeout_ms: i64) -> i64 {
+    return http_read_message_limited_timeout_net(
+        stream,
+        &mut *dst,
+        http_default_max_header_bytes(),
+        http_default_max_body_bytes(),
+        timeout_ms,
+    );
+}
+
 fn http_read_message_net(stream: &NetStream, dst: &mut BytesMut) -> i64 {
     return http_read_message_core_net(
         stream,
@@ -2103,6 +2236,7 @@ fn http_read_message_net(stream: &NetStream, dst: &mut BytesMut) -> i64 {
         http_method_unknown(),
         http_default_max_header_bytes(),
         http_default_max_body_bytes(),
+        0,
     );
 }
 
@@ -2150,15 +2284,22 @@ async fn http_read_message_core_async(
     req_method: i64,
     max_header_bytes: i64,
     max_body_bytes: i64,
+    timeout_ms: i64,
 ) -> i64 {
-    if max_header_bytes <= 0 || max_body_bytes < 0 {
+    if max_header_bytes <= 0 || max_body_bytes < 0 || timeout_ms < 0 {
         return -22;
     }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let mut hdr_end = -1;
     let mut scan_pos = 0;
     let mut is_chunked = false;
     let mut read_until_eof = false;
     let mut total_target = -1;
+    let mut chunk_scan = http_chunk_scan_state_new();
 
     while true {
         let cur_slice = bytes_mut_as_slice(&*dst);
@@ -2277,7 +2418,7 @@ async fn http_read_message_core_async(
             } else {
                 let body_start = hdr_end + 4;
                 let rem_body = slice_subslice(&cur_slice, body_start, cur_slice.len);
-                let ch_len = http_scan_chunked_body(&rem_body, max_body_bytes);
+                let ch_len = http_chunk_scan_step(&mut chunk_scan, &rem_body, max_body_bytes);
                 if ch_len < 0 {
                     return -1;
                 }
@@ -2290,7 +2431,16 @@ async fn http_read_message_core_async(
             }
         }
 
-        let n = await net_stream_read_async(stream, &mut *dst, 4096);
+        let mut rem_ms = 0;
+        if has_deadline {
+            let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+            rem_ms = timeout_ms - elapsed_ms;
+            if rem_ms <= 0 {
+                return -110;
+            }
+        }
+
+        let n = await net_stream_read_async_timeout(stream, &mut *dst, 4096, rem_ms);
         if n < 0 {
             return n;
         }
@@ -2308,6 +2458,37 @@ async fn http_read_message_core_async(
     return -1;
 }
 
+async fn http_read_message_limited_timeout_async(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    max_header_bytes: i64,
+    max_body_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    return await http_read_message_core_async(
+        stream,
+        &mut *dst,
+        http_method_unknown(),
+        max_header_bytes,
+        max_body_bytes,
+        timeout_ms,
+    );
+}
+
+async fn http_read_message_timeout_async(
+    stream: &NetStream,
+    dst: &mut BytesMut,
+    timeout_ms: i64,
+) -> i64 {
+    return await http_read_message_limited_timeout_async(
+        stream,
+        &mut *dst,
+        http_default_max_header_bytes(),
+        http_default_max_body_bytes(),
+        timeout_ms,
+    );
+}
+
 async fn http_read_message_limited_async(
     stream: &NetStream,
     dst: &mut BytesMut,
@@ -2320,6 +2501,7 @@ async fn http_read_message_limited_async(
         http_method_unknown(),
         max_header_bytes,
         max_body_bytes,
+        0,
     );
 }
 
@@ -2342,8 +2524,19 @@ async fn http_conn_read_response_async(
     if conn.closed || !conn.keep_alive {
         return 0;
     }
+    let timeout_ms = conn.read_timeout_ms;
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     if bytes_mut_len(&conn.rx_buf) == 0 {
-        let first_n = await net_stream_read_async(stream, &mut conn.rx_buf, 4096);
+        let first_n = await net_stream_read_async_timeout(
+            stream,
+            &mut conn.rx_buf,
+            4096,
+            timeout_ms
+        );
         if first_n == 0 {
             conn.closed = true;
             return 0;
@@ -2351,6 +2544,14 @@ async fn http_conn_read_response_async(
         if first_n < 0 {
             conn.closed = true;
             return first_n;
+        }
+    }
+    let mut rem_timeout = 0;
+    if has_deadline {
+        rem_timeout = timeout_ms - duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+        if rem_timeout <= 0 {
+            conn.closed = true;
+            return -110;
         }
     }
     let max_hdr = conn.max_header_bytes;
@@ -2361,6 +2562,7 @@ async fn http_conn_read_response_async(
         req_method,
         max_hdr,
         max_body,
+        rem_timeout,
     );
     if msg_len <= 0 {
         conn.closed = true;

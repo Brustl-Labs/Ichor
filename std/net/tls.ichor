@@ -6,6 +6,7 @@ import std::alloc::allocator;
 import std::bytes::slice;
 import std::bytes::bytes;
 import std::net::tcp;
+import std::time;
 
 fn tls_version_1_2() -> i64 {
     return 771;
@@ -524,13 +525,24 @@ async fn tls_accept_async(tcp: TcpStream, cfg: &TlsConfig) -> TlsStream {
     return TlsStream { tcp: tcp, sess: sess, is_server: true, err: 0 };
 }
 
-async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_bytes: i64) -> i64 {
-    if sess == (0 as u64) || max_bytes <= 0 {
+async fn tls_read_async_raw_timeout(
+    tcp: &TcpStream,
+    sess: u64,
+    dst: &mut BytesMut,
+    max_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    if sess == (0 as u64) || max_bytes <= 0 || timeout_ms < 0 {
         return -22;
     }
     if bytes_mut_try_reserve(&mut *dst, max_bytes) != 0 {
         return -12;
     }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     let cur_len = bytes_mut_len(&*dst);
     let wptr = bytes_mut_write_ptr(&*dst);
     // SAFETY: Allocates an owned heap buffer with validated size and alignment.
@@ -569,7 +581,17 @@ async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_
             return 0;
         }
         if n == -11 {
-            let rn = await tcp_read_async(tcp, io_buf, 4096);
+            let mut rem_ms = 0;
+            if has_deadline {
+                let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+                rem_ms = timeout_ms - elapsed_ms;
+                if rem_ms <= 0 {
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
+                    return -110;
+                }
+            }
+            let rn = await tcp_read_async_timeout(tcp, io_buf, 4096, rem_ms);
             if rn == 0 {
                 // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
                 unsafe { mem_dealloc(io_buf, 4096, 8); }
@@ -599,6 +621,10 @@ async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_
     // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
     unsafe { mem_dealloc(io_buf, 4096, 8); }
     return -5;
+}
+
+async fn tls_read_async_raw(tcp: &TcpStream, sess: u64, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    return await tls_read_async_raw_timeout(tcp, sess, &mut *dst, max_bytes, 0);
 }
 
 async fn tls_read_async(s: &TlsStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
@@ -774,6 +800,10 @@ fn net_stream_alpn_selected(s: &NetStream, dst: &mut BytesMut) -> i64 {
     return n;
 }
 
+fn net_stream_set_timeout_ms(s: &NetStream, timeout_ms: i64) -> i64 {
+    return tcp_set_timeout_ms(&s.tcp, timeout_ms);
+}
+
 fn net_stream_read_chunk(s: &NetStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
     if s.is_tls {
         return tls_read_chunk_raw(&s.tcp, s.tls_sess, &mut *dst, max_bytes);
@@ -807,9 +837,23 @@ fn net_stream_close(s: &mut NetStream) -> i64 {
     return tcp_stream_close(&mut s.tcp);
 }
 
-async fn net_stream_read_async(s: &NetStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+async fn net_stream_read_async_timeout(
+    s: &NetStream,
+    dst: &mut BytesMut,
+    max_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    if timeout_ms < 0 {
+        return -22;
+    }
     if s.is_tls {
-        return await tls_read_async_raw(&s.tcp, s.tls_sess, &mut *dst, max_bytes);
+        return await tls_read_async_raw_timeout(
+            &s.tcp,
+            s.tls_sess,
+            &mut *dst,
+            max_bytes,
+            timeout_ms
+        );
     }
     if max_bytes <= 0 || !tcp_stream_is_ok(&s.tcp) {
         return -9;
@@ -819,15 +863,24 @@ async fn net_stream_read_async(s: &NetStream, dst: &mut BytesMut, max_bytes: i64
     }
     let cur_len = bytes_mut_len(&*dst);
     let wptr = bytes_mut_write_ptr(&*dst);
-    let n = await tcp_read_async(&s.tcp, wptr, max_bytes);
+    let n = await tcp_read_async_timeout(&s.tcp, wptr, max_bytes, timeout_ms);
     if n > 0 {
         bytes_mut_set_len(&mut *dst, cur_len + n);
     }
     return n;
 }
 
-async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
-    if exact_bytes < 0 {
+async fn net_stream_read_async(s: &NetStream, dst: &mut BytesMut, max_bytes: i64) -> i64 {
+    return await net_stream_read_async_timeout(s, &mut *dst, max_bytes, 0);
+}
+
+async fn net_stream_read_exact_async_timeout(
+    s: &NetStream,
+    dst: &mut BytesMut,
+    exact_bytes: i64,
+    timeout_ms: i64,
+) -> i64 {
+    if exact_bytes < 0 || timeout_ms < 0 {
         return -22;
     }
     if exact_bytes == 0 {
@@ -836,15 +889,28 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
     if bytes_mut_try_reserve(&mut *dst, exact_bytes) != 0 {
         return -12;
     }
+    let has_deadline = timeout_ms > 0;
+    let start = instant_now();
+    let start_secs = start.secs;
+    let start_nanos = start.nanos;
+
     if !s.is_tls {
         if !tcp_stream_is_ok(&s.tcp) {
             return -9;
         }
         let mut remaining = exact_bytes;
         while remaining > 0 {
+            let mut rem_ms = 0;
+            if has_deadline {
+                let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+                rem_ms = timeout_ms - elapsed_ms;
+                if rem_ms <= 0 {
+                    return -110;
+                }
+            }
             let cur_len = bytes_mut_len(&*dst);
             let wptr = bytes_mut_write_ptr(&*dst);
-            let n = await tcp_read_async(&s.tcp, wptr, remaining);
+            let n = await tcp_read_async_timeout(&s.tcp, wptr, remaining, rem_ms);
             if n <= 0 {
                 if n == 0 {
                     return -1;
@@ -894,7 +960,17 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
             unsafe { mem_dealloc(io_buf, 4096, 8); }
             return -1;
         } else if n == -11 {
-            let rn = await tcp_read_async(&s.tcp, io_buf, 4096);
+            let mut rem_ms = 0;
+            if has_deadline {
+                let elapsed_ms = duration_as_millis(instant_elapsed(Instant { secs: start_secs, nanos: start_nanos }));
+                rem_ms = timeout_ms - elapsed_ms;
+                if rem_ms <= 0 {
+                    // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
+                    unsafe { mem_dealloc(io_buf, 4096, 8); }
+                    return -110;
+                }
+            }
+            let rn = await tcp_read_async_timeout(&s.tcp, io_buf, 4096, rem_ms);
             if rn <= 0 {
                 // SAFETY: Frees a live owned heap buffer with its matching allocation layout.
                 unsafe { mem_dealloc(io_buf, 4096, 8); }
@@ -923,6 +999,10 @@ async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_by
         return -5;
     }
     return exact_bytes;
+}
+
+async fn net_stream_read_exact_async(s: &NetStream, dst: &mut BytesMut, exact_bytes: i64) -> i64 {
+    return await net_stream_read_exact_async_timeout(s, &mut *dst, exact_bytes, 0);
 }
 
 async fn net_stream_write_all_async(s: &NetStream, data: &Slice) -> i64 {

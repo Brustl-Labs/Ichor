@@ -397,6 +397,89 @@ fn __poll_TcpReadFuture(f: &mut TcpReadFuture, waker: u64) -> i64 {
     return st;
 }
 
+struct TcpReadTimeoutFuture {
+    fd: i64,
+    buf_ptr: u64,
+    len: i64,
+    timeout_ns: i64,
+    read_op: u64,
+    timer_op: u64,
+    __result: i64,
+}
+
+fn tcp_read_async_timeout(
+    s: &TcpStream,
+    buf_ptr: u64,
+    len: i64,
+    timeout_ms: i64,
+) -> TcpReadTimeoutFuture {
+    let mut timeout_ns = 0;
+    if timeout_ms > 0 {
+        let mut clamped = timeout_ms;
+        if clamped > 9000000000000 {
+            clamped = 9000000000000;
+        }
+        timeout_ns = clamped * 1000000;
+    }
+    return TcpReadTimeoutFuture {
+        fd: s.fd,
+        buf_ptr: buf_ptr,
+        len: len,
+        timeout_ns: timeout_ns,
+        read_op: 0 as u64,
+        timer_op: 0 as u64,
+        __result: 0,
+    };
+}
+
+fn __poll_TcpReadTimeoutFuture(f: &mut TcpReadTimeoutFuture, waker: u64) -> i64 {
+    if task_rt_current_cancelled() {
+        if f.read_op != (0 as u64) {
+            task_rt_io_op_destroy(f.read_op);
+            f.read_op = 0 as u64;
+        }
+        if f.timer_op != (0 as u64) {
+            task_rt_io_op_destroy(f.timer_op);
+            f.timer_op = 0 as u64;
+        }
+        f.__result = -125;
+        return 2;
+    }
+    if f.fd < 0 {
+        f.__result = -9;
+        return 1;
+    }
+    if f.read_op == (0 as u64) {
+        f.read_op = task_rt_io_tcp_read_start(f.fd, f.buf_ptr, f.len, waker);
+    }
+    if f.timeout_ns > 0 && f.timer_op == (0 as u64) {
+        f.timer_op = task_rt_io_timer_start(f.timeout_ns, waker);
+    }
+    let rst = task_rt_io_op_poll(f.read_op, 0 as u64);
+    if rst != 0 {
+        f.__result = task_rt_io_op_result(f.read_op);
+        task_rt_io_op_destroy(f.read_op);
+        f.read_op = 0 as u64;
+        if f.timer_op != (0 as u64) {
+            task_rt_io_op_destroy(f.timer_op);
+            f.timer_op = 0 as u64;
+        }
+        return rst;
+    }
+    if f.timer_op != (0 as u64) {
+        let tst = task_rt_io_op_poll(f.timer_op, 0 as u64);
+        if tst != 0 {
+            task_rt_io_op_destroy(f.read_op);
+            f.read_op = 0 as u64;
+            task_rt_io_op_destroy(f.timer_op);
+            f.timer_op = 0 as u64;
+            f.__result = -110;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 struct TcpWriteFuture {
     fd: i64,
     buf_ptr: u64,

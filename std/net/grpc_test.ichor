@@ -16,6 +16,7 @@ import std::net::tcp;
 import std::net::tls;
 import std::net::grpc;
 import std::sync::atomic;
+import std::tasks;
 
 fn test_grpc_all_17_status_codes() -> i64 {
     if grpc_status_ok() != 0 { return 101; }
@@ -151,7 +152,7 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     pb_put_i64_field(&mut req_pb.buf, 2, 23);
     let req_pb_s = bytes_mut_as_slice(&req_pb.buf);
 
-    if grpc_client_send_unary(&client, 1, &path_add_s, &meta_s, &req_pb_s) <= 0 {
+    if grpc_client_send_unary_conn(&mut cli_conn, &client, 1, &path_add_s, &meta_s, &req_pb_s) <= 0 {
         return 8;
     }
 
@@ -233,7 +234,7 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     let mut sreq_pb = bytes_mut_with_capacity(16);
     pb_put_i64_field(&mut sreq_pb.buf, 1, 3);
     let sreq_s = bytes_mut_as_slice(&sreq_pb.buf);
-    if grpc_client_send_unary(&client, 3, &path_seq_s, &empty_s, &sreq_s) <= 0 {
+    if grpc_client_send_unary_conn(&mut cli_conn, &client, 3, &path_seq_s, &empty_s, &sreq_s) <= 0 {
         return 25;
     }
 
@@ -289,6 +290,7 @@ fn test_grpc_h2_handshake_and_rpcs() -> i64 {
     }
 
     // ---- 5. RST_STREAM & GOAWAY handling ----
+    let _ = h2_conn_stream_on_recv_headers(&mut srv_conn, 5, false);
     if h2_send_rst_stream(&client, 5, h2_err_cancel()) <= 0 { return 36; }
     let frst = h2_conn_next_app_frame(&mut srv_conn, &server, &mut srv_buf.buf);
     if !frst.valid || !h2_conn_stream_is_reset(&srv_conn, 5) || h2_conn_stream_rst_error(
@@ -920,6 +922,7 @@ async fn grpc_tls_h2_client_task(arg: &GrpcTlsAsyncArg) -> i64 {
             &bytes_mut_as_slice(&h5.buf)
         );
         let s5 = await net_stream_write_all_async(&stream, &bytes_mut_as_slice(&w5.buf));
+        let _ = h2_conn_stream_ensure(&mut cli_conn, 5);
         bytes_mut_free(w5.buf);
         bytes_mut_free(h5.buf);
 
@@ -1106,6 +1109,604 @@ fn test_grpc_tls_alpn_h2_multistream_async() -> i64 {
     return 0;
 }
 
+fn test_h2_stream_reclamation_and_idle_control_rejection() -> i64 {
+    let mut conn = h2_conn_new();
+
+    // 1. Open and close 1000 sequential local streams -> active table must stay bounded/empty
+    let mut i = 0;
+    while i < 1000 {
+        let sid = (i * 2) + 1;
+        if h2_conn_stream_on_send_headers(&mut conn, sid, true) < 0 {
+            h2_conn_free(conn);
+            return 701;
+        }
+        if h2_conn_stream_on_recv_headers(&mut conn, sid, true) < 0 {
+            h2_conn_free(conn);
+            return 702;
+        }
+        i += 1;
+    }
+    if h2_conn_active_streams(&conn) != 0
+        || conn.stream_count != 0
+        || bytes_mut_len(&conn.streams) != 0
+        || conn.stream_index_cap != 64
+        || conn.max_local_stream_id != 1999
+    {
+        h2_conn_free(conn);
+        return 703;
+    }
+
+    // Also open and reset 100 sequential remote streams -> active table stays empty
+    let mut r = 0;
+    while r < 100 {
+        let rsid = (r + 1) * 2;
+        if h2_conn_stream_on_recv_headers(&mut conn, rsid, false) < 0 {
+            h2_conn_free(conn);
+            return 704;
+        }
+        let mut rst_p = bytes_mut_with_capacity(4);
+        bytes_mut_put_u32_be(&mut rst_p.buf, h2_err_cancel());
+        let rst_f = H2Frame {
+            valid: true,
+            frame_type: h2_frame_rst_stream(),
+            flags: 0,
+            stream_id: rsid,
+            payload: bytes_mut_as_slice(&rst_p.buf),
+        };
+        let prc = h2_conn_process_control_state(&mut conn, &rst_f);
+        bytes_mut_free(rst_p.buf);
+        if prc != 1 {
+            h2_conn_free(conn);
+            return 705;
+        }
+        r += 1;
+    }
+    if h2_conn_active_streams(&conn) != 0
+        || conn.stream_count != 0
+        || bytes_mut_len(&conn.streams) != 0
+        || conn.max_remote_stream_id != 200
+    {
+        h2_conn_free(conn);
+        return 706;
+    }
+
+    // 2. Idle stream receiving WINDOW_UPDATE -> -1 and PROTOCOL_ERROR
+    let mut wu_p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut wu_p.buf, 1024);
+    let wu_idle = H2Frame {
+        valid: true,
+        frame_type: h2_frame_window_update(),
+        flags: 0,
+        stream_id: 2001,
+        payload: bytes_mut_as_slice(&wu_p.buf),
+    };
+    conn.last_error_code = 0;
+    let wu_rc = h2_conn_process_control_state(&mut conn, &wu_idle);
+    if wu_rc != -1 || conn.last_error_code != h2_err_protocol_error() {
+        bytes_mut_free(wu_p.buf);
+        h2_conn_free(conn);
+        return 707;
+    }
+
+    // 3. Idle stream receiving RST_STREAM -> -1 and PROTOCOL_ERROR
+    let mut rst_idle_p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut rst_idle_p.buf, h2_err_cancel());
+    let rst_idle = H2Frame {
+        valid: true,
+        frame_type: h2_frame_rst_stream(),
+        flags: 0,
+        stream_id: 2003,
+        payload: bytes_mut_as_slice(&rst_idle_p.buf),
+    };
+    conn.last_error_code = 0;
+    let rst_rc = h2_conn_process_control_state(&mut conn, &rst_idle);
+    if rst_rc != -1 || conn.last_error_code != h2_err_protocol_error() {
+        bytes_mut_free(rst_idle_p.buf);
+        bytes_mut_free(wu_p.buf);
+        h2_conn_free(conn);
+        return 708;
+    }
+
+    // 4. Closed stream (id=1 <= max_local_stream_id) receiving WINDOW_UPDATE / RST_STREAM is ignored (1)
+    let wu_closed = H2Frame {
+        valid: true,
+        frame_type: h2_frame_window_update(),
+        flags: 0,
+        stream_id: 1,
+        payload: bytes_mut_as_slice(&wu_p.buf),
+    };
+    let rst_closed = H2Frame {
+        valid: true,
+        frame_type: h2_frame_rst_stream(),
+        flags: 0,
+        stream_id: 1,
+        payload: bytes_mut_as_slice(&rst_idle_p.buf),
+    };
+    if h2_conn_process_control_state(&mut conn, &wu_closed) != 1
+        || h2_conn_process_control_state(&mut conn, &rst_closed) != 1
+    {
+        bytes_mut_free(rst_idle_p.buf);
+        bytes_mut_free(wu_p.buf);
+        h2_conn_free(conn);
+        return 709;
+    }
+    bytes_mut_free(rst_idle_p.buf);
+    bytes_mut_free(wu_p.buf);
+
+    // 5. Bounded pending queue rejects overflow with -2 and ENHANCE_YOUR_CALM
+    let cap_frames = h2_pending_queue_max_frames();
+    let one_byte = slice_from_raw(cstr_ptr_u64("x"), 1);
+    let q_frame = H2Frame {
+        valid: true,
+        frame_type: h2_frame_data(),
+        flags: 0,
+        stream_id: 1,
+        payload: one_byte,
+    };
+    let mut k = 0;
+    while k < cap_frames {
+        if h2_conn_pending_push(&mut conn, &q_frame) != 0 {
+            h2_conn_free(conn);
+            return 710;
+        }
+        k += 1;
+    }
+    conn.last_error_code = 0;
+    let over_rc = h2_conn_pending_push(&mut conn, &q_frame);
+    if over_rc != -2 || conn.last_error_code != h2_err_enhance_your_calm() {
+        h2_conn_free(conn);
+        return 711;
+    }
+
+    h2_conn_free(conn);
+    return 0;
+}
+
+struct GrpcHardeningAsyncArg {
+    fd: i64,
+    port: i64,
+    out_atom: u64,
+}
+
+async fn grpc_mux_async_server_task(arg: &GrpcHardeningAsyncArg) -> i64 {
+    let listener = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let tcp = await tcp_accept_async(&listener);
+    if !tcp_stream_is_ok(&tcp) {
+        return -1;
+    }
+    let mut ns = net_stream_from_tcp(tcp);
+
+    // Send interleaved DATA on stream 3 ("amux") and Trailers-Only HEADERS+END_STREAM on stream 5
+    // before sending WINDOW_UPDATE for stream 1.
+    let mut lpm3 = bytes_mut_with_capacity(32);
+    let p3 = slice_from_raw(cstr_ptr_u64("amux"), cstr_len("amux"));
+    grpc_encode_lpm(&mut lpm3.buf, false, &p3);
+    let mut wire = bytes_mut_with_capacity(256);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_data(),
+        h2_flag_end_stream(),
+        3,
+        &bytes_mut_as_slice(&lpm3.buf),
+    );
+    bytes_mut_free(lpm3.buf);
+
+    let mut tr5 = bytes_mut_with_capacity(64);
+    let msg5 = slice_from_raw(cstr_ptr_u64("busy"), cstr_len("busy"));
+    grpc_encode_trailers(&mut tr5.buf, grpc_status_unavailable(), &msg5);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_headers(),
+        h2_flag_end_headers() | h2_flag_end_stream(),
+        5,
+        &bytes_mut_as_slice(&tr5.buf),
+    );
+    bytes_mut_free(tr5.buf);
+
+    let mut wu_p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut wu_p.buf, 64);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_window_update(),
+        0,
+        1,
+        &bytes_mut_as_slice(&wu_p.buf),
+    );
+    bytes_mut_free(wu_p.buf);
+
+    let sent = await net_stream_write_all_async(&ns, &bytes_mut_as_slice(&wire.buf));
+    bytes_mut_free(wire.buf);
+    if sent <= 0 {
+        await net_stream_close_async(&mut ns);
+        return -2;
+    }
+
+    // Drain stream 1's DATA frame sent by client after WINDOW_UPDATE
+    let mut srv_conn = h2_conn_new();
+    let mut scratch = bytes_mut_with_capacity(128);
+    let f1 = await h2_conn_next_app_frame_async(&mut srv_conn, &ns, &mut scratch.buf);
+    bytes_mut_free(scratch.buf);
+    h2_conn_free(srv_conn);
+    await net_stream_close_async(&mut ns);
+    if !f1.valid || f1.frame_type != h2_frame_data() || f1.stream_id != 1 {
+        return -3;
+    }
+    return 1;
+}
+
+async fn grpc_mux_async_client_task(arg: &GrpcHardeningAsyncArg) -> i64 {
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -1, ordering_release());
+        return -1;
+    }
+    let mut ns = net_stream_from_tcp(tcp);
+    let mut cli_conn = h2_conn_new();
+    h2_conn_stream_on_send_headers(&mut cli_conn, 1, false);
+    h2_conn_stream_on_send_headers(&mut cli_conn, 3, false);
+    h2_conn_stream_on_send_headers(&mut cli_conn, 5, false);
+    h2_conn_stream_set_send_window(&mut cli_conn, 1, 0);
+
+    let d1 = slice_from_raw(cstr_ptr_u64("hello1"), cstr_len("hello1"));
+    let s1 = await h2_conn_send_data_async(&mut cli_conn, &ns, 1, &d1, true);
+    let mut rc = 0;
+    if s1 != 15 || h2_conn_pending_count(&cli_conn) != 2 {
+        rc = -10;
+    } else {
+        // Read stream 5 Trailers-Only via grpc_read_lpm_message_async (rc == 2, header block in scratch)
+        let mut acc5 = bytes_mut_with_capacity(64);
+        let mut scratch = bytes_mut_with_capacity(128);
+        let r5 = await grpc_read_lpm_message_async(
+            &mut cli_conn,
+            &ns,
+            5,
+            &mut acc5.buf,
+            &mut scratch.buf
+        );
+        let mut arena = bytes_mut_with_capacity(128);
+        let tv5 = grpc_decode_headers_hpack(
+            &bytes_mut_as_slice(&scratch.buf),
+            &mut cli_conn.decode_tbl,
+            &mut arena.buf
+        );
+        bytes_mut_free(acc5.buf);
+        if r5 != 2 || !tv5.valid || tv5.status != grpc_status_unavailable() {
+            rc = -11;
+        } else {
+            // Read stream 3 LPM message ("amux") via grpc_read_lpm_message_async
+            let mut acc3 = bytes_mut_with_capacity(64);
+            let r3 = await grpc_read_lpm_message_async(
+                &mut cli_conn,
+                &ns,
+                3,
+                &mut acc3.buf,
+                &mut scratch.buf
+            );
+            let dec3 = grpc_lpm_buf_try_decode(&bytes_mut_as_slice(&acc3.buf));
+            let exp3 = slice_from_raw(cstr_ptr_u64("amux"), cstr_len("amux"));
+            if r3 != 1 || !dec3.valid || !slice_eq(&dec3.payload, &exp3) || h2_conn_pending_count(&cli_conn) != 0 {
+                rc = -12;
+            } else {
+                rc = 1;
+            }
+            bytes_mut_free(acc3.buf);
+        }
+        bytes_mut_free(arena.buf);
+        bytes_mut_free(scratch.buf);
+    }
+
+    h2_conn_free(cli_conn);
+    await net_stream_close_async(&mut ns);
+    sync_atomic_store(arg.out_atom, rc, ordering_release());
+    return rc;
+}
+
+fn test_h2_flow_control_multiplex_and_trailers_only() -> i64 {
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        return 720;
+    }
+    let port = tcp_listener_port(&listener);
+
+    // 1. Sync flow-control send window == 0 queues interleaved HEADERS+DATA and Trailers-Only
+    let mut client = tcp_connect_loopback(port);
+    let mut server = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&client) || !tcp_stream_is_ok(&server) {
+        tcp_listener_close(&mut listener);
+        return 721;
+    }
+    tcp_set_timeout_ms(&client, 2000);
+    tcp_set_timeout_ms(&server, 2000);
+
+    let mut cli_conn = h2_conn_new();
+    h2_conn_stream_on_send_headers(&mut cli_conn, 1, false);
+    h2_conn_stream_on_send_headers(&mut cli_conn, 3, false);
+    h2_conn_stream_on_send_headers(&mut cli_conn, 5, false);
+    h2_conn_stream_set_send_window(&mut cli_conn, 1, 0);
+
+    // Server pre-writes interleaved frames on stream 3 (HEADERS + DATA) and stream 5 (Trailers-Only),
+    // then WINDOW_UPDATE for stream 1.
+    let mut wire = bytes_mut_with_capacity(256);
+    let mut rh3 = bytes_mut_with_capacity(32);
+    grpc_encode_response_headers(&mut rh3.buf);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_headers(),
+        h2_flag_end_headers(),
+        3,
+        &bytes_mut_as_slice(&rh3.buf)
+    );
+    bytes_mut_free(rh3.buf);
+
+    let mut lpm3 = bytes_mut_with_capacity(32);
+    let p3 = slice_from_raw(cstr_ptr_u64("mux3"), cstr_len("mux3"));
+    grpc_encode_lpm(&mut lpm3.buf, false, &p3);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_data(),
+        h2_flag_end_stream(),
+        3,
+        &bytes_mut_as_slice(&lpm3.buf)
+    );
+    bytes_mut_free(lpm3.buf);
+
+    let mut tr5 = bytes_mut_with_capacity(64);
+    let msg5 = slice_from_raw(cstr_ptr_u64("denied"), cstr_len("denied"));
+    grpc_encode_trailers(&mut tr5.buf, grpc_status_permission_denied(), &msg5);
+    h2_write_frame(
+        &mut wire.buf,
+        h2_frame_headers(),
+        h2_flag_end_headers() | h2_flag_end_stream(),
+        5,
+        &bytes_mut_as_slice(&tr5.buf),
+    );
+    bytes_mut_free(tr5.buf);
+
+    let mut wu_p = bytes_mut_with_capacity(4);
+    bytes_mut_put_u32_be(&mut wu_p.buf, 64);
+    h2_write_frame(&mut wire.buf, h2_frame_window_update(), 0, 1, &bytes_mut_as_slice(&wu_p.buf));
+    bytes_mut_free(wu_p.buf);
+
+    if tcp_write_all(&server, &bytes_mut_as_slice(&wire.buf)) <= 0 {
+        bytes_mut_free(wire.buf);
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 722;
+    }
+    bytes_mut_free(wire.buf);
+
+    let d1 = slice_from_raw(cstr_ptr_u64("send1"), cstr_len("send1"));
+    let s1 = h2_conn_send_data(&mut cli_conn, &client, 1, &d1, true);
+    if s1 != 14 || h2_conn_pending_count(&cli_conn) != 3 {
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 723;
+    }
+
+    // Read Trailers-Only on stream 5 first (out of arrival order relative to stream 3!)
+    let mut acc5 = bytes_mut_with_capacity(64);
+    let mut tr5_out = bytes_mut_with_capacity(64);
+    let mut scratch = bytes_mut_with_capacity(128);
+    let mut arena = bytes_mut_with_capacity(128);
+    let r5 = grpc_read_lpm_message_with_trailers(
+        &mut cli_conn,
+        &client,
+        5,
+        &mut acc5.buf,
+        &mut tr5_out.buf,
+        &mut scratch.buf
+    );
+    let tv5 = grpc_decode_headers_hpack(
+        &bytes_mut_as_slice(&tr5_out.buf),
+        &mut cli_conn.decode_tbl,
+        &mut arena.buf
+    );
+    bytes_mut_free(acc5.buf);
+    bytes_mut_free(tr5_out.buf);
+    if r5 != 2 || !tv5.valid || tv5.status != grpc_status_permission_denied() {
+        bytes_mut_free(arena.buf);
+        bytes_mut_free(scratch.buf);
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 724;
+    }
+
+    // Pop queued HEADERS on stream 3, then read LPM DATA ("mux3") on stream 3
+    let fh3 = h2_conn_next_app_frame(&mut cli_conn, &client, &mut scratch.buf);
+    if !fh3.valid || fh3.frame_type != h2_frame_headers() || fh3.stream_id != 3 {
+        bytes_mut_free(arena.buf);
+        bytes_mut_free(scratch.buf);
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 725;
+    }
+    let mut acc3 = bytes_mut_with_capacity(64);
+    let r3 = grpc_read_lpm_message(&mut cli_conn, &client, 3, &mut acc3.buf, &mut scratch.buf);
+    let dec3 = grpc_lpm_buf_try_decode(&bytes_mut_as_slice(&acc3.buf));
+    let exp3 = slice_from_raw(cstr_ptr_u64("mux3"), cstr_len("mux3"));
+    let ok3 = r3 == 1 && dec3.valid && slice_eq(&dec3.payload, &exp3) && h2_conn_pending_count(&cli_conn) == 0;
+    bytes_mut_free(acc3.buf);
+    bytes_mut_free(arena.buf);
+    bytes_mut_free(scratch.buf);
+    h2_conn_free(cli_conn);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+    if !ok3 {
+        tcp_listener_close(&mut listener);
+        return 726;
+    }
+
+    // 2. Async flow-control send window == 0 multiplexing + Trailers-Only
+    let c_atom = sync_atomic_create(0);
+    let s_arg = GrpcHardeningAsyncArg { fd: listener.fd, port: port, out_atom: 0 as u64 };
+    let c_arg = GrpcHardeningAsyncArg { fd: -1, port: port, out_atom: c_atom };
+    scope {
+        spawn_scoped(grpc_mux_async_server_task, &s_arg);
+        spawn_scoped(grpc_mux_async_client_task, &c_arg);
+    }
+    let async_rc = sync_atomic_load(c_atom, ordering_acquire());
+    sync_atomic_destroy(c_atom);
+    tcp_listener_close(&mut listener);
+    if async_rc != 1 {
+        return 730 - async_rc;
+    }
+    return 0;
+}
+
+async fn grpc_silent_async_server_task(arg: &GrpcHardeningAsyncArg) -> i64 {
+    let listener = TcpListener { fd: arg.fd, port: arg.port, err: 0 };
+    let mut tcp = await tcp_accept_async(&listener);
+    if !tcp_stream_is_ok(&tcp) {
+        return -1;
+    }
+    await sleep_async(250000000);
+    tcp_stream_close(&mut tcp);
+    return 1;
+}
+
+async fn grpc_timeout_async_client_task(arg: &GrpcHardeningAsyncArg) -> i64 {
+    let tcp = await tcp_connect_loopback_async(arg.port);
+    if !tcp_stream_is_ok(&tcp) {
+        sync_atomic_store(arg.out_atom, -1, ordering_release());
+        return -1;
+    }
+    let mut ns = net_stream_from_tcp(tcp);
+    let mut conn = h2_conn_new();
+    let mut scratch = bytes_mut_with_capacity(128);
+    let f = await h2_conn_next_app_frame_async_timeout(&mut conn, &ns, &mut scratch.buf, 80);
+    let mut rc = 0;
+    if f.valid || conn.last_error_code != -110 {
+        rc = -2;
+    } else {
+        conn.last_error_code = 0;
+        let mut acc = bytes_mut_with_capacity(64);
+        let lrc = await grpc_read_lpm_message_async_timeout(
+            &mut conn,
+            &ns,
+            1,
+            &mut acc.buf,
+            &mut scratch.buf,
+            80
+        );
+        bytes_mut_free(acc.buf);
+        if lrc != -110 {
+            rc = -3;
+        } else {
+            rc = 1;
+        }
+    }
+    bytes_mut_free(scratch.buf);
+    h2_conn_free(conn);
+    await net_stream_close_async(&mut ns);
+    sync_atomic_store(arg.out_atom, rc, ordering_release());
+    return rc;
+}
+
+fn test_grpc_client_concurrency_and_async_h2_timeout() -> i64 {
+    let mut listener = tcp_listen_loopback(0);
+    if !tcp_listener_is_ok(&listener) {
+        return 740;
+    }
+    let port = tcp_listener_port(&listener);
+
+    // 1. grpc_client_send_unary_conn_timeout enforces peer_max_concurrent_streams and sets socket timeout
+    let mut client = tcp_connect_loopback(port);
+    let mut server = tcp_accept(&listener);
+    if !tcp_stream_is_ok(&client) || !tcp_stream_is_ok(&server) {
+        tcp_listener_close(&mut listener);
+        return 741;
+    }
+
+    let mut cli_conn = h2_conn_new();
+    cli_conn.peer_max_concurrent_streams = 1;
+    if h2_conn_stream_on_send_headers(&mut cli_conn, 1, false) < 0 {
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 742;
+    }
+
+    let path = slice_from_raw(cstr_ptr_u64("/svc/Echo"), cstr_len("/svc/Echo"));
+    let meta = slice_empty();
+    let payload = slice_from_raw(cstr_ptr_u64("hi"), cstr_len("hi"));
+
+    // Stream 3 exceeds peer_max_concurrent_streams == 1 -> rejected with REFUSED_STREAM
+    cli_conn.last_error_code = 0;
+    let rej = grpc_client_send_unary_conn_timeout(
+        &mut cli_conn,
+        &client,
+        3,
+        &path,
+        &meta,
+        &payload,
+        100
+    );
+    if rej != -1 || cli_conn.last_error_code != h2_err_refused_stream() {
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 743;
+    }
+
+    // Close stream 1 -> stream 3 now succeeds and sets socket timeout (80ms) on client fd
+    h2_conn_stream_on_send_end_stream(&mut cli_conn, 1);
+    h2_conn_stream_on_recv_end_stream(&mut cli_conn, 1);
+    let ok_send = grpc_client_send_unary_conn_timeout(
+        &mut cli_conn,
+        &client,
+        3,
+        &path,
+        &meta,
+        &payload,
+        80
+    );
+    if ok_send <= 0 {
+        h2_conn_free(cli_conn);
+        tcp_stream_close(&mut server);
+        tcp_stream_close(&mut client);
+        tcp_listener_close(&mut listener);
+        return 744;
+    }
+
+    // Verify socket timeout applied by grpc_client_send_unary_conn_timeout triggers timeout on silent server
+    let mut rx_probe = bytes_mut_with_capacity(16);
+    let probe_rc = tcp_read_chunk(&client, &mut rx_probe.buf, 16);
+    bytes_mut_free(rx_probe.buf);
+    h2_conn_free(cli_conn);
+    tcp_stream_close(&mut server);
+    tcp_stream_close(&mut client);
+    if !tcp_is_timeout_err(probe_rc) {
+        tcp_listener_close(&mut listener);
+        return 745;
+    }
+
+    // 2. Async HTTP/2 idle timeout -> -110
+    let t_atom = sync_atomic_create(0);
+    let ts_arg = GrpcHardeningAsyncArg { fd: listener.fd, port: port, out_atom: 0 as u64 };
+    let tc_arg = GrpcHardeningAsyncArg { fd: -1, port: port, out_atom: t_atom };
+    scope {
+        spawn_scoped(grpc_silent_async_server_task, &ts_arg);
+        spawn_scoped(grpc_timeout_async_client_task, &tc_arg);
+    }
+    let trc = sync_atomic_load(t_atom, ordering_acquire());
+    sync_atomic_destroy(t_atom);
+    tcp_listener_close(&mut listener);
+    if trc != 1 {
+        return 750 - trc;
+    }
+    return 0;
+}
+
 fn main() {
     let r1 = test_grpc_all_17_status_codes();
     if r1 != 0 { println_i64(r1); return; }
@@ -1118,5 +1719,11 @@ fn main() {
     let r5 = test_h2_settings_continuation_lpm_and_flow_control();
     if r5 != 0 { println_i64(r5); return; }
     let r6 = test_grpc_tls_alpn_h2_multistream_async();
-    println_i64(r6);
+    if r6 != 0 { println_i64(r6); return; }
+    let r7 = test_h2_stream_reclamation_and_idle_control_rejection();
+    if r7 != 0 { println_i64(r7); return; }
+    let r8 = test_h2_flow_control_multiplex_and_trailers_only();
+    if r8 != 0 { println_i64(r8); return; }
+    let r9 = test_grpc_client_concurrency_and_async_h2_timeout();
+    println_i64(r9);
 }
